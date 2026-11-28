@@ -570,7 +570,9 @@ the same with `-f sign=true -f sign_run_id=<run> -f sign_sha256=<sha256>`, then
 with `-f publish=true -f publish_run_id=<signing run> -f publish_sha256=<sha256>`), provided
 the workflow has already run once on some branch (its pull-request or push
 trigger registers it with GitHub); only the website's Run button needs the
-file on the default branch. No signed wheel has been published yet: 0.2.12 and
+file on the default branch. 0.2.13 is the first signed wheel (published
+2026-11-28, built on a `release/bindings-*` branch, which the environment also
+admits so that the wheel can be published before the bump merges); 0.2.12 and
 earlier are unsigned. The index is
 append-only, so republishing needs a bindings version bump. A Windows install takes the bindings from
 that index (pyproject pins the version for `win32`); macOS and Linux still build
