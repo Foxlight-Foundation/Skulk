@@ -40,6 +40,13 @@ bindings while `versionStatus` reported "consistent".
 
 ## Entries (newest first)
 
+- **wire-neutral** (2026-11-28): no source in this crate or in the bindings
+  changes. Bindings advance to 0.2.13 so that the Windows wheel can be
+  published signed: Windows can refuse to load an unsigned library (Smart App
+  Control does), the wheels up to 0.2.12 are unsigned, and the wheel index
+  never replaces a published file, so a signed wheel needs a new version.
+  Nothing is sent or accepted differently, so `NETWORK_VERSION` stays v0.0.3.
+  macOS and Linux build the same source as 0.2.12 under the new version.
 - **wire-neutral** (2026-11-26): `create_swarm` in `src/swarm.rs` no longer
   passes libp2p's listen failure on as it is. That error
   (`TransportError::Other`) prints as nothing, so a node whose peer port was

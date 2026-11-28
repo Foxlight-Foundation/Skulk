@@ -287,11 +287,17 @@ blocked in all seven tries over 19 minutes, though it had run on that machine
 before, and it was still blocked about 19 hours later.
 
 At that later time Windows also refused to load Skulk's networking library
-(`skulk_pyo3_bindings`, which is not signed) in all six tries over six
-minutes. The same file had loaded about 19 hours earlier. A start that gets as
+(`skulk_pyo3_bindings`, then version 0.2.12, which was not signed) in all six
+tries over six minutes. The same file had loaded about 19 hours earlier. A start that gets as
 far as that library ends with
 `ImportError: DLL load failed while importing skulk_pyo3_bindings` and the
 same message, and the node does not run.
+
+From version 0.2.13 the library in the Windows wheel is signed by FoxlightAI
+Inc. On the test machine, with Smart App Control on, the signed library
+loaded in all four tries. The unsigned library of the same build loaded in the
+same four tries, so those tries do not show that the signature is what
+prevents a refusal. The launcher uv creates is not Skulk's to sign.
 
 The cause was not established, and Skulk has no setting that avoids it. Try
 again before changing any setting, and expect that a later try may be refused
