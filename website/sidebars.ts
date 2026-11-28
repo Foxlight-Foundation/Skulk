@@ -24,7 +24,7 @@ const sidebars: SidebarsConfig = {
       label: "Models and inference",
       collapsed: false,
       items: [
-        "inference", "model-store", "model-preservation", "model-cards", "model-capabilities", "engine-compatibility", "native-image-models",
+        "inference", "model-store", "model-preservation", "model-cards", "model-capabilities", "engine-compatibility", "add-on-engines", "native-image-models",
         "speech-fabric-realtime", "speculative-decoding", "kv-cache-backends",
         {
           type: "category",
@@ -46,7 +46,7 @@ const sidebars: SidebarsConfig = {
       type: "category",
       label: "Hardware and networking",
       items: [
-        "nvidia-cuda-nodes", "amd-strix-halo-nodes", "vllm-engine",
+        "nvidia-cuda-nodes", "amd-strix-halo-nodes", "windows-nodes", "vllm-engine",
         "thunderbolt-clustering", "tailscale", "tailscale-clustering", "cluster-communication",
       ],
     },

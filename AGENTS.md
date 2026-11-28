@@ -233,7 +233,332 @@ bindings are a path source and not a uv workspace member (uv refuses an index
 source for a member). The pin must equal the bindings version
 (`tests/test_windows_bindings_wheel.py`), so a bindings version bump moves the
 pin and needs the Windows wheel published from that branch before `uv lock`. Capability
-hosting, signed installs and an unattended service on Windows are not built yet.
+hosting and signed installs on Windows are not built yet. A Windows node keeps
+its own plugin service (see below): local setup stages the service's copy and
+registers it there. Nothing can be installed into it yet, because no release
+lists a Windows family and the release schema admits macOS and Linux only.
+Local streams between the node, the plugin manager and plugin owners go through
+`utils/local_transport.py` (endpoint directory, privacy check, `connect`,
+`serve`, `discard`); it is the only module that opens or binds a local socket
+or pipe or names an endpoint directory (`utils/tests/test_local_transport.py`
+enforces this). POSIX uses a Unix socket. Windows uses a named pipe
+(`utils/_local_transport_windows.py`) owned by and open to the account and
+SYSTEM only; the client refuses a pipe served by another account, and a pipe
+has no half-close. There is one transport per platform and no fallback. The
+`Windows management node` CI job installs from the lock on Windows, imports
+`skulk.main` and runs the Windows tests; add a test file to that job when it
+has something only Windows can check. The job's runner is an administrator,
+which the plugin installer refuses as it refuses root, so a test that installs
+a plugin is skipped in the job's first test step. Such a test file goes in the
+second, which runs through `scripts/run_as_ordinary_windows_user.py`: the same
+account with its rights reduced to an ordinary user's (the token
+`runas /trustlevel:0x20000` makes). That step fails if the rights were not
+reduced. The runner has long paths switched on, so neither step checks the
+path-length limit described below.
+Owner-only runtime state (`utils/runtime_files.py`: `private_directory`,
+`read_private`, `write_private`, `remove_private`, `RuntimeLock`) has a Windows
+side in `utils/_runtime_files_windows.py`, built on the model-preservation
+`safefs` seam: owner-only there means owned by the account with a protected
+access list naming the account and SYSTEM only, so such state must be created
+through these functions; a file or folder made by other means inside a private
+folder is refused. `has_root_authority()` is the one test for "runs as root":
+the effective root user on POSIX, the SYSTEM account or a process running as
+administrator on Windows (`utils/_windows_account.py`). With these the plugin
+manager starts and answers on Windows; owner processes and the native kernel
+do not run there yet. Plugin-hosting code in `extensions/` never asks who owns
+a file or opens one link-safely by calling the operating system itself: it uses
+`is_private_directory`, `open_private`, `sync_directory`, `examine`,
+`open_unfollowed` and `create_file` from the same module, and a guard in
+`utils/tests/test_runtime_files_platforms.py` names the two files that may
+not: `service_bootstrap.py` and `service_registration.py`, which run on the
+standard library alone (the second by path as root, on POSIX only; its
+Windows half is `_service_registration_windows.py`, which uses the seam).
+Add none. `no_other_account_can_change()` in the same
+module is the rule for a file this account did not necessarily create, such
+as one in the Python environment Skulk itself is installed in: on Windows its
+owner, and every account its access list lets change it, must be the account,
+SYSTEM or Administrators, and what others may read is not examined.
+An installed runtime is laid out differently per platform, and only
+`extensions/runtime_integrity.py` knows how: `runtime_interpreter()` gives the
+environment's interpreter (`runtime/bin/python`, or `runtime\Scripts\python.exe`
+on Windows) and `environment_command()` the `venv` call (`--symlinks`, or
+`--copies` on Windows, where an ordinary account cannot create links and `venv`
+would otherwise fall back to copies without saying so). Never spell either
+path out. The Windows environment contains no link: its interpreter is a
+launcher that finds the base through `home` in `pyvenv.cfg`. So the seal there
+refuses every reparse point (a junction needs no privilege), requires that
+each member is the account's and grants access to nobody but the account and
+SYSTEM (`examine().exclusive`; inherited access counts, because `venv` and `pip`
+create the files), checks that `home` is the base's folder, and records the
+base (its path and the digests of `python.exe` and `python3XX.dll`, both
+required: a base missing its library is refused, never recorded) in a `base`
+field that a POSIX seal does not have. The base on Windows is
+`sys._base_executable`: `sys.executable` is the environment's launcher there.
+Adoption after an application move or update rewrites `pyvenv.cfg` and that
+record; the launcher copies keep their sealed bytes.
+The signed model catalog and the capability store read TUF metadata through
+`foxlight_model_preservation.tuf_client.TufUpdater`, never python-tuf's own
+`Updater`: that one keeps its trusted root behind a symbolic link, which an
+ordinary Windows account may not create, so every refresh failed there
+(`tests/test_platform_participation.py` enforces the import).
+The runtime installer starts its child programs through
+`utils/owned_process.py` (`start_owned`, `OwnedProcess.kill`/`close`,
+`isolated_environment`): the whole tree can be stopped, and the child never
+outlives the directory lock. POSIX does that with a new session and the
+inherited lock descriptor, which covers the child and any descendant that kept
+the descriptor (a program started with Python's `subprocess` closes it by
+default); Windows with a Job Object set to end its processes when this
+process's handle closes (`utils/_owned_process_windows.py`). The child is named
+a member of the job in the `CreateProcessW` call itself, so it never exists
+outside it; Python's process classes cannot do that, which is why that module
+creates the process and supplies its output stream and exit wait. A Windows
+file lock belongs to one process and is freed a moment before the job is ended,
+so the child also holds `<lock>.children` open with no sharing and
+`RuntimeLock` refuses a new holder while it is held. Releasing a child waits,
+with no time limit, until every process of its tree has finished and let go of
+its files. A terminal command that ends by running an installed program in
+its own place (`setup-plugin`, `manage-plugin` in `extensions/local_setup.py`)
+calls `hand_over(arguments, lock=)`, which does not return. POSIX replaces the
+process with `os.execve` and the program inherits the lock's descriptor.
+Windows can do neither, so there the program runs as an owned child with this
+process's own standard streams and console, holding the children fence, while
+this process keeps the lock, ignores Ctrl-C and Ctrl-Break (they reach every
+program on the console and are the running program's to interpret), waits,
+ends what the program left running and exits with its exit code.
+`has_borrowed_identity()` in `utils/runtime_files.py` is the one test for a
+set-user-ID process; it is always false on Windows.
+The fixed environment an owned child starts with (`isolated_environment()`)
+names the account's home on Windows: `USERPROFILE`, set to the profile folder
+Windows itself records for the account (`profile_directory()` in
+`utils/_windows_account.py`), never copied from this process's environment. A
+POSIX program finds its home in the account database whatever its environment
+holds; a Windows program finds it only through that variable, and Skulk's own
+modules ask for it when they are imported.
+`utils/tests/test_owned_process.py` names the one module that still replaces
+its own process itself, `service_bootstrap.py`, which does so on POSIX only.
+The owner launcher (`extensions/runtime_service.py`) starts a plugin's owner
+with `start_supervised` from the same seam: a long-running child that holds
+one end of a lifetime pipe. Closing the launcher's end, which also happens
+when the launcher dies, is the request to shut down; the child reads end of
+input. The launcher's end is never inheritable. Unlike an installer child, a
+supervised child is not ended by the system when its parent dies, on either
+platform: it puts its own things away and holds the service fence until it has
+gone, so no second launcher starts an owner beside it. One that does not go
+within the bound has its whole tree ended (the process group on POSIX; a Job
+Object on Windows, created without *kill on close* for this kind of child).
+On POSIX that still works when the owner itself went just as the bound ran
+out and only what it started is left: a group outlives its leader, and `kill`
+signals it unless a live process now has the leader's identifier, which would
+be a stranger. After a forced end the launcher waits up to five seconds on the
+supervisor fence, because an ended process lets go of its files a moment
+later and a group that reads as empty is not proof that it has (macOS stops
+counting a process as a member before its files are closed).
+Where the owner finds its end of the pipe is the one platform difference, and
+`lifetime_arguments()` says so on the owner's command line:
+`--lifetime-fd <number>` on POSIX, unchanged, and `--lifetime-stdin` on
+Windows, where the pipe is the owner's standard input. The Windows argument is
+explicit so that an owner started by hand never takes a closed standard input
+for the end of a launcher. No issued owner runtime accepts it: an owner has to
+be built for it (a new qualified owner release, with the native kernel port),
+and until then a real owner on Windows exits at once and the lifetime reads
+`owner_exited`. Never send it on POSIX. The tests use a stand-in owner
+(`OWNER_SOURCE` in `extensions/tests/test_runtime_service.py`, one source for
+every platform). On Windows an owner takes the supervisor lock the way
+`RuntimeLock` does there: an exclusive `LockFileEx` on one byte at offset
+`0x7FFFFFFFFFFFFFFF`.
+A service's own stop request goes through `stop_on_signal()` in
+`utils/stop_signals.py`: `SIGTERM` and `SIGINT` through the event loop on
+POSIX; Ctrl-C and Ctrl-Break on Windows, where the loop cannot register a
+signal handler. `runtime_service` and `runtime_manager serve` both use it, so
+the manager runs as a program on Windows.
+The plugin service's own copy of Skulk (`extensions/service_snapshot.py`) and
+the file that checks that copy before the manager starts
+(`extensions/service_bootstrap.py`) run on Windows. The bootstrap may import
+only the standard library, so it cannot use `utils/runtime_files.py`: it
+restates that module's rules for both platforms, the two guards above name it
+as the one exception, and `extensions/tests/test_service_snapshot.py` holds
+it to them. `current_base()`, `base_identity()`, `manager_interpreter()`,
+`manager_command()` and `manager_environment()` in the bootstrap are the one
+place each of those is worked out; never spell them out elsewhere. On Windows
+the copy's environment is built by a child that runs the base interpreter by
+its real path (`venv --copies --without-pip`), so that `home` in `pyvenv.cfg`
+names the base's own folder and not a link to it (uv reaches its Python
+through a junction). The copy lies under `Lib\site-packages`, and the folders
+the copy makes are created with no mode: Python gives `mkdir(mode=0o700)` an
+access list on Windows that also admits Administrators. The seal
+(`runtime_tree`) refuses every reparse point there, requires each member to
+be the account's and to grant access to nobody but the account and SYSTEM,
+and requires `home` to be the base's folder; the manifest also records the
+base's library (`base_library_sha256`, the digest of `python3XX.dll`), which
+a POSIX manifest does not have. A POSIX manifest is the bytes it has always
+been. Windows cannot replace a running process, so there the bootstrap does
+not become the manager: it joins a Job Object that ends its processes when
+the bootstrap's handle closes, starts the manager as a child with the fixed
+environment, ignores Ctrl-C and Ctrl-Break (the manager's to act on), waits,
+and exits with the manager's exit code. However the bootstrap ends, the
+manager and everything the manager started end with it. Staging refuses,
+before it creates anything, a copy whose deepest file would not fit below the
+service root on a machine without long paths (`copied_path_excess()` in
+`extensions/runtime_integrity.py`): the copy's files begin 56 characters
+after the root's path, so the 144-character file a development environment
+holds needs a root of 59 characters or fewer. On Windows that root is fixed
+inside the account's own folder, so the refusal names long paths as the way
+out and never a shorter folder, which the owner cannot choose there.
+Staging starts by measuring the host (`measure_host()`), and a Windows host
+has a name: `current_platform()` answers `windows-x86_64` or
+`windows-aarch64`, and `service_platform()` in the standalone registration
+file mirrors it. On Windows the machine is taken from what the interpreter
+was built for (`sysconfig.get_platform()`: `win-amd64`, `win-arm64`), never
+from `platform.machine()`: that reads an environment variable there, and for
+an ordinary account it answers nothing in a process started with a fixed
+environment, which is how the plugin manager runs and how a service copy is
+asked what it is. The first real copy on Windows named itself `windows-` and
+every setup failed on it. The name describes the machine
+and admits nothing: what a release may be installed on is decided by the
+release, and `_ReleaseFields.platforms`, the release and catalog schemas, the
+claim profiles and the published native targets name macOS and Linux only. Do
+not widen any of them to make a Windows install pass; that is a coordinated
+change with the owner runtime and the native kernel, and until it is made
+every install on Windows is refused by the release's own platform list
+(`test_no_published_release_installs_on_a_windows_host`). Only x86_64 has
+been run; `windows-aarch64` is a name and nothing is claimed for it.
+On Windows the tests therefore use no stand-in host: a copy of the whole
+installed environment is measured, sealed, asked for itself what it is,
+verified by the bootstrap and serves as the manager.
+Service setup (`extensions/service_setup.py`, and the node's own
+`service_autosetup.py`) no longer asks the operating system who it runs as
+or opens a registered definition itself. It reaches the registration through
+two functions of `service_registration.py`: `owner_layout(scope)`, the layout
+of the service that belongs to the account running this process, and
+`registered_for(layout, base)`, whether the registered definition is exactly
+the one that starts `base`; and it takes the base interpreter from
+`service_bootstrap.current_base()`. Never read `layout.unit` or compare
+`sys.executable` anywhere else. `connected_scope()` asks `owner_layout()`
+before it reads the connection, so a host that cannot register reads
+`unsupported` from the start and the Plugins page starts no setup there.
+Setup counts the service as ready only when the manager that answers is the
+one it waits for (`_serves()` in `service_setup.py`), never because some
+manager answers. A manager records once, when it is constructed, which
+service copy it runs from (`service_bootstrap.started_from(root)`: the
+generation its interpreter's environment lies in, and the digest of that
+generation's own manifest) and reports it in its inventory reply as
+`runtime`. It never reads the selection (`core-runtime.json`) for this: after
+a reload the old manager goes on answering for half a second with its
+successor already selected, and must go on naming the copy it runs. A manager
+that names another copy, or none (one started by hand, or from before this),
+leaves setup waiting within its usual bound and is never taken for the
+service. Asked again while such a manager still answers, setup waits again:
+a sound registration is never made again to hurry a service along, because
+that would restart it and, for a system service, ask for elevation. Do not
+add a fallback that accepts a bare answer.
+On Windows the service is a Task Scheduler task
+(`extensions/_service_registration_windows.py`; the definition is
+`WindowsServiceLayout` in `service_registration.py`). Windows has no service
+manager for an ordinary account, so the account registers one task for itself
+with `schtasks.exe`, with no elevation. The task's name ends in the account's
+SID, because task names are one namespace for the whole machine and two
+accounts need two. It runs as that account, in its
+signed-in session, with ordinary rights, and only while the account is signed
+in. Only that scope exists there (`registrable_scopes()`); a machine-wide
+service is refused. The task is started every minute:
+Task Scheduler restarts a task only after a failure, and the manager also ends
+cleanly when it wants to be started again, so a restart on Windows takes up to
+a minute where launchd and systemd take ten seconds. A start is allowed beside
+a running one (`Parallel`): the startup file's own lock decides which is the
+service, and a start that finds it held ends at once with success. Do not let
+Task Scheduler refuse or queue that start instead. Refused (`IgnoreNew`, how
+the task was first written), Task Scheduler shows the refusal, `0x800710E0`,
+as the task's last result beside a healthy service for as long as it runs;
+queued, it keeps one more start every minute without limit; and a second start
+that ends with a failure shows that failure the same way. Setup still takes a
+task written the first way for its own, and replaces it. It runs the base
+`pythonw.exe`, which opens no console window; `current_base()` answers the
+`python.exe` beside it. The service root is `Skulk\plugins` in the account's
+local data folder, short because of the path limit.
+Three rules follow from how `schtasks.exe` behaves, each seen on a real
+machine. It answers in the system's language and reports every failure as exit
+code 1, so nothing reads its words: whether the service still runs is asked of
+`bootstrap.lock` (`service_bootstrap.LIFETIME_LOCK`), which the startup file
+holds for as long as its process lives and setup creates. It prints a task in
+the console's code page, which loses characters a path may hold, so the task
+is read with the code page set to UTF-8 (the module's one use of `cmd.exe`),
+and compared field by field (`task_fields()`), because Task Scheduler rewrites
+what it is given. It cannot tell "no such task" from "could not read it", so a
+task is replaced only after it was read and verified as local setup's own;
+otherwise it is created without the replace switch, which Task Scheduler
+refuses over an existing task.
+Stopping has no signal on Windows. Setup switches the task off, creates
+`service-stop` (`service_bootstrap.STOP_REQUEST`) in the service root, and
+waits for the lock. The file stays until the service is installed again,
+which removes it only once its own task is registered; while it is there a
+start ends at once, so a stop holds even where the task could not be read and
+so was not switched off. The startup file starts the manager in its own process
+group, on a console without a window when it has none itself, and passes any
+request to stop (that file, or Ctrl-C or Ctrl-Break at its own console) to the
+manager's group as Ctrl-Break. Without a console it must first attach to the
+manager's, and attaching resets a process's control handlers, so it registers
+one again straight after; without that the request ended the startup file
+itself. After 180 seconds setup ends the task, which ends only the startup
+file; the job the startup file holds ends the manager with it.
+A Windows node that was never set up therefore reads `absent`, and the
+Plugins page starts local setup there as it does on macOS and Linux.
+`extensions/tests/test_service_task.py` holds the tests. Because setup on
+Windows now sets up a real service, `extensions/tests/conftest.py` closes two
+things to every test there: asking where the account's data folder is, and
+asking Task Scheduler anything. A test gives the service a folder of its own
+(patch `local_data_directory` in `_service_registration_windows`), and one
+that means to register a real task asks for the `real_task_scheduler`
+fixture. Those tests run only where `SKULK_LIVE_TASK_SCHEDULER` is set, use a
+task name of their own and delete it; the account must be signed in at the
+machine.
+Windows limits how long a path may be unless the machine has long paths
+switched on (off by default): a directory's path may be 247 characters and a
+file's 259. A generation folder on Windows is therefore named by the first 32
+characters of the runtime digest, not all 64. `generation_directory()` in
+`extensions/runtime_integrity.py` is the one place that builds a generation's
+path; never spell `generations/<digest>` out. The digest stays the identity
+everywhere: `staged.json`, the seal, selection and rollback check all 64
+characters as before, and POSIX folder names are unchanged. Two digests could
+share a short name, so on Windows the folder's first file, `runtime-digest`,
+holds the whole digest, and `claim_generation()` and `check_generation()`
+refuse a folder that belongs to another runtime, or holds something and does
+not say whose it is, before anything in it is read, moved or written. Code
+that reads an installed generation gets its folder from `owned_generation()`,
+which makes that check; `generation_directory()` alone is for working out a
+path without touching it. A test that builds a generation by hand claims it
+first, as the installer does. The
+owner runtime must derive the same name from the same digest; that is a
+contract with it (Codex agreed to carry it into the Windows owner release).
+With that name the deepest directory of an installed runtime lies 131
+characters below its installation's root: `generations\<32 characters>\runtime\`, then 77
+for a folder of the `pip` that `venv` puts in every runtime (pip 26.3; another
+version may differ). An installation root longer than 116 characters therefore
+cannot be installed into on a default Windows machine: `venv` exits with an
+error. Compiled files (`.pyc`) lie deeper still, but Python skips one whose path
+is too long, so a root from about 94 characters gets a runtime with some of
+`pip`'s compiled files missing and nothing else different.
+`runtime_path_excess()` in `extensions/runtime_integrity.py` measures all of
+this from the bundled `pip` wheel and the runtime's own wheels (each member
+where `pip` puts it, the metadata it generates under the temporary name it
+writes it by, and the `Scripts\<name>.exe` it generates for an entry point), in UTF-16 code units as Windows counts them, and returns zero where no
+limit applies. `RuntimeInstaller.check_path_room()` refuses with
+`RuntimePathTooLongError` twice: when an install or a retry is requested,
+before it is journaled or downloaded (`RuntimeDownloads.submit` and `recover`),
+and in `stage()` with every file of every wheel counted, before the generation
+folder exists. The first travels as the manager error `runtime_path_too_long`
+with one integer, and the dashboard and the terminal installer print
+`path_refusal_sentence()`. The second happens in the background, so it is
+retained on the operation: `RuntimeOperation` and `InstallOperation` read
+`recovery_required` with `error_code` `runtime_path_too_long` and
+`path_excess`, the count, which no other record carries (both models refuse
+one without the other, and a record written before the field existed still
+reads). The terminal installer prints the same sentence for such an
+operation and the dashboard words it in both places that explain a stopped
+install; `recover()` clears the code and the count when it accepts a retry.
+The plugin tests get a short temporary
+directory on Windows for this reason (`extensions/tests/conftest.py`), and one
+of them installs at the longest root that fits and one character past it, on
+a machine without long paths only.
 
 ### Dashboard
 React + TypeScript + styled-components frontend in `dashboard-react/`. Build output goes to `dashboard-react/dist/` and is served by the API. Styling is theme-token-driven (`dashboard-react/src/theme/theme.ts`, dark = the operator design system's Den palette); components never branch on the theme name. Building with `VITE_NIGHT_SKY=1` sets the dark palette's `scene` token to the brand valley star field (scene crown + shooting stars, mesh retired); default builds ship a CSS-only night gradient with the mesh.

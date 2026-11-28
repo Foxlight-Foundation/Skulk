@@ -6,6 +6,7 @@ import importlib.metadata
 import io
 import json
 import sqlite3
+import sys
 import time
 import zipfile
 from dataclasses import replace
@@ -28,6 +29,14 @@ from skulk.extensions.runtime_files import (
     write_private,
 )
 from skulk.extensions.runtime_install import RuntimeInstaller
+from skulk.extensions.runtime_integrity import (
+    RuntimePathTooLongError,
+    _paths_are_limited,  # pyright: ignore[reportPrivateUsage]
+    claim_generation,
+    generation_directory,
+    runtime_path_excess,
+    verify_installed_runtime,
+)
 
 
 def artifacts(
@@ -45,6 +54,8 @@ def artifacts(
     duplicate_launcher: bool = False,
     platform: str = "macos-arm64",
     runtime_protocol: int = 2,
+    application_roots: tuple[str, ...] | None = None,
+    unrelated_wheel: bool = False,
     release_protocol: int = 1,
     bundle_id: str = "example.plugin",
     manifest_extra: dict[str, JsonValue] | None = None,
@@ -78,7 +89,7 @@ def artifacts(
             archive.writestr(name, content)
     wheel = buffer.getvalue()
     extra: bytes | None = None
-    if duplicate_launcher:
+    if duplicate_launcher or unrelated_wheel:
         # A second signed wheel claiming the same launcher: metadata order,
         # not the signature, would decide which owner starts.
         dup = io.BytesIO()
@@ -89,9 +100,11 @@ def artifacts(
             + "METADATA": "Metadata-Version: 2.1\nName: example-dup\nVersion: 1.0\n",
             dup_prefix
             + "WHEEL": "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
-            dup_prefix
-            + "entry_points.txt": "[skulk.capability_runtime]\nowner = example_dup:main\n",
         }
+        if duplicate_launcher:
+            dup_files[dup_prefix + "entry_points.txt"] = (
+                "[skulk.capability_runtime]\nowner = example_dup:main\n"
+            )
         dup_files[dup_prefix + "RECORD"] = (
             "".join(f"{name},,\n" for name in dup_files) + dup_prefix + "RECORD,,\n"
         )
@@ -173,6 +186,10 @@ def artifacts(
         },
         "wheels": wheel_claims,
     }
+    if runtime_protocol == 3 or application_roots is not None:
+        payload["application_roots"] = list(
+            ("example-dep",) if application_roots is None else application_roots
+        )
     signed = canonical_json(
         {"runtime": payload, "signature": key.sign(canonical_json(payload)).hex()}
     )
@@ -207,6 +224,26 @@ def test_generic_runtime_refuses_untrusted_or_incompatible(
         verify_runtime(metadata, trust, host, now=now)
 
 
+@pytest.mark.parametrize(
+    "published", ["macos-arm64", "linux-glibc-x86_64", "ubuntu-24.04-x86_64"]
+)
+@pytest.mark.parametrize("windows", ["windows-x86_64", "windows-aarch64"])
+def test_no_published_release_installs_on_a_windows_host(
+    tmp_path: Path, published: str, windows: str
+) -> None:
+    """Naming a Windows host admits nothing: no release lists that system.
+
+    A Windows node can be measured, so that it can keep its own plugin
+    service. What a release may be installed on is still decided by the
+    release, and the release schema names macOS and Linux only.
+    """
+    metadata, trust, host = artifacts(tmp_path, platform=published)
+    now = int(time.time())
+    assert verify_runtime(metadata, trust, host, now=now).digest
+    with pytest.raises(ValueError, match="compatibility"):
+        verify_runtime(metadata, trust, replace(host, platform=windows), now=now)
+
+
 def test_a_skulk_update_keeps_an_installed_release_running(tmp_path: Path) -> None:
     """A release declares Skulk versions, not one build: an update stays inside it."""
     metadata, trust, host = artifacts(
@@ -216,7 +253,73 @@ def test_a_skulk_update_keeps_an_installed_release_running(tmp_path: Path) -> No
     updated = replace(host, skulk_version="1.9.4", skulk_build_sha256="f" * 64)
     assert verify_runtime(metadata, trust, updated, now=now).digest
     with pytest.raises(ValueError):
-        verify_runtime(metadata, trust, replace(updated, skulk_version="2.0.0"), now=now)
+        verify_runtime(
+            metadata, trust, replace(updated, skulk_version="2.0.0"), now=now
+        )
+
+
+@pytest.mark.parametrize(
+    "roots",
+    [
+        (),
+        ("missing",),
+        ("example-dep", "example-dep"),
+        ("Bad_Name",),
+        ("example-dep[extra]",),
+        tuple(f"root-{index}" for index in range(9)),
+    ],
+)
+def test_v3_requires_bounded_unique_present_application_roots(
+    tmp_path: Path, roots: tuple[str, ...]
+) -> None:
+    """Signed metadata cannot omit roots or grant unbounded dependency authority."""
+    metadata, trust, host = artifacts(
+        tmp_path, runtime_protocol=3, application_roots=roots
+    )
+    with pytest.raises(ValueError):
+        verify_runtime(metadata, trust, host, now=int(time.time()))
+
+
+def test_v2_keeps_original_wire_shape(tmp_path: Path) -> None:
+    """Legacy records remain valid and cannot acquire unsigned new-version claims."""
+    metadata, trust, host = artifacts(tmp_path, application_roots=("example-dep",))
+    with pytest.raises(ValueError, match="v2"):
+        verify_runtime(metadata, trust, host, now=int(time.time()))
+    original, trust, host = artifacts(tmp_path / "legacy")
+    runtime = verify_runtime(original, trust, host, now=int(time.time()))
+    claims = TypeAdapter(dict[str, JsonValue]).validate_python(
+        runtime.claims.model_dump(mode="json"), strict=True
+    )
+    assert claims["application_roots"] == []
+    assert b"application_roots" not in runtime.payload
+
+
+@pytest.mark.parametrize("protocol", [2, 3])
+def test_v3_refuses_unreachable_packages_without_changing_v2(
+    tmp_path: Path, protocol: int
+) -> None:
+    """V3's graph is exact while legacy admission continues to read existing bytes."""
+    metadata, trust, host = artifacts(
+        tmp_path, runtime_protocol=protocol, unrelated_wheel=True
+    )
+    runtime = verify_runtime(metadata, trust, host, now=int(time.time()))
+    if protocol == 3:
+        with pytest.raises(ValueError, match="undeclared"):
+            verified_artifacts(runtime, tmp_path)
+    else:
+        assert len(verified_artifacts(runtime, tmp_path)) == 3
+
+
+def test_v3_root_tampering_is_refused_before_claim_interpretation(
+    tmp_path: Path,
+) -> None:
+    """A malformed changed claim is first a bad signature, never an unauthenticated hint."""
+    metadata, trust, host = artifacts(tmp_path, runtime_protocol=3)
+    metadata = metadata.replace(
+        b'"application_roots":["example-dep"]', b'"application_roots":["missing"]'
+    )
+    with pytest.raises(ValueError, match="signature"):
+        verify_runtime(metadata, trust, host, now=int(time.time()))
 
 
 @pytest.mark.parametrize(
@@ -306,12 +409,13 @@ def test_platform_family_is_derived_and_legacy_names_still_match() -> None:
     assert not platform_matches("macos-arm64", "macos-x86_64")
 
 
+@pytest.mark.parametrize("runtime_protocol", [2, 3])
 async def test_offline_stage_and_reconnect_leave_host_unchanged(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runtime_protocol: int
 ) -> None:
     """Install an exact wheel in a fresh environment, then reuse only cached bytes."""
     source = tmp_path / "source"
-    metadata, trust, host = artifacts(source)
+    metadata, trust, host = artifacts(source, runtime_protocol=runtime_protocol)
     monkeypatch.setattr("skulk.extensions.runtime_install.measure_host", lambda: host)
     root = tmp_path / "installation"
     installer = RuntimeInstaller(root)
@@ -331,12 +435,294 @@ async def test_offline_stage_and_reconnect_leave_host_unchanged(
         (d.metadata["Name"], d.version) for d in importlib.metadata.distributions()
     )
     assert not (root / "active.json").exists()
-    generation = root / "generations" / operation.runtime_digest
+    generation = generation_directory(root, operation.runtime_digest)
     assert read_private(generation / "staged.json") == metadata
     write_private(generation / "artifacts" / "bundle.pyz", b"tampered")
     with pytest.raises(ValueError, match="bundle differs"):
         await installer.stage(metadata, source, operation_id=operation.operation_id)
     assert installer.operation(operation.operation_id).state == "recovery_required"
+
+
+async def test_a_runtime_too_deep_for_the_machine_is_refused_before_it_is_built(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Where paths are limited, staging refuses by name and creates no generation."""
+    source = tmp_path / "source"
+    metadata, trust, host = artifacts(source)
+    monkeypatch.setattr("skulk.extensions.runtime_install.measure_host", lambda: host)
+    runtime = verify_runtime(metadata, trust, host, now=int(time.time()))
+    installer = RuntimeInstaller(tmp_path / "installation")
+    write_private(
+        installer.root / "publisher-trust.json", trust.model_dump_json().encode()
+    )
+    # Where no limit applies, the check passes whatever the path.
+    monkeypatch.setattr(
+        "skulk.extensions.runtime_integrity._paths_are_limited", lambda: False
+    )
+    installer.check_path_room(runtime)
+    # A Windows machine without long paths, and a ``pip`` deep enough that
+    # this installation's folder cannot hold it.
+    monkeypatch.setattr(
+        "skulk.extensions.runtime_integrity._paths_are_limited", lambda: True
+    )
+    monkeypatch.setattr(
+        "skulk.extensions.runtime_integrity._pip_depth", lambda: (400, 420)
+    )
+    generation = generation_directory(installer.root, runtime.digest)
+    supplied = verified_artifacts(runtime, source)
+    expected = runtime_path_excess(
+        generation,
+        tuple(supplied),
+        tuple(content for name, content in supplied.items() if name.endswith(".whl")),
+    )
+    assert expected > 0 and any(name.endswith(".whl") for name in supplied)
+    with pytest.raises(RuntimePathTooLongError) as before_download:
+        installer.check_path_room(runtime)
+    assert before_download.value.excess == expected
+    with pytest.raises(RuntimePathTooLongError) as refused:
+        await installer.stage(metadata, source, operation_id="1" * 32)
+    assert refused.value.excess == expected
+    assert not generation.exists()
+    # The retained operation names the refusal and its count.
+    retained = installer.operation("1" * 32)
+    assert retained.state == "recovery_required"
+    assert retained.error_code == "runtime_path_too_long"
+    assert retained.path_excess == expected
+    # Reading it again without recovery changes neither.
+    assert await installer.stage(metadata, source, operation_id="1" * 32) == retained
+    # The refusal held nothing: the same operation installs once paths fit.
+    monkeypatch.setattr(
+        "skulk.extensions.runtime_integrity._paths_are_limited", lambda: False
+    )
+    retried = await installer.stage(
+        metadata, source, operation_id="1" * 32, recover=True
+    )
+    assert retried.state == "staged"
+    assert retried.error_code is None and retried.path_excess is None
+
+
+def test_a_staging_record_carries_a_path_excess_only_for_the_path_refusal() -> None:
+    """Records written before the count existed still read; a stray count does not."""
+    from skulk.extensions.runtime_install import RuntimeOperation
+
+    identity = {"operation_id": "1" * 32, "runtime_digest": "a" * 64}
+    earlier = RuntimeOperation.model_validate_json(
+        json.dumps(
+            {
+                **identity,
+                "state": "recovery_required",
+                "error_code": "installation_failed",
+            }
+        )
+    )
+    assert earlier.path_excess is None
+    named = RuntimeOperation.model_validate_json(
+        json.dumps(
+            {
+                **identity,
+                "state": "recovery_required",
+                "error_code": "runtime_path_too_long",
+                "path_excess": 9,
+            }
+        )
+    )
+    assert named.path_excess == 9
+    for stray in (
+        {"error_code": "installation_failed", "path_excess": 9},
+        {"error_code": "runtime_path_too_long"},
+        {"error_code": "runtime_path_too_long", "path_excess": 0},
+        {"error_code": "runtime_path_too_long", "path_excess": 32768},
+        {"error_code": None, "path_excess": 9},
+    ):
+        with pytest.raises(ValueError):
+            RuntimeOperation.model_validate_json(
+                json.dumps({**identity, "state": "recovery_required", **stray})
+            )
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="only Windows limits how long a path may be"
+)
+async def test_the_refusal_starts_exactly_where_an_install_stops_working(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The longest root the check accepts installs; one character more would not.
+
+    Real installs on a machine without long paths. A machine with them on,
+    which GitHub's Windows runners are, has no limit to find.
+    """
+    if not _paths_are_limited():
+        pytest.skip("long paths are switched on, so no path is too long here")
+    source = tmp_path / "source"
+    metadata, trust, host = artifacts(source)
+    monkeypatch.setattr("skulk.extensions.runtime_install.measure_host", lambda: host)
+    runtime = verify_runtime(metadata, trust, host, now=int(time.time()))
+    supplied = verified_artifacts(runtime, source)
+    wheels = tuple(
+        content for name, content in supplied.items() if name.endswith(".whl")
+    )
+    # The excess grows by one with each character of the root, so one
+    # measurement of a root far too long gives the longest that fits.
+    probe = generation_directory(Path("r" * 250), runtime.digest)
+    longest = 250 - runtime_path_excess(probe, tuple(supplied), wheels)
+
+    def installer(length: int) -> RuntimeInstaller:
+        """An installer whose root's path is exactly this long."""
+        made = RuntimeInstaller(tmp_path / ("r" * (length - len(str(tmp_path)) - 1)))
+        assert len(str(made.root)) == length
+        write_private(
+            made.root / "publisher-trust.json", trust.model_dump_json().encode()
+        )
+        return made
+
+    fits = installer(longest)
+    staged = await fits.stage(metadata, source, operation_id="1" * 32)
+    assert staged.state == "staged"
+    verify_installed_runtime(
+        generation_directory(fits.root, runtime.digest), runtime.digest
+    )
+
+    too_long = installer(longest + 1)
+    with pytest.raises(RuntimePathTooLongError) as refused:
+        await too_long.stage(metadata, source, operation_id="1" * 32)
+    assert refused.value.excess == 1
+    assert not (generation_directory(too_long.root, runtime.digest)).exists()
+    # Not a character early: left to try, that install fails.
+    monkeypatch.setattr(
+        "skulk.extensions.runtime_integrity._paths_are_limited", lambda: False
+    )
+    with pytest.raises(ValueError, match="runtime installer failed"):
+        await too_long.stage(metadata, source, operation_id="2" * 32)
+
+
+async def test_a_runtime_installs_under_a_short_name_and_another_never_takes_its_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows naming end to end: installed, found again, and never overwritten.
+
+    The folder is named by half the digest. The digest stays the identity:
+    staging, finding the generation again and recovery all refuse a folder
+    that says it is another runtime's, and leave it exactly as it was.
+    """
+    monkeypatch.setattr(
+        "skulk.extensions.runtime_integrity._names_are_short", lambda: True
+    )
+    source = tmp_path / "source"
+    metadata, trust, host = artifacts(source)
+    monkeypatch.setattr("skulk.extensions.runtime_install.measure_host", lambda: host)
+    runtime = verify_runtime(metadata, trust, host, now=int(time.time()))
+    installer = RuntimeInstaller(tmp_path / "installation")
+    write_private(
+        installer.root / "publisher-trust.json", trust.model_dump_json().encode()
+    )
+    generation = installer.root / "generations" / runtime.digest[:32]
+    assert generation_directory(installer.root, runtime.digest) == generation
+
+    staged = await installer.stage(metadata, source, operation_id="1" * 32)
+    assert staged.state == "staged" and staged.runtime_digest == runtime.digest
+    assert read_private(generation / "runtime-digest") == runtime.digest.encode()
+    assert read_private(generation / "staged.json") == metadata
+    assert not (installer.root / "generations" / runtime.digest).exists()
+    async with installer.locked_generation(runtime.digest) as (found, _):
+        assert found.digest == runtime.digest
+    # Staged again from the cached bytes alone, as a reconnect does.
+    again = await installer.stage(
+        metadata, tmp_path / "no-source", operation_id="1" * 32
+    )
+    assert again.state == "staged"
+
+    def tree() -> dict[str, tuple[int, int]]:
+        return {
+            str(item.relative_to(generation)): (
+                item.stat().st_size,
+                item.stat().st_mtime_ns,
+            )
+            for item in generation.rglob("*")
+            if item.is_file()
+        }
+
+    # The folder now says it is another runtime's: one whose digest starts
+    # with the same 32 characters.
+    other = runtime.digest[:32] + "f" * 32
+    assert other != runtime.digest
+    write_private(generation / "runtime-digest", other.encode())
+    before = tree()
+    with pytest.raises(ValueError, match="belongs to another runtime"):
+        await installer.stage(metadata, source, operation_id="2" * 32)
+    with pytest.raises(ValueError, match="belongs to another runtime"):
+        await installer.stage(metadata, source, operation_id="2" * 32, recover=True)
+    with pytest.raises(ValueError, match="belongs to another runtime"):
+        async with installer.locked_generation(runtime.digest):
+            raise AssertionError("another runtime's generation was opened")
+    assert tree() == before
+    assert not (installer.installer / "recovery").exists()
+    # Readers of the installed generation are refused the same way: none
+    # returns another runtime's metadata under this runtime's digest.
+    from skulk.extensions.runtime_manager import RuntimeManager
+    from skulk.extensions.runtime_selection import (
+        RuntimeSelector,
+        _retained_contract_identity,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    write_private(generation / "runtime-digest", runtime.digest.encode())
+    selector = RuntimeSelector(installer.root)
+    await selector.activate(runtime.digest, expected_revision=0)
+    selection = selector.current()
+    assert selection is not None and selection.runtime_digest == runtime.digest
+    manager = RuntimeManager.__new__(RuntimeManager)
+    manager.release_identities = {}
+    assert _retained_contract_identity(installer.root, selection)
+    assert manager._release_identity(installer.root, runtime.digest) is not None  # pyright: ignore[reportPrivateUsage]
+    manager.release_identities.clear()
+
+    write_private(generation / "runtime-digest", other.encode())
+    with pytest.raises(ValueError, match="belongs to another runtime"):
+        _retained_contract_identity(installer.root, selection)
+    assert manager._release_identity(installer.root, runtime.digest) is None  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_recovery_never_moves_another_runtimes_unfinished_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recovery sets an unfinished generation aside only when it is this runtime's."""
+    monkeypatch.setattr(
+        "skulk.extensions.runtime_integrity._names_are_short", lambda: True
+    )
+    source = tmp_path / "source"
+    metadata, trust, host = artifacts(source)
+    monkeypatch.setattr("skulk.extensions.runtime_install.measure_host", lambda: host)
+    runtime = verify_runtime(metadata, trust, host, now=int(time.time()))
+    installer = RuntimeInstaller(tmp_path / "installation")
+    write_private(
+        installer.root / "publisher-trust.json", trust.model_dump_json().encode()
+    )
+    private_directory(installer.root / "generations")
+    generation = generation_directory(installer.root, runtime.digest)
+    # Another runtime with the same short name began here and did not finish.
+    other = runtime.digest[:32] + "e" * 32
+    claim_generation(generation, other)
+    write_private(generation / "evidence", b"another runtime's unfinished work")
+    for recover in (False, True):
+        with pytest.raises(ValueError, match="belongs to another runtime"):
+            await installer.stage(
+                metadata, source, operation_id="3" * 32, recover=recover
+            )
+        assert sorted(item.name for item in generation.iterdir()) == [
+            "evidence",
+            "runtime-digest",
+        ]
+        assert read_private(generation / "evidence") == (
+            b"another runtime's unfinished work"
+        )
+    assert not (installer.installer / "recovery").exists()
+    # This runtime's own unfinished generation is still set aside and rebuilt.
+    write_private(generation / "runtime-digest", runtime.digest.encode())
+    rebuilt = await installer.stage(
+        metadata, source, operation_id="3" * 32, recover=True
+    )
+    assert rebuilt.state == "staged"
+    assert (installer.installer / "recovery" / ("3" * 32)).is_dir()
+    assert not (generation / "evidence").exists()
 
 
 async def test_interrupted_generation_is_retained_without_replay(
@@ -350,9 +736,10 @@ async def test_interrupted_generation_is_retained_without_replay(
         installer.root / "publisher-trust.json", trust.model_dump_json().encode()
     )
     runtime = verify_runtime(metadata, trust, host, now=int(time.time()))
-    partial = installer.root / "generations" / runtime.digest
+    partial = generation_directory(installer.root, runtime.digest)
     private_directory(installer.root / "generations")
-    private_directory(partial)
+    # As the installer leaves a generation it began and did not finish.
+    claim_generation(partial, runtime.digest)
     write_private(partial / "evidence", b"interrupted installation")
     operation = await installer.stage(metadata, tmp_path / "source")
     assert operation.state == "recovery_required"
@@ -464,13 +851,13 @@ async def test_cancelled_request_retains_installer_ownership(
     assert installer.operation("3" * 32).state == "staged"
 
 
-def test_the_protocol_window_is_current_and_previous_and_refuses_beyond_by_name(
+def test_the_explicit_migration_window_refuses_beyond_by_name(
     tmp_path: Path,
 ) -> None:
-    """Every accepted protocol installs; one beyond is refused naming the window.
+    """Keep legacy signing valid and refuse authenticated future versions by name.
 
-    Both windows hold one member today; the moment a second exists this runs
-    both rows, so compatibility code is never left untested.
+    Native runtimes 3/4/5 have independent signed fixtures. The migration window
+    retains old signed closures; envelope pairs are never a Cartesian product.
     """
     from skulk.extensions.runtime_artifacts import (
         ACCEPTED_RELEASE_PROTOCOLS,
@@ -478,17 +865,10 @@ def test_the_protocol_window_is_current_and_previous_and_refuses_beyond_by_name(
         ProtocolUnsupportedError,
     )
 
-    assert 1 <= len(ACCEPTED_RELEASE_PROTOCOLS) <= 2
-    assert 1 <= len(ACCEPTED_RUNTIME_PROTOCOLS) <= 2
-    for runtime_protocol in ACCEPTED_RUNTIME_PROTOCOLS:
-        for release_protocol in ACCEPTED_RELEASE_PROTOCOLS:
-            directory = tmp_path / f"{runtime_protocol}-{release_protocol}"
-            metadata, trust, host = artifacts(
-                directory,
-                runtime_protocol=runtime_protocol,
-                release_protocol=release_protocol,
-            )
-            assert verify_runtime(metadata, trust, host, now=int(time.time()))
+    assert ACCEPTED_RELEASE_PROTOCOLS == (1, 2, 3)
+    assert ACCEPTED_RUNTIME_PROTOCOLS == (2, 3, 4, 5)
+    metadata, trust, host = artifacts(tmp_path / "legacy")
+    assert verify_runtime(metadata, trust, host, now=int(time.time()))
     beyond = tmp_path / "beyond"
     metadata, trust, host = artifacts(
         beyond, runtime_protocol=max(ACCEPTED_RUNTIME_PROTOCOLS) + 1
@@ -528,3 +908,92 @@ def test_a_protocol_refusal_is_named_only_after_the_signature_verifies(
     document["signature"] = "0" * len(str(document["signature"]))
     with pytest.raises(ValueError, match="runtime signature refused"):
         verify_runtime(json.dumps(document).encode(), trust, host, now=int(time.time()))
+
+
+def test_v3_admits_independent_multilevel_application_and_launcher_graphs(
+    tmp_path: Path,
+) -> None:
+    """Normal transitive packages must be admitted, while a signed orphan is not."""
+    key = Ed25519PrivateKey.generate()
+    metadata, trust, host = artifacts(
+        tmp_path,
+        dependency="app-middle>=1",
+        owner_entrypoint=False,
+        signing_key=key,
+        runtime_protocol=3,
+        application_roots=("example-dep",),
+    )
+    objects = TypeAdapter(dict[str, JsonValue])
+    document = objects.validate_json(metadata)
+    runtime = objects.validate_python(document["runtime"], strict=True)
+    release = objects.validate_python(runtime["release"], strict=True)
+    wheels = TypeAdapter(list[JsonValue]).validate_python(
+        runtime["wheels"], strict=True
+    )
+    inventory: dict[str, JsonValue] = {"example-dep": "1.0"}
+
+    def add_wheel(
+        name: str, dependency: str | None = None, *, owner: bool = False
+    ) -> None:
+        module = name.replace("-", "_")
+        prefix = f"{module}-1.0.dist-info/"
+        files = {
+            f"{module}/__init__.py": "def main():\n    pass\n",
+            prefix + "METADATA": (
+                f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n"
+                + (f"Requires-Dist: {dependency}\n" if dependency else "")
+            ),
+            prefix + "WHEEL": (
+                "Wheel-Version: 1.0\nGenerator: test\n"
+                "Root-Is-Purelib: true\nTag: py3-none-any\n"
+            ),
+        }
+        if owner:
+            files[prefix + "entry_points.txt"] = (
+                f"[skulk.capability_runtime]\nowner = {module}:main\n"
+                f"manage = {module}:main\n"
+            )
+        files[prefix + "RECORD"] = (
+            "".join(f"{path},,\n" for path in files) + prefix + "RECORD,,\n"
+        )
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            for path, content in files.items():
+                archive.writestr(path, content)
+        raw = buffer.getvalue()
+        filename = f"{module}-1.0-py3-none-any.whl"
+        write_private(tmp_path / filename, raw)
+        wheels.append(
+            {
+                "filename": filename,
+                "sha256": hashlib.sha256(raw).hexdigest(),
+                "size": len(raw),
+            }
+        )
+        inventory[name] = "1.0"
+
+    def signed_graph() -> bytes:
+        release["dependency_lock_sha256"] = hashlib.sha256(
+            canonical_json(dict(sorted(inventory.items())))
+        ).hexdigest()
+        runtime["release"] = release
+        runtime["wheels"] = wheels
+        return json.dumps(
+            {
+                "runtime": runtime,
+                "signature": key.sign(canonical_json(runtime)).hex(),
+            }
+        ).encode()
+
+    add_wheel("app-middle", "app-leaf>=1")
+    add_wheel("app-leaf")
+    add_wheel("runtime-owner", "owner-leaf>=1", owner=True)
+    add_wheel("owner-leaf")
+    verified = verify_runtime(signed_graph(), trust, host, now=int(time.time()))
+    assert len(verified_artifacts(verified, tmp_path)) == 6
+    # Signing the orphan and updating the lock digest is insufficient: it must
+    # still be reachable from the application or owner dependency graph.
+    add_wheel("unreachable-extra")
+    orphaned = verify_runtime(signed_graph(), trust, host, now=int(time.time()))
+    with pytest.raises(ValueError, match="undeclared dependency"):
+        verified_artifacts(orphaned, tmp_path)

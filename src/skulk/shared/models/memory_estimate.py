@@ -19,12 +19,14 @@ from collections.abc import Mapping
 from collections.abc import Set as AbstractSet
 from typing import Final
 
+from skulk.shared.backends import package_engine_of
 from skulk.shared.models.engine_memory_settings import EngineMemorySettings
 from skulk.shared.models.llama_server_settings import (
     LLAMA_SERVER_DEFAULT_DRAFT_DEPTH,
     LlamaServerSettings,
 )
 from skulk.shared.models.model_cards import ModelCard, MusicModelFamily
+from skulk.shared.models.separation_runtime import estimate_demucs_peak
 from skulk.shared.models.video_memory import staged_video_weights
 from skulk.shared.types.common import NodeId
 from skulk.shared.types.memory import Memory
@@ -397,6 +399,25 @@ def estimate_vllm_mtp_workspace(
     return _VLLM_MTP_REFERENCE_WORKSPACE * scale
 
 
+def declared_package_overhead(
+    memory_settings: EngineMemorySettings | None,
+) -> Memory | None:
+    """Runtime memory an engine package declares beyond weights, or ``None``.
+
+    A package's signed manifest states what its engine needs on top of a
+    model's weight bytes. That figure replaces core's weight multiplier, which
+    was tuned for the built-in engines, and is never read as less than the
+    ordinary overhead floor. ``None`` means the settings name no package, so
+    the caller keeps the built-in engine formula.
+    """
+    if memory_settings is None or memory_settings.package_overhead_bytes is None:
+        return None
+    return max(
+        Memory.from_bytes(memory_settings.package_overhead_bytes),
+        MEMORY_OVERHEAD_FLOOR,
+    )
+
+
 def estimate_weight_runtime_bytes(
     model_card: ModelCard,
     shard_fraction: float,
@@ -407,10 +428,15 @@ def estimate_weight_runtime_bytes(
     """Return shard weights and engine workspace, excluding attention cache.
 
     The vLLM floor covers cold compilation even for small models. Both context
-    sizing and the master/worker footprint use this same reservation.
+    sizing and the master/worker footprint use this same reservation. An
+    engine package's declared overhead replaces the weight multiplier.
     """
     if shard_fraction <= 0.0:
         return Memory()
+    if model_card.separation is not None:
+        if shard_fraction != 1.0:
+            raise ValueError("native source separation requires one complete model shard")
+        return estimate_demucs_peak(model_card, backend=resolved_backend)
     # Native video streams stages rather than retaining the complete selected pack.
     # Every admission caller must charge the same staged resident weights.
     staged_weights = (
@@ -423,6 +449,9 @@ def estimate_weight_runtime_bytes(
         if staged_weights is not None
         else engine_parameter_bytes(model_card, resolved_backend=resolved_backend)
     ) * shard_fraction
+    package_overhead = declared_package_overhead(memory_settings)
+    if package_overhead is not None:
+        return weights + package_overhead
     footprint = (
         weights * memory_overhead_factor(model_card, resolved_backend=resolved_backend)
         + MEMORY_OVERHEAD_FLOOR
@@ -461,6 +490,13 @@ def estimate_shard_footprint(
     """
     if shard_fraction <= 0.0:
         return Memory()
+    if model_card.separation is not None:
+        # A separator has no autoregressive context/KV cache. Every admission
+        # caller uses the same actual native forward/input/result policy.
+        return estimate_weight_runtime_bytes(
+            model_card, shard_fraction, resolved_backend=resolved_backend,
+            memory_settings=memory_settings,
+        )
     full_kv = Memory.from_bytes(
         per_token_kv_bytes(
             model_card,
@@ -563,7 +599,12 @@ def shard_preallocates_kv_upfront(shard: ShardMetadata) -> bool:
     """
     resolved = shard.resolved_backend
     if resolved is not None:
-        return resolved.startswith(_UPFRONT_WINDOW_ENGINE_PREFIXES)
+        # An engine package is launched with its context window stated
+        # outright and commits it at load, like the served engines.
+        return (
+            resolved.startswith(_UPFRONT_WINDOW_ENGINE_PREFIXES)
+            or package_engine_of(resolved) is not None
+        )
     card = shard.model_card
     if card.gguf_file:
         return True
@@ -626,6 +667,10 @@ def backend_offloads_to_vram(resolved_backend: str | None) -> bool:
         # Every Metal lane (audio.cpp, the llama-server embedding lane) uses
         # Apple unified memory, which placement admits against system RAM.
         return False
+    if package_engine_of(resolved_backend) is not None:
+        # An engine package's lane names its memory pool: a GPU lane loads
+        # into VRAM, a CPU lane or a bare engine name into system RAM.
+        return resolved_backend.endswith(("-cuda", "-rocm", "-vulkan"))
     return resolved_backend.startswith(
         ("llama_cpp-", "llama_server-", "vllm-", "comfy-", "audio_cpp-")
     ) and not resolved_backend.endswith("-cpu")
@@ -789,6 +834,11 @@ def memory_estimate_notes(
     memory_settings: EngineMemorySettings | None,
 ) -> tuple[str, ...]:
     """Explain effective cache accounting and conservative unknown-layout fallback."""
+    if model_card.separation is not None:
+        return (
+            "Native separation reserves the implemented FP32, two-thread, 7.8-second trained forward window and bounded 120-second source/four-result buffers; no text KV cache is allocated.",
+            "The conservative 3 GiB CPU/MPS reference is a runtime/workload reservation, not universal model memory or hardware qualification. Live capacity and native allocation guards remain required.",
+        )
     if model_card.image is not None:
         return (
             "Native image auto-fit may stream parameters from RAM; effective runtime weight precision and margin are budgeted in system memory while the native engine fits GPU buffers.",

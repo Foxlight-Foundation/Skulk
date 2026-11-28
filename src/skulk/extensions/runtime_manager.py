@@ -5,10 +5,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
-import os
 import shutil
-import signal
-import stat
 import sys
 import time
 from collections.abc import Callable
@@ -33,11 +30,18 @@ from skulk.extensions.managed_limits import (
     MAX_MANAGED_DISCOVERY_BYTES,
     MAX_RUNTIME_METADATA_BYTES,
 )
+from skulk.extensions.native_contracts import NativeDescriptor, NativeManifest
+from skulk.extensions.native_inference_contracts import (
+    InferenceDescriptor,
+    InferenceManifest,
+)
 from skulk.extensions.runtime_artifacts import (
     ProtocolUnsupportedError,
     QualifiedHost,
     RuntimeTrust,
+    canonical_json,
     canonical_platform,
+    is_native_runtime,
     measure_host,
 )
 from skulk.extensions.runtime_attachment import (
@@ -79,11 +83,28 @@ from skulk.extensions.runtime_files import (
     is_desktop_metadata,
     private_directory,
     read_private,
+    remove_private,
     write_private,
 )
 from skulk.extensions.runtime_install import finish_runtime_work
+from skulk.extensions.runtime_integrity import (
+    RuntimePathTooLongError,
+    owned_generation,
+    path_refusal_payload,
+)
 from skulk.extensions.runtime_service import RuntimeServiceStatus
+from skulk.extensions.service_bootstrap import started_from
 from skulk.extensions.service_snapshot import ServiceSnapshot, activate_staged_runtime
+from skulk.utils.local_transport import (
+    LocalServer,
+    connect,
+    discard,
+    endpoint_directory,
+    endpoint_is_private,
+    serve,
+)
+from skulk.utils.runtime_files import has_root_authority, sync_directory
+from skulk.utils.stop_signals import stop_on_signal
 
 PluginIdentifier = Annotated[
     str, Field(pattern=r"^managed\.[a-z0-9][a-z0-9._-]{0,80}$")
@@ -180,12 +201,37 @@ def installed_release(staged: Path) -> InstalledRelease | None:
     manifest = release.get("manifest") if isinstance(release, dict) else None
     if not isinstance(release, dict) or not isinstance(manifest, dict):
         return None
+    runtime_protocol = runtime.get("protocol") if isinstance(runtime, dict) else None
+    native = isinstance(runtime, dict) and is_native_runtime(runtime)
+    if native:
+        try:
+            manifest = (
+                InferenceManifest.model_validate_json(canonical_json(manifest))
+                if runtime_protocol == 5
+                else NativeManifest.model_validate_json(canonical_json(manifest))
+            ).value()
+        except ValueError:
+            return None
     title = manifest.get("title")
     registration = None
     try:
-        descriptors = TypeAdapter(tuple[CapabilityDescriptor, ...]).validate_json(
-            json.dumps(manifest.get("descriptors"))
-        )
+        if native:
+            contracts = _OBJECT.validate_python(manifest["contracts"], strict=True)
+            descriptors = (
+                TypeAdapter(tuple[InferenceDescriptor, ...]).validate_json(
+                    json.dumps(contracts["descriptors"])
+                )
+                if runtime_protocol == 5
+                else TypeAdapter(tuple[NativeDescriptor, ...]).validate_json(
+                    json.dumps(contracts["descriptors"])
+                )
+            )
+            configuration = contracts.get("configuration_schema")
+        else:
+            descriptors = TypeAdapter(tuple[CapabilityDescriptor, ...]).validate_json(
+                json.dumps(manifest.get("descriptors"))
+            )
+            configuration = manifest.get("configuration_schema")
         credential_inputs = TypeAdapter(list[dict[str, JsonValue]]).validate_json(
             json.dumps(manifest.get("credential_inputs") or [])
         )
@@ -205,8 +251,7 @@ def installed_release(staged: Path) -> InstalledRelease | None:
                     "skulk_requires": manifest.get("skulk_requires"),
                     "python_requires": release.get("python_requires"),
                     "platforms": release.get("platforms"),
-                    "configuration_required": manifest.get("configuration_schema")
-                    is not None,
+                    "configuration_required": configuration is not None,
                     "required_credential_ids": [
                         value.get("credential_id")
                         for value in credential_inputs
@@ -266,7 +311,8 @@ class InstalledContractRequest(_Request):
         min_length=1, max_length=256, description="Exact declared id@version."
     )
     revision: str = Field(
-        pattern=r"^[a-f0-9]{16}$", description="Observed exact descriptor digest."
+        pattern=r"^(?:[a-f0-9]{16}|[a-f0-9]{64})$",
+        description="Observed exact legacy or full native descriptor digest.",
     )
 
 
@@ -614,6 +660,56 @@ def _listing_matches(
     runtime = _OBJECT.validate_python(signed["runtime"])
     release = _OBJECT.validate_python(runtime["release"])
     manifest = _OBJECT.validate_python(release["manifest"])
+    if runtime.get("protocol") == 5:
+        declaration = InferenceManifest.model_validate_json(canonical_json(manifest))
+        binding = listing.native
+        if (
+            binding is None
+            or release.get("protocol") != binding.release_protocol
+            or declaration.digest != binding.manifest_revision
+            or _OBJECT.validate_python(runtime["kernel"], strict=True)
+            != _OBJECT.validate_json(binding.kernel.model_dump_json())
+            or tuple(sorted({d.processing_domain for d in declaration.descriptors}))
+            != binding.processing_domains
+            or tuple(f"{d.id}@{d.version}" for d in declaration.descriptors)
+            != listing.descriptors
+        ):
+            return False
+        value = declaration.value()
+        surfaces = value.get("surfaces")
+        steward = value.get("steward")
+        if (
+            value.get("title") != listing.title
+            or not isinstance(surfaces, list)
+            or tuple(
+                _OBJECT.validate_python(surface, strict=True).get("title")
+                for surface in surfaces
+            )
+            != listing.surfaces
+            or (value.get("operations") is not None) != listing.operations
+            or not isinstance(steward, list)
+            or tuple(
+                sorted(
+                    {
+                        str(_OBJECT.validate_python(exposure, strict=True)["risk"])
+                        for exposure in steward
+                    }
+                )
+            )
+            != listing.steward_risks
+        ):
+            return False
+    elif listing.native is not None:
+        return False
+    if is_native_runtime(runtime):
+        # This metadata was authenticated during review. Read its exact native
+        # manifest for consent comparison instead of treating the byte wrapper
+        # as the legacy declaration.
+        manifest = (
+            InferenceManifest.model_validate_json(canonical_json(manifest))
+            if runtime.get("protocol") == 5
+            else NativeManifest.model_validate_json(canonical_json(manifest))
+        ).value()
     platforms = TypeAdapter(list[str]).validate_python(release["platforms"])
     return (
         review.runtime_digest == listing.release_digest
@@ -704,7 +800,7 @@ MANAGER_REQUEST: TypeAdapter[ManagerRequest] = TypeAdapter(ManagerRequest)
 def manager_socket(root: Path) -> Path:
     """Derive a protected short Unix socket address from the local service root."""
     digest = hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:24]
-    directory = Path("/tmp") / f"skulk-manager-{os.getuid()}-{digest}"
+    directory = endpoint_directory("manager", digest)
     private_directory(directory)
     return directory / "manager.sock"
 
@@ -717,13 +813,18 @@ class RuntimeManager:
         self, root: Path, request_stop: Callable[[], None] | None = None
     ) -> None:
         """Read only the fixed local host binding and prepare owner-only storage."""
-        if os.geteuid() == 0:
+        if has_root_authority():
             raise ValueError("plugin manager must run without root")
         private_directory(root)
         self.root = root.resolve()
         self.settings = HostSettings.model_validate_json(
             read_private(self.root / "host.json")
         )
+        # Which service copy this process was started from, asked once, now.
+        # A reload selects a successor and this manager goes on answering for
+        # a moment; what it reports must stay the copy it runs, not the one
+        # it selected.
+        self.runtime_identity = started_from(self.root)
         # The address the installations last received, kept in its own file
         # so a manager built before it still reads host.json after a downgrade.
         self.serve_host = read_serve_host(self.root / "serve.json")
@@ -754,7 +855,7 @@ class RuntimeManager:
         # display identity is read once per digest; failures are not cached
         # because a staging in progress completes later.
         self.release_identities: dict[str, InstalledRelease] = {}
-        self.server: asyncio.Server | None = None
+        self.server: LocalServer | None = None
         self.lock: RuntimeLock | None = None
         # Set by the serving loop: a reload activates the successor, then asks
         # the loop to stop so the OS service restarts on it.
@@ -781,11 +882,7 @@ class RuntimeManager:
             raise ValueError("manager lifetime already used")
         self.lock = RuntimeLock(self.root, "manager.lock")
         try:
-            self.path.unlink(missing_ok=True)
-            self.server = await asyncio.start_unix_server(
-                self.accept, path=self.path, limit=16385
-            )
-            self.path.chmod(0o600)
+            self.server = await serve(self.path, self.accept, limit=16385)
             self.boot = asyncio.create_task(self._restore())
         except BaseException:
             await self.close()
@@ -1012,6 +1109,13 @@ class RuntimeManager:
                 async with asyncio.timeout(1):
                     writer.write(catalog_refusal_payload(refused))
                     await writer.drain()
+        except RuntimePathTooLongError as refused:
+            # Also named: a code and how many characters too long, never the
+            # path. Nothing was journaled or downloaded.
+            with contextlib.suppress(OSError, TimeoutError):
+                async with asyncio.timeout(1):
+                    writer.write(path_refusal_payload(refused))
+                    await writer.drain()
         except (OSError, ValueError, TimeoutError):
             with contextlib.suppress(OSError, TimeoutError):
                 async with asyncio.timeout(1):
@@ -1101,7 +1205,12 @@ class RuntimeManager:
         cached = self.release_identities.get(digest)
         if cached is not None:
             return cached
-        identity = installed_release(root / "generations" / digest / "staged.json")
+        try:
+            generation = owned_generation(root, digest)
+        except ValueError:
+            # Another runtime's folder says nothing about this one.
+            return None
+        identity = installed_release(generation / "staged.json")
         if identity is not None:
             if len(self.release_identities) >= 64:
                 # Bounded: installations are capped at 16, so this only drops
@@ -1127,6 +1236,13 @@ class RuntimeManager:
             }
             if self.store_trust_retry:
                 inventory["store_trust_retry"] = True
+            if self.runtime_identity is not None:
+                # Present only when known, so a caller can tell the manager
+                # it is waiting for from another one that merely answers.
+                inventory["runtime"] = {
+                    "generation": self.runtime_identity[0],
+                    "manifest_sha256": self.runtime_identity[1],
+                }
             # Registration is optional display data. Never let its schema or
             # text growth break the existing bounded management inventory.
             rows = inventory["installations"]
@@ -1256,9 +1372,7 @@ class RuntimeManager:
                 raise ValueError("no selected installed contract")
             document = _OBJECT.validate_json(
                 read_private(
-                    controller.root
-                    / "generations"
-                    / selection.runtime_digest
+                    owned_generation(controller.root, selection.runtime_digest)
                     / "staged.json",
                     _STAGED_METADATA_BYTES,
                 )
@@ -1268,9 +1382,26 @@ class RuntimeManager:
             manifest = release.get("manifest") if isinstance(release, dict) else None
             if not isinstance(manifest, dict):
                 raise ValueError("installed contract metadata unavailable")
-            descriptors = TypeAdapter(tuple[CapabilityDescriptor, ...]).validate_json(
-                json.dumps(manifest.get("descriptors"))
-            )
+            if isinstance(runtime, dict) and is_native_runtime(runtime):
+                manifest = (
+                    InferenceManifest.model_validate_json(canonical_json(manifest))
+                    if runtime.get("protocol") == 5
+                    else NativeManifest.model_validate_json(canonical_json(manifest))
+                ).value()
+                contracts = _OBJECT.validate_python(manifest["contracts"], strict=True)
+                descriptors = (
+                    TypeAdapter(tuple[InferenceDescriptor, ...]).validate_json(
+                        json.dumps(contracts["descriptors"])
+                    )
+                    if runtime.get("protocol") == 5
+                    else TypeAdapter(tuple[NativeDescriptor, ...]).validate_json(
+                        json.dumps(contracts["descriptors"])
+                    )
+                )
+            else:
+                descriptors = TypeAdapter(
+                    tuple[CapabilityDescriptor, ...]
+                ).validate_json(json.dumps(manifest.get("descriptors")))
             matching = [
                 value
                 for value in descriptors
@@ -1371,12 +1502,13 @@ class RuntimeManager:
                 # The directory goes before the manager forgets the installation:
                 # a removal that fails on disk leaves a closed, still-listed
                 # installation that the same purge can be asked for again.
+                # A purged installation must not retain an old host role seed
+                # or consume the native directory's bounded binding inventory.
+                binding = self.root / "native-host-bindings" / (identifier + ".json")
+                if binding.parent.exists():
+                    remove_private(binding)
                 await asyncio.to_thread(shutil.rmtree, root)
-                descriptor = os.open(self.installations, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(descriptor)
-                finally:
-                    os.close(descriptor)
+                sync_directory(self.installations)
                 self.controllers.pop(identifier, None)
                 self.downloads.pop(identifier, None)
                 self.errors.pop(identifier, None)
@@ -1732,7 +1864,7 @@ class RuntimeManager:
                     if self.server is not None:
                         await self.server.wait_closed()
                     if self.lock is not None:
-                        self.path.unlink(missing_ok=True)
+                        discard(self.path)
                 finally:
                     # A failed socket unlink is diagnosable on the next start;
                     # it must not leak manager ownership after all children close.
@@ -1747,12 +1879,7 @@ class RuntimeManager:
 async def manager_request(root: Path, request: ManagerRequest) -> dict[str, JsonValue]:
     """Call a protected local manager without retrying any failed submission."""
     path = manager_socket(root)
-    info = path.lstat()
-    if (
-        not stat.S_ISSOCK(info.st_mode)
-        or info.st_uid != os.getuid()
-        or info.st_mode & 0o077
-    ):
+    if not endpoint_is_private(path):
         raise ValueError("manager socket is not protected")
     limit = (
         MAX_MANAGED_DISCOVERY_BYTES
@@ -1760,7 +1887,7 @@ async def manager_request(root: Path, request: ManagerRequest) -> dict[str, Json
         else 262144
     )
     async with asyncio.timeout(35):
-        reader, writer = await asyncio.open_unix_connection(path, limit=limit + 1)
+        reader, writer = await connect(path, limit=limit + 1)
         try:
             payload = request.model_dump(mode="json")
             if (
@@ -1784,16 +1911,12 @@ async def manager_request(root: Path, request: ManagerRequest) -> dict[str, Json
 async def _serve(root: Path) -> None:
     stopped = asyncio.Event()
     manager = RuntimeManager(root, request_stop=stopped.set)
-    loop = asyncio.get_running_loop()
-    for shutdown_signal in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(shutdown_signal, stopped.set)
-    try:
-        await manager.start()
-        await stopped.wait()
-    finally:
-        await finish_runtime_work(asyncio.create_task(manager.close()))
-        for shutdown_signal in (signal.SIGTERM, signal.SIGINT):
-            loop.remove_signal_handler(shutdown_signal)
+    with stop_on_signal(stopped):
+        try:
+            await manager.start()
+            await stopped.wait()
+        finally:
+            await finish_runtime_work(asyncio.create_task(manager.close()))
 
 
 def main() -> None:

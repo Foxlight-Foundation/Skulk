@@ -5,12 +5,12 @@ import contextlib
 import hashlib
 import json
 import os
-import stat
 import time
 from collections.abc import AsyncGenerator, AsyncIterator
 from itertools import islice
 from pathlib import Path
 from typing import Literal, Self, final
+from urllib.parse import urlsplit
 
 from loguru import logger
 from pydantic import (
@@ -64,6 +64,8 @@ from skulk.shared.types.capability_nodes import (
     CapabilityNodeSummary,
     CapabilityNodeSurface,
 )
+from skulk.utils.local_transport import connect, endpoint_directory, endpoint_is_private
+from skulk.utils.runtime_files import is_private_directory, open_private
 
 _OBJECT = TypeAdapter(dict[str, JsonValue])
 
@@ -88,18 +90,35 @@ def summaries_for(
 ) -> tuple[CapabilityNodeSummary, ...]:
     """Bounded, credential-free topology summaries for an owner's nodes.
 
-    Only link surfaces the owner reported ready with a URL are carried; an
-    unready surface has no endpoint to open, and proxied surfaces wait for
-    that contract. Each carried surface gets an open action.
+    Ready links and owner-isolated management proxy origins get open actions.
+    A proxy URL is an owner facade, never the child's private listener or a
+    path that gives capability scripts the Core dashboard's browser origin.
     """
     summaries: list[CapabilityNodeSummary] = []
     for node in nodes:
         surfaces: list[CapabilityNodeSurface] = []
         actions: list[CapabilityNodeAction] = []
         for surface in node.surfaces:
-            if surface.kind != "link" or not surface.ready or surface.url is None:
+            if (
+                surface.kind not in {"link", "proxied"}
+                or not surface.ready
+                or surface.url is None
+            ):
                 continue
             try:
+                if surface.kind == "proxied":
+                    endpoint = urlsplit(surface.url)
+                    if (
+                        endpoint.scheme != "http"
+                        or endpoint.hostname != "127.0.0.1"
+                        or endpoint.port is None
+                        or not 1024 <= endpoint.port <= 65535
+                        or endpoint.username is not None
+                        or endpoint.password is not None
+                        or endpoint.query
+                        or endpoint.fragment
+                    ):
+                        continue
                 carried = CapabilityNodeSurface(
                     surface_id=surface.surface_id,
                     title=surface.title,
@@ -186,14 +205,18 @@ class ManagedSurface(_WireModel):
     """One surface a managed node reports in its extended description.
 
     A surface is a user-facing endpoint the node serves (a page, or a link to
-    one). Only link surfaces reported ready with a URL reach the topology.
+    one). Ready links and qualified owner-local proxy origins reach topology.
     """
 
     surface_id: str = Field(description="Manifest-declared surface identifier.")
     title: str = Field(description="Operator-facing surface title.")
-    kind: str = Field(description="`link` opens the URL; other kinds are not shown.")
+    kind: str = Field(
+        description="`link` or `proxied` opens an answering URL in its separate browser origin."
+    )
     ready: bool = Field(description="Whether the node reports the surface answering.")
-    url: str | None = Field(default=None, description="Where a ready link opens.")
+    url: str | None = Field(
+        default=None, description="Ready public link or isolated owner facade URL."
+    )
 
 
 class ManagedNode(_WireModel):
@@ -284,25 +307,16 @@ class _Configuration(_WireModel):
 
 
 def _private_directory(path: Path) -> None:
-    info = path.lstat()
-    if (
-        not stat.S_ISDIR(info.st_mode)
-        or info.st_uid != os.getuid()
-        or info.st_mode & 0o077
-    ):
+    if not is_private_directory(path):
         raise ValueError("managed plugin directory is not protected")
 
 
 def _read_connection(path: Path) -> ManagedConnection:
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     try:
-        info = os.fstat(descriptor)
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.getuid()
-            or info.st_mode & 0o077
-        ):
-            raise ValueError("managed connection is not protected")
+        descriptor = open_private(path, os.O_RDONLY)
+    except ValueError:
+        raise ValueError("managed connection is not protected") from None
+    try:
         with os.fdopen(descriptor, "rb", closefd=False) as source:
             raw = source.read(8193)
         if len(raw) > 8192:
@@ -399,15 +413,10 @@ class ManagedOwner:
     def _socket_path(self, name: Literal["control.sock", "host.sock"]) -> Path:
         _private_directory(self.root)
         digest = hashlib.sha256(str(self.root.absolute()).encode()).hexdigest()[:24]
-        directory = Path("/tmp") / f"skulk-control-{os.getuid()}-{digest}"
+        directory = endpoint_directory("control", digest)
         _private_directory(directory)
         socket = directory / name
-        info = socket.lstat()
-        if (
-            not stat.S_ISSOCK(info.st_mode)
-            or info.st_uid != os.getuid()
-            or info.st_mode & 0o077
-        ):
+        if not endpoint_is_private(socket):
             raise ValueError("managed socket is not protected")
         return socket
 
@@ -424,7 +433,7 @@ class ManagedOwner:
             else 131072
         )
         async with asyncio.timeout(timeout):
-            reader, writer = await asyncio.open_unix_connection(socket, limit=limit + 1)
+            reader, writer = await connect(socket, limit=limit + 1)
             try:
                 writer.write(raw)
                 await writer.drain()
@@ -1025,7 +1034,7 @@ class ManagedOwner:
         writer: asyncio.StreamWriter | None = None
         async with asyncio.timeout(call.timeout_seconds):
             try:
-                reader, writer = await asyncio.open_unix_connection(
+                reader, writer = await connect(
                     self._socket_path("control.sock"), limit=65_540
                 )
                 writer.write(request)

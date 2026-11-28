@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::pin::Pin;
+use std::time::{Duration, Instant};
 
 pub(crate) use crate::swarm::transport::data_plane_trust;
 #[cfg(test)]
@@ -7,7 +9,8 @@ use crate::swarm::transport::tcp_transport;
 use crate::{alias, discovery};
 pub use behaviour::{Behaviour, BehaviourEvent};
 use futures_lite::{Stream, StreamExt};
-use libp2p::{PeerId, SwarmBuilder, gossipsub, identity, swarm::SwarmEvent};
+use libp2p::{PeerId, SwarmBuilder, identity, swarm::SwarmEvent};
+use libp2p_gossipsub as gossipsub;
 use tokio::sync::{mpsc, oneshot};
 
 /// The current version of the network: this prevents devices running different versions of the
@@ -28,6 +31,83 @@ const ELECTION_TOPIC: &str = "election_messages";
 const ELECTION_PROTOCOL_PREFIX: &str = "/skulk/election/meshsub";
 const TELEMETRY_TOPIC: &str = "telemetry";
 const TELEMETRY_PROTOCOL_PREFIX: &str = "/skulk/telemetry/meshsub";
+const TELEMETRY_NO_PEER_GRACE: Duration = Duration::from_secs(30);
+const TELEMETRY_NO_PEER_REPORT_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct TelemetryNoPeerReporter {
+    first_failure_at: Option<Instant>,
+    previous_report_at: Option<Instant>,
+    consecutive_failures: u64,
+}
+
+struct TelemetryNoPeerReport {
+    elapsed: Duration,
+    failures: u64,
+}
+
+impl TelemetryNoPeerReporter {
+    fn observe(
+        &mut self,
+        connected_no_peer_failure: bool,
+        observed_at: Instant,
+    ) -> Option<TelemetryNoPeerReport> {
+        // A standalone node normally has no remote subscribers. Only diagnose
+        // repeated failures while another authenticated connection is present.
+        if !connected_no_peer_failure {
+            *self = Self::default();
+            return None;
+        }
+        let first_failure_at = *self.first_failure_at.get_or_insert(observed_at);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let elapsed = observed_at.saturating_duration_since(first_failure_at);
+        if elapsed < TELEMETRY_NO_PEER_GRACE
+            || self.previous_report_at.is_some_and(|previous| {
+                observed_at.saturating_duration_since(previous)
+                    < TELEMETRY_NO_PEER_REPORT_INTERVAL
+            })
+        {
+            return None;
+        }
+        self.previous_report_at = Some(observed_at);
+        Some(TelemetryNoPeerReport {
+            elapsed,
+            failures: self.consecutive_failures,
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TelemetrySubscriberSnapshot {
+    known_peers: usize,
+    protocol_peers: BTreeMap<&'static str, usize>,
+    topic_subscribers: usize,
+    mesh_peers: usize,
+    locally_subscribed: bool,
+}
+
+fn telemetry_subscriber_snapshot(
+    behaviour: &gossipsub::Behaviour,
+    topic: &gossipsub::TopicHash,
+) -> TelemetrySubscriberSnapshot {
+    // Upstream exposes protocol values without re-exporting their enum. Its
+    // public static labels preserve every kind without parsing Debug output or
+    // depending on private variants. Counts never contain peer identities.
+    let mut protocol_peers = BTreeMap::new();
+    for (_, kind) in behaviour.peer_protocol() {
+        *protocol_peers.entry(kind.as_static_ref()).or_insert(0) += 1;
+    }
+    TelemetrySubscriberSnapshot {
+        known_peers: behaviour.all_peers().count(),
+        protocol_peers,
+        topic_subscribers: behaviour
+            .all_peers()
+            .filter(|(_, topics)| topics.iter().any(|subscribed| *subscribed == topic))
+            .count(),
+        mesh_peers: behaviour.mesh_peers(topic).count(),
+        locally_subscribed: behaviour.topics().any(|subscribed| subscribed == topic),
+    }
+}
 
 // Uses oneshot senders to emulate function calling apis while avoiding requiring unique ownership
 // of the Swarm.
@@ -80,12 +160,13 @@ impl Swarm {
             mut swarm,
             mut from_client,
         } = self;
+        let mut telemetry_no_peer_reporter = TelemetryNoPeerReporter::default();
         let stream = async_stream::stream! {
             loop {
                 tokio::select! {
                     msg = from_client.recv() => {
                         let Some(msg) = msg else { break };
-                        on_message(&mut swarm, msg);
+                        on_message(&mut swarm, msg, &mut telemetry_no_peer_reporter);
                     }
                     event = swarm.next() => {
                         let Some(event) = event else { break };
@@ -100,7 +181,11 @@ impl Swarm {
     }
 }
 
-fn on_message(swarm: &mut libp2p::Swarm<Behaviour>, message: ToSwarm) {
+fn on_message(
+    swarm: &mut libp2p::Swarm<Behaviour>,
+    message: ToSwarm,
+    telemetry_no_peer_reporter: &mut TelemetryNoPeerReporter,
+) {
     match message {
         ToSwarm::ListenAddresses { result_sender } => {
             // Query the running swarm: the requested port may have been zero.
@@ -181,10 +266,44 @@ fn on_message(swarm: &mut libp2p::Swarm<Behaviour>, message: ToSwarm) {
                 let legacy = swarm.behaviour_mut().gossipsub.publish(topic_id, data);
                 combine_election_publish_results(isolated, legacy)
             } else if topic == TELEMETRY_TOPIC {
-                swarm
+                let topic_hash = topic_id.hash();
+                let result = swarm
                     .behaviour_mut()
                     .telemetry_gossipsub
-                    .publish(topic_id, data)
+                    .publish(topic_id, data);
+                let connected_peers = swarm.connected_peers().count();
+                let connected_no_peer_failure = connected_peers > 0
+                    && matches!(
+                        &result,
+                        Err(gossipsub::PublishError::NoPeersSubscribedToTopic)
+                    );
+                if let Some(report) =
+                    telemetry_no_peer_reporter.observe(connected_no_peer_failure, Instant::now())
+                {
+                    let snapshot = telemetry_subscriber_snapshot(
+                        &swarm.behaviour().telemetry_gossipsub,
+                        &topic_hash,
+                    );
+                    // PyO3 logging suppresses raw gossipsub behaviour dumps.
+                    // Keep this separate target at warning level, with counts
+                    // only: operators need evidence without payloads/peer IDs.
+                    log::warn!(
+                        "Telemetry publication repeatedly had no subscribed peers: \
+                         elapsed_seconds={}, consecutive_failures={}, connected_peers={}, \
+                         telemetry_known_peers={}, telemetry_protocol_peers={:?}, \
+                         topic_subscribers={}, mesh_peers={}, \
+                         locally_subscribed={}; inspect the telemetry protocol/subscriptions",
+                        report.elapsed.as_secs(),
+                        report.failures,
+                        connected_peers,
+                        snapshot.known_peers,
+                        snapshot.protocol_peers,
+                        snapshot.topic_subscribers,
+                        snapshot.mesh_peers,
+                        snapshot.locally_subscribed,
+                    );
+                }
+                result
             } else {
                 swarm.behaviour_mut().gossipsub.publish(topic_id, data)
             };
@@ -292,8 +411,45 @@ pub fn create_swarm(
         .with_behaviour(|keypair| Behaviour::new(keypair, parsed_bootstrap_peers))?
         .build();
 
-    swarm.listen_on(format!("/ip4/0.0.0.0/tcp/{listen_port}").parse()?)?;
+    swarm
+        .listen_on(format!("/ip4/0.0.0.0/tcp/{listen_port}").parse()?)
+        .map_err(|error| listen_failure(listen_port, &error))?;
     Ok(Swarm { swarm, from_client })
+}
+
+/// How every [`listen_failure`] message begins. The Python side recognises
+/// a refused listener by it, so the two change together.
+const LISTEN_FAILURE_PREFIX: &str = "could not listen for peers on ";
+
+/// Say which port the swarm could not listen on, and why.
+///
+/// libp2p reports a port it could not take as `TransportError::Other`,
+/// which prints as nothing at all: the reason is the error's source. Passed
+/// on as it was, a node that found its peer port in use ended with an error
+/// that had no message. The reasons along the source chain are joined here,
+/// and the port is named.
+fn listen_failure(listen_port: u16, error: &(dyn std::error::Error + 'static)) -> alias::AnyError {
+    let mut reasons: Vec<String> = Vec::new();
+    let mut link = Some(error);
+    while let Some(current) = link {
+        let said = current.to_string();
+        // A wrapper commonly repeats its source's words; say them once.
+        if !said.is_empty() && reasons.last() != Some(&said) {
+            reasons.push(said);
+        }
+        link = current.source();
+    }
+    let port = if listen_port == 0 {
+        "a TCP port of the system's choosing".to_owned()
+    } else {
+        format!("TCP port {listen_port}")
+    };
+    let reason = if reasons.is_empty() {
+        "the network layer gave no reason".to_owned()
+    } else {
+        reasons.join(": ")
+    };
+    format!("{LISTEN_FAILURE_PREFIX}{port}: {reason}").into()
 }
 
 mod transport {
@@ -476,8 +632,182 @@ mod behaviour {
 
 #[cfg(test)]
 mod tests {
-    use super::{ELECTION_TOPIC, TELEMETRY_TOPIC, behaviour::Behaviour};
+    use super::{
+        ELECTION_TOPIC, LISTEN_FAILURE_PREFIX, TELEMETRY_TOPIC, TelemetryNoPeerReporter,
+        TelemetrySubscriberSnapshot, behaviour::Behaviour, create_swarm, listen_failure,
+        telemetry_subscriber_snapshot,
+    };
     use libp2p::{gossipsub, identity};
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn a_held_port_is_named_with_the_systems_reason() {
+        // Another program on the port: a plain listener on every interface.
+        let holder = std::net::TcpListener::bind("0.0.0.0:0").expect("a free port");
+        let port = holder.local_addr().expect("a bound listener").port();
+        let (_to_swarm, from_client) = tokio::sync::mpsc::channel(1);
+        let Err(error) = create_swarm(
+            identity::Keypair::generate_ed25519(),
+            from_client,
+            Vec::new(),
+            port,
+        ) else {
+            panic!("the swarm listened on a port another listener holds");
+        };
+        let message = error.to_string();
+        let named = format!("{LISTEN_FAILURE_PREFIX}TCP port {port}: ");
+        let reason = message
+            .strip_prefix(named.as_str())
+            .expect("the port is named first");
+        // The operating system's own error, in whatever words it uses. Which
+        // error is the platform's business: Windows refuses libp2p's bind
+        // with 10013 where it refuses a plain bind with 10048.
+        assert!(reason.contains("(os error "), "{message}");
+        drop(holder);
+    }
+
+    #[test]
+    fn a_failure_that_says_nothing_still_names_the_port() {
+        #[derive(Debug)]
+        struct Silent;
+        impl std::fmt::Display for Silent {
+            fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                Ok(())
+            }
+        }
+        impl std::error::Error for Silent {}
+
+        assert_eq!(
+            listen_failure(52416, &Silent).to_string(),
+            "could not listen for peers on TCP port 52416: the network layer gave no reason"
+        );
+        assert_eq!(
+            listen_failure(0, &Silent).to_string(),
+            "could not listen for peers on a TCP port of the system's choosing: \
+             the network layer gave no reason"
+        );
+    }
+
+    #[test]
+    fn connected_no_peer_warning_waits_for_startup_grace() {
+        let mut reporter = TelemetryNoPeerReporter::default();
+        let start = Instant::now();
+        assert!(reporter.observe(true, start).is_none());
+        assert!(
+            reporter
+                .observe(true, start + Duration::from_secs(29))
+                .is_none()
+        );
+        let report = reporter
+            .observe(true, start + Duration::from_secs(30))
+            .expect("persistent connected failure is diagnostic");
+        assert_eq!(report.elapsed, Duration::from_secs(30));
+        assert_eq!(report.failures, 3);
+    }
+
+    #[test]
+    fn sustained_no_peer_warnings_are_rate_limited() {
+        let mut reporter = TelemetryNoPeerReporter::default();
+        let start = Instant::now();
+        assert!(reporter.observe(true, start).is_none());
+        assert!(
+            reporter
+                .observe(true, start + Duration::from_secs(30))
+                .is_some()
+        );
+        for seconds in [31, 60, 89] {
+            assert!(
+                reporter
+                    .observe(true, start + Duration::from_secs(seconds))
+                    .is_none()
+            );
+        }
+        assert!(
+            reporter
+                .observe(true, start + Duration::from_secs(90))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn success_or_loss_of_connections_resets_the_warning_interval() {
+        let mut reporter = TelemetryNoPeerReporter::default();
+        let start = Instant::now();
+        assert!(reporter.observe(true, start).is_none());
+        assert!(
+            reporter
+                .observe(true, start + Duration::from_secs(30))
+                .is_some()
+        );
+        assert!(
+            reporter
+                .observe(false, start + Duration::from_secs(31))
+                .is_none()
+        );
+        assert!(
+            reporter
+                .observe(true, start + Duration::from_secs(120))
+                .is_none()
+        );
+        let report = reporter
+            .observe(true, start + Duration::from_secs(150))
+            .expect("new failure interval must earn its own grace");
+        assert_eq!(report.elapsed, Duration::from_secs(30));
+        assert_eq!(report.failures, 2);
+    }
+
+    #[test]
+    fn standalone_node_does_not_accumulate_a_remote_subscriber_warning() {
+        let mut reporter = TelemetryNoPeerReporter::default();
+        let start = Instant::now();
+        for seconds in [0, 30, 90, 180] {
+            assert!(
+                reporter
+                    .observe(false, start + Duration::from_secs(seconds))
+                    .is_none()
+            );
+        }
+        assert!(reporter.first_failure_at.is_none());
+        assert_eq!(reporter.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn subscriber_snapshot_uses_the_actual_isolated_topic_state() {
+        let keypair = identity::Keypair::generate_ed25519();
+        let mut behaviour = Behaviour::new(&keypair, Vec::new()).expect("valid behaviour");
+        let topic = gossipsub::IdentTopic::new(TELEMETRY_TOPIC);
+        let hash = topic.hash();
+        let expected = TelemetrySubscriberSnapshot {
+            known_peers: 0,
+            protocol_peers: Default::default(),
+            topic_subscribers: 0,
+            mesh_peers: 0,
+            locally_subscribed: false,
+        };
+        assert_eq!(
+            telemetry_subscriber_snapshot(&behaviour.telemetry_gossipsub, &hash),
+            expected
+        );
+        behaviour
+            .gossipsub
+            .subscribe(&topic)
+            .expect("separate control behaviour");
+        assert_eq!(
+            telemetry_subscriber_snapshot(&behaviour.telemetry_gossipsub, &hash),
+            expected
+        );
+        behaviour
+            .telemetry_gossipsub
+            .subscribe(&topic)
+            .expect("isolated telemetry subscription");
+        assert_eq!(
+            telemetry_subscriber_snapshot(&behaviour.telemetry_gossipsub, &hash),
+            TelemetrySubscriberSnapshot {
+                locally_subscribed: true,
+                ..expected
+            }
+        );
+    }
 
     #[test]
     fn election_topic_can_subscribe_on_both_gossipsub_behaviours() {

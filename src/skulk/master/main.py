@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Literal, cast, final
+from typing import Final, Literal, cast, final
 from uuid import UUID
 
 import anyio
@@ -24,8 +24,10 @@ from skulk.master.placement import (
     get_transition_events,
     place_instance,
     replacement_command_for_download_failed_instance,
+    replacement_command_for_engine_refused_instance,
     replacement_command_for_refused_instance,
     require_instance_model_card_identity,
+    without_engine_builds,
 )
 from skulk.master.placement_utils import (
     carve_first_gpu_node_ids,
@@ -41,6 +43,7 @@ from skulk.master.steward_staleness import (
     placement_card_staleness,
     steward_proposal_staleness,
 )
+from skulk.provisioning.ace_step_inventory import ACE_STEP_PACKAGES
 from skulk.recovery.fetch import RestartRecordFetcher, fetch_peer_record
 from skulk.recovery.record import (
     ClusterIntentRecord,
@@ -58,6 +61,7 @@ from skulk.recovery.restore import (
     unrestored_intents,
 )
 from skulk.shared.apply import apply
+from skulk.shared.backends import package_engine_of
 from skulk.shared.constants import SKULK_EVENT_LOG_DIR, SKULK_TRACING_ENABLED
 from skulk.shared.log_summaries import summarize_command_for_log
 from skulk.shared.models.capabilities import resolve_model_capability_profile
@@ -80,8 +84,10 @@ from skulk.shared.models.model_cards import (
 from skulk.shared.models.video_support import video_request_supported
 from skulk.shared.types.commands import (
     AddCustomModelCard,
+    AudioSeparation,
     AudioTranscription,
     CancelDownload,
+    ChangeEnginePackage,
     CreateInstance,
     DecideStewardAction,
     DeleteCustomModelCard,
@@ -92,14 +98,18 @@ from skulk.shared.types.commands import (
     ForwarderDownloadCommand,
     ImageEdits,
     ImageGeneration,
+    MusicEditing,
     MusicGeneration,
     PlaceInstance,
+    PrepareAceStep,
     PrepareAudioCpp,
+    PrepareDemucs,
     ProposeStewardAction,
     RealtimeAudioTranscription,
     RefuseInstancePlacement,
     RequestEventLog,
     SendInputChunk,
+    SetModelEngineOrder,
     SetModelTrustApproval,
     SetTracingEnabled,
     SpeechSynthesis,
@@ -112,11 +122,18 @@ from skulk.shared.types.commands import (
     VideoGeneration,
 )
 from skulk.shared.types.common import CommandId, NodeId, SessionId, SystemId
+from skulk.shared.types.engine_orders import MAX_MODEL_ENGINE_ORDERS
 from skulk.shared.types.events import (
+    AceStepPreparationCompleted,
+    AceStepPreparationRequested,
     AudioCppPreparationCompleted,
     AudioCppPreparationRequested,
     CustomModelCardAdded,
     CustomModelCardDeleted,
+    DemucsPreparationCompleted,
+    DemucsPreparationRequested,
+    EnginePackageChangeCompleted,
+    EnginePackageChangeRequested,
     Event,
     GlobalForwarderEvent,
     IndexedEvent,
@@ -124,6 +141,7 @@ from skulk.shared.types.events import (
     InstanceDeleted,
     InstanceFailureRecorded,
     LocalForwarderEvent,
+    ModelEngineOrderChanged,
     ModelTrustApprovalChanged,
     NodeDownloadProgress,
     NodeGatheredInfo,
@@ -142,6 +160,7 @@ from skulk.shared.types.events import (
     is_persistable_control_event,
 )
 from skulk.shared.types.memory import Memory
+from skulk.shared.types.music_edits import MusicEditingTaskParams
 from skulk.shared.types.profiling import MemoryUsage, NodeResources
 from skulk.shared.types.state import State
 from skulk.shared.types.state_sync import (
@@ -159,6 +178,9 @@ from skulk.shared.types.steward_actions import (
     steward_action_proposal_is_prunable,
 )
 from skulk.shared.types.tasks import (
+    AudioSeparation as AudioSeparationTask,
+)
+from skulk.shared.types.tasks import (
     AudioTranscription as AudioTranscriptionTask,
 )
 from skulk.shared.types.tasks import (
@@ -166,6 +188,9 @@ from skulk.shared.types.tasks import (
 )
 from skulk.shared.types.tasks import (
     ImageGeneration as ImageGenerationTask,
+)
+from skulk.shared.types.tasks import (
+    MusicEditing as MusicEditingTask,
 )
 from skulk.shared.types.tasks import (
     MusicGeneration as MusicGenerationTask,
@@ -349,11 +374,16 @@ _COMMAND_TASK_TYPES = (
     AudioTranscriptionTask,
     RealtimeAudioTranscriptionTask,
     MusicGenerationTask,
+    MusicEditingTask,
+    AudioSeparationTask,
 )
 
 
 NODE_HEARTBEAT_GAP_WARNING = timedelta(seconds=10)
 _INSTANCE_FAILURE_MESSAGE_LIMIT = 2048
+# How long a worker may take to start an ordered engine package change. A
+# request replayed after this changes nothing.
+_ENGINE_PACKAGE_CHANGE_SECONDS = 120.0
 
 
 def _node_unavailable_failure_message(node_id: NodeId, reason: str) -> str:
@@ -364,6 +394,49 @@ def _node_unavailable_failure_message(node_id: NodeId, reason: str) -> str:
         0, _INSTANCE_FAILURE_MESSAGE_LIMIT - len(prefix) - len(suffix)
     )
     return f"{prefix}{str(node_id)[:available_node_characters]}{suffix}"
+
+
+ENGINE_REFUSAL_LINEAGE_LIMIT: Final = 256
+"""Most engine-refusal repair lineages the master keeps. The oldest leaves
+first; a lineage lost this way can only cost one more refused load."""
+
+
+def engine_package_builds_of(instance: Instance) -> frozenset[str]:
+    """The engine package builds an instance's shards were placed on."""
+    return frozenset(
+        shard.resolved_engine_build
+        for shard in instance.shard_assignments.runner_to_shard.values()
+        if shard.resolved_engine_build is not None
+        and shard.resolved_backend is not None
+        and package_engine_of(shard.resolved_backend) is not None
+    )
+
+
+def engine_refusal_failure_message(
+    model_id: ModelId, code: str, unplaced_because: str | None
+) -> str:
+    """The operator record for a placement an engine package refused to load.
+
+    Args:
+        model_id: The model that was refused.
+        code: The engine's typed refusal code. Its own explanation may name
+            local paths, so it stays in the refusing node's log.
+        unplaced_because: Why no other engine took the model, or ``None``
+            when the model was placed again.
+
+    Returns:
+        A bounded message that says what Skulk did next.
+    """
+    if unplaced_because is None:
+        return (
+            f"An add-on engine refused to load {model_id} ({code}), so Skulk "
+            "placed it again on the next engine that can run it. The engine's "
+            "own reason is in the node's log."
+        )[:2048]
+    return (
+        f"An add-on engine refused to load {model_id} ({code}) and no other "
+        f"engine could take it: {unplaced_because}"
+    )[:2048]
 
 
 def instance_failure_event(
@@ -848,6 +921,7 @@ def retire_download_failure_lineages(
         present.add(instance_id)
     return kept, present
 
+
 def text_generation_instances(state: State, model_id: ModelId) -> list[InstanceId]:
     """Rank viable text placements by readiness, ordinary role and active load.
 
@@ -945,7 +1019,7 @@ def video_generation_instances(
     return [identifier for _, _, _, identifier in sorted(ranked)]
 
 
-def music_generation_instances(state: State, model_id: ModelId) -> list[InstanceId]:
+def music_generation_instances(state: State, model_id: ModelId, pending_events: Sequence[Event] = (), *, node_resources: Mapping[NodeId, NodeResources] | None = None) -> list[InstanceId]:
     """Rank healthy single-host music instances by readiness and active load."""
     ranked: list[tuple[bool, int, str, InstanceId]] = []
     for instance in state.instances.values():
@@ -959,6 +1033,9 @@ def music_generation_instances(state: State, model_id: ModelId) -> list[Instance
         shard = next(iter(assignments.runner_to_shard.values()))
         if shard.model_card.music is None:
             continue
+        native = shard.model_card.music.native
+        if native is not None and not _native_music_ready(state, instance, pending_events, node_resources or {}):
+            continue
         statuses = [state.runners.get(runner) for runner in assignments.runner_to_shard]
         if any(
             status is None
@@ -968,13 +1045,207 @@ def music_generation_instances(state: State, model_id: ModelId) -> list[Instance
             continue
         ready = all(isinstance(status, (RunnerReady, RunnerRunning)) for status in statuses)
         active = sum(
-            isinstance(task, MusicGenerationTask)
+            isinstance(task, (MusicGenerationTask, MusicEditingTask))
             and task.instance_id == instance.instance_id
             and task.task_status in (TaskStatus.Pending, TaskStatus.Running)
             for task in state.tasks.values()
         )
         ranked.append((not ready, active, str(instance.instance_id), instance.instance_id))
     return [identifier for _, _, _, identifier in sorted(ranked)]
+
+
+def music_generation_events(
+    state: State,
+    command: MusicGeneration,
+    pending_events: Sequence[Event] = (),
+    *,
+    node_resources: Mapping[NodeId, NodeResources],
+) -> tuple[list[Event], TaskId]:
+    """Create generation events with the same native serial gate as edits.
+
+    Legacy audio.cpp ranking is unchanged. Native execution additionally needs
+    the placed runner's current verified build and an unreserved model slot.
+    """
+    candidates = music_generation_instances(
+        state, ModelId(command.task_params.model), pending_events,
+        node_resources=node_resources,
+    )
+    identifier = TaskId()
+    result: list[Event] = [TaskCreated(
+        task_id=identifier,
+        task=MusicGenerationTask(
+            task_id=identifier, command_id=command.command_id,
+            owner_node=command.owner_node,
+            instance_id=candidates[0] if candidates else InstanceId(str(command.command_id)),
+            task_status=TaskStatus.Pending if candidates else TaskStatus.Failed,
+            task_params=command.task_params, trace_enabled=state.tracing_enabled,
+        ),
+    )]
+    if not candidates:
+        result.append(TaskFailed(
+            task_id=identifier, error_type="music_model_unavailable",
+            error_message=f"No healthy single-host music instance serves {command.task_params.model}",
+        ))
+    return result, identifier
+
+
+def _native_music_ready(state: State, instance: Instance, pending_events: Sequence[Event], node_resources: Mapping[NodeId, NodeResources]) -> bool:
+    """Require current complete mounted native execution and serial admission.
+
+    Library/package availability alone cannot create this readiness. The placed
+    runner must have loaded successfully, its live node must still advertise the
+    exact verified build, and no generation/edit may already own this instance.
+    """
+    assignments = instance.shard_assignments
+    if len(assignments.node_to_runner) != 1 or len(assignments.runner_to_shard) != 1:
+        return False
+    node, runner = next(iter(assignments.node_to_runner.items()))
+    shard = assignments.runner_to_shard.get(runner)
+    resources = node_resources.get(node)
+    if (
+        shard is None or resources is None
+        or shard.model_card.model_id != assignments.model_id
+        or shard.model_card.music is None or shard.model_card.music.native is None
+        or shard.world_size != 1 or shard.device_rank != 0 or shard.start_layer != 0
+        or shard.end_layer != shard.model_card.n_layers or shard.n_layers != shard.model_card.n_layers
+        or shard.resolved_backend not in {"ace_step-cpu", "ace_step-metal", "ace_step-cuda", "ace_step-rocm"}
+        or shard.resolved_engine_build is None
+        or not shard.resolved_engine_build.startswith("ace_step@sha256:")
+        or shard.resolved_backend not in resources.backends
+        or resources.engine_builds.get(shard.resolved_backend) != shard.resolved_engine_build
+        or not isinstance(state.runners.get(runner), RunnerReady)
+    ):
+        return False
+    return not any(
+        isinstance(task, (MusicEditingTask, MusicGenerationTask))
+        and task.instance_id == instance.instance_id
+        and task.task_status in (TaskStatus.Pending, TaskStatus.Running)
+        for task in (
+            *state.tasks.values(),
+            *(event.task for event in pending_events if isinstance(event, TaskCreated)),
+        )
+    )
+
+
+def music_editing_instances(state: State, params: MusicEditingTaskParams, pending_events: Sequence[Event] = (), *, node_resources: Mapping[NodeId, NodeResources]) -> list[InstanceId]:
+    """Select ready native models implementing this exact operation and part class."""
+    eligible: list[InstanceId] = []
+    for instance in state.instances.values():
+        if instance.shard_assignments.model_id != params.model or not _native_music_ready(state, instance, pending_events, node_resources):
+            continue
+        shard = next(iter(instance.shard_assignments.runner_to_shard.values()))
+        profile = shard.model_card.music
+        native = profile.native if profile is not None else None
+        if (
+            profile is None or native is None
+            or ModelTask.MusicEditing not in shard.model_card.tasks
+            or params.task not in native.editing_modes
+            or params.part_class is not None and params.part_class not in native.part_classes
+            or params.target_frames > profile.max_seconds * 48000
+            or profile.lyrics.value == "required" and params.lyrics == "[Instrumental]"
+            or profile.lyrics.value == "unsupported" and params.lyrics != "[Instrumental]"
+        ):
+            continue
+        eligible.append(instance.instance_id)
+    return sorted(eligible, key=str)
+
+
+def music_editing_events(state: State, command: MusicEditing, pending_events: Sequence[Event] = (), *, node_resources: Mapping[NodeId, NodeResources]) -> tuple[list[Event], TaskId]:
+    """Reserve one ready native instance or emit a correlated terminal refusal."""
+    eligible = music_editing_instances(state, command.task_params, pending_events, node_resources=node_resources)
+    identifier = TaskId()
+    result: list[Event] = [TaskCreated(task_id=identifier, task=MusicEditingTask(
+        task_id=identifier, command_id=command.command_id, owner_node=command.owner_node,
+        instance_id=eligible[0] if eligible else InstanceId(str(command.command_id)),
+        task_status=TaskStatus.Pending if eligible else TaskStatus.Failed,
+        task_params=command.task_params, trace_enabled=state.tracing_enabled,
+    ))]
+    if not eligible:
+        result.append(TaskFailed(
+            task_id=identifier, error_type="music_edit_unavailable",
+            error_message="No idle ready native music instance serves this operation with the current verified engine build.",
+        ))
+    return result, identifier
+
+
+def separation_generation_instances(
+    state: State, model_id: ModelId, pending_events: Sequence[Event] = ()
+) -> list[InstanceId]:
+    """Find idle, actually ready native separators, including same-batch admission.
+
+    Requests in one master batch see the same State snapshot. Counting only
+    that snapshot admits several tasks to a single nominally idle model. Pending
+    created tasks are therefore reservations until the ordered events apply.
+    No qualification/hardware permission list participates in this selection.
+    """
+    occupied = {
+        task.instance_id
+        for task in (
+            *state.tasks.values(),
+            *(event.task for event in pending_events if isinstance(event, TaskCreated)),
+        )
+        if isinstance(task, AudioSeparationTask)
+        and task.task_status in (TaskStatus.Pending, TaskStatus.Running)
+    }
+    eligible: list[InstanceId] = []
+    for instance in state.instances.values():
+        assignments = instance.shard_assignments
+        if (
+            assignments.model_id != model_id
+            or instance.instance_id in occupied
+            or len(assignments.runner_to_shard) != 1
+            or len(assignments.node_to_runner) != 1
+        ):
+            continue
+        runner_id, shard = next(iter(assignments.runner_to_shard.items()))
+        if (
+            shard.model_card.separation is None
+            or shard.world_size != 1
+            or shard.device_rank != 0
+            or shard.start_layer != 0
+            or shard.end_layer != shard.model_card.n_layers
+            or shard.n_layers != shard.model_card.n_layers
+            or shard.resolved_backend not in {
+                "demucs-cpu", "demucs-metal", "demucs-cuda", "demucs-rocm"
+            }
+            or shard.resolved_engine_build is None
+            or shard.separation_policy is None
+            or not isinstance(state.runners.get(runner_id), RunnerReady)
+        ):
+            continue
+        eligible.append(instance.instance_id)
+    return sorted(eligible, key=str)
+
+
+def separation_generation_events(
+    state: State,
+    command: AudioSeparation,
+    pending_events: Sequence[Event] = (),
+) -> tuple[list[Event], TaskId]:
+    """Reserve one idle separator or publish a correlated terminal refusal."""
+    eligible = separation_generation_instances(
+        state, ModelId(command.task_params.model), pending_events
+    )
+    identifier = TaskId()
+    result: list[Event] = [TaskCreated(
+        task_id=identifier,
+        task=AudioSeparationTask(
+            task_id=identifier,
+            command_id=command.command_id,
+            owner_node=command.owner_node,
+            instance_id=eligible[0] if eligible else InstanceId(str(command.command_id)),
+            task_status=TaskStatus.Pending if eligible else TaskStatus.Failed,
+            task_params=command.task_params,
+            trace_enabled=state.tracing_enabled,
+        ),
+    )]
+    if not eligible:
+        result.append(TaskFailed(
+            task_id=identifier,
+            error_type="audio_separation_unavailable",
+            error_message="No idle ready single-host source-separation instance serves the selected model",
+        ))
+    return result, identifier
 
 
 def _image_generation_events(state: State, command: ImageGeneration) -> tuple[list[Event], TaskId]:
@@ -1011,6 +1282,44 @@ def _image_generation_events(state: State, command: ImageGeneration) -> tuple[li
     return result, identifier
 
 
+def ace_step_preparation_event(
+    state: State, command: PrepareAceStep, *, now_unix: float,
+) -> AceStepPreparationRequested | AceStepPreparationCompleted:
+    """Order one fixed package/device within the original mount deadline.
+
+    Args:
+        state: Authoritative current membership; no readiness is created here.
+        command: API-owned exact preparation and its total absolute deadline.
+        now_unix: Current wall-clock observation, injected by the command owner.
+
+    Returns:
+        A bounded worker request, or a correlated actionable refusal. Queue time
+        and later candidate attempts cannot renew the caller's original budget.
+    """
+    package = next((item for item in ACE_STEP_PACKAGES if item.sha256 == command.package_sha256), None)
+    error: str | None = None
+    if command.target_node not in state.topology.list_nodes():
+        error = "target worker is not a live cluster member"
+    elif command.expires_at <= now_unix:
+        error = "Native music mount preparation deadline expired"
+    elif package is None or not (
+        package.variant == command.device
+        or package.variant == "cpu" and command.device == "mps" and package.platform_tag.startswith("macosx_")
+    ):
+        error = "No fixed native music package implements that digest/device"
+    if error is not None:
+        return AceStepPreparationCompleted(
+            request_id=command.command_id, target_node=command.target_node,
+            owner_node=command.owner_node, package_sha256=command.package_sha256,
+            device=command.device, success=False, error=error,
+        )
+    return AceStepPreparationRequested(
+        request_id=command.command_id, target_node=command.target_node,
+        owner_node=command.owner_node, package_sha256=command.package_sha256,
+        device=command.device, expires_at=min(command.expires_at, now_unix + 30 * 60),
+    )
+
+
 class Master:
     def __init__(
         self,
@@ -1032,6 +1341,7 @@ class Master:
         telemetry_view: TelemetryView | None = None,
         state_sync_store_http_host: str | None = None,
         initial_model_trust_identities: tuple[str, ...] = (),
+        initial_model_engine_orders: Mapping[ModelId, Sequence[str]] | None = None,
         restart_recovery_record: ClusterIntentRecord | None = None,
         restart_recovery_enabled: bool = False,
         restart_recovery_fetcher: RestartRecordFetcher = fetch_peer_record,
@@ -1058,6 +1368,9 @@ class Master:
             telemetry_view: Node-owned live resources and liveness observations.
             state_sync_store_http_host: Optional store host included in snapshots.
             initial_model_trust_identities: Initially approved remote-code identities.
+            initial_model_engine_orders: Person-set engine orders this node
+                saved, for a session that starts with no replicated view to
+                carry them. ``None`` keeps whatever ``initial_state`` carries.
             restart_recovery_record: Optional durable local restart record.
             restart_recovery_enabled: Whether cold-start recovery is enabled.
             restart_recovery_fetcher: Effect used to retrieve peer restart records.
@@ -1101,6 +1414,29 @@ class Master:
         # back-to-back mutations cannot each read the same stale State snapshot
         # and accidentally resurrect a revocation or discard an approval.
         self._model_trust_approvals = set(initial_trust_identities)
+        # Person-set engine orders, by model name. Like trust decisions, the
+        # master keeps its own ordered copy so back-to-back changes do not each
+        # read a State snapshot that predates the other's indexed echo. A
+        # session that carries a replicated view keeps that view's orders; one
+        # that starts without a view takes the orders this node saved.
+        starting_engine_orders: Mapping[ModelId, Sequence[str]] = (
+            initial_model_engine_orders
+            if initial_model_engine_orders is not None
+            else initial_state.model_engine_orders
+            if initial_state is not None
+            else {}
+        )
+        self._model_engine_orders: dict[ModelId, tuple[str, ...]] = {
+            model_id: tuple(order)
+            for model_id, order in starting_engine_orders.items()
+            if order
+        }
+        if initial_state is not None and initial_model_engine_orders is not None:
+            # A carried view that never applied an event is empty; index the
+            # saved orders with it so no node replaces its saved copy with none.
+            initial_state = initial_state.model_copy(
+                update={"model_engine_orders": dict(self._model_engine_orders)}
+            )
         # Custom-card events are pass-through State events, so authoritative
         # ownership races need a master-local ordered view. Seed aliases lazily
         # from this node's converged card cache, then update the view before the
@@ -1113,6 +1449,10 @@ class Master:
         # their GPU capacity before queuing the event so consecutive decisions
         # cannot spend the same memory while that echo is outstanding.
         self._pending_instance_reservations: dict[InstanceId, Instance] = {}
+        # Task events use the same asynchronous indexed path as placements.
+        # Reserve serial native capacity across command iterations until State
+        # contains the admission, rather than relying on one command's list.
+        self._pending_native_audio_reservations: dict[TaskId, TaskCreated] = {}
         self._runner_loaded_at: dict[RunnerId, float] = {}
         # Restart recovery (initiative/restart-recovery). A cold start, with no
         # prior replicated view, is a single-node reboot or a whole-cluster
@@ -1187,6 +1527,7 @@ class Master:
         self._restart_recovery_observed: dict[NodeId, UUID | None] = {}
         self._restart_recovery_fetched: tuple[NodeId, datetime, ClusterIntentRecord] | None = None
         self._restart_recovery_reconciled = False
+        self._restart_recovery_accounted_instances: set[InstanceId] = set()
         self._ordered_steward_proposals = dict(
             initial_state.steward_action_proposals
             if initial_state is not None
@@ -1210,6 +1551,7 @@ class Master:
                 sorted(self._model_trust_approvals)
             ),
             steward_action_proposals=restored_proposals,
+            model_engine_orders=dict(self._model_engine_orders),
             # Every node keeps its record untouched until this session has
             # restored from it; RestartRecoveryCompleted clears the flag.
             restart_recovery_pending=cold_start,
@@ -1227,7 +1569,7 @@ class Master:
             initial_state
             if initial_state is not None
             else self.state
-            if self._model_trust_approvals or cold_start
+            if self._model_trust_approvals or cold_start or self._model_engine_orders
             else None
         )
         self._started_monotonic = time.monotonic()
@@ -1313,6 +1655,17 @@ class Master:
         # later absence reads as a deletion rather than a pending creation
         # (see retire_download_failure_lineages).
         self._download_failure_lineage_seen: set[InstanceId] = set()
+        # Engine package builds that already refused a model in a repair
+        # lineage, keyed by the replacement an engine refusal minted. Each hop
+        # takes the refusing build off offer, and without this the next hop
+        # would forget the earlier ones: two builds that both refuse would
+        # hand the model back and forth forever. Excluding the accumulated set
+        # bounds a lineage to one attempt per build. A node also reports the
+        # builds that refused a model as unsupported, which placement reads
+        # for later launches; this covers the hops before that report arrives
+        # and the refusals a node does not keep. Master-local like the maps
+        # above, and bounded (see ENGINE_REFUSAL_LINEAGE_LIMIT).
+        self._engine_refusal_lineage: dict[InstanceId, frozenset[str]] = {}
         # Steward invariant pacing: at most one placement attempt per minute,
         # so an unplaceable steward (no eligible node yet) logs and retries
         # calmly instead of hammering the planner every 10s tick.
@@ -1378,9 +1731,49 @@ class Master:
             self._pending_instance_reservations.pop(indexed.event.instance.instance_id, None)
         elif isinstance(indexed.event, InstanceDeleted):
             self._pending_instance_reservations.pop(indexed.event.instance_id, None)
+        if isinstance(indexed.event, TaskCreated):
+            self._pending_native_audio_reservations.pop(indexed.event.task_id, None)
         record_membership_from_event(self._telemetry_view, indexed.event)
+        if isinstance(indexed.event, DemucsPreparationCompleted):
+            result = indexed.event
+            resources = result.resources
+            if (
+                result.success
+                and resources is not None
+                and result.target_node in self.state.topology.list_nodes()
+                and any(
+                    lane.startswith("demucs-") and lane in resources.engine_builds
+                    for lane in resources.backends
+                )
+            ):
+                self._telemetry_view.node_resources[result.target_node] = resources
         if isinstance(indexed.event, AudioCppPreparationCompleted):
             self._record_audio_cpp_preparation(indexed.event)
+        if isinstance(indexed.event, EnginePackageChangeCompleted):
+            self._record_engine_package_change(indexed.event)
+        if isinstance(indexed.event, AceStepPreparationCompleted):
+            result = indexed.event
+            resources = result.resources
+            package = next(
+                (package for package in ACE_STEP_PACKAGES
+                 if package.sha256 == result.package_sha256), None
+            )
+            backend = "ace_step-metal" if result.device == "mps" else f"ace_step-{result.device}"
+            if (
+                result.success and resources is not None and package is not None
+                and (
+                    package.variant == result.device
+                    or package.variant == "cpu" and result.device == "mps"
+                    and package.platform_tag.startswith("macosx_")
+                )
+                and result.target_node in self.state.topology.list_nodes()
+                and backend in resources.backends
+                and resources.engine_builds.get(backend) == package.build_identity
+                and (probe := resources.native_music_probes.get(backend)) is not None
+                and probe.payload_sha256 == package.payload_sha256
+                and probe.device == result.device
+            ):
+                self._telemetry_view.node_resources[result.target_node] = resources
 
     def _record_audio_cpp_preparation(
         self, event: AudioCppPreparationCompleted
@@ -1408,9 +1801,10 @@ class Master:
         self._telemetry_view.node_resources[event.target_node] = resources
 
     def _placement_resources_for_command(
-        self, command: PlaceInstance | CreateInstance,
+        self,
+        command: PlaceInstance | CreateInstance,
     ) -> Mapping[NodeId, NodeResources]:
-        """Overlay one verified music preparation for this placement only.
+        """Overlay one verified engine preparation for this placement only.
 
         Telemetry can deliver an older resource packet after the indexed
         preparation event. Carrying its worker-verified snapshot on the
@@ -1426,21 +1820,33 @@ class Master:
             else command.instance.shard_assignments.model_id
         )
         card = self._ordered_placement_model_card(model_id)
-        if card is None or ModelTask.TextToMusic not in card.tasks or len(prepared) != 1:
-            raise ValueError("Prepared audio.cpp resources require one music node")
+        if (
+            card is None
+            or not {ModelTask.TextToMusic, ModelTask.AudioSeparation}.intersection(
+                card.tasks
+            )
+            or len(prepared) != 1
+        ):
+            raise ValueError(
+                "Prepared engine resources require one single-host media node"
+            )
+        prefix = (
+            "demucs-" if ModelTask.AudioSeparation in card.tasks
+            else "ace_step-" if card.music is not None and card.music.native is not None
+            else "audio_cpp-"
+        )
         node_id, resources = next(iter(prepared.items()))
         if node_id not in self.state.topology.list_nodes():
-            raise ValueError("Prepared audio.cpp node is no longer a cluster member")
+            raise ValueError("Prepared engine node is no longer a cluster member")
         if isinstance(command, CreateInstance) and (
             node_id not in command.instance.shard_assignments.node_to_runner
         ):
-            raise ValueError("Prepared audio.cpp node does not match exact placement")
+            raise ValueError("Prepared engine node does not match exact placement")
         if not any(
-            backend.startswith("audio_cpp-")
-            and backend in resources.engine_builds
+            backend.startswith(prefix) and backend in resources.engine_builds
             for backend in resources.backends
         ):
-            raise ValueError("Prepared audio.cpp resources contain no ready build")
+            raise ValueError("Prepared engine resources contain no ready build")
         return {**self._telemetry_view.node_resources, node_id: resources}
 
     def _place_requested_instance(
@@ -1475,7 +1881,10 @@ class Master:
                 node_memory=credited_memory,
             ),
             approved_remote_code_identities=self._model_trust_approvals,
+            model_engine_orders=self._model_engine_orders,
             served_context_default=self._served_context_default(),
+            native_music_commitments=self._native_music_placement_commitments(command, self.state.instances),
+            package_needs=self.state.engine_package_needs,
         )
 
     def _create_requested_instance(
@@ -1500,7 +1909,10 @@ class Master:
                 node_memory=credited_memory,
             ),
             approved_remote_code_identities=self._model_trust_approvals,
+            model_engine_orders=self._model_engine_orders,
             node_resources=resources,
+            native_music_commitments=self._native_music_placement_commitments(command, self.state.instances),
+            package_needs=self.state.engine_package_needs,
         )
 
     def _record_runner_loaded_transitions(
@@ -1573,6 +1985,101 @@ class Master:
         ):
             return effective_card
         return ordered_card
+
+    def _order_engine_change(
+        self, command: SetModelEngineOrder | ChangeEnginePackage
+    ) -> list[Event]:
+        """Order one of the two engine commands a person can send.
+
+        The command loop's own match is as large as the type checker can
+        follow, so both commands share one of its cases and are told apart
+        here.
+        """
+        if isinstance(command, ChangeEnginePackage):
+            return [self._order_engine_package_change(command)]
+        event = self._order_model_engine_order(command)
+        return [] if event is None else [event]
+
+    def _order_engine_package_change(
+        self, command: ChangeEnginePackage
+    ) -> EnginePackageChangeRequested | EnginePackageChangeCompleted:
+        """Order one engine package change for the node that holds the package.
+
+        A node that is not a live member is answered at once, so the API that
+        asked does not wait for a worker that will never read the request.
+        """
+        if command.target_node not in self.state.topology.list_nodes():
+            return EnginePackageChangeCompleted(
+                request_id=command.command_id,
+                target_node=command.target_node,
+                owner_node=command.owner_node,
+                success=False,
+                code="node_unavailable",
+            )
+        return EnginePackageChangeRequested(
+            request_id=command.command_id,
+            target_node=command.target_node,
+            owner_node=command.owner_node,
+            engine_id=command.engine_id,
+            lane=command.lane,
+            action=command.action,
+            build=command.build,
+            expires_at=time.time() + _ENGINE_PACKAGE_CHANGE_SECONDS,
+        )
+
+    def _record_engine_package_change(
+        self, event: EnginePackageChangeCompleted
+    ) -> None:
+        """Let placement see a changed node's packages before the answer is broadcast.
+
+        Telemetry is lossy and may arrive after the API has told a person the
+        change was made. The worker's own fresh report rides the ordered
+        answer, so a launch sent straight after it is stamped with the build
+        that is now active. Ordinary telemetry refreshes the same facts later.
+        """
+        if (
+            event.success
+            and event.resources is not None
+            and event.target_node in self.state.topology.list_nodes()
+        ):
+            self._telemetry_view.node_resources[event.target_node] = event.resources
+
+    def _order_model_engine_order(
+        self, command: SetModelEngineOrder
+    ) -> ModelEngineOrderChanged | None:
+        """Order one change to a model's person-set engine order.
+
+        A change that leaves the order as it is still answers its command, so
+        the caller is not left waiting. A new model is refused once
+        ``MAX_MODEL_ENGINE_ORDERS`` models hold an order; changing or clearing
+        an existing one is always accepted.
+
+        Args:
+            command: The set or clear request.
+
+        Returns:
+            The event to index, or ``None`` when the change is refused.
+        """
+        order = tuple(command.engine_order) if command.engine_order else None
+        if (
+            order is not None
+            and command.model_id not in self._model_engine_orders
+            and len(self._model_engine_orders) >= MAX_MODEL_ENGINE_ORDERS
+        ):
+            logger.warning(
+                "Rejected an engine order: the cluster already holds an order "
+                f"for {MAX_MODEL_ENGINE_ORDERS} models (model_id={command.model_id})"
+            )
+            return None
+        if order is None:
+            self._model_engine_orders.pop(command.model_id, None)
+        else:
+            self._model_engine_orders[command.model_id] = order
+        return ModelEngineOrderChanged(
+            model_id=command.model_id,
+            engine_order=list(order) if order is not None else None,
+            mutation_command_id=command.command_id,
+        )
 
     def _order_custom_model_card_add(
         self, command: AddCustomModelCard
@@ -1730,9 +2237,15 @@ class Master:
         return credit
 
     async def _queue_control_event(self, event: Event) -> None:
-        """Reserve a new placement before its asynchronous indexed echo returns."""
+        """Reserve placement and serial native work before the indexed echo returns."""
         if isinstance(event, InstanceCreated):
             self._pending_instance_reservations[event.instance.instance_id] = event.instance
+        if (
+            isinstance(event, TaskCreated)
+            and isinstance(event.task, (AudioSeparationTask, MusicEditingTask, MusicGenerationTask))
+            and event.task.task_status in (TaskStatus.Pending, TaskStatus.Running)
+        ):
+            self._pending_native_audio_reservations[event.task_id] = event
         await self.event_sender.send(event)
 
     def _placement_reservations(
@@ -1744,6 +2257,27 @@ class Master:
             reservations.update(reservation)
         reservations.update(instances)
         return reservations
+
+    def _native_music_placement_commitments(
+        self,
+        command: PlaceInstance | CreateInstance,
+        instances: Mapping[InstanceId, Instance],
+    ) -> Mapping[InstanceId, Instance] | None:
+        """Supply raw native admission with complete identities only when needed.
+
+        Ordinary engine admission already uses reserved generic pool inputs.
+        Native admission independently reads its raw actual probe, so it also
+        needs this deduplicated pending/Steward/indexed map. Keeping that input
+        native-specific preserves the existing other-engine placement contract.
+        """
+        cards = (
+            (command.model_card,)
+            if isinstance(command, PlaceInstance)
+            else tuple(shard.model_card for shard in command.instance.shard_assignments.runner_to_shard.values())
+        )
+        if not any(card.music is not None and card.music.native is not None for card in cards):
+            return None
+        return self._placement_reservations(instances)
 
     def _unreflected_placements(
         self, placements: Mapping[InstanceId, Instance]
@@ -1834,12 +2368,15 @@ class Master:
                 node_memory=node_memory,
             ),
             unreflected=self._unreflected_placements(placements),
+            node_resources=resources,
+            package_needs=self.state.engine_package_needs,
         )
         vram = usable_vram_by_node(
             self._telemetry_view.node_system,
             resources,
             node_memory=memory,
             current_instances=placements,
+            package_needs=self.state.engine_package_needs,
         )
         return memory, vram
 
@@ -1940,7 +2477,10 @@ class Master:
                 node_memory=credited_memory,
             ),
             approved_remote_code_identities=self._model_trust_approvals,
+            model_engine_orders=self._model_engine_orders,
             served_context_default=self._served_context_default(),
+            native_music_commitments=self._native_music_placement_commitments(command, current_instances),
+            package_needs=self.state.engine_package_needs,
         )
 
     async def _execute_approved_steward_action(
@@ -2140,17 +2680,14 @@ class Master:
                         f"{len(self._restart_recovery_remaining)} placement(s) unrequested"
                     )
                 self._restart_recovery_remaining = []
-            self._restart_recovery_remaining = unrestored_intents(
-                self._restart_recovery_remaining,
-                {
-                    instance_id: instance
-                    for instance_id, instance in self.state.instances.items()
-                    if instance_id not in dying_instance_ids
-                },
-            )
+            self._reconcile_restart_recovery_instances(dying_instance_ids)
             events.extend(
                 self._announce_restart_recovery_plan(self._restart_recovery_remaining)
             )
+        # Library preparation may keep an intent pending after the initial
+        # reconciliation. Credit mounts accepted in that interval before the
+        # planner creates another copy, including creations not yet replicated.
+        self._reconcile_restart_recovery_instances(dying_instance_ids)
         if self._restart_recovery_remaining:
             events.extend(self._restore_recorded_placements(now, connected_node_ids))
             if self._restart_recovery_remaining:
@@ -2357,6 +2894,43 @@ class Master:
             self._prune_ordered_steward_action_proposals()
         return events
 
+    def _reconcile_restart_recovery_instances(
+        self, dying_instance_ids: AbstractSet[InstanceId]
+    ) -> None:
+        """Credit each surviving accepted placement at most once during restore.
+
+        Rechecking only the remaining intents against all live instances would
+        credit earlier restorations twice and lose intentional model copies.
+        Include ordered reservations so replication delay cannot duplicate an
+        operator mount; dead-node cleanup must never satisfy a missing model.
+        """
+        current = dict(self.state.instances)
+        current.update(self._pending_instance_reservations)
+        for reservation in self._steward_reserved_placements.values():
+            current.update(reservation)
+        new_instances = {
+            identifier: instance
+            for identifier, instance in current.items()
+            if identifier not in dying_instance_ids
+            and identifier not in self._restart_recovery_accounted_instances
+        }
+        previous_first = (
+            self._restart_recovery_remaining[0]
+            if self._restart_recovery_remaining
+            else None
+        )
+        self._restart_recovery_remaining = unrestored_intents(
+            self._restart_recovery_remaining, new_instances
+        )
+        if (
+            not self._restart_recovery_remaining
+            or self._restart_recovery_remaining[0] is not previous_first
+        ):
+            # Filtering preserves the original intent objects. Identity also
+            # distinguishes two intentionally identical recorded model copies.
+            self._restart_recovery_info_deadline = None
+        self._restart_recovery_accounted_instances.update(new_instances)
+
     def _restore_recorded_placements(
         self, now: datetime, connected_node_ids: set[NodeId]
     ) -> list[Event]:
@@ -2392,14 +2966,10 @@ class Master:
                 instance_meta=intent.instance_meta,
                 min_nodes=intent.min_nodes,
                 excluded_nodes=sorted(excluded),
-                # A machine excluded before the restart that has not come
-                # back has no node ID to exclude; keep it by install ID so
-                # the exclusion holds when it returns and stays in the record.
-                excluded_install_ids=sorted(
-                    install_id
-                    for install_id in intent.excluded_install_ids
-                    if install_id not in live
-                ),
+                # Keep every stable exclusion, including connected machines:
+                # a fresh recorder cannot recover an old peer's install ID
+                # after that machine rejoins under a new session identity.
+                excluded_install_ids=sorted(intent.excluded_install_ids),
                 requested_context_tokens=intent.requested_context_tokens,
             )
             try:
@@ -2428,6 +2998,9 @@ class Master:
                 continue
             events.extend(
                 get_transition_events(current, placement, self.state.tasks)
+            )
+            self._restart_recovery_accounted_instances.update(
+                identifier for identifier in placement if identifier not in current
             )
             current = dict(placement)
             self._restart_recovery_restored += 1
@@ -3132,22 +3705,56 @@ class Master:
                         case TestCommand():
                             pass
                         case PrepareAudioCpp():
-                            if command.target_node not in self.state.topology.list_nodes():
-                                generated_events.append(AudioCppPreparationCompleted(
-                                    request_id=command.command_id,
-                                    target_node=command.target_node,
-                                    owner_node=command.owner_node,
-                                    success=False,
-                                    error="target node is not a live cluster member",
-                                ))
+                            if (
+                                command.target_node
+                                not in self.state.topology.list_nodes()
+                            ):
+                                generated_events.append(
+                                    AudioCppPreparationCompleted(
+                                        request_id=command.command_id,
+                                        target_node=command.target_node,
+                                        owner_node=command.owner_node,
+                                        success=False,
+                                        error="target node is not a live cluster member",
+                                    )
+                                )
                             else:
-                                generated_events.append(AudioCppPreparationRequested(
-                                    request_id=command.command_id,
-                                    target_node=command.target_node,
-                                    owner_node=command.owner_node,
-                                    variant=command.variant,
-                                    expires_at=time.time() + 300,
-                                ))
+                                generated_events.append(
+                                    AudioCppPreparationRequested(
+                                        request_id=command.command_id,
+                                        target_node=command.target_node,
+                                        owner_node=command.owner_node,
+                                        variant=command.variant,
+                                        expires_at=time.time() + 300,
+                                    )
+                                )
+                        case PrepareDemucs():
+                            if (
+                                command.target_node
+                                not in self.state.topology.list_nodes()
+                            ):
+                                generated_events.append(
+                                    DemucsPreparationCompleted(
+                                        request_id=command.command_id,
+                                        target_node=command.target_node,
+                                        owner_node=command.owner_node,
+                                        success=False,
+                                        error="target worker is not a live cluster member",
+                                    )
+                                )
+                            else:
+                                generated_events.append(
+                                    DemucsPreparationRequested(
+                                        request_id=command.command_id,
+                                        target_node=command.target_node,
+                                        owner_node=command.owner_node,
+                                        package_sha256=command.package_sha256,
+                                        device=command.device,
+                                        expires_at=time.time() + 30 * 60,
+                                    )
+                                )
+                        case PrepareAceStep():
+                            generated_events.append(ace_step_preparation_event(self.state, command, now_unix=time.time()))
                         case TextGeneration():
                             eligible = text_generation_instances(
                                 self.state, command.task_params.model
@@ -3213,7 +3820,9 @@ class Master:
                                     )
                                 )
                         case ImageGeneration():
-                            image_events, task_id = _image_generation_events(self.state, command)
+                            image_events, task_id = _image_generation_events(
+                                self.state, command
+                            )
                             generated_events.extend(image_events)
                             self.command_task_mapping[command.command_id] = task_id
                         case VideoGeneration():
@@ -3277,45 +3886,33 @@ class Master:
                                         ),
                                     )
                                 )
-                        case MusicGeneration():
-                            candidates = music_generation_instances(
-                                self.state, ModelId(command.task_params.model)
+                        case AudioSeparation():
+                            admitted, task_id = separation_generation_events(
+                                self.state,
+                                command,
+                                (
+                                    *self._pending_native_audio_reservations.values(),
+                                    *generated_events,
+                                ),
                             )
-                            task_id = TaskId()
-                            unavailable = not candidates
-                            selected_instance_id = (
-                                candidates[0]
-                                if candidates
-                                else InstanceId(str(command.command_id))
-                            )
-                            generated_events.append(
-                                TaskCreated(
-                                    task_id=task_id,
-                                    task=MusicGenerationTask(
-                                        task_id=task_id,
-                                        command_id=command.command_id,
-                                        owner_node=command.owner_node,
-                                        instance_id=selected_instance_id,
-                                        task_status=(
-                                            TaskStatus.Failed if unavailable else TaskStatus.Pending
-                                        ),
-                                        task_params=command.task_params,
-                                        trace_enabled=self.state.tracing_enabled,
-                                    ),
-                                )
-                            )
+                            generated_events.extend(admitted)
                             self.command_task_mapping[command.command_id] = task_id
-                            if unavailable:
-                                generated_events.append(
-                                    TaskFailed(
-                                        task_id=task_id,
-                                        error_type="music_model_unavailable",
-                                        error_message=(
-                                            "No healthy single-host music instance serves "
-                                            f"{command.task_params.model}"
-                                        ),
-                                    )
-                                )
+                        case MusicEditing():
+                            admitted, task_id = music_editing_events(
+                                self.state, command,
+                                (*self._pending_native_audio_reservations.values(), *generated_events),
+                                node_resources=self._telemetry_view.node_resources,
+                            )
+                            generated_events.extend(admitted)
+                            self.command_task_mapping[command.command_id] = task_id
+                        case MusicGeneration():
+                            admitted, task_id = music_generation_events(
+                                self.state, command,
+                                (*self._pending_native_audio_reservations.values(), *generated_events),
+                                node_resources=self._telemetry_view.node_resources,
+                            )
+                            generated_events.extend(admitted)
+                            self.command_task_mapping[command.command_id] = task_id
                         case ImageEdits():
                             for instance in self.state.instances.values():
                                 if (
@@ -3641,6 +4238,8 @@ class Master:
                                     approved=command.approved,
                                 )
                             )
+                        case SetModelEngineOrder() | ChangeEnginePackage():
+                            generated_events.extend(self._order_engine_change(command))
                         case ProposeStewardAction():
                             proposal = command.proposal
                             now = datetime.now(tz=timezone.utc)
@@ -3730,10 +4329,12 @@ class Master:
                                 )
                             else:
                                 try:
-                                    action_events, action_command_id, action_status = (
-                                        await self._execute_approved_steward_action(
-                                            proposal
-                                        )
+                                    (
+                                        action_events,
+                                        action_command_id,
+                                        action_status,
+                                    ) = await self._execute_approved_steward_action(
+                                        proposal
                                     )
                                 except (PlacementError, ValueError) as error:
                                     decided = proposal.model_copy(
@@ -3772,9 +4373,9 @@ class Master:
                                         }
                                     )
                                     generated_events.extend(action_events)
-                            self._ordered_steward_proposals[
-                                command.proposal_id
-                            ] = decided
+                            self._ordered_steward_proposals[command.proposal_id] = (
+                                decided
+                            )
                             self._prune_ordered_steward_action_proposals()
                             generated_events.insert(
                                 0, StewardActionProposalChanged(proposal=decided)
@@ -3851,6 +4452,17 @@ class Master:
                             # fit, place_instance raises PlacementError and we
                             # stop at the deletion — that terminal case bounds
                             # the refuse→re-place loop to the cluster size.
+                            #
+                            # An engine package's refusal is a different
+                            # thing, handled whole by the call below, which
+                            # marks the instance as replaced so the memory
+                            # path that follows ignores the command. (It is a
+                            # call and not a branch here because one more
+                            # branch in this match is past what the type
+                            # checker can follow.)
+                            generated_events.extend(
+                                await self._replace_engine_refused_instance(command)
+                            )
                             refused = self.state.instances.get(command.instance_id)
                             if (
                                 command.instance_id in self._fallback_placed_instances
@@ -3934,9 +4546,11 @@ class Master:
                                     command.instance_id, frozenset()
                                 )
                                 try:
-                                    repair_memory, repair_vram = self._reserved_placement_inputs(
-                                        self._telemetry_view.node_memory,
-                                        self._placement_reservations(after_delete),
+                                    repair_memory, repair_vram = (
+                                        self._reserved_placement_inputs(
+                                            self._telemetry_view.node_memory,
+                                            self._placement_reservations(after_delete),
+                                        )
                                     )
                                     final_placement = place_instance(
                                         replace_command,
@@ -3959,7 +4573,10 @@ class Master:
                                             node_memory=repair_memory,
                                         ),
                                         approved_remote_code_identities=self._model_trust_approvals,
+                                        model_engine_orders=self._model_engine_orders,
                                         served_context_default=self._served_context_default(),
+                                        native_music_commitments=self._native_music_placement_commitments(replace_command, after_delete),
+                                        package_needs=self.state.engine_package_needs,
                                     )
                                     logger.warning(
                                         "Re-placing "
@@ -3996,9 +4613,13 @@ class Master:
                                         refused, command.node_id
                                     )
                                     try:
-                                        repair_memory, repair_vram = self._reserved_placement_inputs(
-                                            self._telemetry_view.node_memory,
-                                            self._placement_reservations(after_delete),
+                                        repair_memory, repair_vram = (
+                                            self._reserved_placement_inputs(
+                                                self._telemetry_view.node_memory,
+                                                self._placement_reservations(
+                                                    after_delete
+                                                ),
+                                            )
                                         )
                                         final_placement = place_instance(
                                             fallback,
@@ -4021,7 +4642,10 @@ class Master:
                                                 node_memory=repair_memory,
                                             ),
                                             approved_remote_code_identities=self._model_trust_approvals,
+                                            model_engine_orders=self._model_engine_orders,
                                             served_context_default=self._served_context_default(),
+                                            native_music_commitments=self._native_music_placement_commitments(fallback, after_delete),
+                                            package_needs=self.state.engine_package_needs,
                                         )
                                         for new_id in final_placement:
                                             if new_id not in after_delete:
@@ -4419,6 +5043,148 @@ class Master:
 
             await anyio.sleep(10)
 
+    async def _replace_engine_refused_instance(
+        self, command: RefuseInstancePlacement
+    ) -> list[Event]:
+        """Place a model again after an engine package refused to load it.
+
+        The refused instance is deleted and the model is placed at the same
+        width with the refusing build, and every build that refused earlier in
+        the same repair lineage, taken off offer, so the model's engine order
+        picks the next engine. The nodes the refused instance was on are tried
+        first: the model's files are already there and the person may have
+        chosen them. Only when they have no other engine for the model is the
+        rest of the cluster searched.
+
+        One refusal is handled once, whichever rank reports it and however
+        often it is delivered. When no other engine can take the model the
+        instance is torn down with a failure record that says so.
+
+        A memory refusal (no ``engine_refusal_code``) is not this method's:
+        it returns nothing and leaves the command to the caller. An engine
+        refusal is always consumed here: the instance is marked as replaced
+        and taken out of the memory path's own bookkeeping, so the caller's
+        memory handling sees a command that was already dealt with.
+
+        Args:
+            command: The worker's report.
+
+        Returns:
+            The failure record for the refused instance and the transition to
+            the placement without it, with its replacement when one was found;
+            nothing for a memory refusal or a refusal already handled.
+        """
+        code = command.engine_refusal_code
+        if code is None:
+            return []
+        refused = self.state.instances.get(command.instance_id)
+        handled = command.instance_id in self._refusal_replaced
+        self._refusal_replaced.add(command.instance_id)
+        self._fallback_placed_instances.discard(command.instance_id)
+        if refused is None or handled:
+            logger.info(
+                f"Engine refusal for {command.instance_id} already handled or "
+                "its instance is gone"
+            )
+            return []
+        model_id = refused.shard_assignments.model_id
+        after_delete = delete_instance(
+            DeleteInstance(instance_id=command.instance_id), self.state.instances
+        )
+        refusing_builds = engine_package_builds_of(refused)
+        refused_builds = (
+            self._engine_refusal_lineage.pop(command.instance_id, frozenset())
+            | refusing_builds
+        )
+        final_placement = after_delete
+        outcome = "no engine package build was stamped on the refused placement"
+        if refusing_builds:
+            offered = without_engine_builds(
+                self._telemetry_view.node_resources, refused_builds
+            )
+            same_nodes = set(refused.shard_assignments.node_to_runner)
+            for required_nodes in (same_nodes, None):
+                try:
+                    replace_command = replacement_command_for_engine_refused_instance(
+                        refused
+                    )
+                    repair_memory, repair_vram = self._reserved_placement_inputs(
+                        self._telemetry_view.node_memory,
+                        self._placement_reservations(after_delete),
+                    )
+                    final_placement = place_instance(
+                        replace_command,
+                        self.state.topology,
+                        after_delete,
+                        repair_memory,
+                        self.state.node_network,
+                        required_nodes=required_nodes,
+                        download_status=self._effective_downloads(),
+                        excluded_nodes=set(replace_command.excluded_nodes),
+                        stamped_exclusions=set(refused.excluded_nodes),
+                        node_install_ids=self._node_install_ids(),
+                        node_resources=offered,
+                        node_vram=repair_vram,
+                        unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
+                            self._telemetry_view.node_system,
+                            self._telemetry_view.node_resources,
+                            node_memory=repair_memory,
+                        ),
+                        approved_remote_code_identities=self._model_trust_approvals,
+                        model_engine_orders=self._model_engine_orders,
+                        served_context_default=self._served_context_default(),
+                        native_music_commitments=self._native_music_placement_commitments(
+                            replace_command, after_delete
+                        ),
+                        package_needs=self.state.engine_package_needs,
+                    )
+                except (PlacementError, PlacementInfoPendingError) as err:
+                    outcome = str(err)
+                    continue
+                self._engine_refusal_lineage[
+                    InstanceId(str(replace_command.command_id))
+                ] = refused_builds
+                while len(self._engine_refusal_lineage) > ENGINE_REFUSAL_LINEAGE_LIMIT:
+                    del self._engine_refusal_lineage[
+                        next(iter(self._engine_refusal_lineage))
+                    ]
+                break
+        replaced = final_placement is not after_delete
+        if replaced:
+            logger.warning(
+                f"Re-placing {model_id} on another engine after an engine "
+                f"package on {command.node_id} refused to load it ({code})"
+            )
+        else:
+            logger.error(
+                f"Cannot re-place {model_id} after an engine package on "
+                f"{command.node_id} refused to load it ({code}): {outcome}. "
+                "Torn down."
+            )
+        events: list[Event] = [
+            instance_failure_event(
+                refused,
+                error_code="placement_failed",
+                error_message=engine_refusal_failure_message(
+                    model_id, code, None if replaced else outcome
+                ),
+            )
+        ]
+        events.extend(
+            get_transition_events(
+                self.state.instances, final_placement, self.state.tasks
+            )
+        )
+        for cancel_command in cancel_unnecessary_downloads(
+            final_placement, self._effective_downloads()
+        ):
+            await self.download_command_sender.send(
+                ForwarderDownloadCommand(
+                    origin=self._system_id, command=cancel_command
+                )
+            )
+        return events
+
     async def _recover_download_failed_instances(self) -> None:
         """Fail and re-place instances stuck because a rank's download failed (#381).
 
@@ -4494,7 +5260,10 @@ class Master:
                         node_memory=repair_memory,
                     ),
                     approved_remote_code_identities=self._model_trust_approvals,
+                    model_engine_orders=self._model_engine_orders,
                     served_context_default=self._served_context_default(),
+                    native_music_commitments=self._native_music_placement_commitments(replace_command, after_delete),
+                    package_needs=self.state.engine_package_needs,
                 )
                 self._download_failure_lineage[
                     InstanceId(str(replace_command.command_id))
@@ -4723,7 +5492,10 @@ class Master:
                 node_memory=placement_memory,
             ),
             approved_remote_code_identities=self._model_trust_approvals,
+            model_engine_orders=self._model_engine_orders,
             served_context_default=self._served_context_default(),
+            native_music_commitments=self._native_music_placement_commitments(command, current_instances),
+            package_needs=self.state.engine_package_needs,
         )
 
     def _steward_replacement_memory_inputs(
@@ -4796,6 +5568,8 @@ class Master:
                 node_memory=memory,
             ),
             unreflected=self._unreflected_placements(remaining),
+            node_resources=self._telemetry_view.node_resources,
+            package_needs=self.state.engine_package_needs,
         )
         vram = dict(
             usable_vram_by_node(
@@ -4820,6 +5594,8 @@ class Master:
             self._telemetry_view.node_system,
             remaining,
             unified_memory_gpu_nodes=unified_nodes,
+            node_resources=self._telemetry_view.node_resources,
+            package_needs=self.state.engine_package_needs,
         )
 
     def _reset_steward_upgrade(self) -> None:

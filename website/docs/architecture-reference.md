@@ -12,6 +12,259 @@ This file is intentionally dense. If you find a stale fact, fix it inline rather
 
 ## Components
 
+- **Native audio result finalization (initiative):** `MusicEditAPI._drain` and
+  `SeparationAPI._drain` close the metadata receiver after the render manifest
+  but wait on the accepted entry's `return_settled` event before finalizing
+  the command. Verified WAV custody plus drained reverse ACK (every role for
+  stems) releases successful tasks. Failure/cancellation releases that wait
+  only after cancellation submission has been attempted; the separate
+  `cancel_submitted` fence prevents `TaskFinished` from racing `TaskCancelled`.
+  Metadata ordering alone never deletes a live worker output producer.
+
+- **Source-separation native boundary (initiative):**
+  `shared/types/audio_separation.py` is the strict standalone source/four-stem
+  and private process protocol; its WAV validator bounds encoded/decoded geometry
+  and rejects malformed/nonfinite input. `worker/runner/demucs/process.py` owns
+  one isolated native job, bounded progress/result JSON, complete file verification,
+  process-tree cancellation and partial-output cleanup. `packaging/skulk-demucs/`
+  contains the offline-loading FP32 HTDemucs adapter. Its `contracts.py` link must
+  become ordinary canonical contract bytes in a native wheel. Four aligned PCM24
+  stereo WAVs share one gain; process RSS and device allocator peaks stay separate.
+  `build_wheel.py` seals clean source revisions, complete platform dependency locks
+  and a `python.json`-pinned standalone interpreter into reproducible candidates.
+  `verify_package.py` tests fresh offline installation and expanded-tree integrity
+  against sealed wheel bytes. Three-platform CI exercises installed CPU packages;
+  these tools do not provide production cache reuse or accelerator qualification.
+  No mount/bootstrap, placement, engine inventory or REST route is registered yet.
+
+- **Resident native separator (initiative):** `worker/runner/demucs/resident.py`
+  owns an isolated `--serve` lifetime with an inherited filesystem fence. Actual
+  pinned weights and complete model placement precede readiness; returned installed
+  payload/weight identities and fixed device/thread policy must match the owner.
+  Serial correlated requests reuse the model; private records are bounded at
+  16 KiB, progress replaceable, terminal queue separate. Absolute deadlines cover
+  writes, execution and independent complete-file verification. Failure/cancel
+  drains the whole group before incomplete-job cleanup/fence release; incomplete
+  drain retains ownership for retry. Completed files/originals survive. Idle
+  liveness checks withdraw stale readiness. Worker activation, inventory and
+  resource admission remain unwired. Candidate CI proves actual sealed CPU
+  reuse, cancel/reload and parent-death inherited fencing, not music quality or
+  120-second production memory fit. Warm load time is zero; native RSS is the
+  process lifetime high-water mark rather than a per-job measurement.
+
+- **Native separation package integrity (initiative):** `provisioning/demucs_package.py` owns shared strict package/interpreter contracts, offline bootstrap with an injected command runner, cooperative verification checkpoints and cached source/Python/venv/import integrity. Standalone `package_inputs.py` links that same source; Core never imports private build tools. Mutable receipts are not authorities. Cache orchestration, device probing and ready capacity are not registered by these helpers.
+
+- **Native installer supervision (initiative):**
+  `provisioning/native_install_process.py` implements the bootstrap command runner.
+  A standard-library-only `_native_install_guard.py` starts each command in its
+  private session, reports completion on a four-byte pipe, retains an optional
+  inherited build lock and kills the group on controller death.
+  Its caught TERM handler survives graceful drain until KILL, preserving the
+  watcher/lock if the controller dies during shutdown; command exec resets it.
+  Non-reaping observation keeps the session leader owned until every descendant is drained.
+  Failed cleanup retains the original process handle for `drain()` retry and
+  blocks further commands; `quiescent` authorizes cleanup of new incomplete files.
+  Each stream is capped at 128 KiB, each runner at 32 commands, logs are private,
+  and owner cancellation plus per-command deadlines remain active. Frozen Core
+  explicitly supplies a verified guardian Python; freezer hook/spec data retain
+  actual guardian source outside PYZ. Native CI exercises process, lock, parent
+  loss and packaging closure on all three architectures. Production cache
+  orchestration and readiness are still unregistered.
+  The package facade uses lazy exports with unchanged static signatures and
+  backing objects; cold helper imports cannot initialize unrelated provisioners.
+
+- **Native separation cache (initiative):** `provisioning/demucs_runtime.py`
+  defines exact CPU `DemucsWheel` pins and the owned `DemucsRuntimeCache`.
+  OS/libc/CPU eligibility and whole-object/payload/platform agreement precede any
+  interpreter execution. A cache-wide reservation fence and per-build fence
+  serialize installation; the guardian inherits the reservation. Stable UUID
+  generations, full cached-byte verification, offline bootstrap and a closed
+  CPU/MPS FP32 probe precede fsynced atomic selection. Old generations survive
+  repair; only newly owned unactivated output is cleaned after actual drain.
+  Retained cleanup handles survive failures for explicit retry/close. A
+  persistent `published/<uuid>` deletion-protection marker is synced
+  before selection; it is never an integrity authority. Retry drains before
+  reacquiring the global fence and checks this history even if selection vanished.
+  Close waits at most five seconds for another preparation and retains cleanup
+  on timeout. Raw transport reads each checkpoint cancellation/total deadlines.
+  Bounds include a 10 GiB host free-space reserve, a 16-generation limit, exact streamed
+  download size/hash, a default 30-minute total preparation budget (at most two
+  hours), and a 300-second cold library/device probe bound. This is library
+  preparation, not loaded-model readiness. Worker/task/inventory registration
+  and CUDA/ROCm profiles remain unconnected.
+- **Protected runtime files:** `utils/runtime_files.py` owns private-directory,
+  bounded private-read, fsynced atomic-write and inherited file-lock helpers.
+  `extensions/runtime_files.py` reexports the same objects for existing callers;
+  provisioning does not import the plugin subsystem to acquire a file fence.
+- **Native separation preparation ownership (initiative):**
+  `provisioning/demucs_manager.py` retains one cache and fixed package/host
+  inventory, serializes finite-budget preparation and exposes only verified
+  library builds plus private exact-runtime lookup. Revalidation/shutdown
+  withdraw observations; no cache generation with publication history is evicted.
+  `worker/demucs_preparation.py` bounds requests to four, runs effects off-loop,
+  joins cancellation/shutdown before cache close and retains failed cleanup.
+  Shared-executor queue time consumes the absolute deadline; expired work starts
+  no native preparation effects.
+  No event handler or resource provider is registered by these components.
+
+- **Native separation model and source ownership (initiative):**
+  `worker/runner/demucs/model.py` checks complete rank-zero placement, stamped
+  build/device/policy and nested loader root before explicit real resident load.
+  Current process liveness governs readiness; every source is remeasured before
+  inference. Private command-derived result paths never enter State.
+  `worker/separation_sources.py` reuses raw media assembly for at most four
+  private original copies, including already verified waiting/running input.
+  Full encoded hash and WAV facts precede acknowledgement. Unknown/terminal
+  admission fails; cleanup failure keeps its slot/fence for retry. Drain readers
+  before close. Prior/unknown root entries count against the same four slots
+  after restart; bounded overflow refuses without deleting/following foreign
+  entries. Startup reconciliation requires ownership and prior reader drain.
+  The receiver must correlate authoritative State/owner/placement;
+  no bootstrap, transport receiver or HTTP route is registered here.
+
+- **Native separation card reader:** `shared/models/separation.py` owns frozen
+  `SeparationCardConfig`; `ModelTask.AudioSeparation` requires `[separation]`.
+  One SHA-256-identified safetensors object, ordered stems and native geometry
+  must agree with the artifact bundle and transformer depth/width. The model
+  catalog projects this metadata separately from speech/music. Reader metadata
+  does not establish loaded-model readiness.
+
+- **Separation execution foundation (initiative):** frozen `AudioSeparation`
+  command/task variants carry only model/source metadata. `SeparationChunk`
+  carries one complete four-stem manifest or failure, never WAV bytes.
+  `master/main.py::separation_generation_instances` admits one active job per
+  ready complete single-host rank-zero model. Master-local reservations survive consecutive
+  command iterations until indexed task creation transfers admission to State.
+  `shared/models/separation_runtime.py` binds exact tensor/constructor identity,
+  explicit CPU/MPS/CUDA/ROCm spelling, FP32, two threads and a 7.8-second window.
+  `BaseShardMetadata.separation_policy` binds that policy to admission; absent or
+  changed policy fails the worker guard. Ordinary/exact placement require live
+  verified backend/build resources and the full 120-second workload reservation,
+  not just tensor size. The CPU lane uses system RAM, not unrelated VRAM; complete native assignment
+  construction bypasses the text-layer allocator after workload admission.
+  `provisioning/demucs_inventory.py` pins separate CPU objects for Mac ARM64,
+  Linux amd64 and Linux ARM64; the Mac package can explicitly probe MPS. GPU
+  dependency and memory profiles remain required. The 3 GiB planning floor is an
+  engine/workload reference, not a model requirement or qualification gate.
+  Installability is not readiness. No preparation/runner/backend activation is
+  registered here. Upgrade every isolated participant before enabling these
+  new replicated variants; older ordered-event readers cannot consume them.
+
+- **Native original-input handshake (initiative):**
+  `worker/separation_input.py` uses `VISION_MEDIA` with the explicit raw
+  `separation_source` role; only that role accepts the new `requested` frame.
+  The selected worker resolves its actual complete local rank-zero task before
+  requesting bytes from the owning API. Unknown/terminal/nonlocal/ambiguous or
+  changed assignments cannot admit input. Open/chunk/completion can reorder;
+  independent full WAV verification and current task identity precede ACK and
+  acknowledged readiness. Four input slots, 180-second transfer deadline,
+  two-second request retry until open and bounded sends apply. Cancellation
+  joins file threads, preventing late writers/ACKs. Drain actual resident readers
+  before release/close; failed deletion remains owned. No bytes/paths in State.
+  The Worker lazily creates this owner for admitted tasks and routes the raw
+  role independently of vision/reference input. Planning requires its ready
+  command snapshot. Unowned interrupted jobs fail on state recovery; terminal
+  State cannot authorize source deletion while a reader fence is held. Shutdown
+  detaches service ownership without deleting live originals. The API now serves
+  the addressed original request after actual placement. Upgrade isolated media
+  readers before enabling it.
+
+- **Native runner adapter (initiative):** `worker/runner/demucs/runner.py`
+  supplies the shared dispatcher with an already validated resident binding.
+  One active/four queued tasks; real load/warmup precedes Ready. Only complete
+  metadata enters output chunks. Cancel drains before serial reload; shutdown
+  cancels reload. Failed reload/liveness withdraws Ready even after final-waiter
+  cancellation, without retroactively failing a verified complete render.
+  Private bootstrap context and background exact-runtime revalidation connect
+  this adapter to Worker supervisors without blocking unrelated planning.
+  First-mount weights resolve only at LoadModel. The exact card permits a
+  contained, installed-card-matched canonical Store-index location when staging
+  is disabled, including bundle-qualified directory names. Tombstoned aliases,
+  mismatched cards and escaping index paths do not gain a candidate.
+  Store-owned paths are read-only in completion/discovery. Download cache
+  deletion independently permits only the default model directory and its descendants or an actual
+  downloader node-cache descendant, even for a stale writable status. Local
+  Store ownership always overrides cache classification; shared/external roots
+  stay protected on non-Store workers. Canonical removal belongs to the indexed
+  Store lifecycle. Default and staged caches remain deletable.
+  Worker Store-direct separator preflight passes the same exact card before
+  runner dispatch. Signed identity checks also guard default/staging fallbacks;
+  staged Worker metadata adoption retains its existing current-catalog proof.
+  Index lookup defaults off; exact loaders explicitly opt in. Both coordinator
+  completion probes and the Worker shortcut allow canonical separator reuse
+  only with staging disabled, including offline cached operation. The
+  coordinator reads the actual downloader's staging policy. Staged/cardless
+  consumers retain their normal transfer and current-catalog adoption paths.
+  Startup-completion candidates must already match a loader-discoverable copy
+  or the Store-direct policy; complete bytes alone do not skip staging.
+
+- **Native result producer (initiative):** `worker/separation_output.py` verifies
+  fixed private WAVs and emits bounded four-role OUTPUT_MEDIA frames. At most
+  four result sets are retained through sender drain, exact reverse ACKs and
+  cleanup success. Total delivery/ACK deadline is five minutes; sends are capped
+  at five seconds. Original slots remain reserved through result settlement.
+  A role's ACK precedes emission of the next role. API reverse control drains
+  independently of the media consumer: four jobs, at most four role ACKs plus
+  one cancellation drain per job, with admission retained until sender join
+  and completion gated on admitted role ACKs. The API wires separation to
+  `_send_separation_output_terminal`: raw sender admission propagates channel
+  failures and caller cancellation/deadlines. The legacy best-effort terminal
+  helper remains on video/music paths. Replayed completion terminals require
+  DATA-manifest verification before an ACK can be resent; receipt recording also
+  retries settlement when earlier ACK tasks have drained. Typed subscriber predicates
+  admit separation forward packets only to APIs and reverse control only to Workers before
+  their rendezvous queues, avoiding same-node ACK reentrancy without buffering
+  additional audio.
+  Legacy video/music subscriber admission is unchanged.
+  Foreign content and failed deletion remain owned; no recursive deletion or
+  packet-provided file paths. Native `result_custody.py` persists a private
+  directory inode receipt before inference; stale source recovery requires reader
+  drain and exact result ownership before deleting known files. Unknown files,
+  symlinks or changed inodes keep their quota. The child process has umask 0077;
+  Core's global umask and sealed package bytes are unchanged.
+
+- **Separation HTTP owner (initiative):** `api/separation_api.py` registers six
+  operations at `/v1/audio/separations` using existing API authentication and
+  `api/types/separation.py` public projections. Metadata-only commands use normal
+  DATA queue ordering and cancellation. Original WAVs follow directed requests
+  from the authoritative placed worker; results follow four OUTPUT_MEDIA roles.
+  Input is one WAV plus closed request JSON; four uploads/active jobs, 64 MiB
+  original, 180-second upload/transfer budgets. Four verified stems plus render
+  completion are required; complete results have 24-hour retention within 2 GiB
+  and 64 records. Eight descriptor-leased downloads survive concurrent deletion.
+  Restart verifies complete sets, fails interrupted jobs and never replays edits.
+  Local paths/bytes never enter replicated State. Full installed acceptance and
+  normal publication are still release gates.
+
+- **Separation job lifecycle component:** `api/separation_jobs.py` persists
+  source-bound metadata only, with four active/64 retained jobs and a 1 MiB
+  index ceiling. A lifetime OS fence and in-process lock serialize ownership.
+  Durable transitions precede acknowledgment; uncertain writes fence all access
+  until reopen. Interrupted jobs fail on restart. Completion requires one fixed
+  authoritative worker/source manifest, terminal render success and all four
+  locally verified stem receipts, retaining their earliest expiry. `output` is
+  absent before completion; content handlers must enforce the same gate.
+  Cancellation/failure cannot be revived by late frames. Unexpired complete
+  records are never evicted for admission. HTTP/worker/media execution wiring is
+  still absent.
+  `shared/types/audio_separation.py::stem_from_wav` independently measures a
+  complete bounded PCM24 stereo WAV's digest, geometry and signed-sample peak.
+  It shares the input container parser without native dependencies; large scans
+  belong off-loop. Native result verification compares every measured stem fact.
+  Silence is a valid estimated stem and is not a musical-quality diagnosis.
+  `api/separation_media.py` owns separate private four-role WAV assemblers under
+  a lifetime fence, four active jobs/64 retained sets, 64 MiB per stem and
+  256 MiB per set. Filesystem headroom deducts every role's outstanding unwritten
+  promises, including reordered chunks, without charging written bytes twice.
+  Closed independent facts, synced bytes, job/role directories and newly created
+  storage-root links precede receipts. Failed first-time setup removes only new
+  empty directories under its fence, so retry repeats the ancestor syncs;
+  committed-but-incomplete sets hold an active-job slot until completion or deletion;
+  only a durable completed manifest exposes content. Restart adopts all four
+  exact files or none, and invalid partial sets delete only owned API copies.
+  `OUTPUT_MEDIA` adds `separation_drums/bass/other/vocals`; the existing
+  video/music handler refuses these roles without mutating either job family.
+
 - **Client-owned continuation (experimental):** `api/inference_continuation.py`
   defines strict public proof/receipt data; no caller keys or provider state.
   `Skulk-Continuation-Proof` on `/v1/chat/completions` binds the exact HTTP body
@@ -73,12 +326,14 @@ This file is intentionally dense. If you find a stale fact, fix it inline rather
   strips continuation, opaque tool history and origin/route affinity. GC also
   preserves document handles referenced only by retained edits.
 
-
 - **Delegated inference gateway (experimental):** `api/inference_gateway.py`
   adapts provider-neutral `chat.completions@0.1.0` and `@0.2.0` catalog/signature/stream
   contract into `/v1/models` and `/v1/chat/completions`. Direct owner authority
   precedes signing; capability-owned policy independently admits the request.
-  Gateway keys stay host-local. No account credentials or provider HTTP clients
+  Gateway keys stay host-local; `GatewaySigner` uses `utils/runtime_files.py`
+  for owner-only POSIX/Windows custody, bounded reads and directory sync.
+  Complete-before-publish hard links retain a concurrent winner; malformed or
+  unsafe existing keys are refused without rotation. No account credentials or provider HTTP clients
   enter Core. Capability models are separate from mounted instances; chat reuses
   Markdown, function-call handling and mounted TTS. Discovery is local-host only.
   V2 catalog validation binds the duplex callable and gateway authorization
@@ -176,9 +431,21 @@ This file is intentionally dense. If you find a stale fact, fix it inline rather
 - **Election:** `src/skulk/shared/election.py`; bully algorithm; a single master at a time
 - **Formation robustness (#400):** a campaign is (re)started by a connection update only when the set of connected peers actually changes (`_apply_connection_updates` tracks `_connected_peers`), and an in-flight campaign is allowed to finish before the next one starts. Peers are multi-homed and libp2p pings/re-dials every few seconds (`PING_INTERVAL` in `rust/networking/src/discovery.rs`), so raw connection updates can arrive faster than `DEFAULT_ELECTION_TIMEOUT`; without this gating each update cancelled and restarted the campaign before it could elect a master, livelocking formation (worst at simultaneous multi-node cold start). Discovery tries advertised addresses, slows failed link-local retries after another path connects, and requires three consecutive five-second ping failures before closing a socket (`rust/networking/src/discovery.rs`).
 - **Failover:** re-election picks a new master, which seeds its session from the node's prior replicated state (#273, `seed_state_for_new_session` in `src/skulk/shared/session_carryover.py`): **instances, downloads, node info maps, tracing, and bounded steward-action proposal truth carry over**; in-flight tasks, runner statuses, topology, and liveness timestamps are deliberately dropped (tasks died with the old session's plumbing; runner processes are torn down by the worker re-creation; topology/liveness must come from live gossip, since a carried topology would keep a dead node's out-edges forever). Actionable approved or dispatched steward proposals therefore reach the promoted master's exact-command recovery paths. Workers re-create runners for the carried instances through the ordinary plan loop, so placements survive a master restart with a model-reload-sized gap instead of a silent permanent 404. The election winner tears its own worker down and rebuilds it, which cancels its `RunnerSupervisor.run()` tasks; that teardown is **shielded from cancellation** (`runner_supervisor.py`) so each runner process is fully reaped (Metal reclaims its wired GPU memory on exit) before `worker.shutdown()` returns. Without the shield the join was cancelled, the old runner lingered holding its memory, and the rebuilt worker's pre-load memory guard saw the not-yet-reclaimed memory, falsely refused the re-creation, and the #290 re-place-wider path deleted the carried instance (the silent 404 this design exists to prevent). It only bit when the winner also hosted a rank of a carried instance and was memory-tight. The plan loop suppresses liveness-based instance pruning for `TOPOLOGY_SETTLE_GRACE_SECONDS` (60s) after master start so carried instances aren't deleted while topology is still rebuilding; instances whose ranks lived on the dead master are pruned after the grace. A freshly-booted node that wins election has no prior view; with restart recovery on (the default) it seeds from its own on-disk record instead of starting empty (see **Restart recovery** below). The seed is indexed as **event 0 of the new session** (a logged `StateSnapshotHydrated`, `Master._index_seed_event`): late bootstrappers receive it inside the snapshot, early bootstrappers (including the promoted node's own worker, whose bootstrap races the promotion) receive it as the live first event: one delivery path, no idx-(-1) hydration skip.
-- **Restart recovery** (initiative `initiative/restart-recovery`, `src/skulk/recovery/`): every node keeps `SKULK_DATA_HOME/recovery/cluster-intent.json` (`ClusterIntentRecorder`, checked every 5 s, re-stamped every 5 min) holding ordinary placement intents (model, sharding, meta, width, requested context, hosts and exclusions as stable `node_install_id`s), the steward proposal audit, and a freshness stamp. It is derived state, never an `apply()` input, and is written only when the node's view has applied an event and `State.restart_recovery_pending` is false. A master that starts cold (no prior replicated view, `Master(restart_recovery_enabled=True)` from `Node`) seeds event 0 with `restart_recovery_pending=True` and the record's proposals made terminal (`restored_steward_proposals`: pending becomes expired, approved or dispatched becomes failed), then orders `RestartRecoveryCompleted` from its plan loop to clear the flag only after restore. Placement restore (`_restart_recovery_events` / `_restore_recorded_placements`, helpers in `src/skulk/recovery/restore.py`) waits for `TOPOLOGY_SETTLE_GRACE_SECONDS`, then requests each recorded intent in order against the master's command-ordered card through the same path steward approvals use, threading one instance map so back-to-back placements see each other's capacity; it first prefers the machines the intent ran on (by install ID), then lets the planner choose, honoring only operator exclusions. A missing card or a `PlacementError` records `InstanceFailureRecorded` (`placement_failed`, "Could not bring back X after the restart: ...") once; restore never stops anything to make room; `PlacementInfoPendingError` retries for up to 300 s. A cold start that has seen more than one node (latched, including a master promoted mid-recovery) first chooses a record (`_choose_restart_recovery_record`): after the settling window it waits, for up to `HOST_WAIT_AFTER_SETTLE_SECONDS` (120 s), for every connected peer's `RestartRecoveryAdvert` (TELEMETRY reading: `written_at`, placement count, API port; published by each node's recorder at start, after every write, and every 60 s, held in `TelemetryView.node_restart_recovery`), takes the record most recently confirmed current (`record_sources`; own record on a tie), fetches a peer's over `GET /v1/internal/restart-recovery/record` with the advertised port, checking the answering `nodeId` (`recovery/fetch.py`; a failed fetch moves to the next freshest), and waits within the same window for that record's machines to rejoin. `candidate_addresses` tries the peer's replicated interfaces, then the advert's own `addresses` (up to `ADVERT_ADDRESS_LIMIT` 16, from `own_addresses`, loopback and link-local IPv6 left out, so a `--no-worker` node with no `NodeNetworkInterfaces` reading is still fetchable), skipping link-local IPv6, which needs a local zone. The endpoint authorizes with `_require_cluster_peer_read`: the operator mutation policy, plus `trusted_fabric_peer_read_allowed` for a direct, Origin-less, unforwarded link-local IPv4/IPv6 or IPv6 unique local peer, so Thunderbolt-only clusters (self-assigned 169.254/16) can fetch while no browser page gains access. A chosen peer record also carries its terminal proposal history into the session. Before placing, remaining intents are reconciled against existing ordinary instances (`unrestored_intents`, same model and width), so a promoted master never places twice; instances the same planning pass's dead-node cleanup will delete (`instances_on_dead_nodes`, now computed before restore) do not count, so a master promoted after its predecessor died does not lose the predecessor's placements. Each intent has its own node-information deadline. The advert wait also covers peers seen earlier in the recovery that have since left (`awaited_peers`, `_restart_recovery_observed`): one is awaited until the deadline unless it is back under a new node ID (matched by install ID), holds no record, or advertised a record no fresher than the best reachable one. An operator exclusion of a machine still absent at restore cannot be a node ID; restore puts it in `PlaceInstance.excluded_install_ids`, the instance stamps it as `BaseInstance.excluded_install_ids` (state field, default empty), `place_instance(node_install_ids=...)` excludes that machine under its current node ID once it returns (search only, never stamped as a node ID), every repair builder carries it, and the recorder unions it into the record's exclusions. `State.restart_recovery_placements` says how many models are coming back, which the dashboard shows as "Bringing back N models after the restart" through the whole settling and choosing wait: the cold-start seed sets it from the master's own record, and `RestartRecoveryStarted(placements=N, intents=...)` (control event, `_announce_restart_recovery_plan`) updates it when the plan changes, at record choice and at reconciliation with what is running; The same event also carries the settled plan itself (`intents`, applied to `State.restart_recovery_intents`): it is ordered at those same two points, only when the plan differs from the one last announced, and failover carries it, so a master promoted mid-restore skips choosing and finishes that plan even when the node whose record was chosen is gone; an empty settled plan likewise stops a successor from choosing a stale record. `PlacementIntent` lives in `shared/types/restart_recovery.py` for this, re-exported by `recovery/record.py`. `RestartRecoveryCompleted` clears the count, the plan, and the flag. The Settings toggle `restart_recovery.enabled` (`RestartRecoveryConfig`, default on, read when a master is created by `_restart_recovery_restores_placements`, so a change applies to the next restart) turns placement restore off while still restoring the terminal proposal history (nodes keep recording what runs); the seeded count is then 0. Failover carries the flag and the count so a promoted master finishes an unfinished restore. The recorder remembers install IDs for node IDs the current placements still reference, so an offline excluded machine stays excluded. A placement that leaves the view while one of its machines is disconnected stays in the record, in its original position, for `DEPARTURE_GRACE` (10 min, `carry_departed_placements`), because machines in a shutdown go down minutes apart and the last one standing must not record a layout without the others' models; it is dropped at once when all its machines are still connected (a stop or a move), when the model is running as many times as before (a repair re-placed it), or when its machines return without it. `SKULK_NO_RESTART_RECOVERY=1` turns it off.
+- **Restart recovery** (initiative `initiative/restart-recovery`, `src/skulk/recovery/`): every node keeps `SKULK_DATA_HOME/recovery/cluster-intent.json` (`ClusterIntentRecorder`, checked every 5 s, re-stamped every 5 min) holding ordinary placement intents (model, sharding, meta, width, requested context, hosts and exclusions as stable `node_install_id`s), the steward proposal audit, and a freshness stamp. It is derived state, never an `apply()` input, and is written only when the node's view has applied an event and `State.restart_recovery_pending` is false. A master that starts cold (no prior replicated view, `Master(restart_recovery_enabled=True)` from `Node`) seeds event 0 with `restart_recovery_pending=True` and the record's proposals made terminal (`restored_steward_proposals`: pending becomes expired, approved or dispatched becomes failed), then orders `RestartRecoveryCompleted` from its plan loop to clear the flag only after restore. Placement restore (`_restart_recovery_events` / `_restore_recorded_placements`, helpers in `src/skulk/recovery/restore.py`) waits for `TOPOLOGY_SETTLE_GRACE_SECONDS`, then requests each recorded intent in order against the master's command-ordered card through the same path steward approvals use, threading one instance map so back-to-back placements see each other's capacity; it first prefers the machines the intent ran on (by install ID), then lets the planner choose, honoring only operator exclusions. A missing card or a `PlacementError` records `InstanceFailureRecorded` (`placement_failed`, "Could not bring back X after the restart: ...") once; restore never stops anything to make room; `PlacementInfoPendingError` retries for up to 300 s. A cold start that has seen more than one node (latched, including a master promoted mid-recovery) first chooses a record (`_choose_restart_recovery_record`): after the settling window it waits, for up to `HOST_WAIT_AFTER_SETTLE_SECONDS` (120 s), for every connected peer's `RestartRecoveryAdvert` (TELEMETRY reading: `written_at`, placement count, API port; published by each node's recorder at start, after every write, and every 60 s, held in `TelemetryView.node_restart_recovery`), takes the record most recently confirmed current (`record_sources`; own record on a tie), fetches a peer's over `GET /v1/internal/restart-recovery/record` with the advertised port, checking the answering `nodeId` (`recovery/fetch.py`; a failed fetch moves to the next freshest), and waits within the same window for that record's machines to rejoin. `candidate_addresses` tries the peer's replicated interfaces, then the advert's own `addresses` (up to `ADVERT_ADDRESS_LIMIT` 16, from `own_addresses`, loopback and link-local IPv6 left out, so a `--no-worker` node with no `NodeNetworkInterfaces` reading is still fetchable), skipping link-local IPv6, which needs a local zone. The endpoint authorizes with `_require_cluster_peer_read`: the operator mutation policy, plus `trusted_fabric_peer_read_allowed` for a direct, Origin-less, unforwarded link-local IPv4/IPv6 or IPv6 unique local peer, so Thunderbolt-only clusters (self-assigned 169.254/16) can fetch while no browser page gains access. A chosen peer record also carries its terminal proposal history into the session. Before placing, remaining intents are reconciled against existing ordinary instances (`unrestored_intents`, same model and width), so a promoted master never places twice; instances the same planning pass's dead-node cleanup will delete (`instances_on_dead_nodes`, now computed before restore) do not count, so a master promoted after its predecessor died does not lose the predecessor's placements. Each intent has its own node-information deadline. The advert wait also covers peers seen earlier in the recovery that have since left (`awaited_peers`, `_restart_recovery_observed`): one is awaited until the deadline unless it is back under a new node ID (matched by install ID), holds no record, or advertised a record no fresher than the best reachable one. Restore retains every original stable machine exclusion in `PlaceInstance.excluded_install_ids` and `BaseInstance.excluded_install_ids` (state field, default empty), including connected machines. `place_instance(node_install_ids=...)` resolves current node IDs for search, every repair builder carries the stable IDs, and a fresh recorder retains them even if it never knew an excluded machine's previous peer ID. `State.restart_recovery_placements` says how many models are coming back, which the dashboard shows as "Bringing back N models after the restart" through the whole settling and choosing wait: the cold-start seed sets it from the master's own record, and `RestartRecoveryStarted(placements=N, intents=...)` (control event, `_announce_restart_recovery_plan`) updates it when the plan changes, at record choice and at reconciliation with what is running; The same event also carries the settled plan itself (`intents`, applied to `State.restart_recovery_intents`): it is ordered at those same two points, only when the plan differs from the one last announced, and failover carries it, so a master promoted mid-restore skips choosing and finishes that plan even when the node whose record was chosen is gone; an empty settled plan likewise stops a successor from choosing a stale record. `PlacementIntent` lives in `shared/types/restart_recovery.py` for this, re-exported by `recovery/record.py`. `RestartRecoveryCompleted` clears the count, the plan, and the flag. The Settings toggle `restart_recovery.enabled` (`RestartRecoveryConfig`, default on, read when a master is created by `_restart_recovery_restores_placements`, so a change applies to the next restart) turns placement restore off while still restoring the terminal proposal history (nodes keep recording what runs); the seeded count is then 0. Failover carries the flag and the count so a promoted master finishes an unfinished restore. The recorder remembers install IDs for node IDs the current placements still reference, so an offline excluded machine stays excluded. A placement that leaves the view while one of its machines is disconnected stays in the record, in its original position, for `DEPARTURE_GRACE` (10 min, `carry_departed_placements`), because machines in a shutdown go down minutes apart and the last one standing must not record a layout without the others' models; it is dropped at once when all its machines are still connected (a stop or a move), when the model is running as many times as before (a repair re-placed it), or when its machines return without it. `SKULK_NO_RESTART_RECOVERY=1` turns it off.
 
 ### Worker
+
+- `Worker.run()` retires every owned event, connection and media receiver in its
+  outer `finally`, including cancellation before task-group startup. Closure is
+  idempotent and precedes joined native cleanup. A retired rendezvous subscriber
+  cannot retain the topic's fan-out or block a live API's audio-source request;
+  `shutdown()` still waits for native cleanup before replacement.
+
+- `run()` owns one cancellation scope across startup and supervised tasks.
+  `shutdown()` records retirement even before the scheduled coroutine enters,
+  cancels that scope when available, and joins `_stopped` after shielded native
+  cleanup. Off-loop startup reads drain before retirement returns; a cancelled
+  startup cannot later advertise capacity or start a replacement task group.
 
 - **Role:** receives indexed events, applies them locally, downloads model weights, spawns + supervises runner subprocesses, dispatches tasks
 - **Lives in:** `src/skulk/worker/main.py`; planning at `src/skulk/worker/plan.py`
@@ -363,6 +630,7 @@ before resuming workloads.
 - **Lives in:** `src/skulk/routing/` (Python wrapper); `rust/networking/` + `rust/skulk_pyo3_bindings/` (Rust libp2p impl + PyO3 bindings)
 - **Topics:** see "Pubsub topics" below
 - **Discovery:** mDNS by default; `--bootstrap-peers` multiaddrs for explicit static peers
+- **Subscription repair:** the pinned `rust/vendor/libp2p-gossipsub/` backport reannounces existing local subscriptions on each additional connection and on close-with-remaining. This repairs a `Subscribe` prefetched by the dying handler. First-connection peer scoring, blacklisting, final-disconnect cleanup and local subscriptions remain authoritative; protocol ids, authentication, framing and namespace/key derivation are unchanged.
 
 ### Election
 
@@ -787,6 +1055,15 @@ before resuming workloads.
 
 ### Extensions (plugins)
 
+- **Signed dependency roots:** `runtime_artifacts.py` accepts isolated runtime
+  protocols 2 and 3. V2 signed bytes/claims remain unchanged; v3 requires 1–8
+  unique canonical `application_roots` present in its exact signed wheel
+  inventory. Before pip, v3's graph from declared roots plus launcher-provider
+  wheels must cover every package. Metadata, native tags, hashes, dependency
+  versions, URL/extra refusal and archive bounds remain enforced. Verification
+  imports no provider SDK and resolves nothing online. Deploy this reader before
+  offering v3 capability releases.
+
 - **Proposal review:** `proposal_review.py` exports `ProposalReference`, summary,
   field, page and review models plus `NodeProposalReviewProvider`. `api/plugins.py`
   exposes read-scoped per-node proposal listing and exact-ID/digest review. Maximum
@@ -810,16 +1087,22 @@ before resuming workloads.
   No signing key crosses this interface. Overall tool deadlines: reads 5 seconds,
   inert proposal preparation 20 seconds.
 
+- **Original direct-owner identity:** `api/operator_auth.py:authenticate_capability_owner` returns the process-local `extensions/caller_identity.py:AuthenticatedOwner` only after actual socket/origin/Tailscale/ASGI request admission. Caller and issuer fields never come from headers or payloads. It names one node-local owner realm, not a human or provider account; paired/relay credentials cannot inherit it. It is not an execution grant, native root, bearer credential, discovery field or replicated State. Native dispatch retains separate live-policy/exact-destination admission.
+
 - **Node configuration:** optional `NodeConfigurationProvider` in `extensions/configuration.py`; stable installed node IDs, schema/ordinary values, enabled state, revision and schema digest. `api/plugins.py` exposes `/v1/plugins` inventory and per-node GET/POST configuration. Provider-owned storage and validation, independent of child readiness, never replicated State. `plugins:read/manage/approve` are explicit grants with no pairing defaults; `operator/plugin_scopes.py` precedes broad operation fallback on direct and relay routes. Owner-only `/v1/auth/plugin-grants` uses current encrypted pairing records and revision fences. Plugins dashboard renders ordinary schemas and preserves drafts on conflicts.
 - **Node credentials:** optional `NodeCredentialProvider` in `extensions/credentials.py`; separate per-node GET/POST credential routes expose declarations/readiness and accept bounded write-only values with exact operation/revision/schema fences. Explicit plugin scopes precede broad authorization. Managed IPC never loads the private SDK into core. Providers retain cleanup versions and admission checks; the dashboard keeps values outside Redux/browser persistence and requires refresh after conflicts or unconfirmed writes. No values enter ordinary settings, diagnostics or replicated State.
 
 - **Role:** load separately installed packages and call them at serving-path hooks; deployment-specific behavior without forking Skulk
 - **Lives in:** `src/skulk/extensions/` (`types.py` contract, `loader.py` discovery + guarded dispatch, `managed.py` isolated-owner adapter); call sites in `API.chat_completions` and `API._steward_chat_completions`
-- **Runtime artifacts and staging:** `runtime_artifacts.py` verifies the complete canonical v2 envelope, owner-provisioned `RuntimeTrust`, the manifest's Skulk version range (the recorded `skulk_build_sha256` is provenance, never a fit requirement, so a Skulk update keeps installed releases running; catalog protocol 2 listings carry the same range as `skulk_requires`, and `entry_review` fits them by host version, while protocol 1 listings keep their exact-build rule; `ACCEPTED_CATALOG_PROTOCOLS = (1, 2, 3)`), platform/Python compatibility, bundle/wheel hashes, safe archive paths and full wheel dependencies. Provider manifest policy is signed opaque data. `runtime_install.py:RuntimeInstaller` stages under protected service storage using isolated venv + offline hashed wheels, and journals `RuntimeOperation` IDs (`staging`, `staged`, `recovery_required`), release-sequence binding and monotonic trust. Waiter cancellation retains ownership until completion is durably recorded. Cached completion is reverified; interrupted generations are retained without replay. `runtime_integrity.py` seals installed files, permissions and interpreter identity; verify before private Python starts and disable bytecode writes with `-B`. Missing or changed seals require explicit recovery. Exception: `verify_or_adopt_installed_runtime` (every cached verification, under the installer lock) runs `adopt_current_interpreter` only after ordinary verification fails; it re-points the interpreter links and `pyvenv.cfg` at the running interpreter and reseals when only the base interpreter moved or changed, every other sealed member matches exactly, `pyvenv.cfg` is the sealed bytes and the Python minor version is unchanged; `interpreter-rebase.json` lets an interrupted adoption resume. `runtime_files.py` supplies protected atomic files and fixed local locks. This path does not activate services or alter logical/cleanup state.
+- **Native runtime envelope 3:** release envelope 2 retains exact canonical protocol-five manifest bytes. `native_contracts.py` uses the qualified public kernel 0.4.0rc1, full profile/source identities and exact published wheel hash/length. Native signatures/digests use `skulk.runtime/3\0`; legacy v2 signing bytes stay unchanged. Offline staging retains `native-manifest.json` and verifies its full native identity and all four fingerprints in the installed interpreter before completion. Normal selection fences changes between legacy/native semantics or native author/managed fingerprints; a state/schema label is not profile migration authority.
+- **Native call runtime envelope 4:** explicit `control_profile: "skulk.calls/1"`, public kernel 0.6.0rc1 and all six profile/source identities, with exact public wheel bytes. Signature/digest domain is `skulk.runtime/4\0`. Staging repeats six-profile and call-codec checks in the installed interpreter. The migration window accepts envelopes 2/3/4/5 while preserving old signed closures; it never swaps a newer binary into an issued generation. Selection distinguishes native transport from native calls and refuses implicit state migration. Startup qualification grants no native invocation/delegation capacity. Frozen builds collect all three cohort receipts and exact selected reader metadata/licenses; any missing receipt refuses the build.
+- **Runtime artifacts and staging:** `runtime_artifacts.py` verifies the complete canonical v2 envelope, owner-provisioned `RuntimeTrust`, the manifest's Skulk version range (the recorded `skulk_build_sha256` is provenance, never a fit requirement, so a Skulk update keeps installed releases running; catalog protocol 2 listings carry the same range as `skulk_requires`, and `entry_review` fits them by host version, while protocol 1 listings keep their exact-build rule; `ACCEPTED_CATALOG_PROTOCOLS = (1, 2, 3, 4)`), platform/Python compatibility, bundle/wheel hashes, safe archive paths and full wheel dependencies. Provider manifest policy is signed opaque data. `runtime_install.py:RuntimeInstaller` stages under protected service storage using isolated venv + offline hashed wheels, and journals `RuntimeOperation` IDs (`staging`, `staged`, `recovery_required`), release-sequence binding and monotonic trust. Waiter cancellation retains ownership until completion is durably recorded. Cached completion is reverified; interrupted generations are retained without replay. `runtime_integrity.py` seals installed files, permissions and interpreter identity; verify before private Python starts and disable bytecode writes with `-B`. Missing or changed seals require explicit recovery. Exception: `verify_or_adopt_installed_runtime` (every cached verification, under the installer lock) runs `adopt_current_interpreter` only after ordinary verification fails; it re-points the interpreter links and `pyvenv.cfg` at the running interpreter and reseals when only the base interpreter moved or changed, every other sealed member matches exactly, `pyvenv.cfg` is the sealed bytes and the Python minor version is unchanged; `interpreter-rebase.json` lets an interrupted adoption resume. `runtime_files.py` supplies protected atomic files and fixed local locks. This path does not activate services or alter logical/cleanup state.
+- **Native inference runtime envelope 5:** release3/runtime5 signature domains are `skulk.release/3\0` / `skulk.runtime/5\0`. Explicit calls2 selects exact published kernel0.7.0rc3, kernel0.7.0rc4, kernel0.7.0rc5, kernel0.7.0rc7 or stable kernel0.7.0 with portable2/managed2/handshake2/transport2/composition3; installed staging independently checks all thirteen baseline binary profiles and optional discovery1 on native7 and stable0.7.0, manifest identity and call framing. Old issued wheel closures and signing bytes remain unchanged. Selection refuses implicit interpretation/state migration. All seven cohort receipts are required by frozen packaging, preserving all five published inference closures.
+- **Native inference caller authority:** `inference_callers.py` keeps Core-issued bearer digests, credential lifetimes and per-principal exact grants outside capability backups. Settings → Inference access explicitly enrolls the dashboard or separate API clients; its `/v1/inference-access/owner` read supplies the authenticated manager-profile principal without granting authority. One-time client keys remain in component memory only. Direct-owner `/v1/inference-access` manages revision-fenced credentials/policy; enrolling a client grants no effects. `inference_enrollment.py` verifies signed runtime/descriptor/effect/domain/mode and persisted child identity without requiring readiness. `native_inference_hosts.py` / `native_inference_calls.py` expose exact unary read/inference and delegation at `/v1/native-inference`, using actual authenticated owner/client identity and the role-authenticated owner bridge. The owner repeats current permission under the physical-write fence and cancels revoked active work. Read cannot delegate inference; unrelated offline capacity cannot rewrite permission. Nullable request/credential/owner deadlines intersect; no hidden generation cap or uncertain replay. The explicit rc4 stream cohort adds all three same-host stream modes through `native_inference_streams.py` and the enrolled-bearer WebSocket. `api/server_config.py` shares the production 2 MiB WebSocket transport bound with installed checks. Portable/2 JSON values remain bounded to 64 KiB; larger contexts use multiple bounded media packets. Protocol-six packets retain separate media and per-call byte leases; terminal delivery requires native end, control completion and call-tree cleanup. Fresh write guards and root-scoped cancellation preserve sibling calls. Signed resource bounds remain independent of generation lifetime. Governed effects, remote Fabric, provider account custody and routing remain outside this adapter. `api/native_inference_service.py` shares broker custody across API adapters; protected connection replacement is serialized and drains the old generation. A trusted adapter may pin an entire observed listing, independently of fresh caller authorization; changed runtime, incarnation, signed descriptor or resource policy refuses before dispatch. Closing prevents reacquisition. The API task owns injected broker shutdown after every listener stops; relay lifespan shutdown leaves local native requests active. A standalone router closes only its own service.
 - **Runtime selection:** `runtime_selection.py:RuntimeSelector` holds installer and stopped-supervisor ownership, revalidates the signed staged generation and installed seal, journals exact intent, and atomically publishes `RuntimeSelection`. `SelectionOperation` retains pending/completed/recovery/superseded state. Explicit disable can withdraw stalled local activation/selection, with `withdraws_operation_id` retained through both journals and restart; it never runs the withdrawn release. Live work and pending withdrawal cannot be superseded. Explicit rollback preserves the highest selected sequence; expanded permissions require acceptance; incompatible state or configuration schemas require migration. A changed configuration schema is compatible only when the candidate's manifest speaks plugin protocol 3 or later (`CARRYING_PROTOCOL`: its owner validates stored settings against the new schema once and rebinds them) and `configuration_schema_compatible` finds that the new schema still accepts everything the old one did. That comparison is structural and never evaluates a schema: annotations (`title`, `description`, `default`, `examples`, `$comment`, `deprecated`) may change anywhere; a closed object without `patternProperties` may gain optional properties; and required properties may become optional. Loosening is followed only through keywords where a schema accepting more makes its parent accept more (`properties`, `items`, `prefixItems`, `additionalItems`, `additionalProperties`, `allOf`, `anyOf`). Under `not`, `if`/`then`/`else`, `oneOf`, `contains`, `propertyNames`, `dependentSchemas` and existing definitions, which a `$ref` can reach from anywhere, only annotations may change. Any other change needs migration. Disable/uninstall retains selected files and logical/cleanup state even when trust is invalid. Recovery completes only local selection, never provider acquisition. Selection is desired state, not service health; the launcher must revalidate the live core before execution.
 - **Runtime service:** `runtime_service.py:RuntimeService` runs separately from inference and executes only the freshly verified selected generation's owner, through the archive's fixed `__owner__` entrypoint or the `owner` launcher a signed wheel declares under `skulk.capability_runtime` with isolated Python and bytecode writes disabled. It owns `service.lock`, repeats trust/core/artifact/seal checks, passes a launcher lifetime pipe and persists payload-free `RuntimeServiceStatus`. Running means process existence, not readiness. Shutdown checks `supervisor.lock` after bounded owner teardown; surviving children must retain that fence. Unexpected owner exit ends this launcher lifetime without replay. Fixed OS registration remains separate from this primitive.
 - **Runtime management:** `runtime_controller.py` journals immutable `LifecycleRequest` and `LifecycleOperation` for revision-fenced activate/disable. Preview happens before stopping; accepted work outlives callers; boot recovery finishes only recorded local selection. `runtime_manager.py` owns a protected bounded local socket and up to sixteen controllers, automatically provisions the locally established transport binding and retains unavailable installations in inventory. Fixed operations are list/register/get/submit/operation/recover; no caller-supplied commands, paths, credentials or paid approvals. Terminal JSON control uses the same socket. HTTP lifecycle and OS registration are not yet wired to this primitive. The controller supervises `RuntimeService` with restarts after `_RESTART_DELAYS_SECONDS` 5/15/45/120/300 and then every 300 s while failures continue (a lifetime of `_STABLE_LIFETIME_SECONDS` 600 starts the waits over; a launcher raising `OSError`/`ValueError` after its teardown is a failed lifetime; a stop during a wait starts nothing; each restart is a new lifetime, never a replay; the supervisor fence refuses a new owner while an old one survives). `runtime_files.is_desktop_metadata` (regular `.DS_Store` and `._*` files) is skipped by the manager's installation scan, `measure_host`, the core runtime copy, the installed seal and, restated standard-library-only, `service_bootstrap.runtime_tree`.
-- **Stable manager runtime:** `service_snapshot.py` stages a local copy of the exact installed Skulk environment, effective core/bindings and declarative resources. It creates a fresh standard venv, omits editable/installer path shims, refuses unknown startup hooks and external links, compares source bytes and dependency inventory before/after, and qualifies the copied core. `ServiceSnapshot` binds a complete protected tree seal; activation needs a stopped manager. Retention: once a manager attaches on the generation selected for the host's build, `ManagedServices` removes superseded generations in the background under the installer fence (`prune_superseded_generations`). It keeps the selected one, any generation a running manager starts from, and the newest `RETAINED_PREVIOUS_GENERATIONS` (1) other complete one. A completed pass runs once per selected generation. A busy fence defers it to the next refresh, and a pass that leaves a superseded runtime behind, or fails, is retried after five minutes. The fixed standalone `service_bootstrap.py` runs with `-I -S -B`, verifies the manifest, interpreter identity and full tree before enabling Python site initialization, and execs only the generic manager with its explicit state root. It is not a replacement for Skulk installation or a same-user sandbox. OS setup remains a separate gate.
+- **Stable manager runtime:** `service_snapshot.py` stages a local copy of the exact installed Skulk environment, effective core/bindings and declarative resources. It creates a fresh standard venv, omits editable/installer path shims, refuses unknown startup hooks and external links, compares source bytes and dependency inventory before/after, and qualifies the copied core. `ServiceSnapshot` binds a complete protected tree seal; activation needs a stopped manager. Retention: once a manager attaches on the generation selected for the host's build, `ManagedServices` removes superseded generations in the background under the installer fence (`prune_superseded_generations`). It keeps the selected one, any generation a running manager starts from, and the newest `RETAINED_PREVIOUS_GENERATIONS` (1) other complete one. A completed pass runs once per selected generation. A busy fence defers it to the next refresh, and a pass that leaves a superseded runtime behind, or fails, is retried after five minutes. The fixed standalone `service_bootstrap.py` runs with `-I -S -B`, verifies the manifest, interpreter identity and full tree before enabling Python site initialization, and starts only the generic manager with its explicit state root and a fixed environment. On POSIX it replaces itself with the manager (`execve`). Windows cannot replace a running process, so there the bootstrap stays as the process the OS service watches: it joins a Job Object that ends its processes when the bootstrap's handle closes, starts the manager as a child, ignores Ctrl-C and Ctrl-Break (the manager acts on them and shuts down in order), waits, and exits with the manager's exit code; however the bootstrap ends, the manager and everything the manager started end with it. The Windows seal differs where the platform does: `venv` makes no link there, so every reparse point is refused, each member must be the account's and grant access to nobody but the account and SYSTEM, `home` in `pyvenv.cfg` must be the base interpreter's folder, and the manifest also records the base's library (`base_library_sha256`). Staging on Windows builds the environment in a child run on the base interpreter's real path, and refuses, before creating anything, a copy whose deepest file would not fit below the service root on a machine without long paths (`copied_path_excess`). Two things still do not run on Windows: staging a real copy, because host measurement (`measure_host`, `current_platform`) names macOS and Linux only and a Windows artifact family has not been named; and registering the service with the operating system (`service_registration.py`, `service_setup.py`). It is not a replacement for Skulk installation or a same-user sandbox. OS setup remains a separate gate.
 - **Private release staging:** `extensions/runtime_download.py` retains signed metadata reviews, downloads only from one owner-configured HTTPS source, verifies exact artifacts, and stages through `RuntimeInstaller` without activating. Source/trust/credential destinations require direct owner authority; explicit remote plugin grants can inspect/install only the trusted selection. Feed secrets are write-only protected references and validation errors are redacted. Retained install IDs outlive browser disconnect; interrupted work is never automatically replayed. Dashboard review/staging/activation and `skulk-plugin-service manage` share manager operations. Dashboard source setup generates identities, requires explicit publisher trust and keeps credential values out of Redux/browser persistence. Omitted source fields retain existing settings; trust updates preserve revocations. Explicit `recover_install` uses the original ID/digest with a reviewed current source revision, retains each attempt, and never moves selected/pending generations or reseals completed ones.
 - **Signed capability catalog (discovery only):** `extensions/runtime_catalog.py` reads one host-scoped catalog address with its own discovery trust and write-only credential (one atomically replaced `catalog-state.json` under the manager root holding the source, the discovery trust, its floor and the per-address floors (catalog revision floors keyed by address, document and publisher, and discovery trust floors keyed `trust\n<address>\n<document>` in the same map so older builds still read the document; a switch records the address being left and never lowers another address's trust floor, configuration compares a trust only with the target address's own floor; trust floors and catalog floors are each bounded to 32 entries separately; `revocations`, written only when not empty, keeps per private address the revocations its trust held when the host left it, carried into any later trust for that address and never into the store's or another address's; `CatalogSourceUpdate.assign_trust_revision` has the host number a trust one above the target address's floor, and `CatalogSourceStatus.assigns_trust_revisions` advertises it for the dashboard), plus `catalog-credentials/` and the `catalog.lock` fence), verifies the signed document in the release order (signature over the canonical payload before the claims are read, publisher trusted and not revoked, trust and catalog windows, protocol window with the named `catalog` refusal) and retains each verified document by digest. Reviews carry consent facts (identity, sequence, digests, size, platforms, Skulk build, permissions, capability ids, surfaces, durable operations, steward risk classes) and whether each release matches this host, never an address or credential. Built-in capability store (`extensions/capability_store.py`): `StoreTrustClient` mirrors the model registry's `TufRegistryClient` against `https://skulkapps.foxlight.ai/trust/` (`metadata/`, `targets/`), bootstrapping from the embedded `capability_store_root.json` package data (shipped since root version 1: two hardware root keys at threshold one, targets key separate from the snapshot/timestamp key; absent, the store is inactive and `builtin_store_available=false`), replaying `root_history`, and verifying one target `v1/publisher-trust.json` (a `RuntimeTrust`: revision, expiry, publishers, revoked publishers and artifacts; root and role keys may be ECDSA P-256 or Ed25519); it keeps a hash-bound `last-known-good-trust.json` under `<manager root>/store-trust/` that is also the store trust's revision floor (older or same-revision-different trust refused), uses it alone when offline or when a refresh fails, and refuses an expired trust. `HostCatalog` treats a state with no source and no trust as the built-in store (`configured=true`, `builtin_store=true`), seeds `catalog-state.json` with the store's catalog address (`https://skulkapps.foxlight.ai/catalog/catalog.json`, anonymous) and verified trust on the first read, and on each read while the source is the store applies only a strictly newer trust revision, also after the held trust has expired, exactly as published, with no revocation merge; the store budget is 8 seconds inside the request deadline. `configure_catalog` reserves the store's address and requires both `base_url` and `trust` to move off the store; `use_builtin_catalog` (`HostCatalog.use_builtin_store`, revision-fenced, under `catalog.lock`) switches back with the store's trust as published, independent of the private trust's revision and revocations; `configure_catalog` merges prior revocations only within a private catalog's own history, never from the store's trust. `CatalogRequest` and `CatalogStoreRequest` carry the node's `offline` mode because the manager runs with a fixed environment. Refusal codes `catalog_store_unavailable`, `catalog_store_trust_unavailable`, `catalog_source_reserved`. Store-bound installations: follower status is `ReleaseSource.follows_store` in `release-source.json` (omitted when false so older builds still read private records; `SourceStatus.follows_store` reports it), with `ReleaseSource.store_trust` (`StoreTrustRecord`: the store revision and digest last taken). `RuntimeDownloads.configure` and `follow_trust` install the source record and the trust as one step: a `trust-transition.json` journal lands first, both files are written, the journal is removed; `source()` completes a pending journal before anything reads either file, the manager completes it when it loads an installation before the owner can start (`RuntimeDownloads.recover_transition`), and an unreadable journal refuses release operations and keeps the installation from starting. `follow_trust` refuses a store trust older than the one recorded, or a different one at its revision, so a read racing a renewal cannot roll a follower back; a binding keeps a follower's newer recorded trust over the catalog's older view; a refused binding's rollback restores source, trust and record in one step (`configure(restore_trust=...)`). `install_from_catalog` from the store calls `RuntimeDownloads.configure(carry_revocations=False, follows_store=True)` and gives the installation the store's trust as published at its next trust revision (`_store_release_trust`; a key differing from a not-yet-following installation's still refuses); a private-catalog bind or an owner `configure_source` passes `follows_store=False`. `RuntimeDownloads.source()` migrates a legacy `store-binding.json` marker into the record, then removes it with a directory fsync (`remove_private`). Manager request `refresh_store_trust` (`StoreTrustRequest`, carries `offline`; answers `StoreTrustRefresh` with `trust_revision`, `followed`, `deferred`) takes `HostCatalog.builtin_store_trust` (independent of the current catalog source; on a refresh timeout it falls back to the store client's retained copy), refuses with `catalog_store_trust_unavailable` when followers exist and no verified trust is in force, applies the trust to the catalog with `HostCatalog.apply_store_trust` (only on the store, only a strictly newer revision, through the same per-address floor helper as a read, skipped while a catalog operation holds the catalog), and calls `RuntimeDownloads.follow_trust` for each follower under the manager guard with one shared 10-second deadline (`_STORE_FOLLOW_SECONDS`) for installer fences: follower status is rechecked under the fence, content-equal is a no-op, otherwise the trust is rewritten at `revision + 1` with the source revision untouched; busy installations are deferred. `read_catalog` returns `CatalogRead` (`review`, `store_trust_deferred`) and on the store follows the same way with a 2-second deadline; `install_from_catalog` from the store first applies the client's retained trust to the catalog, so consent is checked against the newest verified store trust. A store renewal in a read applies only a strictly newer revision, also after the held trust expired. Any follow that defers sets the manager's retry flag, reported as `store_trust_retry` in the inventory. `ManagedServices` sends `refresh_store_trust` with the node's `offline_mode()` after an inventory refresh once due: hourly, or after five minutes when the manager refused or deferred, a read reported deferred followers, or the inventory flag rose; a renewal in flight when such a notice arrives keeps the five-minute deadline; it warns once per run of failures. `skulk-plugin-service catalog` also sends `offline_mode()`, and both terminal catalog commands accept the bare `CatalogReview` reply of a manager still running the previous build (`CatalogRead.from_reply`). Manager requests `read_catalog` (outside the manager-wide lock), `catalog_status`, `configure_catalog`, `use_builtin_catalog`, `install_from_catalog` (`HostCatalog.accepted` re-verifies the retained document under the reviewed digest and requires it to be the accepted floor for the source and publisher; the listing must fit the host; the installation is registered or reused under the manager guard, its bundle and high-water sequence checked, its source configured from the listing with `release.json`, the discovery trust and the catalog credential only for the catalog's own origin via `HostCatalog.credential_for`; inspection runs outside the guard and the review must match the listing's `release_digest`, publisher, bundle and sequence); routes `GET /v1/plugins/managed/catalog`, `GET/POST /v1/plugins/managed/catalog/source`, `POST /v1/plugins/managed/catalog/source/builtin` and `POST /v1/plugins/managed/catalog/install` (POSTs owner-only); `skulk-plugin-service catalog` and `skulk-plugin-service install-plugin --from-catalog BUNDLE_ID [--sequence N] [--platform FAMILY] [MANAGED_ID]` (`TerminalInstaller.run_from_catalog`: newest listing that fits the host, plain listings are never candidates since the host installs runtime records only, ambiguity at one sequence refused until the family is named, then the ordinary stage and activate consents). Reading the catalog selects, stages and installs nothing; installs still go through the verified release path.
 - **Live manager discovery:** `extensions/managed_services.py` watches the protected local setup connection and manager inventory; newly registered installations enter configuration and cached capability lookup without API restart. Manager unavailability independently fences admission. Existing extensions retain namespace priority. `api/managed_plugins.py` provides explicit plugin-scoped inventory, registration, selection, submit/status/recover HTTP routes, backed by the same retained local operation IDs as the terminal. Dashboard reconnect reads pending/selected operation references without replay. API shutdown releases observers, not OS service ownership.
@@ -866,8 +1149,8 @@ before resuming workloads.
 
 - **Role:** the node environment contract, executable: on-demand audit plus safe idempotent remediation over the same `NodeFacts` snapshot the capability pipeline uses
 - **Lives in:** `src/skulk/doctor/` (`checks.py` registry, `cli.py`); subcommand dispatch in `src/skulk/main.py` (before node launch wiring)
-- **Checks:** `engine-available`, `capability-conflicts`, `models-storage` (mirrors node_health's 10/2 GB disk thresholds), `dashboard-assets`. Verdicts `ok`/`degraded`/`fail`; every non-OK `CheckResult` states consequence + remediation. A crashing check degrades into a `fail` verdict rather than killing the audit.
-- **`--fix`:** provisions the pinned llama-server build (Linux, no engine present), installs `nvidia-ml-py` when NVIDIA detection is degraded by its absence, creates the models directory. `--json` for machine output. Exit codes: 0 ok, 2 degraded-only, 1 any fail.
+- **Checks:** `engine-available`, `engine-packages` (every add-on engine the node holds can be used for a new launch, read from the facts snapshot's quick file check, never hashed), `capability-conflicts`, `models-storage` (mirrors node_health's 10/2 GB disk thresholds), `dashboard-assets`. Verdicts `ok`/`degraded`/`fail`; every non-OK `CheckResult` states consequence + remediation. A crashing check degrades into a `fail` verdict rather than killing the audit.
+- **`--fix`:** provisions the pinned llama-server build (Linux, no engine present), installs `nvidia-ml-py` when NVIDIA detection is degraded by its absence, creates the models directory, and switches new launches of an add-on engine whose active build is damaged or no longer runnable to another intact build on the node's disk (the earlier one first; it deletes nothing, because only the running node knows which build a model is using). `--json` for machine output. Exit codes: 0 ok, 2 degraded-only, 1 any fail.
 - **Docs generation:** the check list in `website/docs/node-doctor.md` is GENERATED from `REGISTRY` by `scripts/generate_doctor_docs.py`; edit the registry, not the page.
 
 ### Engine provisioning (managed llama-server, #614 Phase 3)
@@ -877,6 +1160,34 @@ before resuming workloads.
 - **Behavior:** auto-runs at Linux node startup when `SKULK_LLAMA_SERVER_BIN` is unset; installs under `SKULK_ENGINES_DIR` (default `~/.local/share/skulk/engines`) and exports `SKULK_LLAMA_SERVER_BIN` for the process (runner subprocesses inherit it; the facts probe then validates the managed binary like any other). Managed-source priority: pip-installed engine wheels outrank tarball provisioning and work offline once installed. The supervised startup wrapper detects either managed engine distribution before its project sync and uses `uv sync --inexact`, because the installer-managed platform wheel deliberately lives outside the locked project resolution and an exact sync would prune it. NVIDIA tries `skulk-llama-server-cuda` (Foxlight-built binary + NVIDIA's official runtime wheels as deps) then `skulk-llama-server-vulkan`; AMD uses `skulk-llama-server-vulkan` (bundles the Apache-2.0 Khronos loader; the driver ICD, e.g. mesa-vulkan-drivers, remains the OS prerequisite). Each wheel's `llama-server-*` shim wires the loader path and execs, its `ggml-rpc-server-*` sibling shim is exported as `SKULK_RPC_SERVER_BIN` for multi-node donors, and a wheel whose version does not package `LLAMA_SERVER_PIN` (scheme `0.<build>.<rev>`) is ignored with a warning. Both wheels build from pinned upstream SOURCE in `.github/workflows/engine-wheel.yml` with sigstore build-provenance attestations (`gh attestation verify <wheel> --owner Foxlight-Foundation`). Source of truth is the Foxlight PEP 503 index on Cloudflare R2 (`wheels.foxlight.ai`, published by `scripts/publish_wheel_index.py`; the CUDA wheel's ~450MB exceeds PyPI's per-file limit); the Vulkan PyPI mirror was retired 2026-08-30, so new versions publish only to R2 while versions already on PyPI stay up. The guard step keeps manifest/packages/installer in lockstep. Variant selection for tarballs (`select_variant_chain`): NVIDIA tries `cuda` then `vulkan`. The `cuda` tarball manifest slot is empty because upstream publishes NO Linux CUDA prebuilt; the CUDA channel is the Foxlight wheel (above). When an NVIDIA node has no usable CUDA wheel at provisioning time (bare `uv sync` checkout, GPU-cloud container that skipped `install.sh`'s engine step, or a stale wheel after a pin advance), `ensure_llama_server` installs it on demand (#661): `try_install_cuda_wheel` runs `uv pip install skulk-llama-server-cuda==0.<pin>.*` against the Foxlight index (same flags as install.sh's `ENGINE_INDEX_FLAGS`), gated on the wheel's SM floor, `allow_download` (never on `--offline`), and the autoprovision opt-out. A runtime with no uv or a read-only environment that has pip (the operating-system packages) installs it for the running user instead (`_install_cuda_wheel_for_user`): the newest pin-matched, platform-compatible wheel on the Foxlight PEP 503 page is downloaded by exact URL and checked against the page's SHA-256, then `python -m pip install --isolated --no-cache-dir --only-binary :all: --index-url https://pypi.org/simple/ --target` (with `TMPDIR` inside the staging directory) stages it with NVIDIA's runtime wheels and moves it into `SKULK_ENGINES_DIR/wheels/skulk-llama-server-cuda/<pin>/`, whose `launchers/llama-server-cuda` and `launchers/ggml-rpc-server-cuda` shell launchers put the `nvidia/*/lib` directories and the engine's `bin` on `LD_LIBRARY_PATH`. Engine order is the environment CUDA wheel, then that user CUDA engine (same SM and pin gates, read by `user_cuda_llama_server`), then any other environment wheel. Failure logs the manual remediation and degrades to the Vulkan lane (an installed Vulkan wheel outranks the tarball as always), which works on bare metal but not on container clouds with compute-only driver stacks (where the pre-#661 outcome was a CPU-tagged engine on a GPU node the facts probe plainly saw). The ARM64 CUDA wheel is admitted only when the detected compute capability exactly matches the compiled `sm_121` kernel. AMD uses `vulkan` (fleet-proven RADV); no GPU uses `cpu`. Explicit overrides always win; an INVALID override is never masked by a managed binary (stays a loud `invalid_engine_binary` conflict). Opt-out: `SKULK_NO_ENGINE_AUTOPROVISION=1`. Provisioning failure logs a warning and the node starts anyway (a node must start without network). Apple Silicon macOS provisions the pinned upstream Metal build (`llama-<pin>-bin-macos-arm64.tar.gz`, Metal shaders embedded, dylibs beside the binary via `@loader_path`); its `--list-devices` Metal device derives `llama_server-metal`. That lane is gated to embeddings (`_EMBEDDING_ONLY_LANES` in `shared/backends.py`): MLX keeps owning chat on the Apple GPU, and opening it to other cards would move GGUF chat placements onto Macs before that is qualified. A bare `llama_server` tag never expands to an embedding-only lane (`expand_engine_backends`); a card names the lane, or the embedding gate opts an embedding card in. `-metal` lanes are admitted against unified memory (`backend_offloads_to_vram`, `_has_gpu_offload_backend`), and the runner launches the server under the shared parent watchdog because macOS has no PDEATHSIG. Intel Macs provision nothing.
 - **Packaged distribution:** the recommended macOS release is a signed and notarized Apple Silicon app that embeds one exact Skulk source commit, its locked runtime, native components, and built dashboard behind one application identity. Ubuntu/Debian publish `skulk` as an exact-version meta-package over `skulk-desktop` plus `skulk-runtime` for `amd64` and `arm64`; `skulk-runtime` includes the frozen runtime, launcher, dashboard, and systemd user unit and can be installed alone for a headless node. Homebrew and APT are the current update channels; the app does not yet self-update.
 - **Source installer:** `install.sh` at the repo root (#614 Phase 4): prerequisites (git/toolchain/rustup/uv) -> clone -> `uv sync` -> dashboard build through the pinned `nodejs-wheel-binaries` runtime (compatible system Node.js fallback) -> `skulk doctor --fix`. A normal install fails instead of silently omitting the UI if neither dashboard toolchain works; `--headless` is the explicit API-only opt-out. `--with-vllm` optionally prepares the same immutable vLLM 0.32.0 runtime that ordinary placement installs on first use. It uses a dedicated environment with uv-managed Python 3.12.13 (including development headers), hashed CUDA 12.9 or ROCm 7.2.3 dependency recipes, and GPU verification. It leaves explicit operator environments unchanged and discovers completed caches on restart. Related hard dependencies: `nodejs-wheel-binaries` is required on macOS/Linux so the normal installer can always build the dashboard, and `nvidia-ml-py` is required on Linux (nothing optional may be load-bearing).
+
+### Engine packages (add-on engines)
+
+- **Role:** engines Skulk does not name in its own code, delivered as signed packages and installed on the node that needs one. One package is one engine build for one platform and one accelerator class, plus an adapter program. The dashboard and the doctor call them add-on engines.
+- **Lives in:** `src/skulk/provisioning/engine_packages.py` (manifest contract, signature check, host fit), `engine_trust.py` (engine publisher trust), `engine_index.py` (the signed list of published builds), `engine_install.py` (install, activate, roll back, remove); `src/skulk/engines/` (`inventory.py`, `on_demand.py`, `launch.py`, `protocol.py`, `adapter.py`, `estimate.py`, `actions.py`, `load_results.py`, `order_record.py`, `cli.py`); `src/skulk/worker/runner/engine_package/` (the one generic runner); `src/skulk/api/engines.py` (the cluster report and change responses); `src/skulk/shared/types/engine_packages.py` and `engine_orders.py`.
+- **Identity:** engine ID `publisher.engine`; accelerator class (called the lane in code) `metal` / `cuda` / `rocm` / `vulkan` / `cpu`; backend tag `<engine name>-<lane>`; **build identity** = SHA-256 of the signed manifest claims, which is the generation directory's name, the value in `NodeResources.engine_builds` and the build stamped on a shard.
+- **Manifest:** signed by an engine publisher with Ed25519 over a domain prefix, so a capability release signature is never accepted. Names the engine archive, the adapter (`python` or native) and pinned external requirements with exact sizes and digests; a requirement may carry `unpack` (member paths and total size) so only named members of a `.whl` or `.zip` are kept. Declares platform, lane, compute targets, Skulk version range, control-protocol range, adapter Python range, generation, engine version and `conservative_overhead_bytes`. An optional `drafting` boolean (absent means false) says the build is loaded with drafting on; a manifest without it keeps the identity it always had.
+- **Trust:** `v1/engine-trust.json`, a second signed target of the capability store's TUF repository, read by `engine_trust_client()` into `SKULK_DATA_HOME/engine-trust`. Separate target, client, retained copy and revision floor from capability publisher trust. Consulted at install only; an installed package starts without it. Refusal code `trust_unavailable`.
+- **Engine store:** `ENGINE_STORE_URL` = `https://engines.foxlight.ai/`, fixed in host code and separate from the capability store, which only signs engine trust. It serves `index-v1.json` and, per build, `<directory>/manifest.json` with the archive and adapter beside it; pinned external requirements are fetched from the addresses their manifest names. Nothing there is trusted unverified.
+- **Index:** `index-v1.json` under `ENGINE_STORE_URL`, signed under its own domain prefix, at most 512 KiB, kept in `SKULK_DATA_HOME/engine-index`. Decides offers only; the kept copy is the revision floor. The worker refreshes it 60 s after start and then every 3,600 s. Entries carry channel `stable` or `candidate`.
+- **On disk:** `SKULK_ENGINES_DIR/packages/<engine id>/<lane>/<build identity>/{engine,adapter,requirements,manifest.json,installed.json}` plus `active.json` (active and previous build) and an install lock per lane. Sources: `DirectoryPackageSource` (air-gapped) or `HttpPackageSource`. Every file is checked against its signed size and digest; a generation is renamed into place only when complete. `verify_installed_engine(deep=False)` compares names, sizes, links and executable bits; `deep=True` hashes every file (done on activation and rollback).
+- **Node facts and telemetry:** `NodeFacts.engine_packages`, `engine_package_builds`, `engine_package_installable_builds`, `engine_package_overhead_bytes`, `engine_package_problems`. They reach `NodeResources.backends`, `engine_builds`, `installable_engine_builds`, `on_demand_backends`, `engine_memory_settings` (one entry per package backend tag) and `engine_packages` (`NodeEnginePackage`: status `active` / `unusable` / `offered`, build, versions, builds on disk, rollback build, problem, sizes, load results). `engine_packages` is left off the wire when empty, so a node with none is unchanged. Placement reads the first five, and from `engine_packages` only `unsupported_models` (and an offered build's download size for a preview); the rest of `engine_packages` is for the report.
+- **Unusable reasons:** an installer refusal (`installation_damaged`, `generation_missing`), a fit refusal read again at every listing (`skulk_version_unsupported`, `protocol_unsupported`, `adapter_python_unsupported`), or `backend_tag_ambiguous` (a tag claimed twice, reserved, or a built-in engine's).
+- **Engine order:** three levels, first with an answer for a node wins: the person's order for the model (`State.model_engine_orders`, at most 512 models and 16 tags each, saved per node in `SKULK_DATA_HOME/engine-orders/model-engine-orders.json`), the card's `placement.backend_preference`, then the built-in fallback with packages after built-in engines. `PlaceInstance.engine_order` and `BaseInstance.engine_order` carry an order for one launch; repairs keep it. An order only ranks.
+- **Eligibility:** a package is eligible for a model when the card names it in `placement.compatible_backends` (bare engine name or one backend tag), or when the registry's signed engine-support list has a `supported`, `upstream_compatibility` entry matching the card's `registry_architecture`, `registry_artifact_format`, quantization and a claimed capability whose `engine` is the package's engine name or backend tag (`registry_compatible_backends_for_node`, read through `_card_platform_backends`). A card without a curated architecture carries `unknown:<card id>`, so an entry for it covers that card only. `place_instance` takes every package off offer for a placement with a `system_role` (`without_engine_packages`): the steward needs tools and the package chat dialect has none. `_card_platform_backends` drops package tags for a card that serves music, image, video, speech, embeddings or separation; a text card with a `vision` section keeps them, and the runner refuses an image request (`unsupported_request_reason`).
+- **Admission:** weights plus the build's declared overhead. Before dispatching a load the worker asks the adapter (`estimate`, 10 s) and sends `EnginePackageNeedStated`; the master keeps `State.engine_package_needs[runner]` and reserves the larger of that and its own estimate. The engine reports need only, never what is free.
+- **Load settings (`worker/runner/engine_package/request.py`):** stated outright to the adapter for both `estimate` and `load`: the stamped context window, one stream (`PARALLEL_STREAMS`), cache precision `default`, and `drafting`, which is the installed build's manifest claim and nothing else. A load whose applied settings differ from the stated ones fails (`settings_changed`). Requests beyond the stream count wait in the runner's own queue (`ServedConcurrentDispatch` with `queue_admitted=True`, bound `MAX_WAITING_REQUESTS` = 256, the supervisor task channel's figure), oldest first; the loop keeps reading and acknowledging while its slot is busy, so the worker's `start_task` never waits on it and a `CancelTask` for a waiting request is delivered and drops it before it reaches the engine. A request past the bound fails at once with `WAITING_LIMIT_MESSAGE`. The queue-less form of the loop must not be used at one slot: it stops reading after the first waiting request, which holds the worker's planning loop until the slot frees.
+- **Install on demand:** an offered build is placed like a built-in on-demand engine. The worker's `InstallEngine` task (`engine` = package engine name, `expected_build` = the stamped build) installs and activates exactly that build; `LoadModel` waits. The runner process starts before the install (so the model downloads meanwhile): the worker tells it the package is on its way (`RunnerSupervisor.create(engine_package_awaited=True)`), and the generic runner then reads the package at load instead of refusing an unknown engine at start. A package nobody is installing is still refused at start. The same gates apply as for built-in engines: offline, `SKULK_NO_ENGINE_AUTOPROVISION=1`, a node that runs no models, or packages turned off.
+- **Launch contract (`engines/launch.py`):** a Python adapter runs under this node's interpreter in isolated mode with bytecode writing off; a native adapter runs directly. Environment built from nothing: `SKULK_ENGINE_ID`, `SKULK_ENGINE_LANE`, `SKULK_ENGINE_BUILD_DIGEST`, `SKULK_ENGINE_GENERATION`, `SKULK_ENGINE_EXECUTABLE`, `SKULK_ENGINE_STATE`, `SKULK_ENGINE_REQUIREMENTS` when the package pins requirements, a private home, cache and temporary directory, `PATH=/usr/bin:/bin`. Working directory is the state directory `SKULK_ENGINES_DIR/package-state/<build identity>`; the generation is never written; standard error goes to a private log capped at 8 MiB.
+- **Control protocol (`engines/protocol.py`, version 1):** four-byte big-endian length then a UTF-8 JSON object of at most 64 KiB, over the adapter's standard input and output. Messages: `hello`, `describe`, `probe`, `estimate`, `load`, `health`, `cancel`, `unload`, `stop`, and `error`. Each carries `type`, `sequence` and `build_digest`. Unknown fields and types are refused. Deadlines: start 30 s, default call 30 s, load 900 s, health and cancel 10 s, unload 20 s. Calls are serialized and never replayed after an uncertain outcome; a channel failure ends the session and its process group.
+- **Data path:** `load` returns a loopback port serving chat dialect version 1 (`POST /v1/chat/completions`, streamed, with usage). The runner proxies generation to it. A 400 whose `code` or `type` is `context_length_exceeded` is a context overflow. The dialect carries no tools, images or logprobs: `engines/dialect.py` holds the rule, the API's shared text dispatch point (`_send_text_generation_with_images`) answers 400 before dispatch when every instance the request could reach runs on a package (`engine_package_refusal`), and the runner applies the same rule as the final guard.
+- **Load results:** `engines/load_results.py` keeps the newest result per build (`loaded`, `refused` with the engine's code, `failed`) in process memory, bounded to 64 tags and 16 builds per tag, and attaches them to the report. Never persisted or replicated, and as last results never read by placement.
+- **Refused loads fall back:** a typed load refusal is marked `engine-load-refused`. The worker sends `RefuseInstancePlacement` with `engine_refusal_code`; the master (`_replace_engine_refused_instance`) deletes the instance, records the failure (`placement_failed`, the engine's code only) and places the model again at the same width with the refusing build off offer (`without_engine_builds`), so the model's engine order picks the next engine. The refused instance's nodes are tried first (`required_nodes`), then the cluster. `_engine_refusal_lineage` (master-local, at most 256) carries every build that refused earlier in the same chain to the replacement, so a chain is bounded by the number of builds. With no other engine the instance is torn down and the record says so. The node stays eligible for other models.
+- **Unsupported models:** a refusal with code `unsupported_model` depends on the build and the model only. The node keeps it per build and model (`EngineLoadResults.unsupported_for_tag`, at most 32 per tag, cleared by a later successful load of that model on that build, by the build leaving the node, or by a restart) and reports it as `NodeEnginePackage.unsupported_models`. `place_instance` and the unstamped shards of `add_instance_to_placements` take every build that any node reports for the model off offer (`engine_builds_unsupporting`), on every node that holds or could install it, so later launches, repairs and previews go straight to the next engine. Other refusal codes are not remembered. A shard that names its engine explicitly keeps it.
+- **Changes:** `change_engine_package()` (`engines/actions.py`) activates, rolls back or removes on the node that holds the package. Refusal codes: `packages_disabled`, `generation_missing`, `installation_damaged`, the three fit codes, `generation_active`, `generation_in_use`. Flow: API waits up to 100 s; master orders `EnginePackageChangeRequested` with a 120 s expiry; the target worker answers `EnginePackageChangeCompleted` with its fresh `NodeResources`.
+- **Settings:** `engines.packages_enabled` and `engines.package_channel` in `skulk.yaml`, re-read by each worker every 60 s. `SKULK_ENGINE_PACKAGES_DISABLE=1` turns packages off on one node at launch. With packages off the inventory is empty whatever is installed, and `GET /v1/engines` reports `packagesEnabled: false`.
+- **Surfaces:** `GET /v1/engines`, `POST /v1/engines/{engine_id}/{activate,rollback,remove}`, `GET /models/engine-orders`, `PUT` and `DELETE /models/engine-order`; `skulk engines list|activate|rollback|remove`; dashboard Settings, Add-on engines, "Engines on your machines"; doctor check `engine-packages`.
+- **Invariants:** no engine name in core; a node with no package and none offered is byte-for-byte unchanged; a running model keeps its build; nothing a model runs on is removed; engine trust and capability trust never share a key or a client; the index never causes or authorizes an installation.
 
 ### Storage
 
@@ -917,6 +1228,15 @@ Defined in `src/skulk/routing/topics.py`.
 ### Telemetry plane (#279)
 
 `TELEMETRY` carries readings that are **last-write-wins and not decisions** instead of event-sourcing them into `State`. Local producers offer without blocking into a 256-key `OrderedDict`: an existing node/reading key is replaced, and only a full map of distinct keys evicts its oldest entry. Download progress keys also include model ID. One serialized packet can wait beyond the in-flight publish. A dedicated Python egress loop feeds a second Rust gossipsub behavior negotiated under `/skulk/telemetry/meshsub`, with independent per-peer handler queues from ordinary control and election traffic. `GET /v1/diagnostics/telemetry` exposes aggregate capacities, depths, coalescing, drops, publish failures/bytes, no-peer publish count, and pending age without retaining payloads or completed identifiers. No-peer publish outcomes (`NoPeersSubscribedToTopicError`) are counted distinctly from transport-pressure failures and, when sustained past 30s, emit a rate-limited (60s) warning naming the consequence: a connected node whose telemetry protocol has no peers is invisible to membership while looking healthy locally, the signature of a build/wire mismatch (#660; observed live as a fully-synced ghost node during the 2026-07-22 remote-join spike).
+
+The Rust telemetry publisher additionally reports its actual subscriber state
+when `NoPeersSubscribedToTopic` persists with authenticated connected peers:
+30-second grace, then at most one warning per 60 seconds. Counts cover connected
+peers, known telemetry peers and negotiated protocol counts, topic subscribers and mesh peers, plus
+the local subscription flag. No peer identifiers, addresses or payloads are
+retained. A standalone node stays quiet. Reporting changes neither wire protocol
+nor subscriptions; it uses normal PyO3 warning logging, not a RUST_LOG debug
+filter or the suppressed raw gossipsub behaviour dumps.
 
 **Performance envelopes (observe-only; adaptive concurrency, Phase 0).** The API node records one observation per completed generation into an in-memory `PerformanceEnvelopeRegistry` (`src/skulk/api/performance_envelope.py`), keyed by `(hardware class, model, engine+backend, quantization)` and bucketed by the in-flight concurrency the serving instance was handling when the generation began. Each bucket keeps a bounded reservoir of time-to-first-token and steady-state decode-rate samples; the read side computes per-bucket p50/p90 TTFT, mean/p50 decode tokens/second, aggregate decode throughput, and a simple knee (the concurrency where aggregate throughput peaks). A stream tap (`API._tap_performance_envelope`, a guarded passthrough alongside the field-telemetry tap) feeds it, and it wraps **every** text-generation surface through one shared helper (`API._tapped_text_stream`: chat completions, the Claude/Responses adapters, the Ollama endpoints, realtime assistant turns), not only `/v1/chat/completions`. Concurrency attribution is per serving instance and comes from the runner itself: the **served engines** (`llama_server`, vLLM) stamp their own serving node, resolved backend, in-flight-at-admission count, and batching mode onto the terminal `GenerationStats` (`ServedConcurrentDispatch.stamp_runner_stats`), and the **in-process MLX runner** does the same (`Runner._stamp_stats` in `worker/runner/llm_inference/`), reporting `serving_batches=True` and its batch position at admission when running the batch generator (`BatchGenerator`), serial when running the `SequentialGenerator`. The **in-process `llama_cpp` runner** stamps through the same mixin fields at its width of 1 (#692), on both the streaming and tool paths, so the registry sees the engine that was previously invisible to it. So the observation is correct across replicas and when several API nodes drive one instance, and reflects the true batch width regardless of engine. MLX is a batching engine on the batch path, not serial, which is why it must report rather than let the API guess. Only when a runner reports no serving node (a stats-less terminal, or the pre-gossip window before the shard's `resolved_backend` is stamped) does the tap fall back to this API node's outstanding-request count (`_resolve_envelope_context`, which records only when exactly one instance serves the model and skips served backends it cannot classify without the stamp). Hardware class comes from the serving node's `AcceleratorMetrics` + RAM tier via `hardware_class()`; quantization from the model card. It is exposed through `GET /v1/diagnostics/performance-envelopes` (local) and `/v1/diagnostics/performance-envelopes/cluster` (fan-out), rendered by the dashboard Performance tab. The explicit benchmark API retains the non-identifying `serving_batches` and `in_flight_at_admission` values so black-box release qualification can prove real batching; ordinary generation streams redact all runner-attribution fields, and node ids plus backend tags are always redacted. It changes no serving behavior and never touches `State`, the event log, or the telemetry gossip plane; the schema mirrors the harness `concurrent` suite fields so offline and online curves compose. The runner-reported serving fields on `GenerationStats` ride the DATA plane, so this is a same-version-fleet wire addition.
 
@@ -1016,6 +1336,10 @@ Discriminated union at `src/skulk/shared/types/events.py`. Selected events:
 | `TracesCollected` | Runner IPC emits trace events for one rank | Runner supervisor diverts it to `TRACE_DATA`; the master rejects any legacy event copy |
 | `TracesMerged` | Legacy decode-only trace envelope | Not emitted; the owning API merges `TRACE_DATA` packets directly |
 | `TracingStateChanged` | Cluster tracing toggle changes | All nodes |
+| `EnginePackageNeedStated` | A worker asked an engine package's adapter what one placed load takes, after its own memory check passed | All nodes: `State.engine_package_needs[runner_id]`; the master reserves the larger of it and its own estimate; removed with the placement |
+| `EnginePackageChangeRequested` | The master orders a `ChangeEnginePackage` command; carries target and owner nodes, engine ID, lane, action, optional build and an expiry | The target node's worker makes the change; a replay after the expiry changes nothing |
+| `EnginePackageChangeCompleted` | The target worker finished or refused an engine package change; a success carries its fresh `NodeResources`, a refusal a short code | The owning API answers its caller; the master puts the node's reported facts into its telemetry view before the answer is broadcast, so a launch sent straight after is stamped with the build that is now active |
+| `ModelEngineOrderChanged` | A person's engine order for a model was set or cleared | All nodes: `State.model_engine_orders`; each node also saves it to its own file |
 | `StagedModelEvicted` | A store-deleted model's locally-staged copies should be dropped fleet-wide (#427) | All nodes: `apply` removes the model's download entries from State (so the planner re-stages on a future placement instead of loading deleted files); each worker reacts by `rmtree`-ing the model's staged directory (`_evict_staged_model` → `ModelStoreClient.evict_shard`, which never touches the store's canonical copy) |
 
 Apply function: `src/skulk/shared/apply.py::apply`, a pure `(State, IndexedEvent) -> State`.
@@ -1032,16 +1356,18 @@ Discriminated union at `src/skulk/shared/types/commands.py`. Carried as `Forward
 
 | Command | What it requests | Master action |
 |---|---|---|
-| `PlaceInstance` | Spin up a model on the cluster. Optional `excluded_nodes: list[NodeId]`: planner treats those nodes as if absent for *this placement only*; already-running instances on them are not affected. Optional `excluded_install_ids: list[UUID]` (restart recovery and repair builders only): machines excluded while absent, excluded under their current node ID when connected and stamped on the instance. | Pick ranks based on memory + topology (filtered by `excluded_nodes` and positive `zenoh_isolated` data-plane evidence); emit `InstanceCreated`. Unknown Zenoh peer counts remain eligible during startup, while an otherwise viable cycle touching a node that reports zero peers is rejected before a runner is created. Memory admission is per-node (Tensor = even split, Pipeline = proportional to available): a node's weight share x an engine-aware overhead factor (`memory_overhead_factor`, 1.30 for MLX / 1.10 for GGUF; see below) + an explicit KV-cache reservation for `KV_CONTEXT_BUDGET_TOKENS` (8192, the admission **floor**, NOT the served size: the runner serves the larger memory-fit window from `instance_context_token_limit`, up to the card's max, which fits because it is derived from this same per-node working set; a card whose own advertised max context is below 8192 serves that smaller max, a gguf card whose fit is uncomputable clamps back to this floor to avoid a load-time OOM, and a gguf instance on a node WITHOUT discrete VRAM, whose window is committed in system RAM, is sized from the live `ram_available` the master admitted the placement against, capped at the working-set ceiling and the static fit and never below this floor, keeping the floor when no live reading exists) + `MEMORY_OVERHEAD_FLOOR` (256 MB), each node capped at `GPU_WORKING_SET_FRACTION` (0.75) of `ram_total` (the Metal GPU working-set ceiling, since gossiped `ram_available` can exceed what the GPU may wire). On macOS the gossiped `ram_available` is itself the GPU-wireable figure `total − wired − anonymous − compressor` (vm_stat snapshot per telemetry sample; see `MemoryUsage` below) rather than the naive free-plus-inactive figure that counted reclaimable file cache as used. A node that reports **discrete GPU VRAM** (AMD/NVIDIA `vram_total_bytes` in `node_system`) is instead admitted against its usable VRAM (`min(vram_total − vram_used, GPU_VRAM_WORKING_SET_FRACTION (0.90) × vram_total)` via `usable_vram_by_node`), because a GPU-offload engine (llama.cpp/vLLM) allocates weights + KV from VRAM, not system RAM (e.g. a Strix Halo's 64 GB VRAM pool, separate from its 64 GB system RAM, which a 0.75×system-RAM cap would wrongly refuse). On a **unified-memory APU** node (the accelerator's GTT spans the whole system: `gtt_total_bytes > vram_total_bytes` AND `gtt_total_bytes ≥ ram_total`) usable GPU memory is the working-set-capped VRAM (`0.90 × vram_total`) plus the system RAM the GPU can map via GTT, minus `UMA_GPU_OS_HEADROOM` (16 GB), so a model larger than the BIOS VRAM carve-out runs through GTT (e.g. a 58.5 GB GGUF gpt-oss-120B on a 128 GB Strix Halo with a 64 GB carve-out). The dual gate matters because a discrete amdgpu card also reports a `gtt_total_bytes` (its default can equal VRAM); requiring GTT to cover all of system RAM keeps a dedicated card on the conservative VRAM-only path. Apple unified-memory nodes report no discrete VRAM and keep the system-RAM ceiling. The weight-overhead factor is engine-aware (`memory_overhead_factor`): GGUF/llama.cpp models use `LLAMA_CPP_MEMORY_OVERHEAD_FACTOR` (1.10), lighter than MLX's 1.30, because the C++ runtime carries no MLX buffer cache or Python interpreter overhead. Estimation lives in `skulk.shared.models.memory_estimate`, shared with the worker's local pre-spawn OOM guard so the two checks use the same estimator. The worker guard (`_local_shard_fit_error`, `footprint_exceeds_usable`) applies a `_LOAD_FIT_TOLERANCE` (10%): it refuses only when the footprint exceeds *live* usable beyond that margin, because the footprint is already padded (overhead factor + KV + floor) and the master admits on a *gossiped* figure that can sit a few hundred MB above the worker's live reading. Without the tolerance a sub-GB live-versus-gossip jitter flips a master-admitted borderline split to a refusal (#383: a 0.2GB / 2% miss refused a 24B model at the LoadModel re-check across a 3-node ring); a gross shortfall still refuses, preserving the leak-on-OOM guard. Failures raise typed `PlacementError`s, with `PlacementInfoPendingError` for the cluster-startup windows where cluster info has not finished gossiping (connection edges lag identities; memory info lags the edges). The API dry-runs placement before forwarding (400 on impossible, 503 after a 15s wait on pending info). Instance listener ports (ring `ephemeral_port`, JACCL coordinator, RPC donor ports) are allocated by `random_ephemeral_port` from the reserved band `_PLACEMENT_PORT_RANGE` (24000-31999), below BOTH the Linux (32768+) and macOS (49152+) OS ephemeral ranges, and exclude ports already held by live instances (`_listener_ports_in_use`), so a placement's listener can never collide with a short-lived OS connection or a sibling instance; band exhaustion raises `PlacementError` loudly instead of looping (#457). |
+| `PlaceInstance` | Spin up a model on the cluster. Optional `excluded_nodes: list[NodeId]`: planner treats those nodes as if absent for *this placement only*; already-running instances on them are not affected. Optional `excluded_install_ids: list[UUID]` retains explicit stable machine exclusions, whether connected or absent; restore and repair carry them, and placement resolves current node IDs for each attempt. | Pick ranks based on memory + topology (filtered by `excluded_nodes` and positive `zenoh_isolated` data-plane evidence); emit `InstanceCreated`. Unknown Zenoh peer counts remain eligible during startup, while an otherwise viable cycle touching a node that reports zero peers is rejected before a runner is created. Memory admission is per-node (Tensor = even split, Pipeline = proportional to available): a node's weight share x an engine-aware overhead factor (`memory_overhead_factor`, 1.30 for MLX / 1.10 for GGUF; see below) + an explicit KV-cache reservation for `KV_CONTEXT_BUDGET_TOKENS` (8192, the admission **floor**, NOT the served size: the runner serves the larger memory-fit window from `instance_context_token_limit`, up to the card's max, which fits because it is derived from this same per-node working set; a card whose own advertised max context is below 8192 serves that smaller max, a gguf card whose fit is uncomputable clamps back to this floor to avoid a load-time OOM, and a gguf instance on a node WITHOUT discrete VRAM, whose window is committed in system RAM, is sized from the live `ram_available` the master admitted the placement against, capped at the working-set ceiling and the static fit and never below this floor, keeping the floor when no live reading exists) + `MEMORY_OVERHEAD_FLOOR` (256 MB), each node capped at `GPU_WORKING_SET_FRACTION` (0.75) of `ram_total` (the Metal GPU working-set ceiling, since gossiped `ram_available` can exceed what the GPU may wire). On macOS the gossiped `ram_available` is itself the GPU-wireable figure `total − wired − anonymous − compressor` (vm_stat snapshot per telemetry sample; see `MemoryUsage` below) rather than the naive free-plus-inactive figure that counted reclaimable file cache as used. A node that reports **discrete GPU VRAM** (AMD/NVIDIA `vram_total_bytes` in `node_system`) is instead admitted against its usable VRAM (`min(vram_total − vram_used, GPU_VRAM_WORKING_SET_FRACTION (0.90) × vram_total)` via `usable_vram_by_node`), because a GPU-offload engine (llama.cpp/vLLM) allocates weights + KV from VRAM, not system RAM (e.g. a Strix Halo's 64 GB VRAM pool, separate from its 64 GB system RAM, which a 0.75×system-RAM cap would wrongly refuse). On a **unified-memory APU** node (the accelerator's GTT spans the whole system: `gtt_total_bytes > vram_total_bytes` AND `gtt_total_bytes ≥ ram_total`) usable GPU memory is the working-set-capped VRAM (`0.90 × vram_total`) plus the system RAM the GPU can map via GTT, minus `UMA_GPU_OS_HEADROOM` (16 GB), so a model larger than the BIOS VRAM carve-out runs through GTT (e.g. a 58.5 GB GGUF gpt-oss-120B on a 128 GB Strix Halo with a 64 GB carve-out). The dual gate matters because a discrete amdgpu card also reports a `gtt_total_bytes` (its default can equal VRAM); requiring GTT to cover all of system RAM keeps a dedicated card on the conservative VRAM-only path. Apple unified-memory nodes report no discrete VRAM and keep the system-RAM ceiling. The weight-overhead factor is engine-aware (`memory_overhead_factor`): GGUF/llama.cpp models use `LLAMA_CPP_MEMORY_OVERHEAD_FACTOR` (1.10), lighter than MLX's 1.30, because the C++ runtime carries no MLX buffer cache or Python interpreter overhead. Estimation lives in `skulk.shared.models.memory_estimate`, shared with the worker's local pre-spawn OOM guard so the two checks use the same estimator. The worker guard (`_local_shard_fit_error`, `footprint_exceeds_usable`) applies a `_LOAD_FIT_TOLERANCE` (10%): it refuses only when the footprint exceeds *live* usable beyond that margin, because the footprint is already padded (overhead factor + KV + floor) and the master admits on a *gossiped* figure that can sit a few hundred MB above the worker's live reading. Without the tolerance a sub-GB live-versus-gossip jitter flips a master-admitted borderline split to a refusal (#383: a 0.2GB / 2% miss refused a 24B model at the LoadModel re-check across a 3-node ring); a gross shortfall still refuses, preserving the leak-on-OOM guard. Failures raise typed `PlacementError`s, with `PlacementInfoPendingError` for the cluster-startup windows where cluster info has not finished gossiping (connection edges lag identities; memory info lags the edges). The API dry-runs placement before forwarding (400 on impossible, 503 after a 15s wait on pending info). Instance listener ports (ring `ephemeral_port`, JACCL coordinator, RPC donor ports) are allocated by `random_ephemeral_port` from the reserved band `_PLACEMENT_PORT_RANGE` (24000-31999), below BOTH the Linux (32768+) and macOS (49152+) OS ephemeral ranges, and exclude ports already held by live instances (`_listener_ports_in_use`), so a placement's listener can never collide with a short-lived OS connection or a sibling instance; band exhaustion raises `PlacementError` loudly instead of looping (#457). |
 | `DeleteInstance` | Tear down a placed model | Emit `InstanceDeleted`; workers tear down runners |
 | `FailInstance` | Worker reports a terminal runner or immutable model-identity failure with a stable category and bounded payload-free explanation. | Emit `InstanceFailureRecorded` before the normal `InstanceDeleted` teardown; an unknown/already-removed instance is an idempotent no-op. |
-| `RefuseInstancePlacement` | Worker → master: this node cannot fit its shard at load time (the live GPU-wireable reading sits below what the gossiped telemetry admitted). Carries `instance_id`, `node_id`, `reason`. | Delete the refused instance and **re-place the same model one node wider** (`min_nodes` = refused width + 1, via `replacement_command_for_refused_instance` + `place_instance`), so each node holds a smaller share. If no wider cycle exists (`PlacementError`), the master does not stop there on a heterogeneous cluster: it **falls back to single-node width excluding the refuser** (`fallback_command_for_refused_instance`, #455), because the wider-split assumption (every node can hold a smaller share) breaks when engines differ per node (a GGUF model refused by one GPU node may still fit alone on another GPU node but can never widen onto a Mac). Fallback instances are tracked in `_fallback_placed_instances`: a refusal against a fallback placement is **terminal** (tear down, cancel the model downloads the doomed placement started via `cancel_unnecessary_downloads`, give up; #456), bounding the refusal chain at two hops so it cannot oscillate between refusers. Idempotent: a refusal for an already-removed instance is a no-op. Fixes #290 (place-then-silently-vanish on tight multi-node splits). |
+| `RefuseInstancePlacement` | Worker → master: this node cannot fit its shard at load time (the live GPU-wireable reading sits below what the gossiped telemetry admitted). Carries `instance_id`, `node_id`, `reason`, and `engine_refusal_code` when the refusal is an engine package's instead (the master then places the model again at the same width on another engine; see Engine packages). | Delete the refused instance and **re-place the same model one node wider** (`min_nodes` = refused width + 1, via `replacement_command_for_refused_instance` + `place_instance`), so each node holds a smaller share. If no wider cycle exists (`PlacementError`), the master does not stop there on a heterogeneous cluster: it **falls back to single-node width excluding the refuser** (`fallback_command_for_refused_instance`, #455), because the wider-split assumption (every node can hold a smaller share) breaks when engines differ per node (a GGUF model refused by one GPU node may still fit alone on another GPU node but can never widen onto a Mac). Fallback instances are tracked in `_fallback_placed_instances`: a refusal against a fallback placement is **terminal** (tear down, cancel the model downloads the doomed placement started via `cancel_unnecessary_downloads`, give up; #456), bounding the refusal chain at two hops so it cannot oscillate between refusers. Idempotent: a refusal for an already-removed instance is a no-op. Fixes #290 (place-then-silently-vanish on tight multi-node splits). |
 | `TaskFinished` | Mark a streaming task complete (sent by API on stream end) | Emit `TaskDeleted` (`TaskStatusUpdated(Complete)` is emitted earlier on the chunk path, not from `TaskFinished` directly) |
 | `TaskCancelled` | Cancel an in-flight command (sent by API on `/v1/cancel`) | Emit `TaskStatusUpdated(Cancelled)` |
 | `VideoGeneration` | Render one audio-video clip; carries `VideoGenerationTaskParams` and the owning API `owner_node` | Resolve the mode, pick the least-loaded instance whose card serves it, emit `TaskCreated(VideoGeneration)`; no eligible instance yields a `Failed` task plus `TaskFailed(video_mode_unavailable)` |
 | `SetTracingEnabled` | Cluster-wide tracing toggle | Emit `TracingStateChanged` |
 | `AddCustomModelCard` | User-added model card | Emit `CustomModelCardAdded`; nodes persist locally |
 | `DeleteCustomModelCard` | Remove user card. Optional `expected_card` makes the removal exact: a signed-card adoption retiring a custom override names the card it saw. | Emit `CustomModelCardDeleted`; refuse when `expected_card` is set and the ordered card differs, or when a qualification cleanup no longer owns the alias |
+| `ChangeEnginePackage` | Ask one node to activate, roll back or remove an engine package build it holds (`target_node`, `owner_node`, `engine_id`, `lane`, `action`, optional `build`; for a roll back the build is the one expected to become active, so a replay is harmless) | Emit `EnginePackageChangeRequested` with a 120-second expiry; record the answer |
+| `SetModelEngineOrder` | Set or clear a person's engine order for one model (`engine_order` of backend tags, or none to clear) | Emit `ModelEngineOrderChanged`; refuse a malformed order where the command is built |
 | `EvictStagedModel` | Drop a store-deleted model's locally-staged copies fleet-wide. Sent by the API right after `DELETE /store/models/{id}` removes the store host's canonical copy, because workers cache their own staged shards independently of the store (#427). | Emit `StagedModelEvicted` |
 
 **Download-failure recovery (#381, plan loop, not a command):** a multi-node instance whose ring forms but where one rank's model **download** fails terminally (disk full, transient HF/network error) sits at `RunnerConnected` forever: the failed rank never becomes load-ready and nothing fails or recovers it. The master's `_plan` reconcile (`_recover_download_failed_instances`, gated on the same `TOPOLOGY_SETTLE_GRACE_SECONDS` as the liveness passes) detects it via `instances_wedged_by_download_failure` (a not-all-ready instance whose any rank node carries a terminal `DownloadFailed` for the model), fails in-flight API tasks bound to it (cause surfaced), tears it down, and re-places at the **same width excluding the failed node(s)** (`replacement_command_for_download_failed_instance` + `place_instance(excluded_nodes=...)`). Every repair re-placement (this path, the #290 wider refusal re-place, and its anywhere-fallback) also carries the ORIGINAL placement's `excluded_nodes`, stamped on `BaseInstance.excluded_nodes` at placement time (#658): before the stamp, repair reconstructed intent from the instance and silently widened eligibility back to the full topology, landing repaired instances on exactly the nodes the caller excluded. `PlacementError` (no healthy node set hosts the width, e.g. a cluster-wide failure) is terminal: stop at the teardown. The search exclusions accumulate across a repair lineage: `_download_failure_lineage` (master-local, keyed by the replacement instance id, which is the replacement command id) carries every node that failed earlier in the chain into the next hop's `excluded_nodes`, while `stamped_exclusions` stays the original intent so a transient failure never becomes permanent placement intent. Without it each hop excluded only the latest failure, and because the reset below clears the stale record, a failure that repeats on every node cycled forever under new instance ids; with it a lineage makes at most one attempt per node before `PlacementError` ends it. A memory refusal (#290) of a lineage's replacement excludes the lineage's failed nodes from both its wider and fallback searches and moves the lineage to the refusal's replacement, so alternating refusal and download-failure hops stay bounded. A lineage retires (`retire_download_failure_lineages`, each recovery pass) once its replacement is all-ready or, having been seen in state, is gone; a replacement not yet seen is a pending creation and is kept. A new master starts fresh lineages. Deduped via `_download_failure_recovered` (same rationale as `_refusal_replaced`: events are emitted by the plan pass but not applied until they round-trip). A ready/serving instance is never torn down by this path even if a stale `DownloadFailed` lingers. Recovery also **consumes the terminal failure record** (#454): it emits a `NodeDownloadProgress(DownloadPending)` for each failed node+model, which `apply()` replaces over the stale `DownloadFailed`; without the reset the stale record lingered in session state and the wedge scan condemned every future placement of that model touching that node long after the cause (e.g. a freed disk) was gone. RPC donor nodes are excluded from the wedge scan (`RpcDonorShardMetadata` ranks never download the model, #328), so a stale failure on a donor cannot condemn a pooled instance.
@@ -1112,6 +1438,10 @@ evidence is refused; restored unstamped GPU-host shards reserve conservatively.
 | `/instance/placement` | GET | Compute placement preview |
 | `/store/storage` | GET | Local node's storage breakdown: staged models (size, last-use, in-use incl. companions), installed identity, verification, manifest completeness, companion ownership, explicit `locationKind` (`store_local` or `node_cache`), event-log bytes, and disk free. This direct inventory remains reconciliation truth even though operator availability is projected through telemetry. Staging eviction: `cleanup_on_deactivate` default true; not-in-use staged models kept newest-first up to `staging_keep_recent_gb` (40 GiB default), enforced at deactivate AND node startup (crash-orphan reconciliation). In use (`Worker._models_in_use`) = a live runner's model and companions, every model and companion an instance in State places on this node whether or not its runner exists (RPC donor shards excluded), and active downloads. `Worker._refresh_in_use_markers` touches each in-use model's `.last_used` marker once a minute from the planning loop; the startup pass passes `protect_used_since` so any copy used within `STARTUP_RECENT_USE_GRACE_SECONDS` (30 min) survives whatever its size, which covers process restarts (new node id) and the election winner's recreated worker. Inside each serialized store staging transaction, disk safety overrides that grace budget and evicts the idle LRU tail until the exact additional registered artifact bytes fit with 10 GiB OS headroom; resumable manifest data is credited, same-filesystem hardlinks count as zero, and every active base-plus-companion transaction and live runner is protected. An unsatisfied target becomes `DownloadFailed` before transfer; `src/skulk/store/staging_eviction.py`, `Worker.prepare_staging_transfer`. Canonical store downloads are separately serialized and admitted against their exact selected manifest without eviction; store-unreachable direct fallback applies the same reserve to the actual model cache. Companion repos (MTP sidecar / assistant / served draft / split vision weights) resolve through `companion_download_specs()` (`src/skulk/download/download_utils.py`) on every resolution path: required companions (vision) fail the load loudly, best-effort companions (sidecar/assistant/draft) log and degrade to plain decode. |
 | `/instance/previews` | GET | List candidate placements |
+| `/models/engine-orders` | GET | Every person-set engine order, with each model's card default beside it |
+| `/models/engine-order` | PUT / DELETE | Set or clear one model's engine order (`SetModelEngineOrder`); waits up to 10 s for the cluster to confirm, else 503 |
+| `/v1/engines` | GET | Every engine package a node holds or is offered, grouped by engine ID, from node telemetry; read-only; `packagesEnabled` says whether packages are on for the answering node |
+| `/v1/engines/{engine_id}/activate`, `/rollback`, `/remove` | POST | Change a package on one node (`ChangeEnginePackage`): body names `nodeId`, `lane` and, to activate or remove one build, `build`. 404 for a node, package or build that is not there, 409 for a change the node's state does not allow, 503 when the node did not answer within 100 s. Needs `operations:write` through the operator gateway |
 
 ### State / events
 
@@ -1237,6 +1567,8 @@ evidence is refused; restored unstamped GPU-host shards reserve conservatively.
 - `last_seen: Mapping[NodeId, datetime]`: last indexed control-plane event per node; **not** a heartbeat or proof of current liveness, and stale by design for healthy nodes with no changing control state
 - `topology: Topology`: cluster-wide node graph + capabilities (encoded/decoded via `TopologySnapshot` for JSON round-tripping)
 - `tracing_enabled: bool`: cluster-wide tracing flag
+- `model_engine_orders: Mapping[ModelId, tuple[str, ...]]`: each person-set engine order, backend tags most preferred first; set and cleared only by an explicit request; carried across a master change
+- `engine_package_needs: Mapping[RunnerId, int]`: bytes an engine package said a placed load takes; present only for runners on a package whose engine gave a figure; carried across a master change with the placements
 - `last_event_applied_idx: int`: water mark for the local apply
 - `node_network`, `node_thunderbolt`, `node_thunderbolt_bridge: Mapping[NodeId, *]`: the **connectivity** per-node maps that stay on the event path because they define the topology graph (see "Connectivity readings stay on the control plane" under the Telemetry plane section). They update at independent frequencies via `NodeGatheredInfo`.
 - `node_resources` (slice 1), `node_memory` + `node_system` (slice 2), and `node_identities` + `node_disk` + `node_rdma_ctl` (slice 3) are **not** `State` fields: they moved to the telemetry plane (`TelemetryView`, gossiped on `TELEMETRY`, see "Telemetry plane" above) as part of #279. `State` keeps `extra="forbid"`, so a pre-#279 snapshot carrying the old `nodeResources`/`nodeMemory`/`nodeSystem`/`nodeIdentities`/`nodeDisk`/`nodeRdmaCtl` keys is rejected, which is the intended behavior, since mixed-version clusters are unsupported and a node never reloads its own persisted `State` across restart anyway (identity is ephemeral; State is rebuilt from the event log / state-sync). An earlier before-validator that stripped those keys was removed in #294 because it broke state-sync (it forced strict Python-mode validation, rejecting ISO datetime strings like `lastSeen`).
@@ -1528,6 +1860,7 @@ Selection logic: `src/skulk/worker/engines/mlx/cache.py::make_kv_cache`. Some ba
 | `model_store` | `enabled`, `host`, `port`, `path` | Shared model store config; fresh per-node bootstrap values converge on the elected master's routable store endpoint |
 | `model_store.staging` | `enabled`, `node_cache_path`, `cleanup_on_deactivate` (default true; gates the lifecycle recency pass), `staging_keep_recent_gb` (default 40, warm-cache grace budget for idle copies; 0 = strict evict-on-deactivate) | Staging behavior. Lifecycle recency runs at deactivate + startup. Independent per-transaction capacity enforcement serializes exact registered artifact admission and transfer, protects active base-plus-companion work and live runners, and may override the grace budget to fit only the additional physical allocation plus 10 GiB OS headroom, even when lifecycle cleanup is off. Store-delete (`EvictStagedModel`) and `POST /store/purge-staging` remain separate unconditional paths |
 | `inference` | `kv_cache_backend`, `served_context_tokens` (default 32768, 256 to 1,048,576) | KV cache selection; the context window llama-server, in-process llama.cpp and vLLM placements get when the placement names none (read by the master at placement time from the converged config; MLX is unaffected) |
+| `engines` | `packages_enabled` (default true), `package_channel` (`stable` default, or `candidate`) | Whether nodes use engine packages at all, and whether they also install builds still being tested. Cluster-synced; each worker re-reads them every 60 seconds. An absent section means the defaults and is not written until a person changes one |
 | `logging` | `enabled`, `ingest_url` | Centralized logging opt-in |
 | `tracing` | `retention_days` | Saved-trace retention for the API janitor (default 3 days; 0 disables pruning) |
 | `hf_token` | (string) | Hugging Face token; propagates fleet-wide via config broadcast and join-time bootstrap (never returned by `GET /config`) |
@@ -1569,6 +1902,7 @@ The table also identifies upstream engine variables that Skulk configures.
 | `SKULK_VLLM_GPU_MEMORY_UTILIZATION` | Pins the fraction of GPU memory `vllm serve` may use (`--gpu-memory-utilization`; `src/skulk/worker/runner/vllm/runner.py`). Unset, `resolve_gpu_memory_utilization` sizes it to the instance's placement footprint: `estimate_shard_footprint` at the served window over the CUDA-visible device total (`cuDeviceTotalMem` through the driver API, which follows `CUDA_VISIBLE_DEVICES` and MIG and opens no context; NVML device 0, or host `MemTotal` on a GB10, when the driver cannot be read), rounded up to a ten-thousandth, capped at `0.90`, and never below weights plus the window's KV cache at the artifact's own geometry (`artifact_kv_bytes_per_token` over `config.json`: every layer at its widest head and KV-head count, an upper bound) plus the shared `VLLM_RUNTIME_ALLOWANCE` (a 3 GiB minimum for runtime and cold compilation, also reserved by placement and worker admission). An artifact config without that geometry or an unreadable device total keeps `0.90`, logged as a warning. An unparseable or out-of-`(0, 1]` value is ignored. Node-local serving setting. |
 | `SKULK_VLLM_MAX_CONCURRENT_REQUESTS` | Upper bound on concurrent in-flight generations the vLLM runner streams to one `vllm serve` at once (the dispatch `ThreadPoolExecutor` width; `src/skulk/worker/runner/vllm/runner.py`). Default `32`; an unparseable or below-1 value falls back to the default. A client-side admission bound (an N-permit semaphore caps submitted jobs, so excess load backpressures the task receiver rather than piling up an unbounded in-process queue), and also the server's `--max-num-seqs`, so vLLM never reserves sequence state the runner cannot use (vLLM 0.31 refuses to start a hybrid Mamba-cache model whose cap exceeds its Mamba cache blocks). |
 | `SKULK_RPC_SERVER_BIN` | Optional path to the `ggml-rpc-server` binary an RPC memory-donor runner launches (#328 multi-node GGUF pooling; `src/skulk/worker/runner/rpc_donor/runner.py`). Unset, the donor looks for `ggml-rpc-server` next to `SKULK_LLAMA_SERVER_BIN` (both build from one llama.cpp tree with `-DGGML_RPC=ON`; the upstream target was renamed from `rpc-server`). Neither present means a donor runner fails loudly at spawn. |
+| `SKULK_ENGINE_PACKAGES_DISABLE` | `1` makes this node ignore engine packages at launch, whatever `engines.packages_enabled` says: it offers none, installs none and loads no model on one. Packages on disk stay there (`src/skulk/shared/backends.py`). The `SKULK_ENGINE_ID`, `_LANE`, `_BUILD_DIGEST`, `_GENERATION`, `_EXECUTABLE`, `_STATE` and `_REQUIREMENTS` names are not settings: Skulk sets them for an adapter it starts. |
 | `SKULK_NO_ENGINE_AUTOPROVISION` | `1` disables engine auto-provisioning on this node (`src/skulk/provisioning/llama_server.py`). By default a Linux node with no `SKULK_LLAMA_SERVER_BIN` override downloads the pinned, checksum-verified upstream llama-server build at startup (Vulkan variant when an NVIDIA/AMD GPU is visible, else CPU) and exports `SKULK_LLAMA_SERVER_BIN` for the process. Node-local launch policy; explicit binary overrides always win regardless of this flag, and an invalid override is never masked by a managed binary. Managed builds install under the `SKULK_ENGINES_DIR` constant (`SKULK_DATA_HOME/engines`, so `SKULK_HOME` relocates it; not an env var of its own), keyed as `engines/llama-server/<pin>/<variant>/`. |
 | `SKULK_MODEL_REGISTRY_ENABLED` | Enables the signed external model-card registry (default `true`; tests and `SKULK_OFFLINE=true` suppress network access). Complete installed-card sidecars load first and remain active without the registry cache age limit. When no verified remote or cached catalog is available, the catalog is installed plus custom cards (Skulk ships none); custom cards still load last. |
 | `SKULK_MODEL_REGISTRY_URL` | Public TUF repository base URL. Default `https://registry.foxlight.ai/`; no administrative API is exposed there. |
@@ -1672,6 +2006,10 @@ The table also identifies upstream engine variables that Skulk configures.
 
 ## Centralized observability stack
 
+Exception tracebacks: `skulk.__init__` forces `LOGURU_DIAGNOSE=False` before
+Loguru import; node sinks explicitly disable diagnostics. Variable-value
+annotations are omitted in node, CLI, plugin and spawned-process sinks.
+
 Local Vector → VictoriaLogs → Grafana. Configuration:
 
 - `src/skulk/shared/logging.py`: loguru JSON sink to stdout
@@ -1697,6 +2035,7 @@ src/skulk/
 │   │   ├── diagnostics.py          # flight recorder, MLX memory snapshot
 │   │   ├── llm_inference/runner.py # text generation
 │   │   ├── embeddings/runner.py    # embeddings
+│   │   ├── engine_package/runner.py # any installed engine package
 │   │   └── image_models/runner.py  # image generation
 │   └── engines/mlx/
 │       ├── auto_parallel.py        # sharding strategies + dispatch
@@ -1705,6 +2044,8 @@ src/skulk/
 │       ├── utils_mlx.py            # large utility module (decomposition tracked under #130 Phase 6)
 │       ├── cache.py                # KV cache factory
 │       └── gemma4_prompt.py        # Gemma 4 prompt renderer
+├── engines/            # engine packages: launch, protocol, inventory, changes, orders, CLI
+├── provisioning/       # managed engines; engine package manifest, trust, index, install
 ├── routing/            # libp2p topics, event router, peer discovery
 ├── shared/
 │   ├── types/          # State, events, commands, tasks, chunks, diagnostics
@@ -1847,7 +2188,7 @@ support, so controllers must check live node support before and after submission
 - **Local transport renewal:** `managed_attachment.py` shares an API-lifetime `attachment.lock` across configured managed owners. Protected local records bind a generated profile ID and exact manager installation path; legacy records remain manual. Internal `AttachmentRequest` supplies the actual transport ID and live measured core digest. The manager requires its exact profile/build and an active bridge fence, stops affected owners, and uses `runtime_attachment.py` to journal old/new transport bindings under controller/service/child locks. Interrupted metadata writes recover before owner startup; selected runtimes, logical plugin IDs, settings, receipts and spending reservations are preserved. This is not cleanup enrollment and is not a remote management verb.
 - **Serve address:** `AttachmentRequest.serve_host` (omitted when absent, so its bytes are unchanged without Tailscale) carries the node's Tailscale address. `ManagedAttachment` reads `query_tailscale_status()` in a background task at most every `SERVE_ADDRESS_REFRESH_SECONDS` (60 s) and keeps the latest valid address it has seen; a failed read never withdraws it. The manager treats an absent address as "keep". A different address stops the owners, then `publish_serve_host` writes `ServeBinding` as owner-only `serve.json` into each installation under the per-installation fences and last into the manager root, whose record `RuntimeManager.serve_host` reads at startup; the owners then restart, and the next attachment finishes an interrupted write. `_load` brings each installation's `serve.json` to the recorded address before its owner starts, so a new registration receives it and an interrupted write is repaired. The file is separate from `owner.json` (owners parse it strictly) and `host.json` (an older manager must still start). Plugin protocol 3 owners pass the address to children as `Startup.serve_host`. Extension tests report no Tailscale through an autouse fixture so a developer's tailnet never restarts test owners.
 
-- **Local plugin service setup:** `service_setup.py` exposes `skulk-plugin-service setup [--system]|status` and journals source identity, generated profile, staged runtime and installation progress. `ServiceLayout.scope` is `user` (default: root `~/Library/Application Support/Skulk/plugin-service` or `$XDG_STATE_HOME/skulk/plugin-service`, launchd agent `~/Library/LaunchAgents/foundation.foxlight.skulk.plugins.plist` bootstrapped into `gui/<uid>` or systemd user unit `foundation.foxlight.skulk.plugins.service` wanted by `default.target`, registered by `service_registration.register_user` as the owner with no elevation) or `system` (the sudo helper below). `connected_scope()` keeps the scope `managed-service/connection.json` already names. `service_autosetup.ServiceSetupRunner` runs one user-scope setup at a time inside the API: `GET /v1/plugins/managed/service` (`PluginServiceStatus`: absent, setting_up, ready, unavailable, failed, unsupported; additive `purpose` `setup`|`update` while setting_up or failed) and owner-only bodyless `POST /v1/plugins/managed/service/setup`; a host connected to a system service is never re-registered by the node. The status also reads `ManagedServices.runtime_update()` (memory only, never waiting on a copy): from the first `manager_build_differs` until the manager attaches on this build it reports `setting_up`/`update` (refresh attempt running, or waiting up to `_UPDATE_REPORT_SECONDS` = 600 s from the first mismatch, an attempt begun inside it followed to its end plus `_UPDATE_SETTLE_SECONDS` = 180 s), then a latched `failed`/`update` naming the cause (`staging_failed`, `refused`, `other_interpreter`, `not_restarted`) that a later setup supersedes; no setup (owner retry or silent-service repair) starts while a refresh attempt runs (`RuntimeUpdate.refresh_running`, a background retry under a kept failure included), and the first read after start waits up to 15 s for the first observation. Dashboard `PluginServiceSetup` gates the Plugins page on that status and starts setup once for a direct owner. Repeated setup reuses completed staging; source core/Python/dependency changes create a new operation, retaining any interrupted predecessor. `service_registration.py` is a standalone standard-library-only sudo helper with prepare/stop/install actions for the current account's fixed nonroot service. It walks root-owned parent directories without following links, refuses foreign unit definitions, and installs system LaunchDaemons or systemd multi-user services. No HTTP request can supply commands, paths or unit bytes. State lives in the scope's fixed service root (the owner's own directories for user scope, root-owned parents for system scope), and API connection metadata is generated under the existing Skulk configuration. One profile per account is supported. Physical reboot gates remain outstanding.
+- **Local plugin service setup:** `service_setup.py` exposes `skulk-plugin-service setup [--system]|status` and journals source identity, generated profile, staged runtime and installation progress. `ServiceLayout.scope` is `user` (default: root `~/Library/Application Support/Skulk/plugin-service` or `$XDG_STATE_HOME/skulk/plugin-service`, launchd agent `~/Library/LaunchAgents/foundation.foxlight.skulk.plugins.plist` bootstrapped into `gui/<uid>` or systemd user unit `foundation.foxlight.skulk.plugins.service` wanted by `default.target`, registered by `service_registration.register_user` as the owner with no elevation) or `system` (the sudo helper below). `connected_scope()` keeps the scope `managed-service/connection.json` already names. `service_autosetup.ServiceSetupRunner` runs one user-scope setup at a time inside the API: `GET /v1/plugins/managed/service` (`PluginServiceStatus`: absent, setting_up, ready, unavailable, failed, unsupported; additive `purpose` `setup`|`update` while setting_up or failed) and owner-only bodyless `POST /v1/plugins/managed/service/setup`; a host connected to a system service is never re-registered by the node. The status also reads `ManagedServices.runtime_update()` (memory only, never waiting on a copy): from the first `manager_build_differs` until the manager attaches on this build it reports `setting_up`/`update` (refresh attempt running, or waiting up to `_UPDATE_REPORT_SECONDS` = 600 s from the first mismatch, an attempt begun inside it followed to its end plus `_UPDATE_SETTLE_SECONDS` = 180 s), then a latched `failed`/`update` naming the cause (`staging_failed`, `refused`, `other_interpreter`, `not_restarted`) that a later setup supersedes; no setup (owner retry or silent-service repair) starts while a refresh attempt runs (`RuntimeUpdate.refresh_running`, a background retry under a kept failure included), and the first read after start waits up to 15 s for the first observation. Dashboard `PluginServiceSetup` gates the Plugins page on that status and starts setup once for a direct owner. Repeated setup reuses completed staging; source core/Python/dependency changes create a new operation, retaining any interrupted predecessor. `service_registration.py` is a standalone standard-library-only sudo helper with prepare/stop/install actions for the current account's fixed nonroot service. It walks root-owned parent directories without following links, refuses foreign unit definitions, and installs system LaunchDaemons or systemd multi-user services. No HTTP request can supply commands, paths or unit bytes. State lives in the scope's fixed service root (the owner's own directories for user scope, root-owned parents for system scope), and API connection metadata is generated under the existing Skulk configuration. One profile per account is supported. Physical reboot gates remain outstanding. Setup reaches the registration only through `service_registration.owner_layout(scope)` (the layout for the account running the process) and `registered_for(layout, base)` (whether the registered definition is exactly the one that starts `base`), and takes the base interpreter from `service_bootstrap.current_base()`. `connected_scope()` asks `owner_layout()` before it reads the connection, so a host that cannot register reads `unsupported` from the start and not `absent`. Readiness is `_serves(root, snapshot)`: the inventory reply's `runtime` must equal `{generation, manifest_sha256}` of the expected snapshot, on a first setup, on an unchanged service and after a reload; a bare answer never suffices and there is no fallback for a manager that reports none. `RuntimeManager` takes that identity at construction from `service_bootstrap.started_from(root)`, which requires `sys.prefix` to be `<root>/core-runtimes/<generation>/runtime` and hashes that generation's own `snapshot.json`; it never reads `core-runtime.json`, so a manager that has selected its successor still reports the copy it runs. The reply field is additive and present only when known; `ManagedInventory.runtime` is its optional typed form. On Windows the registration is one Task Scheduler task per account, named `foundation.foxlight.skulk.plugins.<SID>` (`_service_registration_windows.py`, definition in `WindowsServiceLayout`): user scope only (`registrable_scopes()`), registered through `schtasks.exe` with no elevation, principal the account's SID with an interactive token and ordinary rights, one trigger repeating every minute with `IgnoreNew`, command the base `pythonw.exe` with the same fixed arguments, service root `Skulk\plugins` in the account's local data folder. `registered_for()` reads Task Scheduler's own copy with the console code page set to UTF-8 and compares `task_fields()`; a task that is switched off is not registered. An existing task is replaced only after it was read and verified as local setup's own. Stop: disable the task, create `service-stop`, wait up to 180 seconds for `bootstrap.lock` and `manager.lock` to be free, then end the task and wait 15 seconds more. `service-stop` stays until the next install removes it, after its task is registered; a start that finds it ends at once. `runtime_artifacts.current_platform()` and its standalone mirror `service_registration.service_platform()` name a Windows host `windows-x86_64` or `windows-aarch64`, taken from what the interpreter was built for (`sysconfig.get_platform()` `win-amd64` or `win-arm64`; `platform.machine()` is not used on Windows because it is empty for an ordinary account in a process with a fixed environment, such as the manager), so a Windows node that was never set up reads `absent` and local setup runs there. The name is a measurement only: `platform_matches()` compares system and machine as before, `_ReleaseFields.platforms` admits `darwin` and `linux`, and a release for either is refused on a Windows host with the existing compatibility refusal. Only x86_64 has been run.
 
 Skulk wheels and source distributions include declarative resources under
 `skulk/resources`. Discovery prefers the imported package and retains legacy
@@ -2593,6 +2934,505 @@ retained-document write or returning from a private catalog cannot restore
 legacy fallback. Introduce both catalogs using existing releases, deploy the
 reader, then publish expanded releases.
 
+## Native ACE music metadata
+
+- ROCm request admission returns the previous request's unused Torch allocator
+  blocks after device synchronization; live weights and fixed memory limits are
+  preserved. Native readiness/inference failures drain custody, then retain up
+  to 4 KiB of escaped private stderr in local exception traceback notes. Shared
+  startup state and public job errors remain path-free. Device-allocation refusals
+  include measured/allowed byte counts; they never credit allocations back into
+  free capacity.
+- `ModelTask.MusicEditing` accompanies `TextToMusic` only on native ACE base cards.
+- `MusicCardConfig.native`: variant `base`, 48 kHz stereo, closed unique editing
+  modes/part classes, pinned text-encoder/tokenizer and autoencoder bundles.
+- Primary bundle: config, safetensors, silence latent; complete three-component
+  storage accounting, immutable objects and loader roots; no repository Python.
+- `trust_remote_code=false`; reviewed implementation belongs to the runtime.
+- `platform_compatible_backends(card_has_native_music_profile=True)` excludes
+  incompatible engines and selects only explicit native ACE CPU/Metal/CUDA/ROCm
+  lanes. The master additionally requires current fixed payload/probe and full
+  phase admission; worker bootstrap
+  also refuses native startup explicitly instead of falling back to MLX.
+- `/v1/models.music.native`: intrinsic variant/modes/classes/sample rate/channels;
+  does not assert a native runner or HTTP editing endpoint exists.
+- Absent native metadata is excluded from existing card/public serialization.
+- `music.native.tensor_layouts`: optional all-three-role exact prefix length/SHA
+  and complete unique dtype/tensor/logical-element groups. Header plus scalar
+  storage equals each selected safetensors object's size; no runtime memory or
+  tested-hardware permissions. `native_music_layout.py` performs bounded strict
+  projection; omitted defaults preserve old serialized identities.
+- `ModelCard.native_music_artifact_sources()` / `native_music_files_for_source()`:
+  exact sorted source groups across all three roles; overlapping role paths fail.
+  Shared external sources use one required `music_component` transfer. Same-source
+  primary components join the base selection; loader roots stay on the owner.
+- Store base completion waits for every source. Direct/store staging, installed
+  records and offline completeness bind all selected files and immutable pins.
+  Preservation maps the entire closure with no repository Python; recovery may
+  add only the exact receiver-owned capture notice. Byte availability is distinct
+  from engine readiness; native placement/startup guards remain.
+- External native alias: `skulk-native/` plus base32 SHA-256 of repository,
+  immutable revision and grouped transfer bundle ID. This exact key is used in
+  active-task deduplication, store/staging, peer validation and preservation.
+  Primary transfer directory identity uses the complete native source bundle.
+- `music_component` cross-owner reuse requires equal complete source selections;
+  it does not rewrite retained owner policy. Original object pins are checked
+  before linking reusable data into independently deletable generations.
+  Legacy aliases are exact-selection fallbacks, subject to deletion tombstones.
+- Coordinator native lookup and completion revalidation use worker threads for
+  filesystem reads. A cached completion cannot hide a lost required source.
+  Replacement failure/cancellation retains the previous registered generation.
+  Exact bundles take precedence over legacy `original/*` and `metal/*` exclusions.
+- Completed native store-cache admission verifies hashes and original pins off
+  loop under the publication fence; in-progress deduplication stays selection-only.
+  A historical native source owner's deletion does not remove independent data
+  custody, including index recovery and peer reconciliation. Source-alias deletion
+  remains authoritative; non-native companion deletion semantics are preserved.
+Cache verification waits for the publication fence and hashes outside the short
+download-admission lock, then rechecks the selected status before returning.
+Unrelated admission and active-transfer cancellation remain available. Cancelled
+verification drains its file thread before releasing that fence. Pinned existing
+files are checked against their original object identity during download reuse:
+online retries replace corrupt bytes; offline reuse refuses them.
+Capacity admission verifies selected immutable pins before treating a same-size
+target as complete. Zero-byte members require an existing regular file before
+hash verification; absent empty members are created by the normal downloader.
+HTTP metadata must explicitly declare a nonnegative length; zero-byte Git/SHA
+objects are valid, while missing or invalid size headers remain rejected.
+Repairs cannot credit blocks retained by other hardlinks.
+Cancelled capacity checks drain before the transfer fence is released. Verified
+shared native cache reuse restores missing adjacent installed-card records from
+the original indexed owner, including companions reached through a cached base.
+
+### Native music edit contracts and custody
+
+- Native editing/separation failure ordering: `RunnerSupervisor` retains the
+  public `ErrorChunk` reason from the FIFO runner pipe for the active task. Its
+  final failed status becomes one existing `TaskFailed` with at most 1,024
+  diagnostic characters. Indexed control can settle correctly before DATA;
+  cancellation, timeout and failures without a diagnostic keep existing handling.
+- `shared/types/music_edits.py`: task-discriminated `MusicEditRequest` with
+  separate Add a part/Repaint/Continue controls, measured source-clock ranges,
+  integer floor/ceil conversion to 48 kHz, immutable once-resolved seed, card
+  modes/part/lyrics/duration validation, and path-free `MusicEditingOutput`.
+- `MusicEditing` command/task: source identity/geometry and bounded chunk count,
+  model, caption, lyrics, fixed seed and native extent; no audio or local paths.
+- Master native admission: complete one-host rank-zero shard, idle loaded runner,
+  exact current backend/build match; generation/edit pending reservations remain
+  occupied until indexed State echoes. Mere installability is insufficient.
+- `api/media_job_storage.py::PrivateMediaJobFile`: shared separation/edit file
+  lifetime lock, bounded private reads and durable replacement. Uncertain writes
+  fence further reads/writes until reopening.
+- `api/music_edit_jobs.py`: four active/64 retained records, exact source/seed/
+  operation/result correlation, render + synced WAV + drained return ACK gate,
+  restart interruption without replay; completed unexpired history stays retained.
+- `api/music_edit_media.py`: private shared WAV assembler, 64 MiB/result,
+  24-hour retention, independent PCM24/stereo/48 kHz encoded-fact/peak checks,
+  completed-only adoption, no implicit eviction, failed-delete capacity retention.
+- `worker/audio_source_types.py`: read-only source task/params protocols for
+  `SeparationSourceStore` and `SeparationSourceCustody`; strict actual tasks remain
+  in State. Four-original admission and inherited native reader fences stay
+  shared. Inject result cleanup for ACE's exact owned layout.
+- `api/music_edit_api.py`: six `/v1/music/edits` routes before dynamic music IDs,
+  existing authentication plus operator inference scope, 256 KiB closed JSON
+  multipart metadata/64 MiB source/180-second upload bounds, persisted seed,
+  45-second placement/two-hour placed-job/five-minute post-render return
+  deadlines, session interruption without replay. Expiry cancels the accepted
+  task and drains partial copies without resubmission.
+  `NATIVE_MUSIC_RENDER_SECONDS` keeps the API, configured native cooperative
+  timeout and runner hard render deadline at the same finite two-hour ceiling.
+- `audio_uploads.py` / `audio_source_delivery.py`: shared native audio multipart
+  closure and joined bounded addressed original delivery. `AudioInputReceiver`
+  shares the handshake with separate concrete task selectors and payload roles.
+- `MusicEditingChunk`: DATA metadata only; `VISION_MEDIA.music_edit_source` /
+  `OUTPUT_MEDIA.music_edit`: directed binary original/result transfer. API queue,
+  failure/cancellation/session paths include edits. Reverse controls send outside
+  the actor lock; source/control drains retain admission. Router subscription
+  filters prevent same-node ACK echo deadlocks while preserving legacy traffic.
+  Cancellation submission precedes stream finalization. Uncertain index writes
+  fence reads, abort accepted native work and retire only the edit sweeper;
+  requests return actionable 503 responses while unrelated host tasks continue.
+  A separate bounded cleanup actor owns pending source/result removal and keeps
+  admission until both stores drain, independent of terminal/deleted job state.
+  It performs no index reads and can retry after a job-storage fence. Completed
+  WAVs survive original-only cleanup; incomplete delete keeps metadata with 503.
+  Known orphan media keeps its byte promise after registry eviction, and failed
+  startup orphan purge cannot advertise a fresh uncharged media owner as ready.
+- Execution activation: resident/worker, live native placement and Studio edits
+  still require complete native/installed acceptance.
+
+### Native ACE package/process definitions
+
+- `packaging/skulk-ace-step/`: independently installed Python 3.12 native family,
+  with exact three-target CPU archive catalogs and pinned standalone interpreters.
+- `build_ace_step.py`: clean committed sources, closed selected library/adapter
+  inventories, explicit namespace override, runtime-owned model-code identities,
+  streamed/rehashed objects, deterministic regular ZIP members and SHA descriptors.
+  No model weights, publication or machine paths enter the sealed object.
+- Native ACE workflow: default current-source checks remain separate from
+  explicit `build-inventory` reproduction of `ACE_STEP_ADAPTER_REVISION` and
+  all six exact package pins. Adapter Git revision participates in payload
+  identity. A separate `publish-inventory` requires initiative-merged source,
+  successful same-workflow/repository/source candidate, complete size/SHA-256
+  selection and hosted attestations, then uses the shared append-only R2 index
+  publisher without rebuilding. `verify_ace_step_promotion.py` rejects missing,
+  extra, duplicate, linked or changed archives before uploads. Publication,
+  verified device readiness and installed model/music acceptance stay distinct.
+- `provisioning/demucs_package.py`: shared verification/bootstrap for exactly the
+  built-in Demucs and ACE layouts. Source repository, namespace and metadata root
+  must agree; the existing Demucs cache also enforces its own family ownership.
+- Native install guardians and resident Demucs/ACE process environments enforce
+  `PYTHONDONTWRITEBYTECODE=1` in addition to the explicit interpreter's `-I -B`.
+  Console helpers that re-exec plain Python inherit bytecode suppression; sealed
+  interpreter/import verification continues rejecting modified or injected files.
+- `shared/types/native_music.py`: canonical strict private request/component/
+  precision/result/control contracts; copied into the native package as bytes.
+  Frames are bounded to 256 KiB and carry no audio or public local-file choices.
+- Private CLI `--probe <lane>` is mutually exclusive with `--serve <config>`;
+  both require a dedicated session and actual parent PID. `NativeMusicLibraryProbe`
+  is a weights-free payload/device/precision observation, not loaded-model
+  readiness. CPU/ROCm use FP32, MPS additionally probes its FP16 VAE policy,
+  CUDA uses native BF16 from SM8 and FP16 before it, independent of BF16 emulation.
+  Explicit library/device mismatches fail without model acquisition.
+- Preparation: `provisioning/ace_step_runtime.py` / `ace_step_manager.py` bind
+  complete/payload pins, full interpreter/import-byte verification and an actual
+  weights-free device/precision probe. Probe uses the install guardian's session,
+  not a nested resident CLI. Verified observations alone enter manager resources.
+- Shared ownership: `demucs_runtime.py::SealedRuntimeCache` and
+  `native_runtime_manager.py`; short observation publication, serialized cache
+  reservation, queue-inclusive deadlines, cancellation withdrawal, retained drain
+  retry and immutable published generations. Demucs CPU/Metal semantics remain.
+- Native ACE/separator preparation maps `DemucsStorageError` to a path-free
+  public free-disk-space/remedy message. Failed ordered completion exposes no
+  ready resources; arbitrary exception details remain in worker logs. Fresh
+  request identities can retry on the same owner after capacity recovers.
+- Trusted storage profiles (package/installed GiB): CPU 1/4, CUDA 4/8, ROCm 3/10.
+  GPU archive member limit 768 MiB; expanded member limit 1 GiB. Installed totals
+  include nested archives plus expanded imports. Manifest cannot expand limits.
+  Raw Linux ROCm target states no invented GPU-library libc floor; known Python
+  2.28 ABI still applies. Closed GPU inventories cover CUDA x86_64/ARM64 and ROCm
+  x86_64. The pure ROCm metapackage records source/tool/epoch/target pins and its
+  producer rebuilds twice against the exact expected binary and metadata digests.
+  Its build-tool pin is independent of runtime Setuptools.
+  Only the fixed ROCm producer traverses declared extras; every active child is
+  verified against selected exact wheels. CPU/CUDA keep their refusal policy.
+  Six native CI jobs build/compare/install/verify the three CPU, two CUDA and one ROCm profiles with
+  matching explicit variant selection. Hosted GPU-package jobs run CPU boundary
+  checks, not accelerator/model qualification.
+  Package/model/loader/GPU qualification, publication and activation remain distinct.
+- Pre-write ownership: `worker/runner/ace_step/workspace.py` journals workspace,
+  requests and loader inodes before spawn under an inheritable service fence.
+  Native configuration carries all three identities; new loading requires an
+  empty `workspace/loader`. Each request additionally supplies its Core-created,
+  independently journaled empty result inode beneath `workspace/requests`.
+  Recover loader copies/caches only after actual group drain or exclusive fence
+  acquisition. Validate all names/modes/inodes and bounds before deletion;
+  preserve foreign entries, replacements, links and failed cleanup for retry.
+  Loader recovery never walks or removes retained request output.
+  Additional loader disk budget: fourteen exact selected files, three reviewed
+  source copies bounded at 2 MiB each, 256 MiB dynamic cache, 4,096 total entries
+  and cache depth 12. These are disk bounds, not peak-memory estimates.
+- Independent result verification: `ace_step/process.py` checks bounded private
+  metadata/WAV files, request/model/payload/seed/execution, measured PCM24
+  digest/geometry/peak, unchanged original and complete aligned FLOAT conditioning.
+  No truncation/repair; gain remains transformation provenance. Component
+  verification does not itself activate Worker placement/execution.
+- Core resident supervisor: `ace_step/resident.py::ResidentMusic` takes the
+  prepared workspace, inherits service/source-reader fences into one private
+  session, checks exact loaded model/payload/component readiness, serializes
+  contiguous correlated requests and bounds frames to 256 KiB. Nonblocking
+  control writes obey an absolute deadline; progress is coalesced, terminal
+  capacity is separate and diagnostic stderr stays bounded/private.
+  Recheck actual process/resource state during calls and idle liveness. Drain
+  the complete native group and join pipe readers before reclaiming active
+  partial output or loader data; retain ownership after failed drain/cleanup.
+  Completed output/receipts survive close/restart and remain independent of
+  model readiness or native completion. Worker/model/memory activation remains.
+- Independent native custody guardian: fork before Torch/thread startup, detach
+  from the model group, retain inherited service/source locks and drain actual
+  live group members after Core or native-leader loss. An unreaped anchor pins
+  the original numeric group identity. Core waits for private drain-pipe EOF
+  before recovery; timeout retains the pipe, locks and loading for close retry,
+  including a retry after the original leader was already reaped.
+- `shared/models/native_music_runtime.py`: pure complete three-role data identity
+  excluding aliases/metadata/runtime/hardware; actual library-probed component
+  device/dtype policy, payload, two threads and duration ceiling. Floating state
+  projection is not peak memory; unknown buffer/packed semantics remain unknown.
+- `ace_step/artifacts.py`: exact source-root map; bounded complete SHA-256/Git-blob
+  hashing, no-follow relative ancestors/final files, regular-file/stat checks,
+  cancellation/deadline checkpoints, then independent bounded tensor projection.
+  Preserve ordinary store hard links; do not copy or import native dependencies.
+- `ace_step/model.py::NativeMusicModel`: complete single-host rank-zero binding;
+  `BaseShardMetadata.native_music_policy` compared against prepared build/probe,
+  actual complete objects/headers and loaded model receipt. One actor serializes
+  inspection/pre-write result custody/inference; close stops and drains it so no
+  late child can escape shutdown. Verified headers may refine optional unknown
+  geometry without changing admission; declared facts still must match. A short
+  readiness handover joins idle polling before submission; active polls return
+  cached observations without competing with the resident request actor.
+  Closed generation/edit translation preserves
+  fixed seed, creator text, measured source and exact native frame coordinates.
+  Independent completed output survives close; failed unsubmitted cleanup retains
+  exact parent/child retry ownership, fences admission and preserves replacement
+  directories/content. Failed pre-write preparation reclaims only its own empty
+  result/receipt. This is not Worker activation or shared peak-memory admission.
+  Retain empty-result fallback custody until successful resident completion;
+  early resident refusal cannot orphan a prepared directory/receipt. Drain the
+  resident before reclaiming that fallback.
+- `ace_step/runner.py::Runner`: shared bounded dispatcher, one active generation
+  or edit, four admitted waiters, actual load/warmup/liveness readiness. Cancel or
+  failure drains the retired model before a fresh unloaded lifetime for the same
+  placement; failed replacement withdraws readiness after task terminal. Verify
+  completion task/operation/seed/model/payload correlation; emit typed metadata
+  only and preserve independently owned completed WAVs on close. Worker placement
+  does not yet supply its private context; no resource advertisement or support
+  claim is granted.
+- Native resident: complete data/code verification, explicit runtime math probe,
+  observed per-component loaded precision, exact canonical source-tensor equality,
+  one active request, contiguous sequence/correlation checks, 0600 PCM24/result
+  files and fsynced completion. Continue repaints only the zero-padded tail.
+- Edit geometry: zero-tail conditioning alignment to the pinned 1,920-sample
+  codec grid, with `conditioning_padding_frames` separate from Continue's
+  requested extension; original samples and edit ranges remain unchanged.
+  Validate the entire decoder tensor before removing only the exact aligned
+  tail or 128-latent/245,760-sample minimum. Record `padding_frames_removed`,
+  preserve the requested frame count, reject all other mismatches.
+- Source encoding: after initialization and before readiness, a typed
+  per-handler `tiled_encode` binding caps windows at 720,000 samples / 15s
+  (480,000 samples / 10s for explicit ROCm policy) with
+  the pinned 96,000-sample / 2s overlap-discard default. Preserve shorter
+  explicit chunks, codec computation and full context clock. Do not select
+  workspace from total device capacity or patch a global upstream class. The
+  smaller ROCm window preserves margin for repeated maximum-duration edits
+  without relaxing the admitted device ceiling.
+  The same handler's typed `tiled_decode` binding caps windows at 256 latent
+  frames / 10.24s. Re-evaluate native automatic sizing per decode, preserving
+  low-memory/failed-query 128-frame choices and shorter explicit windows, native overlap/discard,
+  offload selection, CPU fallback and stricter MPS clamping. Global free GPU
+  memory cannot enlarge this instance's workspace. The complete output clock
+  and live guard stay unchanged; exact-payload memory/fidelity qualification
+  remains required.
+- ROCm encoding cache: before readiness, register a public `forward_pre_hook`
+  on the one loaded VAE encoder. Before each original window, synchronize
+  device zero and release only unused Torch allocations. Keep request-entry
+  reclamation as well: it cannot release blocks produced later in the request.
+  Preserve input tensors, parameters, codec math, windows, overlap and fixed
+  allocation ceilings. Failure propagates to normal resident retirement.
+  CPU/CUDA/Metal handlers do not install this per-instance hook. Exact sealed
+  package repetition and maximum-duration acceptance remain separate gates.
+- Package revisions: the native ACE reader pins ROCm build5 and retains all
+  five CPU/Metal/CUDA build3 objects and their original producer revision.
+  The ROCm producer uses build tag `5` and matching `Build: 5` WHEEL metadata
+  for request-boundary and per-window cache release and 10-second encoding. The reader accepts only the original
+  untagged and build1 through build5 forms; fixed inventory hashes select bytes
+  independently. A producer revision does not publish or qualify a package.
+  `ace_step_package_revision` resolves provenance only for an exact fixed package
+  record; ROCm can advance while the five CPU/Metal/CUDA objects and their
+  producer revision stay intact. Inventory CI selects each profile's producer
+  separately and verifies its descriptor against that same record.
+  Workflow consumes descriptor filenames and runs on inventory updates.
+  Existing objects must never be overwritten.
+- Native failure: permanent model retirement, bounded terminal frame, dedicated
+  group kill even after BrokenPipe, parent-death guardian, cleanup only after
+  owner drain. Module observations do not establish every operator's precision;
+  native decode can temporarily use CPU and restore original placement.
+- `producer_tests/`: normal Core/build Python 3.13 checks. `runtime_checks/`:
+  explicit native Python 3.12 checks via installed-only `verify_runtime.py`.
+  Three-target CI compares independent builds and performs fresh offline execution;
+  it does not load music models, grant model qualification or register Core capacity.
+- Native placement/startup guards remain until worker integration exists. Model
+  byte custody follows the complete source-group lifecycle above. No editing
+  route is introduced by these package/process definitions.
+- `ace_step/context.py::NativeMusicRunnerContext`: prepared private spawn data,
+  inherited reader custody and required live resource guard. Resolve complete
+  installed source groups only at LoadModel, with exact primary-card identity
+  and one resolution/load deadline. Native leader/guardian retain the existing
+  reader lock independently of Core. Close retires the wrapper permanently;
+  failed drain remains owned for retry, and replacement uses a new wrapper.
+  Bootstrap accepts the explicit context only for native music. The supervisor
+  retains its reader through process exit, includes MusicEditing in generation
+  lifecycle bookkeeping, and routes complete edit metadata through DATA and an
+  addressed-media callback. Native creation requires both generation and edit
+  delivery callbacks. Worker preparation and capacity publication remain gated.
+- `worker/native_runtime_preparation.py`: shared asynchronous preparation
+  lifetime for built-in ACE/Demucs facades; bounded requests/replay fence,
+  absolute queue/work deadline, cancellation join and retained failed close.
+  ACE manager/controller `library_probes()` publishes only current path-free
+  library math observations and withdraws them on revalidation/shutdown.
+- `NodeResources.native_music_probes`: additive per-lane device/precision
+  receipts; each must match its ready backend and exact engine payload.
+  Omit the field when empty for older strict telemetry readers.
+  No loaded-model or peak-memory admission follows from these facts alone;
+  Worker publication and the native placement guard remain unconnected.
+- `shared/models/native_music_memory.py`: version-one complete-component phase
+  projection, pure host/device/unified fit and committed/pending reservations.
+  Include actual casts, FP32 load copies, bounded media, libraries and temporary
+  CPU VAE fallback. Forward allowance: unqualified minimum 2 GiB, scaling to
+  8 GiB at 120 seconds; explicit unknown-layout upper bounds can be reassessed.
+  Unified peak is the maximum of simultaneous phase sums. Reserve every
+  committed instance's still-unallocated peak against observed free memory,
+  including idle models' future workspace. `NativeMusicMemoryReservation`
+  credits only verified exclusive allocations in that exact capacity snapshot;
+  missing/stale allocation facts credit zero. Shared credit is unique physical
+  storage. Total commitments additionally cap each domain. CPU cannot
+  borrow VRAM; GPU also needs host capacity. Native model start rechecks all
+  observed phase costs before workspace/native allocation. Policy binds
+  `memory_policy_version = 1`.
+- `NativeMusicMemoryCapacity`: canonical independent native contract; collection
+  time, host and actual logical device zero, explicit discrete/unified topology
+  and shared physical pool. Package `memory_probe` uses native CUDA/HIP device-zero
+  free/total and driver topology, or MPS working-set/physical-host readings.
+  Cache rejects missing/unsampled observations. Shared fit requires age at most
+  120 seconds and forward clock skew at most 30 seconds. No aggregate GPU
+  capacity or tested-device allowlist. Worker/placement wiring remains.
+- `NativeMusicMemoryBudget` / `native_music_memory_budget_error`: portable
+  admitted phase ceilings and the same Core/native pre-load fit. Normalize
+  pressure headroom once before reservations with
+  `native_music_admission_capacity`: host/shared up to 512 MiB, device up to
+  256 MiB, each capped at 5% of small totals.
+- Native `live_resource_guard`: required cache feature. Before load and every
+  0.5 seconds, sample own RSS, CUDA Torch reserved/MPS driver allocation, ROCm
+  process-owned DRM requested-buffer totals, and actual host/device/shared
+  availability. ROCm maps actual HIP device zero through its already loaded
+  runtime to PCI/client identity; count all memory regions, deduplicate alias
+  descriptors by conservative regional maxima, and fail closed on incomplete
+  identity/accounting. Avoid the inference allocator-statistics mutex without
+  changing ceilings or heartbeat deadlines. Enforce allocation ceilings and pressure;
+  do not double-charge resident workspace or credit RSS as exclusive pages.
+  Unified RSS uses simultaneous phase ceiling; unique physical peaks require
+  qualification. Sensing/egress failure retires the private native group even
+  with closed stderr. The independent guardian retains source/service locks.
+- Private `NativeMusicMemoryFrame`: latest-value local control only; no media,
+  State or event log. Core binds PID/payload/device/contiguous sequence, requires
+  a sample before ready, and rechecks after blocking dequeue. Freshness at most
+  5 seconds; first-sample startup grace 30 seconds. Serialized native control
+  egress has a 2-second drain deadline. Inventory requires memory-probe and
+  live-resource-guard features; older candidates without them cannot activate.
+  Current Worker preparation and native placement use these same contracts.
+- `worker/native_music_media.py::NativeMusicMediaOwner` is wired to Worker task,
+  snapshot, input/output and shutdown lifecycles. It captures only complete
+  local native assignments with their stamped policy/build. Generation reserves
+  a durable writer intent without inventing an original WAV; editing requires
+  the verified `music_edit_source` handshake. The planner gates both on actual
+  media readiness. Source and result-only jobs share four serialized journal
+  slots. Recovery fails uncertain local work and retains files until the
+  inherited reader fence drains; it does not replay a native edit.
+- `worker/native_music_output.py::NativeMusicOutputProducer`: verify PCM24 stereo
+  48 kHz WAVs against completion facts, stream bounded addressed `music` or
+  `music_edit` frames, correlate exact reverse ACKs only after emitted terminals,
+  and join the sender before ownership-checked reclamation. Failed cleanup keeps
+  its reservation. Native completion, media custody and task state are separate.
+  Once a valid result is registered, ordinary execution-task removal after
+  terminal DATA cannot cancel its bounded delivery. Explicit failure/cancellation
+  and correlated reverse control still abort it; ACK and sender join precede cleanup.
+  Existing audio.cpp output, speech and separation paths retain their contracts.
+  `routing/output_media.py` filters `music` and `music_edit` by receiver role:
+  APIs receive WAV frames, Workers receive `accepted`/`cancelled` controls, and
+  both receive transport failures. Neither role waits for the other's unrelated
+  rendezvous subscription. Video/thumbnail subscriptions remain unchanged.
+- `ace_step/resources.py::NativeMusicHostGuard`: immutable, picklable outer
+  process callback; checks its actual child, current host capacity/pressure and
+  RSS without capturing Worker State or importing Torch. The private native
+  observer independently owns device sensing and heartbeat freshness. Core and
+  native use `native_music_host_available_bytes` for consistent macOS Mach
+  wired/anonymous/compressor accounting with bounded one-second `vm_stat`
+  effects and actual psutil fallback. No RSS allocation credit is inferred.
+- `PrepareAceStep` / `AceStepPreparationRequested` bind one complete-package
+  digest, owner, selected worker and explicit CPU/Metal/CUDA/ROCm device. The
+  master supplies a thirty-minute absolute deadline. Worker preparation runs
+  off-loop through the existing persistent ACE controller/cache; offline mode
+  cannot download. `AceStepPreparationCompleted` returns the same identities
+  and either verified resources or a bounded failure diagnostic. Success needs
+  the actual executed lane probe; the master additionally checks the fixed
+  package/payload before refreshing its live view. Periodic Worker resources
+  derive native build IDs and probes from one locked snapshot and preserve
+  other engines. Package inventory alone is never a ready backend. Shutdown
+  drains both native audio preparation owners.
+- Worker `_restore_cached_native_runtimes` runs once in its owned task group.
+  `NativePreparationController.restore_cached` owns one bounded 120-second
+  attempt per engine, joins discovery/preparation on cancellation and forces
+  offline verification even when the Worker is online. Manager `cached_lanes`
+  reads only eligible fixed-inventory original archive paths; hints never
+  publish readiness or authorize downloads. Shared CPU/Metal archives probe CPU
+  last. Fresh resources are published after each engine recheck for ordinary
+  restart placement; bad/missing/incompatible/capacity-blocked cache stays
+  unready with diagnostics. Empty base installations remain engine-free.
+- `ace_step/workspace.py` permits only the pinned timing-cache path
+  `.cache/acestep/progress_estimates.json` (1 MiB cap, counted in the shared
+  256 MiB loader cache bound). Unknown sibling files/directories still refuse
+  the whole cleanup before deletion; inherited fences, private inode checks
+  and independent retained-result custody are unchanged.
+- Native platform filtering and actual API/Worker/Master activation are
+  connected on this initiative. Signed distribution and installed platform/
+  music acceptance remain distinct requirements.
+- `api/ace_step_preparation.py::AceStepMountPreparer`: actual public ordinary/
+  exact mount barrier; fixed advertised OS/CPU/profile and generic hardware
+  candidates, maximum four pending API requests, one absolute thirty-minute
+  budget across all candidate attempts/send/queue/work, complete request/API/
+  worker/digest/device correlation, then shared actual native phase admission.
+  Scoped ordered resources reach Master admission despite stale telemetry.
+  `master/main.py::ace_step_preparation_event` refuses expired, departed and
+  unknown-profile requests and preserves the earlier deadline; long direct
+  requests are additionally capped at thirty minutes. Offline remains verified
+  cache reuse only. Transport loss returns actionable 503 and releases waiters.
+- `model_engine_requirements` derives intrinsic `ace_step` from the validated
+  native artifact profile without changing signed card bytes. EngineType knows
+  exactly CPU/Metal/CUDA/ROCm native lanes; expansion never invents Vulkan.
+  Non-native cards cannot select native ACE. Exact-build native qualification
+  lanes report evidence only, independently of placement eligibility.
+- `shared/models/native_music_admission.py`: pure current-package/library/math
+  assessment from actual timestamped device-zero observations and deduplicated
+  placement commitments. One physical pressure floor, full idle native phase
+  costs, ordinary concrete-shard footprints, shared GPU storage charged to CPU
+  targets, and zero attribution credit for loaded status. Unknown topology is
+  conservative; unrepresented RPC partitions refuse admission. Worker exclusion
+  requires its exact unchanged authoritative instance. Raw physical capacity
+  and reserved remaining capacity remain distinct. Ordinary/exact Master
+  placement calls it with raw native facts and complete deduplicated pending,
+  Steward and indexed commitments. Exact callers cannot invent cheaper math or
+  partial shards. Generic reservations hold native idle future phase peaks,
+  discrete GPU host costs and shared physical costs. Missing restored policy
+  refuses the affected pools; native GPU coexistence is capped by actual device
+  zero, never largest-GPU or additive-carve telemetry.
+- Worker `_complete_native_music_runner_creation`: explicit current package/
+  device refresh through the off-loop controller, native media reader fence,
+  staging-locked placement/trust/runtime/policy/full-memory recheck, exact self
+  exclusion, then supervisor custody of lazy `NativeMusicRunnerContext` with
+  immutable `NativeMusicHostGuard`. First-mount sources remain unresolved until
+  normal DownloadModel/LoadModel. Failure/cancellation closes untransferred
+  custody. Indexed owner removal or snapshot replacement cancels its preparation
+  request. Source integration does not establish distribution or qualification.
+  Worker LoadModel preflight resolves the exact recorded native primary off-loop
+  through the same resolver as deferred binding, including indexed installed
+  generations without generic aliases. Missing/stale primaries refuse dispatch;
+  the deferred model still verifies every selected source before native loading.
+- Resident `_read_output` forwards validated native memory frames through
+  `record_native_music_memory` and bounded non-blocking diagnostic IPC.
+  Supervisor ownership/context/payload/device/native/local freshness and process
+  liveness checks retain one transient sample; no phase/history/event entry.
+  Worker resource gathering overlays current free capacity only for the exact
+  authoritative owner, verified library and unchanged physical totals/topology.
+  RSS/allocator facts earn no credit. Dead/stale/foreign/withdrawn owners cannot
+  restore resources. Cold/expired repair returns actionable preparation pending;
+  installable-only metadata never becomes ready. No sealed adapter or portable
+  native protocol change is required for this Core-side observation forwarding.
+
+### Native separator fixed-inventory promotion
+
+The separation package workflow distinguishes current-source verification from
+explicit fixed-inventory reproduction and same-source promotion. Only the latter
+builds `DEMUCS_ADAPTER_REVISION`, verifies all three original CPU archive/payload
+pins and emits hosted provenance after the existing offline/cache/model/resident
+checks. Separate producer and current-controller checkouts preserve immutable
+package identity while exercising the current installation and execution seam. A separately dispatched publisher requires successful same-workflow,
+same-repository, same-source candidates from initiative-merged reviewed source.
+The shared bounded archive selector checks every fixed filename, size and digest;
+the Demucs CLI selects three profiles and the ACE CLI retains six. Hosted
+workflow/source attestations precede the serialized append-only engine index
+writer. Publication never rebuilds bytes and still requires complete public
+readback and the private ledger. Model weights stay separate, and package
+availability is not loaded readiness or empirical hardware/music qualification.
+
 ## Explicit node-download retry
 
 The operator-authorized `POST /download/start` dispatches `RetryDownload` on
@@ -2611,3 +3451,176 @@ Active/completed starts remain idempotent. Deploy compatible target
 readers before using the new command. This does not reset coordinator state for
 master-generated `DownloadPending` placement recovery; that cross-component
 recovery remains a separate contract and test obligation.
+
+## Installed native read host
+
+- `api/native_calls.py`: production direct-owner `/v1/native-capabilities`
+  directory, GET/PUT revision-fenced policy and raw JSON unary call routes.
+  Authentication uses `authenticate_capability_owner` and the actual API node.
+- `extensions/native_calls.py`: current service profile, signed installed
+  contract matching, exact local read enrollments, host-minted root contexts,
+  bounded active scopes and independent compiled delegation recomputation.
+  Discovery uses the shared512KiB envelope bound, per-installation coalesced
+  connections and at most64 concurrent owner probes per host. Each directory
+  has one3second observation deadline, then bounded RPC cancellation cleanup;
+  per-owner probe admission precedes shared slots, preventing duplicate waiters
+  from consuming other owners' capacity. Threaded metadata verification retains
+  one separately owned task per installation, at most64 per host, and its
+  installer fence until actual completion; cancelled observers cannot spawn
+  duplicate workers. Completed results are not cached; shutdown drains workers.
+  Owner startup waits up to30seconds for the installer fence before execution,
+  avoiding crash backoff for brief metadata contention; selection and stop
+  intent are rechecked before launch, without replaying interrupted calls.
+  Completed signed results preserve path order without stale-capacity caching.
+- `extensions/native_host_binding.py`: normal stopped-owner provisioning;
+  profile signing key outside author startup, per-installation runtime/transport/
+  service-lifetime attachment and fresh server-proof secret. Key creation uses
+  the manager's private `native-host-key.lock` fence.
+- `extensions/native_host_protocol.py` and `native_host_rpc.py`: mirrored private
+  Core/owner protocol; fresh mutual role admission, directional authenticated
+  frames, sequence/correlation fencing, bounded request tasks and cancellation.
+  Independent32 ordinary,32 `describe_inference` metadata and96 stream-operation
+  request slots reserve readiness,
+  input and output progress while control roots remain pending; both directions
+  retain shared byte/frame accounting.
+  Queued response cancellation withdraws application custody and retains leases
+  through an unknown-outcome acknowledgment. Partial-write cancellation fences
+  the peer; no frame sequence is reused or uncertain request replayed.
+  Role authentication does not authenticate the original caller.
+- `extensions/native_host_budget.py`: event-loop-owned raw byte/frame leases;
+  reservations survive delivery/backpressure and are released on terminal cleanup.
+  Stream readiness/input/output RPC cancellation uses the selected signed cleanup
+  grace. Owner authority withdrawal cancels the captured root even after its
+  execution scope finishes, releasing pending terminal/end media independently
+  of sibling calls.
+- `native-read-policy.json`: disabled by default; exact installation, runtime,
+  capability/version and full descriptor revision grants with explicit local
+  processing enrollment. `native-policy.lock` excludes updates during the final
+  owner policy read/native write, and is released before transport drain.
+- Compatible installed owners preserve imported native context root/parent/
+  caller/issuer/ancestry and exact raw body hashes, then bind calls to an actual
+  hello-admitted child incarnation. One reader handles health/results/delegates;
+  one unary root is admitted per child. Early parent completion is uncertain.
+- No raw body or completed-call ledger is replicated into State/events. Unknown
+  outcomes are never replayed. Controlled caller retirement preserves genuine
+  crash recovery; malformed protocol/output remains a failure.
+- Scope: trusted same-account, local unary reads under one direct-owner realm.
+  Separate gates remain for remote Fabric, paired-client native grants,
+  streaming, governed effects and inference/router composition. No OS sandbox is
+  claimed. Issued native/legacy profile and signature meanings remain unchanged.
+
+Inference caller authority uses the stable `core-profile:<profile_id>` issuer
+namespace. The current transport and owner-process lifetime are authenticated
+separately. Normal journaled Core reattachment preserves enrolled bearers,
+credential lifetimes, revocations and exact grants; stale transport attachments
+still refuse. Authority records share an explicit 128 KiB protected-storage
+bound, independent of author wire-frame limits.
+
+Native inference WebSocket: sole receive/disconnect task starts after the initial JSON; queue8 plus in-flight input uses shared byte leases, saturation cancels the root, and trusted liveness guards persist across dispatch/delegation.
+
+Invocation-scoped discovery: `describe_inference` with `query_kind="directory"`
+uses only the actual role peer and live `parent_call_id`, matching its scope and
+input hash. Core intersects fresh listings with that parent's exact allowed
+addresses/domains and current original caller grants. Executor/ancestor identity
+is `(node_id, capability_id)` across versions; depth8 yields no destinations.
+A separate positive u64 query sequence refuses replay without consuming the
+parent's effect sequence. One pending query is parent-owned through Reply release;
+its physical-write guard rechecks credential/policy, owner, parent and expiry.
+No completed/uncertain/delegating source can query. Atomic results are bounded to
+4096 offers/8MiB and return metadata only. No bearer, permission grant, routing,
+retry or authority cache is supplied by discovery.
+
+- **Scoped discovery generation filtering:** current exact caller grants, including runtime digest and I/O mode, filter observations before serialization; upgraded unenrolled generations are omitted without suppressing other permitted destinations. Final delivery repeats authorization and parent custody checks. No eligible destinations yields an empty directory.
+
+- **Native management UI:** the owner projects compiled native surface health
+  against signed declarations and actual child lifetime. A ready proxy has an
+  isolated owner-local loopback facade; its private upstream port stays private.
+  Core `managed.summaries_for` admits only an uncredentialed IPv4 loopback facade
+  URL and projects the existing topology opening link. Application scripts never
+  share Core's dashboard origin. Host/Origin checks, child listener custody,
+  application cookie/CSRF policy, bounded HTTP/WS forwarding and lifecycle drain
+  belong to the owner. Opening the UI grants no inference or remote authority.
+
+
+### Delegated native streaming (SDK 1 candidate)
+
+- `NativeInferenceCalls._handle_delegation` separates read-only exact-target
+  `describe_inference`, `delegate_inference_stream`, and reverse media operations
+  from the existing unary delegation path. Parent lookup uses the actual role
+  peer and call ID; public context metadata grants no caller authority.
+- Child media uses the admitted scope ID without rewriting packet bytes.
+  Collision checks precede dispatch. Each readiness/input/output operation
+  repeats original-caller and current target authority; leases survive physical
+  response delivery, and failed delivery withdraws the parent.
+- Finite caller or signed target ceilings narrow the compiled child context and
+  monotonic timer; null introduces no generation deadline. Terminal delivery
+  requires target end/control/cleanup and exact child completion. Repeated
+  cancellation cannot detach target retirement or release the root early.
+- Requires the matching owner candidate. This adds no HTTP endpoint and changes
+  no issued native contract digest, signature domain, or provider custody.
+
+### Native unified chat adapter (experimental)
+
+`api/native_chat_catalog.py` reads only this authenticated caller's metadata,
+chat and optional continuation grants. Explicit application-envelope annotations
+pair same-plugin/runtime/child/incarnation declarations without deriving an
+application proof revision from a native digest. `api/native_chat.py` composes
+those entries into the no-store model endpoints and prepares exact Chat/API
+requests. `api/native_chat_stream.py` owns HTTP writes inside the revocable
+native invocation, retaining output leases through delivery and requiring
+native end/control/descendant completion. Valid semantic refusals also drain terminal/end/control completion before their safe error is delivered. Trusted final delivery runs after
+retirement drains, with original-caller/disconnect custody still active and
+completed execution unable to delegate. A failed already-started collected
+response aborts its transport instead of acknowledging a successful JSON body. Receipt recovery selects transport
+with `native_model`; its independent application proof target is unchanged.
+The dashboard authenticates catalog reads, withdraws choices on operator
+identity changes and keeps receipt recovery on the saved conversation's native
+address. Provider account/session/catalog behavior remains capability-owned.
+This is explicit destination dispatch; it implements no task routing policy.
+
+### Native catalog distribution
+
+Native-aware catalogs use protocol 4 at `catalog/catalog-v4.json`, signed over
+`skulk.catalog/4\0` followed by canonical catalog claims. Native entries retain
+runtime protocol 5, release protocol 3, the full managed/2 manifest revision,
+the exact kernel source/version and profile cohort, and all declared processing
+domains (`local`, `private_site`, `external`). Installation compares these
+facts and the callable and management summaries against the independently
+verified runtime. An older listing cannot describe a runtime-five application.
+These facts establish discovery and consent, never caller or execution authority.
+The same authenticated binding is retained in release reviews for recovery,
+so catalog, retry/finish, direct-source and terminal consent can present the
+processing locations and full declaration and ABI identities before acceptance.
+The built-in reader probes v4, then v3, then the original catalog within one
+bounded request. Only a genuine 404 before accepting a version allows fallback.
+Accepted version and revision floors survive restart, failed document retention
+and private-source switches. Existing catalog schemas and signatures are unchanged.
+
+
+## Native music preparation and restart overlap
+
+- Worker `_native_music_preparation_scope` serializes ACE cached restore,
+  explicit prepare and verification-to-supervisor handoff. Four admitted owners
+  maximum, including lock waiters; queue/work share the original finite deadline.
+  Cancellation/expiry/failure releases both slot and lock. Library identity,
+  source-reader custody, current placement/trust and memory admission stay checked.
+  Placement withdrawal/snapshot replacement cancels queued creation owners and
+  joins active native drain before releasing ownership; unchanged snapshots retain
+  their live owners.
+- Master restart recovery rechecks late indexed and ordered pending placements
+  while information is missing. A private accounted-instance set prevents
+  double-crediting earlier restorations and preserves recorded model-copy counts.
+  Dying instances cannot satisfy intents; advancing the head renews only the next
+  intent's existing information-wait budget. No new wire or State surface.
+
+
+### Signed runtime version pairs
+
+Runtime envelope versions are interpreted with their signed release version.
+The application-root pair `(3, 1)` keeps legacy manifests, plain canonical
+signature bytes and its original digest. Native pairs `(3, 2)`, `(4, 2)` and
+`(5, 3)` retain their domain-separated signatures and exact profile cohorts.
+The host chooses one signing scheme from the declared pair before verifying;
+it never retries a failed signature under another scheme. Strict record readers
+refuse mixed application-root/native claims. Selection, retained-state identity,
+management summaries and installation use the same distinction.

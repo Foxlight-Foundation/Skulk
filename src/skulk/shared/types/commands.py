@@ -1,7 +1,7 @@
 from typing import Literal, final
 from uuid import UUID
 
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, field_validator
 
 from skulk.api.types import (
     ImageEditsTaskParams,
@@ -17,10 +17,20 @@ from skulk.shared.types.audio import (
     RealtimeAudioTranscriptionTaskParams,
     SpeechSynthesisTaskParams,
 )
+from skulk.shared.types.audio_separation import AudioSeparationTaskParams
 from skulk.shared.types.chunks import InputChunk
 from skulk.shared.types.common import CommandId, NodeId, SystemId
 from skulk.shared.types.embedding import TextEmbeddingTaskParams
+from skulk.shared.types.engine_orders import engine_order_problem
+from skulk.shared.types.engine_packages import (
+    ENGINE_BUILD_PATTERN,
+    ENGINE_ID_PATTERN,
+    EnginePackageAction,
+    EnginePackageLane,
+)
 from skulk.shared.types.music import MusicGenerationTaskParams
+from skulk.shared.types.music_edits import MusicEditingTaskParams
+from skulk.shared.types.native_music import NativeMusicDevice
 from skulk.shared.types.profiling import NodeResources
 from skulk.shared.types.steward_actions import (
     StewardActionProposal,
@@ -93,6 +103,38 @@ class MusicGeneration(BaseCommand):
     owner_node: NodeId
 
 
+@final
+class MusicEditing(BaseCommand):
+    """Edit one verified original with adapter-owned native music controls.
+
+    Only immutable input facts enter replicated commands. Original and result
+    WAV bytes use acknowledged node-addressed media owned by the accepting API.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    task_params: MusicEditingTaskParams = Field(description="Frozen source, caption, lyrics, seed and edit extent.")
+    owner_node: NodeId = Field(description="API retaining the context and completed result.")
+
+
+@final
+class AudioSeparation(BaseCommand):
+    """Separate one verified original on a mounted single-host separator.
+
+    The original is addressed media; only its bounded identity/geometry and
+    declared chunk count enter replicated commands or the event log.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    task_params: AudioSeparationTaskParams = Field(
+        description="Admitted original/model facts."
+    )
+    owner_node: NodeId = Field(
+        description="API node owning source and complete results."
+    )
+
+
 class PrepareAudioCpp(BaseCommand):
     """Ask one chosen worker to prepare its pinned music engine package."""
 
@@ -101,6 +143,41 @@ class PrepareAudioCpp(BaseCommand):
     variant: Literal["cpu", "vulkan", "cuda"] = Field(
         default="cpu",
         description="Pinned engine package variant to prepare before placement.",
+    )
+
+
+@final
+class PrepareDemucs(BaseCommand):
+    """Prepare one exact reviewed native package before ordinary placement."""
+
+    model_config = ConfigDict(frozen=True, strict=True)
+
+    target_node: NodeId = Field(description="Chosen hardware-eligible worker.")
+    owner_node: NodeId = Field(description="API node waiting for verified resources.")
+    package_sha256: str = Field(
+        pattern=r"^[a-f0-9]{64}$",
+        description="Whole-package SHA-256 from the fixed engine inventory.",
+    )
+    device: Literal["cpu", "mps"] = Field(
+        description="Explicit compute lane implemented by this package profile.",
+    )
+
+
+@final
+class PrepareAceStep(BaseCommand):
+    """Verify one fixed native ACE library/device before ordinary placement."""
+
+    model_config = ConfigDict(frozen=True, strict=True)
+
+    target_node: NodeId = Field(description="Chosen hardware-eligible worker.")
+    owner_node: NodeId = Field(description="Accepting API awaiting verified resources.")
+    package_sha256: str = Field(
+        pattern=r"^[a-f0-9]{64}$", description="Exact built-in complete package digest."
+    )
+    device: NativeMusicDevice = Field(description="Explicit requested native math lane.")
+    expires_at: float = Field(
+        gt=0, allow_inf_nan=False,
+        description="Original absolute Unix mount deadline, including all candidate attempts and queue time; the master additionally caps work at thirty minutes.",
     )
 
 
@@ -150,6 +227,64 @@ class SetModelTrustApproval(BaseCommand):
     )
 
 
+class ChangeEnginePackage(BaseCommand):
+    """Ask one node to activate, roll back or remove an engine package build.
+
+    The packages are on that node's disk, so only its worker can make the
+    change. The master orders the request and the worker answers it.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    target_node: NodeId = Field(description="The node whose package is changed.")
+    owner_node: NodeId = Field(description="The API node waiting for the answer.")
+    engine_id: str = Field(
+        max_length=64,
+        pattern=ENGINE_ID_PATTERN,
+        description="The publisher.engine identity of the package.",
+    )
+    lane: EnginePackageLane = Field(
+        description="The accelerator class of the package."
+    )
+    action: EnginePackageAction = Field(description="What the node is asked to do.")
+    build: str | None = Field(
+        default=None,
+        pattern=ENGINE_BUILD_PATTERN,
+        description=(
+            "The build to activate or remove; remove without one removes "
+            "the whole package. For a roll back, the build expected to "
+            "become active, so the request is safe to read twice."
+        ),
+    )
+
+
+class SetModelEngineOrder(BaseCommand):
+    """Ask the master to set or clear a person's engine order for one model.
+
+    The order is the person's own ranking of the engines that can run the
+    model. It is explicit: launching a model on an engine never sets it. The
+    master orders the change, every node saves it, and placement consults it
+    ahead of the model card's default order.
+    """
+
+    model_id: ModelId = Field(description="Name of the model the order is for.")
+    engine_order: list[str] | None = Field(
+        default=None,
+        description=(
+            "Backend tags, most preferred first, such as "
+            "``llama_server-vulkan``. ``None`` clears the model's order."
+        ),
+    )
+
+    @field_validator("engine_order")
+    @classmethod
+    def _require_well_formed_order(cls, value: list[str] | None) -> list[str] | None:
+        """Refuse a malformed order where the command is built."""
+        if value is not None and (problem := engine_order_problem(value)) is not None:
+            raise ValueError(problem)
+        return value
+
+
 class PlaceInstance(BaseCommand):
     model_card: ModelCard
     sharding: Sharding
@@ -157,7 +292,7 @@ class PlaceInstance(BaseCommand):
     min_nodes: int
     prepared_node_resources: dict[NodeId, NodeResources] = Field(
         default_factory=dict,
-        description="Worker-verified audio.cpp resources from this music mount preparation, scoped to this placement command.",
+        description="Worker-verified engine resources from this single-host music or separation preparation, scoped to this placement command.",
     )
     # Per-placement node exclusions — the planner treats these nodes as if
     # they were absent from the topology when scoring this placement only.
@@ -186,13 +321,32 @@ class PlaceInstance(BaseCommand):
             "take the fleet's served context default."
         ),
     )
+    engine_order: list[str] | None = Field(
+        default=None,
+        description=(
+            "An engine order for this launch only: backend tags, most "
+            "preferred first. It is consulted ahead of the person's order for "
+            "the model and the card's default, is stamped on the instance so "
+            "repairs keep it, and sets no standing order."
+        ),
+    )
+
+    @field_validator("engine_order")
+    @classmethod
+    def _require_well_formed_launch_order(
+        cls, value: list[str] | None
+    ) -> list[str] | None:
+        """Refuse a malformed order where the command is built."""
+        if value is not None and (problem := engine_order_problem(value)) is not None:
+            raise ValueError(problem)
+        return value
 
 
 class CreateInstance(BaseCommand):
     instance: Instance
     prepared_node_resources: dict[NodeId, NodeResources] = Field(
         default_factory=dict,
-        description="Worker-verified audio.cpp resources for the exact music node, scoped to this placement command.",
+        description="Worker-verified engine resources for the exact music or separation node, scoped to this placement command.",
     )
 
 
@@ -254,6 +408,11 @@ class RefuseInstancePlacement(BaseCommand):
     as a re-placement signal (one node wider, which shrinks every node's share)
     lets the cluster self-correct to a split that fits instead of leaving the
     operator with a placement that vanished without explanation.
+
+    The same command reports a second kind of refusal: an engine package that
+    refused to load the model. ``engine_refusal_code`` is set for it, and the
+    master then places the model again at the same width without the build
+    that refused, so the next engine in the model's order serves it.
     """
 
     instance_id: InstanceId
@@ -261,6 +420,15 @@ class RefuseInstancePlacement(BaseCommand):
     node_id: NodeId
     # The worker's refusal message (footprint vs. usable memory).
     reason: str
+    engine_refusal_code: str | None = Field(
+        default=None,
+        max_length=64,
+        pattern=r"^[a-z_]+$",
+        description=(
+            "Set when an engine package refused to load the model: the "
+            "engine's typed refusal code. Absent for a memory refusal."
+        ),
+    )
 
 
 class TaskCancelled(BaseCommand):
@@ -385,13 +553,19 @@ Command = (
     | ImageEdits
     | VideoGeneration
     | MusicGeneration
+    | MusicEditing
+    | AudioSeparation
     | PrepareAudioCpp
+    | PrepareDemucs
+    | PrepareAceStep
+    | ChangeEnginePackage
     | TextEmbedding
     | SpeechSynthesis
     | AudioTranscription
     | RealtimeAudioTranscription
     | SetTracingEnabled
     | SetModelTrustApproval
+    | SetModelEngineOrder
     | PlaceInstance
     | CreateInstance
     | DeleteInstance

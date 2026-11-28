@@ -76,6 +76,7 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.types import Scope
 
 import skulk.shared.types.tasks as task_types
+from skulk.api.ace_step_preparation import AceStepMountPreparer
 from skulk.api.adapters.chat_completions import (
     chat_request_to_text_generation,
     collect_chat_response,
@@ -103,10 +104,22 @@ from skulk.api.adapters.responses import (
     responses_request_to_text_generation,
 )
 from skulk.api.data_plane import DataPlaneObserver
+from skulk.api.demucs_preparation import DemucsMountPreparer
 from skulk.api.diagnostics_compatibility import (
     aggregate_diagnostics_version_status,
     compare_diagnostics_builds,
     parse_peer_node_diagnostics,
+)
+from skulk.api.engines import (
+    EngineActivateRequest,
+    EngineChangeResponse,
+    EngineRemoveRequest,
+    EngineRollbackRequest,
+    EnginesResponse,
+    engine_change_refusal,
+    engines_view,
+    held_engine_package,
+    reported_engine_package,
 )
 from skulk.api.field_telemetry import (
     FieldTelemetryCollector,
@@ -114,6 +127,7 @@ from skulk.api.field_telemetry import (
     prepare_telemetry_config_update,
     tap_generation_stream,
 )
+from skulk.api.inference_access import create_inference_access_router
 from skulk.api.inference_continuation import (
     CONTINUATION_CONTRACT,
     ContinuationTarget,
@@ -142,12 +156,17 @@ from skulk.api.model_search import (
     list_gguf_quant_options,
     search_hugging_face_models,
 )
+from skulk.api.music_edit_api import MusicEditAPI
 from skulk.api.music_jobs import (
     MAX_ACTIVE_MUSIC_JOBS,
     MAX_RETAINED_MUSIC_JOBS,
     MusicJob,
     MusicJobRegistry,
 )
+from skulk.api.native_calls import create_native_calls_router
+from skulk.api.native_chat import NativeChatGateway
+from skulk.api.native_inference import create_native_inference_router
+from skulk.api.native_inference_service import NativeInferenceService
 from skulk.api.node_health import (
     compute_node_health,
     live_data_transports,
@@ -183,6 +202,8 @@ from skulk.api.realtime import (
     RealtimeTranscriptionBridge,
 )
 from skulk.api.remote_pairing import RelayLink, RemotePairingController
+from skulk.api.separation_api import SeparationAPI
+from skulk.api.server_config import create_local_api_server_config
 from skulk.api.steward import (
     MAX_TOOL_RESULT_CHARS,
     STEWARD_NOT_READY_MESSAGES,
@@ -259,6 +280,8 @@ from skulk.api.types import (
     InstanceImageGenerationRequest,
     LicenseSection,
     ModalitiesCapabilitySection,
+    ModelEngineOrder,
+    ModelEngineOrdersResponse,
     ModelList,
     ModelListModel,
     ModelRequirements,
@@ -272,6 +295,7 @@ from skulk.api.types import (
     OpenUrlToolResponse,
     PlaceInstanceParams,
     PlacementEngineInstall,
+    PlacementEnginePick,
     PlacementPreview,
     PlacementPreviewResponse,
     PurgeStagingRequest,
@@ -281,6 +305,8 @@ from skulk.api.types import (
     RemoteCodeApprovalView,
     ResolvedModelCapabilities,
     RuntimeCapabilitySection,
+    SeparationCapabilitySection,
+    SetModelEngineOrderRequest,
     StartDownloadParams,
     StartDownloadResponse,
     StoreDownloadRequest,
@@ -344,6 +370,7 @@ from skulk.api.video_jobs import (
 from skulk.api.video_store import VideoArtifactPurpose, VideoStore
 from skulk.connectivity.remote_access import RemoteAccessInfo, build_remote_access_info
 from skulk.connectivity.tailscale import TailscaleStatus, query_tailscale_status
+from skulk.engines.dialect import engine_package_refusal
 from skulk.extensions import (
     DEFAULT_CALL_TIMEOUT_SECONDS,
     MAX_CALL_PAYLOAD_BYTES,
@@ -417,11 +444,12 @@ from skulk.shared.backends import (
     AUDIO_CPP_CUDA_TARGETS_BY_ARCHITECTURE,
     AUDIO_CPP_CUDA_TARGETS_BY_BUILD,
     ON_DEMAND_ENGINE_DOWNLOAD_BYTES,
-    EngineType,
     audio_cpp_cuda_hardware_matches,
     engine_install_notice,
     engine_of,
+    engine_packages_disabled,
     expand_engine_backends,
+    package_engine_of,
 )
 from skulk.shared.constants import (
     DASHBOARD_DIR,
@@ -432,7 +460,9 @@ from skulk.shared.constants import (
     SKULK_IMAGE_TRANSPORT_DEBUG,
     SKULK_MAX_CHUNK_SIZE,
     SKULK_MODELS_DIR,
+    SKULK_MUSIC_EDIT_STORE_DIR,
     SKULK_MUSIC_STORE_DIR,
+    SKULK_SEPARATION_STORE_DIR,
     SKULK_TRACING_CACHE_DIR,
     SKULK_VIDEO_STORE_DIR,
     SKULK_VIDEO_STORE_MAX_BYTES,
@@ -533,7 +563,9 @@ from skulk.shared.types.chunks import (
     GenerationChunk,
     ImageChunk,
     MusicChunk,
+    MusicEditingChunk,
     PrefillProgressChunk,
+    SeparationChunk,
     TokenChunk,
     ToolCallChunk,
     TranscriptionChunk,
@@ -542,6 +574,7 @@ from skulk.shared.types.chunks import (
 from skulk.shared.types.commands import (
     AddCustomModelCard,
     AudioTranscription,
+    ChangeEnginePackage,
     Command,
     CreateInstance,
     DecideStewardAction,
@@ -561,6 +594,7 @@ from skulk.shared.types.commands import (
     ProposeStewardAction,
     RealtimeAudioTranscription,
     RetryDownload,
+    SetModelEngineOrder,
     SetModelTrustApproval,
     SetTracingEnabled,
     SpeechSynthesis,
@@ -602,10 +636,22 @@ from skulk.shared.types.diagnostics import (
     TelemetryPlaneDiagnostics,
     VisionMediaIngressDiagnostics,
 )
+from skulk.shared.types.engine_orders import (
+    MAX_MODEL_ENGINE_ORDERS,
+    engine_order_level,
+    engine_order_problem,
+)
+from skulk.shared.types.engine_packages import (
+    EnginePackageAction,
+    EnginePackageLane,
+)
 from skulk.shared.types.events import (
+    AceStepPreparationCompleted,
     AudioCppPreparationCompleted,
     CustomModelCardAdded,
     CustomModelCardDeleted,
+    DemucsPreparationCompleted,
+    EnginePackageChangeCompleted,
     Event,
     IndexedEvent,
     InstanceCreated,
@@ -1005,8 +1051,9 @@ def _artifact_inventory_is_tombstoned(
 ) -> bool:
     """Return whether an inventory item belongs to an operator-deleted alias.
 
-    Companion artifacts inherit suppression from their owning base-card alias,
-    while independently deleted artifact aliases are suppressed directly.
+    Native music sources are independent data candidates. Their historical
+    owner's deletion does not suppress them; actual import still verifies the
+    complete native record. Other companions inherit base-owner suppression.
 
     Args:
         item: Camel-case node inventory entry.
@@ -1020,6 +1067,7 @@ def _artifact_inventory_is_tombstoned(
     owner_model_id = item.get("ownerModelId")
     return (isinstance(model_id, str) and model_id in tombstones) or (
         isinstance(owner_model_id, str) and owner_model_id in tombstones
+        and item.get("artifactRole") != "music_component"
     )
 
 
@@ -1444,6 +1492,14 @@ _TERMINAL_TASK_STATUSES: frozenset[task_types.TaskStatus] = frozenset(
     }
 )
 
+# How long an engine order change may take to appear in replicated State
+# before the caller is told it is unconfirmed.
+_ENGINE_ORDER_CONFIRM_SECONDS: Final = 10.0
+
+# How long an engine package change may take to be answered by its node. A
+# large build is hashed in full before it is activated.
+_ENGINE_CHANGE_CONFIRM_SECONDS: Final = 100.0
+
 # How long POST /place_instance waits for node memory info to finish
 # gossiping before giving up with 503. Covers the window between cluster
 # formation (identities present) and the first NodeGatheredInfo from every
@@ -1622,6 +1678,10 @@ API_TAGS_METADATA = [
     {
         "name": "Admin",
         "description": "Administrative operations such as node restart.",
+    },
+    {
+        "name": "Audio Separation",
+        "description": "Asynchronous four-stem jobs, verified WAV content, cancellation and node-local retention.",
     },
     {
         "name": "Authentication",
@@ -2218,6 +2278,21 @@ class API:
         self.app.middleware("http")(log_requests_middleware)
         self._setup_exception_handlers()
         self._setup_cors()
+        self._tg: TaskGroup = TaskGroup()
+        self._music_edit_generation_queues: dict[CommandId, Sender[MusicEditingChunk | ErrorChunk]] = {}
+        self._music_edit_service = MusicEditAPI(
+            self.node_id, SKULK_MUSIC_EDIT_STORE_DIR, lambda: self.state, self._tg,
+            self._load_authorized_model_card, self._send_music_edit_command,
+            lambda: self._system_id, self._send_separation_source, self._send_separation_output_terminal,
+            self._open_music_edit_queue, self._finalize_music_edit_command, self._close_command_queue,
+        )
+        self._separation_generation_queues: dict[CommandId, Sender[SeparationChunk | ErrorChunk]] = {}
+        self._separation_service = SeparationAPI(
+            self.node_id, SKULK_SEPARATION_STORE_DIR, lambda: self.state, self._tg,
+            self._load_authorized_model_card, self._send_separation_command,
+            lambda: self._system_id, self._send_separation_source, self._send_separation_output_terminal,
+            self._open_separation_queue, self._finalize_separation_command, self._close_command_queue,
+        )
         self._setup_routes()
         self.app.include_router(
             create_preservation_router(
@@ -2229,6 +2304,17 @@ class API:
                 self._extensions or LoadedExtensions([]),
                 operator_pairing_service,
                 host_network=host_network_provider,
+            )
+        )
+        self.app.include_router(create_native_calls_router(self.node_id))
+        self.app.include_router(create_inference_access_router(self.node_id))
+        self._native_inference_service = NativeInferenceService(self.node_id)
+        self._native_chat_gateway = NativeChatGateway(
+            self._native_inference_service, self._inference_signer
+        )
+        self.app.include_router(
+            create_native_inference_router(
+                self.node_id, inference_service=self._native_inference_service
             )
         )
         if operator_pairing_service is not None:
@@ -2449,7 +2535,17 @@ class API:
         self._music_output_sources: dict[CommandId, NodeId] = {}
         self._audio_cpp_prepare_events: dict[CommandId, anyio.Event] = {}
         self._audio_cpp_prepare_results: dict[CommandId, AudioCppPreparationCompleted] = {}
-        self._tg: TaskGroup = TaskGroup()
+        self._engine_change_events: dict[CommandId, anyio.Event] = {}
+        self._engine_change_results: dict[CommandId, EnginePackageChangeCompleted] = {}
+        self._demucs_mount_preparer = DemucsMountPreparer(
+            self.node_id,
+            lambda: self.state,
+            self._telemetry_view,
+            self._send,
+        )
+        self._ace_step_mount_preparer = AceStepMountPreparer(
+            self.node_id, lambda: self.state, self._telemetry_view, self._send,
+        )
 
     def set_runner_diagnostics_provider(
         self,
@@ -2516,6 +2612,12 @@ class API:
         self._image_generation_queues = {}
         self._video_generation_queues = {}
         self._music_generation_queues = {}
+        self._music_edit_generation_queues = {}
+        if (edit_service := self._music_edit_api()) is not None:
+            self._tg.start_soon(edit_service.interrupt)
+        self._separation_generation_queues = {}
+        if (separation_service := self._separation_api()) is not None:
+            self._tg.start_soon(separation_service.interrupt)
         self._embedding_queues = {}
         self._audio_speech_queues = {}
         self._audio_transcription_queues = {}
@@ -2597,6 +2699,8 @@ class API:
             self._image_generation_queues,
             self._video_generation_queues,
             self._music_generation_queues,
+            self._music_edit_queues(),
+            self._separation_queues(),
             self._embedding_queues,
             self._audio_speech_queues,
             self._audio_transcription_queues,
@@ -2809,6 +2913,111 @@ class API:
             description="Send a deletion command for the exact instance ID and return its acknowledgement. Unknown instances return 404; the maintained Steward placement returns 409 while intelligent fabric is enabled.",
         )(self.delete_instance)
         self.app.get(
+            "/models/engine-orders",
+            tags=["Models"],
+            summary="List person-set engine orders",
+            description=(
+                "Return every model that has an engine order of its own, with "
+                "that order and the model card's default order. When several "
+                "engines can run a model, placement ranks them by the person-set "
+                "order, then the card's default order, then the built-in "
+                "fallback (built-in engines before installed engine packages). "
+                "An order only ranks: entries a node does not have are skipped, "
+                "and it never makes a model impossible to launch."
+            ),
+        )(self.list_model_engine_orders)
+        self.app.put(
+            "/models/engine-order",
+            tags=["Models"],
+            summary="Set a model's engine order",
+            description=(
+                "Set the person's own engine order for one model in the catalog "
+                "and share it with every node. The order replaces any earlier "
+                "one for that model and takes effect at the next launch; running "
+                "instances are not moved. Launching a model never sets an order. "
+                "Returns 404 for a model the catalog does not hold, 422 for a "
+                "malformed order, 409 when the cluster already holds the most "
+                "orders it keeps, and 503 when the change was sent but not "
+                "confirmed in time."
+            ),
+        )(self.set_model_engine_order)
+        self.app.delete(
+            "/models/engine-order",
+            tags=["Models"],
+            summary="Clear a model's engine order",
+            description=(
+                "Remove the person-set engine order for one model, so its card's "
+                "default order decides again. Clearing a model that has no order "
+                "succeeds. Returns 503 when the change was sent but not confirmed "
+                "in time."
+            ),
+        )(self.clear_model_engine_order)
+        self.app.get(
+            "/v1/engines",
+            tags=["Engines"],
+            summary="List engine packages across the cluster",
+            description=(
+                "Return every engine package a node holds or may install, "
+                "grouped by engine ID, from what each node last advertised. "
+                "For each node and lane: whether the build is active, held but "
+                "unusable (with a short reason), or offered for install on "
+                "first use; the build's manifest digest, engine version, "
+                "package generation and publisher; the builds on the node's "
+                "disk and the one a rollback would return to, and how the "
+                "last model load on each build ended since the node started. "
+                "Read-only: it "
+                "starts nothing, installs nothing and changes no state. Built-in "
+                "engines are not listed here; they appear in each node's "
+                "resources in /state."
+            ),
+        )(self.list_engines)
+        self.app.post(
+            "/v1/engines/{engine_id}/activate",
+            tags=["Engines"],
+            summary="Activate an installed engine package build",
+            description=(
+                "Make one build that is already on a node's disk the build new "
+                "launches there use. The build is hashed in full first, and the "
+                "build that was active is kept as the one a rollback returns "
+                "to. Models already running keep the build they started on. "
+                "Nothing is downloaded. Returns the lane as the node reports it "
+                "afterwards. 404 when the node, the package or the build is not "
+                "there; 409 when the build is damaged, this Skulk version cannot "
+                "run it, or engine packages are turned off on the node; 503 when "
+                "the node did not answer in time."
+            ),
+        )(self.activate_engine_build)
+        self.app.post(
+            "/v1/engines/{engine_id}/rollback",
+            tags=["Engines"],
+            summary="Return an engine package to its earlier build",
+            description=(
+                "Make the build that was active before the current one the "
+                "build new launches use again. The two swap places, so a second "
+                "rollback undoes the first. Models already running keep the "
+                "build they started on. 404 when the node or the package is not "
+                "there or no earlier build is kept; 409 when the earlier build "
+                "is damaged or cannot run on this Skulk version; 503 when the "
+                "node did not answer in time."
+            ),
+        )(self.rollback_engine_build)
+        self.app.post(
+            "/v1/engines/{engine_id}/remove",
+            tags=["Engines"],
+            summary="Remove an engine package build, or the whole package, from a node",
+            description=(
+                "Delete one build from a node's disk, or every build of the "
+                "package when no build is named. The build new launches use "
+                "cannot be removed alone. Nothing a model is running on is "
+                "removed. Model files are never touched. After the whole "
+                "package is removed the node may offer it again, and installs "
+                "it again the first time a model placed there needs it. 404 "
+                "when the node, the package or the build is not there; 409 "
+                "when the build is the active one or a model is running on it; "
+                "503 when the node did not answer in time."
+            ),
+        )(self.remove_engine_build)
+        self.app.get(
             "/models/requirements",
             tags=["Models"],
             summary="Read advisory model capacity requirements",
@@ -2831,9 +3040,11 @@ class API:
                 "custom overrides. Entries expose active "
                 "installed identity, current registry identity, update availability, "
                 "verification state, and warn-only advisories. Capability catalog "
-                "reads have a six-second overall limit."
+                "reads have a six-second overall limit. Native entries require the "
+                "current caller's exact metadata/chat grants and are never cached "
+                "across callers. Invalid local-model API keys add no native models."
             ),
-        )(self.get_models)
+        )(self.get_models_route)
         self.app.get(
             "/v1/inference/gateway",
             tags=["Capabilities"],
@@ -2842,17 +3053,22 @@ class API:
                 "Return the public signing key for experimental capability chat. "
                 "This grants no authority. A capability owner must explicitly delegate "
                 "models and policy to this key before it can submit inference. "
-                "Private key material remains on this API host."
+                "Private key material remains on this API host. Unsafe, malformed or "
+                "unavailable key storage returns HTTP 503 without rotating identity."
             ),
         )(self.inference_gateway_identity)
         self.app.post(
             "/v1/chat/continuation/receipt",
+            response_model=ReceiptOutcome,
             tags=["Capabilities"],
             summary="Recover a committed capability-chat receipt",
             description=(
                 "Submit a separately signed client receipt proof to its exact local "
-                "continuation destination. Requires direct owner API authority and "
-                "an independently registered client key. Returns content-free commit "
+                "continuation destination. The native_model query selects native "
+                "transport with owner/enrolled-bearer authority and exact grants; "
+                "omission selects legacy direct-owner transport. Both require an "
+                "independently registered application client key. No fallback occurs. "
+                "Returns content-free commit "
                 "metadata or a fixed refusal after verified transport completion; "
                 "transport and cleanup failures return bounded 503 uncertainty; "
                 "never retries inference or returns stored provider content."
@@ -2868,9 +3084,11 @@ class API:
                 "installed generation from current signed registry truth and "
                 "report updates, verification, advisories, and repository-code "
                 "authorization provenance. Capability catalog reads have a "
-                "six-second overall limit."
+                "six-second overall limit. Native entries require the current "
+                "caller's exact metadata/chat grants; invalid local-model API keys "
+                "add no native entries. Responses are no-store."
             ),
-        )(self.get_models)
+        )(self.get_models_route)
         self.app.get(
             "/models/remote-code-approvals",
             tags=["Models"],
@@ -2981,11 +3199,14 @@ class API:
             summary="OpenAI Chat Completions-compatible text generation",
             description=(
                 "Generate text with an OpenAI Chat Completions-compatible payload. The requested "
-                "model must already be placed, running, and declare TextGeneration; speech-only "
+                "mounted model must already be placed, running, and declare TextGeneration; speech-only "
                 "models are rejected before command dispatch. The reserved model id "
                 "'skulk/steward' selects the intelligent-fabric steward and answers 404 when "
                 "that mode is disabled, or 503 with the steward status payload while the "
-                "steward is still being placed, staged, or loaded. Steward observation is "
+                "steward is still being placed, staged, or loaded. Discovered native/ "
+                "model addresses select exact caller-authorized capabilities through "
+                "the protected native broker, with independent application proofs, "
+                "no automatic replay and no legacy fallback. Steward observation is "
                 "available to ordinary clients, but proposal-creation tools are exposed only "
                 "to requests with operator mutation authority."
                 " Capability continuation is explicit via Skulk-Continuation-Proof: "
@@ -3221,6 +3442,7 @@ class API:
                 "job is a no-op that returns the job unchanged."
             ),
         )(self.cancel_video)
+        self._music_edit_service.register(self.app)
         self.app.post(
             "/v1/music", response_model=MusicResource, tags=["Music"],
             summary="Create a music generation job",
@@ -3251,6 +3473,7 @@ class API:
             summary="Delete a music generation job",
             description="Cancel the job if needed, delete its stored WAV, and forget its record.",
         )(self.delete_music)
+        self._separation_service.register(self.app)
         self.app.post(
             "/v1/messages",
             response_model=None,
@@ -4012,6 +4235,11 @@ class API:
 
         if ModelTask.TextToMusic not in card.tasks:
             return
+        if card.music is not None and card.music.native is not None:
+            return await self._ace_step_mount_preparer.prepare(
+                card, excluded_nodes, required_nodes=required_nodes,
+                requested_backend=requested_backend,
+            )
         if (
             requested_backend is not None
             and requested_backend not in AUDIO_CPP_COMPUTE_BACKENDS
@@ -4024,6 +4252,8 @@ class API:
             self._telemetry_view.node_system,
             node_memory=self._telemetry_view.node_memory,
             current_instances=self.state.instances,
+            node_resources=self._telemetry_view.node_resources,
+            package_needs=self.state.engine_package_needs,
         )
         node_ram = reserve_system_ram_usage(
             self._telemetry_view.node_memory,
@@ -4034,6 +4264,8 @@ class API:
                 self._telemetry_view.node_resources,
                 node_memory=self._telemetry_view.node_memory,
             ),
+            node_resources=self._telemetry_view.node_resources,
+            package_needs=self.state.engine_package_needs,
         )
 
         def supports_with_capacity(node_id: NodeId, backends: frozenset[str]) -> bool:
@@ -4273,6 +4505,10 @@ class API:
         prepared = await self._prepare_music_engine_for_mount(
             card, set(payload.excluded_nodes)
         )
+        if ModelTask.AudioSeparation in card.tasks:
+            prepared = await self._demucs_mount_preparer.prepare(
+                card, set(payload.excluded_nodes)
+            )
         # Preparation's indexed completion can beat or outlive a lossy node
         # telemetry update. Use its verified facts in this request's dry-run;
         # the master has already applied the same ordered snapshot.
@@ -4291,6 +4527,7 @@ class API:
             ),
             excluded_nodes=list(payload.excluded_nodes),
             requested_context_tokens=payload.context_tokens,
+            engine_order=payload.engine_order,
         )
 
         # Dry-run the placement against this node's replicated state before
@@ -4329,6 +4566,7 @@ class API:
                         placement_resources,
                         node_memory=self._telemetry_view.node_memory,
                         current_instances=self.state.instances,
+                        package_needs=self.state.engine_package_needs,
                     ),
                     unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
                         self._telemetry_view.node_system,
@@ -4336,6 +4574,7 @@ class API:
                         node_memory=self._telemetry_view.node_memory,
                     ),
                     approved_remote_code_identities=self._cluster_remote_code_approvals(),
+                    model_engine_orders=self.state.model_engine_orders,
                 )
                 break
             except PlacementInfoPendingError as exc:
@@ -4359,13 +4598,47 @@ class API:
                     headers={"X-Skulk-Placement-Failure": "no_valid_placement"},
                 ) from exc
 
+        instance_id = InstanceId(str(command.command_id))
         await self._send(command)
 
-        instance_id = InstanceId(str(command.command_id))
         # The master places the command itself; this node's dry run is the same
         # algorithm over the same replicated state, so it is what a quick launch
         # without a preview can show about an engine install.
         planned_instance = planned.get(instance_id)
+        engine_pick: PlacementEnginePick | None = None
+        if payload.engine_order is not None:
+            # An order only ranks, so a launch whose engines cannot run the
+            # model here starts on the next engine in line. Say so in the
+            # answer: a person trying an engine must not take another
+            # engine's numbers for it.
+            planned_backends = sorted(
+                {
+                    shard.resolved_backend
+                    for shard in (
+                        planned_instance.shard_assignments.runner_to_shard.values()
+                        if planned_instance is not None
+                        else ()
+                    )
+                    if shard.resolved_backend is not None
+                }
+            )
+            engine_pick = PlacementEnginePick(
+                asked=list(payload.engine_order),
+                engines=planned_backends,
+                used=(
+                    all(
+                        engine_order_level(
+                            backend,
+                            card_order=(),
+                            launch_order=payload.engine_order,
+                        )
+                        == "launch"
+                        for backend in planned_backends
+                    )
+                    if planned_backends
+                    else None
+                ),
+            )
         return CreateInstanceResponse(
             message="Command received.",
             command_id=command.command_id,
@@ -4376,6 +4649,7 @@ class API:
                 if planned_instance is None
                 else self._engine_install_for_instance(planned_instance)
             ),
+            engine_pick=engine_pick,
         )
 
     async def create_instance(
@@ -4434,7 +4708,25 @@ class API:
             )
         else:
             prepared = None
-        if ModelTask.TextToMusic not in model_card.tasks:
+        if ModelTask.AudioSeparation in model_card.tasks:
+            if (
+                isinstance(instance, LlamaRpcInstance)
+                or len(instance.shard_assignments.runner_to_shard) != 1
+                or len(instance.shard_assignments.node_to_runner) != 1
+            ):
+                raise HTTPException(
+                    400, "Separation instances require one complete single-host runner"
+                )
+            shard = next(iter(instance.shard_assignments.runner_to_shard.values()))
+            prepared = await self._demucs_mount_preparer.prepare(
+                model_card,
+                set(),
+                required_nodes=set(instance.shard_assignments.node_to_runner),
+                requested_backend=shard.resolved_backend,
+            )
+        if not {ModelTask.TextToMusic, ModelTask.AudioSeparation}.intersection(
+            model_card.tasks
+        ):
             required_memory = model_card.storage_size
             available_memory = self._calculate_total_available_memory()
 
@@ -4489,6 +4781,7 @@ class API:
                     self._telemetry_view.node_resources,
                     node_memory=self._telemetry_view.node_memory,
                     current_instances=self.state.instances,
+                    package_needs=self.state.engine_package_needs,
                 ),
                 unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
                     self._telemetry_view.node_system,
@@ -4496,6 +4789,7 @@ class API:
                     node_memory=self._telemetry_view.node_memory,
                 ),
                 approved_remote_code_identities=self._cluster_remote_code_approvals(),
+                model_engine_orders=self.state.model_engine_orders,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -4651,7 +4945,9 @@ class API:
                     resources = self._telemetry_view.node_resources.get(node_id)
                     if backend is None or resources is None:
                         continue
-                    engine = engine_of(backend)
+                    # An engine package has no built-in engine name; a signed
+                    # entry may still name it without a compute lane.
+                    engine = engine_of(backend) or package_engine_of(backend)
                     for claim in matching_engine_support:
                         if (
                             claim.status == "supported"
@@ -4669,6 +4965,7 @@ class API:
             self._telemetry_view.node_resources,
             node_memory=self._telemetry_view.node_memory,
             current_instances=self.state.instances,
+            package_needs=self.state.engine_package_needs,
         )
         placement_unified_memory_gpu_nodes = unified_memory_gpu_node_ids(
             self._telemetry_view.node_system,
@@ -4711,6 +5008,7 @@ class API:
                     node_vram=placement_node_vram,
                     unified_memory_gpu_nodes=placement_unified_memory_gpu_nodes,
                     approved_remote_code_identities=self._cluster_remote_code_approvals(),
+                    model_engine_orders=self.state.model_engine_orders,
                 )
             except ValueError as exc:
                 if (model_card.model_id, sharding, instance_meta, 0) not in seen:
@@ -4872,6 +5170,7 @@ class API:
                             node_vram=placement_node_vram,
                             unified_memory_gpu_nodes=placement_unified_memory_gpu_nodes,
                             approved_remote_code_identities=self._cluster_remote_code_approvals(),
+                            model_engine_orders=self.state.model_engine_orders,
                         )
                     except ValueError:
                         continue
@@ -4943,11 +5242,12 @@ class API:
         preview says so before the operator places it.
         """
         node_resources = self._telemetry_view.node_resources
+        from skulk.engines.on_demand import engine_package_download_bytes
         from skulk.provisioning.comfy_extension import extension_for_build
 
-        installing: dict[EngineType, list[str]] = {}
-        sizes: dict[EngineType, int] = {}
-        extension_only: dict[EngineType, bool] = {}
+        installing: dict[str, list[str]] = {}
+        sizes: dict[str, int] = {}
+        extension_only: dict[str, bool] = {}
         assignments = instance.shard_assignments
         for node_id, runner_id in assignments.node_to_runner.items():
             shard = assignments.runner_to_shard.get(runner_id)
@@ -4971,6 +5271,34 @@ class API:
                 sizes[engine] = max(sizes.get(engine, 0), size)
                 extension_only[engine] = extension_only.get(engine, True) and wheel is not None and not base_missing
                 installing.setdefault(engine, []).append(str(node_id))
+                continue
+            package = package_engine_of(backend)
+            if package is not None and backend in resources.on_demand_backends:
+                # The installing node's own report of the build it offers is
+                # the first source: this node may keep no package list (it may
+                # not install packages itself) or an older one. Failing that,
+                # this node's kept list; a build neither names is announced
+                # without a size.
+                build = shard.resolved_engine_build if shard is not None else None
+                reported = next(
+                    (
+                        offer.download_bytes
+                        for offer in resources.engine_packages
+                        if offer.status == "offered"
+                        and offer.backend_tag == backend
+                        and offer.build == build
+                        and offer.download_bytes
+                    ),
+                    None,
+                )
+                sizes[package] = max(
+                    sizes.get(package, 0),
+                    reported
+                    if reported is not None
+                    else engine_package_download_bytes(build),
+                )
+                extension_only[package] = False
+                installing.setdefault(package, []).append(str(node_id))
         if not installing:
             return None
         engine, node_ids = next(iter(installing.items()))
@@ -5688,6 +6016,12 @@ class API:
             HTTPException: 404 when the command is unknown on this node or
                 already completed.
         """
+        if (edit_service := self._music_edit_api()) is not None and command_id in edit_service.active:
+            await edit_service.cancel(str(command_id))
+            return CancelCommandResponse(message="Command cancelled.", command_id=command_id)
+        if (service := self._separation_api()) is not None and command_id in service.active:
+            await service.cancel(str(command_id))
+            return CancelCommandResponse(message="Command cancelled.", command_id=command_id)
         music_job = self._music_jobs.get(command_id)
         if music_job is not None and not music_job.is_terminal:
             await self._cancel_music_job(command_id)
@@ -6867,6 +7201,24 @@ class API:
         """Public card lookup preferring the card carried on a live instance."""
         return await self._get_running_model_card(model_id)
 
+    def _text_generation_candidates(
+        self, model_id: ModelId, target_instance_id: InstanceId | None
+    ) -> list[Instance]:
+        """Return the instances a text request for ``model_id`` could be sent to.
+
+        The one named instance when the request targets one, otherwise every
+        instance of the model. Empty when nothing matches, in which case
+        dispatch decides what happens.
+        """
+        if target_instance_id is not None:
+            target = self.state.instances.get(target_instance_id)
+            return [] if target is None else [target]
+        return [
+            instance
+            for instance in self.state.instances.values()
+            if instance.shard_assignments.model_id == model_id
+        ]
+
     async def _send_text_generation_with_images(
         self,
         task_params: TextGenerationTaskParams,
@@ -6878,6 +7230,18 @@ class API:
         # IndexError that crashes the runner (#233; empty messages reached
         # apply_chat_template([]) -> list index out of range).
         validate_renderable_text_generation(task_params)
+        # An engine package's chat dialect carries no tools, images or
+        # logprobs. Refuse here, while a 400 is still possible: the runner's
+        # own refusal arrives after the 200 is committed, and a client that
+        # checks only the status takes it for an answer. Only a model that
+        # nothing but engine packages serve is refused; with a built-in
+        # engine among its instances the request is dispatched as before.
+        package_refusal = engine_package_refusal(
+            self._text_generation_candidates(task_params.model, target_instance_id),
+            task_params,
+        )
+        if package_refusal is not None:
+            raise HTTPException(status_code=400, detail=package_refusal)
         # Context admission pre-flight (#145): the API has no tokenizer, so
         # only the prompt-independent certainty is checked here — an explicit
         # max_tokens that cannot fit even before counting a single prompt
@@ -6994,7 +7358,7 @@ class API:
         continuation_proof: Annotated[
             str | None, Header(alias="Skulk-Continuation-Proof", max_length=4096)
         ] = None,
-    ) -> StreamingResponse:
+    ) -> Response:
         """Serve chat completions with request-scoped steward proposal authority.
 
         Args:
@@ -7005,6 +7369,10 @@ class API:
         Returns:
             A streaming or collected chat-completions response.
         """
+        if str(payload.model).startswith("native/"):
+            return await self._native_chat_gateway.chat(
+                request, continuation_header=continuation_proof
+            )
         if str(payload.model).startswith("capability/"):
             # Account-backed inference needs its own explicit delegation. The
             # first gateway contract admits only direct owner requests; paired
@@ -10723,6 +11091,7 @@ class API:
             modalities=ModalitiesCapabilitySection.from_model_card(card),
             audio=AudioCapabilitySection.from_model_card(card),
             music=MusicCapabilitySection.from_model_card(card),
+            separation=SeparationCapabilitySection.from_model_card(card),
             tooling=ToolingCapabilitySection.from_model_card(card),
             runtime=RuntimeCapabilitySection.from_model_card(card),
             video=VideoCapabilitySection.from_model_card(card),
@@ -10842,6 +11211,8 @@ class API:
             network=self.state.node_network, telemetry=self._telemetry_view,
             runners=self.state.runners,
             excluded_nodes=set(excluded_node_ids or ()),
+            model_engine_orders=self.state.model_engine_orders,
+            package_needs=self.state.engine_package_needs,
         )
 
     async def get_model_requirements(
@@ -11223,8 +11594,17 @@ class API:
         return matches[0] if len(matches) == 1 else None
 
     async def capability_continuation_receipt(
-        self, payload: ReceiptProof, request: Request
-    ) -> ReceiptOutcome:
+        self,
+        payload: ReceiptProof,
+        request: Request,
+        native_model: Annotated[
+            str | None,
+            Query(
+                max_length=768,
+                description="Exact discovered native model address. Omission selects the legacy owner-only transport; no fallback occurs.",
+            ),
+        ] = None,
+    ) -> ReceiptOutcome | Response:
         """Authenticate an exact public receipt lookup without generating text.
 
         Args:
@@ -11234,6 +11614,10 @@ class API:
         Returns:
             A content-free receipt or fixed capability refusal after clean EOF.
         """
+        if native_model is not None:
+            return await self._native_chat_gateway.receipt(
+                payload, request, native_model
+            )
         await authorize_plugin_owner_request(request)
         try:
             check_admission_deadline(payload.request.expires_at)
@@ -11294,6 +11678,22 @@ class API:
                 },
             }
         }
+
+    async def get_models_route(
+        self,
+        request: Request,
+        response: Response,
+        status: str | None = Query(default=None),
+    ) -> ModelList:
+        """Compose ordinary entries with this request's authorized native models."""
+        response.headers["cache-control"] = "no-store"
+        response.headers["pragma"] = "no-cache"
+        models = await self.get_models(status)
+        if status == "downloaded":
+            return models
+        return ModelList(
+            data=[*models.data, *await self._native_chat_gateway.models(request)]
+        )
 
     async def get_models(self, status: str | None = Query(default=None)) -> ModelList:
         """Return available models with cluster-authoritative installed state.
@@ -12115,6 +12515,13 @@ class API:
         )
 
     async def run(self):
+        """Run API tasks and all listeners until shutdown, then retire shared custody.
+
+        Own extension hooks, event channels and the native inference broker for
+        the API's full lifetime. Individual relay listener shutdowns do not end
+        that lifetime. Final cleanup drains the broker after listeners stop,
+        including when startup fails before serving begins.
+        """
         shutdown_ev = anyio.Event()
 
         try:
@@ -12136,6 +12543,8 @@ class API:
                 tg.start_soon(self._apply_vision_media_transport)
                 tg.start_soon(self._apply_output_media)
                 tg.start_soon(self._sweep_video_jobs)
+                tg.start_soon(self._music_edit_service.sweep)
+                tg.start_soon(self._separation_service.sweep)
                 tg.start_soon(self._sweep_pending_speech_media)
                 tg.start_soon(self._sweep_pending_trace_data)
                 tg.start_soon(self._sweep_pending_vision_media)
@@ -12166,22 +12575,34 @@ class API:
                     with anyio.CancelScope(shield=True):
                         shutdown_ev.set()
         finally:
-            if self._extensions is not None:
-                await self._extensions.run_shutdown_hooks()
-            if self._event_log is not None:
-                self._event_log.close()
-            self.command_sender.close()
-            self.event_receiver.close()
+            try:
+                await self.close_inference_services()
+            finally:
+                if self._extensions is not None:
+                    await self._extensions.run_shutdown_hooks()
+                if self._event_log is not None:
+                    self._event_log.close()
+                self.command_sender.close()
+                self.event_receiver.close()
+
+    async def close_inference_services(self) -> None:
+        """Close native, music-edit and separation brokers after all listeners stop.
+
+        Drain every sibling despite a close failure or outer cancellation, then
+        propagate any close failure. Call only after listener requests drain.
+        """
+        # A failed close must not leave another broker holding calls or media.
+        with anyio.CancelScope(shield=True):
+            try:
+                await self._native_inference_service.close()
+            finally:
+                try:
+                    await self._music_edit_service.close()
+                finally:
+                    await self._separation_service.close()
 
     async def run_api(self, ev: anyio.Event):
-        cfg = Config()
-        cfg.bind = [f"0.0.0.0:{self.port}"]
-        # nb: shared.logging needs updating if any of this changes
-        cfg.accesslog = None
-        cfg.errorlog = "-"
-        cfg.logger_class = InterceptLogger
-        cfg.websocket_max_message_size = REALTIME_WEBSOCKET_MAX_MESSAGE_BYTES
-        cfg.websocket_ping_interval = 20.0
+        cfg = create_local_api_server_config(self.port)
         with anyio.CancelScope(shield=True):
             await serve(
                 cast(ASGIFramework, self.app),
@@ -12429,6 +12850,12 @@ class API:
                     self._mark_realtime_task_released(released_task.command_id)
                 if released_task is not None:
                     self._note_music_task_terminal(released_task)
+                    # Terminal receipts cannot be replaced by later frames; retain
+                    # the ordered failure cause before cleanup supplies a fallback.
+                    if isinstance(released_task, task_types.MusicEditing) and released_task.task_status in {task_types.TaskStatus.Failed, task_types.TaskStatus.Cancelled}:
+                        await self._music_edit_service.fail(released_task.command_id, released_task.error_message or "Music edit task failed or was cancelled.", cancel=released_task.task_status == task_types.TaskStatus.Cancelled)
+                    if isinstance(released_task, task_types.AudioSeparation) and released_task.task_status in {task_types.TaskStatus.Failed, task_types.TaskStatus.Cancelled}:
+                        await self._separation_service.fail(released_task.command_id, released_task.error_message or "Separation task failed or was cancelled.", cancel=released_task.task_status == task_types.TaskStatus.Cancelled)
 
                 if isinstance(
                     event,
@@ -12447,10 +12874,16 @@ class API:
                 record_membership_from_event(self._telemetry_view, event)
 
                 if isinstance(event, TaskCreated):
+                    if isinstance(event.task, task_types.MusicEditing):
+                        await self._music_edit_service.observe_task(event.task)
+                    if isinstance(event.task, task_types.AudioSeparation):
+                        await self._separation_service.observe_task(event.task)
                     self._record_video_output_source(event.task)
                     self._record_music_output_source(event.task)
                     if isinstance(event.task, task_types.MusicGeneration):
-                        self._music_jobs.update(event.task.command_id, status="in_progress")
+                        self._music_jobs.update(
+                            event.task.command_id, status="in_progress"
+                        )
                     self._dispatch_pending_speech_media(event.task)
                     self._dispatch_pending_vision_media(event.task)
 
@@ -12462,6 +12895,20 @@ class API:
                     if waiter is not None:
                         self._audio_cpp_prepare_results[event.request_id] = event
                         waiter.set()
+
+                if (
+                    isinstance(event, EnginePackageChangeCompleted)
+                    and event.owner_node == self.node_id
+                ):
+                    change_waiter = self._engine_change_events.get(event.request_id)
+                    if change_waiter is not None:
+                        self._engine_change_results[event.request_id] = event
+                        change_waiter.set()
+
+                if isinstance(event, DemucsPreparationCompleted):
+                    self._demucs_mount_preparer.record(event)
+                if isinstance(event, AceStepPreparationCompleted):
+                    self._ace_step_mount_preparer.record(event)
 
                 # Output chunks no longer travel the event log — they arrive on
                 # the data plane (#279 Phase 2), demuxed by _apply_data.
@@ -13941,6 +14388,14 @@ class API:
                     "cancelled",
                 ):
                     continue
+                if packet.purpose == "music_edit":
+                    if (edit_service := self._music_edit_api()) is not None:
+                        await edit_service.receive_output(packet)
+                    continue
+                if packet.purpose.startswith("separation_"):
+                    if (service := self._separation_api()) is not None:
+                        await service.receive_output(packet)
+                    continue
                 if packet.purpose == "music":
                     await self._receive_music_output_media(packet)
                     continue
@@ -14088,8 +14543,16 @@ class API:
     async def _apply_output_media_packet(self, packet: OutputMediaPacket) -> None:
         """Apply one lifecycle frame to the job's assembly and settlement."""
 
+        purpose = packet.purpose
+        if purpose not in ("video", "thumbnail", "music"):
+            # Native stem streams have their own complete-set owner. They must
+            # never mutate the existing video/music assembly on a reused ID.
+            await self._send_output_media_terminal(
+                packet.transport_failure("output purpose does not belong to this assembly")
+            )
+            return
         command_id = packet.command_id
-        key = (command_id, packet.purpose)
+        key = (command_id, purpose)
         try:
             if packet.kind == "opened":
                 assert packet.total_bytes is not None
@@ -14103,7 +14566,7 @@ class API:
                 )
                 evicted = self._video_store.open_assembly(
                     command_id,
-                    packet.purpose,
+                    purpose,
                     content_type=packet.content_type,
                     total_bytes=packet.total_bytes,
                     total_chunks=packet.total_chunks,
@@ -14127,11 +14590,11 @@ class API:
                     await self._apply_output_media_packet(held)
             elif packet.kind == "chunk":
                 self._video_store.append(
-                    command_id, packet.purpose, packet.sequence, packet.data
+                    command_id, purpose, packet.sequence, packet.data
                 )
                 completion = self._pending_output_completions.get(key)
                 if completion is not None and self._video_store.assembly_complete(
-                    command_id, packet.purpose
+                    command_id, purpose
                 ):
                     self._pending_output_completions.pop(key, None)
                     await self._apply_output_media_packet(completion)
@@ -14139,9 +14602,9 @@ class API:
                 assert packet.sha256 is not None
                 assert packet.total_chunks is not None
                 if self._video_store.has_open_assembly(
-                    command_id, packet.purpose
+                    command_id, purpose
                 ) and not self._video_store.assembly_complete(
-                    command_id, packet.purpose
+                    command_id, purpose
                 ):
                     # The gossipsub fallback can deliver the completion ahead
                     # of a chunk. Hold it until the assembly fills; the media
@@ -14150,7 +14613,7 @@ class API:
                     return
                 stored = self._video_store.commit(
                     command_id,
-                    packet.purpose,
+                    purpose,
                     sha256=packet.sha256,
                     total_chunks=packet.total_chunks,
                 )
@@ -14212,6 +14675,18 @@ class API:
 
         return self._video_output_sources.get(command_id)
 
+    async def _send_separation_output_terminal(self, packet: OutputMediaPacket) -> None:
+        """Admit separation control or propagate failure to its bounded owner.
+
+        Separation completion and quota release depend on ACK admission. Its
+        control task owns the deadline, so neither channel errors nor caller
+        cancellation may become a successful best-effort return here.
+        """
+        sender = self._output_media_packet_sender
+        if sender is None:
+            raise ClosedResourceError
+        await sender.send(packet)
+
     async def _send_output_media_terminal(self, packet: OutputMediaPacket) -> None:
         """Send one reverse terminal without letting a stuck peer pin the loop."""
 
@@ -14250,6 +14725,14 @@ class API:
             return
         with self._vision_media_packet_receiver as packets:
             async for packet in packets:
+                if packet.payload == "music_edit_source":
+                    if (edit_service := self._music_edit_api()) is not None:
+                        await edit_service.receive_source(packet)
+                    continue
+                if packet.payload == "separation_source":
+                    if (service := self._separation_api()) is not None:
+                        await service.receive_source(packet)
+                    continue
                 if (
                     packet.target_node != self.node_id
                     or packet.command_id not in self._vision_media_commands
@@ -14464,12 +14947,76 @@ class API:
                     ),
                 )
 
+    def _music_edit_queues(self) -> dict[CommandId, Sender[MusicEditingChunk | ErrorChunk]]:
+        """Return only native edit metadata queues, including lightweight host fixtures."""
+        queues: dict[CommandId, Sender[MusicEditingChunk | ErrorChunk]] = getattr(self, "_music_edit_generation_queues", {})
+        return queues
+
+    def _music_edit_api(self) -> MusicEditAPI | None:
+        """Observe the native edit owner without creating files or execution."""
+        service: MusicEditAPI | None = getattr(self, "_music_edit_service", None)
+        return service
+
+    async def _send_music_edit_command(self, command: Command, session: SystemId) -> None:
+        """Keep accepted edits in their original session; cancellation never replays."""
+        if isinstance(command, TaskCancelled) and command.cancelled_command_id in self._music_edit_queues():
+            self._cancelled_command_ids.add(command.cancelled_command_id)
+        await self._send(command, expected_session=session)
+
+    def _open_music_edit_queue(self, identifier: CommandId) -> Receiver[MusicEditingChunk | ErrorChunk]:
+        """Register edit DATA before submitting its immutable command."""
+        return self._open_stream_queue(self._music_edit_queues(), identifier)
+
+    async def _finalize_music_edit_command(self, identifier: CommandId, session: SystemId) -> None:
+        """Retire an edit stream without finishing it against a replacement master."""
+        queues = self._music_edit_queues()
+        if self._system_id != session:
+            queues.pop(identifier, None)
+            return
+        await self._finalize_command_stream(identifier, cast(dict[CommandId, Sender[object]], queues))
+
+    def _separation_queues(self) -> dict[CommandId, Sender[SeparationChunk | ErrorChunk]]:
+        """Return this endpoint family's queues, including lightweight API fixtures."""
+        queues: dict[CommandId, Sender[SeparationChunk | ErrorChunk]] = getattr(self, "_separation_generation_queues", {})
+        return queues
+
+    def _separation_api(self) -> SeparationAPI | None:
+        """Observe the installed separation owner without creating file effects."""
+        service: SeparationAPI | None = getattr(self, "_separation_service", None)
+        return service
+
+    async def _send_separation_command(self, command: Command, session: SystemId) -> None:
+        """Keep a submitted edit bound to its original cluster session."""
+        if isinstance(command, TaskCancelled) and command.cancelled_command_id in self._separation_queues():
+            self._cancelled_command_ids.add(command.cancelled_command_id)
+        await self._send(command, expected_session=session)
+
+    async def _send_separation_source(self, packet: VisionMediaPacket) -> None:
+        """Publish bounded source bytes on the existing addressed input plane."""
+        if self._vision_media_packet_sender is None:
+            raise ClosedResourceError
+        await self._vision_media_packet_sender.send(packet)
+
+    def _open_separation_queue(self, identifier: CommandId) -> Receiver[SeparationChunk | ErrorChunk]:
+        """Register metadata output before publishing the separation command."""
+        return self._open_stream_queue(self._separation_queues(), identifier)
+
+    async def _finalize_separation_command(self, identifier: CommandId, session: SystemId) -> None:
+        """Close one metadata stream without finishing it in a replacement session."""
+        queues = self._separation_queues()
+        if self._system_id != session:
+            queues.pop(identifier, None)
+            return
+        await self._finalize_command_stream(identifier, cast(dict[CommandId, Sender[object]], queues))
+
     def _command_has_queue(self, command_id: CommandId) -> bool:
         return (
             command_id in self._text_generation_queues
             or command_id in self._image_generation_queues
             or command_id in self._video_generation_queues
             or command_id in self._music_generation_queues
+            or command_id in self._music_edit_queues()
+            or command_id in self._separation_queues()
             or command_id in self._embedding_queues
             or command_id in self._audio_speech_queues
             or command_id in self._audio_transcription_queues
@@ -14635,6 +15182,8 @@ class API:
             self._image_generation_queues,
             self._video_generation_queues,
             self._music_generation_queues,
+            self._music_edit_queues(),
+            self._separation_queues(),
             self._embedding_queues,
             self._audio_speech_queues,
             self._audio_transcription_queues,
@@ -14673,6 +15222,20 @@ class API:
                 await queue.send(chunk)
             except (BrokenResourceError, ClosedResourceError):
                 self._video_generation_queues.pop(command_id, None)
+        if queue := self._music_edit_queues().get(command_id):
+            if not isinstance(chunk, (MusicEditingChunk, ErrorChunk)):
+                return
+            try:
+                await queue.send(chunk)
+            except (BrokenResourceError, ClosedResourceError):
+                self._music_edit_queues().pop(command_id, None)
+        if queue := self._separation_queues().get(command_id):
+            if not isinstance(chunk, (SeparationChunk, ErrorChunk)):
+                return
+            try:
+                await queue.send(chunk)
+            except (BrokenResourceError, ClosedResourceError):
+                self._separation_queues().pop(command_id, None)
         if queue := self._music_generation_queues.get(command_id, None):
             if not isinstance(chunk, (MusicChunk, ErrorChunk)):
                 logger.warning(
@@ -14770,6 +15333,8 @@ class API:
                 task_types.ImageEdits,
                 task_types.VideoGeneration,
                 task_types.MusicGeneration,
+                task_types.MusicEditing,
+                task_types.AudioSeparation,
                 task_types.TextEmbedding,
                 task_types.SpeechSynthesis,
                 task_types.AudioTranscription,
@@ -14801,6 +15366,8 @@ class API:
             self._image_generation_queues,
             self._video_generation_queues,
             self._music_generation_queues,
+            self._music_edit_queues(),
+            self._separation_queues(),
             self._embedding_queues,
             self._audio_speech_queues,
             self._audio_transcription_queues,
@@ -14831,6 +15398,14 @@ class API:
                     error_message,
                     cancelled=task.task_status == task_types.TaskStatus.Cancelled,
                 )
+            return
+        if isinstance(task, task_types.MusicEditing) and not delivered:
+            if (edit_service := self._music_edit_api()) is not None:
+                await edit_service.fail(task.command_id, error_message, cancel=task.task_status == task_types.TaskStatus.Cancelled)
+            return
+        if isinstance(task, task_types.AudioSeparation) and not delivered:
+            if (service := self._separation_api()) is not None:
+                await service.fail(task.command_id, error_message, cancel=task.task_status == task_types.TaskStatus.Cancelled)
             return
         owner = getattr(task, "owner_node", None)
         if not delivered and (owner is None or owner == self.node_id):
@@ -15337,6 +15912,8 @@ class API:
                 task_types.ImageEdits,
                 task_types.VideoGeneration,
                 task_types.MusicGeneration,
+                task_types.MusicEditing,
+                task_types.AudioSeparation,
                 task_types.TextEmbedding,
                 task_types.SpeechSynthesis,
                 task_types.AudioTranscription,
@@ -16449,6 +17026,280 @@ class API:
                 )
             response.raise_for_status()
             return parse_peer_node_diagnostics(cast(object, response.json()))
+
+    def _model_engine_order_view(self, model_id: ModelId) -> ModelEngineOrder:
+        """Describe one model's person-set order beside its card's default."""
+        order = self.state.model_engine_orders.get(model_id)
+        card = get_card(model_id)
+        return ModelEngineOrder(
+            model_id=str(model_id),
+            engine_order=list(order) if order else None,
+            card_engine_order=(
+                list(card.placement.backend_preference) if card is not None else []
+            ),
+        )
+
+    async def list_engines(self) -> EnginesResponse:
+        """Return every engine package the cluster's nodes hold or may install.
+
+        Returns:
+            One entry per engine ID, assembled from the node resources each
+            node last advertised. Nothing is read from disk or started.
+        """
+        return engines_view(
+            self._telemetry_view.node_resources,
+            packages_enabled=not engine_packages_disabled(),
+        )
+
+    async def _change_engine_package(
+        self,
+        engine_id: str,
+        node_id: str,
+        lane: EnginePackageLane,
+        action: EnginePackageAction,
+        build: str | None,
+    ) -> EngineChangeResponse:
+        """Ask one node to change an engine package it holds and wait for its answer.
+
+        Args:
+            engine_id: The publisher.engine identity.
+            node_id: The node whose package is changed.
+            lane: The accelerator class of the package.
+            action: What the node is asked to do.
+            build: The build to activate or remove, when one is named.
+
+        Returns:
+            The lane as the node reported it straight after the change.
+
+        Raises:
+            HTTPException: 404 when the node reports no such package, the
+                status ``engine_change_refusal`` gives for a refusal, 503 when
+                the node does not answer in time.
+        """
+        target = NodeId(node_id)
+        held = held_engine_package(
+            self._telemetry_view.node_resources.get(target), engine_id, lane
+        )
+        if held is None:
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    f"Node {node_id} reports no installed {engine_id} package "
+                    f"for {lane}. Read /v1/engines to see what each node holds."
+                ),
+            )
+        try:
+            command = ChangeEnginePackage(
+                target_node=target,
+                owner_node=self.node_id,
+                engine_id=engine_id,
+                lane=lane,
+                action=action,
+                build=build,
+            )
+        except ValidationError:
+            raise HTTPException(
+                status_code=404, detail=f"{engine_id} is not an engine package name."
+            ) from None
+        waiter = anyio.Event()
+        self._engine_change_events[command.command_id] = waiter
+        try:
+            await self._send(command)
+            with anyio.move_on_after(_ENGINE_CHANGE_CONFIRM_SECONDS):
+                await waiter.wait()
+            result = self._engine_change_results.pop(command.command_id, None)
+        finally:
+            self._engine_change_events.pop(command.command_id, None)
+            self._engine_change_results.pop(command.command_id, None)
+        if result is None:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "The change was sent but the node has not answered yet. "
+                    "Read /v1/engines to see what it holds before trying again."
+                ),
+            )
+        if not result.success:
+            status_code, detail = engine_change_refusal(result.code)
+            raise HTTPException(status_code=status_code, detail=detail)
+        return EngineChangeResponse(
+            node_id=node_id,
+            engine_id=engine_id,
+            lane=lane,
+            action=action,
+            package=reported_engine_package(result.resources, engine_id, lane),
+        )
+
+    async def activate_engine_build(
+        self, engine_id: str, payload: EngineActivateRequest
+    ) -> EngineChangeResponse:
+        """Make an installed build the one new launches on a node use.
+
+        Args:
+            engine_id: The publisher.engine identity.
+            payload: The node, the accelerator class and the build.
+
+        Returns:
+            The lane as the node reported it after the change.
+        """
+        return await self._change_engine_package(
+            engine_id, payload.node_id, payload.lane, "activate", payload.build
+        )
+
+    async def rollback_engine_build(
+        self, engine_id: str, payload: EngineRollbackRequest
+    ) -> EngineChangeResponse:
+        """Return a node's engine package to the build that was active before.
+
+        Args:
+            engine_id: The publisher.engine identity.
+            payload: The node and the accelerator class.
+
+        Returns:
+            The lane as the node reported it after the change.
+        """
+        held = held_engine_package(
+            self._telemetry_view.node_resources.get(NodeId(payload.node_id)),
+            engine_id,
+            payload.lane,
+        )
+        if held is not None and held.rollback_build is None:
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    f"Node {payload.node_id} keeps no earlier {engine_id} build "
+                    f"for {payload.lane} to return to."
+                ),
+            )
+        # Naming the build makes the request safe to read twice: a second
+        # reading finds that build already active and swaps nothing back.
+        return await self._change_engine_package(
+            engine_id,
+            payload.node_id,
+            payload.lane,
+            "rollback",
+            None if held is None else held.rollback_build,
+        )
+
+    async def remove_engine_build(
+        self, engine_id: str, payload: EngineRemoveRequest
+    ) -> EngineChangeResponse:
+        """Delete one build, or the whole package, from a node's disk.
+
+        Args:
+            engine_id: The publisher.engine identity.
+            payload: The node, the accelerator class and optionally one build.
+
+        Returns:
+            The lane as the node reported it after the change, or with a null
+            package when the node no longer holds or is offered it.
+        """
+        return await self._change_engine_package(
+            engine_id, payload.node_id, payload.lane, "remove", payload.build
+        )
+
+    async def list_model_engine_orders(self) -> ModelEngineOrdersResponse:
+        """Return every person-set engine order the cluster holds.
+
+        Returns:
+            One entry per model with an order of its own, sorted by model name.
+        """
+        return ModelEngineOrdersResponse(
+            orders=[
+                self._model_engine_order_view(model_id)
+                for model_id in sorted(self.state.model_engine_orders)
+            ]
+        )
+
+    async def _change_model_engine_order(
+        self, model_id: ModelId, order: tuple[str, ...] | None
+    ) -> ModelEngineOrder:
+        """Send one engine order change and wait for the cluster to hold it.
+
+        Args:
+            model_id: Name of the model.
+            order: The new order, or ``None`` to clear it.
+
+        Returns:
+            The model's order as replicated State now holds it.
+
+        Raises:
+            HTTPException: 503 when the change is not confirmed in time.
+        """
+        await self._send(
+            SetModelEngineOrder(
+                model_id=model_id,
+                engine_order=list(order) if order is not None else None,
+            )
+        )
+        deadline = time.monotonic() + _ENGINE_ORDER_CONFIRM_SECONDS
+        while self.state.model_engine_orders.get(model_id) != order:
+            if time.monotonic() >= deadline:
+                raise HTTPException(
+                    status_code=503,
+                    detail=(
+                        "The engine order change was sent but the cluster has "
+                        "not confirmed it yet. Read /models/engine-orders to see "
+                        "what is in force before trying again."
+                    ),
+                )
+            await anyio.sleep(0.05)
+        return self._model_engine_order_view(model_id)
+
+    async def set_model_engine_order(
+        self, payload: SetModelEngineOrderRequest
+    ) -> ModelEngineOrder:
+        """Set a person's engine order for one catalog model.
+
+        Args:
+            payload: The model and its order, most preferred first.
+
+        Returns:
+            The order now in force for the model.
+
+        Raises:
+            HTTPException: 404 for a model the catalog does not hold, 422 for
+                a malformed order, 409 when no further model may hold an
+                order, 503 when the change is not confirmed in time.
+        """
+        model_id = ModelId(payload.model_id)
+        await self._load_authorized_model_card(model_id)
+        if (problem := engine_order_problem(payload.engine_order)) is not None:
+            raise HTTPException(status_code=422, detail=problem)
+        if (
+            model_id not in self.state.model_engine_orders
+            and len(self.state.model_engine_orders) >= MAX_MODEL_ENGINE_ORDERS
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"The cluster already holds an engine order for "
+                    f"{MAX_MODEL_ENGINE_ORDERS} models. Clear one first."
+                ),
+            )
+        return await self._change_model_engine_order(
+            model_id, tuple(payload.engine_order)
+        )
+
+    async def clear_model_engine_order(
+        self,
+        model_id: Annotated[str, Query(min_length=1, max_length=512)],
+    ) -> ModelEngineOrder:
+        """Clear the person-set engine order for one model.
+
+        The model need not be in the catalog, so an order left behind by a
+        model that was removed can still be cleared.
+
+        Args:
+            model_id: Name of the model.
+
+        Returns:
+            The model's order, now unset.
+
+        Raises:
+            HTTPException: 503 when the change is not confirmed in time.
+        """
+        return await self._change_model_engine_order(ModelId(model_id), None)
 
     async def get_tracing_state(self) -> TracingStateResponse:
         return TracingStateResponse(enabled=self.state.tracing_enabled)

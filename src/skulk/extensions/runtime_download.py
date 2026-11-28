@@ -31,6 +31,10 @@ from skulk.extensions.runtime_artifacts import (
     canonical_json,
 )
 from skulk.extensions.runtime_attachment import ProfileIdentifier
+from skulk.extensions.runtime_catalog import (
+    NativeCatalogBinding,
+    native_runtime_binding,
+)
 from skulk.extensions.runtime_files import (
     acquire_runtime_lock,
     private_directory,
@@ -39,6 +43,8 @@ from skulk.extensions.runtime_files import (
     write_private,
 )
 from skulk.extensions.runtime_install import RuntimeInstaller, finish_runtime_work
+from skulk.extensions.runtime_integrity import RuntimePathTooLongError
+from skulk.utils.runtime_files import open_private
 
 _OBJECT = TypeAdapter(dict[str, JsonValue])
 
@@ -256,6 +262,10 @@ class ReleaseReview(BaseModel):
     """Verified immutable release identity and permissions available before installation."""
 
     model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+    native: NativeCatalogBinding | None = Field(
+        default=None,
+        description="Authenticated native declaration, ABI and processing facts for consent; null for legacy releases.",
+    )
     runtime_digest: Digest = Field(description="Digest of all signed runtime claims.")
     source_revision: int = Field(ge=1, description="Reviewed owner source revision.")
     publisher: str = Field(description="Trusted publisher identity.")
@@ -313,11 +323,22 @@ class InstallOperation(BaseModel):
         default=0, ge=0, description="Verified downloaded artifact bytes."
     )
     error_code: (
-        Literal["download_failed", "installation_failed", "installation_interrupted"]
+        Literal[
+            "download_failed",
+            "installation_failed",
+            "installation_interrupted",
+            "runtime_path_too_long",
+        ]
         | None
     ) = Field(
         default=None,
         description="Sanitized local failure class; no raw network or installer output.",
+    )
+    path_excess: int | None = Field(
+        default=None,
+        ge=1,
+        le=32767,
+        description="With runtime_path_too_long only: how many characters too long the runtime's deepest path would be on this host.",
     )
 
     @model_validator(mode="after")
@@ -329,6 +350,10 @@ class InstallOperation(BaseModel):
             or self.downloaded_bytes > self.review.artifact_bytes
         ):
             raise ValueError("installation journal identity differs")
+        if (self.error_code == "runtime_path_too_long") != (
+            self.path_excess is not None
+        ):
+            raise ValueError("installation journal path excess differs")
         return self
 
 
@@ -786,6 +811,7 @@ class RuntimeDownloads:
     def _review(runtime: VerifiedRuntime, source: ReleaseSource) -> ReleaseReview:
         release = runtime.claims.release
         return ReleaseReview(
+            native=native_runtime_binding(runtime),
             runtime_digest=runtime.digest,
             source_revision=source.revision,
             publisher=release.publisher,
@@ -919,6 +945,9 @@ class RuntimeDownloads:
             runtime = await self.installer.inspect_metadata(metadata)
             if runtime.digest != request.runtime_digest:
                 raise ValueError("reviewed release differs")
+            # Before the intent is journaled or a byte downloaded: a refusal
+            # here leaves nothing to recover.
+            self.installer.check_path_room(runtime)
             operations = self.directory / "operations"
             private_directory(operations)
             if len(tuple(islice(operations.iterdir(), 128))) >= 128:
@@ -942,9 +971,7 @@ class RuntimeDownloads:
     ) -> None:
         destination = directory / name
         temporary = directory / (name + ".partial")
-        descriptor = os.open(
-            temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
-        )
+        descriptor = open_private(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
         total, checksum = 0, hashlib.sha256()
         with os.fdopen(descriptor, "wb") as target:
             async with client.stream("GET", source.base_url + quote(name)) as response:
@@ -1018,14 +1045,22 @@ class RuntimeDownloads:
             httpx.HTTPError,
             TimeoutError,
             asyncio.CancelledError,
-        ):
+        ) as error:
+            # Staging refuses a runtime too deep for this host by name; the
+            # retained operation carries that name and its count.
+            too_long = (
+                error.excess if isinstance(error, RuntimePathTooLongError) else None
+            )
             self._save(
                 operation.model_copy(
                     update={
                         "state": "recovery_required",
-                        "error_code": "installation_failed"
+                        "error_code": "runtime_path_too_long"
+                        if too_long is not None
+                        else "installation_failed"
                         if operation.state == "staging"
                         else "download_failed",
+                        "path_excess": too_long,
                     }
                 )
             )
@@ -1066,6 +1101,9 @@ class RuntimeDownloads:
             )
             if runtime.digest != prior.request.runtime_digest:
                 raise ValueError("reviewed release differs")
+            # A retry cannot make the path shorter; say so instead of failing
+            # the same way again.
+            self.installer.check_path_room(runtime)
             write_private(
                 self.directory / "attempts" / operation_id / f"{prior.attempt}.json",
                 prior.model_dump_json().encode(),
@@ -1077,6 +1115,7 @@ class RuntimeDownloads:
                     "state": "accepted",
                     "downloaded_bytes": 0,
                     "error_code": None,
+                    "path_excess": None,
                 }
             )
             self._save(operation)
