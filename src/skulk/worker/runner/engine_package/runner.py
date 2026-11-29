@@ -55,7 +55,12 @@ import anyio
 import httpx
 from anyio.to_thread import run_sync as run_in_worker_thread
 
-from skulk.api.types import GenerationStats
+from skulk.api.types import (
+    CompletionTokensDetails,
+    GenerationStats,
+    PromptTokensDetails,
+    Usage,
+)
 from skulk.engines.adapter import (
     AdapterFailedError,
     AdapterRefusedError,
@@ -251,6 +256,50 @@ def _count(usage: dict[str, Any] | None, key: str) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
         return value
     return None
+
+
+def _detail_count(usage: dict[str, Any], section: str, key: str, total: int) -> int:
+    """One count from a usage detail section, or zero when absent or impossible.
+
+    A count above the total it is part of cannot be true, so it is dropped
+    rather than clamped into a number the engine never reported.
+    """
+    details = usage.get(section)
+    if not isinstance(details, dict):
+        return 0
+    value = _count(cast("dict[str, Any]", details), key)
+    return value if value is not None and value <= total else 0
+
+
+def engine_usage(usage: dict[str, Any] | None) -> Usage | None:
+    """Turn the engine's own usage report into the standard usage object.
+
+    The engine counts tokens exactly, including how many of a reply's tokens
+    were thinking and how much of the prompt it reused. That report is passed
+    on as it stands: the stream cannot be counted instead, because one delta
+    carries several tokens when the engine drafts. A report without a
+    measured prompt gives ``None``, so an unknown count is never published
+    as zero and the chat adapter falls back to the generation's stats.
+    """
+    prompt = _count(usage, "prompt_tokens")
+    completion = _count(usage, "completion_tokens")
+    if usage is None or not prompt or completion is None:
+        return None
+    return Usage(
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=prompt + completion,
+        prompt_tokens_details=PromptTokensDetails(
+            cached_tokens=_detail_count(
+                usage, "prompt_tokens_details", "cached_tokens", prompt
+            )
+        ),
+        completion_tokens_details=CompletionTokensDetails(
+            reasoning_tokens=_detail_count(
+                usage, "completion_tokens_details", "reasoning_tokens", completion
+            )
+        ),
+    )
 
 
 def unsupported_placement_reason(bound_instance: BoundInstance) -> str | None:
@@ -745,6 +794,7 @@ class Runner(ServedConcurrentDispatch):
             model_id,
             "",
             finish_reason=finish_reason,
+            usage=engine_usage(last_usage),
             stats=self._final_stats(clock, last_usage, admission_in_flight),
         )
 
@@ -824,6 +874,7 @@ class Runner(ServedConcurrentDispatch):
         *,
         is_thinking: bool = False,
         finish_reason: Literal["stop", "length", "content_filter"] | None = None,
+        usage: Usage | None = None,
         stats: GenerationStats | None = None,
     ) -> None:
         """Emit one token chunk; an empty chunk is sent only as the terminal one."""
@@ -836,7 +887,7 @@ class Runner(ServedConcurrentDispatch):
                     model=model_id,
                     text=text,
                     token_id=-1,  # the proxied stream does not expose token ids
-                    usage=None,
+                    usage=usage,
                     finish_reason=finish_reason,
                     is_thinking=is_thinking,
                     stats=stats,

@@ -62,6 +62,7 @@ from skulk.worker.runner.engine_package import runner as runner_module
 from skulk.worker.runner.engine_package.runner import (
     Runner,
     chat_request_body,
+    engine_usage,
     raise_for_engine_status,
     raise_for_stream_error,
     response_id,
@@ -181,7 +182,8 @@ class Engine(BaseHTTPRequestHandler):
             self.wfile.write(piece({}, "stop"))
             self.wfile.write(event({"id": "chat-1", "choices": [], "usage": {
                 "prompt_tokens": 11, "completion_tokens": 3,
-                "prompt_tokens_details": {"cached_tokens": 4}}}))
+                "prompt_tokens_details": {"cached_tokens": 4},
+                "completion_tokens_details": {"reasoning_tokens": 1}}}))
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
@@ -471,6 +473,14 @@ def test_a_package_loads_serves_text_and_stops(
         assert terminal.finish_reason == "stop" and terminal.stats is not None
         assert terminal.stats.prompt_tokens == 11
         assert terminal.stats.generation_tokens == 3
+        # The engine's own counts reach the caller, thinking tokens included.
+        assert terminal.usage is not None
+        assert terminal.usage.prompt_tokens == 11
+        assert terminal.usage.completion_tokens == 3
+        assert terminal.usage.total_tokens == 14
+        assert terminal.usage.prompt_tokens_details.cached_tokens == 4
+        assert terminal.usage.completion_tokens_details.reasoning_tokens == 1
+        assert all(chunk.usage is None for chunk in chunks[:-1])
         request = cast("dict[str, object]", harness.record()[1]["request"])
         assert request["model"] == str(MODEL)
         assert request["stream"] is True
@@ -814,6 +824,75 @@ def test_a_failure_inside_the_stream_ends_the_reply_with_an_error(
     assert not errors[0].error_message.startswith(CONTEXT_LENGTH_EXCEEDED_PREFIX)
     assert [chunk.text for chunk in tokens] == ["Hel"]
     assert all(chunk.finish_reason is None for chunk in tokens)
+
+
+def test_the_engines_usage_report_is_passed_on_as_it_stands() -> None:
+    """Thinking and reused-prompt counts come from the engine, not from the stream."""
+    usage = engine_usage(
+        {
+            "prompt_tokens": 25,
+            "completion_tokens": 400,
+            "total_tokens": 425,
+            "prompt_tokens_details": {"cached_tokens": 19},
+            "completion_tokens_details": {"reasoning_tokens": 400},
+        }
+    )
+    assert usage is not None
+    assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (
+        25,
+        400,
+        425,
+    )
+    assert usage.prompt_tokens_details.cached_tokens == 19
+    assert usage.completion_tokens_details.reasoning_tokens == 400
+
+
+def test_a_usage_report_without_details_counts_no_thinking() -> None:
+    """An engine that reports only the two totals is believed for those."""
+    usage = engine_usage({"prompt_tokens": 7, "completion_tokens": 2})
+    assert usage is not None
+    assert usage.prompt_tokens_details.cached_tokens == 0
+    assert usage.completion_tokens_details.reasoning_tokens == 0
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        None,
+        {},
+        {"completion_tokens": 5},
+        {"prompt_tokens": 0, "completion_tokens": 5},
+        {"prompt_tokens": 9},
+        {"prompt_tokens": True, "completion_tokens": 5},
+        {"prompt_tokens": 9, "completion_tokens": -1},
+    ],
+)
+def test_a_usage_report_without_a_measured_prompt_is_no_report(
+    report: dict[str, object] | None,
+) -> None:
+    """An unknown count is never published as zero."""
+    assert engine_usage(report) is None
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {"completion_tokens_details": {"reasoning_tokens": 6}},
+        {"completion_tokens_details": {"reasoning_tokens": -1}},
+        {"completion_tokens_details": {"reasoning_tokens": "3"}},
+        {"completion_tokens_details": {"reasoning_tokens": True}},
+        {"completion_tokens_details": [3]},
+        {"prompt_tokens_details": {"cached_tokens": 10}},
+    ],
+)
+def test_a_detail_count_that_cannot_be_true_is_dropped(
+    details: dict[str, object],
+) -> None:
+    """A part larger than its total, or not a count at all, reads as zero."""
+    usage = engine_usage({"prompt_tokens": 9, "completion_tokens": 5, **details})
+    assert usage is not None
+    assert usage.prompt_tokens_details.cached_tokens == 0
+    assert usage.completion_tokens_details.reasoning_tokens == 0
 
 
 @pytest.mark.parametrize(
