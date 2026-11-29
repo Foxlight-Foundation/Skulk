@@ -851,6 +851,21 @@ the model also runs on a built-in engine, the request is dispatched as usual;
 one that then lands on the add-on engine's instance is answered with an error
 object in the response body.
 
+An already-assigned remote text request also ends with a
+`data_plane_unavailable` error when fresh resource readings positively show
+that its rank-zero output worker or this API node has no Zenoh peers. Check
+`GET /state` for `zenoh_isolated` and follow the
+[explicit peer setup](./cluster-communication.md#the-data-plane-in-detail), including
+`SKULK_ZENOH_CONNECT` when multicast cannot reach peers. The collected response carries an
+`error` object; SSE emits the error followed by `[DONE]`. Headers may already
+be HTTP 200, so clients must inspect the error envelope. This checks the
+selected return path, not unrelated nodes, and imposes no first-token deadline:
+local output, unknown or stale readings, queued work and slow prefill remain
+eligible. The check runs within one second of a waiting receive observing
+fresh isolation evidence; startup telemetry can remain unknown while the mesh
+forms. Active work is cancelled and its API queue is released; an already
+terminal task instead receives normal completion cleanup.
+
 ### Chat on an exact instance
 
 **POST** `/v1/instances/{instance_id}/chat/completions` accepts the same chat

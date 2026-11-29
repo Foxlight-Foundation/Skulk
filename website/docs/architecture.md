@@ -462,6 +462,18 @@ isolated node and returns a specific placement error if none remain. Unknown
 peer counts stay eligible during startup, so missing telemetry does not create a
 false hard failure.
 
+Existing text placements are protected at the owning API as well. While
+awaiting output, the API polls fresh resource evidence once per second for
+only the actual task's rank-zero producer and its own return endpoint. A
+positively isolated endpoint yields `data_plane_unavailable`, cancels active
+work and releases the request queue. An already terminal task gets
+`TaskFinished` instead, preserving command-map cleanup. Same-node delivery
+bypasses this remote-path check. Missing, startup-unknown or stale resources
+cannot establish failure, and an unrelated isolated node cannot veto a
+request. Health polling neither creates a first-token deadline nor resets the
+existing inter-output idle budget; caller backpressure is excluded from that
+budget. Buffered output is consumed before deriving a new health failure.
+
 Zenoh is the shipping default, including for a zero-config installation. Startup
 binds a specific private-LAN or CGNAT fabric IPv4, falling back to loopback on
 offline or public-only hosts, and enables local multicast scouting when no
