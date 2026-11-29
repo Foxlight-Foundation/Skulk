@@ -313,11 +313,12 @@ class _ReapTrackingProcess:
     pid = 123
     exitcode = 0
 
-    def __init__(self) -> None:
+    def __init__(self, *, reap_on_join: int = 1) -> None:
         self.joins = 0
         self.join_timeouts: list[float | None] = []
         self.closed = False
         self._alive = True
+        self._reap_on_join = reap_on_join
 
     def start(self) -> None:
         return None
@@ -328,7 +329,7 @@ class _ReapTrackingProcess:
     def join(self, _timeout: float | None = None) -> None:
         self.joins += 1
         self.join_timeouts.append(_timeout)
-        self._alive = False
+        self._alive = self.joins < self._reap_on_join
 
     def terminate(self) -> None:
         self._alive = False
@@ -351,11 +352,13 @@ class _FailingRealtimeSender:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("forced", [False, True])
 @pytest.mark.parametrize(
-    ("backend", "expected_grace"), [(None, 5), ("stable_diffusion_cpp-cuda", 50)]
+    ("backend", "expected_grace", "interrupt_grace"),
+    [(None, 5, 5), ("stable_diffusion_cpp-cuda", 50, 5), ("example_engine-cpu", 45, 10)],
 )
 async def test_teardown_reaps_runner_process_under_cancellation(
-    backend: str | None, expected_grace: int
+    backend: str | None, expected_grace: int, interrupt_grace: int, forced: bool
 ) -> None:
     """The runner process must be reaped even when run() is cancelled.
 
@@ -384,7 +387,7 @@ async def test_teardown_reaps_runner_process_under_cancellation(
         node_id=NodeId("node-a"),
     )
 
-    proc = _ReapTrackingProcess()
+    proc = _ReapTrackingProcess(reap_on_join=2 if forced else 1)
     supervisor = RunnerSupervisor(
         shard_metadata=bound_instance.bound_shard.model_copy(
             update={"resolved_backend": backend}
@@ -412,6 +415,8 @@ async def test_teardown_reaps_runner_process_under_cancellation(
     # GPU memory is reclaimed before the replacement worker admits a new runner.
     assert proc.joins >= 1, "process was not joined during cancelled teardown"
     assert proc.join_timeouts[0] == expected_grace
+    if forced:
+        assert proc.join_timeouts[1] == interrupt_grace
     assert not proc.is_alive()
     assert proc.closed, "process.close() was skipped during cancelled teardown"
 

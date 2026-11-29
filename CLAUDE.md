@@ -1249,6 +1249,9 @@ attempted once, and its control thread drains. Generation errors also mark the
 task failed, preserving ordinary cancellation/runner-retirement precedence.
 Retirement withdraws `base_url` before releasing the generation permit, so
 queued work cannot contact a different listener that reuses the old port.
+Adapter close runs in `finally` even if unload is interrupted by SIGTERM.
+The supervisor grants package backends 45 seconds for control/unload/group
+cleanup and 10 seconds after SIGTERM before KILL, leaving built-in grace intact.
 
 A package is eligible for a model when the card names it in
 `placement.compatible_backends` or the registry's signed engine-support list

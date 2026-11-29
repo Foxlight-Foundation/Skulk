@@ -528,32 +528,34 @@ class Runner(ServedConcurrentDispatch):
     def _teardown_server(self) -> None:
         """Unload, stop the adapter's whole process group, and clear instance state."""
         session, self._session = self._session, None
-        self.base_url = None
-        if session is not None and session.alive:
-            with (
-                contextlib.suppress(AdapterFailedError, AdapterRefusedError),
-                self._control_lock,
-            ):
-                session.unload(
-                    instance_id=self._instance_key,
-                    deadline_seconds=_UNLOAD_DEADLINE_SECONDS,
-                )
         stack, self._stack = self._stack, contextlib.ExitStack()
+        self.base_url = None
         try:
-            # Cancellation may retire an unaddressable adapter from a generation
-            # thread. Closing and normal lifecycle exchanges share one fence.
-            with self._control_lock:
-                stack.close()
-        except Exception as error:  # noqa: BLE001 - reported; teardown continues
-            # An unconfirmed process-group drain keeps its leader unreaped and
-            # is the one teardown failure an operator must see.
-            logger.opt(exception=error).error(
-                "engine package adapter did not stop cleanly"
-            )
-            return
-        # A stopped instance keeps nothing; a failed stop keeps its log.
-        if self._state_directory is not None:
-            shutil.rmtree(self._state_directory, ignore_errors=True)
+            if session is not None and session.alive:
+                with (
+                    contextlib.suppress(AdapterFailedError, AdapterRefusedError),
+                    self._control_lock,
+                ):
+                    session.unload(
+                        instance_id=self._instance_key,
+                        deadline_seconds=_UNLOAD_DEADLINE_SECONDS,
+                    )
+        finally:
+            # SIGTERM raises InterruptedError on the runner's main thread.
+            # Even an interrupted unload must close the separate adapter group.
+            try:
+                # Cancellation may retire an unaddressable adapter from a
+                # generation thread; lifecycle exchanges share the same fence.
+                with self._control_lock:
+                    stack.close()
+            except Exception as error:  # noqa: BLE001 - reported; teardown continues
+                # Keep the log if the owned process group could not be drained.
+                logger.opt(exception=error).error(
+                    "engine package adapter did not stop cleanly"
+                )
+            else:
+                if self._state_directory is not None:
+                    shutil.rmtree(self._state_directory, ignore_errors=True)
 
     # --- generation -----------------------------------------------------------
 

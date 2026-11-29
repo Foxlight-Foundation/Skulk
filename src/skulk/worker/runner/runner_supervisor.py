@@ -18,6 +18,7 @@ from loguru import logger
 
 from skulk.engines.load_results import LoadObservation, observe_load
 from skulk.routing.trace_data import TraceDataPacket
+from skulk.shared.backends import package_engine_of
 from skulk.shared.log_summaries import summarize_task_for_log
 from skulk.shared.models.model_cards import ModelId
 from skulk.shared.types.audio import RealtimeAudioInputFrame
@@ -597,10 +598,19 @@ class RunnerSupervisor:
                     self._cancel_sender.close()
 
                 backend = self.shard_metadata.resolved_backend or ""
+                packaged_engine = package_engine_of(backend) is not None
                 # Native image cleanup owns a separate GPU process and may need
                 # 30 seconds plus a 15-second forced reap for large BF16 contexts.
+                # Packaged engines may finish a 10-second control exchange,
+                # unload for 20 seconds, then stop/drain/reap for up to nine.
+                # Keep their separate group alive long enough to complete that
+                # owned cleanup before interrupting the runner itself.
                 shutdown_grace = (
-                    50 if backend.partition("-")[0] == "stable_diffusion_cpp" else 5
+                    50
+                    if backend.partition("-")[0] == "stable_diffusion_cpp"
+                    else 45
+                    if packaged_engine
+                    else 5
                 )
                 await to_thread.run_sync(self.runner_process.join, shutdown_grace)
 
@@ -609,7 +619,11 @@ class RunnerSupervisor:
                         "Runner process didn't shutdown successfully, terminating"
                     )
                     self.runner_process.terminate()
-                    await to_thread.run_sync(self.runner_process.join, 5)
+                    # An interrupted unload still closes its adapter in finally;
+                    # allow the full stop/drain/reap before escalating to KILL.
+                    await to_thread.run_sync(
+                        self.runner_process.join, 10 if packaged_engine else 5
+                    )
                     # This is overkill but it's not technically bad, just unnecessary.
                     if self.runner_process.is_alive():
                         logger.critical(

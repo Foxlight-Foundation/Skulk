@@ -76,7 +76,7 @@ MODEL = ModelId("org/model")
 INSTANCE = InstanceId("instance-a")
 
 ENGINE_ADAPTER = rb"""
-import json, os, socket, struct, sys, threading, time
+import json, os, socket, struct, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 digest = os.environ["SKULK_ENGINE_BUILD_DIGEST"]
@@ -215,6 +215,9 @@ while True:
         with open(os.path.join(request["model"]["directory"], "mode.json")) as handle:
             config.update(json.load(handle))
         record({"load": request})
+        if config["mode"] == "slow-unload":
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            record({"engine_child": child.pid})
         if config["mode"] == "refuse":
             send({**base, "type": "error", "code": "load_refused",
                   "message": "cannot map /private/weights/layer.bin"})
@@ -237,6 +240,8 @@ while True:
               "acknowledged": config["mode"] != "cancel-unconfirmed" and not work_active.is_set()})
     elif kind == "unload":
         record({"unload": request["instance_id"]})
+        if config["mode"] == "slow-unload":
+            time.sleep(60)
         send({**base, "released": True})
     elif kind == "stop":
         record({"stop": True})
@@ -377,6 +382,40 @@ def _gone(pid: int, timeout: float = 5.0) -> bool:
             return True
         time.sleep(0.05)
     return False
+
+
+def test_interrupted_unload_still_stops_the_owned_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A supervisor's SIGTERM during unload must not skip owned-group cleanup."""
+    harness = _Harness(tmp_path, monkeypatch, "slow-unload")
+    harness.load()
+    pid = harness.adapter_pid()
+    child_pid = cast(int, next(entry["engine_child"] for entry in harness.record() if "engine_child" in entry))
+    stop = threading.Event()
+
+    def interrupt(_number: int, _frame: object) -> None:
+        raise InterruptedError("runner interrupted during unload")
+
+    def signal_unloading_runner() -> None:
+        while not stop.wait(0.005):
+            if any("unload" in entry for entry in harness.record()):
+                os.kill(os.getpid(), signal.SIGTERM)
+                return
+
+    previous = signal.signal(signal.SIGTERM, interrupt)
+    sender = threading.Thread(target=signal_unloading_runner, daemon=True)
+    sender.start()
+    try:
+        with pytest.raises(InterruptedError, match="interrupted during unload"):
+            harness.runner._teardown_server()
+        assert _gone(pid), "interrupted unload leaked the owned adapter"
+        assert _gone(child_pid), "interrupted unload leaked the engine child"
+    finally:
+        stop.set()
+        sender.join(timeout=5)
+        signal.signal(signal.SIGTERM, previous)
+        harness.close()
 
 
 def test_a_build_that_says_it_drafts_is_loaded_with_drafting_on(

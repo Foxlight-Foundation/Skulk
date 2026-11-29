@@ -2308,6 +2308,12 @@ terminal states. Retirement withdraws the loopback endpoint before queued
 work can reuse the permit, preventing requests to a listener that takes the
 former port.
 
+Unloading cannot skip owned adapter cleanup: the adapter context closes in
+`finally`, including a signal interrupting unload. The supervisor allows a
+packaged engine 45 seconds for an in-progress control exchange, unload and
+process-group drain, then 10 seconds after SIGTERM before escalating to KILL.
+Built-in runners retain their existing shutdown grace.
+
 **When an engine refuses a model.** An engine's typed refusal of a load is not
 a crash, and loading again on the same build would repeat it. The worker
 reports the refusal to the master (`RefuseInstancePlacement` with the engine's

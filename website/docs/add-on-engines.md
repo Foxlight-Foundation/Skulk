@@ -204,6 +204,11 @@ replaces the runner. An interrupted response is reported as incomplete,
 and any remaining engine work is stopped before another request begins.
 Partial text is not reported as a successfully finished answer.
 
+Stopping a node also stops its add-on engine and any engine child processes,
+including when unloading is interrupted. Shutdown allows up to 45 seconds for
+the engine's bounded control, unload and process cleanup before interrupting
+the runner, followed by up to 10 seconds for final cleanup before forced exit.
+
 ## Limits
 
 - An add-on engine runs text generation on one machine. It does not split a
