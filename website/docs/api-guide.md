@@ -850,6 +850,10 @@ format, when every running instance of the model is on an add-on engine. If
 the model also runs on a built-in engine, the request is dispatched as usual;
 one that then lands on the add-on engine's instance is answered with an error
 object in the response body.
+The `usage` object of a reply from an add-on engine carries the engine's own
+counts: `completion_tokens_details.reasoning_tokens` is the number of thinking
+tokens in the reply, and `prompt_tokens_details.cached_tokens` is the number of
+prompt tokens the engine reused.
 
 An already-assigned remote text request also ends with a
 `data_plane_unavailable` error when fresh resource readings positively show

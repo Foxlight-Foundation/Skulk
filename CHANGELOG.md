@@ -82,6 +82,8 @@ This project records release notes here and mirrors public-facing notes in
 - A request an add-on engine cannot carry (tools, an image, or per-token log probabilities)
   is refused with a 400 and a message that says what to leave out. Add-on engines serve
   text only.
+- The usage figures of a reply from an add-on engine are the engine's own: how many of the
+  reply's tokens were thinking, and how many prompt tokens it reused from the reply before.
 - **Settings** has a new **Add-on engines** section: **Use add-on engines** (on by default),
   **Install test builds** (off by default), and **Engines on your machines**, where you can
   switch a machine to another build it already has or remove one. `skulk engines` does the
