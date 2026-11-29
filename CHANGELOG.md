@@ -7,6 +7,10 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- End an already-assigned remote text request with an actionable error when
+  fresh telemetry proves its required output path is isolated. Cancel active
+  work and release request state without limiting healthy time to first token.
+
 - Close packaged engines and their child processes even when unload is
   interrupted; allow the supported control, unload and process-group cleanup
   deadlines before escalating runner shutdown.

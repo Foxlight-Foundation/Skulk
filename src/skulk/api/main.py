@@ -469,6 +469,7 @@ from skulk.shared.constants import (
     offline_mode,
     preferred_env_value,
 )
+from skulk.shared.data_plane_health import zenoh_isolated_nodes
 from skulk.shared.election import ElectionMessage
 from skulk.shared.experimental import experimental_mode_enabled
 from skulk.shared.logging import InterceptLogger
@@ -843,6 +844,11 @@ _API_EVENT_LOG_CHECK_INTERVAL_APPENDS = 4096
 # are explicitly NOT treated as output and do not arm the timer). So this only
 # fires on a genuine mid-stream stall, e.g. a dropped data-plane chunk.
 _STREAM_IDLE_TIMEOUT_SECONDS = 120.0
+
+# Poll only while a request is awaiting output. This is an observation cadence,
+# not a time-to-first-token deadline: absent positive evidence, waiting remains
+# unbounded before the first real output and the existing idle budget is intact.
+_DATA_PATH_HEALTH_POLL_SECONDS = 1.0
 
 # A completed realtime STT provider call must not release its client-visible
 # terminal while authoritative state can still reject the next turn as busy.
@@ -6126,6 +6132,65 @@ class API:
         self._data_dedup_cursor.pop(command_id, None)
         self._data_plane_observer.finalize(command_id)
 
+    def _required_text_data_path_error(self, command_id: CommandId) -> str | None:
+        """Explain fresh, positive isolation of this text task's return path.
+
+        Only the authoritative assignment's rank-zero producer emits text DATA.
+        Same-node output short-circuits transport, and neither another shard nor
+        an unrelated unhealthy node proves this request's return path broken.
+        Resource receipts must themselves be fresh: a later heartbeat cannot
+        turn an old zero-peer sample into current failure evidence.
+        """
+        if not self._data_plane_zenoh:
+            return None
+        task = next(
+            (
+                task
+                for task in self.state.tasks.values()
+                if isinstance(task, task_types.TextGeneration)
+                and task.command_id == command_id
+            ),
+            None,
+        )
+        if task is None:
+            return None
+        instance = self.state.instances.get(task.instance_id)
+        if instance is None:
+            return None
+        assignments = instance.shard_assignments
+        producers = {
+            node_id
+            for node_id, runner_id in assignments.node_to_runner.items()
+            if assignments.runner_to_shard[runner_id].device_rank == 0
+        }
+        if len(producers) != 1 or self.node_id in producers:
+            return None
+        endpoints = producers | {self.node_id}
+        live = self._live_node_timestamps()
+        now = datetime.now(tz=timezone.utc)
+        resources: dict[NodeId, NodeResources] = {}
+        for node_id in endpoints & live.keys():
+            receipt = self._telemetry_view.node_resources_received_at.get(node_id)
+            reading = self._telemetry_view.node_resources.get(node_id)
+            if receipt is None or reading is None:
+                continue
+            aware_receipt = (
+                receipt
+                if receipt.tzinfo is not None
+                else receipt.replace(tzinfo=timezone.utc)
+            )
+            if timedelta() <= now - aware_receipt <= NODE_LIVENESS_TIMEOUT:
+                resources[node_id] = reading
+        if not zenoh_isolated_nodes(live_nodes=endpoints, node_resources=resources):
+            return None
+        return (
+            "data_plane_unavailable: The selected model's output worker or this "
+            "API node has no authenticated Zenoh peers, so its remote output "
+            "cannot be delivered. Check GET /state for zenoh_isolated; configure "
+            "SKULK_ZENOH_CONNECT and SKULK_ZENOH_LISTEN for reachable peers, "
+            "then restart the affected node and retry."
+        )
+
     async def _token_chunk_stream(
         self, command_id: CommandId
     ) -> AsyncGenerator[
@@ -6135,6 +6200,7 @@ class API:
 
         This is the internal low-level stream used by all API adapters.
         """
+        finalized = False
         try:
             self._text_generation_queues[command_id], recv = channel[
                 TokenChunk | ErrorChunk | ToolCallChunk | PrefillProgressChunk
@@ -6171,16 +6237,40 @@ class API:
                         | None
                     ) = None
                     delay = _STREAM_IDLE_TIMEOUT_SECONDS if started else None
+                    failure_message: str | None = None
                     with anyio.move_on_after(delay) as scope:
-                        try:
-                            chunk = await token_chunks.receive()
-                        except (EndOfStream, ClosedResourceError):
-                            return  # producer closed normally
+                        while chunk is None:
+                            with anyio.move_on_after(
+                                _DATA_PATH_HEALTH_POLL_SECONDS
+                            ) as poll:
+                                try:
+                                    chunk = await token_chunks.receive()
+                                except (EndOfStream, ClosedResourceError):
+                                    return  # producer closed normally
+                            if poll.cancelled_caught:
+                                # A frame can arrive as the poll is cancelled.
+                                # Prefer that buffered output/terminal to a new
+                                # inference from a resource sample.
+                                try:
+                                    chunk = token_chunks.receive_nowait()
+                                except WouldBlock:
+                                    failure_message = (
+                                        self._required_text_data_path_error(command_id)
+                                    )
+                                    if failure_message is not None:
+                                        break
+                                except (EndOfStream, ClosedResourceError):
+                                    return
                     if scope.cancelled_caught:
                         self._data_plane_observer.record_idle_timeout()
-                        # Mid-stream stall: the receive went idle for longer than
-                        # the inter-token bound. Two distinct causes, disambiguated
-                        # by the master's task status (#298 review):
+                        failure_message = (
+                            "Stream stalled: no output for "
+                            f"{_STREAM_IDLE_TIMEOUT_SECONDS:g}s; the response "
+                            "may be incomplete."
+                        )
+                    if failure_message is not None:
+                        # Both known isolation and a mid-stream idle stall must
+                        # distinguish the master's task status (#298 review):
                         #   - task already terminal -> the runner finished and only
                         #     the FINAL data-plane chunk was dropped. Sending
                         #     TaskCancelled here is a no-op on a completed runner and
@@ -6191,8 +6281,7 @@ class API:
                         #     orphan an in-flight runner task).
                         task_done = self._command_task_is_terminal(command_id)
                         logger.warning(
-                            f"Token stream for command {command_id} idle for "
-                            f">{_STREAM_IDLE_TIMEOUT_SECONDS:g}s mid-stream; "
+                            f"Token stream for command {command_id}: {failure_message} "
                             + (
                                 "task already terminal — finishing (a final "
                                 "data-plane chunk was likely dropped)."
@@ -6212,13 +6301,19 @@ class API:
                                         ),
                                     )
                                 )
+                        # Adapters stop reading at ErrorChunk. Settle here rather
+                        # than relying on a later async-generator close/GC pass.
+                        with anyio.CancelScope(shield=True):
+                            await self._finalize_command_stream(
+                                command_id,
+                                cast(
+                                    dict[CommandId, Sender[object]],
+                                    self._text_generation_queues,
+                                ),
+                            )
+                        finalized = True
                         yield ErrorChunk(
-                            model=ModelId("unknown"),
-                            error_message=(
-                                "Stream stalled: no output for "
-                                f"{_STREAM_IDLE_TIMEOUT_SECONDS:g}s; the response "
-                                "may be incomplete."
-                            ),
+                            model=ModelId("unknown"), error_message=failure_message
                         )
                         return
                     assert chunk is not None  # not timed out and not EndOfStream
@@ -6237,21 +6332,23 @@ class API:
                         break
 
         except anyio.get_cancelled_exc_class():
-            command = TaskCancelled(cancelled_command_id=command_id)
-            self._cancelled_command_ids.add(command_id)
-            with anyio.CancelScope(shield=True):
-                await self.command_sender.send(
-                    ForwarderCommand(origin=self._system_id, command=command)
-                )
+            if not finalized:
+                command = TaskCancelled(cancelled_command_id=command_id)
+                self._cancelled_command_ids.add(command_id)
+                with anyio.CancelScope(shield=True):
+                    await self.command_sender.send(
+                        ForwarderCommand(origin=self._system_id, command=command)
+                    )
             raise
         finally:
-            await self._finalize_command_stream(
-                command_id,
-                cast(
-                    dict[CommandId, Sender[object]],
-                    self._text_generation_queues,
-                ),
-            )
+            if not finalized:
+                await self._finalize_command_stream(
+                    command_id,
+                    cast(
+                        dict[CommandId, Sender[object]],
+                        self._text_generation_queues,
+                    ),
+                )
 
     def _tapped_text_stream(
         self,

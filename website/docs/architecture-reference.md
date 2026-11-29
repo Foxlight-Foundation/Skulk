@@ -1318,6 +1318,18 @@ Key-addressed unicast uses `data/<owner_node>` for model output, provider-specif
 
 **Version policy:** all cluster nodes must run the same Skulk version and source build; a mixed-build fleet is a degraded deployment window, not a supported workload mode (see "Deployment & versioning" in [Architecture](architecture)). Correctness-bearing events, commands, state, telemetry envelopes, and DATA types keep `extra="forbid"`; there is no legacy bridge or transition-hydration concession. Peer operational diagnostics are deliberately different: `parse_peer_node_diagnostics` validates with recursive `extra="ignore"`, additive counters carry defaults, `/v1/diagnostics/cluster` reports aggregate/per-node `versionStatus`, and `/state.nodeHealth` emits `version_mismatch` while live identity telemetry disagrees. This keeps a staged rollout observable without claiming cross-version inference or state compatibility.
 
+Text return-path admission continues after placement in
+`API._token_chunk_stream`: a one-second receive poll checks the authoritative
+text task's rank-zero producer and owning API against fresh local
+`TelemetryView.node_resources_received_at` receipts (shared 30-second liveness
+bound) and `zenoh_isolated_nodes`. Positive endpoint isolation produces
+`data_plane_unavailable`; active tasks receive `TaskCancelled`, terminal tasks
+receive `TaskFinished`, and API queues are released before the terminal error.
+Same-node output, missing/stale/unknown resources and unrelated isolation do
+not fail a request. Buffered output wins, slow prefill/queueing has no
+first-token limit, and polling preserves the existing inter-output idle budget
+without counting consumer backpressure. No wire schema or SDK contract changes.
+
 ## Events
 
 Discriminated union at `src/skulk/shared/types/events.py`. Selected events:
