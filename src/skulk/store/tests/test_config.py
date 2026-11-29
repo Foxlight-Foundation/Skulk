@@ -70,6 +70,7 @@ def test_staging_cleanup_defaults_to_budgeted_eviction(
     state cannot influence the result.
     """
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(store_config, "SKULK_HOME_IS_SET", False)
     config = StagingNodeConfig()
 
     assert config.enabled
@@ -85,6 +86,7 @@ def test_staging_default_ignores_legacy_exo_dir(
     runway is gone (#324): a populated legacy ~/.exo/staging is no longer
     migrated, and an explicit path is respected verbatim."""
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(store_config, "SKULK_HOME_IS_SET", False)
     legacy = tmp_path / ".exo" / "staging"
     legacy.mkdir(parents=True)
     (legacy / "mlx-community--some-model").mkdir()
@@ -392,6 +394,36 @@ def test_restart_recovery_config_defaults_to_bringing_models_back() -> None:
     parsed = SkulkConfig.model_validate({"restart_recovery": {"enabled": False}})
     assert parsed.restart_recovery is not None
     assert not parsed.restart_recovery.enabled
+
+
+def test_engines_config_defaults_to_released_builds_only() -> None:
+    from pydantic import ValidationError
+
+    from skulk.store.config import (
+        EnginesConfig,
+        SkulkConfig,
+        engine_package_channel,
+        engine_packages_enabled,
+    )
+
+    assert SkulkConfig.model_validate({}).engines is None
+    assert EnginesConfig().package_channel == "stable"
+    assert engine_package_channel(None) == "stable"
+    assert engine_package_channel(SkulkConfig()) == "stable"
+    following = SkulkConfig.model_validate(
+        {"engines": {"package_channel": "candidate"}}
+    )
+    assert engine_package_channel(following) == "candidate"
+    with pytest.raises(ValidationError):
+        _ = SkulkConfig.model_validate({"engines": {"package_channel": "nightly"}})
+
+    assert EnginesConfig().packages_enabled
+    assert engine_packages_enabled(None)
+    assert engine_packages_enabled(SkulkConfig())
+    assert engine_packages_enabled(following)
+    turned_off = SkulkConfig.model_validate({"engines": {"packages_enabled": False}})
+    assert not engine_packages_enabled(turned_off)
+    assert engine_package_channel(turned_off) == "stable"
 
 
 def test_enabled_store_refuses_blank_host() -> None:

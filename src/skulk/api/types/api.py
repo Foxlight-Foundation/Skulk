@@ -18,17 +18,23 @@ from skulk.shared.models.model_cards import (
     AudioResponseFormat,
     ModelCard,
     ModelId,
+    MusicEditMode,
+    MusicPartClass,
     VideoCardConfig,
     VideoCompanionKind,
     VideoMode,
+    native_music_is_absent,
 )
 from skulk.shared.models.registry import (
     RegistryAdvisory,
     RegistryCapabilityClaim,
     RegistryEngineSupportClaim,
 )
+from skulk.shared.models.separation import separation_is_absent
 from skulk.shared.models.video_support import video_engine_feature_builds
+from skulk.shared.types.audio_separation import SeparationStemName
 from skulk.shared.types.common import CommandId, NodeId
+from skulk.shared.types.engine_orders import engine_order_problem
 from skulk.shared.types.memory import Memory
 from skulk.shared.types.music import MusicJobStatus, MusicOutputManifest
 from skulk.shared.types.text_generation import ReasoningEffort
@@ -402,6 +408,11 @@ class ModelListModel(BaseModel):
         default=None,
         description="Text-to-music family, lyric rule, and generation-target bounds.",
     )
+    separation: "SeparationCapabilitySection | None" = Field(
+        default=None,
+        exclude_if=separation_is_absent,
+        description="Native separator stem roles and sampling geometry; not loaded readiness.",
+    )
     tooling: "ToolingCapabilitySection | None" = Field(
         default=None,
         description="Optional declarative tool-calling metadata from the model card.",
@@ -714,11 +725,27 @@ class AudioCapabilitySection(BaseModel):
         )
 
 
+class NativeMusicCapabilitySection(BaseModel):
+    """Intrinsic native ACE editing support, independent of live runner readiness."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+
+    variant: Literal["base"] = Field(description="Native ACE checkpoint variant.")
+    editing_modes: tuple[MusicEditMode, ...] = Field(description="Model editing operations; not an assertion of current endpoint or runner availability.")
+    part_classes: tuple[MusicPartClass, ...] = Field(description="Native Add a part classes; finer instrumentation uses the prompt.")
+    sample_rate: Literal[48000] = Field(description="Native output sample rate in Hz.")
+    audio_channels: Literal[2] = Field(description="Native output channel count.")
+
+
 class MusicCapabilitySection(BaseModel):
-    """Public music model contract for constructing a valid POST /v1/music."""
+    """Intrinsic music model contract; live mounted capacity remains separate."""
 
     model_config = ConfigDict(frozen=True, strict=True)
 
+    native: NativeMusicCapabilitySection | None = Field(
+        default=None, exclude_if=native_music_is_absent,
+        description="Intrinsic native editing metadata; absent for existing GGUF generators.",
+    )
     family: Literal["minimax_music3", "ace_step_1_5"] = Field(
         description="Music model family."
     )
@@ -737,11 +764,49 @@ class MusicCapabilitySection(BaseModel):
         config = model_card.music
         if config is None:
             return None
+        native = config.native
         return cls(
+            native=NativeMusicCapabilitySection(
+                variant=native.variant, editing_modes=native.editing_modes,
+                part_classes=native.part_classes, sample_rate=native.sample_rate,
+                audio_channels=native.audio_channels,
+            ) if native is not None else None,
             family=config.family.value,
             lyrics=config.lyrics.value,
             min_seconds=config.min_seconds,
             max_seconds=config.max_seconds,
+        )
+
+
+class SeparationCapabilitySection(BaseModel):
+    """Public native stem geometry, independent of a mounted runner's readiness."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+
+    family: Literal["htdemucs"] = Field(description="Explicit native separator family.")
+    stems: tuple[SeparationStemName, ...] = Field(
+        min_length=4, max_length=4, description="Ordered native output stem roles."
+    )
+    sample_rate: Literal[44100] = Field(description="Native samples per second.")
+    audio_channels: Literal[2] = Field(description="Native channels per stem.")
+    trained_segment_seconds: float = Field(
+        gt=0,
+        allow_inf_nan=False,
+        description="Training window, independent of API source or split limits.",
+    )
+
+    @classmethod
+    def from_model_card(cls, model_card: ModelCard) -> "SeparationCapabilitySection | None":
+        """Project explicit separator truth; return None for other model kinds."""
+        config = model_card.separation
+        if config is None:
+            return None
+        return cls(
+            family=config.family,
+            stems=config.stems,
+            sample_rate=config.sample_rate,
+            audio_channels=config.audio_channels,
+            trained_segment_seconds=config.trained_segment_seconds,
         )
 
 
@@ -2060,7 +2125,7 @@ class StoreDownloadRequest(BaseModel):
     )
     artifact_role: InstalledArtifactRole = Field(
         default="base",
-        description="Base or declared companion role retained in installed truth.",
+        description="Base or declared companion role retained in installed truth; music_component selects one native encoder/autoencoder repository group.",
     )
 
 
@@ -2367,6 +2432,29 @@ class PlaceInstanceParams(BaseModel):
     )
 
 
+    engine_order: list[str] | None = Field(
+        default=None,
+        description=(
+            "Optional. Engines to try for this launch only: backend tags, most "
+            "preferred first, such as `llama_server-vulkan`. They are consulted "
+            "ahead of the model's person-set engine order and the card's "
+            "default, and set no standing order. A launch that cannot run on "
+            "any listed engine starts on the next engine in line, and the "
+            "response's `engine_pick` says so."
+        ),
+    )
+
+    @field_validator("engine_order")
+    @classmethod
+    def _require_well_formed_engine_order(
+        cls, value: list[str] | None
+    ) -> list[str] | None:
+        """Answer 422 for a malformed order instead of failing later."""
+        if value is not None and (problem := engine_order_problem(value)) is not None:
+            raise ValueError(problem)
+        return value
+
+
 class CreateInstanceParams(BaseModel):
     model_config = ConfigDict(
         json_schema_extra={
@@ -2419,6 +2507,28 @@ class PlacementEngineInstall(BaseModel):
         ge=0, description="Approximate download the install adds on each node."
     )
     detail: str = Field(description="Operator-readable notice about the install.")
+
+
+class PlacementEnginePick(BaseModel):
+    """How a launch that named its engines was planned."""
+
+    asked: list[str] = Field(
+        description="The engines the launch asked for, most preferred first."
+    )
+    engines: list[str] = Field(
+        description=(
+            "Backend tags the launch is planned on, from this node's dry run. "
+            "Empty when the plan does not name its engine yet."
+        )
+    )
+    used: bool | None = Field(
+        description=(
+            "True when every part of the launch is planned on an engine that "
+            "was asked for. False when none of those engines can run the model "
+            "here right now and the launch starts on the next engine in line "
+            "instead. Null when the plan does not name its engine yet."
+        )
+    )
 
 
 class PlacementPreview(BaseModel):
@@ -2565,6 +2675,15 @@ class CreateInstanceResponse(BaseModel):
             "(the video engine) on a node, so loading takes longer than usual. "
             "The same notice a placement preview carries; computed from this "
             "node's dry run of the placement."
+        ),
+    )
+    engine_pick: PlacementEnginePick | None = Field(
+        default=None,
+        description=(
+            "Set when the launch named its engines (`engine_order`): the "
+            "engines it is planned on and whether one of those asked for is "
+            "used. The instance's shards in `/state` carry the engine it "
+            "actually started on."
         ),
     )
 
@@ -3471,6 +3590,56 @@ class TraceListItem(CamelCaseModel):
 
 class TraceListResponse(CamelCaseModel):
     traces: list[TraceListItem]
+
+
+class ModelEngineOrder(CamelCaseModel):
+    """One model's engine order, as placement reads it."""
+
+    model_id: str = Field(description="Name of the model.")
+    engine_order: list[str] | None = Field(
+        default=None,
+        description=(
+            "The person-set order for this model: backend tags, most preferred "
+            "first. ``null`` when none is set, in which case the card's default "
+            "order decides."
+        ),
+    )
+    card_engine_order: list[str] = Field(
+        default_factory=list,
+        description=(
+            "The model card's default order, used when no person-set order "
+            "exists. Empty when the card has none or is not in the catalog."
+        ),
+    )
+
+
+class ModelEngineOrdersResponse(CamelCaseModel):
+    """Every person-set engine order the cluster holds."""
+
+    orders: list[ModelEngineOrder] = Field(
+        description="One entry per model that has an order of its own."
+    )
+
+
+class SetModelEngineOrderRequest(CamelCaseModel):
+    """Set a person's engine order for one model."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "modelId": "unsloth/Qwen3.6-35B-A3B-GGUF",
+                "engineOrder": ["llama_server-vulkan", "llama_cpp-vulkan"],
+            }
+        }
+    )
+
+    model_id: str = Field(min_length=1, max_length=512, description="Name of the model.")
+    engine_order: list[str] = Field(
+        description=(
+            "Backend tags, most preferred first. Each is an engine name, "
+            "optionally followed by its hardware, such as ``llama_server-vulkan``."
+        ),
+    )
 
 
 class TracingStateResponse(CamelCaseModel):

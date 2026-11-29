@@ -351,6 +351,7 @@ class TopicRouter[T: CamelCaseModel]:
     ):
         self.topic: TypedTopic[T] = topic
         self.senders: set[Sender[T]] = set()
+        self.receiver_predicates: dict[Sender[T], Callable[[T], bool]] = {}
         self.origin_senders: set[Sender[tuple[str | None, T]]] = set()
         receiver_buffer_size = (
             0
@@ -439,11 +440,16 @@ class TopicRouter[T: CamelCaseModel]:
         """
         to_clear: set[Sender[T]] = set()
         for sender in copy(self.senders):
+            predicate = self.receiver_predicates.get(sender)
+            if predicate is not None and not predicate(item):
+                continue
             try:
                 await sender.send(item)
             except (ClosedResourceError, BrokenResourceError):
                 to_clear.add(sender)
         self.senders -= to_clear
+        for sender in to_clear:
+            self.receiver_predicates.pop(sender, None)
 
         origin_to_clear: set[Sender[tuple[str | None, T]]] = set()
         for sender in copy(self.origin_senders):
@@ -502,6 +508,25 @@ class TopicRouter[T: CamelCaseModel]:
                 self._sender.clone(), self._publish_self_control,
             )
         return self._sender.clone()
+
+    def new_receiver(
+        self,
+        *,
+        max_buffer_size: float = inf,
+        accept: Callable[[T], bool] | None = None,
+    ) -> Receiver[T]:
+        """Subscribe after a pure packet predicate, retaining bulk rendezvous bounds."""
+        receiver_buffer_size = (
+            0
+            if self.topic.topic in (VISION_MEDIA.topic, OUTPUT_MEDIA.topic)
+            and max_buffer_size == inf
+            else max_buffer_size
+        )
+        send, receive = channel[T](receiver_buffer_size)
+        self.senders.add(send)
+        if accept is not None:
+            self.receiver_predicates[send] = accept
+        return receive
 
     async def _publish_self_control(self, item: T) -> bool:
         local = (
@@ -690,6 +715,49 @@ class TelemetryTopicRouter(TopicRouter[NodeTelemetry]):
         return len(self._pending)
 
 
+PEER_LISTENER_REFUSED = "could not listen for peers on "
+"""How the network layer's error begins when it could not listen for peers.
+
+``LISTEN_FAILURE_PREFIX`` in ``rust/networking/src/swarm.rs`` is the same
+text; the two change together.
+"""
+
+
+def peer_listener_refused(said: str, port: int) -> str:
+    """Put the network layer's reason before the owner, with what to do about it.
+
+    The network layer names the port it could not listen on and gives
+    libp2p's own reason, which is the operating system's. The usual reason is
+    that another program holds the port: the default lies inside the range an
+    operating system hands out to programs that ask for any free port, on
+    Windows, macOS and Linux alike.
+
+    Bindings before 0.2.12 passed libp2p's error on as it was, and it prints
+    as nothing, so a node ended with a ``RuntimeError`` that had no message.
+    For a while this module then asked the operating system about the port a
+    second time, with a plain bind. That could find the port free again, it
+    would have blamed the port for any other failure that came without words,
+    and its answer was not libp2p's: on Windows a plain bind to a held port is
+    refused with error 10048 and libp2p's bind with 10013.
+
+    Args:
+        said: The network layer's error, which begins with
+            ``PEER_LISTENER_REFUSED``.
+        port: The TCP port the node was told to listen on; 0 for one chosen
+            by the operating system.
+
+    Returns:
+        The same words as a sentence for the owner, and, where the owner
+        chose the port, what to do.
+    """
+    if port == 0:
+        return f"Skulk {said}."
+    return (
+        f"Skulk {said}. If another program is using that port, stop it, or "
+        "give Skulk another port with --libp2p-port or SKULK_LIBP2P_PORT."
+    )
+
+
 class Router:
     async def host_network(
         self, network_version: str, namespace_token: str
@@ -738,11 +806,14 @@ class Router:
         # so the Router subscribes only to its own id; default to the keypair's
         # node id when the caller doesn't override it.
         resolved_node_id = node_id if node_id is not None else identity.to_node_id()
-        return cls(
-            handle=NetworkingHandle(identity, list(bootstrap_peers), listen_port),
-            zenoh=zenoh,
-            node_id=resolved_node_id,
-        )
+        try:
+            handle = NetworkingHandle(identity, list(bootstrap_peers), listen_port)
+        except RuntimeError as failure:
+            said = str(failure)
+            if not said.startswith(PEER_LISTENER_REFUSED):
+                raise
+            raise RuntimeError(peer_listener_refused(said, listen_port)) from failure
+        return cls(handle=handle, zenoh=zenoh, node_id=resolved_node_id)
 
     def __init__(
         self,
@@ -993,7 +1064,14 @@ class Router:
         topic: TypedTopic[T],
         *,
         max_buffer_size: float = inf,
+        accept: Callable[[T], bool] | None = None,
     ) -> Receiver[T]:
+        """Subscribe with bounded admission and an optional pure packet predicate.
+
+        Predicates run before the receiver's queue. This lets consumers share a
+        rendezvous topic without an ignored reverse packet waiting on the
+        consumer that is still sending it.
+        """
         router = self.topic_routers.get(topic.topic, None)
         # There's gotta be a way to do this without THIS many asserts
 
@@ -1001,16 +1079,9 @@ class Router:
         assert router.topic == topic
         assert router.topic.model_type == topic.model_type
 
-        receiver_buffer_size = (
-            0
-            if topic.topic in (VISION_MEDIA.topic, OUTPUT_MEDIA.topic)
-            and max_buffer_size == inf
-            else max_buffer_size
+        return cast(TopicRouter[T], router).new_receiver(
+            max_buffer_size=max_buffer_size, accept=accept
         )
-        send, recv = channel[T](receiver_buffer_size)
-        router.senders.add(cast(Sender[CamelCaseModel], send))
-
-        return recv
 
     def receiver_with_origin[T: CamelCaseModel](
         self, topic: TypedTopic[T]

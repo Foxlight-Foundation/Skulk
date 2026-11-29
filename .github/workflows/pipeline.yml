@@ -52,7 +52,7 @@ jobs:
           # count as well: a libp2p or zenoh upgrade can change protocol
           # behavior without touching our source. The workspace manifest and
           # lockfile live at the REPO ROOT.
-          wire_files="rust/networking/src rust/networking/Cargo.toml Cargo.toml Cargo.lock"
+          wire_files="rust/networking/src rust/networking/Cargo.toml rust/vendor/libp2p-gossipsub/src rust/vendor/libp2p-gossipsub/Cargo.toml rust/vendor/libp2p-gossipsub/Cargo.lock Cargo.toml Cargo.lock"
           # shellcheck disable=SC2086
           touched=$(git diff --name-only "$base"...HEAD -- $wire_files)
           if [ -z "$touched" ]; then
@@ -91,6 +91,27 @@ jobs:
           fi
           echo "::error::This PR touches rust/networking wire surfaces without updating rust/networking/WIRE_COMPAT.md. Wire-behavior changes MUST bump NETWORK_VERSION (rust/networking/src/swarm.rs) and record the bump there (the pnet key derives from the version, making incompatible builds fail loudly at connect); provably wire-neutral changes (comments, timing, logging) record the neutrality judgment instead. See rust/networking/WIRE_COMPAT.md for the doctrine."
           exit 1
+
+  gossipsub-library-tests:
+    name: Pinned gossipsub library regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select stable Rust
+        run: rustup default stable
+
+      - name: Check pinned dependency library and subscription recovery
+        run: cargo test --locked --manifest-path rust/vendor/libp2p-gossipsub/Cargo.toml --lib
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Build bindings source distribution with the reader build tool
+        run: uvx --python 3.13.13 --from maturin==1.15.0 maturin sdist --manifest-path rust/skulk_pyo3_bindings/Cargo.toml --out "$RUNNER_TEMP/bindings-sdist"
+
+      - name: Verify extracted source retains the pinned backport and typing
+        run: uv run --isolated --no-project --python 3.13.13 python scripts/check_bindings_sdist.py --directory "$RUNNER_TEMP/bindings-sdist"
 
   lint:
     name: Lint
@@ -152,6 +173,102 @@ jobs:
       - name: Run dashboard browser tests
         working-directory: dashboard-react
         run: npm run test
+
+  windows-management-node:
+    # A Windows node is a management node: it installs the published bindings
+    # wheel, imports the same entry point as every other node and never runs
+    # an engine. The full suite stays on macOS; this job runs what only
+    # Windows can check.
+    name: Windows management node
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install dependencies
+        run: uv sync --locked --group dev
+
+      - name: Import the node entry point
+        # One unguarded POSIX-only import, or a module that needs the native
+        # capability kernel at import time, stops every Windows node here.
+        run: uv run --no-sync python -c "import skulk.main"
+
+      - name: Run the Windows tests
+        # This runner is an administrator, which the plugin installer refuses
+        # as it refuses root, so a test that installs a plugin would be
+        # skipped here. Those tests run in the next step.
+        shell: bash
+        env:
+          SKULK_TESTS: "1"
+        run: >-
+          uv run --no-sync pytest -m "not slow" --import-mode=importlib
+          --basetemp="$RUNNER_TEMP/t"
+          src/skulk/tests/test_platform_participation.py
+          src/skulk/tests/test_windows_bindings_wheel.py
+          src/skulk/shared/tests/test_election.py
+          src/skulk/utils/tests/test_local_transport.py
+          src/skulk/utils/tests/test_local_transport_windows.py
+          src/skulk/utils/tests/test_runtime_files_platforms.py
+          src/skulk/utils/tests/test_windows_account.py
+          src/skulk/utils/tests/test_owned_process.py
+          src/skulk/utils/tests/test_stop_signals.py
+          src/skulk/extensions/tests/test_runtime_manager_platforms.py
+          src/skulk/extensions/tests/test_runtime_catalog.py
+          src/skulk/extensions/tests/test_capability_store.py
+          src/skulk/routing/tests/test_peer_listener_failure.py
+          src/skulk/recovery/tests/test_record.py
+          src/skulk/recovery/tests/test_recorder.py
+          src/skulk/api/tests/test_gateway_signer_platforms.py
+
+      - name: Run the plugin installer tests as an ordinary user
+        # scripts/run_as_ordinary_windows_user.py starts a command with this
+        # account's rights reduced to an ordinary user's, which is the account
+        # the installer accepts. The first command fails the step if the
+        # rights were not reduced: every installing test would then be
+        # skipped, and the step would pass having checked nothing.
+        #
+        # The slow tests are included: one of them copies a standalone Python,
+        # installs through it, moves it and starts the adopted environment,
+        # and another measures this host, copies this Skulk into a service
+        # folder, seals the copy, asks the copy what it is and starts the
+        # plugin manager from it. Nothing else in CI does either on Windows.
+        #
+        # The service task tests register against a stand-in for Task
+        # Scheduler and start the real startup file without a console, as
+        # Task Scheduler starts it. One of them is local setup from nothing to
+        # a manager that answers, on a copy of this whole environment. A real
+        # scheduled task needs a signed-in session, which this runner has not.
+        #
+        # This runner has long paths switched on, which a Windows machine does
+        # not by default, so the 259-character path limit is not checked here.
+        shell: bash
+        env:
+          SKULK_TESTS: "1"
+        run: |
+          ordinary="uv run --no-sync python scripts/run_as_ordinary_windows_user.py python"
+          $ordinary -c "import sys; from skulk.utils.runtime_files import has_root_authority; sys.exit(has_root_authority())"
+          $ordinary -m pytest -m "slow or not slow" --import-mode=importlib \
+            --basetemp="$RUNNER_TEMP/u" \
+            src/skulk/utils/tests/test_runtime_files_platforms.py \
+            src/skulk/utils/tests/test_owned_process.py \
+            src/skulk/api/tests/test_gateway_signer_platforms.py \
+            src/skulk/extensions/tests/test_runtime_integrity.py \
+            src/skulk/extensions/tests/test_runtime_install.py \
+            src/skulk/extensions/tests/test_runtime_download.py \
+            src/skulk/extensions/tests/test_runtime_selection.py \
+            src/skulk/extensions/tests/test_local_setup.py \
+            src/skulk/extensions/tests/test_runtime_service.py \
+            src/skulk/extensions/tests/test_runtime_manager_platforms.py \
+            src/skulk/extensions/tests/test_service_snapshot.py \
+            src/skulk/extensions/tests/test_service_setup.py \
+            src/skulk/extensions/tests/test_service_user_scope.py \
+            src/skulk/extensions/tests/test_service_task.py \
+            src/skulk/extensions/tests/test_runtime_platform.py
 
   test:
     name: Test

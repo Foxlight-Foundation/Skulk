@@ -31,6 +31,7 @@ from skulk.extensions.runtime_download import (
     SourceStatus,
     SourceUpdate,
 )
+from skulk.extensions.runtime_integrity import path_refusal, path_refusal_sentence
 from skulk.extensions.runtime_manager import (
     PROTOCOL_UNSUPPORTED,
     CatalogInstall,
@@ -102,6 +103,7 @@ class TerminalInstaller:
         if "error" in response or "result" not in response:
             named = protocol_refusal(response)
             catalog_refused = catalog_refusal(response)
+            path_refused = path_refusal(response)
             if named is not None:
                 self.output(named)
             elif catalog_refused is not None:
@@ -110,10 +112,17 @@ class TerminalInstaller:
                         catalog_refused.code, catalog_refused.status
                     )
                 )
+            elif path_refused is not None:
+                self.output(path_refusal_sentence(path_refused.excess))
             # Neither manager errors nor rejected credential inputs belong in
             # terminal diagnostics. The resume command was printed before effects.
             raise ValueError("manager request incomplete; inspect retained status")
         return _OBJECT.validate_python(response["result"], strict=True)
+
+    def _name_path_refusal(self, operation: InstallOperation) -> None:
+        """Say what to change when an install stopped because a path is too long."""
+        if operation.path_excess is not None:
+            self.output(path_refusal_sentence(operation.path_excess))
 
     def _confirm(self, question: str) -> bool:
         return self.prompt(question + " [y/N]: ").strip().lower() == "y"
@@ -303,6 +312,7 @@ class TerminalInstaller:
         elif operation.state == "recovery_required":
             self._review(operation.review)
             self.output("Interrupted installation: " + operation.request.operation_id)
+            self._name_path_refusal(operation)
             if not self._confirm(
                 "Explicitly recover this retained local installation?"
             ):
@@ -329,6 +339,7 @@ class TerminalInstaller:
             if operation.state == "staged":
                 return operation
             if operation.state == "recovery_required":
+                self._name_path_refusal(operation)
                 raise ValueError("installation needs explicit recovery")
             await self.wait(1)
             current = await self._install_status(identifier)

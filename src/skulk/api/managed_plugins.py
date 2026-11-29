@@ -54,6 +54,10 @@ from skulk.extensions.runtime_download import (
     SourceStatus,
     SourceUpdate,
 )
+from skulk.extensions.runtime_integrity import (
+    RuntimePathTooLongError,
+    path_refusal_sentence,
+)
 from skulk.extensions.runtime_manager import (
     CatalogInstall,
     CatalogInstallation,
@@ -218,6 +222,10 @@ def create_managed_plugins_router(
                 status_code=409,
                 detail=catalog_refusal_sentence(refused.code, refused.status),
             ) from None
+        except RuntimePathTooLongError as refused:
+            raise HTTPException(
+                status_code=409, detail=path_refusal_sentence(refused.excess)
+            ) from None
         except ValueError:
             raise HTTPException(
                 status_code=409,
@@ -268,8 +276,8 @@ def create_managed_plugins_router(
             description="Exact installed id@version from the inventory.",
         ),
         revision: str = Query(
-            pattern=r"^[a-f0-9]{16}$",
-            description="Exact descriptor digest from the installed inventory.",
+            pattern=r"^(?:[a-f0-9]{16}|[a-f0-9]{64})$",
+            description="Exact legacy (16 hex) or native (64 hex) descriptor digest from the installed inventory.",
         ),
     ) -> InstalledContract:
         """Return the exact selected contract without invoking its operation."""

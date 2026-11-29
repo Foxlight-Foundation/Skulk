@@ -9,17 +9,29 @@ from typing import Literal, Self, cast, final
 
 import psutil
 from anyio import to_thread
-from pydantic import UUID4, BaseModel, Field, field_serializer, field_validator
+from pydantic import (
+    UUID4,
+    BaseModel,
+    Field,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 from skulk.shared.models.engine_memory_settings import (
     EngineMemorySettings,
-    observe_engine_memory_settings,
+    node_engine_memory_settings,
 )
 from skulk.shared.models.llama_server_settings import (
     LlamaServerSettings,
     resolve_llama_server_settings,
 )
+from skulk.shared.types.engine_packages import (
+    MAX_NODE_ENGINE_PACKAGES,
+    NodeEnginePackage,
+)
 from skulk.shared.types.memory import Memory
+from skulk.shared.types.native_music import NativeMusicLibraryProbe
 from skulk.shared.types.node_facts import CapabilityConflict
 from skulk.shared.types.thunderbolt import ThunderboltIdentifier
 from skulk.utils.pydantic_ext import CamelCaseModel
@@ -327,6 +339,16 @@ NodeDataTransport = Literal["gossipsub", "zenoh"]
 """Resolved transport used for node-addressed DATA-plane traffic."""
 
 
+def _native_music_probes_are_empty(value: object) -> bool:
+    """Keep inactive native support absent on the strict older telemetry wire."""
+    return isinstance(value, dict) and not value
+
+
+def _no_engine_packages(value: object) -> bool:
+    """Keep a node with no engine package on the telemetry wire it had before."""
+    return isinstance(value, tuple) and not value
+
+
 class NodeResources(CamelCaseModel):
     """Inference capability, policy, and transport facts a node advertises.
 
@@ -359,13 +381,19 @@ class NodeResources(CamelCaseModel):
         default_factory=dict,
         description="Exact installed build identities keyed by engine and backend tag.",
     )
+    native_music_probes: dict[str, NativeMusicLibraryProbe] = Field(
+        default_factory=dict,
+        max_length=4,
+        exclude_if=_native_music_probes_are_empty,
+        description="Path-free native ACE library/device/precision receipts bound to the same ready backend and exact engine build; neither model readiness nor memory admission.",
+    )
     native_image_families: dict[str, tuple[str, ...]] = Field(
         default_factory=dict,
         description="Implemented model families keyed by the measured native image build; never a hardware qualification allowlist.",
     )
     engine_memory_settings: dict[str, EngineMemorySettings] = Field(
         default_factory=dict,
-        description="Effective engine/cache controls, independent of artifact weight quantization, used by placement and runner guards.",
+        description="Effective engine/cache controls, independent of artifact weight quantization, used by placement and runner guards. Keyed by engine name; an engine package has one entry per backend tag, carrying the memory its build declares.",
     )
     llama_server_settings: LlamaServerSettings | None = Field(
         default=None,
@@ -394,6 +422,67 @@ class NodeResources(CamelCaseModel):
     or conflicted (silent CPU serving, degraded GPU detection, an unusable
     engine binary override), with its remediation. Cluster health maps these
     one-to-one onto ``nodeHealth`` reasons so the dashboard shows them."""
+    engine_packages: tuple[NodeEnginePackage, ...] = Field(
+        default=(),
+        max_length=MAX_NODE_ENGINE_PACKAGES,
+        exclude_if=_no_engine_packages,
+        description=(
+            "One entry per engine package lane this node holds or may "
+            "install, for the cluster's engines report (GET /v1/engines). "
+            "Placement admits and stamps from backends, engine_builds and "
+            "installable_engine_builds, and reads one thing here: each "
+            "entry's unsupported_models, the builds that refused a model and "
+            "are therefore not offered it. A placement preview also quotes "
+            "an offered build's download size from it."
+        ),
+    )
+
+    @field_validator("native_music_probes", mode="before")
+    @classmethod
+    def coerce_native_music_probe_arrays(cls, value: object) -> object:
+        """Restore CUDA's fixed pair after gossip's JSON-to-Python decoding.
+
+        Strict native probe parsing already supports JSON arrays. The outer
+        telemetry decoder instead supplies a Python dictionary; restore only
+        this tuple shape while retaining native validation of every item.
+        """
+        if not isinstance(value, dict):
+            return value
+        restored: dict[object, object] = {}
+        for backend, item in cast("dict[object, object]", value).items():
+            if isinstance(item, dict):
+                document = cast("dict[str, object]", item)
+                capability = document.get("cuda_compute_capability")
+                if isinstance(capability, list):
+                    item = {
+                        **document,
+                        "cuda_compute_capability": tuple(
+                            cast("list[object]", capability)
+                        ),
+                    }
+            restored[backend] = item
+        return restored
+
+    @model_validator(mode="after")
+    def validate_native_music_probes(self) -> Self:
+        """Refuse mixed or stale native math facts before placement can consume them."""
+        lanes = {
+            "ace_step-cpu": "cpu",
+            "ace_step-metal": "mps",
+            "ace_step-cuda": "cuda",
+            "ace_step-rocm": "rocm",
+        }
+        for backend, probe in self.native_music_probes.items():
+            if (
+                lanes.get(backend) != probe.device
+                or backend not in self.backends
+                or self.engine_builds.get(backend)
+                != "ace_step@sha256:" + probe.payload_sha256
+            ):
+                raise ValueError(
+                    "native music probe differs from its ready backend/build"
+                )
+        return self
 
     @field_validator("backends", "on_demand_backends", mode="before")
     @classmethod
@@ -412,8 +501,12 @@ class NodeResources(CamelCaseModel):
     def _coerce_native_image_families(cls, value: object) -> object:
         """Restore per-build immutable family lists from the strict gossip wire."""
         if isinstance(value, dict):
-            return {key: tuple(cast("list[object]", families)) if isinstance(families, list) else families
-                    for key, families in cast("dict[str, object]", value).items()}
+            return {
+                key: tuple(cast("list[object]", families))
+                if isinstance(families, list)
+                else families
+                for key, families in cast("dict[str, object]", value).items()
+            }
         return value
 
     @field_validator("hardware_classes", mode="before")
@@ -509,6 +602,7 @@ class NodeResources(CamelCaseModel):
                 **facts.stable_diffusion_cpp_installable_builds,
                 **facts.vllm_installable_builds,
                 **facts.mlx_video_installable_builds,
+                **facts.engine_package_installable_builds,
             },
             llama_server_settings=(
                 resolve_llama_server_settings(os.environ)
@@ -518,18 +612,16 @@ class NodeResources(CamelCaseModel):
                 )
                 else None
             ),
-            engine_memory_settings={
-                engine: observe_engine_memory_settings(os.environ, engine=engine)
-                for engine in {
-                    backend.split("-", 1)[0] for backend in derivation.backends
-                }
-            },
+            engine_memory_settings=node_engine_memory_settings(
+                derivation.backends, facts.engine_package_overhead_bytes, os.environ
+            ),
             hardware_classes=hardware_class_inventory(facts),
             participation=participation,
             api_available=api_available,
             data_transport=data_transport,
             zenoh_connected_peers=zenoh_connected_peers,
             capability_conflicts=derivation.conflicts,
+            engine_packages=facts.engine_packages,
         )
 
 

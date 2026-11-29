@@ -7,6 +7,34 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- Close packaged engines and their child processes even when unload is
+  interrupted; allow the supported control, unload and process-group cleanup
+  deadlines before escalating runner shutdown.
+
+- Admit the issued native7 inference/discovery cohort while retaining older signed closures; installed probes check each version's exact profile inventory, and scoped discovery omits unenrolled runtime generations while preserving other exact-granted destinations.
+
+### SDK 1 candidate composition
+
+- Keep delegated-inference gateway identity private on POSIX and Windows through
+  the shared protected-file implementation. Preserve one stable key across
+  concurrent first use and refuse unsafe existing keys without rotating them.
+- Admit the stable native kernel `0.7.0` with its exact published receipt and
+  discovery profile. Preserve every earlier signed cohort and include the new
+  receipt in frozen packaging. Requires the matching SDK1 and owner runtime.
+- Add protected invocation-scoped directory queries under the original caller's
+  narrowed permissions. Keep observation separate from execution authority,
+  recheck policy at delivery, and preserve cancellation and independent metadata
+  progress when root and stream lanes are full. Requires a matching owner/SDK.
+- Adopt the issued native author runtime 0.7.0rc5 with its exact binary and
+  source receipts. Retain the 0.7.0rc3 and 0.7.0rc4 signed closures, refuse
+  crossed source/binary claims, and include every receipt in frozen packaging.
+- Forward delegated server, client and bidirectional streams through the
+  protected owner/Core bridge under the original caller's current authority.
+  Preserve binary packets, narrow optional target ceilings, and retain call
+  ownership through cancellation and remote cleanup. Requires the matching
+  owner candidate; issued native contract and signature bytes are unchanged.
+- Advance the coordinated networking bindings to 0.2.11 so upgrades include
+  both the accepted discovery fixes and interpreter-exit cleanup.
 ### Two nodes on one machine
 
 - A node started with `SKULK_HOME` now stages models in a `staging` folder inside that home
@@ -22,6 +50,41 @@ This project records release notes here and mirrors public-facing notes in
   the base section; before, one broadcast filled in every default and the override stopped
   inheriting. A staging folder a person wrote is still shared as written.
 
+### Add-on engines
+
+- Cancel silent engine-package streams through the independent control path;
+  retire an adapter that cannot confirm cancellation before reusing its slot.
+  Settle remaining work after an interrupted HTTP stream, and report incomplete
+  responses as failures instead of successful answers.
+
+- A machine can now run a model on an engine that is not part of Skulk. An add-on engine is
+  published separately, signed by its publisher, and installed by the machine itself the first
+  time a model placed there needs it. The launch preview says when an engine will be installed
+  and how much there is to download. Add-on engines serve text generation on one machine.
+- An add-on engine runs a model when the model's card names it, or when the Foxlight model
+  registry lists it for the model. The model behind Talk to Skulk (the steward) is never
+  placed on an add-on engine, because add-on engines do not carry tool calls.
+- Skulk chooses among the engines that can run a model by the order a person set for the
+  model, then the order on the model's card, then a built-in order that puts add-on engines
+  last. An order only ranks; it never makes a model impossible to launch.
+- When an add-on engine refuses to load a model, Skulk places the model again on the next
+  engine that can run it, on the same machine when it has one. An engine that says it cannot
+  run the model at all is not given that model again until the machine restarts or the engine
+  is replaced.
+- The publisher of an add-on engine build can say that the build drafts. Skulk then loads
+  models on it with drafting on, so a model that ships with a draft head uses it.
+- An add-on engine answers one request at a time. Further requests wait their turn, and a
+  request whose caller has gone while it waited is no longer generated.
+- A request an add-on engine cannot carry (tools, an image, or per-token log probabilities)
+  is refused with a 400 and a message that says what to leave out. Add-on engines serve
+  text only.
+- **Settings** has a new **Add-on engines** section: **Use add-on engines** (on by default),
+  **Install test builds** (off by default), and **Engines on your machines**, where you can
+  switch a machine to another build it already has or remove one. `skulk engines` does the
+  same from a terminal, and `skulk doctor` reports an add-on engine a machine cannot use.
+- A cluster that uses no add-on engine behaves as before. See
+  [Add-on engines](website/docs/add-on-engines.md).
+
 ### Windows management node
 
 - A Skulk node now starts on Windows from a source checkout, as a management node only. It
@@ -34,6 +97,9 @@ This project records release notes here and mirrors public-facing notes in
 - Installs on macOS and Linux resolve the same packages as before, with one exception: the
   `foxlight-model-preservation` pin moves from 0.29.0 to 0.38.0 on every platform, because
   0.38.0 is the first release that imports on Windows.
+- The Windows bindings wheel workflow no longer rebuilds when it publishes. It promotes the
+  wheel of an earlier tested run, after checking that the Rust sources are unchanged and
+  that the wheel has the expected SHA-256.
 
 ### Management nodes and the master role
 
@@ -64,6 +130,10 @@ This project records release notes here and mirrors public-facing notes in
 
 ### Peer discovery
 
+- The coordinated networking build includes the one-minute discovery query,
+  subscription reannouncement and bounded telemetry diagnostics together.
+  The bindings version advances so normal upgrades rebuild the combined fixes.
+
 - Nodes on the same network find each other more reliably. Each node now repeats its
   discovery query every minute instead of every 25 minutes, so a lost multicast packet
   (common over Wi-Fi) delays discovery by a minute or two instead of leaving two nodes
@@ -76,6 +146,50 @@ This project records release notes here and mirrors public-facing notes in
   bundle against the host's own verified catalog and show the ordinary review, or explain why
   not (already installed, unfinished, not built for this host, not listed). The link carries
   only the two identifiers; nothing installs without the existing consent.
+
+### Preservation supervision
+
+- Retain a completed mirror worker's final observation when an event-loop
+  delay overlaps the process-exit poll. Drain inherited pipe writers before
+  consuming the final record and EOF, while preserving bounded cancellation.
+
+### Native music editing
+
+- Allow slower CPU edits to remain active for the native runner's finite
+  two-hour render budget, including the configured native cooperative timeout.
+  Preserve separate placement and result-delivery
+  deadlines, terminal cleanup, cancellation and no-replay recovery.
+
+### Native engine preparation
+
+- Explain insufficient worker disk space when native music or separation engine
+  preparation fails, with a storage cleanup and retry remedy. Keep private cache
+  paths and command details out of the public response.
+
+### Native music model metadata
+
+- Read native ACE-Step base generation and editing capabilities with complete,
+  independently pinned base, text-encoder and audio-autoencoder file manifests.
+  Report intrinsic native modes and audio geometry in model metadata, while
+  rejecting incompatible existing runners. Existing music-card identities and
+  audio.cpp behavior are preserved; this reader adds no native editing endpoint.
+
+### Separation result delivery
+
+- Prevent same-node stem transfers from blocking on their own reverse
+  acknowledgments. Each role is acknowledged before the next begins; separation
+  subscriber predicates preserve zero-buffer bounds and existing video/music
+  admission.
+
+- Keep separation acknowledgements and cancellation terminals independent of
+  the media consumer across concurrent jobs, with bounded control ownership
+  and admission held until senders drain. Propagate separation control
+  admission failures so a dropped final acknowledgement cannot report a
+  completed job.
+
+- Verify replayed stem completion packets against the result manifest before
+  acknowledging them, and retry settlement when manifest recording finishes.
+  Reordered duplicate terminals cannot strand a fully delivered result.
 
 ### Chat continuity
 
@@ -95,7 +209,6 @@ This project records release notes here and mirrors public-facing notes in
   model identity stable even while empty and recheck receipt recovery against
   the history refreshed under writer ownership. Preserve live generated images
   when another tab updates metadata without changing their messages.
-
 
 ### Offline model availability
 

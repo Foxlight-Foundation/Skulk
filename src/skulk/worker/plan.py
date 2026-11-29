@@ -4,10 +4,13 @@ from collections.abc import Mapping, Sequence, Set
 
 from skulk.download.download_utils import MODEL_FILES_INCOMPLETE_MARKER
 from skulk.shared.backends import (
+    ENGINE_LOAD_REFUSED_FAILURE_MARKER,
     ENGINE_UNAVAILABLE_FAILURE_MARKER,
+    ENGINE_UNKNOWN_FAILURE_MARKER,
     ON_DEMAND_ENGINE_DOWNLOAD_BYTES,
     EngineType,
     engine_of,
+    package_engine_of,
 )
 from skulk.shared.models.capabilities import is_gemma4_family
 from skulk.shared.models.model_cards import same_model_artifact
@@ -15,6 +18,7 @@ from skulk.shared.models.remote_code_approval import MODEL_TRUST_FAILURE_MARKER
 from skulk.shared.types.chunks import InputImageChunk
 from skulk.shared.types.common import CommandId, NodeId
 from skulk.shared.types.tasks import (
+    AudioSeparation,
     AudioTranscription,
     CancelTask,
     ConnectToGroup,
@@ -24,6 +28,7 @@ from skulk.shared.types.tasks import (
     ImageGeneration,
     InstallEngine,
     LoadModel,
+    MusicEditing,
     MusicGeneration,
     RealtimeAudioTranscription,
     Shutdown,
@@ -87,6 +92,9 @@ def plan(
     on_demand_backends: Set[str] = frozenset(),
     engine_install_requested: Set[InstanceId] = frozenset(),
     engine_install_ready: Set[InstanceId] = frozenset(),
+    runner_creation_pending: Set[InstanceId] = frozenset(),
+    separation_media_ready: Set[CommandId] = frozenset(),
+    native_music_media_ready: Set[CommandId] = frozenset(),
 ) -> Task | None:
     """Select the next local lifecycle task from current runners and cluster state.
 
@@ -103,11 +111,17 @@ def plan(
         # handshakes; shutting them down is the safest recovery path.
         _kill_runner(runners, all_runners, instances)
         or _cancel_tasks(runners, tasks)
-        or _create_runner(node_id, runners, instances)
+        or _create_runner(node_id, runners, instances, runner_creation_pending)
         or _model_needs_download(node_id, runners, global_download_status)
         or _engine_needs_install(runners, on_demand_backends, engine_install_requested)
         or _init_distributed_backend(runners, all_runners)
-        or _load_model(runners, all_runners, global_download_status, on_demand_backends, engine_install_ready)
+        or _load_model(
+            runners,
+            all_runners,
+            global_download_status,
+            on_demand_backends,
+            engine_install_ready,
+        )
         or _ready_to_warmup(runners, all_runners)
         or _pending_tasks(
             runners,
@@ -116,6 +130,8 @@ def plan(
             input_chunk_buffer or {},
             speech_media_ready or set(),
             reference_media_ready or set(),
+            separation_media_ready,
+            native_music_media_ready,
         )
     )
 
@@ -123,10 +139,11 @@ def plan(
 def _retried_on_failure(status: RunnerStatus) -> bool:
     """Whether a local runner's failure goes through shutdown and relaunch.
 
-    A GPU wedge, a model-trust refusal, incomplete model files, and a missing
-    on-demand engine are terminal for the instance: the worker gives the
-    instance up as soon as it observes them, because relaunching into any of
-    them repeats the failure (a wedge also leaks wired GPU memory each time).
+    A GPU wedge, a model-trust refusal, incomplete model files, a missing
+    on-demand engine, a placement for an engine this build does not have, and
+    a load an engine package refused are terminal for the instance: the worker gives the instance up as soon as
+    it observes them, because relaunching into any of them repeats the failure
+    (a wedge also leaks wired GPU memory each time).
     Every other failure is a crash the worker's circuit breaker relaunches
     and, past its threshold, gives up.
     """
@@ -140,6 +157,8 @@ def _retried_on_failure(status: RunnerStatus) -> bool:
             MODEL_TRUST_FAILURE_MARKER,
             MODEL_FILES_INCOMPLETE_MARKER,
             ENGINE_UNAVAILABLE_FAILURE_MARKER,
+            ENGINE_UNKNOWN_FAILURE_MARKER,
+            ENGINE_LOAD_REFUSED_FAILURE_MARKER,
         )
     )
 
@@ -178,8 +197,11 @@ def _create_runner(
     node_id: NodeId,
     runners: Mapping[RunnerId, RunnerSupervisor],
     instances: Mapping[InstanceId, Instance],
+    pending: Set[InstanceId] = frozenset(),
 ) -> CreateRunner | None:
     for instance in instances.values():
+        if instance.instance_id in pending:
+            continue
         runner_id = instance.shard_assignments.node_to_runner.get(node_id, None)
         if runner_id is None:
             continue
@@ -316,6 +338,21 @@ def awaited_engine(
     return engine_of(backend)
 
 
+def awaited_engine_package(
+    shard: ShardMetadata, on_demand_backends: Set[str]
+) -> str | None:
+    """The engine package a shard still waits for on this node, if any.
+
+    A package backend the node advertises but does not hold yet is installed
+    before the model loads, exactly as a built-in on-demand engine is.
+    Returns the package's engine name.
+    """
+    backend = shard.resolved_backend
+    if backend is None or backend not in on_demand_backends:
+        return None
+    return package_engine_of(backend)
+
+
 def _engine_needs_install(
     runners: Mapping[RunnerId, RunnerSupervisor],
     on_demand_backends: Set[str],
@@ -348,6 +385,16 @@ def _engine_needs_install(
                 expected_build=runner.bound_instance.bound_shard.resolved_engine_build,
                 approximate_download_bytes=download_bytes,
             )
+        package = awaited_engine_package(
+            runner.bound_instance.bound_shard, on_demand_backends
+        )
+        if package is not None:
+            return InstallEngine(
+                instance_id=instance_id,
+                engine=package,
+                resolved_backend=runner.bound_instance.bound_shard.resolved_backend,
+                expected_build=runner.bound_instance.bound_shard.resolved_engine_build,
+            )
     return None
 
 
@@ -368,6 +415,8 @@ def _load_model(
             on_demand_backends,
             native_image_ready=instance.instance_id in engine_install_ready,
             comfy_extension_ready=instance.instance_id in engine_install_ready,
+        ) or awaited_engine_package(
+            runner.bound_instance.bound_shard, on_demand_backends
         ):
             continue
 
@@ -515,6 +564,8 @@ def _pending_tasks(
     input_chunk_buffer: Mapping[CommandId, Mapping[int, InputImageChunk]] | None,
     speech_media_ready: Set[CommandId],
     reference_media_ready: Set[CommandId],
+    separation_media_ready: Set[CommandId] = frozenset(),
+    native_music_media_ready: Set[CommandId] = frozenset(),
 ) -> Task | None:
     for task in tasks.values():
         # Forward inference tasks to runners
@@ -526,6 +577,8 @@ def _pending_tasks(
                 ImageEdits,
                 VideoGeneration,
                 MusicGeneration,
+                MusicEditing,
+                AudioSeparation,
                 TextEmbedding,
                 SpeechSynthesis,
                 AudioTranscription,
@@ -569,9 +622,23 @@ def _pending_tasks(
         ) and task.command_id not in speech_media_ready:
             continue
 
+        if (
+            isinstance(task, AudioSeparation)
+            and task.command_id not in separation_media_ready
+        ):
+            continue
+
+        if isinstance(task, MusicEditing) and task.command_id not in native_music_media_ready:
+            continue
+
         for runner in runners.values():
             if task.instance_id != runner.bound_instance.instance.instance_id:
                 continue
+
+            if isinstance(task, MusicGeneration):
+                profile = runner.bound_instance.bound_shard.model_card.music
+                if profile is not None and profile.native is not None and task.command_id not in native_music_media_ready:
+                    continue
 
             # Inference traffic never reaches an RPC donor (#328): the driver
             # is the only rank that serves requests; the donor's process is a

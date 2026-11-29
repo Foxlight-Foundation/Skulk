@@ -5,19 +5,30 @@ import contextlib
 import hashlib
 import json
 import os
-import signal
 import sqlite3
 import stat
 import sys
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Mapping
 from pathlib import Path
-from typing import Literal, cast, final
+from typing import Literal, Self, cast, final
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    TypeAdapter,
+    model_validator,
+)
 
 from skulk.extensions.managed_limits import MAX_RUNTIME_METADATA_BYTES
+from skulk.extensions.native_inference_contracts import (
+    INFERENCE_READER_VERSIONS,
+    inference_cohort,
+    inference_profile_readers,
+)
 from skulk.extensions.runtime_artifacts import (
     Digest,
     QualifiedHost,
@@ -36,8 +47,21 @@ from skulk.extensions.runtime_files import (
     write_private,
 )
 from skulk.extensions.runtime_integrity import (
+    RuntimePathTooLongError,
+    check_generation,
+    claim_generation,
+    environment_command,
+    generation_directory,
+    runtime_interpreter,
+    runtime_path_excess,
     seal_runtime,
     verify_or_adopt_installed_runtime,
+)
+from skulk.utils.owned_process import start_owned
+from skulk.utils.runtime_files import (
+    has_root_authority,
+    open_private,
+    sync_directory,
 )
 
 _INVENTORY = """import importlib.metadata,json,re
@@ -45,6 +69,95 @@ def name(d): return re.sub(r"[-_.]+", "-", d.metadata["Name"].lower())
 print(json.dumps({name(d):d.version for d in importlib.metadata.distributions()
 if name(d) != 'pip'},sort_keys=True))
 """
+
+# The new interpreter imports only its signed binary closure. Manifest admission
+# is repeated there so the host reader cannot stand in for a missing runtime ABI.
+_NATIVE_READER = """import importlib.metadata,json
+from pathlib import Path
+import _skulk_capability_kernel as kernel
+source=Path('native-manifest.json').read_bytes()
+record=kernel.ManagedContract.from_json('Manifest',source.decode())
+if record.canonical() != source: raise ValueError('noncanonical native manifest')
+print(json.dumps({'version':importlib.metadata.version('skulk-capability-kernel'),
+'manifest_digest':record.digest,
+'portable':kernel.portable_profile_digest(),
+'managed':kernel.managed_profile_digest(),
+'handshake':kernel.handshake_profile_digest(),
+'transport':kernel.transport_profile_digest()},sort_keys=True))
+"""
+
+
+_CALL_READER = """import importlib.metadata,json
+from pathlib import Path
+import _skulk_capability_kernel as kernel
+source=Path('native-manifest.json').read_bytes()
+record=kernel.ManagedContract.from_json('Manifest',source.decode())
+if record.canonical() != source: raise ValueError('noncanonical native manifest')
+health={'protocol':1,'contract_profile':'skulk.calls/1',
+'profile_digest':kernel.calls_profile_digest(),'kind':'health','payload_size':0,
+'nonce':'installed-qualification','ready':False,'surfaces':[]}
+metadata,body=kernel.decode_call_frame(kernel.encode_call_frame(json.dumps(health),b''))
+if json.loads(metadata) != health or body: raise ValueError('installed call codec refused')
+print(json.dumps({'version':importlib.metadata.version('skulk-capability-kernel'),
+'manifest_digest':record.digest,
+'portable':kernel.portable_profile_digest(),
+'managed':kernel.managed_profile_digest(),
+'handshake':kernel.handshake_profile_digest(),
+'transport':kernel.transport_profile_digest(),
+'composition':kernel.composition_profile_digest(),
+'calls':kernel.calls_profile_digest()},sort_keys=True))
+"""
+
+
+_INFERENCE_READER = """import importlib.metadata,json
+from pathlib import Path
+import _skulk_capability_kernel as kernel
+source=Path('native-manifest.json').read_bytes()
+record=kernel.ManagedV2Contract.from_json('Manifest',source.decode())
+if record.canonical() != source: raise ValueError('noncanonical inference manifest')
+version=importlib.metadata.version('skulk-capability-kernel')
+readers=__READERS__[version]
+health={'protocol':2,'contract_profile':'skulk.calls/2',
+'profile_digest':kernel.calls_v2_profile_digest(),'kind':'health','payload_size':0,
+'nonce':'installed-inference','ready':False,'surfaces':[]}
+metadata,body=kernel.decode_call_v2_frame(kernel.encode_call_v2_frame(json.dumps(health),b''))
+if json.loads(metadata) != health or body: raise ValueError('installed inference codec refused')
+print(json.dumps({'version':version,
+'manifest_digest':record.digest,
+'portable':kernel.portable_v2_profile_digest(),
+'managed':kernel.managed_v2_profile_digest(),
+'handshake':kernel.handshake_v2_profile_digest(),
+'transport':kernel.transport_v2_profile_digest(),
+'composition':kernel.composition_v3_profile_digest(),
+'calls':kernel.calls_v2_profile_digest(),
+'all_profiles':{name:getattr(kernel,reader)() for name,reader in readers}},sort_keys=True))
+""".replace(
+    "__READERS__",
+    repr(
+        {
+            version: inference_profile_readers(version)
+            for version in INFERENCE_READER_VERSIONS
+        }
+    ),
+)
+
+
+def _check_native_manifest(generation: Path, runtime: VerifiedRuntime) -> None:
+    """Refuse changed retained native bytes before launching any generation code."""
+    if (native := runtime.native_manifest) is not None and read_private(
+        generation / "native-manifest.json", 262144
+    ) != native.canonical_json.encode():
+        raise ValueError("installed native manifest differs")
+
+
+def inference_reader_probe() -> str:
+    """Return the isolated installer program for the exact issued native reader.
+
+    The program runs inside the signed environment and reports its actual binary
+    and manifest identities. Generating it imports no application and grants no
+    execution authority; the installer compares its result with signed claims.
+    """
+    return _INFERENCE_READER
 
 
 def _without_shared_write(directory: Path) -> None:
@@ -56,7 +169,13 @@ def _without_shared_write(directory: Path) -> None:
     group-writable, and the installed-runtime seal refuses any member another
     user could change, so every install on such a host failed. Links are left
     alone: the seal accepts only venv's interpreter aliases and lib64.
+
+    Windows has no such permission to remove. Everything created under the
+    owner-only generation folder takes that folder's access, which names the
+    account and SYSTEM only, and the seal refuses a member that grants more.
     """
+    if sys.platform == "win32":
+        return
     # os.walk yields only descendants; the root is created under the caller's
     # umask too, and a terminal install on Ubuntu leaves it group-writable.
     paths = [directory]
@@ -89,12 +208,30 @@ class RuntimeOperation(BaseModel):
     state: Literal["staging", "staged", "recovery_required"] = Field(
         description="Durable progress; interrupted work is never replayed implicitly."
     )
-    error_code: Literal["installation_interrupted", "installation_failed"] | None = (
-        Field(
-            default=None,
-            description="Sanitized failure class; raw output stays host-local.",
-        )
+    error_code: (
+        Literal[
+            "installation_interrupted", "installation_failed", "runtime_path_too_long"
+        ]
+        | None
+    ) = Field(
+        default=None,
+        description="Sanitized failure class; raw output stays host-local.",
     )
+    path_excess: int | None = Field(
+        default=None,
+        ge=1,
+        le=32767,
+        description="With runtime_path_too_long only: how many characters too long the runtime's deepest path would be.",
+    )
+
+    @model_validator(mode="after")
+    def excess_names_one_failure(self) -> Self:
+        """The count belongs to the path refusal and to nothing else."""
+        if (self.error_code == "runtime_path_too_long") != (
+            self.path_excess is not None
+        ):
+            raise ValueError("runtime operation path excess differs")
+        return self
 
 
 async def finish_runtime_work[Value](task: asyncio.Task[Value]) -> Value:
@@ -115,36 +252,28 @@ async def _execute(
     arguments: tuple[str, ...], directory: Path, lock: RuntimeLock, timeout: float
 ) -> bytes:
     async def owned() -> bytes:
-        process = await asyncio.create_subprocess_exec(
-            *arguments,
-            cwd=directory,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True,
-            pass_fds=(lock.descriptor,),
-            env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
-        )
+        child = await start_owned(arguments, cwd=directory, lock=lock)
         output = bytearray()
         try:
-            assert process.stdout is not None
             async with asyncio.timeout(timeout):
-                while block := await process.stdout.read(16384):
+                while block := await child.stdout.read(16384):
                     output.extend(block)
                     if len(output) > 262144:
                         raise ValueError("runtime installer output exceeds bound")
-                await process.wait()
-            if process.returncode != 0:
+                await child.wait()
+            if child.returncode != 0:
                 raise ValueError("runtime installer failed")
             return bytes(output)
         except (OSError, ValueError, TimeoutError):
             write_private(directory / "installer-evidence.log", bytes(output[:262144]))
             raise
         finally:
-            if process.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
-            await finish_runtime_work(asyncio.create_task(process.wait()))
+            try:
+                if child.returncode is None:
+                    child.kill()
+                await finish_runtime_work(asyncio.create_task(child.wait()))
+            finally:
+                await finish_runtime_work(asyncio.create_task(child.close()))
 
     return await finish_runtime_work(asyncio.create_task(owned()))
 
@@ -161,26 +290,17 @@ class RuntimeInstaller:
 
     def __init__(self, root: Path) -> None:
         """Select stable nonroot service storage and initialize a protected journal."""
-        if os.geteuid() == 0:
+        if has_root_authority():
             raise ValueError("runtime installer must run without root authority")
         private_directory(root)
         self.root = root.resolve()
         self.installer = self.root / "installer"
         private_directory(self.installer)
         self.database = self.installer / "operations.sqlite3"
-        descriptor = os.open(
-            self.database, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600
-        )
         try:
-            info = os.fstat(descriptor)
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.getuid()
-                or info.st_mode & 0o077
-            ):
-                raise ValueError("runtime journal must be owner-only")
-        finally:
-            os.close(descriptor)
+            os.close(open_private(self.database, os.O_RDWR | os.O_CREAT))
+        except ValueError:
+            raise ValueError("runtime journal must be owner-only") from None
         with self._connect() as connection:
             connection.executescript(
                 "CREATE TABLE IF NOT EXISTS operations "
@@ -306,12 +426,13 @@ class RuntimeInstaller:
         digest = _RUNTIME_DIGEST.validate_python(runtime_digest, strict=True)
         lock = await self._ownership_lock(wait_for_ownership)
         try:
-            generation = self.root / "generations" / digest
+            generation = generation_directory(self.root, digest)
 
             async def inspect() -> tuple[VerifiedRuntime, QualifiedHost]:
                 if not generation.is_dir():
                     raise FileNotFoundError("staged generation is unavailable")
                 private_directory(self.root / "generations")
+                check_generation(generation, digest)
                 private_directory(generation)
                 host = await asyncio.to_thread(measure_host)
                 runtime = self._verify(
@@ -322,6 +443,7 @@ class RuntimeInstaller:
                 )
                 if runtime.digest != digest:
                     raise ValueError("staged runtime identity differs")
+                _check_native_manifest(generation, runtime)
                 await asyncio.to_thread(
                     verified_artifacts, runtime, generation / "artifacts"
                 )
@@ -355,6 +477,42 @@ class RuntimeInstaller:
             return self._verify(metadata, host)
         finally:
             lock.close()
+
+    def check_path_room(
+        self, runtime: VerifiedRuntime, supplied: Mapping[str, bytes] | None = None
+    ) -> None:
+        """Refuse a runtime whose files this machine's path limit could not hold.
+
+        Called before anything is downloaded or written, so a refusal leaves
+        no partial generation behind. Only a Windows machine without long
+        paths has such a limit; everywhere else this returns at once.
+
+        Args:
+            runtime: The verified runtime that would be installed.
+            supplied: Its artifacts by name, when they are at hand. With them
+                every file of every wheel is counted; without them, everything
+                that is known before a download.
+
+        Raises:
+            RuntimePathTooLongError: The deepest path would be too long. It
+                carries by how many characters.
+        """
+        if supplied is None:
+            names: tuple[str, ...] = (
+                "bundle.pyz",
+                *(wheel.filename for wheel in runtime.claims.wheels),
+            )
+            wheels: tuple[bytes, ...] = ()
+        else:
+            names = tuple(supplied)
+            wheels = tuple(
+                content for name, content in supplied.items() if name.endswith(".whl")
+            )
+        excess = runtime_path_excess(
+            generation_directory(self.root, runtime.digest), names, wheels
+        )
+        if excess:
+            raise RuntimePathTooLongError(excess)
 
     async def _ownership_lock(self, wait_for_ownership: bool) -> RuntimeLock:
         # Supervisor verification briefly shares this lock. Wait only before
@@ -425,7 +583,10 @@ class RuntimeInstaller:
             self._save(operation)
             record_started = True
             private_directory(self.root / "generations")
-            generation = self.root / "generations" / runtime.digest
+            generation = generation_directory(self.root, runtime.digest)
+            # Before recovery moves an incomplete generation aside, and before
+            # anything is written: a folder another runtime holds is refused.
+            check_generation(generation, runtime.digest)
             if generation.exists() and not (generation / "staged.json").exists():
                 if recover:
                     self._retain_incomplete(generation, prior or operation)
@@ -452,6 +613,7 @@ class RuntimeInstaller:
                         != runtime.metadata
                     ):
                         raise ValueError("runtime completion record differs")
+                    _check_native_manifest(generation, runtime)
                     await asyncio.to_thread(
                         verified_artifacts, runtime, generation / "artifacts"
                     )
@@ -462,12 +624,20 @@ class RuntimeInstaller:
                     supplied = await asyncio.to_thread(
                         verified_artifacts, runtime, artifacts
                     )
+                    # With the wheels at hand every file is counted, before
+                    # the generation folder exists.
+                    await asyncio.to_thread(self.check_path_room, runtime, supplied)
                     private_directory(self.root / "generations")
-                    private_directory(generation)
+                    claim_generation(generation, runtime.digest)
                     artifact_directory = generation / "artifacts"
                     private_directory(artifact_directory)
                     for name, content in supplied.items():
                         write_private(artifact_directory / name, content)
+                    if (native := runtime.native_manifest) is not None:
+                        write_private(
+                            generation / "native-manifest.json",
+                            native.canonical_json.encode(),
+                        )
                     write_private(
                         generation / "requirements.txt",
                         "".join(
@@ -476,19 +646,12 @@ class RuntimeInstaller:
                         ).encode(),
                     )
                     await _execute(
-                        (
-                            str(Path(sys.executable).resolve()),
-                            "-I",
-                            "-m",
-                            "venv",
-                            "--symlinks",
-                            str(generation / "runtime"),
-                        ),
+                        environment_command(generation / "runtime"),
                         generation,
                         lock,
                         120,
                     )
-                    python = str(generation / "runtime" / "bin" / "python")
+                    python = str(runtime_interpreter(generation / "runtime"))
                     await _execute(
                         (
                             python,
@@ -515,7 +678,7 @@ class RuntimeInstaller:
                     await asyncio.to_thread(
                         _without_shared_write, generation / "runtime"
                     )
-                python = str(generation / "runtime" / "bin" / "python")
+                python = str(runtime_interpreter(generation / "runtime"))
                 await _execute(
                     (python, "-I", "-B", "-m", "pip", "--isolated", "check"),
                     generation,
@@ -527,6 +690,51 @@ class RuntimeInstaller:
                 )
                 if json.loads(inventory) != runtime.inventory:
                     raise ValueError("installed runtime inventory differs")
+                if (native := runtime.native_manifest) is not None:
+                    reader = (
+                        inference_reader_probe()
+                        if runtime.claims.protocol == 5
+                        else _CALL_READER
+                        if runtime.claims.protocol == 4
+                        else _NATIVE_READER
+                    )
+                    observed = await _execute(
+                        (python, "-I", "-B", "-c", reader), generation, lock, 30
+                    )
+                    payload = TypeAdapter(dict[str, JsonValue]).validate_json(
+                        runtime.payload
+                    )
+                    profiles = TypeAdapter(dict[str, JsonValue]).validate_python(
+                        payload["kernel"], strict=True
+                    )
+                    expected = {
+                        name: value
+                        for name, value in profiles.items()
+                        if name != "source_commit"
+                    }
+                    expected["manifest_digest"] = native.digest
+                    if runtime.claims.protocol == 5:
+                        entries = TypeAdapter(
+                            list[dict[str, JsonValue]]
+                        ).validate_python(
+                            inference_cohort(
+                                TypeAdapter(str).validate_python(
+                                    profiles["version"], strict=True
+                                )
+                            )["profiles"],
+                            strict=True,
+                        )
+                        expected["all_profiles"] = {
+                            TypeAdapter(str).validate_python(
+                                entry["profile"], strict=True
+                            ): entry["profile_digest"]
+                            for entry in entries
+                        }
+                    if (
+                        TypeAdapter(dict[str, JsonValue]).validate_json(observed)
+                        != expected
+                    ):
+                        raise ValueError("installed native reader identity differs")
                 self._verify(metadata, await asyncio.to_thread(measure_host))
                 if not (generation / "staged.json").exists():
                     await asyncio.to_thread(seal_runtime, generation, runtime.digest)
@@ -546,11 +754,20 @@ class RuntimeInstaller:
                     and self.operation(operation.operation_id).state == "staged"
                 )
             ):
+                # A path that is too long is named, with its count, so that
+                # every surface can say what to change. Anything else stays
+                # the general failure.
+                excess = (
+                    error.excess if isinstance(error, RuntimePathTooLongError) else None
+                )
                 self._save(
                     operation.model_copy(
                         update={
                             "state": "recovery_required",
-                            "error_code": "installation_failed",
+                            "error_code": "installation_failed"
+                            if excess is None
+                            else "runtime_path_too_long",
+                            "path_excess": excess,
                         }
                     )
                 )
@@ -585,8 +802,4 @@ class RuntimeInstaller:
         write_private(history / "operation.json", operation.model_dump_json().encode())
         os.rename(generation, history / "generation")
         for directory in (generation.parent, history):
-            descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
+            sync_directory(directory)
