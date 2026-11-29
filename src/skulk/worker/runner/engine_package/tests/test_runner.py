@@ -13,8 +13,10 @@ import signal
 import threading
 import time
 from collections.abc import Callable
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import cast
+from urllib.parse import urlsplit
 
 import httpx
 import psutil
@@ -74,12 +76,13 @@ MODEL = ModelId("org/model")
 INSTANCE = InstanceId("instance-a")
 
 ENGINE_ADAPTER = rb"""
-import json, os, struct, sys, threading, time
+import json, os, socket, struct, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 digest = os.environ["SKULK_ENGINE_BUILD_DIGEST"]
 config = {"mode": "normal", "record": None}
 cancelled = threading.Event()
+work_active = threading.Event()
 record_lock = threading.Lock()
 
 
@@ -133,7 +136,39 @@ class Engine(BaseHTTPRequestHandler):
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
                 return
-            if config["mode"] == "slow":
+            if config["mode"] == "partial-eof-active" and body["messages"][-1]["content"] != "patient":
+                work_active.set()
+                self.wfile.write(piece({"content": "partial"}))
+                self.wfile.flush()
+                record({"work_active": True})
+                self.connection.shutdown(socket.SHUT_WR)
+                deadline = time.monotonic() + 20
+                while not cancelled.is_set() and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                work_active.clear()
+                record({"work_released": True})
+                return
+            if config["mode"] in ("empty-eof", "partial-eof", "finish-without-done", "done-without-finish"):
+                if config["mode"] != "empty-eof":
+                    self.wfile.write(piece({"content": "partial"}))
+                if config["mode"] == "finish-without-done":
+                    self.wfile.write(piece({}, "stop"))
+                if config["mode"] == "done-without-finish":
+                    self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+            if config["mode"] in ("silent", "silent-keeps-open", "silent-before-id", "cancel-unconfirmed", "cancel-wrong-id") and body["messages"][-1]["content"] != "patient":
+                if config["mode"] != "silent-before-id":
+                    self.wfile.write(piece({"content": "tick "}))
+                self.wfile.flush()
+                record({"silent": True})
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline:
+                    if cancelled.is_set() and config["mode"] != "silent-keeps-open":
+                        break
+                    time.sleep(0.02)
+                return
+            if config["mode"] == "slow" and body["messages"][-1]["content"] != "patient":
                 deadline = time.monotonic() + 20
                 while not cancelled.is_set() and time.monotonic() < deadline:
                     self.wfile.write(piece({"content": "tick "}))
@@ -195,7 +230,11 @@ while True:
     elif kind == "cancel":
         record({"cancel": request["request_id"]})
         cancelled.set()
-        send({**base, "request_id": request["request_id"], "acknowledged": True})
+        deadline = time.monotonic() + 2
+        while work_active.is_set() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        send({**base, "request_id": "wrong-id" if config["mode"] == "cancel-wrong-id" else request["request_id"],
+              "acknowledged": config["mode"] != "cancel-unconfirmed" and not work_active.is_set()})
     elif kind == "unload":
         record({"unload": request["instance_id"]})
         send({**base, "released": True})
@@ -498,11 +537,12 @@ def test_settings_the_engine_changed_fail_the_load(
     assert [next(iter(entry)) for entry in harness.record()][-2:] == ["unload", "stop"]
 
 
+@pytest.mark.parametrize("mode", ["slow", "silent", "silent-keeps-open"])
 def test_cancel_reaches_the_engine_through_the_adapter(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     """A cancelled stream is cancelled at the engine by its own request id."""
-    harness = _Harness(tmp_path, monkeypatch, "slow")
+    harness = _Harness(tmp_path, monkeypatch, mode)
     harness.load()
     task = _generation()
     try:
@@ -577,7 +617,11 @@ def test_a_request_cancelled_while_it_waits_never_reaches_the_engine(
     """
     harness = _Harness(tmp_path, monkeypatch, "slow")
     harness.load()
-    running, abandoned, patient = _named("running"), _named("abandoned"), _named("patient")
+    running, abandoned, patient = (
+        _named("running"),
+        _named("abandoned"),
+        _named("patient"),
+    )
     loop = threading.Thread(target=harness.runner.run_dispatch_loop)
     loop.start()
     try:
@@ -586,16 +630,18 @@ def test_a_request_cancelled_while_it_waits_never_reaches_the_engine(
         harness._task_sender.send(abandoned)
         harness._task_sender.send(patient)
         assert _until(
-            lambda: _acknowledged(harness, abandoned) and _acknowledged(harness, patient)
+            lambda: _acknowledged(harness, abandoned)
+            and _acknowledged(harness, patient)
         ), "a waiting request was not acknowledged while another was being answered"
 
         harness.cancel_sender.send(abandoned.task_id)
-        assert _until(
-            lambda: _has_status(harness, abandoned, TaskStatus.Cancelled)
-        ), "the cancel did not reach the waiting request"
+        assert _until(lambda: _has_status(harness, abandoned, TaskStatus.Cancelled)), (
+            "the cancel did not reach the waiting request"
+        )
         assert _prompts_at_the_engine(harness) == ["running"]
 
         harness.cancel_sender.send(running.task_id)
+        assert _until(lambda: _has_status(harness, patient, TaskStatus.Complete))
         assert _until(lambda: "patient" in _prompts_at_the_engine(harness))
     finally:
         harness._task_sender.close()
@@ -623,7 +669,9 @@ def test_a_request_past_the_waiting_limit_fails_at_once_with_its_own_message(
         harness._task_sender.send(waiting)
         harness._task_sender.send(excess)
         assert _until(lambda: _has_status(harness, excess, TaskStatus.Failed))
-        refusals = [chunk for chunk in harness.chunks() if isinstance(chunk, ErrorChunk)]
+        refusals = [
+            chunk for chunk in harness.chunks() if isinstance(chunk, ErrorChunk)
+        ]
         assert [chunk.error_message for chunk in refusals] == [
             request_module.WAITING_LIMIT_MESSAGE
         ]
@@ -653,7 +701,10 @@ def test_a_request_past_the_waiting_limit_fails_at_once_with_its_own_message(
             },
             True,
         ),
-        ({"message": "bad field", "type": "invalid_request_error", "code": None}, False),
+        (
+            {"message": "bad field", "type": "invalid_request_error", "code": None},
+            False,
+        ),
     ],
 )
 def test_a_context_overflow_is_read_from_the_code_or_the_type(
@@ -867,3 +918,182 @@ def test_a_placement_stamped_with_a_removed_generation_is_not_moved(
 
     assert str(failed.value).startswith(f"{ENGINE_UNAVAILABLE_FAILURE_MARKER}: ")
     assert not _retried_on_failure(RunnerFailed(error_message=str(failed.value)))
+
+
+@pytest.mark.parametrize(
+    "mode", ["empty-eof", "partial-eof", "finish-without-done", "done-without-finish"]
+)
+def test_premature_stream_eof_is_a_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Only the pinned finish and DONE sequence can complete generation."""
+    harness = _Harness(tmp_path, monkeypatch, mode)
+    harness.load()
+    task = _generation()
+    failures: list[RuntimeError] = []
+
+    def dispatch() -> None:
+        try:
+            harness.runner.main()
+        except RuntimeError as error:
+            failures.append(error)
+
+    loop = threading.Thread(target=dispatch)
+    try:
+        loop.start()
+        harness._task_sender.send(task)
+        assert _until(
+            lambda: _has_status(harness, task, TaskStatus.Failed)
+            or _has_status(harness, task, TaskStatus.Complete)
+            or _has_status(harness, task, TaskStatus.Cancelled)
+        )
+        if mode == "empty-eof":
+            # Retiring an unaddressable adapter may trigger the dispatcher's
+            # normal shutdown cancellation before the generation callback.
+            assert _has_status(harness, task, TaskStatus.Failed) or _has_status(
+                harness, task, TaskStatus.Cancelled
+            )
+            assert harness.runner._session is not None
+            assert not harness.runner._session.alive
+        else:
+            assert _has_status(harness, task, TaskStatus.Failed)
+        assert not _has_status(harness, task, TaskStatus.Complete)
+        chunks = harness.chunks()
+        assert any(isinstance(chunk, ErrorChunk) for chunk in chunks)
+        assert not any(
+            isinstance(chunk, TokenChunk) and chunk.finish_reason is not None
+            for chunk in chunks
+        )
+        assert (
+            "incomplete"
+            in str(
+                next(
+                    chunk.error_message
+                    for chunk in chunks
+                    if isinstance(chunk, ErrorChunk)
+                )
+            ).lower()
+        )
+    finally:
+        harness._task_sender.close()
+        loop.join(timeout=10)
+        harness.close()
+    assert not loop.is_alive()
+    assert not failures or mode == "empty-eof"
+    assert all("health check" in str(error) for error in failures)
+
+
+def test_silent_cancel_releases_the_slot_for_a_waiting_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Control acknowledgement frees the permit even when HTTP stays silent."""
+    harness = _Harness(tmp_path, monkeypatch, "silent-keeps-open")
+    harness.load()
+    running, patient = _named("running"), _named("patient")
+    loop = threading.Thread(target=harness.runner.main)
+    try:
+        loop.start()
+        harness._task_sender.send(running)
+        assert _until(lambda: {"silent": True} in harness.record())
+        harness._task_sender.send(patient)
+        assert _until(lambda: _acknowledged(harness, patient))
+        harness.cancel_sender.send(running.task_id)
+        assert _until(lambda: _has_status(harness, running, TaskStatus.Cancelled))
+        assert _until(lambda: _has_status(harness, patient, TaskStatus.Complete))
+        assert _prompts_at_the_engine(harness) == ["running", "patient"]
+        assert {"cancel": "chat-1"} in harness.record()
+    finally:
+        harness._task_sender.close()
+        loop.join(timeout=10)
+        harness.close()
+    assert not loop.is_alive()
+
+
+@pytest.mark.parametrize(
+    "mode", ["silent-before-id", "cancel-unconfirmed", "cancel-wrong-id"]
+)
+def test_unconfirmed_cancellation_retires_the_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """A request without a control id cannot leave untracked engine work."""
+    harness = _Harness(tmp_path, monkeypatch, mode)
+    harness.load()
+    old_url = harness.runner.base_url
+    assert old_url is not None
+    old_port = urlsplit(old_url).port
+    assert old_port is not None
+    task = _generation()
+    worker = threading.Thread(target=harness.runner._generate, args=(task,))
+    try:
+        worker.start()
+        assert _until(lambda: {"silent": True} in harness.record())
+        harness.cancel_sender.send(task.task_id)
+        worker.join(timeout=10)
+        assert not worker.is_alive()
+        session = harness.runner._session
+        assert session is not None and not session.alive
+        with pytest.raises(RuntimeError, match="health check"):
+            harness.runner._ensure_server_alive()
+        assert {"stop": True} in harness.record()
+        received: list[bytes] = []
+
+        class ReboundEndpoint(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                """Record any request sent after endpoint ownership was lost."""
+                received.append(
+                    self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                )
+                self.send_response(503)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        # A queued generation can reach the pool before the next health poll.
+        # Reusing the former address must never disclose its prompt to a new
+        # listener that has taken the retired adapter's ephemeral port.
+        trap = ThreadingHTTPServer(("127.0.0.1", old_port), ReboundEndpoint)
+        listener = threading.Thread(target=trap.serve_forever)
+        try:
+            listener.start()
+            harness.runner._generate(_named("patient"))
+            assert received == []
+        finally:
+            trap.shutdown()
+            trap.server_close()
+            listener.join(timeout=5)
+        assert not listener.is_alive()
+        assert not any(
+            isinstance(chunk, TokenChunk) and chunk.finish_reason is not None
+            for chunk in harness.chunks()
+        )
+    finally:
+        harness.close()
+
+
+def test_incomplete_http_response_settles_engine_work_before_reusing_the_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A clean HTTP EOF need not mean the engine has stopped computing."""
+    harness = _Harness(tmp_path, monkeypatch, "partial-eof-active")
+    harness.load()
+    running, patient = _named("running"), _named("patient")
+    loop = threading.Thread(target=harness.runner.main)
+    try:
+        loop.start()
+        harness._task_sender.send(running)
+        assert _until(lambda: _has_status(harness, running, TaskStatus.Failed))
+        assert {"work_released": True} in harness.record()
+        assert {"cancel": "chat-1"} in harness.record()
+        harness._task_sender.send(patient)
+        assert _until(lambda: _has_status(harness, patient, TaskStatus.Complete))
+        record = harness.record()
+        release = record.index({"work_released": True})
+        request_indexes = [
+            index for index, entry in enumerate(record) if "request" in entry
+        ]
+        assert _prompts_at_the_engine(harness) == ["running", "patient"]
+        assert len(request_indexes) == 2 and release < request_indexes[1]
+    finally:
+        harness._task_sender.close()
+        loop.join(timeout=10)
+        harness.close()
+    assert not loop.is_alive()

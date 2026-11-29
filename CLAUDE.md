@@ -1237,6 +1237,18 @@ loaded for one stream, so the runner uses the queueing dispatch loop
 (`queue_admitted=True`, at most 256 waiting): never the queue-less form at one
 slot, which stops reading after the first waiting request and holds the
 worker's planning loop, so a cancel for a waiting request arrives too late.
+Each active generation owns asynchronous HTTP I/O and a cancellation observer:
+control cancellation does not wait for another SSE line. The observer drains
+its control thread before releasing the permit. Without a response ID or a
+matching acknowledged cancellation it retires the owned adapter; health then
+fails and replaces the runner. No generation read timeout is added. Both a
+finish event and `[DONE]` are required for success; premature EOF is an error.
+HTTP transport failures and incomplete streams settle engine work before permit
+reuse; declared refusals remain terminal outcomes. Settlement is shielded,
+attempted once, and its control thread drains. Generation errors also mark the
+task failed, preserving ordinary cancellation/runner-retirement precedence.
+Retirement withdraws `base_url` before releasing the generation permit, so
+queued work cannot contact a different listener that reuses the old port.
 
 A package is eligible for a model when the card names it in
 `placement.compatible_backends` or the registry's signed engine-support list

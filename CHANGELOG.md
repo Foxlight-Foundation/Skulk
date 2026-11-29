@@ -48,6 +48,11 @@ This project records release notes here and mirrors public-facing notes in
 
 ### Add-on engines
 
+- Cancel silent engine-package streams through the independent control path;
+  retire an adapter that cannot confirm cancellation before reusing its slot.
+  Settle remaining work after an interrupted HTTP stream, and report incomplete
+  responses as failures instead of successful answers.
+
 - A machine can now run a model on an engine that is not part of Skulk. An add-on engine is
   published separately, signed by its publisher, and installed by the machine itself the first
   time a model placed there needs it. The launch preview says when an engine will be installed

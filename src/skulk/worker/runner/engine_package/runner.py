@@ -17,6 +17,11 @@ The data endpoint speaks one pinned chat dialect, version 1:
 * Response: OpenAI server-sent events. Each event carries the response ``id``;
   a delta carries ``content`` and may carry ``reasoning_content``; the final
   event before ``[DONE]`` carries ``usage`` with an empty ``choices`` list.
+* Successful completion requires both a finish event and ``[DONE]``. EOF
+  without either is an incomplete response, not an implicit successful stop.
+* Cancellation is observed independently of incoming output. Before a response
+  id exists, or when cancellation cannot be confirmed, the owned adapter is
+  retired before the generation permit can be reused.
 * A refusal is an HTTP error whose JSON body is ``{"error": {"message",
   "type", "code"}}``. A 400 whose ``code`` or ``type`` is
   ``context_length_exceeded`` is a context overflow. OpenAI puts that name in
@@ -46,7 +51,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Final, Literal, cast
 
+import anyio
 import httpx
+from anyio.to_thread import run_sync as run_in_worker_thread
 
 from skulk.api.types import GenerationStats
 from skulk.engines.adapter import (
@@ -117,6 +124,7 @@ _HEALTH_DEADLINE_SECONDS: Final = 10.0
 _CANCEL_DEADLINE_SECONDS: Final = 10.0
 _UNLOAD_DEADLINE_SECONDS: Final = 20.0
 _MAX_RESPONSE_ID_CHARS: Final = 128
+_CANCELLATION_POLL_SECONDS: Final = 0.05
 
 
 def chat_request_body(
@@ -459,9 +467,7 @@ class Runner(ServedConcurrentDispatch):
                     "n_ctx": settings.context_tokens,
                 },
             ):
-                launch = plan_adapter_launch(
-                    installed, state_directory=state_directory
-                )
+                launch = plan_adapter_launch(installed, state_directory=state_directory)
                 session = self._stack.enter_context(adapter_session(launch))
                 self._session = session
                 try:
@@ -534,7 +540,10 @@ class Runner(ServedConcurrentDispatch):
                 )
         stack, self._stack = self._stack, contextlib.ExitStack()
         try:
-            stack.close()
+            # Cancellation may retire an unaddressable adapter from a generation
+            # thread. Closing and normal lifecycle exchanges share one fence.
+            with self._control_lock:
+                stack.close()
         except Exception as error:  # noqa: BLE001 - reported; teardown continues
             # An unconfirmed process-group drain keeps its leader unreaped and
             # is the one teardown failure an operator must see.
@@ -578,6 +587,9 @@ class Runner(ServedConcurrentDispatch):
                 task_id=task.task_id,
                 command_id=str(command_id),
             )
+            # A protocol/HTTP error is also a failed task, not merely an error
+            # frame followed by the dispatcher's default successful status.
+            self._mark_generation_failed(task.task_id)
             logger.opt(exception=error).warning("engine package generation failed")
             self.event_sender.send(
                 ChunkGenerated(
@@ -596,6 +608,11 @@ class Runner(ServedConcurrentDispatch):
             )
 
     def _stream(self, task: TextGeneration, body: dict[str, Any]) -> None:
+        """Run cancellable HTTP I/O on this generation's worker thread."""
+        anyio.run(self._stream_async, task, body)
+
+    async def _stream_async(self, task: TextGeneration, body: dict[str, Any]) -> None:
+        """Observe cancellation independently of output and own its cleanup."""
         base_url = self.base_url
         if base_url is None:
             raise RuntimeError("the engine package is not loaded")
@@ -606,51 +623,118 @@ class Runner(ServedConcurrentDispatch):
         last_usage: dict[str, Any] | None = None
         finish_reason: Literal["stop", "length", "content_filter"] | None = None
         engine_request: str | None = None
-        # The dialect has no tools, so a model writing a call anyway would
-        # leak its markers as content.
+        completed = False
+        declared_failure = False
+        settlement_attempted = False
+        stream_error: Exception | None = None
         scrub = StreamingScaffoldingScrub()
-        # No read timeout: generation can pause between tokens under load.
+        # A queued or prefilling request can stay silent indefinitely. Only an
+        # actual cancellation interrupts it; this is not a generation timeout.
         timeout = httpx.Timeout(connect=15.0, read=None, write=30.0, pool=None)
-        with (
-            httpx.Client(timeout=timeout) as client,
-            client.stream(
-                "POST", f"{base_url}/v1/chat/completions", json=body
-            ) as response,
-        ):
-            raise_for_engine_status(response)
-            for line in response.iter_lines():
-                if engine_request is None:
-                    engine_request = response_id(line)
-                if self._is_cancelled(task.task_id):
-                    logger.info(f"engine package generation cancelled: {task.task_id}")
-                    # Cancel is a control message: the engine stops the
-                    # request and releases its slot before the stream closes.
-                    self._cancel_at_engine(engine_request)
-                    break
-                raise_for_stream_error(line)
-                delta = parse_openai_sse_line(line)
-                if delta is None:
-                    continue
-                if delta.done:
-                    break
-                if delta.usage is not None:
-                    last_usage = delta.usage
-                if delta.reasoning or delta.content:
-                    clock.mark_piece()
-                if delta.reasoning:
-                    self._send_token(
-                        command_id, model_id, delta.reasoning, is_thinking=True
-                    )
-                if delta.content:
-                    emitted = scrub.feed(delta.content)
-                    if emitted:
-                        self._send_token(command_id, model_id, emitted)
-                if delta.finish is not None:
-                    # Usage arrives after the finish event; the terminal chunk
-                    # waits for it so its stats are complete.
-                    finish_reason = delta.finish
+
+        async def settle_engine_request() -> None:
+            """Settle once, including uncertain outcomes; never replay control calls."""
+            nonlocal settlement_attempted
+            if not settlement_attempted:
+                # Once recorded, settlement must actually start and drain even
+                # when normal stream shutdown cancels the observer concurrently.
+                with anyio.CancelScope(shield=True):
+                    settlement_attempted = True
+                    await run_in_worker_thread(self._cancel_at_engine, engine_request)
+
+        with anyio.CancelScope() as stream_scope:
+
+            async def observe_cancellation() -> None:
+                """Fence control cancellation before interrupting the HTTP read."""
+                nonlocal stream_error
+                try:
+                    while not self._is_cancelled(task.task_id):
+                        await anyio.sleep(_CANCELLATION_POLL_SECONDS)
+                    # A synchronous control exchange must not block the event
+                    # loop, and its owned thread must finish before slot reuse.
+                    await settle_engine_request()
+                except Exception as error:  # noqa: BLE001 - report failed cleanup
+                    if stream_error is None:
+                        stream_error = error
+                finally:
+                    # Async transport cancellation closes even a silent HTTP
+                    # read after the engine has acknowledged or been retired.
+                    stream_scope.cancel()
+
+            async with anyio.create_task_group() as monitors:
+                monitors.start_soon(observe_cancellation)
+                try:
+                    async with (
+                        httpx.AsyncClient(timeout=timeout) as client,
+                        client.stream(
+                            "POST", f"{base_url}/v1/chat/completions", json=body
+                        ) as response,
+                    ):
+                        if not response.is_success:
+                            declared_failure = True
+                            await response.aread()
+                        raise_for_engine_status(response)
+                        async for line in response.aiter_lines():
+                            if engine_request is None:
+                                engine_request = response_id(line)
+                            if self._is_cancelled(task.task_id):
+                                # Let the monitor send the one control exchange;
+                                # never publish more output for this caller.
+                                await anyio.sleep(0)
+                                continue
+                            try:
+                                raise_for_stream_error(line)
+                            except RuntimeError:
+                                # A declared refusal is already a terminal
+                                # protocol outcome, unlike transport loss.
+                                declared_failure = True
+                                raise
+                            delta = parse_openai_sse_line(line)
+                            if delta is None:
+                                continue
+                            if delta.done:
+                                completed = True
+                                break
+                            if delta.usage is not None:
+                                last_usage = delta.usage
+                            if delta.reasoning or delta.content:
+                                clock.mark_piece()
+                            if delta.reasoning:
+                                self._send_token(
+                                    command_id,
+                                    model_id,
+                                    delta.reasoning,
+                                    is_thinking=True,
+                                )
+                            if delta.content:
+                                emitted = scrub.feed(delta.content)
+                                if emitted:
+                                    self._send_token(command_id, model_id, emitted)
+                            if delta.finish is not None:
+                                finish_reason = delta.finish
+                except Exception as error:  # noqa: BLE001 - preserve the engine cause
+                    # Retain the original refusal/overflow instead of wrapping
+                    # it in a task-group ExceptionGroup and losing API meaning.
+                    if stream_error is None:
+                        stream_error = error
+                finally:
+                    monitors.cancel_scope.cancel()
+        if stream_error is not None:
+            if not declared_failure and not completed:
+                await settle_engine_request()
+            raise stream_error
         if self._is_cancelled(task.task_id):
+            if not completed:
+                await settle_engine_request()
             return
+        if not completed or finish_reason is None:
+            # HTTP EOF does not confirm the engine stopped its work. Keep the
+            # permit until control cancellation or owned retirement settles it.
+            if not completed:
+                await settle_engine_request()
+            raise RuntimeError(
+                "the engine closed an incomplete response before its finish and [DONE] events"
+            )
         tail = scrub.flush()
         if tail:
             self._send_token(command_id, model_id, tail)
@@ -658,7 +742,7 @@ class Runner(ServedConcurrentDispatch):
             command_id,
             model_id,
             "",
-            finish_reason=finish_reason or "stop",
+            finish_reason=finish_reason,
             stats=self._final_stats(clock, last_usage, admission_in_flight),
         )
 
@@ -695,21 +779,40 @@ class Runner(ServedConcurrentDispatch):
         return self.stamp_runner_stats(base, admission_in_flight)
 
     def _cancel_at_engine(self, engine_request: str | None) -> None:
-        """Ask the adapter to cancel one request at the engine, if it has started."""
+        """Cancel the exact request or retire an instance that cannot confirm it.
+
+        Before a response id exists there is no addressable control request.
+        Stopping that owned adapter prevents work surviving the freed permit;
+        its failed health check then asks the supervisor to replace the runner.
+        """
         session = self._session
-        if engine_request is None or session is None:
+        if session is None:
             return
-        # A refusal means the engine no longer knows the request; a failed
-        # channel is found by the next health check.
-        with (
-            contextlib.suppress(AdapterFailedError, AdapterRefusedError),
-            self._control_lock,
-        ):
-            session.cancel(
-                instance_id=self._instance_key,
-                request_id=engine_request,
-                deadline_seconds=_CANCEL_DEADLINE_SECONDS,
-            )
+        with self._control_lock:
+            if engine_request is not None:
+                try:
+                    cancelled = session.cancel(
+                        instance_id=self._instance_key,
+                        request_id=engine_request,
+                        deadline_seconds=_CANCEL_DEADLINE_SECONDS,
+                    )
+                except AdapterFailedError:
+                    # Failed exchanges retire the group; withdraw its endpoint
+                    # before queued work can reuse this generation's permit.
+                    self.base_url = None
+                    return
+                except AdapterRefusedError:
+                    pass
+                else:
+                    if (
+                        cancelled.acknowledged
+                        and cancelled.request_id == engine_request
+                    ):
+                        return
+            # An absent id, refusal or unconfirmed answer cannot leave the
+            # engine consuming resources while a later request reuses its slot.
+            self.base_url = None
+            session.close()
 
     def _send_token(
         self,

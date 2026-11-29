@@ -2293,6 +2293,20 @@ cancel, unload and stop. Unknown fields and unknown message types are refused.
 Tokens never travel that channel: a successful load returns a loopback port
 that serves one pinned chat dialect, and the runner proxies generation to it.
 Any failure of the channel ends the session and its whole process group.
+The generation worker owns asynchronous HTTP reads and an independent
+cancellation observer. Cancellation uses the serialized control channel, then
+interrupts a silent read without imposing a generation timeout. An absent
+response ID or unconfirmed cancellation retires the adapter before its permit
+can be reused; the normal failed health check then replaces the runner.
+Successful streaming requires both a finish event and `[DONE]`; early EOF is
+an incomplete response and also settles the engine request before permit
+reuse. Declared HTTP/stream refusals remain terminal protocol outcomes. The
+observer and control thread drain with the request; settlement is never replayed
+after an uncertain outcome. Incomplete generation cannot report successful task
+completion, while normal cancellation and runner replacement keep their usual
+terminal states. Retirement withdraws the loopback endpoint before queued
+work can reuse the permit, preventing requests to a listener that takes the
+former port.
 
 **When an engine refuses a model.** An engine's typed refusal of a load is not
 a crash, and loading again on the same build would repeat it. The worker

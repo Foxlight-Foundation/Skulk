@@ -197,6 +197,13 @@ engine:
 - Offline mode (`SKULK_OFFLINE=true` or `skulk --offline`) stops all
   downloads. Engines already on disk keep working.
 
+Cancelling a running request also works while the engine is silent. If the
+engine has not supplied a request ID, or cannot confirm cancellation, Skulk
+stops that engine instance before admitting more work and its supervisor
+replaces the runner. An interrupted response is reported as incomplete,
+and any remaining engine work is stopped before another request begins.
+Partial text is not reported as a successfully finished answer.
+
 ## Limits
 
 - An add-on engine runs text generation on one machine. It does not split a
