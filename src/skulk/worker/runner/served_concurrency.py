@@ -322,6 +322,12 @@ class ServedConcurrentDispatch:
                     last_liveness_check = time.monotonic()
                     if not self._remember_task_id(task.task_id):
                         logger.warning("repeat task - potential error")
+                        # The supervisor's submit waits for an acknowledgement
+                        # with no time limit, and the worker plans nothing else
+                        # while it waits. A repeat is dropped, but it is still
+                        # acknowledged: left unanswered, one repeated task
+                        # stopped a whole node's worker.
+                        self.acknowledge_task(task)
                         continue
                     match task:
                         case (
