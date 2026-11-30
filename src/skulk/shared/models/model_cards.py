@@ -111,11 +111,13 @@ _installed_card_mutation_versions: dict[ModelId, int] = {}
 _registry_advisories: tuple[RegistryAdvisory, ...] = ()
 _registry_engine_support: tuple[RegistryEngineSupportClaim, ...] = ()
 _registry_current_cards: dict[ModelId, "ModelCard"] = {}
-# The signed generation the cluster's model store holds for each alias, as the
-# node last read it. The store is the cluster's installed truth: once it holds
-# the current signed generation, a node's own cached copy of an older one is a
-# stale cache, not the generation to place. Kept across failed reads.
-_store_installed_identities: dict[ModelId, str] = {}
+# The card of the generation the cluster's model store holds for each alias,
+# as the node last read it. The store is the cluster's installed truth: every
+# node places an alias the store holds with the store's card, whether the node
+# has its own copy, a copy of another generation, or none. Without that, nodes
+# disagree about one model's card and the master, which compares the card in a
+# placement with its own, refuses the launch. Kept across failed reads.
+_store_installed_cards: dict[ModelId, "ModelCard"] = {}
 # Cards from the last verified catalog, loaded when the registry cannot be
 # read (offline, or unreachable past the freshness window). They are never
 # listed or placed from this map; they only let installed artifacts that
@@ -763,9 +765,6 @@ def _apply_installed_card_snapshot(
             continue
         if existing is not None and existing.is_custom:
             continue
-        if _superseded_at_store(model_id, record):
-            _card_cache[model_id] = _registry_current_cards[model_id]
-            continue
         if (
             existing is not None
             and existing.registry_card_id is not None
@@ -773,43 +772,107 @@ def _apply_installed_card_snapshot(
         ):
             continue
         _card_cache[model_id] = record.model_card
+    # Last, so the store's generation wins over this node's own copies and
+    # also covers every alias the node holds no copy of.
+    _apply_store_generations()
 
 
-def _superseded_at_store(model_id: ModelId, record: "InstalledCardRecord") -> bool:
-    """Whether the store already holds a newer signed generation than ``record``.
+def _store_generation_card(model_id: ModelId) -> "ModelCard | None":
+    """Return the card of the generation the cluster's store holds for an alias.
 
-    True only when the store's installed generation is the current signed card
-    and ``record`` is a different one: an update the store has committed. A
-    store that still holds the old generation, or a registry the node cannot
-    read, leaves the node's own installed generation active, as before.
+    When the store holds the current signed card, the registry's own copy of
+    that card is returned, as it is for a node's own installed copy: a signed
+    card's descriptive metadata can advance without a new identity. ``None``
+    when the store holds nothing for the alias, the node has not read the
+    store yet, or this build is too old for the card the store holds.
     """
-    held = _store_installed_identities.get(model_id)
+    held = _store_installed_cards.get(model_id)
+    if held is None or card_requires_newer_skulk(held) is not None:
+        return None
     current = _registry_current_cards.get(model_id)
-    return (
-        held is not None
-        and current is not None
-        and current.registry_card_id == held
-        and record.model_card.registry_card_id != held
-    )
+    if (
+        current is not None
+        and current.registry_card_id is not None
+        and current.registry_card_id == held.registry_card_id
+    ):
+        return current
+    return held
 
 
-def record_store_installed_identities(identities: Mapping[ModelId, str]) -> None:
-    """Remember which signed generation the cluster's model store holds per alias.
+def _apply_store_generations() -> None:
+    """Make the store's generation the active card of every alias it holds.
 
-    Called with every successful read of the store's registry. After an update
-    the store holds the new generation while nodes may still hold staged
-    copies of the old one; those copies must not keep the old card active on
-    any node, because placement would carry a card the store can no longer
-    serve. The change takes effect at the next catalog read.
+    A custom card keeps its precedence: it is the operator's override and
+    reaches every node through the ordered catalog commands.
+    """
+    for model_id in _store_installed_cards:
+        existing = _card_cache.get(model_id)
+        if existing is not None and existing.is_custom:
+            continue
+        card = _store_generation_card(model_id)
+        if card is not None:
+            _card_cache[model_id] = card
+
+
+def record_store_installed_cards(
+    records: Mapping[ModelId, "InstalledCardRecord"],
+) -> None:
+    """Remember the generation the cluster's model store holds for each alias.
+
+    Called with every successful read of the store's registry. The store is
+    the cluster's installed truth, so its card for an alias is the card every
+    node places that alias with:
+
+    - a node with no copy of its own no longer uses the registry's newest card
+      while the store, and so the store host, still holds an older one;
+    - a node whose staged copy is of another generation, older or newer,
+      no longer keeps that generation's card active.
+
+    Nodes that disagree about a model's card cannot launch it through each
+    other: the master compares the card in a placement with its own and
+    refuses a difference. A newer signed card stays what it was, an update the
+    store has not taken yet.
+
+    Custom records are left out. A custom card is authorized by its custom
+    card file, which the ordered catalog commands give to every node.
 
     Args:
-        identities: Registry-verified base generation per alias at the store.
+        records: The store's valid base installed records, keyed by alias.
+
+    Side effects:
+        Applies the store's cards to the live catalog at once and marks the
+        catalog for a rebuild at its next read.
     """
     global _card_cache_dirty  # noqa: PLW0603
-    if dict(identities) == _store_installed_identities:
+    held = {
+        model_id: record.model_card
+        for model_id, record in records.items()
+        if record.verification != "custom" and not record.model_card.is_custom
+    }
+    if held == _store_installed_cards:
         return
-    _store_installed_identities.clear()
-    _store_installed_identities.update(identities)
+    for model_id, prior in tuple(_store_installed_cards.items()):
+        if held.get(model_id) == prior:
+            continue
+        # The store dropped or replaced this generation. Do not leave its card
+        # active until the rebuild: fall back to what the node would have
+        # without it, its own installed copy or the registry's card.
+        cached = _card_cache.get(model_id)
+        if cached is None or cached.is_custom or cached != prior:
+            continue
+        local = _installed_card_cache.get(model_id)
+        fallback = (
+            local.model_card
+            if local is not None and not local.model_card.is_custom
+            else _registry_current_cards.get(model_id)
+        )
+        if fallback is None:
+            del _card_cache[model_id]
+        else:
+            _card_cache[model_id] = fallback
+    _store_installed_cards.clear()
+    _store_installed_cards.update(held)
+    _apply_store_generations()
     _card_cache_dirty = True
 
 
@@ -857,12 +920,10 @@ def register_installed_card_record(record: "InstalledCardRecord") -> None:
         return
     existing = _card_cache.get(model_id)
     if existing is None or not existing.is_custom or record.verification == "custom":
-        if _superseded_at_store(model_id, record):
-            # A staged copy from before an update: keep the generation the
-            # store holds active instead of letting this cache displace it.
-            _card_cache[model_id] = _registry_current_cards[model_id]
-            return
-        _card_cache[model_id] = record.model_card
+        # A staged copy never displaces the generation the store holds: the
+        # copy may be from before an update, or of a card the store has not
+        # taken yet.
+        _card_cache[model_id] = _store_generation_card(model_id) or record.model_card
 
 
 def unregister_installed_card_record(model_id: ModelId) -> None:

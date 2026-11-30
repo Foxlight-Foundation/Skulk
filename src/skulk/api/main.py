@@ -519,6 +519,7 @@ from skulk.shared.models.model_cards import (
     model_engine_requirements,
     preserve_generated_card_constraints,
     record_custom_card_mutation_applied,
+    record_store_installed_cards,
     register_installed_card_record,
     registry_compatible_backends_for_node,
     same_authorized_model_card,
@@ -11258,6 +11259,11 @@ class API:
                 entries
             )
             self._model_list_store_records_cached_at = time.monotonic()
+            # The node's own inventory pass reads the store once a minute.
+            # This read is a few seconds old at most, so the node that just
+            # asked the store for an update places with the store's new card
+            # without waiting for that pass.
+            record_store_installed_cards(self._model_list_store_records_cache)
             return self._model_list_store_records_cache
 
     @staticmethod

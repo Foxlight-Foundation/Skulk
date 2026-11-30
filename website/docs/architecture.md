@@ -2767,13 +2767,23 @@ Registry changes are update information: the active installed generation does
 not switch until the replacement generation has transferred, verified, and
 published atomically. In a cluster with a model store, that commit happens at
 the store, which is the cluster's installed truth. Each node reads the store's
-registry on every inventory pass and remembers which signed generation it holds
-per alias; once the store holds the current signed card, a node's own staged
-copy of an older generation (left from before an update) is a stale cache and no
-longer keeps the old card active. Without that, a node holding the old copy
-would place with a card the store can no longer verify, and every node that
-must fetch would be refused. A store that cannot be read leaves the last answer
-in place, and a store that still holds the old generation changes nothing.
+registry on every inventory pass, and whenever its API lists models, and
+remembers the card of the generation the store holds per alias. That card is
+the card every node places the alias with. A node's own staged copy of another
+generation, left from before an update or fetched ahead of one, is a cache and
+does not keep its card active. A node with no copy at all uses the store's card
+too, not the registry's newest one. Without this, nodes disagree about one
+model's card: the master compares the card in a placement with its own and
+refuses the launch, and a node that must fetch asks the store for a card the
+store does not hold. A newer signed card stays what it was, an update the store
+has not taken yet. A custom card keeps its precedence. A store that cannot be
+read leaves the last answer in place.
+
+A node reads the store up to a minute late. A launch made in that minute after
+an update can still name the card the store held before, and the store adopts
+the card a request names for bytes it already holds. So the store refuses a
+request that names another signed card while it holds the current one; the
+launch succeeds once the node has read the store again.
 
 Legacy association requires an existing complete artifact, not merely a trusted
 card with a matching directory name. Every successful artifact-removal path

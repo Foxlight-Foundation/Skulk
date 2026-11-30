@@ -34,6 +34,24 @@ from skulk.store.installed_cards import (
 from skulk.store.model_store_client import ModelStoreClient
 
 
+@pytest.fixture(autouse=True)
+def store_reads_passed_to_the_catalog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[dict[ModelId, InstalledCardRecord]]:
+    """Capture what the API hands to the process catalog instead of applying it.
+
+    The catalog is process state shared by every test; a store read in one
+    test must not change which card another test's catalog holds.
+    """
+    passed: list[dict[ModelId, InstalledCardRecord]] = []
+
+    def remember(records: dict[ModelId, InstalledCardRecord]) -> None:
+        passed.append(dict(records))
+
+    monkeypatch.setattr(api_main, "record_store_installed_cards", remember)
+    return passed
+
+
 class _RegistryStoreClient:
     """Minimal store client returning a controlled registry snapshot."""
 
@@ -225,6 +243,45 @@ async def test_models_use_cluster_store_installed_record(
     assert response.data[0].active_installed_identity == card.registry_card_id
     assert response.data[0].installed_verification == "registry_verified"
     assert response.data[0].update_available is False
+
+
+async def test_a_store_read_reaches_the_catalog_only_when_it_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    store_reads_passed_to_the_catalog: list[dict[ModelId, InstalledCardRecord]],
+) -> None:
+    """The node places with the store's card as soon as its API has read it.
+
+    A read that fails or times out hands nothing on, so the catalog keeps the
+    store's last answer.
+    """
+
+    card = _card("a")
+    record = _installed_record(tmp_path, card)
+    store_client = _RegistryStoreClient(
+        [
+            {
+                "model_id": str(card.model_id),
+                "installed_card": record.model_dump(mode="json"),
+            }
+        ]
+    )
+    _configure_model_list_test(
+        monkeypatch,
+        catalog_card=card,
+        current_registry_card_value=card,
+        local_record=None,
+    )
+    api = _api_with_store(store_client)
+
+    await api.get_models(status=None)
+    assert store_reads_passed_to_the_catalog == [{card.model_id: record}]
+
+    monkeypatch.setattr(api_main, "_MODEL_LIST_STORE_FETCH_TIMEOUT_SECONDS", 0.01)
+    api._model_list_store_records_cached_at = 0.0
+    store_client.block = True
+    await api.get_models(status=None)
+    assert store_reads_passed_to_the_catalog == [{card.model_id: record}]
 
 
 @pytest.mark.parametrize("local", [False, True])

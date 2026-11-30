@@ -775,17 +775,17 @@ async def test_node_follows_the_generation_the_store_holds(
             }
         ]
     )
-    recorded: list[dict[ModelId, str]] = []
+    recorded: list[dict[ModelId, InstalledCardRecord]] = []
 
-    def remember(identities: dict[ModelId, str]) -> None:
-        recorded.append(dict(identities))
+    def remember(records: dict[ModelId, InstalledCardRecord]) -> None:
+        recorded.append(dict(records))
 
-    monkeypatch.setattr(skulk_main, "record_store_installed_identities", remember)
+    monkeypatch.setattr(skulk_main, "record_store_installed_cards", remember)
     node = object.__new__(Node)
     node.store_client = cast(ModelStoreClient, cast(object, client))
 
-    await node._refresh_store_installed_identities()
+    await node._refresh_store_installed_cards()
     client.fail = True
-    await node._refresh_store_installed_identities()
+    await node._refresh_store_installed_cards()
 
-    assert recorded == [{card.model_id: str(card.registry_card_id)}]
+    assert recorded == [{card.model_id: record}]
