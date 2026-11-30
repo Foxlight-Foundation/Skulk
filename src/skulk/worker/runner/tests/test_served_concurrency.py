@@ -287,6 +287,63 @@ def test_dispatch_runs_generations_concurrently() -> None:
         t.join(timeout=5)
 
 
+def test_a_repeated_task_is_acknowledged_and_runs_only_once() -> None:
+    """A task the loop has already seen is dropped, but still acknowledged.
+
+    The supervisor's submit waits for the acknowledgement with no time limit
+    and the worker plans nothing else meanwhile. A repeat that was dropped in
+    silence stopped a whole node's worker; this one answers and moves on.
+    """
+
+    class AckRecordingHost(_FakeHost):
+        def acknowledge_task(self, task: Task) -> None:
+            with self._events_lock:
+                self.events.append(TaskAcknowledged(task_id=task.task_id))
+
+        def acknowledgements(self, task_id: TaskId) -> int:
+            with self._events_lock:
+                return sum(
+                    1
+                    for e in self.events
+                    if isinstance(e, TaskAcknowledged) and e.task_id == task_id
+                )
+
+    host = AckRecordingHost(max_concurrency=1)
+    _load_ready(host)
+    t = host.start()
+    try:
+        first = _gen()
+        host.send(first)
+        assert host.started.acquire(timeout=10)
+        deadline = time.monotonic() + 10
+        while (
+            time.monotonic() < deadline
+            and host.task_statuses(TaskStatus.Complete) < 1
+        ):
+            time.sleep(0.02)
+        assert host.task_statuses(TaskStatus.Complete) == 1
+
+        # The same task arrives again, then a new one behind it.
+        host.send(first)
+        second = _gen()
+        host.send(second)
+        assert host.started.acquire(timeout=10)
+        deadline = time.monotonic() + 10
+        while (
+            time.monotonic() < deadline
+            and host.task_statuses(TaskStatus.Complete) < 2
+        ):
+            time.sleep(0.02)
+
+        assert host.acknowledgements(first.task_id) == 2
+        assert host.acknowledgements(second.task_id) == 1
+        assert host.started_order == [first.task_id, second.task_id]
+        assert host.task_statuses(TaskStatus.Complete) == 2
+    finally:
+        host.send(Shutdown(instance_id=_iid(), runner_id=host.runner_id))
+        t.join(timeout=5)
+
+
 def test_admission_concurrency_captures_true_burst_spread() -> None:
     """A burst of N yields the 1..N admission spread, not all-N (#596).
 

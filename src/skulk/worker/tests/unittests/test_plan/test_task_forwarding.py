@@ -87,6 +87,54 @@ def test_plan_forwards_pending_chat_completion_when_runner_ready():
     assert result is task
 
 
+def test_plan_does_not_forward_a_task_the_runner_has_already_failed():
+    """
+    A task the local runner failed stays Pending or Running in the cluster
+    state until its terminal status has gone to the master and come back.
+    plan() must not hand it to the runner a second time in that window: the
+    runner drops a task it has already seen, and a submit that is never
+    acknowledged stops the whole worker.
+    """
+    shard = get_pipeline_shard_metadata(MODEL_A_ID, device_rank=0, world_size=1)
+    instance = get_mlx_ring_instance(
+        instance_id=INSTANCE_1_ID,
+        model_id=MODEL_A_ID,
+        node_to_runner={NODE_A: RUNNER_1_ID},
+        runner_to_shard={RUNNER_1_ID: shard},
+    )
+    bound_instance = BoundInstance(
+        instance=instance, bound_runner_id=RUNNER_1_ID, bound_node_id=NODE_A
+    )
+
+    def planned(status: TaskStatus, failed: set[TaskId]) -> Task | None:
+        task = TextGeneration(
+            task_id=TASK_1_ID,
+            instance_id=INSTANCE_1_ID,
+            task_status=status,
+            command_id=COMMAND_1_ID,
+            task_params=TextGenerationTaskParams(
+                model=MODEL_A_ID, input=[InputMessage(role="user", content="")]
+            ),
+        )
+        local_runner = FakeRunnerSupervisor(
+            bound_instance=bound_instance, status=RunnerReady(), failed=failed
+        )
+        result = plan_mod.plan(
+            node_id=NODE_A,
+            runners={RUNNER_1_ID: local_runner},  # type: ignore
+            global_download_status={NODE_A: []},
+            instances={INSTANCE_1_ID: instance},
+            all_runners={RUNNER_1_ID: RunnerReady()},
+            tasks={TASK_1_ID: task},
+        )
+        return cast("Task | None", result)
+
+    # Without the runner's own record, the task would be dispatched again.
+    assert planned(TaskStatus.Running, set()) is not None
+    assert planned(TaskStatus.Running, {TASK_1_ID}) is None
+    assert planned(TaskStatus.Pending, {TASK_1_ID}) is None
+
+
 def test_plan_does_not_forward_chat_completion_if_any_runner_not_ready():
     """
     Even with a pending TextGeneration, plan() should not forward it unless

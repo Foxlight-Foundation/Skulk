@@ -652,6 +652,12 @@ def _pending_tasks(
             if task.task_id in runner.completed or task.task_id in runner.in_progress:
                 continue
 
+            # A task this runner has already failed stays "running" in the
+            # cluster state until its terminal status has made the round trip
+            # through the master. It must not be dispatched a second time.
+            if task.task_id in runner.failed:
+                continue
+
             if isinstance(runner.status, (RunnerReady, RunnerRunning)) and all(
                 isinstance(all_runners[global_runner_id], (RunnerReady, RunnerRunning))
                 for global_runner_id in runner.bound_instance.instance.shard_assignments.runner_to_shard

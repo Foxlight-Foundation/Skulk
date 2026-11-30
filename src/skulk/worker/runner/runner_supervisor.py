@@ -177,6 +177,13 @@ class RunnerSupervisor:
     in_progress: dict[TaskId, Task] = field(default_factory=dict, init=False)
     completed: set[TaskId] = field(default_factory=set, init=False)
     cancelled: set[TaskId] = field(default_factory=set, init=False)
+    # Tasks this runner ended with a failure or a timeout. The cluster state
+    # still shows such a task as running until its terminal status has gone to
+    # the master and come back, and in that window the planner would otherwise
+    # hand the same task to the runner again. The runner drops a task it has
+    # already seen, so the second submit was never acknowledged and the worker
+    # stopped planning for good.
+    failed: set[TaskId] = field(default_factory=set, init=False)
     # Tasks whose terminal status has already been forwarded to the cluster;
     # duplicates from the runner are suppressed (#278). Bounded by the tasks
     # this runner ever saw (runner lifetime is instance-scoped).
@@ -679,6 +686,12 @@ class RunnerSupervisor:
                 f"{_summarize_task(task)} as it has already been completed"
             )
             return
+        if task.task_id in self.failed:
+            logger.warning(
+                "Skipping invalid task "
+                f"{_summarize_task(task)} as it has already ended in failure"
+            )
+            return
         logger.info(f"Starting task {_summarize_task(task)}")
         event = anyio.Event()
         self.pending[task.task_id] = event
@@ -915,6 +928,7 @@ class RunnerSupervisor:
                             self.cancelled.add(event.task_id)
                             self._record_milestone("task_cancelled", str(event.task_id))
                         else:
+                            self.failed.add(event.task_id)
                             self._record_milestone(
                                 "task_terminal",
                                 f"{event.task_status.value}:{event.task_id}",

@@ -7,6 +7,12 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- Never send a task to a runner a second time after that runner failed it.
+  A request that failed at once on a node other than the master could be
+  dispatched again before its failure reached the cluster state; the runner
+  dropped the repeat unanswered and that node's worker stopped planning until
+  it was restarted. A repeated task is now also acknowledged.
+
 - End an already-assigned remote text request with an actionable error when
   fresh telemetry proves its required output path is isolated. Cancel active
   work and release request state without limiting healthy time to first token.
