@@ -127,7 +127,7 @@ def test_plan_does_not_forward_a_task_the_runner_has_already_failed():
             all_runners={RUNNER_1_ID: RunnerReady()},
             tasks={TASK_1_ID: task},
         )
-        return cast("Task | None", result)
+        return result
 
     # Without the runner's own record, the task would be dispatched again.
     assert planned(TaskStatus.Running, set()) is not None
