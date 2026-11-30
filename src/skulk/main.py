@@ -1526,6 +1526,10 @@ class Node:
         )
         if store_enabled:
             await self._refresh_store_installed_cards()
+        else:
+            # A failed read keeps the store's last answer; a store that was
+            # turned off has no generation left for this node to follow.
+            record_store_installed_cards({})
         canonical_root = (
             self.store_client.local_store_path
             if self.store_client is not None

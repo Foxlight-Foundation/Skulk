@@ -789,3 +789,30 @@ async def test_node_follows_the_generation_the_store_holds(
     await node._refresh_store_installed_cards()
 
     assert recorded == [{card.model_id: record}]
+
+
+async def test_a_node_with_the_store_turned_off_follows_no_store_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed read keeps the store's last answer; a store turned off clears it."""
+    models = tmp_path / "models"
+    models.mkdir()
+    monkeypatch.setattr(artifact_inventory.shared_constants, "SKULK_MODELS_DIR", models)
+    monkeypatch.setattr(artifact_inventory.shared_constants, "SKULK_MODELS_PATH", None)
+
+    async def cards() -> tuple[ModelCard, ...]:
+        return ()
+
+    recorded: list[dict[ModelId, InstalledCardRecord]] = []
+
+    def remember(records: dict[ModelId, InstalledCardRecord]) -> None:
+        recorded.append(dict(records))
+
+    monkeypatch.setattr(skulk_main, "get_all_model_cards", cards)
+    monkeypatch.setattr(skulk_main, "get_association_cards", cards)
+    monkeypatch.setattr(skulk_main, "record_store_installed_cards", remember)
+    node = _publisher_node(_RecordingTelemetrySender())
+
+    await node._publish_artifact_inventory()
+
+    assert recorded == [{}]
