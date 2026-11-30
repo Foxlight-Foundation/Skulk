@@ -11862,6 +11862,7 @@ class API:
                         description="Owner-delegated inference capability",
                         tasks=["TextGeneration"],
                         tags=["capability", catalog.processing_domain],
+                        catalog_source="bundled",
                         inference_capability={
                             **self._chat_continuation_metadata(catalog, model.id),
                             "contract": catalog.contract,

@@ -10,6 +10,7 @@ from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 
 import skulk.api.main as api_main
+from skulk.api.inference_gateway import ChatCatalog, ChatModel
 from skulk.api.main import API
 from skulk.api.types.api import (
     CachedArtifactLocation,
@@ -661,6 +662,49 @@ async def test_builtin_steward_descriptor_has_legacy_compatible_bundled_source(
     assert steward.active_installed_identity is None
     assert steward.installed_verification is None
     assert steward.registry_card_id is None
+
+
+async def test_capability_chat_catalog_entries_have_legacy_compatible_bundled_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Delegated capability chat models must not inherit the 'installed' default."""
+
+    catalog_card = _card("a")
+    _configure_model_list_test(
+        monkeypatch,
+        catalog_card=catalog_card,
+        current_registry_card_value=catalog_card,
+        local_record=None,
+    )
+
+    async def _catalogs(_api: API) -> list[ChatCatalog]:
+        return [
+            ChatCatalog(
+                contract="chat.completions@0.2.0",
+                target_node="node-1",
+                callable_id="openai.chat@0.2.0",
+                callable_version="0.2.0",
+                descriptor_revision="0123456789abcdef",
+                catalog_revision="a" * 64,
+                expires_at=9999999999.0,
+                models=(ChatModel(id="gpt-5", name="GPT-5", features=()),),
+                processing_domain="external",
+                usage="unknown",
+                usage_label="Provider account",
+                maximum_body_bytes=65_536,
+            )
+        ]
+
+    monkeypatch.setattr(API, "_capability_chat_catalogs", _catalogs)
+    api = _api_with_store(_RegistryStoreClient([]))
+
+    response = await api.get_models(status=None)
+
+    assert len(response.data) == 2
+    capability = response.data[1]
+    assert capability.owned_by == "capability"
+    assert capability.catalog_source == "bundled"
+    assert capability.installed is False
 
 
 async def test_model_list_store_timeout_reuses_last_known_snapshot(

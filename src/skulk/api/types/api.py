@@ -338,8 +338,8 @@ class ModelListModel(BaseModel):
         description=(
             "Trust and precedence source for this catalog entry: the signed "
             "registry, a card recorded with an installed model that carries "
-            "no registry identity, a bundled built-in service descriptor, or an "
-            "operator's custom card."
+            "no registry identity, a bundled built-in service or delegated "
+            "capability descriptor, or an operator's custom card."
         ),
     )
     remote_code_approval_required: bool = Field(
