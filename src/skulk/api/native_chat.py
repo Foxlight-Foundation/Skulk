@@ -58,6 +58,7 @@ class NativeChatGateway:
                 description="Caller-authorized native inference capability",
                 tasks=["TextGeneration"],
                 tags=["capability", "native", catalog.catalog.processing_domain],
+                catalog_source="bundled",
                 inference_capability=catalog.metadata(model),
             )
             for catalog in catalogs

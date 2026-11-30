@@ -8,6 +8,7 @@ from typing import Final, cast, final
 from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from skulk.api.mobile_compat import MOBILE_COMPAT_PATHS, sanitize_mobile_gateway_json
 from skulk.operator.pairing import (
     OperatorCredentialExpiredError,
     OperatorCredentialInvalidError,
@@ -44,6 +45,7 @@ _INFERENCE_PREFIXES: Final = (
 )
 OPERATOR_GATEWAY_AUTHORIZED_SCOPE_KEY: Final = "skulk.operator_gateway_authorized"
 """ASGI scope marker set only after operator bearer validation succeeds."""
+_MAX_MOBILE_COMPAT_BODY_BYTES: Final = 16 * 1024 * 1024
 
 
 @final
@@ -112,7 +114,107 @@ class OperatorGatewayAuthorization:
             )
             return
         scope[OPERATOR_GATEWAY_AUTHORIZED_SCOPE_KEY] = True
+        method = cast(str, scope.get("method", "GET")).upper()
+        if scope_type == "http" and method == "GET" and path in MOBILE_COMPAT_PATHS:
+            await self._serve_mobile_compat(scope, receive, send, path=path)
+            return
         await self._app(scope, receive, send)
+
+    async def _serve_mobile_compat(
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+        *,
+        path: str,
+    ) -> None:
+        """Buffer and sanitize one bounded JSON read response for released mobile apps."""
+        start_message: Message | None = None
+        passthrough = False
+        body = bytearray()
+
+        async def intercept_send(message: Message) -> None:
+            nonlocal start_message, passthrough
+            msg_type = cast(str, message["type"])
+            if msg_type == "http.response.start":
+                status_code = cast(int, message.get("status", 0))
+                headers = cast(
+                    Sequence[tuple[bytes, bytes]],
+                    message.get("headers", ()),
+                )
+                if status_code == 200 and _is_json_content_type(headers):
+                    start_message = message
+                    return
+                passthrough = True
+                await send(message)
+                return
+
+            if passthrough or start_message is None or msg_type != "http.response.body":
+                await send(message)
+                return
+
+            chunk = cast(bytes, message.get("body", b""))
+            more_body = bool(cast(object, message.get("more_body", False)))
+            if len(body) + len(chunk) > _MAX_MOBILE_COMPAT_BODY_BYTES:
+                # Exceeded buffering bound: flush buffered bytes unmodified.
+                passthrough = True
+                await send(start_message)
+                start_message = None
+                if body:
+                    await send(
+                        {
+                            "type": "http.response.body",
+                            "body": bytes(body),
+                            "more_body": True,
+                        }
+                    )
+                    body.clear()
+                await send(message)
+                return
+
+            body.extend(chunk)
+            if more_body:
+                return
+
+            sanitized = sanitize_mobile_gateway_json(path, bytes(body))
+            raw_headers = cast(
+                Sequence[tuple[bytes, bytes]],
+                start_message.get("headers", ()),
+            )
+            updated_headers = [
+                (name, value)
+                for name, value in raw_headers
+                if name.lower() != b"content-length"
+            ]
+            updated_headers.append(
+                (b"content-length", str(len(sanitized)).encode("ascii"))
+            )
+            updated_start: Message = {
+                **start_message,
+                "headers": updated_headers,
+            }
+            start_message = None
+            await send(updated_start)
+            await send(
+                {
+                    "type": "http.response.body",
+                    "body": sanitized,
+                    "more_body": False,
+                }
+            )
+
+        await self._app(scope, receive, intercept_send)
+        if start_message is not None:
+            await send(start_message)
+
+
+def _is_json_content_type(headers: Sequence[tuple[bytes, bytes]]) -> bool:
+    """Return whether raw ASGI response headers declare JSON content."""
+    for name, value in headers:
+        if name.lower() == b"content-type":
+            media_type = value.split(b";", 1)[0].strip().lower()
+            return media_type == b"application/json"
+    return False
 
 
 def _required_scopes(scope: Scope) -> Sequence[OperatorScope]:

@@ -89,6 +89,7 @@ async def test_normal_api_routes_compose_native_models_and_chat(
                     _OBJECT.validate_json(visible.content)["data"]
                 )
                 assert len(entries) == 2 and entries[0].id == "ordinary/local"
+                assert entries[1].catalog_source == "bundled"
                 assert visible.headers["cache-control"] == "no-store"
                 model = entries[1].id
                 local = await client.get(
