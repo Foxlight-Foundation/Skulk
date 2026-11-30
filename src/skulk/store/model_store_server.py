@@ -769,8 +769,12 @@ class ModelStoreServer:
             owner_registry_card_id=owner_registry_card_id,
             artifact_role=artifact_role,
         )
-        self._refuse_a_card_the_store_has_moved_past(
-            model_id, verified_card, artifact_role
+        # The store keeps the current signed card against a request that still
+        # names an older one; it decides that under its own lock.
+        current_card = (
+            get_current_registry_card(ModelId(model_id))
+            if artifact_role == "base"
+            else None
         )
         try:
             status = await self._store.request_download(
@@ -783,6 +787,11 @@ class ModelStoreServer:
                 artifact_role=artifact_role,
                 owner_model_id=owner_model_id,
                 owner_card_id=owner_registry_card_id,
+                current_card_id=(
+                    current_card.registry_card_id
+                    if current_card is not None
+                    else None
+                ),
             )
         except ValueError as exc:
             raise web.HTTPConflict(reason=str(exc)) from exc
@@ -793,54 +802,6 @@ class ModelStoreServer:
                 "status": status.status,
                 "progress": status.progress,
             }
-        )
-
-    def _refuse_a_card_the_store_has_moved_past(
-        self,
-        model_id: str,
-        requested: ModelCard | None,
-        artifact_role: InstalledArtifactRole,
-    ) -> None:
-        """Refuse a base request that would move the store off the current card.
-
-        A request for bytes the store already holds makes the store adopt the
-        card the request names. Every node reads the store's card at most a
-        minute late, so just after an update a launch can still name the card
-        the store held before. Adopting that card would undo the update
-        without anyone asking for it. Such a request is refused the way it is
-        once this host no longer knows the older card at all, and the
-        requester succeeds after it has read the store again.
-
-        Raises:
-            web.HTTPConflict: If the store holds the current signed card for
-                the alias and the request names another signed card.
-        """
-        if (
-            artifact_role != "base"
-            or requested is None
-            or requested.registry_card_id is None
-        ):
-            return
-        current = get_current_registry_card(ModelId(model_id))
-        if (
-            current is None
-            or current.registry_card_id is None
-            or requested.registry_card_id == current.registry_card_id
-        ):
-            return
-        entry = self._store.get_entry(model_id)
-        held = entry.installed_card if entry is not None else None
-        if (
-            held is None
-            or held.artifact_role != "base"
-            or held.model_card.registry_card_id != current.registry_card_id
-        ):
-            return
-        raise web.HTTPConflict(
-            reason=(
-                "the model store already holds the current signed card for "
-                f"{model_id}; refresh model truth and retry"
-            )
         )
 
     @staticmethod

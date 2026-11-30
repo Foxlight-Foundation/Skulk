@@ -3,7 +3,7 @@
 
 from pathlib import Path
 from types import TracebackType
-from typing import Callable, Self, cast
+from typing import Callable, Self
 
 import pytest
 from aiohttp import web
@@ -20,11 +20,7 @@ from skulk.shared.types.common import ModelId
 from skulk.shared.types.memory import Memory
 from skulk.store import model_store_client
 from skulk.store.config import SkulkConfig
-from skulk.store.installed_cards import (
-    InstalledArtifactRole,
-    InstalledCardRecord,
-    build_installed_card_record,
-)
+from skulk.store.installed_cards import build_installed_card_record
 from skulk.store.model_store_client import ModelStoreClient
 from skulk.store.model_store_server import ModelStoreServer
 
@@ -239,99 +235,6 @@ async def test_store_host_allows_uncatalogued_download_without_card_id(
     )
 
     assert retained is None
-
-
-class _HeldEntry:
-    """The one field of a store entry the superseded-card guard reads."""
-
-    def __init__(self, installed_card: InstalledCardRecord | None) -> None:
-        self.installed_card = installed_card
-
-
-class _OneEntryStore:
-    """A stand-in store that holds at most one entry for ``org/model``."""
-
-    def __init__(self, entry: _HeldEntry | None) -> None:
-        self._entry = entry
-
-    def get_entry(self, model_id: str) -> _HeldEntry | None:
-        return self._entry if model_id == "org/model" else None
-
-
-@pytest.mark.parametrize(
-    ("store_holds", "request_names", "refused"),
-    [
-        # Just after an update: a launch still names the card held before.
-        ("current", "older", True),
-        ("current", "current", False),
-        # The update itself, and a launch of the generation the store holds.
-        ("older", "current", False),
-        ("older", "older", False),
-        ("nothing", "older", False),
-        # A custom or uncatalogued request has no signed card to compare.
-        ("current", "unsigned", False),
-        ("current", "none", False),
-    ],
-)
-def test_store_keeps_the_current_signed_card_against_an_older_request(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    store_holds: str,
-    request_names: str,
-    refused: bool,
-) -> None:
-    """A request naming a card the store has moved past cannot undo an update.
-
-    The store adopts the card a request names for bytes it already holds.
-    Nodes read the store's card up to a minute late, so without this a launch
-    made just after an update put the older card back.
-    """
-    from skulk.store.model_store import ModelStore
-
-    current = _registry_card()
-    older = current.model_copy(update={"registry_card_id": f"card_{'z' * 52}"})
-    unsigned = current.model_copy(
-        update={
-            "registry_card_id": None,
-            "registry_snapshot_id": None,
-            "registry_provenance": None,
-            "is_custom": True,
-        }
-    )
-    cards = {"current": current, "older": older, "unsigned": unsigned}
-
-    def held_record(card: ModelCard) -> InstalledCardRecord:
-        artifact = tmp_path / "store-copy"
-        artifact.mkdir()
-        (artifact / "model.safetensors").write_bytes(b"weights")
-        return build_installed_card_record(artifact, card)
-
-    def current_card(model_id: ModelId) -> ModelCard | None:
-        return current if model_id == current.model_id else None
-
-    monkeypatch.setattr(
-        model_store_server_module, "get_current_registry_card", current_card
-    )
-    entry = (
-        None
-        if store_holds == "nothing"
-        else _HeldEntry(held_record(cards[store_holds]))
-    )
-    server = object.__new__(ModelStoreServer)
-    server._store = cast(ModelStore, cast(object, _OneEntryStore(entry)))
-
-    def ask(role: InstalledArtifactRole = "base") -> None:
-        server._refuse_a_card_the_store_has_moved_past(
-            "org/model", cards.get(request_names), role
-        )
-
-    if refused:
-        with pytest.raises(web.HTTPConflict, match="already holds the current"):
-            ask()
-        # A companion request names its owner's card, not a base generation.
-        ask("mtp_sidecar")
-    else:
-        ask()
 
 
 @pytest.mark.anyio

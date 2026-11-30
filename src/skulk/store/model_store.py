@@ -1696,6 +1696,68 @@ class ModelStore:
             return existing.registry_card_id == requested.registry_card_id
         return existing == requested
 
+    def _refuse_a_card_the_store_has_moved_past(
+        self,
+        model_id: str,
+        requested: ModelCard | None,
+        artifact_role: InstalledArtifactRole,
+        current_card_id: str | None,
+    ) -> None:
+        """Refuse a base request that would move the store off the current card.
+
+        A request for bytes the store already holds makes the store adopt the
+        card the request names, and a request for other bytes replaces the
+        generation. Every node reads the store's card up to a minute late, so
+        just after an update a launch can still name the card the store held
+        before. Serving it would undo the update without anyone asking for
+        that. The requester succeeds after it has read the store again.
+
+        Called with the admission lock held: the entry read here is the one
+        the rest of the request acts on.
+
+        Args:
+            model_id: Alias the request names.
+            requested: Verified card of the request, when it carries one.
+            artifact_role: Role of the requested artifact; only a base request
+                names a generation of the alias itself.
+            current_card_id: The registry's current signed card for the alias.
+
+        Raises:
+            ValueError: If the store holds the current signed card for the
+                alias and the request names another signed card.
+        """
+        if self._store_has_moved_past(
+            model_id, requested, artifact_role, current_card_id
+        ):
+            raise ValueError(
+                "the model store already holds the current signed card for "
+                f"{model_id}; refresh model truth and retry"
+            )
+
+    def _store_has_moved_past(
+        self,
+        model_id: str,
+        requested: ModelCard | None,
+        artifact_role: InstalledArtifactRole,
+        current_card_id: str | None,
+    ) -> bool:
+        """Whether the store holds the current signed card and ``requested`` is another."""
+        if (
+            artifact_role != "base"
+            or current_card_id is None
+            or requested is None
+            or requested.registry_card_id is None
+            or requested.registry_card_id == current_card_id
+        ):
+            return False
+        entry = self.get_entry(model_id)
+        held = entry.installed_card if entry is not None else None
+        return (
+            held is not None
+            and held.artifact_role == "base"
+            and held.model_card.registry_card_id == current_card_id
+        )
+
     def _ensure_installed_card(
         self,
         model_id: str,
@@ -1761,6 +1823,7 @@ class ModelStore:
         artifact_role: InstalledArtifactRole = "base",
         owner_model_id: str | None = None,
         owner_card_id: str | None = None,
+        current_card_id: str | None = None,
     ) -> StoreDownloadStatus:
         """Request that the store download a model from HuggingFace.
 
@@ -1785,6 +1848,10 @@ class ModelStore:
         beside the finished artifact.
         Companion downloads retain that owning card together with their role
         and owning identities instead of synthesizing a bare model card.
+        ``current_card_id`` is the registry's current signed card for the
+        alias, as the caller knows it. A base request naming another signed
+        card is refused with ``ValueError`` while the store holds that current
+        card: see :meth:`_refuse_a_card_the_store_has_moved_past`.
         """
         requested_repository = source_repository or model_id
         native_sources = model_card.native_music_artifact_sources() if model_card is not None else ()
@@ -1841,6 +1908,11 @@ class ModelStore:
                 for item in model_card.native_music_files_for_source(requested_repository, source_revision)
             )
         def verify_native_cache() -> bool:
+            if self._store_has_moved_past(
+                model_id, model_card, artifact_role, current_card_id
+            ):
+                # Refused below, under the admission lock; adopt nothing here.
+                return False
             complete = self.entry_matches_artifact(
                 model_id, source_revision, requested_repository, model_card,
                 artifact_role, verify_hashes=True,
@@ -1873,6 +1945,11 @@ class ModelStore:
         async with self._download_admission(
             model_id, verify_native_cache if native_sources else None
         ) as native_cache_verified:
+            # Under the admission lock, so an update that committed while this
+            # request waited is seen before anything is adopted or replaced.
+            self._refuse_a_card_the_store_has_moved_past(
+                model_id, model_card, artifact_role, current_card_id
+            )
             existing = self._active_downloads.get(model_id)
             if existing is not None:
                 existing_repository = existing.source_repository or model_id
