@@ -1926,11 +1926,23 @@ class _CatalogState:
             model_cards_module._installed_current_registry_ids
         )
         self.current = dict(model_cards_module._registry_current_cards)
-        self.store = dict(model_cards_module._store_installed_identities)
+        self.store = dict(model_cards_module._store_installed_cards)
+        self.dirty = model_cards_module._card_cache_dirty
 
     @classmethod
     def capture(cls) -> "_CatalogState":
         return cls()
+
+    @classmethod
+    def capture_and_clear(cls) -> "_CatalogState":
+        """Capture the caches and leave them empty for one test."""
+        saved = cls()
+        model_cards_module._card_cache.clear()
+        model_cards_module._installed_card_cache.clear()
+        model_cards_module._installed_current_registry_ids.clear()
+        model_cards_module._registry_current_cards.clear()
+        model_cards_module._store_installed_cards.clear()
+        return saved
 
     def restore(self) -> None:
         model_cards_module._card_cache.clear()
@@ -1943,8 +1955,19 @@ class _CatalogState:
         )
         model_cards_module._registry_current_cards.clear()
         model_cards_module._registry_current_cards.update(self.current)
-        model_cards_module._store_installed_identities.clear()
-        model_cards_module._store_installed_identities.update(self.store)
+        model_cards_module._store_installed_cards.clear()
+        model_cards_module._store_installed_cards.update(self.store)
+        model_cards_module._card_cache_dirty = self.dirty
+
+
+def _installed_copy(tmp_path: Path, name: str, card: ModelCard) -> InstalledCardRecord:
+    """Write one complete copy of ``card`` and return its installed record."""
+    artifact = tmp_path / name
+    artifact.mkdir()
+    (artifact / "model-Q4_K_M.gguf").write_bytes(b"weights")
+    if card.source_revision is not None:
+        (artifact / ".skulk-source-revision").write_text(f"{card.source_revision}\n")
+    return build_installed_card_record(artifact, card)
 
 
 def _stale_and_current(tmp_path: Path) -> tuple[ModelCard, ModelCard, InstalledCardRecord]:
@@ -1952,11 +1975,7 @@ def _stale_and_current(tmp_path: Path) -> tuple[ModelCard, ModelCard, InstalledC
         RegistryCatalog.model_validate_json(_catalog_payload(), strict=False)
     )[0]
     stale = current.model_copy(update={"registry_card_id": f"card_{'z' * 52}"})
-    artifact = tmp_path / "staged-stale"
-    artifact.mkdir()
-    (artifact / "model-Q4_K_M.gguf").write_bytes(b"old weights")
-    (artifact / ".skulk-source-revision").write_text(f"{stale.source_revision}\n")
-    return current, stale, build_installed_card_record(artifact, stale)
+    return current, stale, _installed_copy(tmp_path, "staged-stale", stale)
 
 
 @pytest.mark.parametrize("store_holds", ["current", "stale", "nothing"])
@@ -1971,23 +1990,14 @@ def test_an_update_the_store_committed_supersedes_a_stale_staged_copy(
     generation (or none) leaves the node's own installed generation active.
     """
     current, stale, record = _stale_and_current(tmp_path)
-    saved = _CatalogState.capture()
-    model_cards_module._card_cache.clear()
-    model_cards_module._installed_card_cache.clear()
-    model_cards_module._installed_current_registry_ids.clear()
-    model_cards_module._registry_current_cards.clear()
-    model_cards_module._store_installed_identities.clear()
+    saved = _CatalogState.capture_and_clear()
     model_cards_module._registry_current_cards[current.model_id] = current
     model_cards_module._card_cache[current.model_id] = current
-    held = {
-        "current": current.registry_card_id,
-        "stale": stale.registry_card_id,
-        "nothing": None,
-    }[store_holds]
+    held = {"current": current, "stale": stale, "nothing": None}[store_holds]
     try:
         if held is not None:
-            model_cards_module.record_store_installed_identities(
-                {current.model_id: str(held)}
+            model_cards_module.record_store_installed_cards(
+                {current.model_id: _installed_copy(tmp_path, "store", held)}
             )
         # The node's inventory pass re-registers the staged copy it finds.
         model_cards_module.register_installed_card_record(record)
@@ -2000,18 +2010,144 @@ def test_an_update_the_store_committed_supersedes_a_stale_staged_copy(
         saved.restore()
 
 
+def test_a_node_with_no_copy_places_with_the_card_the_store_holds(
+    tmp_path: Path,
+) -> None:
+    """Every node uses the store's generation, not only nodes that hold a copy.
+
+    The registry published a newer card for a model the store already holds.
+    A node with no copy of its own used the newer card while the store host
+    used the store's, and the master refused every launch between the two.
+    """
+    current, stale, _ = _stale_and_current(tmp_path)
+    store_record = _installed_copy(tmp_path, "store", stale)
+    saved = _CatalogState.capture_and_clear()
+    model_cards_module._registry_current_cards[current.model_id] = current
+    model_cards_module._card_cache[current.model_id] = current
+    try:
+        model_cards_module.record_store_installed_cards(
+            {current.model_id: store_record}
+        )
+        # Applied at once, and again by the rebuild the read asks for.
+        assert model_cards_module.get_card(current.model_id) == stale
+        assert model_cards_module._card_cache_dirty is True
+        # The newer signed card stays known as the update on offer.
+        assert model_cards_module.get_current_registry_card(current.model_id) == current
+
+        # The store takes the update: the node follows it.
+        model_cards_module.record_store_installed_cards(
+            {current.model_id: _installed_copy(tmp_path, "store-new", current)}
+        )
+        assert model_cards_module.get_card(current.model_id) == current
+
+        # The store drops the model: the registry's card is the card again.
+        model_cards_module.record_store_installed_cards(
+            {current.model_id: store_record}
+        )
+        assert model_cards_module.get_card(current.model_id) == stale
+        model_cards_module.record_store_installed_cards({})
+        assert model_cards_module.get_card(current.model_id) == current
+    finally:
+        saved.restore()
+
+
+def test_a_staged_copy_of_another_generation_does_not_outrank_the_store(
+    tmp_path: Path,
+) -> None:
+    """A node's copy that is newer than the store's does not win either."""
+    current, stale, _ = _stale_and_current(tmp_path)
+    own_copy = _installed_copy(tmp_path, "staged-current", current)
+    saved = _CatalogState.capture_and_clear()
+    model_cards_module._registry_current_cards[current.model_id] = current
+    try:
+        model_cards_module.register_installed_card_record(own_copy)
+        assert model_cards_module.get_card(current.model_id) == current
+
+        model_cards_module.record_store_installed_cards(
+            {current.model_id: _installed_copy(tmp_path, "store", stale)}
+        )
+        assert model_cards_module.get_card(current.model_id) == stale
+        # A later registration of the same copy changes nothing.
+        model_cards_module.register_installed_card_record(own_copy)
+        assert model_cards_module.get_card(current.model_id) == stale
+
+        # When the store drops the model the node's own copy is active again.
+        model_cards_module.record_store_installed_cards({})
+        assert model_cards_module.get_card(current.model_id) == current
+    finally:
+        saved.restore()
+
+
+def test_a_custom_card_outranks_the_store_and_a_custom_store_copy_is_ignored(
+    tmp_path: Path,
+) -> None:
+    """The store never replaces an operator's override or supplies one."""
+    current, stale, _ = _stale_and_current(tmp_path)
+    override = current.model_copy(
+        update={
+            "is_custom": True,
+            "registry_card_id": None,
+            "registry_snapshot_id": None,
+            "registry_provenance": None,
+        }
+    )
+    other = ModelId("org/custom-only")
+    custom_store_card = override.model_copy(update={"model_id": other})
+    custom_store_copy = _installed_copy(tmp_path, "store-custom", custom_store_card)
+    assert custom_store_copy.verification == "custom"
+    saved = _CatalogState.capture_and_clear()
+    model_cards_module._registry_current_cards[current.model_id] = current
+    model_cards_module._card_cache[current.model_id] = override
+    try:
+        model_cards_module.record_store_installed_cards(
+            {
+                current.model_id: _installed_copy(tmp_path, "store", stale),
+                other: custom_store_copy,
+            }
+        )
+        assert model_cards_module.get_card(current.model_id) == override
+        assert model_cards_module.get_card(other) is None
+    finally:
+        saved.restore()
+
+
+def test_a_store_card_this_build_is_too_old_for_is_not_adopted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A node below a card's release floor does not take that card from the store."""
+    current, stale, _ = _stale_and_current(tmp_path)
+
+    def too_new(card: ModelCard) -> str | None:
+        return "needs a newer release" if card == stale else None
+
+    monkeypatch.setattr(model_cards_module, "card_requires_newer_skulk", too_new)
+    saved = _CatalogState.capture_and_clear()
+    model_cards_module._registry_current_cards[current.model_id] = current
+    model_cards_module._card_cache[current.model_id] = current
+    try:
+        model_cards_module.record_store_installed_cards(
+            {current.model_id: _installed_copy(tmp_path, "store", stale)}
+        )
+        assert model_cards_module.get_card(current.model_id) == current
+    finally:
+        saved.restore()
+
+
 async def test_startup_scan_follows_the_store_over_a_stale_installed_copy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The directory scan applies the same rule as a live registration."""
     current, stale, record = _stale_and_current(tmp_path)
     write_installed_card(tmp_path / "staged-stale", record)
-    saved = _CatalogState.capture()
-    model_cards_module._card_cache.clear()
-    model_cards_module._installed_card_cache.clear()
-    model_cards_module._installed_current_registry_ids.clear()
-    model_cards_module._registry_current_cards.clear()
-    model_cards_module._store_installed_identities.clear()
+    store_root = tmp_path.parent / f"{tmp_path.name}-store"
+    store_root.mkdir()
+    other = current.model_copy(
+        update={
+            "model_id": ModelId("org/store-only"),
+            "registry_card_id": f"card_{'y' * 52}",
+        }
+    )
+    saved = _CatalogState.capture_and_clear()
     model_cards_module._registry_current_cards[current.model_id] = current
     monkeypatch.setattr(constants_module, "SKULK_MODELS_DIR", tmp_path)
     monkeypatch.setattr(constants_module, "SKULK_MODELS_PATH", None)
@@ -2019,11 +2155,18 @@ async def test_startup_scan_follows_the_store_over_a_stale_installed_copy(
         await model_cards_module._refresh_installed_cards()
         assert model_cards_module.get_card(current.model_id) == stale
 
-        model_cards_module.record_store_installed_identities(
-            {current.model_id: str(current.registry_card_id)}
+        model_cards_module.record_store_installed_cards(
+            {
+                current.model_id: _installed_copy(store_root, "store", current),
+                other.model_id: _installed_copy(store_root, "store-only", other),
+            }
         )
+        # A rebuild starts from the signed cards alone; the scan puts the
+        # store's generations back, the one this node holds no copy of too.
+        model_cards_module._card_cache.clear()
         await model_cards_module._refresh_installed_cards()
         assert model_cards_module.get_card(current.model_id) == current
+        assert model_cards_module.get_card(other.model_id) == other
     finally:
         saved.restore()
 

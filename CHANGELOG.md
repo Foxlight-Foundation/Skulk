@@ -7,6 +7,15 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- Launch a model the cluster's store holds with the store's card on every
+  node. After the registry published a card again, a node with no copy of the
+  model used the new card while the store host kept the one the model was
+  installed with, and the master refused every launch sent through a node that
+  disagreed with it ("Quick placement failed current admission checks").
+  A node's staged copy of another generation no longer keeps its own card
+  active either. The store also no longer goes back to an older card when a
+  launch made just after an update still names it.
+
 - Never send a task to a runner a second time after that runner failed it.
   A request that failed at once on a node other than the master could be
   dispatched again before its failure reached the cluster state; the runner

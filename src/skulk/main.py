@@ -68,7 +68,7 @@ from skulk.shared.models.model_cards import (
     get_all_model_cards,
     get_association_cards,
     get_current_registry_cards,
-    record_store_installed_identities,
+    record_store_installed_cards,
     register_installed_card_record,
 )
 from skulk.shared.session_carryover import seed_state_for_new_session
@@ -1495,14 +1495,15 @@ class Node:
                 except EndOfStream:
                     return
 
-    async def _refresh_store_installed_identities(self) -> None:
-        """Learn which signed generation the model store holds for each alias.
+    async def _refresh_store_installed_cards(self) -> None:
+        """Learn which generation the model store holds for each alias.
 
-        After an update the store holds the new generation while this node may
-        still hold a staged copy of the old one; the catalog must follow the
-        store, or placement carries a card the store can no longer serve. A
-        failed read keeps the last answer, so an unreachable store never makes
-        a stale copy active again.
+        Every node places an alias the store holds with the store's card:
+        after an update the store holds the new generation while this node may
+        still hold a staged copy of the old one, and after a signed card is
+        published again the store still holds the older one that a node with
+        no copy would otherwise skip. A failed read keeps the last answer, so
+        an unreachable store never makes a stale copy active again.
         """
         if self.store_client is None:
             return
@@ -1512,13 +1513,7 @@ class Node:
         except Exception as error:  # noqa: BLE001 - keep last-known store truth
             logger.debug(f"Store generation read kept its last answer: {error}")
             return
-        record_store_installed_identities(
-            {
-                model_id: record.installed_identity
-                for model_id, record in store_installed_records(entries).items()
-                if record.verification == "registry_verified"
-            }
-        )
+        record_store_installed_cards(store_installed_records(entries))
 
     async def _publish_artifact_inventory(self) -> None:
         """Scan compact node-cache truth and offer one telemetry snapshot."""
@@ -1530,7 +1525,11 @@ class Node:
             and config.model_store.enabled
         )
         if store_enabled:
-            await self._refresh_store_installed_identities()
+            await self._refresh_store_installed_cards()
+        else:
+            # A failed read keeps the store's last answer; a store that was
+            # turned off has no generation left for this node to follow.
+            record_store_installed_cards({})
         canonical_root = (
             self.store_client.local_store_path
             if self.store_client is not None

@@ -769,6 +769,13 @@ class ModelStoreServer:
             owner_registry_card_id=owner_registry_card_id,
             artifact_role=artifact_role,
         )
+        # The store keeps the current signed card against a request that still
+        # names an older one; it decides that under its own lock.
+        current_card = (
+            get_current_registry_card(ModelId(model_id))
+            if artifact_role == "base"
+            else None
+        )
         try:
             status = await self._store.request_download(
                 model_id,
@@ -780,6 +787,11 @@ class ModelStoreServer:
                 artifact_role=artifact_role,
                 owner_model_id=owner_model_id,
                 owner_card_id=owner_registry_card_id,
+                current_card_id=(
+                    current_card.registry_card_id
+                    if current_card is not None
+                    else None
+                ),
             )
         except ValueError as exc:
             raise web.HTTPConflict(reason=str(exc)) from exc

@@ -4124,6 +4124,12 @@ as `registry_card_id`: when the installed bundle is the signed card's bundle
 the store rewrites the sidecar and answers `complete` without transferring
 bytes, otherwise a download of the signed artifact starts.
 
+Every node places a model the store holds with the store's card, whether the
+node has a copy of its own, a copy of another generation, or none. A node
+reads the store's registry once a minute and whenever its API lists models, so
+after an update the new card takes effect on each node within a minute. Until
+the store takes an update, the newer signed card stays an update on offer.
+
 An installed-card schema-3 record recovered through the local preservation
 tool additionally carries `preservation`: exact owner manifest/card IDs,
 independently checked publication assurance, original SHA-256 file coverage and
@@ -4201,6 +4207,18 @@ rejection (for example an immutable-card conflict or a capacity limit) is
 reported in the same 200 response with `status` set to `error` and the
 store's operator-readable reason in `error`; callers must check the body's
 status rather than treating any 200 as an accepted transfer.
+
+One such rejection is recoverable by reading model truth again. While the
+store holds the current signed card for an alias, it refuses a base request
+that names another signed card, with the reason "the model store already
+holds the current signed card for `<model>`; refresh model truth and retry".
+The store adopts the card a request names for bytes it already holds, and a
+node reads the store up to a minute late, so without the refusal a launch made
+just after an update would put the older card back. This differs from "store
+host cannot verify the requested registry card", which means the store host
+does not know the named card at all. In both cases the caller reads
+`GET /store/registry` or `GET /v1/models` again and retries with the card the
+store holds.
 
 For signed-registry artifacts, Skulk's internal request also carries the
 immutable card ID. The store host verifies that identity against its own signed
@@ -4508,7 +4526,7 @@ for its `GET` routes.
 | `GET /models` | No parameters. Returns the model-ID list present in the store. |
 | `GET /models/{model_id}/files` | Optional `source_revision` must be a full 40-character commit. Returns relative file names after revision and artifact-completeness checks; unavailable or incomplete models return `404`. |
 | `GET /models/{model_id}/{path}` | Relative artifact path, optional `source_revision`, and optional single `Range: bytes=start-end` header. Returns raw bytes (`200`) or a bounded range (`206`); invalid ranges return `400` or `416`, missing files `404`, and paths escaping the model directory `400`. |
-| `POST /models/{model_id}/download` | Optional JSON fields `gguf_file`, `extra_gguf_files`, `source_revision`, `source_repository`, `registry_card_id`, `artifact_bundle_id`, `artifact_role`, `owner_model_id`, and `owner_registry_card_id` carry the exact artifact/companion selection described under public store downloads. Starts or observes the store transfer; completion is separate. |
+| `POST /models/{model_id}/download` | Optional JSON fields `gguf_file`, `extra_gguf_files`, `source_revision`, `source_repository`, `registry_card_id`, `artifact_bundle_id`, `artifact_role`, `owner_model_id`, and `owner_registry_card_id` carry the exact artifact/companion selection described under public store downloads. Starts or observes the store transfer; completion is separate. A base request naming a signed card other than the registry's current one answers `409` while the store holds that current card; the caller reads the store's registry again before it retries. An explicit `registry_card_id` the store host cannot verify also answers `409`. |
 | `GET /models/{model_id}/download/status` | Model ID only. Returns `modelId`, `sourceRevision`, `status`, `progress`, and `error`; an unknown transfer returns `404`. |
 | `DELETE /models/{model_id}/download` | Model ID only. Cancels the transfer and returns progress plus `cancelled: true`; no cancellable transfer returns `409`. Partial files remain resumable. |
 | `GET /downloads` | No parameters. Returns pending, active, and failed transfers, including progress and actionable errors. |
