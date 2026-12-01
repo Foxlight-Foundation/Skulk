@@ -1014,17 +1014,12 @@ class ModelStore:
         """
         from skulk.download.download_utils import write_source_revision_marker
 
-        base_norm = os.path.normpath(os.fspath(self._store_path))
-        model_norm = os.path.normpath(os.fspath(model_path))
-        if model_norm == base_norm or not model_norm.startswith(base_norm + os.sep):
+        base_real = os.path.realpath(os.fspath(self._store_path))
+        model_real = os.path.realpath(os.fspath(model_path))
+        if model_real == base_real or not model_real.startswith(base_real + os.sep):
             raise ValueError(f"Model path must be contained by the store: {model_path}")
-        resolved_root = Path(base_norm).resolve()
-        resolved_model_path = Path(model_norm).resolve()
-        if (
-            resolved_model_path == resolved_root
-            or not resolved_model_path.is_relative_to(resolved_root)
-        ):
-            raise ValueError(f"Model path must be contained by the store: {model_path}")
+        resolved_root = Path(base_real)
+        resolved_model_path = Path(model_real)
         relative_path = str(resolved_model_path.relative_to(resolved_root))
         effective_files = list(files)
         if installed_card is not None:
