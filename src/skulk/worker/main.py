@@ -929,14 +929,72 @@ def _runner_failed_wedged(status: RunnerStatus | None) -> bool:
     )
 
 
+def _local_windows_usable_vram() -> Memory | None:
+    """Usable discrete-GPU VRAM on a Windows node, or ``None`` for UMA / CPU-only."""
+    from skulk.shared.backends import probe_node_backends
+    from skulk.utils.info_gatherer.nvidia_gpu import (
+        has_nvidia_gpu,
+        load_nvml,
+        prefer_nvidia_telemetry,
+    )
+    from skulk.utils.info_gatherer.nvidia_gpu import (
+        read_accelerator_metrics as read_nvidia_accelerator_metrics,
+    )
+    from skulk.utils.info_gatherer.windows_gpu import (
+        dxgi_accelerator_metrics,
+        dxgi_vendor,
+        is_unified_dxgi_adapter,
+        preferred_gpu_telemetry_vendor,
+        read_dxgi_adapters,
+        select_primary_dxgi_adapter,
+    )
+
+    backends = probe_node_backends()
+    if not any(backend_offloads_to_vram(tag) for tag in backends):
+        return None
+    vendor_preference = preferred_gpu_telemetry_vendor()
+    primary_dxgi = select_primary_dxgi_adapter(
+        read_dxgi_adapters(), preferred_vendor=vendor_preference
+    )
+    accelerator = None
+    if (
+        prefer_nvidia_telemetry()
+        or primary_dxgi is None
+        or (
+            dxgi_vendor(primary_dxgi.vendor_id) == "nvidia"
+            and not is_unified_dxgi_adapter(primary_dxgi)
+        )
+    ):
+        nvml = load_nvml()
+        if nvml is not None and has_nvidia_gpu(nvml):
+            accelerator = read_nvidia_accelerator_metrics(nvml)
+    if accelerator is None and primary_dxgi is not None:
+        accelerator = dxgi_accelerator_metrics(primary_dxgi)
+    if accelerator is None or accelerator.vendor not in ("amd", "nvidia", "intel"):
+        return None
+    if accelerator.vendor == "intel" and accelerator.unified_memory is True:
+        return None
+    if is_gb10_accelerator(accelerator):
+        return gb10_unified_memory_pool(
+            accelerator, MemoryUsage.from_local_gpu_wireable()
+        )
+    total = accelerator.vram_total_bytes
+    if not total or total <= 0:
+        return None
+    available = max(0, total - (accelerator.vram_used_bytes or 0))
+    ceiling = int(total * GPU_VRAM_WORKING_SET_FRACTION)
+    return Memory.from_bytes(min(available, ceiling))
+
+
 def _local_usable_vram() -> Memory | None:
     """Usable discrete-GPU VRAM on THIS node, or ``None`` if it has no discrete GPU.
 
     The worker counterpart of the master's ``usable_vram_by_node``: a GPU-offload
-    node (AMD/Linux amdgpu) allocates a shard from its VRAM pool, not system RAM,
-    so the local pre-spawn fit guard must size against VRAM or it would falsely
-    refuse a placement the VRAM-aware master correctly admitted. Reads the local
-    amdgpu sysfs (passive, the same source as the telemetry collector). It mirrors
+    node (AMD/NVIDIA/Intel on Linux or Windows) allocates a shard from its VRAM
+    pool, not system RAM, so the local pre-spawn fit guard must size against VRAM
+    or it would falsely refuse a placement the VRAM-aware master correctly
+    admitted. Reads local sysfs/NVML on Linux and NVML/DXGI on Windows (passive,
+    the same sources as the telemetry collectors). It mirrors
     the master's two architectures so the two checks agree:
 
     * Discrete GPU: ``min(vram_total - vram_used, GPU_VRAM_WORKING_SET_FRACTION x
@@ -952,12 +1010,14 @@ def _local_usable_vram() -> Memory | None:
     NVIDIA GB10 nodes use the CUDA-memory fallback when NVML lacks memory and
     bound their shared pool by current host RAM. Other NVIDIA GPUs take the
     discrete-GPU path from NVML readings.
-    Returns ``None`` on Apple unified-memory nodes (no amdgpu device), which keep
-    the system-RAM path. The master is the backend authority that decides a shard
-    belongs on this GPU node in the first place.
+    Returns ``None`` on Apple unified-memory nodes and Windows UMA iGPUs, which
+    keep the system-RAM path. The master is the backend authority that decides a
+    shard belongs on this GPU node in the first place.
     """
-    # Both collectors are Linux-only; bail before any import attempt so
-    # macOS shard-fit checks never pay repeated pynvml import probes.
+    if sys.platform == "win32":
+        return _local_windows_usable_vram()
+    # Linux collectors only below; bail before any import attempt so macOS
+    # shard-fit checks never pay repeated pynvml import probes.
     if sys.platform != "linux":
         return None
 

@@ -9,7 +9,8 @@ from skulk.shared.types.common import NodeId
 from skulk.shared.types.memory import Memory
 from skulk.shared.types.profiling import AcceleratorMetrics, MemoryUsage
 from skulk.shared.types.worker.shards import PipelineShardMetadata
-from skulk.utils.info_gatherer import linux_gpu, nvidia_gpu
+from skulk.utils.info_gatherer import linux_gpu, nvidia_gpu, windows_gpu
+from skulk.utils.info_gatherer.windows_gpu import DxgiAdapterReading
 from skulk.worker.main import Worker
 
 
@@ -341,3 +342,92 @@ def test_recommended_carve_apu_local_fit_matches_the_master(
     assert usable.in_bytes == carve_usable + host_share
     assert worker_main._local_unified_memory_gpu()  # pyright: ignore[reportPrivateUsage]
     assert worker_main._local_carve_first_gpu()  # pyright: ignore[reportPrivateUsage]
+
+
+def test_windows_local_usable_vram_matches_discrete_vs_uma_adapters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows discrete GPUs size pre-load fit against VRAM, while UMA iGPUs use host RAM."""
+    monkeypatch.setattr(worker_main.sys, "platform", "win32")
+    monkeypatch.setattr(nvidia_gpu, "prefer_nvidia_telemetry", lambda: False)
+    monkeypatch.setattr(windows_gpu, "preferred_gpu_telemetry_vendor", lambda: None)
+
+    discrete_amd = DxgiAdapterReading(
+        description="AMD Radeon RX 7900 XTX",
+        vendor_id=0x1002,
+        device_id=0x744C,
+        flags=0,
+        dedicated_video_memory_bytes=Memory.from_gb(24).in_bytes,
+        shared_system_memory_bytes=Memory.from_gb(16).in_bytes,
+        local_budget_bytes=Memory.from_gb(23).in_bytes,
+        local_usage_bytes=Memory.from_gb(4).in_bytes,
+        non_local_budget_bytes=Memory.from_gb(15).in_bytes,
+    )
+    uma_intel = DxgiAdapterReading(
+        description="Intel(R) Graphics",
+        vendor_id=0x8086,
+        device_id=0x46D4,
+        flags=0,
+        dedicated_video_memory_bytes=128 * 1024 * 1024,
+        shared_system_memory_bytes=Memory.from_gb(8).in_bytes,
+        local_budget_bytes=Memory.from_gb(8).in_bytes,
+        local_usage_bytes=Memory.from_gb(1).in_bytes,
+        non_local_budget_bytes=0,
+    )
+
+    monkeypatch.setattr(
+        backends, "probe_node_backends", lambda: frozenset({"llama_server", "llama_server-vulkan"})
+    )
+    monkeypatch.setattr(windows_gpu, "read_dxgi_adapters", lambda: [discrete_amd])
+    monkeypatch.setattr(nvidia_gpu, "load_nvml", lambda: None)
+    usable = worker_main._local_usable_vram()  # pyright: ignore[reportPrivateUsage]
+    assert usable is not None
+    assert usable.in_bytes == Memory.from_gb(20).in_bytes
+
+    # CPU-only lane on a discrete-GPU Windows node stays on system RAM.
+    monkeypatch.setattr(
+        backends, "probe_node_backends", lambda: frozenset({"llama_server", "llama_server-cpu"})
+    )
+    assert worker_main._local_usable_vram() is None  # pyright: ignore[reportPrivateUsage]
+
+    # UMA Intel iGPU returns None so the worker checks live system RAM.
+    monkeypatch.setattr(
+        backends, "probe_node_backends", lambda: frozenset({"llama_server", "llama_server-vulkan"})
+    )
+    monkeypatch.setattr(windows_gpu, "read_dxgi_adapters", lambda: [uma_intel])
+    assert worker_main._local_usable_vram() is None  # pyright: ignore[reportPrivateUsage]
+
+    # Discrete NVIDIA GPU prefers NVML readings on Windows.
+    discrete_nvidia = DxgiAdapterReading(
+        description="NVIDIA GeForce RTX 4090",
+        vendor_id=0x10DE,
+        device_id=0x2684,
+        flags=0,
+        dedicated_video_memory_bytes=Memory.from_gb(24).in_bytes,
+        shared_system_memory_bytes=Memory.from_gb(16).in_bytes,
+        local_budget_bytes=Memory.from_gb(23).in_bytes,
+        local_usage_bytes=Memory.from_gb(2).in_bytes,
+        non_local_budget_bytes=Memory.from_gb(15).in_bytes,
+    )
+    monkeypatch.setattr(
+        backends, "probe_node_backends", lambda: frozenset({"llama_server", "llama_server-cuda"})
+    )
+    monkeypatch.setattr(windows_gpu, "read_dxgi_adapters", lambda: [discrete_nvidia])
+    monkeypatch.setattr(nvidia_gpu, "load_nvml", lambda: object())
+
+    def has_nvml_gpu(_nvml: object) -> bool:
+        return True
+
+    def nvml_metrics(_nvml: object) -> AcceleratorMetrics:
+        return AcceleratorMetrics(
+            vendor="nvidia",
+            name="NVIDIA GeForce RTX 4090",
+            vram_total_bytes=Memory.from_gb(24).in_bytes,
+            vram_used_bytes=Memory.from_gb(6).in_bytes,
+        )
+
+    monkeypatch.setattr(nvidia_gpu, "has_nvidia_gpu", has_nvml_gpu)
+    monkeypatch.setattr(nvidia_gpu, "read_accelerator_metrics", nvml_metrics)
+    nvidia_usable = worker_main._local_usable_vram()  # pyright: ignore[reportPrivateUsage]
+    assert nvidia_usable is not None
+    assert nvidia_usable.in_bytes == Memory.from_gb(18).in_bytes

@@ -214,6 +214,7 @@ jobs:
           src/skulk/facts/tests/test_derive.py
           src/skulk/provisioning/tests/test_llama_server.py
           src/skulk/utils/info_gatherer/tests/test_windows_gpu.py
+          src/skulk/worker/tests/test_fit_pool_selection.py
           src/skulk/worker/tests/unittests/test_runner/test_platform_cleanup.py
           src/skulk/shared/tests/test_election.py
           src/skulk/utils/tests/test_local_transport.py
