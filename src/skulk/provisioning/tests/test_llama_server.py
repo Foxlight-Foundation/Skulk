@@ -91,11 +91,9 @@ def _pin_fake_artifact(
     if corrupt_checksum:
         sha256 = "0" * 64
     artifact = EngineArtifact(asset_name="fake.tar.gz", sha256=sha256)
-    import platform as platform_module
-
-    monkeypatch.setitem(
-        LLAMA_SERVER_ARTIFACTS, (platform_module.machine(), "vulkan"), artifact
-    )
+    monkeypatch.setattr(provisioning.sys, "platform", "linux")
+    monkeypatch.setattr(provisioning.platform_module, "machine", lambda: "x86_64")
+    monkeypatch.setitem(LLAMA_SERVER_ARTIFACTS, ("x86_64", "vulkan"), artifact)
 
     def _fake_download(art: EngineArtifact, destination: Path) -> None:
         destination.write_bytes(archive)
