@@ -1,6 +1,8 @@
 # pyright: reportPrivateUsage=false
 """Gathering-side tests: env classification, device-list parsing, injection."""
 
+import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import cast
 from unittest.mock import Mock
@@ -14,10 +16,34 @@ from skulk.shared.types.node_facts import LlamaServerDeviceProbe
 from skulk.utils.info_gatherer.nvidia_gpu import NvmlLike
 
 
-def _make_executable(path: Path) -> Path:
-    path.write_text("#!/bin/sh\n")
+def _write_stub_script(
+    path: Path,
+    *,
+    stdout_lines: Sequence[str] = (),
+    stderr_lines: Sequence[str] = (),
+    exit_code: int = 0,
+) -> Path:
+    """Write a tiny cross-platform executable stub script (``.cmd`` on Windows)."""
+    if sys.platform == "win32":
+        target = path.with_suffix(".cmd")
+        lines = ["@echo off"]
+        lines.extend(f"echo {line}" for line in stdout_lines)
+        lines.extend(f"echo {line} 1>&2" for line in stderr_lines)
+        lines.append(f"exit /b {exit_code}")
+        target.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+        return target
+    lines = ["#!/bin/sh"]
+    lines.extend(f'echo "{line}"' for line in stdout_lines)
+    lines.extend(f'echo "{line}" >&2' for line in stderr_lines)
+    if exit_code != 0:
+        lines.append(f"exit {exit_code}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     path.chmod(0o755)
     return path
+
+
+def _make_executable(path: Path) -> Path:
+    return _write_stub_script(path)
 
 
 # --- --list-devices parsing ----------------------------------------------
@@ -239,13 +265,13 @@ def test_device_probe_skipped_when_declaration_answers(
 
 def test_device_probe_runs_real_binary(tmp_path: Path) -> None:
     # A stub llama-server that answers --list-devices like a CUDA build.
-    binary = tmp_path / "llama-server"
-    binary.write_text(
-        "#!/bin/sh\n"
-        'echo "Available devices:"\n'
-        'echo "  CUDA0: NVIDIA A40 (46068 MiB, 45403 MiB free)"\n'
+    binary = _write_stub_script(
+        tmp_path / "llama-server",
+        stdout_lines=(
+            "Available devices:",
+            "  CUDA0: NVIDIA A40 (46068 MiB, 45403 MiB free)",
+        ),
     )
-    binary.chmod(0o755)
     facts = gather_node_facts(
         env={"SKULK_LLAMA_SERVER_BIN": str(binary)},
         platform="linux",
@@ -257,11 +283,11 @@ def test_device_probe_runs_real_binary(tmp_path: Path) -> None:
 
 
 def test_device_probe_unsupported_flag(tmp_path: Path) -> None:
-    binary = tmp_path / "llama-server"
-    binary.write_text(
-        '#!/bin/sh\necho "error: invalid argument: --list-devices" >&2\nexit 1\n'
+    binary = _write_stub_script(
+        tmp_path / "llama-server",
+        stderr_lines=("error: invalid argument: --list-devices",),
+        exit_code=1,
     )
-    binary.chmod(0o755)
     facts = gather_node_facts(
         env={"SKULK_LLAMA_SERVER_BIN": str(binary)},
         platform="linux",
@@ -272,9 +298,11 @@ def test_device_probe_unsupported_flag(tmp_path: Path) -> None:
 
 
 def test_device_probe_crash_is_failed(tmp_path: Path) -> None:
-    binary = tmp_path / "llama-server"
-    binary.write_text("#!/bin/sh\necho boom >&2\nexit 7\n")
-    binary.chmod(0o755)
+    binary = _write_stub_script(
+        tmp_path / "llama-server",
+        stderr_lines=("boom",),
+        exit_code=7,
+    )
     facts = gather_node_facts(
         env={"SKULK_LLAMA_SERVER_BIN": str(binary)},
         platform="linux",
@@ -290,11 +318,11 @@ def test_nvidia_smi_on_path_without_gpu_is_not_presence(
 ) -> None:
     # CUDA toolkit images run without a GPU: nvidia-smi exists but cannot
     # list a device, and must not fabricate a presence fact (PR #615 review).
-    fake_smi = tmp_path / "nvidia-smi"
-    fake_smi.write_text(
-        '#!/bin/sh\necho "Unable to determine the device handle" >&2\nexit 6\n'
+    fake_smi = _write_stub_script(
+        tmp_path / "nvidia-smi",
+        stderr_lines=("Unable to determine the device handle",),
+        exit_code=6,
     )
-    fake_smi.chmod(0o755)
 
     def _fake_which(name: str) -> str:
         return str(fake_smi)
@@ -306,9 +334,10 @@ def test_nvidia_smi_on_path_without_gpu_is_not_presence(
 def test_nvidia_smi_listing_a_device_is_presence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    fake_smi = tmp_path / "nvidia-smi"
-    fake_smi.write_text('#!/bin/sh\necho "GPU 0: NVIDIA A40 (UUID: GPU-abc)"\n')
-    fake_smi.chmod(0o755)
+    fake_smi = _write_stub_script(
+        tmp_path / "nvidia-smi",
+        stdout_lines=("GPU 0: NVIDIA A40 (UUID: GPU-abc)",),
+    )
 
     def _fake_which(name: str) -> str:
         return str(fake_smi)
@@ -320,13 +349,13 @@ def test_nvidia_smi_listing_a_device_is_presence(
 def test_cpp_declaration_does_not_suppress_device_probe(tmp_path: Path) -> None:
     # Only the SERVER-specific declaration answers for the server binary; a
     # llama.cpp declaration must not skip the probe (PR #615 review).
-    binary = tmp_path / "llama-server"
-    binary.write_text(
-        "#!/bin/sh\n"
-        'echo "Available devices:"\n'
-        'echo "  Vulkan0: AMD Radeon Graphics (8192 MiB, 8000 MiB free)"\n'
+    binary = _write_stub_script(
+        tmp_path / "llama-server",
+        stdout_lines=(
+            "Available devices:",
+            "  Vulkan0: AMD Radeon Graphics (8192 MiB, 8000 MiB free)",
+        ),
     )
-    binary.chmod(0o755)
     facts = gather_node_facts(
         env={
             "SKULK_LLAMA_SERVER_BIN": str(binary),
@@ -347,13 +376,11 @@ def test_loader_error_echoing_flag_is_failed_not_unsupported(
     # must classify as failed, not unsupported: unsupported falls back to
     # vendor inference, which would advertise GPU capability for a binary
     # that cannot run (PR #615 review).
-    binary = tmp_path / "llama-server"
-    binary.write_text(
-        "#!/bin/sh\n"
-        'echo "error while loading shared libraries (argv: --list-devices)" >&2\n'
-        "exit 127\n"
+    binary = _write_stub_script(
+        tmp_path / "llama-server",
+        stderr_lines=("error while loading shared libraries [argv: --list-devices]",),
+        exit_code=127,
     )
-    binary.chmod(0o755)
     facts = gather_node_facts(
         env={"SKULK_LLAMA_SERVER_BIN": str(binary)},
         platform="linux",

@@ -354,6 +354,21 @@ def _intel_gpu_facts(drm_root: Path) -> tuple[GpuDeviceFact, ...]:
     return tuple(facts)
 
 
+_WINDOWS_EXECUTABLE_SUFFIXES = (".exe", ".cmd", ".bat", ".com")
+
+
+def _is_host_executable(path: str) -> bool:
+    """Return whether ``path`` is executable by ``subprocess`` on this host OS.
+
+    Windows' ``os.access(..., os.X_OK)`` returns ``True`` for every existing
+    file regardless of extension, so non-executable files are distinguished by
+    ``PATHEXT`` executable suffixes there.
+    """
+    if os.name == "nt":
+        return Path(path).suffix.lower() in _WINDOWS_EXECUTABLE_SUFFIXES
+    return os.access(path, os.X_OK)
+
+
 def _binary_fact(env_var: str, env: Mapping[str, str]) -> EngineBinaryFact:
     """Classify one engine-binary declaration into an :class:`EngineBinaryFact`."""
     configured = env.get(env_var, "").strip()
@@ -362,7 +377,7 @@ def _binary_fact(env_var: str, env: Mapping[str, str]) -> EngineBinaryFact:
     state: EngineBinaryState
     if not os.path.isfile(configured):
         state = "missing"
-    elif not os.access(configured, os.X_OK):
+    elif not _is_host_executable(configured):
         state = "not_executable"
     else:
         state = "ok"

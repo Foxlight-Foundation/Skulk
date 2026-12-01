@@ -134,8 +134,9 @@ def _never_install_wheels(  # pyright: ignore[reportUnusedFunction] - autouse
     def _no_install(installed_facts: object) -> bool:
         return False
 
-    # Existing synthetic NVIDIA facts model the established x86_64 wheel lane.
-    # Tests for the narrower arm64 kernel contract override this explicitly.
+    # Existing synthetic NVIDIA/Linux facts model the established Linux x86_64
+    # lane; Windows tests pass platform="win32" explicitly.
+    monkeypatch.setattr(provisioning.sys, "platform", "linux")
     monkeypatch.setattr(provisioning.platform_module, "machine", lambda: "x86_64")
     monkeypatch.setattr(provisioning, "try_install_cuda_wheel", _no_install)
     # Hermetic against the host: a real user-installed CUDA engine or a

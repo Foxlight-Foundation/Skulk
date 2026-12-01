@@ -36,10 +36,16 @@ from typing import AbstractSet, Final, Literal
 
 from loguru import logger
 
+_WINDOWS_EXECUTABLE_SUFFIXES: Final = (".exe", ".cmd", ".bat", ".com")
+
 
 def _is_executable_file(path: str) -> bool:
-    """Whether ``path`` names an existing executable file."""
-    return os.path.isfile(path) and os.access(path, os.X_OK)
+    """Whether ``path`` names an existing executable file on this OS."""
+    if not os.path.isfile(path):
+        return False
+    if os.name == "nt":
+        return Path(path).suffix.lower() in _WINDOWS_EXECUTABLE_SUFFIXES
+    return os.access(path, os.X_OK)
 
 
 EngineType = Literal[
