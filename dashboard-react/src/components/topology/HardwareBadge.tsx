@@ -7,6 +7,10 @@ const APPLE_LOGO_PATH =
 const APPLE_LOGO_WIDTH = 814;
 const APPLE_LOGO_HEIGHT = 1000;
 
+const WINDOWS_LOGO_PATH =
+  'M0 0h11v11H0V0zm13 0h11v11H13V0zM0 13h11v11H0V13zm13 0h11v11H13V13z';
+const WINDOWS_LOGO_SIZE = 24;
+
 /** Props for the compact vendor identity badge beside a topology node. */
 export interface HardwareBadgeProps {
   /** Best-effort hardware family resolved from node telemetry. */
@@ -22,6 +26,18 @@ function AppleMark({ color }: { color: string }) {
       d={APPLE_LOGO_PATH}
       fill={color}
       transform={`translate(${(48 - width) / 2}, ${(34 - height) / 2}) scale(${scale})`}
+    />
+  );
+}
+
+function WindowsMark({ color }: { color: string }) {
+  const size = 16;
+  const scale = size / WINDOWS_LOGO_SIZE;
+  return (
+    <path
+      d={WINDOWS_LOGO_PATH}
+      fill={color}
+      transform={`translate(${(48 - size) / 2}, ${(34 - size) / 2}) scale(${scale})`}
     />
   );
 }
@@ -47,6 +63,7 @@ export function HardwareBadge({ model }: HardwareBadgeProps) {
         width={48}
       />
       {isApple ? <AppleMark color={theme.colors.topologyNodeText} /> : null}
+      {model === 'windows-pc' ? <WindowsMark color={theme.colors.topologyNodeText} /> : null}
       {model === 'amd-strix' ? (
         <text
           dominantBaseline="middle"

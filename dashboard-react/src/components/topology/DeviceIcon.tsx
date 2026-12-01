@@ -7,6 +7,10 @@ const APPLE_LOGO_PATH =
 const LOGO_NATIVE_WIDTH = 814;
 const LOGO_NATIVE_HEIGHT = 1000;
 
+const WINDOWS_LOGO_PATH =
+  'M0 0h11v11H0V0zm13 0h11v11H13V0zM0 13h11v11H0V13zm13 0h11v11H13V13z';
+const WINDOWS_LOGO_SIZE = 24;
+
 /** Centered Apple mark shared by the Mac glyphs. The desktop Macs fill it
  *  with the device outline colour so the mark always matches the case's
  *  wire in both palettes; the MacBook keeps its white-on-screen fill. Marks
@@ -20,6 +24,18 @@ function AppleMark({ cx, centerY, targetH, fill, opacity = 0.85 }: { cx: number;
   const y = centerY - targetH / 2;
   return (
     <path d={APPLE_LOGO_PATH} transform={`translate(${x}, ${y}) scale(${scale})`}
+      fill={fill} opacity={opacity} />
+  );
+}
+
+/** Centered four-pane Windows mark shared by Windows PC glyphs. */
+function WindowsMark({ cx, centerY, targetH, fill, opacity = 0.85 }: { cx: number; centerY: number; targetH: number; fill: string; opacity?: number }) {
+  if (targetH < 10) return null;
+  const scale = targetH / WINDOWS_LOGO_SIZE;
+  const x = cx - targetH / 2;
+  const y = centerY - targetH / 2;
+  return (
+    <path d={WINDOWS_LOGO_PATH} transform={`translate(${x}, ${y}) scale(${scale})`}
       fill={fill} opacity={opacity} />
   );
 }
@@ -60,6 +76,7 @@ export function DeviceIcon({
   if (model === 'mac-studio') return <MacStudio {...common} bodyColor={bodyColor} />;
   if (model === 'mac-mini') return <MacMini {...common} bodyColor={bodyColor} />;
   if (model === 'macbook-pro') return <MacBookPro {...common} bodyColor={bodyColor} />;
+  if (model === 'windows-pc') return <WindowsPc {...common} bodyColor={bodyColor} />;
   if (model === 'amd-strix') return <AmdStrix {...common} bodyColor={bodyColor} labelColor={labelColor} />;
   if (model === 'nvidia-gpu') return <NvidiaGpu {...common} bodyColor={bodyColor} />;
   return <HexagonDefault {...common} fillColor={fillColor} />;
@@ -155,6 +172,45 @@ function MacMini({ cx, cy, width, height, ramPercent, wireColor, strokeWidth, cl
           body alone reads low because the top-surface strip adds visual
           height above it) */}
       <AppleMark cx={cx} centerY={y + boxH * 0.47} targetH={bodyH * 0.52} fill={wireColor} />
+    </g>
+  );
+}
+
+interface WindowsPcProps {
+  cx: number; cy: number; width: number; height: number;
+  ramPercent: number; wireColor: string; strokeWidth: number; clipId: string;
+  bodyColor: string; ramColor: string;
+}
+
+function WindowsPc({ cx, cy, width, height, ramPercent, wireColor, strokeWidth, clipId, bodyColor, ramColor }: WindowsPcProps) {
+  const boxW = width * 0.85;
+  const boxH = height * 0.58;
+  const x = cx - boxW / 2;
+  const y = cy - boxH / 2;
+  const cornerRadius = 3;
+  const memFillH = (ramPercent / 100) * boxH;
+  const slotH = boxH * 0.18;
+  const vSlotW = boxW * 0.045;
+  const vSlotY = y + boxH * 0.41;
+
+  return (
+    <g>
+      <defs>
+        <clipPath id={`${clipId}-windows`}>
+          <rect x={x} y={y} width={boxW} height={boxH} rx={cornerRadius - 1} />
+        </clipPath>
+      </defs>
+      <rect x={x} y={y} width={boxW} height={boxH} rx={cornerRadius}
+        fill={bodyColor} stroke={wireColor} strokeWidth={strokeWidth} />
+      {ramPercent > 0 && (
+        <rect x={x} y={y + (boxH - memFillH)} width={boxW} height={memFillH}
+          fill={ramColor} clipPath={`url(#${clipId}-windows)`} />
+      )}
+      {[cx - boxW * 0.34, cx - boxW * 0.24].map((vx, i) => (
+        <rect key={i} x={vx - vSlotW / 2} y={vSlotY} width={vSlotW} height={slotH}
+          fill="rgba(0,0,0,0.35)" rx={1.2} />
+      ))}
+      <WindowsMark cx={cx} centerY={y + boxH / 2} targetH={boxH * 0.42} fill={wireColor} />
     </g>
   );
 }

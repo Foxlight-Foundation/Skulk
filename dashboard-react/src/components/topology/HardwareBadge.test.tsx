@@ -57,4 +57,13 @@ describe('HardwareBadge', () => {
       expect(badge.querySelectorAll('rect')).toHaveLength(1);
     },
   );
+
+  it('uses only a centered Windows mark for windows-pc', async () => {
+    const badge = await renderBadge('windows-pc');
+    const path = badge.querySelector('path');
+    expect(path).not.toBeNull();
+    expect(path?.getAttribute('transform')).toContain('translate(16, 9)');
+    expect(badge.querySelector('text')).toBeNull();
+    expect(badge.querySelectorAll('rect')).toHaveLength(1);
+  });
 });
