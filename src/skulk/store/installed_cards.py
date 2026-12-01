@@ -53,18 +53,10 @@ def installed_artifact_directory(model_id: ModelId, downloaded_path: Path) -> Pa
     use that directory. Store-staged artifacts already return their own root.
     """
 
-    models_root = SKULK_MODELS_DIR.resolve()
-    canonical_directory = (models_root / model_id.normalize()).resolve()
-    if canonical_directory == models_root or not canonical_directory.is_relative_to(
-        models_root
-    ):
-        raise ValueError(
-            f"Model directory must be contained by {SKULK_MODELS_DIR}: {model_id}"
-        )
-    resolved_download = downloaded_path.resolve()
+    canonical_directory = SKULK_MODELS_DIR / model_id.normalize()
     if (
-        resolved_download == canonical_directory
-        or canonical_directory in resolved_download.parents
+        downloaded_path == canonical_directory
+        or canonical_directory in downloaded_path.parents
     ):
         return canonical_directory
     return downloaded_path.parent if downloaded_path.is_file() else downloaded_path
@@ -745,16 +737,11 @@ def _replace_text_atomically(destination: Path, text: str) -> None:
     independent without pushing deep Windows model directories past ``MAX_PATH``.
     """
 
-    resolved_destination = destination.resolve()
-    parent_directory = resolved_destination.parent
-    stem = resolved_destination.name[:16]
-    candidate_temporary = (
-        parent_directory / f".{stem}.{uuid.uuid4().hex[:12]}.tmp"
-    ).resolve()
-    if not candidate_temporary.is_relative_to(parent_directory):
-        raise ValueError("Temporary installed-card path escaped its parent directory")
-    temporary = _fs_path(candidate_temporary)
-    target = _fs_path(resolved_destination)
+    stem = destination.name[:16]
+    temporary = _fs_path(
+        destination.with_name(f".{stem}.{uuid.uuid4().hex[:12]}.tmp")
+    )
+    target = _fs_path(destination)
     try:
         temporary.write_text(text, encoding="utf-8")
         temporary.replace(target)
@@ -765,13 +752,10 @@ def _replace_text_atomically(destination: Path, text: str) -> None:
 def write_installed_card(model_directory: Path, record: InstalledCardRecord) -> Path:
     """Atomically persist ``record`` beside its artifact files."""
 
-    resolved_root = model_directory.resolve()
-    destination = (resolved_root / INSTALLED_CARD_RELATIVE_PATH).resolve()
-    if destination == resolved_root or not destination.is_relative_to(resolved_root):
-        raise ValueError("Installed-card path escaped its artifact directory")
+    destination = installed_card_path(model_directory)
     _fs_path(destination.parent).mkdir(parents=True, exist_ok=True)
     _replace_text_atomically(destination, record.model_dump_json(indent=2))
-    return installed_card_path(model_directory)
+    return destination
 
 
 def _external_record_path(
