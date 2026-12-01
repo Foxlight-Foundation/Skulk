@@ -702,6 +702,25 @@ def build_installed_card_record(
     return record
 
 
+def _fs_path(path: Path) -> Path:
+    """Return a Win32 extended-length ``Path`` when ``path`` approaches ``MAX_PATH``.
+
+    Model store and staging directories embed the repository name, a 40-hex
+    revision, and a bundle identifier, so sidecar paths under a default Windows
+    profile routinely cross 259 characters when ``LongPathsEnabled`` is off.
+    Prefixing normalized absolute Win32 paths with ``\\\\?\\`` lifts the Win32
+    file API limit to 32,767 characters without administrator policy changes.
+    """
+    if os.name != "nt":
+        return path
+    raw = os.path.abspath(os.fspath(path))
+    if raw.startswith("\\\\?\\") or len(raw) < 230:
+        return path
+    if raw.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + raw[2:])
+    return Path("\\\\?\\" + raw)
+
+
 def installed_card_path(model_directory: Path) -> Path:
     """Return the reserved installed-card sidecar path for an artifact."""
 
@@ -714,16 +733,18 @@ def _replace_text_atomically(destination: Path, text: str) -> None:
     Two writers in one process, such as a model store finishing a download
     while the artifact inventory associates the same directory, once shared a
     PID-named temporary file, so the second rename found it already consumed
-    and failed the download. A per-write name keeps concurrent writers
-    independent; the last rename wins with a complete record either way.
+    and failed the download. A compact per-write name keeps concurrent writers
+    independent without pushing deep Windows model directories past ``MAX_PATH``.
     """
 
-    temporary = destination.with_name(
-        f".{destination.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    stem = destination.name[:16]
+    temporary = _fs_path(
+        destination.with_name(f".{stem}.{uuid.uuid4().hex[:12]}.tmp")
     )
+    target = _fs_path(destination)
     try:
-        temporary.write_text(text)
-        temporary.replace(destination)
+        temporary.write_text(text, encoding="utf-8")
+        temporary.replace(target)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -732,7 +753,7 @@ def write_installed_card(model_directory: Path, record: InstalledCardRecord) -> 
     """Atomically persist ``record`` beside its artifact files."""
 
     destination = installed_card_path(model_directory)
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    _fs_path(destination.parent).mkdir(parents=True, exist_ok=True)
     _replace_text_atomically(destination, record.model_dump_json(indent=2))
     return destination
 
@@ -778,7 +799,7 @@ def write_installed_card_with_fallback(
 def read_installed_card(model_directory: Path) -> InstalledCardRecord | None:
     """Load a local installed-card record, returning ``None`` when absent."""
 
-    path = installed_card_path(model_directory)
+    path = _fs_path(installed_card_path(model_directory))
     if not path.is_file():
         return None
     return InstalledCardRecord.model_validate_json(path.read_bytes(), strict=False)

@@ -3,6 +3,7 @@ import platform
 import socket
 import subprocess
 import sys
+import sysconfig
 from subprocess import CalledProcessError
 
 import psutil
@@ -12,6 +13,12 @@ from skulk.shared.types.profiling import InterfaceType, NetworkInterfaceInfo
 from skulk.utils.info_gatherer.nvidia_gpu import (
     load_nvml,
     read_nvidia_device_name,
+)
+from skulk.utils.info_gatherer.windows_gpu import (
+    WindowsSystemRegistry,
+    format_windows_os_build,
+    format_windows_os_version,
+    read_windows_system_registry,
 )
 
 # DMI fields are frequently populated with OEM placeholder junk; treat these
@@ -52,18 +59,52 @@ def _linux_os_pretty_name() -> str:
     return ""
 
 
+def host_architecture(
+    *,
+    current_platform: str | None = None,
+    built_platform: str | None = None,
+    machine: str | None = None,
+) -> str:
+    """Return the normalized CPU architecture for this host.
+
+    On Windows ``platform.machine()`` reads ``PROCESSOR_ARCHITECTURE`` from the
+    process environment, which is empty in stripped service environments and
+    answers ``AMD64`` rather than ``x86_64``. Read what the interpreter was
+    built for (``sysconfig.get_platform()``) first so Windows nodes always
+    report ``x86_64`` or ``aarch64`` consistently.
+    """
+    active_platform = sys.platform if current_platform is None else current_platform
+    if active_platform == "win32":
+        tag = (
+            sysconfig.get_platform() if built_platform is None else built_platform
+        ).lower()
+        if tag == "win-amd64":
+            return "x86_64"
+        if tag == "win-arm64":
+            return "aarch64"
+    raw_machine = (platform.machine() if machine is None else machine).strip().lower()
+    if raw_machine == "amd64":
+        return "x86_64"
+    if raw_machine == "arm64" and active_platform != "darwin":
+        return "aarch64"
+    return raw_machine
+
+
 def get_os_version() -> str:
     """Return the OS version string for this node.
 
     On macOS this is the macOS version (e.g. ``"15.3"``). On Linux it is the
     distro pretty name from ``/etc/os-release`` (e.g. ``"Ubuntu 26.04 LTS"``),
-    falling back to the bare platform name.
+    falling back to the bare platform name. On Windows it is the edition and
+    release from the registry (e.g. ``"Windows 11 Pro 25H2"``).
     """
     if sys.platform == "darwin":
         version = platform.mac_ver()[0]
         return version if version else "Unknown"
     if sys.platform.startswith("linux"):
         return _linux_os_pretty_name() or platform.system() or "Unknown"
+    if sys.platform == "win32":
+        return format_windows_os_version(read_windows_system_registry())
     return platform.system() or "Unknown"
 
 
@@ -71,11 +112,13 @@ async def get_os_build_version() -> str:
     """Return the OS build version string.
 
     macOS: the build version (e.g. ``"24D5055b"``). Linux: the kernel release
-    (e.g. ``"6.14.0-12-generic"``), the closest build analog. Other platforms:
-    ``"Unknown"``.
+    (e.g. ``"6.14.0-12-generic"``), the closest build analog. Windows:
+    ``"<build>.<ubr>"`` (e.g. ``"26200.9974"``). Other platforms: ``"Unknown"``.
     """
     if sys.platform.startswith("linux"):
         return platform.release() or "Unknown"
+    if sys.platform == "win32":
+        return format_windows_os_build(read_windows_system_registry())
     if sys.platform != "darwin":
         return "Unknown"
 
@@ -262,9 +305,7 @@ async def get_network_interfaces() -> list[NetworkInterfaceInfo]:
     # unsorted list reports a spurious "change" every poll even when the actual
     # interfaces are identical. Sorting makes an unchanged topology byte-stable so
     # the event only fires on a real interface change (storm root cause).
-    interfaces_info.sort(
-        key=lambda i: (i.name, i.ip_address, i.interface_type)
-    )
+    interfaces_info.sort(key=lambda i: (i.name, i.ip_address, i.interface_type))
     return interfaces_info
 
 
@@ -313,25 +354,52 @@ def observe_apple_chip() -> str | None:
     try:
         result = subprocess.run(
             ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
-            capture_output=True, text=True, timeout=2, check=False,
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
     name = result.stdout.strip()
-    return name if result.returncode == 0 and name.startswith("Apple M") and len(name) <= 80 else None
+    return (
+        name
+        if result.returncode == 0 and name.startswith("Apple M") and len(name) <= 80
+        else None
+    )
+
+
+def _windows_model_and_chip(registry: WindowsSystemRegistry) -> tuple[str, str]:
+    """Derive ``(model, chip)`` on Windows from HKLM BIOS and CPU strings."""
+    product = _clean_dmi(registry.system_product_name) or _clean_dmi(
+        registry.base_board_product
+    )
+    vendor = _clean_dmi(registry.system_manufacturer)
+    if product and vendor and vendor.lower() not in product.lower():
+        model = f"{vendor} {product}"
+    else:
+        model = product or "Unknown Model"
+    chip = registry.processor_name.strip() or "Unknown Chip"
+    if chip == "Unknown Chip":
+        nvml = load_nvml()
+        if nvml is not None:
+            chip = read_nvidia_device_name(nvml) or chip
+    return (model, chip)
 
 
 async def get_model_and_chip() -> tuple[str, str]:
     """Get this node's hardware model and chip names.
 
-    macOS uses ``system_profiler``; Linux reads DMI + ``/proc/cpuinfo`` (see
-    ``_linux_model_and_chip``); other platforms report ``Unknown``.
+    macOS uses ``system_profiler``; Linux reads DMI + ``/proc/cpuinfo``; Windows
+    reads ``HKLM`` BIOS and CPU keys; other platforms report ``Unknown``.
     """
     model = "Unknown Model"
     chip = "Unknown Chip"
 
     if sys.platform.startswith("linux"):
         return _linux_model_and_chip()
+    if sys.platform == "win32":
+        return _windows_model_and_chip(read_windows_system_registry())
     if sys.platform != "darwin":
         return (model, chip)
 
@@ -354,6 +422,8 @@ async def get_model_and_chip() -> tuple[str, str]:
     model = model_line.split(": ")[1] if model_line else "Unknown Model"
 
     chip_line = next((line for line in output.split("\n") if "Chip" in line), None)
-    chip = observe_apple_chip() or (chip_line.split(": ")[1] if chip_line else "Unknown Chip")
+    chip = observe_apple_chip() or (
+        chip_line.split(": ")[1] if chip_line else "Unknown Chip"
+    )
 
     return (model, chip)

@@ -175,10 +175,10 @@ jobs:
         run: npm run test
 
   windows-management-node:
-    # A Windows node is a management node: it installs the published bindings
-    # wheel, imports the same entry point as every other node and never runs
-    # an engine. The full suite stays on macOS; this job runs what only
-    # Windows can check.
+    # A Windows node installs the published bindings wheel, imports the full
+    # node entry point, and runs the Windows-specific platform, GPU/DXGI,
+    # provisioning, runner-supervision, and plugin-hosting tests. The job name
+    # is kept stable for branch-protection status checks.
     name: Windows management node
     runs-on: windows-2025
     timeout-minutes: 20
@@ -210,6 +210,12 @@ jobs:
           --basetemp="$RUNNER_TEMP/t"
           src/skulk/tests/test_platform_participation.py
           src/skulk/tests/test_windows_bindings_wheel.py
+          src/skulk/facts/tests/test_probe.py
+          src/skulk/facts/tests/test_derive.py
+          src/skulk/provisioning/tests/test_llama_server.py
+          src/skulk/utils/info_gatherer/tests/test_windows_gpu.py
+          src/skulk/worker/tests/test_fit_pool_selection.py
+          src/skulk/worker/tests/unittests/test_runner/test_platform_cleanup.py
           src/skulk/shared/tests/test_election.py
           src/skulk/utils/tests/test_local_transport.py
           src/skulk/utils/tests/test_local_transport_windows.py
@@ -282,18 +288,18 @@ jobs:
           cache-dependency-glob: uv.lock
 
       - name: Install dependencies
-        run: uv sync --group dev
+        run: uv sync --locked --group dev
 
       - name: Run tests
         env:
           SKULK_TESTS: "1"
           SKULK_DASHBOARD_DIR: ${{ github.workspace }}/dashboard-react/dist/
           SKULK_RESOURCES_DIR: ${{ github.workspace }}/resources
-        run: uv run pytest src -m "not slow" --import-mode=importlib
+        run: uv run --no-sync pytest src -m "not slow" --import-mode=importlib
 
       - name: Verify stock Kubo for local preservation peer conformance
         run: |
-          uv run python - <<'PYCODE'
+          uv run --no-sync python - <<'PYCODE'
           import hashlib
           import hmac
           import platform
@@ -321,5 +327,5 @@ jobs:
           PYCODE
       - name: Qualify Core peer and mirror ownership with synthetic recovery
         run: |
-          export KUBO_BINARY="$(uv run python -c 'import tempfile; print(tempfile.gettempdir())')/preservation-kubo/kubo/ipfs"
-          uv run pytest src/skulk/store/tests/test_peer_discovery.py src/skulk/store/tests/test_mirror_native.py -q
+          export KUBO_BINARY="$(uv run --no-sync python -c 'import tempfile; print(tempfile.gettempdir())')/preservation-kubo/kubo/ipfs"
+          uv run --no-sync pytest src/skulk/store/tests/test_peer_discovery.py src/skulk/store/tests/test_mirror_native.py -q

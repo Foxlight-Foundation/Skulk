@@ -68,9 +68,18 @@ from .system_info import (
     get_os_build_version,
     get_os_version,
 )
+from .windows_gpu import (
+    dxgi_vendor,
+    is_unified_dxgi_adapter,
+    preferred_gpu_telemetry_vendor,
+    read_dxgi_adapters,
+    read_dxgi_system_profile,
+    select_primary_dxgi_adapter,
+)
 
 IS_DARWIN = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
+IS_WINDOWS = sys.platform == "win32"
 
 _HOMEBREW_MACTOP_PATHS: tuple[str, ...] = (
     "/opt/homebrew/bin/mactop",
@@ -358,7 +367,11 @@ def _get_git_commit(package_dir: Path | None = None) -> str:
     import skulk
 
     try:
-        start = package_dir if package_dir is not None else Path(skulk.__file__).resolve().parent
+        start = (
+            package_dir
+            if package_dir is not None
+            else Path(skulk.__file__).resolve().parent
+        )
         checkout = find_checkout_root(start)
         head = read_checkout_head(checkout) if checkout is not None else None
     except (OSError, ValueError, RuntimeError):
@@ -727,6 +740,7 @@ class InfoGatherer:
     rdma_ctl_poll_interval: float | None = 10 if IS_DARWIN else None
     disk_poll_interval: float | None = 30
     gpu_linux_poll_interval: float | None = 2 if IS_LINUX else None
+    gpu_windows_poll_interval: float | None = 2 if IS_WINDOWS else None
     # Extension-advertised capabilities (fabric-citizenship). Optional: without a
     # provider (the common case: no capability-advertising extension installed)
     # the monitor is inert and never publishes.
@@ -770,6 +784,8 @@ class InfoGatherer:
                     tg.start_soon(self._monitor_rdma_ctl_status)
                 if IS_LINUX:
                     tg.start_soon(self._monitor_gpu_linux)
+                if IS_WINDOWS:
+                    tg.start_soon(self._monitor_gpu_windows)
                 tg.start_soon(self._watch_system_info)
                 tg.start_soon(self._monitor_memory_usage)
                 tg.start_soon(self._monitor_misc)
@@ -1192,6 +1208,71 @@ class InfoGatherer:
             except Exception as e:
                 logger.warning(f"Error gathering Linux GPU telemetry: {e}")
             await anyio.sleep(self.gpu_linux_poll_interval)
+
+    async def _monitor_gpu_windows(self) -> None:
+        """Publish normalized Windows GPU telemetry via NVML or passive DXGI.
+
+        Prefers NVML when the primary hardware adapter is NVIDIA (or when the
+        operator sets ``SKULK_GPU_TELEMETRY_VENDOR=nvidia``) because NVML adds
+        temperature, power, utilization, and SM compute capability. Otherwise
+        samples WDDM/DXGI passively for AMD, Intel, or NVML-less adapters and
+        emits the established ``LinuxGpuMetrics`` wire reading so peers decode
+        ``SystemPerformanceProfile`` without wire-schema drift.
+        """
+        if self.gpu_windows_poll_interval is None:
+            return
+        vendor_preference = preferred_gpu_telemetry_vendor()
+        initial_adapters = await to_thread.run_sync(read_dxgi_adapters)
+        primary_dxgi = select_primary_dxgi_adapter(
+            initial_adapters, preferred_vendor=vendor_preference
+        )
+        nvml = None
+        if (
+            prefer_nvidia_telemetry()
+            or primary_dxgi is None
+            or (
+                dxgi_vendor(primary_dxgi.vendor_id) == "nvidia"
+                and not is_unified_dxgi_adapter(primary_dxgi)
+            )
+        ):
+            candidate_nvml = load_nvml()
+            if candidate_nvml is not None and has_nvidia_gpu(candidate_nvml):
+                nvml = candidate_nvml
+
+        if nvml is None and primary_dxgi is None:
+            logger.info(
+                "no hardware DXGI adapter and no NVML device found; skipping "
+                "GPU telemetry on this Windows node"
+            )
+            return
+        if nvml is not None:
+            logger.info("reporting Windows GPU telemetry from NVML device 0")
+        else:
+            assert primary_dxgi is not None
+            logger.info(
+                f"reporting Windows GPU telemetry from DXGI adapter "
+                f"{primary_dxgi.description!r}"
+            )
+
+        while True:
+            try:
+                with fail_after(5):
+                    if nvml is not None:
+                        profile = read_nvidia_system_profile(nvml)
+                    else:
+                        adapters = await to_thread.run_sync(read_dxgi_adapters)
+                        profile = read_dxgi_system_profile(
+                            adapters, preferred_vendor=vendor_preference
+                        )
+                    if profile is not None:
+                        await self.info_sender.send(
+                            LinuxGpuMetrics(system_profile=profile)
+                        )
+            except (ClosedResourceError, BrokenResourceError):
+                raise
+            except Exception as error:
+                logger.warning(f"Error gathering Windows GPU telemetry: {error}")
+            await anyio.sleep(self.gpu_windows_poll_interval)
 
     async def _monitor_mactop(self, mactop_path: str):
         if self.mactop_interval is None:

@@ -93,16 +93,25 @@ export interface TopologyData {
   edges: TopologyEdge[];
 }
 
-export type DeviceModel = 'macbook-pro' | 'mac-studio' | 'mac-mini' | 'amd-strix' | 'nvidia-gpu' | 'unknown';
+export type DeviceModel =
+  | 'macbook-pro'
+  | 'mac-studio'
+  | 'mac-mini'
+  | 'windows-pc'
+  | 'amd-strix'
+  | 'nvidia-gpu'
+  | 'unknown';
 
 /**
  * Best-effort device-family classifier used for dashboard hardware icons.
  *
- * Macs are identified by their `modelId` ("Mac mini", "Mac Studio"). AMD Ryzen
- * AI Max (Strix Halo) mini-PCs report a barebones vendor string as `modelId`
- * (e.g. "Nimo Direct Inc. MME3L"), so they are matched on `chipId` instead,
- * which carries the SoC name ("AMD Ryzen AI Max+ 395 w/ Radeon 8060S"). This
- * matches ANY Ryzen AI Max device, not one specific box.
+ * Macs are identified by their `modelId` ("Mac mini", "Mac Studio"). Windows
+ * hosts are identified by their `osVersion` ("Windows 11 ...", "Windows 10 ...")
+ * so every Windows node carries the Windows mark just as Mac nodes carry the
+ * Apple mark. AMD Ryzen AI Max (Strix Halo) mini-PCs on Linux report a
+ * barebones vendor string as `modelId` (e.g. "Nimo Direct Inc. MME3L"), so
+ * they are matched on `chipId` instead, which carries the SoC name ("AMD Ryzen
+ * AI Max+ 395 w/ Radeon 8060S").
  *
  * @param modelId machine model string (Apple's "Mac mini", or a barebones name)
  * @param chipId  SoC/chip string; the reliable signal for AMD AI Max hardware
@@ -110,12 +119,17 @@ export type DeviceModel = 'macbook-pro' | 'mac-studio' | 'mac-mini' | 'amd-strix
  *   the reliable signal for discrete-GPU nodes whose modelId is a container
  *   hostname. Omitting it skips NVIDIA classification, so pass it wherever
  *   node telemetry is available.
+ * @param osVersion operating system version string (`Windows 11 ...`, etc.)
  */
 export function detectDeviceModel(
   modelId?: string,
   chipId?: string,
   acceleratorVendor?: string,
+  osVersion?: string,
 ): DeviceModel {
+  if (osVersion?.trim().toLowerCase().startsWith('windows')) {
+    return 'windows-pc';
+  }
   const chip = chipId?.toLowerCase() ?? '';
   // AMD Ryzen AI Max / Strix Halo: match on the chip, not the barebones modelId.
   if (chip.includes('ryzen ai max') || chip.includes('strix halo') || chip.includes('ai max')) {

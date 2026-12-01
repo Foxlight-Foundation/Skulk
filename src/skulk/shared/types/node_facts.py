@@ -43,6 +43,7 @@ GpuDetectionSource = Literal[
     "amdgpu_sysfs",
     "intel_drm_sysfs",
     "apple_platform",
+    "dxgi",
 ]
 """How a GPU was observed.
 
@@ -50,8 +51,9 @@ GpuDetectionSource = Literal[
 ``nvidia_device_node`` means an NVIDIA device is visibly present (driver proc
 node, ``/dev/nvidia*``, or ``nvidia-smi`` on PATH) but NVML is not importable,
 so everything beyond presence is unknown -- the #612 degraded state.
-``amdgpu_sysfs`` is the passive AMD path; ``apple_platform`` is implied by
-running on Darwin (Apple Silicon unified memory).
+``amdgpu_sysfs`` is the passive AMD path; ``dxgi`` is the passive Windows DXGI
+adapter inventory; ``apple_platform`` is implied by running on Darwin (Apple
+Silicon unified memory).
 """
 
 
@@ -305,7 +307,8 @@ class NodeFacts(CamelCaseModel):
     """Raw ``SKULK_COMFY_BACKENDS`` value, verbatim, or ``None`` when unset."""
 
     vllm_installable_builds: dict[str, str] = Field(
-        default_factory=dict, description="Exact immutable vLLM runtime recipe available on first use; absent when installed, offline, overridden or ineligible."
+        default_factory=dict,
+        description="Exact immutable vLLM runtime recipe available on first use; absent when installed, offline, overridden or ineligible.",
     )
 
     vllm_managed_variant: Literal["cuda", "rocm"] | None = Field(
@@ -322,10 +325,12 @@ class NodeFacts(CamelCaseModel):
     installed."""
 
     comfy_extension_installable_builds: dict[str, str] = Field(
-        default_factory=dict, description="Exact issued Comfy overlays installable on first use, including upgrades while the base remains installed."
+        default_factory=dict,
+        description="Exact issued Comfy overlays installable on first use, including upgrades while the base remains installed.",
     )
     comfy_extension_installed_builds: dict[str, str] = Field(
-        default_factory=dict, description="Archive-verified Comfy overlays bound to this snapshot's actual base interpreter; existing instances retain their stamped build."
+        default_factory=dict,
+        description="Archive-verified Comfy overlays bound to this snapshot's actual base interpreter; existing instances retain their stamped build.",
     )
 
     engine_package_builds: dict[str, str] = Field(
@@ -360,16 +365,26 @@ class NodeFacts(CamelCaseModel):
     """Only the prepared or explicit audio.cpp executable, never an installable wheel."""
 
     stable_diffusion_cpp_binary: EngineBinaryFact = Field(
-        default_factory=lambda: EngineBinaryFact(env_var="SKULK_STABLE_DIFFUSION_CPP_BIN")
+        default_factory=lambda: EngineBinaryFact(
+            env_var="SKULK_STABLE_DIFFUSION_CPP_BIN"
+        )
     )
     """State of the prepared native image executable."""
     stable_diffusion_cpp_probe: StableDiffusionCppProbe = StableDiffusionCppProbe()
     """Executable-bound identity and actual GPU devices."""
-    stable_diffusion_cpp_installable_builds: dict[str, str] = Field(default_factory=dict)
+    stable_diffusion_cpp_installable_builds: dict[str, str] = Field(
+        default_factory=dict
+    )
     """Published GPU packages this host may acquire; distinct from installed inventory."""
 
-    mlx_video_build_identity: str | None = Field(default=None, description="Verified published native video runtime identity after an actual Metal probe.")
-    mlx_video_installable_builds: dict[str, str] = Field(default_factory=dict, description="Published compatible native video builds available on demand; never installed proof.")
+    mlx_video_build_identity: str | None = Field(
+        default=None,
+        description="Verified published native video runtime identity after an actual Metal probe.",
+    )
+    mlx_video_installable_builds: dict[str, str] = Field(
+        default_factory=dict,
+        description="Published compatible native video builds available on demand; never installed proof.",
+    )
 
     audio_cpp_probe: AudioCppProbe = AudioCppProbe()
     """The binary's own version and device report, required for readiness."""

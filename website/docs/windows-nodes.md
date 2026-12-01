@@ -1,8 +1,10 @@
-# Windows nodes (management only)
+# Windows nodes
 
-A Windows PC can join a Skulk cluster as a **management node**. It runs the
-dashboard and the API and takes part in the cluster like any other node, and
-it runs no models. Models stay on the Mac and Linux nodes.
+A Windows PC can join a Skulk cluster as a **full GGUF inference node** or as a
+**management node**. By default it provisions the pinned `llama-server` build
+for its hardware (CUDA on NVIDIA GPUs, Vulkan on AMD and Intel GPUs, or CPU),
+serves the dashboard and the API, and takes part in model placement and master
+election like a Linux or macOS node.
 
 This page covers what a Windows node does, how to install and start one, how
 its plugin service works, and what has and has not been tested.
@@ -18,21 +20,25 @@ checkout.
   itself, syncs the cluster's state and connects the data transport. If it
   does not, you can give it another node's address by hand; see
   [Troubleshooting](#troubleshooting).
+- **Serves GGUF models through `llama-server`.** At startup Skulk downloads and
+  verifies the pinned `llama-server` release archive for your hardware into
+  `%USERPROFILE%\.skulk\engines\llama-server\` (CUDA + `cudart` on NVIDIA,
+  Vulkan on AMD and Intel GPUs including integrated graphics, or CPU when no
+  usable GPU backend is present). Pass `--no-worker` or set
+  `SKULK_NODE_PARTICIPATION=management` to run as a coordinator/API-only
+  management node instead.
 - **Serves the dashboard and the API** on port 52415, for this machine and for
-  others on the network. A model placed through its API runs on another node,
-  and a chat request sent to it is answered by that model.
-- **Takes part in choosing the master, as a last resort.** A management node
-  becomes master only when no ordinary node is there to do it. A new master's
-  `skulk.yaml` replaces every other node's, so a machine that runs no models
-  should not be the one that decides.
+  others on the network.
+- **Takes part in choosing the master.** A default (`full`) Windows node is an
+  ordinary election candidate; a Windows node started with `--no-worker` or
+  `SKULK_NODE_PARTICIPATION=management` campaigns as a last-resort candidate
+  only when no inference node is present.
 - **Keeps its own plugin service**, described [below](#plugins-on-windows).
 
 ## What it does not do
 
-- **It runs no models.** Skulk has no inference engine on Windows, so a Windows
-  node always starts with management participation and is never chosen to hold
-  a model. Setting `SKULK_NODE_PARTICIPATION` to `full` or `ffn_only` is
-  refused with a message; leave it unset.
+- **It runs GGUF models only.** MLX, `vllm`, `comfy` video, and native speech
+  engines run on macOS or Linux nodes.
 - **No plugin can be installed on it yet.** The plugin service can be set up,
   but no published plugin release lists Windows.
 - **It does not start by itself.** There is no Windows service for the node.
@@ -275,8 +281,9 @@ health error. Set `SKULK_ZENOH_CONNECT` as shown above and start the node
 again. On the test machine this happened when the node was given
 `SKULK_BOOTSTRAP_PEERS` alone.
 
-**"SKULK_NODE_PARTICIPATION=full is not available on Windows".** Unset the
-variable. A Windows node always runs with management participation.
+**Running without local model placement.** Pass `--no-worker` or set
+`SKULK_NODE_PARTICIPATION=management` before `uv run skulk` if you want the
+Windows PC to serve only the dashboard and API while models stay on other nodes.
 
 **Windows blocks `uv run`.** The message is "An Application Control policy
 has blocked this file". On the test machine, with Smart App Control switched
@@ -299,18 +306,38 @@ loaded in all four tries. The unsigned library of the same build loaded in the
 same four tries, so those tries do not show that the signature is what
 prevents a refusal. The launcher uv creates is not Skulk's to sign.
 
-The cause was not established, and Skulk has no setting that avoids it. Try
-again before changing any setting, and expect that a later try may be refused
-too.
+The cause was not established, and Skulk has no setting that avoids all Smart
+App Control blocks. When Smart App Control blocks only the generated script
+trampoline (`.venv\Scripts\skulk.exe`) while allowing the Python Software
+Foundation's signed `.venv\Scripts\python.exe` launcher, start Skulk through
+Python directly:
+
+```powershell
+uv run python -c "from skulk.main import main; main()"
+```
+
+Try again before changing Windows security settings, and expect that an initial
+Smart App Control / Windows Defender scan of the provisioned `llama-server.exe`
+can add 15–20 seconds to the very first device probe.
 
 ## What has been tested
 
-All on one Windows 11 machine (x86-64), from a clean checkout:
+All on one Windows 11 machine (x86-64, Intel integrated Vulkan graphics), from
+a clean checkout:
 
 - Installing without a compiler, and starting as an ordinary user.
+- Auto-provisioning the pinned Windows `llama-server` Vulkan and CPU `.zip`
+  builds, DXGI GPU / OS / processor telemetry, non-streaming and streaming GGUF
+  chat completions (`llama_server-vulkan`), GGUF embeddings
+  (`llama_server-vulkan` and `llama_server-cpu`), and Win32 Job Object cleanup
+  when a runner exits abruptly.
 - Joining a Mac node by discovery alone, syncing state, connecting the data
   transport, staying up while the other node left and came back, and leaving
   cleanly.
+- Joining a four-node heterogeneous cluster alongside macOS (Apple Silicon),
+  Linux AMD, and Linux NVIDIA nodes over Tailscale, syncing full cluster state
+  and rendering the Windows topology badge alongside the Apple, AMD, and NVIDIA
+  nodes, then leaving cleanly without disturbing running instances.
 - A chat request through the Windows node to a model on a Mac node: the model
   was placed through the Windows node's API, and one whole answer and one
   streamed answer came back from it. In this run the Windows node was given
@@ -324,14 +351,16 @@ All on one Windows 11 machine (x86-64), from a clean checkout:
 ## What has not been tested
 
 - Windows on ARM64.
+- Live hardware runs on a discrete NVIDIA GPU (`cuda` + `cudart` archives and
+  NVML telemetry) or a discrete AMD / Intel Arc GPU (unit tests cover the
+  archive pinning, variant fallback, and discrete VRAM sizing).
 - An account that was never an administrator. The test account is an
   administrator that runs Skulk with ordinary rights.
 - The plugin service coming back after signing out and in again.
 - Removing the plugin service by hand with a plugin installed. No plugin can
   be installed on Windows yet.
-- A Linux node in a cluster with a Windows node. Every run so far joined a
-  Mac.
+- Multi-node GGUF sharding (`LlamaRpc`) spanning a Windows node and another
+  Linux or Windows node.
 - A chat request with the nodes left to find each other by themselves.
 - Chat from the dashboard's chat page, a long answer, tools, images,
   cancelling a request, or several requests at once through a Windows node.
-- A cluster of more than two nodes with a Windows node in it.

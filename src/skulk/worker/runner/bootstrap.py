@@ -48,6 +48,8 @@ if sys.platform != "win32":
     # POSIX-only; the guard keeps this module loadable on Windows. It stays a
     # module-level name because tests patch it through this module.
     import resource
+else:
+    from skulk.worker.runner import _windows_job
 
 logger: "loguru.Logger" = loguru.logger
 
@@ -363,6 +365,31 @@ def _install_parent_death_watchdog(
     block on broken multiprocessing pipes.
     """
 
+    if sys.platform == "win32":
+        parent_handle = _windows_job.open_parent_synchronization_handle(initial_ppid)
+        if parent_handle is None:
+            logger.warning(
+                f"Runner parent (pid {initial_ppid}) already gone at startup; "
+                "self-terminating."
+            )
+            os._exit(1)
+
+        def windows_watchdog() -> None:
+            if _windows_job.wait_for_handle_signaled(parent_handle):
+                logger.warning(
+                    f"Runner parent (pid {initial_ppid}) died; self-terminating "
+                    "to release server and GPU resources."
+                )
+                os._exit(1)
+
+        thread = threading.Thread(
+            target=windows_watchdog,
+            name="runner-parent-death-watchdog",
+            daemon=True,
+        )
+        thread.start()
+        return
+
     def watchdog() -> None:
         while True:
             time.sleep(poll_seconds)
@@ -646,8 +673,9 @@ def entrypoint(
     # memory. The watchdog detects reparenting and self-exits cleanly.
     _install_parent_death_watchdog(initial_ppid=os.getppid())
 
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (min(max(soft, 2048), hard), hard))
+    if sys.platform != "win32":
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (min(max(soft, 2048), hard), hard))
 
     shard = bound_instance.bound_shard
     fast_synch_enabled = resolve_metal_fast_synch(shard.model_card.runtime)

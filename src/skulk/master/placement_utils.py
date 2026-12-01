@@ -201,7 +201,9 @@ def usable_vram_by_node(
     usable: dict[NodeId, Memory] = {}
     for node_id, profile in node_system.items():
         accelerator = profile.accelerator
-        if accelerator is None or accelerator.vendor not in ("amd", "nvidia"):
+        if accelerator is None or accelerator.vendor not in ("amd", "nvidia", "intel"):
+            continue
+        if accelerator.vendor == "intel" and accelerator.unified_memory is True:
             continue
         total = accelerator.vram_total_bytes
         if not total or total <= 0:

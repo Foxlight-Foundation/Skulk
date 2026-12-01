@@ -117,14 +117,14 @@ def _provisioning_fix_applicable(facts: NodeFacts) -> bool:
     """Whether --fix can actually provision an engine on this node.
 
     Mirrors ensure_llama_server's own gates so the doctor never promises a
-    remediation that would inevitably fail: Linux only, no explicit override
-    (valid or not; an invalid override is its own conflict, not something to
-    paper over), and auto-provisioning not opted out.
+    remediation that would inevitably fail: Linux or Windows, no explicit
+    override (valid or not; an invalid override is its own conflict, not
+    something to paper over), and auto-provisioning not opted out.
     """
     from skulk.provisioning.llama_server import AUTOPROVISION_OPT_OUT_ENV
 
     return (
-        facts.platform == "linux"
+        facts.platform in ("linux", "win32")
         and _declared_participation() == "full"
         and facts.llama_server_binary.state == "not_configured"
         and os.environ.get(AUTOPROVISION_OPT_OUT_ENV, "").strip() != "1"
@@ -193,9 +193,7 @@ def _check_engine_available(facts: NodeFacts) -> Sequence[CheckResult]:
                     configured_path=str(dormant),
                     state="ok",
                 ),
-                "llama_server_device_probe": probe_llama_server_devices(
-                    str(dormant)
-                ),
+                "llama_server_device_probe": probe_llama_server_devices(str(dormant)),
             }
         )
         replay = derive_node_backends(hypothetical)
@@ -254,7 +252,7 @@ def _check_engine_available(facts: NodeFacts) -> Sequence[CheckResult]:
             ),
             remediation=(
                 "`skulk doctor --fix` provisions the pinned llama-server build "
-                "on Linux (on an NVIDIA node this installs the "
+                "on Linux and Windows (on Linux NVIDIA nodes this installs the "
                 "skulk-llama-server-cuda wheel from the Foxlight index, then "
                 "falls back to the managed Vulkan/CPU lanes); alternatively install "
                 "a llama-cpp-python build, set SKULK_LLAMA_SERVER_BIN to a "
@@ -570,7 +568,9 @@ def _check_engine_packages(facts: NodeFacts) -> Sequence[CheckResult]:
             else "none installed"
         )
         if offered:
-            detail += f"; {offered} more can be installed the first time a model needs one"
+            detail += (
+                f"; {offered} more can be installed the first time a model needs one"
+            )
         results.append(_ok(check_id, title, detail))
     for package in held:
         if package.status != "unusable":
@@ -706,9 +706,7 @@ def _check_capability_conflicts(facts: NodeFacts) -> Sequence[CheckResult]:
 
 def _fix_capability_conflicts(facts: NodeFacts) -> str | None:
     """Install nvidia-ml-py when detection is degraded by its absence."""
-    degraded = any(
-        gpu.detection_source == "nvidia_device_node" for gpu in facts.gpus
-    )
+    degraded = any(gpu.detection_source == "nvidia_device_node" for gpu in facts.gpus)
     if not degraded or facts.pynvml_importable:
         return None
     # uv-managed environments ship no pip module in the interpreter, so
@@ -1204,7 +1202,11 @@ def _vllm_include_dir(vllm_binary_path: str) -> Path | None:
         return None
     try:
         completed = subprocess.run(  # noqa: S603 - fixed, known-safe command
-            [str(interpreter), "-c", "import sysconfig;print(sysconfig.get_paths()['include'])"],
+            [
+                str(interpreter),
+                "-c",
+                "import sysconfig;print(sysconfig.get_paths()['include'])",
+            ],
             capture_output=True,
             text=True,
             timeout=30,

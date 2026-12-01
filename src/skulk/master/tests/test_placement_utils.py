@@ -603,6 +603,38 @@ def test_usable_vram_by_node_selects_discrete_gpus_only():
     assert nvidia_busy not in gated  # no resources entry -> excluded under gating
 
 
+def test_usable_vram_by_node_distinguishes_discrete_intel_from_uma_igpu() -> None:
+    """Discrete Intel Arc GPUs budget dedicated VRAM, while UMA Intel iGPUs stay on system RAM."""
+    intel_arc = NodeId("intel-arc")
+    intel_igpu = NodeId("intel-igpu")
+    node_system = {
+        intel_arc: SystemPerformanceProfile(
+            accelerator=AcceleratorMetrics(
+                vendor="intel",
+                name="Intel(R) Arc(TM) A770 Graphics",
+                unified_memory=False,
+                vram_total_bytes=Memory.from_gb(16).in_bytes,
+                vram_used_bytes=Memory.from_gb(2).in_bytes,
+            )
+        ),
+        intel_igpu: SystemPerformanceProfile(
+            accelerator=AcceleratorMetrics(
+                vendor="intel",
+                name="Intel(R) Graphics",
+                unified_memory=True,
+                vram_total_bytes=None,
+            )
+        ),
+    }
+    resources = {
+        intel_arc: NodeResources(backends=frozenset({"llama_server", "llama_server-vulkan"})),
+        intel_igpu: NodeResources(backends=frozenset({"llama_server", "llama_server-vulkan"})),
+    }
+    usable = usable_vram_by_node(node_system, resources)
+    assert intel_igpu not in usable
+    assert usable[intel_arc].in_bytes == Memory.from_gb(14).in_bytes
+
+
 def test_usable_vram_by_node_admits_served_engine_gpu_nodes():
     """A served-backend (llama_server) GPU node offloads weights+KV to the GPU
     (llama-server -ngl 99) exactly like the in-process llama.cpp runner, so it must

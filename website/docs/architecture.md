@@ -2172,6 +2172,23 @@ admitted against unified memory, and because macOS has no parent-death
 signal the server runs under the same small parent watchdog the audio.cpp
 engine uses. Intel Macs provision nothing.
 
+Windows nodes (`win32`) default to `full` participation and provision the
+pinned upstream Windows `.zip` builds (`WINDOWS_LLAMA_SERVER_ARTIFACTS` in
+`provisioning/manifest.py`): CUDA paired with its `cudart` runtime archive on
+NVIDIA GPUs, Vulkan on AMD and Intel GPUs (including unified-memory Intel and
+AMD integrated GPUs), and CPU otherwise, verifying GPU builds with
+`--list-devices` and falling down the chain (`cuda` -> `vulkan` -> `cpu`) when
+a driver or runtime cannot initialize a device. Hardware discovery combines
+`nvidia-ml-py` (`nvml.dll`) with passive Win32 DXGI (`dxgi.dll`
+`IDXGIFactory1` + `IDXGIAdapter3::QueryVideoMemoryInfo` in
+`utils/info_gatherer/windows_gpu.py`), distinguishing discrete PCIe VRAM
+(nonzero WDDM `NON_LOCAL` budget) from unified host-RAM iGPUs (`NON_LOCAL`
+budget zero, admitted against live system RAM). Because Windows has neither
+`PR_SET_PDEATHSIG` nor `os.getppid()` reparenting, runner processes watch a
+`SYNCHRONIZE` handle on the worker supervisor and bind `llama-server.exe` (and
+`ggml-rpc-server.exe`) to a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Win32 Job
+Object (`worker/runner/_windows_job.py`).
+
 ### Engine packages (add-on engines)
 
 The engines above are built into Skulk or pinned by it. An **engine package**

@@ -2,6 +2,7 @@
 """Installed model cards remain bound to local artifact bytes."""
 
 import asyncio
+import os
 from pathlib import Path
 
 import pytest
@@ -1436,3 +1437,40 @@ def test_association_keeps_a_record_written_while_it_was_hashing(
         root, [card], fallback_root=tmp_path / "records"
     ) == ()
     assert read_installed_card(artifact) == stored
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory symlink test")
+def test_register_model_accepts_resolved_child_under_symlinked_store_root(
+    tmp_path: Path,
+) -> None:
+    """Peer imports resolve child paths before calling register_model on a symlinked root."""
+    from skulk.store.model_store import (
+        ModelStore,
+        _resolve_store_child_path,
+    )
+
+    real_store = tmp_path / "real_store"
+    real_store.mkdir()
+    symlink_store = tmp_path / "linked_store"
+    symlink_store.symlink_to(real_store, target_is_directory=True)
+
+    child = _resolve_store_child_path(symlink_store, "org--model--installed-abcd1234")
+    assert child is not None
+    child.mkdir(parents=True)
+    (child / "config.json").write_text("{}")
+
+    store = ModelStore(symlink_store, recover_installed_cards=False)
+    card = _card()
+    record = build_installed_card_record(child, card)
+    store.register_model(
+        str(card.model_id),
+        child,
+        ["config.json"],
+        2,
+        source_revision=card.source_revision,
+        installed_card=record,
+    )
+    entry = store.get_entry(str(card.model_id))
+    assert entry is not None
+    assert entry.store_path == "org--model--installed-abcd1234"
+    assert read_installed_card(child) == record

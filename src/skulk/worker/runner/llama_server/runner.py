@@ -128,6 +128,10 @@ from skulk.worker.runner.llm_inference.scaffolding_scrub import (
     StreamingScaffoldingScrub,
 )
 from skulk.worker.runner.served_concurrency import ServedConcurrentDispatch
+from skulk.worker.runner.server_job import (
+    ServerJobGuard,
+    bind_server_to_runner_lifetime,
+)
 
 # llama-server's error body, when it sends one: ``{"error": {"message", "type",
 # "code"}}``; a request past the context window carries this ``type``.
@@ -662,11 +666,7 @@ def _parse_sse_line(line: str) -> _StreamDelta | None:
     if not isinstance(chunk, dict):
         return None
     choices = chunk.get("choices")
-    if (
-        not isinstance(choices, list)
-        or not choices
-        or not isinstance(choices[0], dict)
-    ):
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         return None
     choice = choices[0]
     raw_delta = choice.get("delta")
@@ -709,6 +709,7 @@ class Runner(ServedConcurrentDispatch):
     """
 
     _teardown_before_pool_drain = True
+    _server_job: ServerJobGuard | None = None
 
     def __init__(
         self,
@@ -752,6 +753,7 @@ class Runner(ServedConcurrentDispatch):
         self.cancelled_tasks: set[TaskId] = set()
         self.seen: set[TaskId] = set()
         self.server_proc: subprocess.Popen[bytes] | None = None
+        self._server_job = None
         self.server_log: Any = None
         self.server_log_path: Path | None = None
         self.base_url: str | None = None
@@ -1203,12 +1205,20 @@ class Runner(ServedConcurrentDispatch):
         # shared libs resolve regardless of the runner's working directory.
         env = os.environ.copy()
         bin_dir = str(Path(binary).resolve().parent)
-        existing = env.get("LD_LIBRARY_PATH", "")
-        env["LD_LIBRARY_PATH"] = f"{bin_dir}:{existing}" if existing else bin_dir
-        logger.info("launching llama-server: " + " ".join(cmd))
         # Read at runtime: a static ``sys.platform`` comparison makes the type
-        # checker treat the other platform's branch as dead code.
-        system = os.uname().sysname
+        # checker treat the other platform's branch as dead code, and existing
+        # macOS tests patch ``os.uname``. Windows has no ``os.uname``.
+        uname_fn = getattr(os, "uname", None)
+        system = "Windows" if uname_fn is None else str(uname_fn().sysname)
+        if system == "Windows":
+            existing_path = env.get("PATH", "")
+            env["PATH"] = (
+                f"{bin_dir}{os.pathsep}{existing_path}" if existing_path else bin_dir
+            )
+        else:
+            existing = env.get("LD_LIBRARY_PATH", "")
+            env["LD_LIBRARY_PATH"] = f"{bin_dir}:{existing}" if existing else bin_dir
+        logger.info("launching llama-server: " + " ".join(cmd))
         if system == "Darwin":
             # macOS has no prctl(PDEATHSIG): the parent watchdog (shared with
             # the audio.cpp runner) owns the server and ends its process group
@@ -1219,15 +1229,22 @@ class Runner(ServedConcurrentDispatch):
                 str(os.getpid()),
                 *cmd,
             ]
+        creationflags = (
+            int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if system == "Windows"
+            else 0
+        )
         self.server_proc = subprocess.Popen(  # noqa: S603 - args are built here, not user input
             cmd,
             stdout=self.server_log,
             stderr=subprocess.STDOUT,
             env=env,
+            creationflags=creationflags,
             preexec_fn=(  # noqa: PLW1509 - Linux reap-on-parent-death
                 _set_pdeathsig if system == "Linux" else None
             ),
         )
+        self._server_job = bind_server_to_runner_lifetime(self.server_proc)
         self.base_url = f"http://127.0.0.1:{port}"
 
     def _resolve_projector(self, model_dir: Path) -> Path | None:
@@ -1277,9 +1294,7 @@ class Runner(ServedConcurrentDispatch):
                 "stale, incorrectly sized, or corrupt; re-stage the exact signed "
                 "model generation"
             )
-        return resolve_artifact_file(
-            model_dir, artifact_root, vision.projector_file
-        )
+        return resolve_artifact_file(model_dir, artifact_root, vision.projector_file)
 
     def _pick_port(self) -> int:
         """Pick a free ephemeral port for the server, avoiding the API port."""
@@ -1347,6 +1362,10 @@ class Runner(ServedConcurrentDispatch):
             except Exception:  # noqa: BLE001 - teardown is best-effort
                 pass
             self.server_proc = None
+        if self._server_job is not None:
+            with contextlib.suppress(Exception):
+                self._server_job.close()
+            self._server_job = None
         if self.server_log is not None:
             with contextlib.suppress(Exception):
                 self.server_log.close()
@@ -1600,12 +1619,11 @@ class Runner(ServedConcurrentDispatch):
         # model that writes a call anyway would leak its dialect markers to the
         # caller as content (#889). Scrub them here, the same invariant the
         # MLX path enforces in parse_tool_calls with emit_calls=False.
-        scrub = (
-            StreamingScaffoldingScrub() if not task.task_params.tools else None
-        )
+        scrub = StreamingScaffoldingScrub() if not task.task_params.tools else None
 
         def _content_pieces(text: str) -> str:
             return scrub.feed(text) if scrub is not None else text
+
         # No read timeout: generation can pause between tokens on a busy GPU. The
         # connection is closed (aborting server generation) when we break out.
         timeout = httpx.Timeout(connect=15.0, read=None, write=30.0, pool=None)
@@ -1737,9 +1755,7 @@ class Runner(ServedConcurrentDispatch):
             stats_from_llama_server_timings(raw_timings)
             if isinstance(raw_timings, dict) and self._max_concurrency <= 1
             else None
-        ) or blocking_call_stats(
-            result.get("usage"), request_seconds, processed_prompt
-        )
+        ) or blocking_call_stats(result.get("usage"), request_seconds, processed_prompt)
         if stats is not None:
             # The model lives in the server child; never report proxy RSS.
             stats = stats.model_copy(

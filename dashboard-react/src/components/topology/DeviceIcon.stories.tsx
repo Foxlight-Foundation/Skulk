@@ -12,7 +12,7 @@ const meta: Meta<typeof DeviceIcon> = {
   component: DeviceIcon,
   parameters: { layout: 'centered' },
   argTypes: {
-    model: { control: 'select', options: ['macbook-pro', 'mac-studio', 'mac-mini', 'amd-strix', 'nvidia-gpu', 'unknown'] },
+    model: { control: 'select', options: ['macbook-pro', 'mac-studio', 'mac-mini', 'windows-pc', 'amd-strix', 'nvidia-gpu', 'unknown'] },
     ramPercent: { control: { type: 'range', min: 0, max: 100, step: 1 } },
     wireColor: { control: 'color' },
     strokeWidth: { control: { type: 'range', min: 0.5, max: 4, step: 0.5 } },
@@ -39,6 +39,11 @@ export const MacStudio: Story = {
 
 export const MacMini: Story = {
   args: { model: 'mac-mini', ramPercent: 45, width: 150, height: 100 },
+};
+
+export const WindowsPc: Story = {
+  args: { model: 'windows-pc', ramPercent: 45, width: 150, height: 100 },
+  name: 'Windows PC',
 };
 
 export const AmdStrix: Story = {

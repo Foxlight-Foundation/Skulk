@@ -495,8 +495,12 @@ def has_gguf_projector(paths: Iterable[str]) -> bool:
 def _resolve_store_child_path(store_root: Path, registered_path: str) -> Path | None:
     """Resolve a registry path only when it remains below the store root."""
 
-    resolved_root = store_root.resolve()
-    candidate = (resolved_root / registered_path).resolve()
+    base_norm = os.path.normpath(os.fspath(store_root))
+    candidate_norm = os.path.normpath(os.path.join(base_norm, registered_path))
+    if candidate_norm == base_norm or not candidate_norm.startswith(base_norm + os.sep):
+        return None
+    resolved_root = Path(base_norm).resolve()
+    candidate = Path(candidate_norm).resolve()
     if candidate == resolved_root or not candidate.is_relative_to(resolved_root):
         return None
     return candidate
@@ -1010,13 +1014,12 @@ class ModelStore:
         """
         from skulk.download.download_utils import write_source_revision_marker
 
-        resolved_root = self._store_path.resolve()
-        resolved_model_path = model_path.resolve()
-        if (
-            resolved_model_path == resolved_root
-            or not resolved_model_path.is_relative_to(resolved_root)
-        ):
+        base_real = os.path.realpath(os.fspath(self._store_path))
+        model_real = os.path.realpath(os.fspath(model_path))
+        if model_real == base_real or not model_real.startswith(base_real + os.sep):
             raise ValueError(f"Model path must be contained by the store: {model_path}")
+        resolved_root = Path(base_real)
+        resolved_model_path = Path(model_real)
         relative_path = str(resolved_model_path.relative_to(resolved_root))
         effective_files = list(files)
         if installed_card is not None:
@@ -2487,7 +2490,11 @@ class ModelStore:
                 + "--installed-"
                 + record.installed_identity[-16:]
             )
-            final_path = self._store_path / final_name
+            final_path = _resolve_store_child_path(self._store_path, final_name)
+            if final_path is None:
+                raise ValueError(
+                    f"Model path must be contained by the store: {final_name}"
+                )
             if final_path.exists():
                 await asyncio.to_thread(shutil.rmtree, final_path)
             temporary.replace(final_path)
@@ -2667,7 +2674,11 @@ class ModelStore:
             sanitized = (
                 f"{sanitized}--bundle-{bundle.bundle_id.removeprefix('bundle_')[:16]}"
             )
-        target_dir = self._store_path / sanitized
+        base_norm = os.path.normpath(os.fspath(self._store_path))
+        target_norm = os.path.normpath(os.path.join(base_norm, sanitized))
+        if target_norm == base_norm or not target_norm.startswith(base_norm + os.sep):
+            raise ValueError(f"Model path must be contained by the store: {sanitized}")
+        target_dir = Path(target_norm)
         previous_entry = self.get_entry(model_id)
         transfer_lock_acquired = False
         logger.info(

@@ -78,13 +78,16 @@ function clamp(v: number, min = 0, max = 100): number {
   return Math.min(max, Math.max(min, v));
 }
 
-type DeviceType = 'macbook' | 'studio' | 'mini' | 'amd' | 'unknown';
+type DeviceType = 'macbook' | 'studio' | 'mini' | 'windows' | 'amd' | 'unknown';
 
 /** Classify a node for the placement-preview mini icon. AMD Ryzen AI Max boxes
  *  report a barebones vendor string as their model_id, so they are matched on
- *  the chip (SoC name), mirroring the topology device glyph. Macs match on
- *  model_id. */
-function getDeviceType(modelId: string, chipId?: string): DeviceType {
+ *  the chip (SoC name), mirroring the topology device glyph. Windows hosts
+ *  match on os_version, and Macs match on model_id. */
+function getDeviceType(modelId: string, chipId?: string, osVersion?: string): DeviceType {
+  if ((osVersion ?? '').trim().toLowerCase().startsWith('windows')) {
+    return 'windows';
+  }
   const chip = (chipId ?? '').toLowerCase();
   if (chip.includes('ryzen ai max') || chip.includes('strix halo') || chip.includes('ai max')) {
     return 'amd';
@@ -150,7 +153,7 @@ function computePlacement(
 
     return {
       id,
-      deviceType: getDeviceType(info.system_info?.model_id ?? '', info.system_info?.chip),
+      deviceType: getDeviceType(info.system_info?.model_id ?? '', info.system_info?.chip, info.os_version),
       totalGB,
       currentPercent,
       newPercent,
@@ -628,6 +631,7 @@ function PlacementDeviceIcon({ node, filterId }: { node: PlacementNode; filterId
         </g>
       );
     case 'mini':
+    case 'windows':
       return (
         <g transform={`translate(${-half}, ${-half})`}>
           <rect x={2} y={s * 0.3} width={s - 4} height={s * 0.4} rx={3} fill="none" stroke={stroke} strokeWidth={1.5} />

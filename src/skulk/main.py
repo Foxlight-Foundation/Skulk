@@ -2443,43 +2443,29 @@ NODE_PARTICIPATION_ENV_VAR: Final = "SKULK_NODE_PARTICIPATION"
 def apply_platform_participation(
     args: "Args", platform: str, environ: "MutableMapping[str, str]"
 ) -> "Args":
-    """Return launch arguments restricted to what this platform can run.
+    """Return launch arguments adjusted for platform participation rules.
 
-    Windows hosts no inference engine, so a Windows node always runs with
-    management participation: no worker, never a placement target. An unset
-    participation becomes ``management`` (recorded in ``environ`` because
-    resource telemetry and provisioning read the variable directly); an
-    explicit ``full`` or ``ffn_only`` is refused rather than silently
-    downgraded. Every other platform gets its arguments back unchanged.
-
-    Raises:
-        UnsupportedParticipationError: Windows was asked for a participation
-            that needs an inference engine.
+    Windows, Linux, and macOS all support ``full`` (the default), ``ffn_only``,
+    and ``management`` participation: Windows nodes serve GGUF models through
+    managed ``llama-server`` builds, while operators who want a coordinator/API
+    node without compute still pass ``--no-worker`` or set
+    ``SKULK_NODE_PARTICIPATION=management``.
     """
-    if platform != "win32":
-        return args
-    declared = environ.get(NODE_PARTICIPATION_ENV_VAR, "").strip().lower()
-    if declared not in ("", "management"):
-        raise UnsupportedParticipationError(
-            f"{NODE_PARTICIPATION_ENV_VAR}={declared} is not available on "
-            "Windows: a Windows node runs without an inference engine. Unset "
-            "the variable or set it to 'management'."
-        )
-    environ[NODE_PARTICIPATION_ENV_VAR] = "management"
-    return args.model_copy(update={"no_worker": True})
+    _ = (platform, environ)
+    return args
 
 
 def is_master_candidate(args: "Args", environ: "Mapping[str, str]") -> bool:
     """Return whether this node is an ordinary master candidate.
 
     A node with management participation (started with ``--no-worker``, or
-    declaring ``SKULK_NODE_PARTICIPATION=management``, which Windows always
-    does) is a last-resort candidate instead: it becomes master only when the
-    cluster holds no ordinary candidate. A newly elected master's
-    ``skulk.yaml`` replaces every follower's, model-store host included, so a
-    management machine that joins with a default configuration must not win an
-    election against the inference nodes it joined. ``--force-master`` keeps
-    its meaning on any node, for a dedicated always-on coordinator.
+    declaring ``SKULK_NODE_PARTICIPATION=management``) is a last-resort
+    candidate instead: it becomes master only when the cluster holds no
+    ordinary candidate. A newly elected master's ``skulk.yaml`` replaces every
+    follower's, model-store host included, so a management machine that joins
+    with a default configuration must not win an election against the inference
+    nodes it joined. ``--force-master`` keeps its meaning on any node, for a
+    dedicated always-on coordinator.
 
     Args:
         args: Parsed launch arguments, after platform participation is applied.

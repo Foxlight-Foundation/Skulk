@@ -18,6 +18,7 @@ moment a scheduled-in donor disappears (measured on the Strix pair).
 
 import contextlib
 import os
+import platform
 import signal
 import socket
 import subprocess
@@ -48,6 +49,10 @@ from skulk.shared.types.worker.shards import RpcDonorShardMetadata
 from skulk.utils.channels import MpReceiver, MpSender
 from skulk.worker.runner.bootstrap import logger
 from skulk.worker.runner.diagnostics import record_runner_phase, runner_phase
+from skulk.worker.runner.server_job import (
+    ServerJobGuard,
+    bind_server_to_runner_lifetime,
+)
 
 # How long the donor waits for its ggml-rpc-server to accept a TCP connection
 # before declaring the spawn failed. The server binds and listens almost
@@ -83,6 +88,8 @@ class Runner:
     forwards inference tasks to the driver only).
     """
 
+    _server_job: ServerJobGuard | None = None
+
     def __init__(
         self,
         bound_instance: BoundInstance,
@@ -117,6 +124,7 @@ class Runner:
         self.bind_port = int(port)
         self.runner_id = bound_instance.bound_runner_id
         self.server_proc: subprocess.Popen[bytes] | None = None
+        self._server_job = None
         self.server_log: IO[bytes] | None = None
         self.server_log_path: Path | None = None
         self.current_status: RunnerStatus = RunnerIdle()
@@ -248,8 +256,15 @@ class Runner:
         ]
         env = os.environ.copy()
         bin_dir = os.path.dirname(os.path.realpath(binary))
-        existing = env.get("LD_LIBRARY_PATH", "")
-        env["LD_LIBRARY_PATH"] = f"{bin_dir}:{existing}" if existing else bin_dir
+        system = platform.system()
+        if system == "Windows":
+            existing_path = env.get("PATH", "")
+            env["PATH"] = (
+                f"{bin_dir}{os.pathsep}{existing_path}" if existing_path else bin_dir
+            )
+        else:
+            existing = env.get("LD_LIBRARY_PATH", "")
+            env["LD_LIBRARY_PATH"] = f"{bin_dir}:{existing}" if existing else bin_dir
         # Capture server output to a log file (mirrors the served runner) so a
         # failed bind / missing shared lib is diagnosable instead of a bare
         # exit code.
@@ -262,13 +277,22 @@ class Runner:
             + " ".join(cmd)
             + f" (log: {self.server_log_path})"
         )
+        creationflags = (
+            int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if system == "Windows"
+            else 0
+        )
         self.server_proc = subprocess.Popen(  # noqa: S603 - args built here, not user input
             cmd,
             stdout=self.server_log,
             stderr=subprocess.STDOUT,
             env=env,
-            preexec_fn=_set_pdeathsig,  # noqa: PLW1509 - Linux reap-on-parent-death
+            creationflags=creationflags,
+            preexec_fn=(  # noqa: PLW1509 - Linux reap-on-parent-death
+                _set_pdeathsig if system == "Linux" else None
+            ),
         )
+        self._server_job = bind_server_to_runner_lifetime(self.server_proc)
 
     def _await_listening(self) -> None:
         """Poll the bound endpoint until it accepts a TCP connection."""
@@ -317,6 +341,10 @@ class Runner:
                     _ = proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     logger.error("ggml-rpc-server did not die after SIGKILL")
+        if self._server_job is not None:
+            with contextlib.suppress(Exception):
+                self._server_job.close()
+            self._server_job = None
         if self.server_log is not None:
             with contextlib.suppress(Exception):
                 self.server_log.close()
