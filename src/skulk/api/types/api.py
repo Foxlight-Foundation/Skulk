@@ -2510,24 +2510,35 @@ class PlacementEngineInstall(BaseModel):
 
 
 class PlacementEnginePick(BaseModel):
-    """How a launch that named its engines was planned."""
+    """Where a launch that named its engines was put."""
 
     asked: list[str] = Field(
         description="The engines the launch asked for, most preferred first."
     )
     engines: list[str] = Field(
         description=(
-            "Backend tags the launch is planned on, from this node's dry run. "
-            "Empty when the plan does not name its engine yet."
+            "Backend tags the launch starts on. Read `basis` for where they "
+            "come from. Empty when no engine is named yet or the launch was "
+            "refused."
         )
     )
     used: bool | None = Field(
         description=(
-            "True when every part of the launch is planned on an engine that "
-            "was asked for. False when none of those engines can run the model "
-            "here right now and the launch starts on the next engine in line "
-            "instead. Null when the plan does not name its engine yet."
+            "True when every part of the launch is on an engine that was asked "
+            "for. False when none of those engines can run the model here right "
+            "now and the launch starts on the next engine in line instead. Null "
+            "when `engines` is empty."
         )
+    )
+    basis: Literal["placement", "plan", "refused"] = Field(
+        default="plan",
+        description=(
+            "`placement`: `engines` is what the master placed. `plan`: the "
+            "master's placement had not reached this node after a few seconds, "
+            "so `engines` is this node's own plan and the master may still "
+            "decide otherwise. `refused`: the master refused the launch; the "
+            "reason is in `/state` under `instanceFailures`."
+        ),
     )
 
 
@@ -2674,16 +2685,20 @@ class CreateInstanceResponse(BaseModel):
             "Set when the accepted placement first installs an on-demand engine "
             "(the video engine) on a node, so loading takes longer than usual. "
             "The same notice a placement preview carries; computed from this "
-            "node's dry run of the placement."
+            "node's dry run of the placement, or from the master's placement "
+            "when the launch named its engines and the placement came back "
+            "before the answer."
         ),
     )
     engine_pick: PlacementEnginePick | None = Field(
         default=None,
         description=(
             "Set when the launch named its engines (`engine_order`): the "
-            "engines it is planned on and whether one of those asked for is "
-            "used. The instance's shards in `/state` carry the engine it "
-            "actually started on."
+            "engines the master placed it on and whether one of those asked "
+            "for is used. A launch with an order waits up to five seconds for "
+            "the master's placement before it answers. An engine that later "
+            "refuses to load the model is replaced by the next one, so the "
+            "instance's shards in `/state` carry the engine it is running on."
         ),
     )
 

@@ -1512,6 +1512,13 @@ _ENGINE_CHANGE_CONFIRM_SECONDS: Final = 100.0
 # formation (identities present) and the first NodeGatheredInfo from every
 # node — observed to resolve within a few seconds on a LAN cluster.
 _PLACEMENT_INFO_WAIT_SECONDS = 15.0
+
+# How long a launch that named its engines waits to see the master's own
+# placement before it answers from this node's plan. The master decides: it
+# holds reservations this node cannot see, so the two can differ. A placement
+# normally comes back in well under a second.
+_ENGINE_PICK_PLACEMENT_WAIT_SECONDS = 5.0
+_ENGINE_PICK_PLACEMENT_POLL_SECONDS = 0.05
 ONBOARDING_COMPLETE_FILE = SKULK_CACHE_HOME / "onboarding_complete"
 
 # A node with no live runners should sit near its idle wired baseline
@@ -4617,13 +4624,20 @@ class API:
             # An order only ranks, so a launch whose engines cannot run the
             # model here starts on the next engine in line. Say so in the
             # answer: a person trying an engine must not take another
-            # engine's numbers for it.
-            planned_backends = sorted(
+            # engine's numbers for it. The master's placement is the fact;
+            # this node's plan can differ from it (the master holds
+            # reservations this node cannot see), so the plan is used only
+            # when the placement has not come back in time.
+            basis, placed_instance = await self._await_master_placement(instance_id)
+            if placed_instance is not None:
+                planned_instance = placed_instance
+            answered_instance = None if basis == "refused" else planned_instance
+            answered_backends = sorted(
                 {
                     shard.resolved_backend
                     for shard in (
-                        planned_instance.shard_assignments.runner_to_shard.values()
-                        if planned_instance is not None
+                        answered_instance.shard_assignments.runner_to_shard.values()
+                        if answered_instance is not None
                         else ()
                     )
                     if shard.resolved_backend is not None
@@ -4631,7 +4645,7 @@ class API:
             )
             engine_pick = PlacementEnginePick(
                 asked=list(payload.engine_order),
-                engines=planned_backends,
+                engines=answered_backends,
                 used=(
                     all(
                         engine_order_level(
@@ -4640,12 +4654,15 @@ class API:
                             launch_order=payload.engine_order,
                         )
                         == "launch"
-                        for backend in planned_backends
+                        for backend in answered_backends
                     )
-                    if planned_backends
+                    if answered_backends
                     else None
                 ),
+                basis=basis,
             )
+            if basis == "refused":
+                planned_instance = None
         return CreateInstanceResponse(
             message="Command received.",
             command_id=command.command_id,
@@ -4658,6 +4675,34 @@ class API:
             ),
             engine_pick=engine_pick,
         )
+
+    async def _await_master_placement(
+        self, instance_id: InstanceId
+    ) -> tuple[Literal["placement", "plan", "refused"], Instance | None]:
+        """Wait briefly for the master's answer to a launch this node just sent.
+
+        Args:
+            instance_id: The instance the launch creates (its command ID).
+
+        Returns:
+            ``("placement", instance)`` when the master placed it,
+            ``("refused", None)`` when the master recorded a failure for it
+            instead, and ``("plan", None)`` when neither reached this node
+            within ``_ENGINE_PICK_PLACEMENT_WAIT_SECONDS``.
+        """
+        deadline = anyio.current_time() + _ENGINE_PICK_PLACEMENT_WAIT_SECONDS
+        while True:
+            placed = self.state.instances.get(instance_id)
+            if placed is not None:
+                return "placement", placed
+            if any(
+                failure.instance_id == instance_id
+                for failure in self.state.instance_failures
+            ):
+                return "refused", None
+            if anyio.current_time() >= deadline:
+                return "plan", None
+            await anyio.sleep(_ENGINE_PICK_PLACEMENT_POLL_SECONDS)
 
     async def create_instance(
         self, payload: CreateInstanceParams
