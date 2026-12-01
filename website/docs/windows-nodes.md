@@ -334,6 +334,10 @@ a clean checkout:
 - Joining a Mac node by discovery alone, syncing state, connecting the data
   transport, staying up while the other node left and came back, and leaving
   cleanly.
+- Joining a four-node heterogeneous cluster alongside macOS (Apple Silicon),
+  Linux AMD, and Linux NVIDIA nodes over Tailscale, syncing full cluster state
+  and rendering the Windows topology badge alongside the Apple, AMD, and NVIDIA
+  nodes, then leaving cleanly without disturbing running instances.
 - A chat request through the Windows node to a model on a Mac node: the model
   was placed through the Windows node's API, and one whole answer and one
   streamed answer came back from it. In this run the Windows node was given
@@ -355,9 +359,8 @@ a clean checkout:
 - The plugin service coming back after signing out and in again.
 - Removing the plugin service by hand with a plugin installed. No plugin can
   be installed on Windows yet.
-- A Linux node in a cluster with a Windows node. Every run so far joined a
-  Mac.
+- Multi-node GGUF sharding (`LlamaRpc`) spanning a Windows node and another
+  Linux or Windows node.
 - A chat request with the nodes left to find each other by themselves.
 - Chat from the dashboard's chat page, a long answer, tools, images,
   cancelling a request, or several requests at once through a Windows node.
-- A cluster of more than two nodes with a Windows node in it.

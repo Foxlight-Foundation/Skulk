@@ -124,6 +124,27 @@ describe('transformTopology memory pool selection', () => {
       is_vram: undefined,
     });
   });
+
+  it('omits placeholder temperature and power when an accelerator reports neither sensor', () => {
+    const node = transformOne(
+      {
+        ramTotal: { inBytes: 16 * GIB },
+        ramAvailable: { inBytes: 6 * GIB },
+      },
+      {
+        temp: 0,
+        sysPower: 0,
+        accelerator: {
+          vendor: 'intel',
+          name: 'Intel(R) Graphics',
+          temperatureCelsius: null,
+          powerWatts: null,
+        },
+      },
+    );
+    expect(node.mactop_info?.temp).toBeUndefined();
+    expect(node.mactop_info?.sys_power).toBeUndefined();
+  });
 });
 
 describe('normalizeCapabilityNodes', () => {
