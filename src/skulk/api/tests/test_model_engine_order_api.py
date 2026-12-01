@@ -1,6 +1,8 @@
 """The engine-order routes: list, set and clear a person's order for a model."""
 
+import threading
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from typing import cast
 from unittest.mock import AsyncMock, patch
 
@@ -22,7 +24,12 @@ from skulk.shared.types.common import ModelId, NodeId
 from skulk.shared.types.engine_orders import MAX_MODEL_ENGINE_ORDERS
 from skulk.shared.types.events import IndexedEvent
 from skulk.shared.types.memory import Memory
-from skulk.shared.types.worker.instances import Instance, InstanceId, MlxRingInstance
+from skulk.shared.types.worker.instances import (
+    Instance,
+    InstanceFailure,
+    InstanceId,
+    MlxRingInstance,
+)
 from skulk.shared.types.worker.runners import RunnerId, ShardAssignments
 from skulk.shared.types.worker.shards import PipelineShardMetadata
 from skulk.utils.channels import channel
@@ -74,6 +81,9 @@ def api(monkeypatch: pytest.MonkeyPatch) -> API:
 
     monkeypatch.setattr(API, "_load_authorized_model_card", staticmethod(load))
     monkeypatch.setattr(api_main, "get_card", known_card)
+    # A stand-in master that never answers must not hold each launch test for
+    # the full wait; the tests of the wait set their own.
+    monkeypatch.setattr(api_main, "_ENGINE_PICK_PLACEMENT_WAIT_SECONDS", 0.0)
     return _build_api()
 
 
@@ -281,6 +291,7 @@ def test_a_launch_may_name_its_engines_for_that_launch_only(
         "asked": asked,
         "engines": [planned],
         "used": True,
+        "basis": "plan",
     }
     # Trying an engine sets no standing order.
     assert api.state.model_engine_orders == {}
@@ -304,6 +315,7 @@ def test_a_trial_whose_engines_cannot_run_starts_on_the_next_and_says_so(
         "asked": ["tensorfold-rocm"],
         "engines": ["llama_cpp-vulkan"],
         "used": False,
+        "basis": "plan",
     }
     command = cast(object, send.await_args_list[0].args[0])
     assert isinstance(command, PlaceInstance)
@@ -325,6 +337,173 @@ def test_a_trial_planned_without_a_named_engine_does_not_claim_either_way(
         "asked": ["tensorfold-rocm"],
         "engines": [],
         "used": None,
+        "basis": "plan",
+    }
+
+
+def _master_places_on(api: API, backend: str | None, *, after_seconds: float = 0.0):
+    """Stand in for the master: place the launch on ``backend``.
+
+    The placement reaches the API's view at once, or ``after_seconds`` later
+    the way a real one does.
+    """
+
+    def place(command: PlaceInstance) -> None:
+        placed = _planned_on(backend)(command)
+        api.state = api.state.model_copy(
+            update={"instances": {**api.state.instances, **placed}}
+        )
+
+    async def send(command: object) -> None:
+        assert isinstance(command, PlaceInstance)
+        if after_seconds:
+            threading.Timer(after_seconds, place, args=(command,)).start()
+        else:
+            place(command)
+
+    return AsyncMock(side_effect=send)
+
+
+def _master_refuses(api: API) -> AsyncMock:
+    """Stand in for the master: record a failure for the launch, place nothing."""
+
+    async def send(command: object) -> None:
+        assert isinstance(command, PlaceInstance)
+        failure = InstanceFailure(
+            instance_id=InstanceId(str(command.command_id)),
+            model_id=MODEL,
+            error_code="placement_failed",
+            error_message="Quick placement failed current admission checks.",
+            recorded_at=datetime.now(UTC),
+        )
+        api.state = api.state.model_copy(
+            update={"instance_failures": (*api.state.instance_failures, failure)}
+        )
+
+    return AsyncMock(side_effect=send)
+
+
+def test_the_answer_names_the_engine_the_master_placed_not_the_one_planned(
+    api: API, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This node planned the asked engine; the master, which decides, did not.
+
+    Seen on a three-node cluster: an order for one machine's engine was
+    answered "used" from the API node's plan while the master, counting that
+    machine as full, started the model on another machine's engine.
+    """
+    monkeypatch.setattr(api_main, "_ENGINE_PICK_PLACEMENT_WAIT_SECONDS", 5.0)
+    monkeypatch.setattr(
+        api_main, "get_instance_placements", _planned_on("tensorfold-cuda")
+    )
+    with patch.object(api, "_send", new=_master_places_on(api, "mlx-metal")):
+        response = TestClient(api.app).post(
+            "/place_instance",
+            json={"model_id": str(MODEL), "engine_order": ["tensorfold-cuda"]},
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["engine_pick"] == {
+        "asked": ["tensorfold-cuda"],
+        "engines": ["mlx-metal"],
+        "used": False,
+        "basis": "placement",
+    }
+
+
+def test_the_answer_confirms_the_asked_engine_once_the_master_placed_it(
+    api: API, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(api_main, "_ENGINE_PICK_PLACEMENT_WAIT_SECONDS", 5.0)
+    monkeypatch.setattr(
+        api_main, "get_instance_placements", _planned_on("llama_cpp-vulkan")
+    )
+    with patch.object(api, "_send", new=_master_places_on(api, "tensorfold-rocm")):
+        response = TestClient(api.app).post(
+            "/place_instance",
+            json={"model_id": str(MODEL), "engine_order": ["tensorfold-rocm"]},
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["engine_pick"] == {
+        "asked": ["tensorfold-rocm"],
+        "engines": ["tensorfold-rocm"],
+        "used": True,
+        "basis": "placement",
+    }
+
+
+def test_the_answer_waits_for_a_placement_that_comes_back_a_moment_later(
+    api: API, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(api_main, "_ENGINE_PICK_PLACEMENT_WAIT_SECONDS", 10.0)
+    monkeypatch.setattr(
+        api_main, "get_instance_placements", _planned_on("tensorfold-cuda")
+    )
+    with patch.object(
+        api, "_send", new=_master_places_on(api, "mlx-metal", after_seconds=0.3)
+    ):
+        response = TestClient(api.app).post(
+            "/place_instance",
+            json={"model_id": str(MODEL), "engine_order": ["tensorfold-cuda"]},
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["engine_pick"] == {
+        "asked": ["tensorfold-cuda"],
+        "engines": ["mlx-metal"],
+        "used": False,
+        "basis": "placement",
+    }
+
+
+def test_a_launch_the_master_refuses_claims_no_engine(
+    api: API, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The plan named an engine and an install; a refused launch has neither."""
+    monkeypatch.setattr(api_main, "_ENGINE_PICK_PLACEMENT_WAIT_SECONDS", 5.0)
+    monkeypatch.setattr(
+        api_main, "get_instance_placements", _planned_on("tensorfold-cuda")
+    )
+    with (
+        patch.object(api, "_send", new=_master_refuses(api)),
+        patch.object(api, "_engine_install_for_instance") as install,
+    ):
+        response = TestClient(api.app).post(
+            "/place_instance",
+            json={"model_id": str(MODEL), "engine_order": ["tensorfold-cuda"]},
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["engine_pick"] == {
+        "asked": ["tensorfold-cuda"],
+        "engines": [],
+        "used": None,
+        "basis": "refused",
+    }
+    assert response.json()["engine_install"] is None
+    install.assert_not_called()
+
+
+def test_a_placement_that_does_not_come_back_in_time_is_answered_from_the_plan(
+    api: API, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(api_main, "_ENGINE_PICK_PLACEMENT_WAIT_SECONDS", 0.2)
+    monkeypatch.setattr(
+        api_main, "get_instance_placements", _planned_on("tensorfold-cuda")
+    )
+    with patch.object(api, "_send", new=AsyncMock()):
+        response = TestClient(api.app).post(
+            "/place_instance",
+            json={"model_id": str(MODEL), "engine_order": ["tensorfold-cuda"]},
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["engine_pick"] == {
+        "asked": ["tensorfold-cuda"],
+        "engines": ["tensorfold-cuda"],
+        "used": True,
+        "basis": "plan",
     }
 
 
@@ -334,6 +513,10 @@ def test_a_launch_that_names_no_engines_is_sent_as_before(
     monkeypatch.setattr(
         api_main, "get_instance_placements", _planned_on("llama_cpp-vulkan")
     )
+    # It does not wait for the master either: nothing in its answer depends
+    # on where the master puts it.
+    waited = AsyncMock()
+    monkeypatch.setattr(API, "_await_master_placement", waited)
     with patch.object(api, "_send", new=AsyncMock()) as send:
         response = TestClient(api.app).post(
             "/place_instance", json={"model_id": str(MODEL)}
@@ -341,6 +524,7 @@ def test_a_launch_that_names_no_engines_is_sent_as_before(
 
     assert response.status_code == 200, response.text
     assert response.json()["engine_pick"] is None
+    waited.assert_not_awaited()
     command = cast(object, send.await_args_list[0].args[0])
     assert isinstance(command, PlaceInstance)
     assert command.engine_order is None

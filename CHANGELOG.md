@@ -7,6 +7,14 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- Answer a launch that named its engines with the engine the master placed it
+  on. The answer's `engine_pick` came from the answering node's own plan, and
+  the master, which decides, can differ: an order for one machine's engine was
+  answered "used" while the model started on another machine's engine. Such a
+  launch now waits up to five seconds for the master's placement, and
+  `engine_pick.basis` says whether the answer is the placement, the node's
+  plan, or a refusal.
+
 - Launch a model the cluster's store holds with the store's card on every
   node. After the registry published a card again, a node with no copy of the
   model used the new card while the store host kept the one the model was
