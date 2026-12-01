@@ -7,6 +7,7 @@ assert sys.platform == "win32"
 
 import ctypes
 import ctypes.wintypes as wt
+import re
 import winreg
 from typing import TYPE_CHECKING
 
@@ -21,6 +22,11 @@ if TYPE_CHECKING:
 _DXGI_ERROR_NOT_FOUND = -2005270526  # 0x887A0002 as signed 32-bit HRESULT
 _DXGI_MEMORY_SEGMENT_GROUP_LOCAL = 0
 _DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL = 1
+_PDH_FMT_LARGE = 0x00000400
+_PDH_MORE_DATA = 0x800007D2
+_PDH_LUID_INSTANCE_PATTERN = re.compile(
+    r"^luid_0x([0-9a-fA-F]+)_0x([0-9a-fA-F]+)_phys_\d+$"
+)
 
 
 class _Guid(ctypes.Structure):
@@ -61,6 +67,108 @@ class _DxgiQueryVideoMemoryInfo(ctypes.Structure):
         ("AvailableForReservation", ctypes.c_uint64),
         ("CurrentReservation", ctypes.c_uint64),
     )
+
+
+class _PdhFmtCounterValueUnion(ctypes.Union):
+    _fields_ = (
+        ("longValue", wt.LONG),
+        ("doubleValue", ctypes.c_double),
+        ("largeValue", ctypes.c_int64),
+    )
+
+
+class _PdhFmtCounterValue(ctypes.Structure):
+    _fields_ = (
+        ("CStatus", wt.DWORD),
+        ("u", _PdhFmtCounterValueUnion),
+    )
+
+
+class _PdhFmtCounterValueItemW(ctypes.Structure):
+    _fields_ = (
+        ("szName", wt.LPCWSTR),
+        ("FmtValue", _PdhFmtCounterValue),
+    )
+
+
+def _query_pdh_dedicated_usage_by_luid() -> dict[tuple[int, int], int]:
+    """Read adapter-wide WDDM dedicated VRAM usage (bytes) keyed by ``(HighPart, LowPart)``.
+
+    ``IDXGIAdapter3::QueryVideoMemoryInfo`` reports only the *calling process's*
+    ``CurrentUsage``, which misses ``llama-server.exe`` and other GPU processes.
+    Windows Performance Counters expose WDDM's true device-wide dedicated memory
+    occupancy under ``\\GPU Adapter Memory(luid_0x<High>_0x<Low>_phys_<N>)\\Dedicated Usage``
+    for all ordinary user accounts without elevation.
+    """
+    try:
+        pdh = ctypes.WinDLL("pdh")
+    except OSError:
+        return {}
+
+    query = wt.HANDLE()
+    if pdh.PdhOpenQueryW(None, ctypes.c_void_p(0), ctypes.byref(query)) != 0 or not query.value:
+        return {}
+
+    usage_by_luid: dict[tuple[int, int], int] = {}
+    try:
+        counter = wt.HANDLE()
+        add_status = pdh.PdhAddEnglishCounterW(
+            query,
+            r"\GPU Adapter Memory(*)\Dedicated Usage",
+            ctypes.c_void_p(0),
+            ctypes.byref(counter),
+        )
+        if add_status != 0 or pdh.PdhCollectQueryData(query) != 0:
+            return {}
+
+        buffer_size = wt.DWORD(0)
+        item_count = wt.DWORD(0)
+        first_rc = (
+            pdh.PdhGetFormattedCounterArrayW(
+                counter,
+                _PDH_FMT_LARGE,
+                ctypes.byref(buffer_size),
+                ctypes.byref(item_count),
+                None,
+            )
+            & 0xFFFFFFFF
+        )
+        if first_rc not in (0, _PDH_MORE_DATA) or buffer_size.value == 0 or item_count.value == 0:
+            return {}
+
+        raw_buffer = (ctypes.c_byte * buffer_size.value)()
+        second_rc = (
+            pdh.PdhGetFormattedCounterArrayW(
+                counter,
+                _PDH_FMT_LARGE,
+                ctypes.byref(buffer_size),
+                ctypes.byref(item_count),
+                raw_buffer,
+            )
+            & 0xFFFFFFFF
+        )
+        if second_rc != 0:
+            return {}
+
+        items = ctypes.cast(raw_buffer, ctypes.POINTER(_PdhFmtCounterValueItemW))
+        for index in range(item_count.value):
+            item = items[index]
+            if int(item.FmtValue.CStatus) != 0 or not item.szName:
+                continue
+            match = _PDH_LUID_INSTANCE_PATTERN.match(str(item.szName))
+            if match is None:
+                continue
+            high = int(match.group(1), 16) & 0xFFFFFFFF
+            low = int(match.group(2), 16) & 0xFFFFFFFF
+            value = max(0, int(item.FmtValue.u.largeValue))
+            usage_by_luid[(high, low)] = usage_by_luid.get((high, low), 0) + value
+    except Exception as error:  # noqa: BLE001 - passive collector never raises
+        logger.debug(f"PDH GPU Adapter Memory query failed: {error}")
+        return {}
+    finally:
+        pdh.PdhCloseQuery(query)
+
+    return usage_by_luid
 
 
 _IID_IDXGI_FACTORY1 = _Guid(
@@ -111,6 +219,7 @@ def query_dxgi_adapters() -> "tuple[DxgiAdapterReading, ...]":
         logger.debug(f"CreateDXGIFactory1 returned 0x{hr & 0xFFFFFFFF:08x}")
         return ()
 
+    dedicated_usage_by_luid = _query_pdh_dedicated_usage_by_luid()
     readings: list[DxgiAdapterReading] = []
     try:
         factory_vtbl = ctypes.cast(
@@ -209,6 +318,10 @@ def query_dxgi_adapters() -> "tuple[DxgiAdapterReading, ...]":
                     finally:
                         _release_com_pointer(adapter3)
 
+                luid_key = (
+                    int(desc.AdapterLuid.HighPart) & 0xFFFFFFFF,
+                    int(desc.AdapterLuid.LowPart) & 0xFFFFFFFF,
+                )
                 readings.append(
                     DxgiAdapterReading(
                         description=str(desc.Description),
@@ -220,6 +333,7 @@ def query_dxgi_adapters() -> "tuple[DxgiAdapterReading, ...]":
                         local_budget_bytes=local_budget,
                         local_usage_bytes=local_usage,
                         non_local_budget_bytes=non_local_budget,
+                        dedicated_usage_bytes=dedicated_usage_by_luid.get(luid_key),
                     )
                 )
             finally:

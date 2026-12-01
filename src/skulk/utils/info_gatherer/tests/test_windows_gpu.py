@@ -78,8 +78,9 @@ DISCRETE_RX_7900_DXGI = DxgiAdapterReading(
     dedicated_video_memory_bytes=24 * 1024**3,
     shared_system_memory_bytes=16 * 1024**3,
     local_budget_bytes=23 * 1024**3,
-    local_usage_bytes=1024**3,
+    local_usage_bytes=0,
     non_local_budget_bytes=15 * 1024**3,
+    dedicated_usage_bytes=6 * 1024**3,
 )
 
 
@@ -107,7 +108,47 @@ def test_unified_igpu_is_distinguished_from_discrete_vram() -> None:
     assert dgpu_metrics.vendor == "amd"
     assert dgpu_metrics.unified_memory is False
     assert dgpu_metrics.vram_total_bytes == 24 * 1024**3
-    assert dgpu_metrics.vram_used_bytes == 1024**3
+    # Uses adapter-wide dedicated_usage_bytes (6 GiB), not process-local local_usage_bytes (0).
+    assert dgpu_metrics.vram_used_bytes == 6 * 1024**3
+
+
+def test_discrete_dxgi_vram_usage_never_trusts_zero_process_local_usage_alone() -> None:
+    # When PDH counters are unavailable (dedicated_usage_bytes=None), fall back
+    # conservatively to WDDM's remaining LOCAL Budget rather than reporting
+    # process-local CurrentUsage (0) as device-wide usage.
+    budget_only = DxgiAdapterReading(
+        description="AMD Radeon RX 7900 XTX",
+        vendor_id=0x1002,
+        device_id=0x744C,
+        flags=0,
+        dedicated_video_memory_bytes=24 * 1024**3,
+        shared_system_memory_bytes=16 * 1024**3,
+        local_budget_bytes=6 * 1024**3,
+        local_usage_bytes=0,
+        non_local_budget_bytes=15 * 1024**3,
+        dedicated_usage_bytes=None,
+    )
+    budget_metrics = dxgi_accelerator_metrics(budget_only)
+    assert budget_metrics.vram_total_bytes == 24 * 1024**3
+    assert budget_metrics.vram_used_bytes == 18 * 1024**3
+
+    # When neither PDH dedicated usage nor a WDDM budget is available, do not
+    # advertise a discrete VRAM pool that would read as 100% empty.
+    blind_discrete = DxgiAdapterReading(
+        description="Intel(R) Arc(TM) A770 Graphics",
+        vendor_id=0x8086,
+        device_id=0x56A0,
+        flags=0,
+        dedicated_video_memory_bytes=16 * 1024**3,
+        shared_system_memory_bytes=16 * 1024**3,
+        local_budget_bytes=None,
+        local_usage_bytes=0,
+        non_local_budget_bytes=15 * 1024**3,
+        dedicated_usage_bytes=None,
+    )
+    blind_metrics = dxgi_accelerator_metrics(blind_discrete)
+    assert blind_metrics.vram_total_bytes is None
+    assert blind_metrics.vram_used_bytes is None
 
 
 def test_dxgi_enriches_nvml_pci_id_without_duplicating_nvidia_devices() -> None:

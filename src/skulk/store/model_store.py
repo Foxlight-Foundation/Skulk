@@ -2487,7 +2487,11 @@ class ModelStore:
                 + "--installed-"
                 + record.installed_identity[-16:]
             )
-            final_path = self._store_path / final_name
+            final_path = _resolve_store_child_path(self._store_path, final_name)
+            if final_path is None:
+                raise ValueError(
+                    f"Model path must be contained by the store: {final_name}"
+                )
             if final_path.exists():
                 await asyncio.to_thread(shutil.rmtree, final_path)
             temporary.replace(final_path)

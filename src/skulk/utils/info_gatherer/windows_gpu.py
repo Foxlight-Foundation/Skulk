@@ -69,6 +69,7 @@ class DxgiAdapterReading:
     local_budget_bytes: int | None = None
     local_usage_bytes: int | None = None
     non_local_budget_bytes: int | None = None
+    dedicated_usage_bytes: int | None = None
 
 
 @final
@@ -236,12 +237,15 @@ def select_primary_dxgi_adapter(
 def dxgi_accelerator_metrics(adapter: DxgiAdapterReading) -> AcceleratorMetrics:
     """Normalize one hardware :class:`DxgiAdapterReading` into :class:`AcceleratorMetrics`.
 
-    Discrete GPUs report ``vram_total_bytes`` and live ``vram_used_bytes`` (from
-    WDDM ``LOCAL`` segment ``CurrentUsage``) so placement budgets dedicated
-    VRAM. Unified-memory iGPUs and APUs leave ``vram_total_bytes`` as ``None``
-    and set ``unified_memory=True`` so placement budgets live host system RAM
-    (``MemoryUsage``) instead of over-committing shared memory or treating a
-    small BIOS aperture as the whole GPU.
+    Discrete GPUs report ``vram_total_bytes`` and adapter-wide ``vram_used_bytes``
+    (from WDDM ``\\GPU Adapter Memory(*)\\Dedicated Usage`` matched by LUID, with
+    a conservative fallback to WDDM's remaining ``LOCAL`` ``Budget`` when PDH
+    counters are unavailable, because ``IDXGIAdapter3::QueryVideoMemoryInfo``
+    ``CurrentUsage`` is process-local). If neither device-wide usage nor a WDDM
+    budget is available, ``vram_total_bytes`` is left ``None`` rather than
+    treating an unmeasured card as completely empty. Unified-memory iGPUs and
+    APUs leave ``vram_total_bytes`` as ``None`` and set ``unified_memory=True``
+    so placement budgets live host system RAM (``MemoryUsage``).
     """
     vendor = dxgi_vendor(adapter.vendor_id) or "unknown"
     name = adapter.description.strip() or "Unknown"
@@ -265,16 +269,37 @@ def dxgi_accelerator_metrics(adapter: DxgiAdapterReading) -> AcceleratorMetrics:
             ),
             addressable_memory_bytes=addressable,
         )
+    dedicated_total = (
+        adapter.dedicated_video_memory_bytes
+        if adapter.dedicated_video_memory_bytes > 0
+        else None
+    )
+    process_usage = max(0, adapter.local_usage_bytes or 0)
+    if dedicated_total is None:
+        return AcceleratorMetrics(
+            vendor=vendor,
+            name=name,
+            unified_memory=False,
+        )
+    if adapter.dedicated_usage_bytes is not None:
+        used_bytes: int | None = min(
+            dedicated_total, max(adapter.dedicated_usage_bytes, process_usage)
+        )
+    elif adapter.local_budget_bytes is not None and adapter.local_budget_bytes > 0:
+        remaining_budget = max(0, adapter.local_budget_bytes - process_usage)
+        used_bytes = max(process_usage, max(0, dedicated_total - remaining_budget))
+    else:
+        return AcceleratorMetrics(
+            vendor=vendor,
+            name=name,
+            unified_memory=False,
+        )
     return AcceleratorMetrics(
         vendor=vendor,
         name=name,
         unified_memory=False,
-        vram_total_bytes=(
-            adapter.dedicated_video_memory_bytes
-            if adapter.dedicated_video_memory_bytes > 0
-            else None
-        ),
-        vram_used_bytes=adapter.local_usage_bytes,
+        vram_total_bytes=dedicated_total,
+        vram_used_bytes=used_bytes,
     )
 
 

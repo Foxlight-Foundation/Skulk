@@ -360,8 +360,9 @@ def test_windows_local_usable_vram_matches_discrete_vs_uma_adapters(
         dedicated_video_memory_bytes=Memory.from_gb(24).in_bytes,
         shared_system_memory_bytes=Memory.from_gb(16).in_bytes,
         local_budget_bytes=Memory.from_gb(23).in_bytes,
-        local_usage_bytes=Memory.from_gb(4).in_bytes,
+        local_usage_bytes=0,
         non_local_budget_bytes=Memory.from_gb(15).in_bytes,
+        dedicated_usage_bytes=Memory.from_gb(4).in_bytes,
     )
     uma_intel = DxgiAdapterReading(
         description="Intel(R) Graphics",
