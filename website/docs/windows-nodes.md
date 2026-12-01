@@ -1,8 +1,10 @@
-# Windows nodes (management only)
+# Windows nodes
 
-A Windows PC can join a Skulk cluster as a **management node**. It runs the
-dashboard and the API and takes part in the cluster like any other node, and
-it runs no models. Models stay on the Mac and Linux nodes.
+A Windows PC can join a Skulk cluster as a **full GGUF inference node** or as a
+**management node**. By default it provisions the pinned `llama-server` build
+for its hardware (CUDA on NVIDIA GPUs, Vulkan on AMD and Intel GPUs, or CPU),
+serves the dashboard and the API, and takes part in model placement and master
+election like a Linux or macOS node.
 
 This page covers what a Windows node does, how to install and start one, how
 its plugin service works, and what has and has not been tested.
@@ -18,21 +20,25 @@ checkout.
   itself, syncs the cluster's state and connects the data transport. If it
   does not, you can give it another node's address by hand; see
   [Troubleshooting](#troubleshooting).
+- **Serves GGUF models through `llama-server`.** At startup Skulk downloads and
+  verifies the pinned `llama-server` release archive for your hardware into
+  `%USERPROFILE%\.skulk\engines\llama-server\` (CUDA + `cudart` on NVIDIA,
+  Vulkan on AMD and Intel GPUs including integrated graphics, or CPU when no
+  usable GPU backend is present). Pass `--no-worker` or set
+  `SKULK_NODE_PARTICIPATION=management` to run as a coordinator/API-only
+  management node instead.
 - **Serves the dashboard and the API** on port 52415, for this machine and for
-  others on the network. A model placed through its API runs on another node,
-  and a chat request sent to it is answered by that model.
-- **Takes part in choosing the master, as a last resort.** A management node
-  becomes master only when no ordinary node is there to do it. A new master's
-  `skulk.yaml` replaces every other node's, so a machine that runs no models
-  should not be the one that decides.
+  others on the network.
+- **Takes part in choosing the master.** A default (`full`) Windows node is an
+  ordinary election candidate; a Windows node started with `--no-worker` or
+  `SKULK_NODE_PARTICIPATION=management` campaigns as a last-resort candidate
+  only when no inference node is present.
 - **Keeps its own plugin service**, described [below](#plugins-on-windows).
 
 ## What it does not do
 
-- **It runs no models.** Skulk has no inference engine on Windows, so a Windows
-  node always starts with management participation and is never chosen to hold
-  a model. Setting `SKULK_NODE_PARTICIPATION` to `full` or `ffn_only` is
-  refused with a message; leave it unset.
+- **It runs GGUF models only.** MLX, `vllm`, `comfy` video, and native speech
+  engines run on macOS or Linux nodes.
 - **No plugin can be installed on it yet.** The plugin service can be set up,
   but no published plugin release lists Windows.
 - **It does not start by itself.** There is no Windows service for the node.
@@ -275,8 +281,9 @@ health error. Set `SKULK_ZENOH_CONNECT` as shown above and start the node
 again. On the test machine this happened when the node was given
 `SKULK_BOOTSTRAP_PEERS` alone.
 
-**"SKULK_NODE_PARTICIPATION=full is not available on Windows".** Unset the
-variable. A Windows node always runs with management participation.
+**Running without local model placement.** Pass `--no-worker` or set
+`SKULK_NODE_PARTICIPATION=management` before `uv run skulk` if you want the
+Windows PC to serve only the dashboard and API while models stay on other nodes.
 
 **Windows blocks `uv run`.** The message is "An Application Control policy
 has blocked this file". On the test machine, with Smart App Control switched

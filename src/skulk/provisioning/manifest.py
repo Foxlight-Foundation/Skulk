@@ -129,6 +129,61 @@ LLAMA_SERVER_ARTIFACTS: Final[dict[tuple[str, EngineVariant], EngineArtifact]] =
     ),
 }
 
+# Windows release bundles for ``sys.platform == "win32"``, keyed by normalized
+# ``(architecture, variant)`` where architecture comes from ``host_architecture``
+# (``x86_64`` or ``aarch64``). Each entry is a tuple of archives extracted into
+# one directory: the CUDA variants pair the server archive with upstream's
+# companion ``cudart-llama-*`` runtime archive so ``cublas`` and ``cudart`` DLLs
+# resolve beside ``llama-server.exe`` without a host CUDA Toolkit install.
+WINDOWS_LLAMA_SERVER_ARTIFACTS: Final[
+    dict[tuple[str, EngineVariant], tuple[EngineArtifact, ...]]
+] = {
+    ("x86_64", "cpu"): (
+        EngineArtifact(
+            asset_name=f"llama-{LLAMA_SERVER_PIN}-bin-win-cpu-x64.zip",
+            sha256="37b3efcf962847ca869745fd4ccf7f5e7e8dacfeff9fa3523b4ca8cdc66d632b",
+        ),
+    ),
+    ("x86_64", "vulkan"): (
+        EngineArtifact(
+            asset_name=f"llama-{LLAMA_SERVER_PIN}-bin-win-vulkan-x64.zip",
+            sha256="2c07574e7bde71321cb785282b20cc821e951132149eeceeea32ddebdbf0598e",
+        ),
+    ),
+    ("x86_64", "cuda"): (
+        EngineArtifact(
+            asset_name=f"llama-{LLAMA_SERVER_PIN}-bin-win-cuda-12.4-x64.zip",
+            sha256="c2da1f73ed176ae093ac5aceb978a7b167a16113f6d74c6789eeaee2135cb8dc",
+        ),
+        EngineArtifact(
+            asset_name="cudart-llama-bin-win-cuda-12.4-x64.zip",
+            sha256="8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6",
+        ),
+    ),
+    ("aarch64", "cpu"): (
+        EngineArtifact(
+            asset_name=f"llama-{LLAMA_SERVER_PIN}-bin-win-cpu-arm64.zip",
+            sha256="9cff39ffed17edcd03a7d876073f74d7b48cd43a1e5eafdd59ee094185ad871b",
+        ),
+    ),
+    ("aarch64", "vulkan"): (
+        EngineArtifact(
+            asset_name=f"llama-{LLAMA_SERVER_PIN}-bin-win-vulkan-arm64.zip",
+            sha256="963d3b185362cadca3de643409f916a5ce95dd0f7fd8617ba9ee5d8833ac1ef3",
+        ),
+    ),
+    ("aarch64", "cuda"): (
+        EngineArtifact(
+            asset_name=f"llama-{LLAMA_SERVER_PIN}-bin-win-cuda-13.4-arm64.zip",
+            sha256="6759d52197bef2955807c53778dc045110ac4e8677c4f113edad9fe5f8e9e97f",
+        ),
+        EngineArtifact(
+            asset_name="cudart-llama-bin-win-cuda-13.4-arm64.zip",
+            sha256="642dcde8805b3e3165ca710a5443b3b4044b27d96bd3ee3132473988c9bcb774",
+        ),
+    ),
+}
+
 
 # --- ComfyUI (served video engine) --------------------------------------------
 
@@ -194,7 +249,9 @@ host wheel plus a per-architecture device package on top of the ``rocm``
 runtime packages, all versioned together. gfx1151 is a supported target."""
 
 
-def _pytorch_wheel(name: str, version: str, local: str, index: str, machine: str, sha256: str) -> PinnedWheel:
+def _pytorch_wheel(
+    name: str, version: str, local: str, index: str, machine: str, sha256: str
+) -> PinnedWheel:
     return PinnedWheel(
         name=name,
         version=f"{version}+{local}",
@@ -227,7 +284,9 @@ def wheel_set_digest(wheels: Sequence[PinnedWheel]) -> str:
     so a wheel-set change without a pin change reprovisions instead of
     silently reusing an environment built on different torch builds.
     """
-    return hashlib.sha256("".join(sorted(wheel.sha256 for wheel in wheels)).encode()).hexdigest()
+    return hashlib.sha256(
+        "".join(sorted(wheel.sha256 for wheel in wheels)).encode()
+    ).hexdigest()
 
 
 COMFY_ROCM_PCI_DEVICE_IDS: Final[frozenset[str]] = frozenset({"1002:1586"})
@@ -261,27 +320,117 @@ torch wheel set while it installs, so the check leaves room for both.
 # x86_64 only.
 COMFY_TORCH_WHEELS: Final[dict[tuple[str, EngineVariant], tuple[PinnedWheel, ...]]] = {
     ("aarch64", "cuda"): (
-        _cu130("torch", "2.14.0", "aarch64", "20ec4bb8944a847dee60e6d5536b415670dd5403342f36dbe08a6be5bf582e08"),
-        _cu130("torchvision", "0.29.0", "aarch64", "bfecf363f1c2f99e273405d9f15b647d6d51afaa20174803452f9a1071af666c"),
-        _cu130("torchaudio", "2.11.0", "aarch64", "23498b01097648e304e78d6495a9f5bdce8441a802afc3025e2561973d74c025"),
+        _cu130(
+            "torch",
+            "2.14.0",
+            "aarch64",
+            "20ec4bb8944a847dee60e6d5536b415670dd5403342f36dbe08a6be5bf582e08",
+        ),
+        _cu130(
+            "torchvision",
+            "0.29.0",
+            "aarch64",
+            "bfecf363f1c2f99e273405d9f15b647d6d51afaa20174803452f9a1071af666c",
+        ),
+        _cu130(
+            "torchaudio",
+            "2.11.0",
+            "aarch64",
+            "23498b01097648e304e78d6495a9f5bdce8441a802afc3025e2561973d74c025",
+        ),
     ),
     ("x86_64", "cuda"): (
-        _cu130("torch", "2.14.0", "x86_64", "745010695e0458d6f28accb697b5371b6fd245aa8696530165f972cd126bbd8d"),
-        _cu130("torchvision", "0.29.0", "x86_64", "360f048dd21a2c23f12af210962d4bd23321da32410a67fac98ef1e22fd2bc21"),
-        _cu130("torchaudio", "2.11.0", "x86_64", "e9c07cfdab691454092ff12d21dd1407a4bb8ad081d38f222cf6fcf6abcc18c8"),
+        _cu130(
+            "torch",
+            "2.14.0",
+            "x86_64",
+            "745010695e0458d6f28accb697b5371b6fd245aa8696530165f972cd126bbd8d",
+        ),
+        _cu130(
+            "torchvision",
+            "0.29.0",
+            "x86_64",
+            "360f048dd21a2c23f12af210962d4bd23321da32410a67fac98ef1e22fd2bc21",
+        ),
+        _cu130(
+            "torchaudio",
+            "2.11.0",
+            "x86_64",
+            "e9c07cfdab691454092ff12d21dd1407a4bb8ad081d38f222cf6fcf6abcc18c8",
+        ),
     ),
     ("x86_64", "rocm"): (
-        _amd("rocm", "10.0.0", "rocm-10.0.0.tar.gz", "65b5982249612a310135f5e061b9f28909e8ad718a1ddb3f1abba92298b7216b"),
-        _amd("rocm-bootstrap", "0.1.0", "rocm_bootstrap-0.1.0-py3-none-any.whl", "33e3d4dad086b1f0e06bc049a618ca874d4fb72f758fff00676e23d2a644b652"),
-        _amd("rocm-sdk-core", "10.0.0", "rocm_sdk_core-10.0.0-py3-none-linux_x86_64.whl", "3bf4a72d11aa2a4ee1e90572c73630f937d38c1b7af4dda45b483b54655138a7"),
-        _amd("rocm-sdk-libraries", "10.0.0", "rocm_sdk_libraries-10.0.0-py3-none-linux_x86_64.whl", "bbe83a550cb8ceeb306abf6d57df6617857a1b19384549526db2ec81a4374e57"),
-        _amd("rocm-sdk-device-gfx1151", "10.0.0", "rocm_sdk_device_gfx1151-10.0.0-py3-none-linux_x86_64.whl", "ec705df531e523777a5cd47b2dfadb2272935927c46c122effb11fcdcedb73d0"),
-        _amd("triton", "3.8.0+git4cff872c.rocm10.0.0", "triton-3.8.0%2Bgit4cff872c.rocm10.0.0-cp313-cp313-linux_x86_64.whl", "874f41046c50f84392c8481f074a2f96cfc1dc44a9b05e162246cb7f9175e588"),
-        _amd("torch", "2.13.0+rocm10.0.0", "torch-2.13.0%2Brocm10.0.0-cp313-cp313-linux_x86_64.whl", "28cbb1dda100903127a02b7cca39742972b57c383f79e60b103617a2d0b7a064"),
-        _amd("amd-torch-device-gfx1151", "2.13.0+rocm10.0.0", "amd_torch_device_gfx1151-2.13.0%2Brocm10.0.0-cp313-cp313-linux_x86_64.whl", "33dfb69b1d6d89127aec416d2891b205ed31d7ffb0a106aa45a54da7afd0c01d"),
-        _amd("amd-torch-device-gfx115x", "2.13.0+rocm10.0.0", "amd_torch_device_gfx115x-2.13.0%2Brocm10.0.0-cp313-cp313-linux_x86_64.whl", "44b27db9d540e589f2b17a78ca227a832f70c95ff7f476927507fbda92b524e5"),
-        _amd("torchvision", "0.28.0+rocm10.0.0", "torchvision-0.28.0%2Brocm10.0.0-cp313-cp313-linux_x86_64.whl", "2cacf4672d025c1c24871cb4f7bdd40cc0ed073cb0458b89d665e47c2cc251be"),
-        _amd("amd-torchvision-device-gfx1151", "0.28.0+rocm10.0.0", "amd_torchvision_device_gfx1151-0.28.0%2Brocm10.0.0-cp313-cp313-linux_x86_64.whl", "847738fbb85db7e3cd6e711565a314bd145e71bb15f3b9271004b9821d18f234"),
-        _amd("torchaudio", "2.11.0.2+rocm10.0.0", "torchaudio-2.11.0.2%2Brocm10.0.0-cp313-cp313-linux_x86_64.whl", "7b5a98831486138582b67127e50ecb21576acbf9d85d343205847c966d1ea3ab"),
+        _amd(
+            "rocm",
+            "10.0.0",
+            "rocm-10.0.0.tar.gz",
+            "65b5982249612a310135f5e061b9f28909e8ad718a1ddb3f1abba92298b7216b",
+        ),
+        _amd(
+            "rocm-bootstrap",
+            "0.1.0",
+            "rocm_bootstrap-0.1.0-py3-none-any.whl",
+            "33e3d4dad086b1f0e06bc049a618ca874d4fb72f758fff00676e23d2a644b652",
+        ),
+        _amd(
+            "rocm-sdk-core",
+            "10.0.0",
+            "rocm_sdk_core-10.0.0-py3-none-linux_x86_64.whl",
+            "3bf4a72d11aa2a4ee1e90572c73630f937d38c1b7af4dda45b483b54655138a7",
+        ),
+        _amd(
+            "rocm-sdk-libraries",
+            "10.0.0",
+            "rocm_sdk_libraries-10.0.0-py3-none-linux_x86_64.whl",
+            "bbe83a550cb8ceeb306abf6d57df6617857a1b19384549526db2ec81a4374e57",
+        ),
+        _amd(
+            "rocm-sdk-device-gfx1151",
+            "10.0.0",
+            "rocm_sdk_device_gfx1151-10.0.0-py3-none-linux_x86_64.whl",
+            "ec705df531e523777a5cd47b2dfadb2272935927c46c122effb11fcdcedb73d0",
+        ),
+        _amd(
+            "triton",
+            "3.8.0+git4cff872c.rocm10.0.0",
+            "triton-3.8.0%2Bgit4cff872c.rocm10.0.0-cp313-cp313-linux_x86_64.whl",
+            "874f41046c50f84392c8481f074a2f96cfc1dc44a9b05e162246cb7f9175e588",
+        ),
+        _amd(
+            "torch",
+            "2.13.0+rocm10.0.0",
+            "torch-2.13.0%2Brocm10.0.0-cp313-cp313-linux_x86_64.whl",
+            "28cbb1dda100903127a02b7cca39742972b57c383f79e60b103617a2d0b7a064",
+        ),
+        _amd(
+            "amd-torch-device-gfx1151",
+            "2.13.0+rocm10.0.0",
+            "amd_torch_device_gfx1151-2.13.0%2Brocm10.0.0-cp313-cp313-linux_x86_64.whl",
+            "33dfb69b1d6d89127aec416d2891b205ed31d7ffb0a106aa45a54da7afd0c01d",
+        ),
+        _amd(
+            "amd-torch-device-gfx115x",
+            "2.13.0+rocm10.0.0",
+            "amd_torch_device_gfx115x-2.13.0%2Brocm10.0.0-cp313-cp313-linux_x86_64.whl",
+            "44b27db9d540e589f2b17a78ca227a832f70c95ff7f476927507fbda92b524e5",
+        ),
+        _amd(
+            "torchvision",
+            "0.28.0+rocm10.0.0",
+            "torchvision-0.28.0%2Brocm10.0.0-cp313-cp313-linux_x86_64.whl",
+            "2cacf4672d025c1c24871cb4f7bdd40cc0ed073cb0458b89d665e47c2cc251be",
+        ),
+        _amd(
+            "amd-torchvision-device-gfx1151",
+            "0.28.0+rocm10.0.0",
+            "amd_torchvision_device_gfx1151-0.28.0%2Brocm10.0.0-cp313-cp313-linux_x86_64.whl",
+            "847738fbb85db7e3cd6e711565a314bd145e71bb15f3b9271004b9821d18f234",
+        ),
+        _amd(
+            "torchaudio",
+            "2.11.0.2+rocm10.0.0",
+            "torchaudio-2.11.0.2%2Brocm10.0.0-cp313-cp313-linux_x86_64.whl",
+            "7b5a98831486138582b67127e50ecb21576acbf9d85d343205847c966d1ea3ab",
+        ),
     ),
 }

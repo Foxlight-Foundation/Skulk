@@ -13,7 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Literal, cast, final
 
@@ -34,6 +34,11 @@ from skulk.shared.types.node_facts import (
 # sources for this one record).
 from skulk.utils.info_gatherer.nvidia_gpu import NvmlLike, load_nvml
 from skulk.utils.info_gatherer.system_info import observe_apple_chip
+from skulk.utils.info_gatherer.windows_gpu import (
+    DxgiAdapterReading,
+    dxgi_gpu_facts,
+    read_dxgi_adapters,
+)
 
 
 @final
@@ -56,9 +61,10 @@ _NVIDIA_PRESENCE_PATHS = (
 )
 
 # How long `llama-server --list-devices` may take before we call the probe
-# failed. CUDA context initialization on a cold driver can take several
-# seconds; a hung binary must not stall node startup indefinitely.
-_LIST_DEVICES_TIMEOUT_SECONDS = 20.0
+# failed. CUDA context initialization on a cold driver takes several seconds,
+# and on Windows a cold Smart App Control / Defender scan of ggml-vulkan.dll
+# or ggml-cuda.dll plus ICD initialization was measured at ~18.5s on first run.
+_LIST_DEVICES_TIMEOUT_SECONDS = 45.0 if sys.platform == "win32" else 20.0
 
 # Device lines look like "  CUDA0: NVIDIA A100 80GB PCIe (81037 MiB, ...)" /
 # "  Vulkan0: AMD Radeon Graphics (RADV GFX1151) ...". The backend prefix maps
@@ -132,7 +138,10 @@ def probe_audio_cpp(binary: str) -> AudioCppProbe:
             and verified_cached_audio_cpp_binary(Path(binary))
         )
     ):
-        return AudioCppProbe(outcome="failed", detail="audio.cpp source revision differs from the pinned v0.8.2 build")
+        return AudioCppProbe(
+            outcome="failed",
+            detail="audio.cpp source revision differs from the pinned v0.8.2 build",
+        )
     compiled = {
         token.strip().lower()
         for line in version.stdout.splitlines()
@@ -152,7 +161,9 @@ def probe_audio_cpp(binary: str) -> AudioCppProbe:
         if compute in observed and (compute if compute != "rocm" else "hip") in compiled
     )
     if not computes:
-        return AudioCppProbe(outcome="failed", detail="audio.cpp reported no usable compute device")
+        return AudioCppProbe(
+            outcome="failed", detail="audio.cpp reported no usable compute device"
+        )
     return AudioCppProbe(outcome="ready", computes=computes)
 
 
@@ -388,12 +399,20 @@ def probe_llama_server_devices(binary: str) -> LlamaServerDeviceProbe:
     loud ``invalid_engine_binary`` conflict rather than advertising capability
     the binary cannot deliver.
     """
+    probe_env = os.environ.copy()
+    if sys.platform == "win32":
+        bin_dir = str(Path(binary).resolve().parent)
+        existing_path = probe_env.get("PATH", "")
+        probe_env["PATH"] = (
+            f"{bin_dir}{os.pathsep}{existing_path}" if existing_path else bin_dir
+        )
     try:
         completed = subprocess.run(  # noqa: S603 - operator-configured binary
             [binary, "--list-devices"],
             capture_output=True,
             text=True,
             timeout=_LIST_DEVICES_TIMEOUT_SECONDS,
+            env=probe_env,
         )
     except subprocess.TimeoutExpired:
         return LlamaServerDeviceProbe(
@@ -430,6 +449,7 @@ def gather_node_facts(
     nvml: NvmlLike | None = None,
     drm_root: Path = _DRM_ROOT,
     kfd_root: Path = _KFD_ROOT,
+    dxgi_adapters: Sequence[DxgiAdapterReading] | None = None,
     platform: str | None = None,
     nvidia_presence: bool | None = None,
 ) -> NodeFacts:
@@ -441,6 +461,8 @@ def gather_node_facts(
         nvml: An initialized NVML surface, or ``None`` to load the real one.
         drm_root: The drm sysfs root to scan for amdgpu devices.
         kfd_root: Passive KFD topology root for observed AMD ISA requirements.
+        dxgi_adapters: Enumerated Windows DXGI adapters (injected in tests;
+            defaults to querying ``dxgi.dll`` on Windows).
         platform: ``sys.platform`` override for tests.
         nvidia_presence: Override for the NVML-less NVIDIA presence check
             (injected in tests; defaults to probing the real filesystem).
@@ -491,6 +513,21 @@ def gather_node_facts(
                 detection_source="apple_platform",
             )
         )
+    elif platform == "win32":
+        nvml_surface = nvml if nvml is not None else load_nvml()
+        nvidia = _nvidia_gpu_facts(nvml_surface)
+        adapters = dxgi_adapters if dxgi_adapters is not None else read_dxgi_adapters()
+        combined = dxgi_gpu_facts(adapters, nvidia_from_nvml=nvidia)
+        visibly_present = (
+            nvidia_presence
+            if nvidia_presence is not None
+            else nvidia_device_visibly_present()
+        )
+        if not any(gpu.vendor == "nvidia" for gpu in combined) and visibly_present:
+            gpus.append(
+                GpuDeviceFact(vendor="nvidia", detection_source="nvidia_device_node")
+            )
+        gpus.extend(combined)
     else:
         nvml_surface = nvml if nvml is not None else load_nvml()
         nvidia = _nvidia_gpu_facts(nvml_surface)

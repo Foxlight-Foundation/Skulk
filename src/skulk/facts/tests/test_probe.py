@@ -24,10 +24,7 @@ def _make_executable(path: Path) -> Path:
 
 
 def test_parse_cuda_device_list() -> None:
-    output = (
-        "Available devices:\n"
-        "  CUDA0: NVIDIA A40 (46068 MiB, 45403 MiB free)\n"
-    )
+    output = "Available devices:\n  CUDA0: NVIDIA A40 (46068 MiB, 45403 MiB free)\n"
     assert parse_list_devices_output(output) == ("cuda",)
 
 
@@ -58,6 +55,7 @@ def test_parse_maps_metal_and_ignores_unknown_prefixes() -> None:
     # (including a hypothetical "Metal0") is still ignored.
     output = "  MTL0: Apple M4 (18186 MiB, 18185 MiB free)\n  BLAS: Accelerate\n  Widget0: nonsense\n  Metal0: x\n"
     assert parse_list_devices_output(output) == ("metal",)
+
 
 def test_binary_fact_states(tmp_path: Path) -> None:
     binary = _make_executable(tmp_path / "llama-server")
@@ -114,17 +112,27 @@ def test_nvidia_presence_only_yields_device_node_fact(tmp_path: Path) -> None:
 
 
 def test_unavailable_nvidia_device_handle_remains_in_inventory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An inaccessible enumerated GPU must not disappear behind a qualified one."""
     nvml = Mock(spec=NvmlLike)
     monkeypatch.setattr(nvml, "nvmlDeviceGetCount", Mock(return_value=2))
-    monkeypatch.setattr(nvml, "nvmlDeviceGetHandleByIndex", Mock(side_effect=[object(), RuntimeError("unavailable")]))
+    monkeypatch.setattr(
+        nvml,
+        "nvmlDeviceGetHandleByIndex",
+        Mock(side_effect=[object(), RuntimeError("unavailable")]),
+    )
     monkeypatch.setattr(nvml, "nvmlDeviceGetName", Mock(return_value="NVIDIA L40S"))
-    monkeypatch.setattr(nvml, "nvmlDeviceGetCudaComputeCapability", Mock(return_value=(8, 9)))
+    monkeypatch.setattr(
+        nvml, "nvmlDeviceGetCudaComputeCapability", Mock(return_value=(8, 9))
+    )
     facts = gather_node_facts(
-        env={}, platform="linux", nvml=cast(NvmlLike, nvml),
-        nvidia_presence=True, drm_root=tmp_path / "no-drm",
+        env={},
+        platform="linux",
+        nvml=cast(NvmlLike, nvml),
+        nvidia_presence=True,
+        drm_root=tmp_path / "no-drm",
     )
     assert len(facts.gpus_of("nvidia")) == 2
     assert facts.gpus_of("nvidia")[1].index == 1
@@ -150,6 +158,46 @@ def test_amd_sysfs_devices_gathered(tmp_path: Path) -> None:
     assert amd[0].vram_total_bytes == 8 * 2**30
     assert amd[0].gtt_total_bytes == 120 * 2**30
     assert amd[0].pci_device_id == "1002:1586"
+
+
+def test_windows_dxgi_gathers_igpu_and_filters_software_adapter() -> None:
+    from skulk.utils.info_gatherer.windows_gpu import (
+        DXGI_ADAPTER_FLAG_SOFTWARE,
+        MICROSOFT_PCI_VENDOR_ID,
+        DxgiAdapterReading,
+    )
+
+    igpu = DxgiAdapterReading(
+        description="Intel(R) Graphics",
+        vendor_id=0x8086,
+        device_id=0x46D4,
+        flags=0,
+        dedicated_video_memory_bytes=128 * 1024**2,
+        shared_system_memory_bytes=8 * 1024**3,
+        local_budget_bytes=7 * 1024**3,
+        local_usage_bytes=0,
+        non_local_budget_bytes=0,
+    )
+    warp = DxgiAdapterReading(
+        description="Microsoft Basic Render Driver",
+        vendor_id=MICROSOFT_PCI_VENDOR_ID,
+        device_id=0x008C,
+        flags=DXGI_ADAPTER_FLAG_SOFTWARE,
+        dedicated_video_memory_bytes=0,
+        shared_system_memory_bytes=8 * 1024**3,
+    )
+    facts = gather_node_facts(
+        env={},
+        platform="win32",
+        nvml=None,
+        dxgi_adapters=(igpu, warp),
+        nvidia_presence=False,
+    )
+    assert [gpu.vendor for gpu in facts.gpus] == ["intel"]
+    assert facts.gpus[0].detection_source == "dxgi"
+    assert facts.gpus[0].pci_device_id == "8086:46d4"
+    assert facts.gpus[0].vram_total_bytes is None
+    assert facts.gpus[0].gtt_total_bytes == 8 * 1024**3
 
 
 def test_declarations_recorded_verbatim(tmp_path: Path) -> None:
@@ -211,9 +259,7 @@ def test_device_probe_runs_real_binary(tmp_path: Path) -> None:
 def test_device_probe_unsupported_flag(tmp_path: Path) -> None:
     binary = tmp_path / "llama-server"
     binary.write_text(
-        "#!/bin/sh\n"
-        'echo "error: invalid argument: --list-devices" >&2\n'
-        "exit 1\n"
+        '#!/bin/sh\necho "error: invalid argument: --list-devices" >&2\nexit 1\n'
     )
     binary.chmod(0o755)
     facts = gather_node_facts(
@@ -245,7 +291,9 @@ def test_nvidia_smi_on_path_without_gpu_is_not_presence(
     # CUDA toolkit images run without a GPU: nvidia-smi exists but cannot
     # list a device, and must not fabricate a presence fact (PR #615 review).
     fake_smi = tmp_path / "nvidia-smi"
-    fake_smi.write_text('#!/bin/sh\necho "Unable to determine the device handle" >&2\nexit 6\n')
+    fake_smi.write_text(
+        '#!/bin/sh\necho "Unable to determine the device handle" >&2\nexit 6\n'
+    )
     fake_smi.chmod(0o755)
 
     def _fake_which(name: str) -> str:
@@ -259,9 +307,7 @@ def test_nvidia_smi_listing_a_device_is_presence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_smi = tmp_path / "nvidia-smi"
-    fake_smi.write_text(
-        '#!/bin/sh\necho "GPU 0: NVIDIA A40 (UUID: GPU-abc)"\n'
-    )
+    fake_smi.write_text('#!/bin/sh\necho "GPU 0: NVIDIA A40 (UUID: GPU-abc)"\n')
     fake_smi.chmod(0o755)
 
     def _fake_which(name: str) -> str:
@@ -318,13 +364,16 @@ def test_loader_error_echoing_flag_is_failed_not_unsupported(
 
 
 def test_apple_chip_class_is_observed_and_retains_legacy_matching(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Measured chip classes support exact wheels while generic claims keep matching."""
     monkeypatch.setattr(probe, "observe_apple_chip", lambda: "Apple M4")
     facts = gather_node_facts(env={}, platform="darwin", drm_root=tmp_path / "no-drm")
     assert facts.gpus[0].name == "Apple M4"
-    assert {"apple", "apple:apple-gpu", "apple:apple-m4"} <= hardware_class_inventory(facts)
+    assert {"apple", "apple:apple-gpu", "apple:apple-m4"} <= hardware_class_inventory(
+        facts
+    )
     monkeypatch.setattr(probe, "observe_apple_chip", lambda: None)
     missing = gather_node_facts(env={}, platform="darwin", drm_root=tmp_path / "no-drm")
     assert "apple:apple-m4" not in hardware_class_inventory(missing)

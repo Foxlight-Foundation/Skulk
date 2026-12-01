@@ -29,6 +29,8 @@ import time
 from pathlib import Path
 from typing import Callable, cast, final
 
+import psutil
+
 from skulk.api.types import GenerationStats
 from skulk.shared.types.memory import Memory
 
@@ -37,16 +39,31 @@ if sys.platform != "win32":
     import resource
 
 
+def _windows_peak_working_set(pid: int | None = None) -> Memory | None:
+    """Read Win32 ``PeakWorkingSetSize`` via ``psutil`` on Windows."""
+    try:
+        info = psutil.Process(pid).memory_info()
+    except (psutil.Error, OSError):
+        return None
+    peak: object = getattr(info, "peak_wset", None)
+    if isinstance(peak, int) and peak > 0:
+        return Memory.from_bytes(peak)
+    rss = int(info.rss)
+    return Memory.from_bytes(rss) if rss > 0 else None
+
+
 def process_peak_memory() -> Memory:
     """Peak resident set size of this process as a :class:`Memory`.
 
-    ``ru_maxrss`` is reported in bytes on macOS and kilobytes on Linux; the
-    llama.cpp engines run on both (CPU on macOS in tests, GPU on Linux in
-    production), so normalize here. Correct for the in-process ``llama_cpp``
-    engine only; the served ``llama_server`` proxy must measure its child
-    instead (:func:`subprocess_peak_memory`), because the model and KV cache
-    live there, not in the proxy.
+    ``ru_maxrss`` is reported in bytes on macOS and kilobytes on Linux; on
+    Windows ``psutil`` exposes ``PeakWorkingSetSize`` directly in bytes.
+    Correct for the in-process ``llama_cpp`` engine only; the served
+    ``llama_server`` proxy must measure its child instead
+    (:func:`subprocess_peak_memory`), because the model and KV cache live
+    there, not in the proxy.
     """
+    if sys.platform == "win32":
+        return _windows_peak_working_set() or Memory.from_bytes(0)
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     if sys.platform != "darwin":
         peak *= 1024
@@ -71,14 +88,16 @@ def parse_vm_hwm(status_text: str) -> Memory | None:
 
 
 def subprocess_peak_memory(pid: int) -> Memory | None:
-    """Peak RSS of another process via ``/proc/<pid>/status`` (Linux only).
+    """Peak RSS of another process (Linux ``/proc/<pid>/status`` or Win32 ``peak_wset``).
 
     The served ``llama_server`` engine holds its weights and KV cache in an
     external subprocess, so the proxy's own RSS would misattribute memory in
-    telemetry (PR #536 review). Returns ``None`` off-Linux or when the proc
-    entry is unreadable (process exited); callers report unmeasured (zero)
-    rather than a misleading proxy figure.
+    telemetry (PR #536 review). Returns ``None`` when unmeasurable or when the
+    process has already exited; callers report unmeasured (zero) rather than a
+    misleading proxy figure.
     """
+    if sys.platform == "win32":
+        return _windows_peak_working_set(pid)
     try:
         status_text = Path(f"/proc/{pid}/status").read_text()
     except OSError:
@@ -175,7 +194,9 @@ def stats_from_llama_server_timings(
     # only (prompt_ms measures exactly that work).
     cache_n = _number("cache_n") or 0.0
     prompt_tps = (
-        prompt_n / (prompt_ms / 1000.0) if prompt_ms is not None and prompt_ms > 0 else 0.0
+        prompt_n / (prompt_ms / 1000.0)
+        if prompt_ms is not None and prompt_ms > 0
+        else 0.0
     )
     generation_tps = (
         predicted_n / (predicted_ms / 1000.0)
@@ -239,9 +260,7 @@ def served_stream_stats(
             prompt_tokens=processed_prompt,
             generation_tokens=from_timings.generation_tokens,
         )
-        return wall.model_copy(
-            update={"prompt_tokens": from_timings.prompt_tokens}
-        )
+        return wall.model_copy(update={"prompt_tokens": from_timings.prompt_tokens})
     return clock.stats(prompt_tokens=0, generation_tokens=clock.pieces)
 
 

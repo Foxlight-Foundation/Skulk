@@ -53,7 +53,8 @@ EngineType = Literal[
     "audio_cpp",
     "ace_step",
     "demucs",
-    "stable_diffusion_cpp", "mlx_video",
+    "stable_diffusion_cpp",
+    "mlx_video",
 ]
 """Inference runtime that loads and runs a model; selects the worker runner.
 
@@ -182,7 +183,11 @@ COMFY_ROOT_ENV: Final = "SKULK_COMFY_ROOT"
 # declaration chain vLLM uses, then to the observed GPU vendor.
 COMFY_BACKENDS_ENV: Final = "SKULK_COMFY_BACKENDS"
 
-ON_DEMAND_ENGINE_DOWNLOAD_BYTES: Final[dict[EngineType, int]] = {"comfy": 7 * 1024**3, "vllm": 8 * 1024**3, "mlx_video": 128 * 1024**2}
+ON_DEMAND_ENGINE_DOWNLOAD_BYTES: Final[dict[EngineType, int]] = {
+    "comfy": 7 * 1024**3,
+    "vllm": 8 * 1024**3,
+    "mlx_video": 128 * 1024**2,
+}
 """Approximate download a node makes to install an on-demand engine, quoted to
 operators before a placement that triggers it (binary gigabytes, matching the
 dashboard's byte formatting)."""
@@ -198,8 +203,24 @@ def engine_install_notice(engine: str, size_bytes: int) -> str:
     Returns:
         A one-sentence notice naming the engine and its approximate size.
     """
-    name = "video engine" if engine == "comfy" else "Apple video engine" if engine == "mlx_video" else f"{engine} engine"
-    size = (f" (about {round(size_bytes / 1024**3)} GB)" if size_bytes >= 1024**3 else f" (about {round(size_bytes / 1024**2)} MB)" if size_bytes >= 1024**2 else f" (about {max(1, round(size_bytes / 1024))} KB)") if size_bytes else ""
+    name = (
+        "video engine"
+        if engine == "comfy"
+        else "Apple video engine"
+        if engine == "mlx_video"
+        else f"{engine} engine"
+    )
+    size = (
+        (
+            f" (about {round(size_bytes / 1024**3)} GB)"
+            if size_bytes >= 1024**3
+            else f" (about {round(size_bytes / 1024**2)} MB)"
+            if size_bytes >= 1024**2
+            else f" (about {max(1, round(size_bytes / 1024))} KB)"
+        )
+        if size_bytes
+        else ""
+    )
     return (
         f"The {name}{size} will be installed with this model, so placement will "
         "take longer."
@@ -369,6 +390,7 @@ def unknown_engine_refusal(resolved_backend: str | None) -> str | None:
         "engine package offers it"
     )
 
+
 # audio.cpp is absent from the base environment. Only a verified installed
 # executable is eligible for placement; the on-demand package preparation path
 # sets this variable after it has checked the immutable wheel and binary.
@@ -460,7 +482,9 @@ def rpc_server_binary() -> str | None:
     server = os.environ.get(LLAMA_SERVER_BIN_ENV, "").strip()
     if not server:
         return None
-    sibling = str(Path(server).resolve().parent / "ggml-rpc-server")
+    parent = Path(server).resolve().parent
+    sibling_name = "ggml-rpc-server.exe" if os.name == "nt" else "ggml-rpc-server"
+    sibling = str(parent / sibling_name)
     return sibling if _is_executable_file(sibling) else None
 
 
@@ -539,7 +563,10 @@ def _engine_name_of(tag: str) -> str | None:
 # ``provisioning.manifest.COMFY_ROCM_PCI_DEVICE_IDS``; a test keeps them equal.
 _ENGINE_HARDWARE: Final[dict[EngineType, tuple[str, frozenset[str]]]] = {
     "mlx": ("an Apple Silicon Mac", frozenset({"platform:darwin"})),
-    "mlx_video": ("an Apple Silicon Mac with a compatible Metal runtime", frozenset({"platform:darwin"})),
+    "mlx_video": (
+        "an Apple Silicon Mac with a compatible Metal runtime",
+        frozenset({"platform:darwin"}),
+    ),
     "comfy": (
         "a Linux machine with an NVIDIA GPU or an AMD Strix Halo GPU",
         frozenset({"nvidia", "amd:pci-1002-1586"}),
@@ -726,7 +753,14 @@ def platform_compatible_backends(
     # Never let a generic music or text engine reinterpret those exact files.
     # Actual fixed package/probe/phase admission is enforced by the placer.
     if card_has_native_music_profile:
-        if not card_serves_music or card_serves_vision or card_serves_speech or card_serves_embeddings or card_serves_separation or card_has_native_image_profile:
+        if (
+            not card_serves_music
+            or card_serves_vision
+            or card_serves_speech
+            or card_serves_embeddings
+            or card_serves_separation
+            or card_has_native_image_profile
+        ):
             return frozenset()
         return expand_engine_backends(compatible_backends) & ACE_STEP_COMPUTE_BACKENDS
     # Legacy image runners do not yet consume the immutable component profile.
@@ -835,11 +869,14 @@ def runtime_backends_for_builds(
                 required, hardware_classes
             ):
                 allowed.discard(backend)
-        if engine_of(
-            backend
-        ) == "stable_diffusion_cpp" and (
+        if engine_of(backend) == "stable_diffusion_cpp" and (
             not native_image_build_hardware_matches(build, hardware_classes)
-            or (image_family is not None and not native_image_build_supports_family(build, image_family, native_image_families))
+            or (
+                image_family is not None
+                and not native_image_build_supports_family(
+                    build, image_family, native_image_families
+                )
+            )
         ):
             allowed.discard(backend)
     return frozenset(allowed)

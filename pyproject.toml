@@ -107,8 +107,8 @@ dependencies = [
   # load-bearing. Without this binding an NVIDIA node silently loses VRAM
   # detection, the served-context lift, and hardware attribution (#612). It is
   # a tiny pure-Python NVML binding, inert without an NVIDIA driver, so
-  # non-NVIDIA Linux nodes pay only a few kilobytes.
-  "nvidia-ml-py>=12.535.108; sys_platform == 'linux'",
+  # non-NVIDIA Linux and Windows nodes pay only a few kilobytes.
+  "nvidia-ml-py>=12.535.108; sys_platform == 'linux' or sys_platform == 'win32'",
   # HARD dependency on Linux: the video engine installs on demand into its own
   # environment, built with uv. A packaged runtime has no uv on PATH, so the
   # binary ships inside Skulk's environment and is found through
@@ -261,14 +261,14 @@ root = "src"
 # supported platforms for this project
 [tool.uv]
 required-version = ">=0.8.6"
-# The MLX hard dependency already has binaries only for Apple Silicon and
-# Linux x86_64/aarch64. Declare those real installation targets so a new
+# The MLX hard dependency has binaries only for Apple Silicon and Linux
+# x86_64/aarch64. Declare our installation targets explicitly so a new
 # platform-specific dependency does not ask uv to solve imaginary architectures.
-# Windows (win32, x86-64) is a non-compute target only: it runs the management
-# participation mode and never an inference engine, so it installs neither MLX
-# nor the native capability kernel. It is limited to CPython 3.13 because the
-# bindings wheel exists for that version only: uv refuses any other Windows
-# interpreter instead of installing a node without its bindings.
+# Windows (win32, x86-64) serves GGUF models through managed llama-server
+# builds and skips MLX and the native capability kernel. It is limited to
+# CPython 3.13 because the bindings wheel exists for that version only: uv
+# refuses any other Windows interpreter instead of installing a node without
+# its bindings.
 environments = [
   "sys_platform == 'darwin' and platform_machine == 'arm64'",
   "sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",

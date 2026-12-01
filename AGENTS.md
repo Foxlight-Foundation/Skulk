@@ -101,7 +101,7 @@ A single Skulk `Node` (src/skulk/main.py) runs multiple components:
 - **Router**: libp2p-based pub/sub messaging via Rust bindings (`skulk_pyo3_bindings`). `TELEMETRY` uses bounded latest-value admission, a one-packet Python egress queue, and its own gossipsub protocol/handler queues; `ELECTION_MESSAGES` has a separate Python egress queue and isolated protocol/handler queues. Neither can be starved by ordinary control fan-out, and telemetry pressure cannot consume election capacity. Election alone carries a temporary legacy-protocol copy. Peer discovery tries all mDNS addresses once, then slows link-local retries to one minute after another path connects; socket liveness requires three consecutive five-second ping failures.
 - **Worker**: Handles inference tasks, downloads models, manages runner processes
 - **Master**: Coordinates cluster state, places model instances across nodes; retained event-log replay is coalesced onto one asynchronously paced worker, and sustained idle-state event-log growth emits an operator warning
-- **Election**: Bully algorithm for master election, carried on the isolated election gossipsub behavior with duplicate candidate suppression during protocol migration A management-participation node (`--no-worker` or `SKULK_NODE_PARTICIPATION=management`; every Windows node) is a last-resort candidate (`is_master_candidate` in `main.py`, `LAST_RESORT_SENIORITY_FLOOR` in `shared/election.py`): it loses to every ordinary candidate, because a new master's `skulk.yaml` replaces every follower's, and gains seniority only inside its own band; `--force-master` overrides.
+- **Election**: Bully algorithm for master election, carried on the isolated election gossipsub behavior with duplicate candidate suppression during protocol migration A management-participation node (`--no-worker` or `SKULK_NODE_PARTICIPATION=management`) is a last-resort candidate (`is_master_candidate` in `main.py`, `LAST_RESORT_SENIORITY_FLOOR` in `shared/election.py`): it loses to every ordinary candidate, because a new master's `skulk.yaml` replaces every follower's, and gains seniority only inside its own band; `--force-master` overrides.
 - **API**: FastAPI server for OpenAI-compatible chat completions
 
 ### Inference engines
@@ -173,7 +173,10 @@ A model card's `placement.compatible_backends` selects which engine serves it
 - **`llama_cpp`**: in-process `llama-cpp-python` for GGUF on GPU/Linux nodes.
   Single-node.
 - **`llama_server`**: served-backend engine; the worker launches an external
-  `llama-server` subprocess and proxies its OpenAI HTTP API.
+  `llama-server` subprocess and proxies its OpenAI HTTP API on Linux, Windows
+  (auto-provisioning the pinned CUDA+cudart, Vulkan, or CPU `.zip` build and
+  binding `llama-server.exe` to a kill-on-close Win32 Job Object), and Apple
+  Silicon macOS (`llama_server-metal` embedding lane).
 
 ### Message Flow
 Components communicate via typed pub/sub topics (src/skulk/routing/topics.py):
@@ -217,12 +220,15 @@ Rust code in `rust/` provides:
   covers it.
 - `system_custodian`: System-level operations
 
-Windows (`win32`) is a non-compute target: the entry point forces management
-participation (`apply_platform_participation`; an explicit `full` or `ffn_only`
-is refused), Ctrl-Break requests the same orderly shutdown as SIGTERM, and
-outbound libp2p dials use a fresh local port (`DIAL_FROM_FRESH_PORT` in
-`rust/networking/src/discovery.rs`) because Windows refuses the listening-port
-rebind. No module may import a POSIX-only standard-library module
+Windows (`win32`) serves GGUF models through managed `llama-server` builds
+(`WINDOWS_LLAMA_SERVER_ARTIFACTS` in `provisioning/manifest.py`, DXGI + NVML
+GPU observation in `utils/info_gatherer/windows_gpu.py`, and kill-on-close Job
+Object + `SYNCHRONIZE` parent supervision in `worker/runner/_windows_job.py`),
+defaulting to `full` participation while honoring `--no-worker` and
+`SKULK_NODE_PARTICIPATION=management`. Ctrl-Break requests the same orderly
+shutdown as SIGTERM, and outbound libp2p dials use a fresh local port
+(`DIAL_FROM_FRESH_PORT` in `rust/networking/src/discovery.rs`) because Windows
+refuses the listening-port rebind. No module may import a POSIX-only standard-library module
 (`fcntl`, `grp`, `pwd`, `resource`, `termios`) at module level; import it in the
 function that needs it or under a platform check
 (`tests/test_platform_participation.py` enforces this). The bindings reach

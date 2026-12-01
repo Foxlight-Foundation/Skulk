@@ -1,4 +1,4 @@
-"""Windows starts as a management node; other platforms are left alone."""
+"""Platform participation, election candidacy, and Windows import/TUF guards."""
 
 import ast
 from pathlib import Path
@@ -9,7 +9,6 @@ import skulk
 from skulk.main import (
     NODE_PARTICIPATION_ENV_VAR,
     Args,
-    UnsupportedParticipationError,
     apply_platform_participation,
     is_master_candidate,
 )
@@ -21,36 +20,22 @@ def _args(*, no_worker: bool = False) -> Args:
     return Args(libp2p_port=0, no_worker=no_worker)
 
 
-@pytest.mark.parametrize("platform", ["darwin", "linux"])
-def test_other_platforms_keep_their_arguments_and_environment(platform: str) -> None:
+@pytest.mark.parametrize("platform", ["darwin", "linux", "win32"])
+def test_all_platforms_keep_their_arguments_and_environment(platform: str) -> None:
     environ: dict[str, str] = {}
     args = _args()
 
     assert apply_platform_participation(args, platform, environ) is args
+    assert args.no_worker is False
     assert environ == {}
 
 
-@pytest.mark.parametrize("declared", [None, "", "management", " Management "])
-def test_windows_runs_without_a_worker_as_a_management_node(
-    declared: str | None,
-) -> None:
-    environ: dict[str, str] = {}
-    if declared is not None:
-        environ[NODE_PARTICIPATION_ENV_VAR] = declared
-
+@pytest.mark.parametrize("declared", ["full", "ffn_only", "management", " FULL "])
+def test_windows_accepts_every_declared_participation_mode(declared: str) -> None:
+    environ = {NODE_PARTICIPATION_ENV_VAR: declared}
     args = apply_platform_participation(_args(), "win32", environ)
 
-    assert args.no_worker is True
-    assert environ[NODE_PARTICIPATION_ENV_VAR] == "management"
-
-
-@pytest.mark.parametrize("declared", ["full", "ffn_only", "FULL"])
-def test_windows_refuses_a_participation_that_needs_an_engine(declared: str) -> None:
-    environ = {NODE_PARTICIPATION_ENV_VAR: declared}
-
-    with pytest.raises(UnsupportedParticipationError, match="not available on Windows"):
-        apply_platform_participation(_args(), "win32", environ)
-
+    assert args.no_worker is False
     assert environ == {NODE_PARTICIPATION_ENV_VAR: declared}
 
 
@@ -74,11 +59,11 @@ def test_a_node_without_a_worker_is_a_last_resort_candidate() -> None:
     assert is_master_candidate(_args(no_worker=True), {}) is False
 
 
-def test_a_windows_node_is_a_last_resort_candidate() -> None:
+def test_a_default_windows_node_is_an_ordinary_master_candidate() -> None:
     environ: dict[str, str] = {}
     args = apply_platform_participation(_args(), "win32", environ)
 
-    assert is_master_candidate(args, environ) is False
+    assert is_master_candidate(args, environ) is True
 
 
 def test_force_master_keeps_a_management_node_an_ordinary_candidate() -> None:

@@ -1,5 +1,4 @@
 import os
-import platform
 import re
 import shutil
 import subprocess
@@ -569,6 +568,7 @@ class NodeResources(CamelCaseModel):
             hardware_class_inventory,
         )
         from skulk.facts.inventory import native_image_family_inventory
+        from skulk.utils.info_gatherer.system_info import host_architecture
 
         derivation = current_backend_derivation()
         facts = current_node_facts()
@@ -594,7 +594,7 @@ class NodeResources(CamelCaseModel):
         return cls(
             backends=derivation.backends,
             on_demand_backends=derivation.on_demand_backends,
-            architecture=platform.machine().lower(),
+            architecture=host_architecture(),
             engine_builds=engine_builds,
             native_image_families=native_image_family_inventory(facts),
             installable_engine_builds={

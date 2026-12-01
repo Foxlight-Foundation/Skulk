@@ -520,12 +520,16 @@ upstream llama-server build on demand (Vulkan for visible GPUs, CPU
 otherwise; no upstream Linux CUDA prebuilt exists; the CUDA lane is the
 Foxlight wheel, auto-installed on demand for NVIDIA nodes, #661, and for the
 running user when the runtime is read-only or lacks uv, as the OS packages
-are); on Apple Silicon macOS it fetches the pinned upstream Metal build,
-whose `llama_server-metal` lane serves only GGUF embedding cards
-(`_EMBEDDING_ONLY_LANES`; MLX keeps chat), runs under the shared parent
-watchdog (no PDEATHSIG on macOS), and is admitted against unified memory;
-`SKULK_LLAMA_SERVER_BIN` overrides, `SKULK_NO_ENGINE_AUTOPROVISION=1` opts
-out. The CUDA engine also ships as x86_64 and aarch64 variants of the pip wheel
+are); on Windows (`win32`) it fetches the pinned upstream `.zip` build
+(`WINDOWS_LLAMA_SERVER_ARTIFACTS`: CUDA + `cudart` on NVIDIA, Vulkan on
+AMD/Intel/fallback, CPU otherwise, probing GPU variants via `--list-devices`
+before falling down the chain) with passive DXGI + NVML GPU inventory
+(`utils/info_gatherer/windows_gpu.py`) and kill-on-close Win32 Job Object
+server supervision (`worker/runner/_windows_job.py`); on Apple Silicon macOS it
+fetches the pinned upstream Metal build, whose `llama_server-metal` lane serves
+only GGUF embedding cards (`_EMBEDDING_ONLY_LANES`; MLX keeps chat), runs under
+the shared parent watchdog (no PDEATHSIG on macOS), and is admitted against
+unified memory; `SKULK_LLAMA_SERVER_BIN` overrides, `SKULK_NO_ENGINE_AUTOPROVISION=1` opts out. The CUDA engine also ships as x86_64 and aarch64 variants of the pip wheel
 `skulk-llama-server-cuda` (packaging/, built by
 `.github/workflows/engine-wheel.yml`), which outranks
 tarball provisioning on NVIDIA nodes. Engine wheels publish to the Foxlight
@@ -1536,12 +1540,15 @@ Rust code in `rust/` provides:
   covers it.
 - `system_custodian`: System-level operations
 
-Windows (`win32`) is a non-compute target: the entry point forces management
-participation (`apply_platform_participation`; an explicit `full` or `ffn_only`
-is refused), Ctrl-Break requests the same orderly shutdown as SIGTERM, and
-outbound libp2p dials use a fresh local port (`DIAL_FROM_FRESH_PORT` in
-`rust/networking/src/discovery.rs`) because Windows refuses the listening-port
-rebind. No module may import a POSIX-only standard-library module
+Windows (`win32`) serves GGUF models through managed `llama-server` builds
+(`WINDOWS_LLAMA_SERVER_ARTIFACTS` in `provisioning/manifest.py`, DXGI + NVML
+GPU observation in `utils/info_gatherer/windows_gpu.py`, and kill-on-close Job
+Object + `SYNCHRONIZE` parent supervision in `worker/runner/_windows_job.py`),
+defaulting to `full` participation while honoring `--no-worker` and
+`SKULK_NODE_PARTICIPATION=management`. Ctrl-Break requests the same orderly
+shutdown as SIGTERM, and outbound libp2p dials use a fresh local port
+(`DIAL_FROM_FRESH_PORT` in `rust/networking/src/discovery.rs`) because Windows
+refuses the listening-port rebind. No module may import a POSIX-only standard-library module
 (`fcntl`, `grp`, `pwd`, `resource`, `termios`) at module level; import it in the
 function that needs it or under a platform check
 (`tests/test_platform_participation.py` enforces this). The bindings reach
