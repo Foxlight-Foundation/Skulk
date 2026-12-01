@@ -306,15 +306,31 @@ loaded in all four tries. The unsigned library of the same build loaded in the
 same four tries, so those tries do not show that the signature is what
 prevents a refusal. The launcher uv creates is not Skulk's to sign.
 
-The cause was not established, and Skulk has no setting that avoids it. Try
-again before changing any setting, and expect that a later try may be refused
-too.
+The cause was not established, and Skulk has no setting that avoids all Smart
+App Control blocks. When Smart App Control blocks only the generated script
+trampoline (`.venv\Scripts\skulk.exe`) while allowing the Python Software
+Foundation's signed `.venv\Scripts\python.exe` launcher, start Skulk through
+Python directly:
+
+```powershell
+uv run python -c "from skulk.main import main; main()"
+```
+
+Try again before changing Windows security settings, and expect that an initial
+Smart App Control / Windows Defender scan of the provisioned `llama-server.exe`
+can add 15–20 seconds to the very first device probe.
 
 ## What has been tested
 
-All on one Windows 11 machine (x86-64), from a clean checkout:
+All on one Windows 11 machine (x86-64, Intel integrated Vulkan graphics), from
+a clean checkout:
 
 - Installing without a compiler, and starting as an ordinary user.
+- Auto-provisioning the pinned Windows `llama-server` Vulkan and CPU `.zip`
+  builds, DXGI GPU / OS / processor telemetry, non-streaming and streaming GGUF
+  chat completions (`llama_server-vulkan`), GGUF embeddings
+  (`llama_server-vulkan` and `llama_server-cpu`), and Win32 Job Object cleanup
+  when a runner exits abruptly.
 - Joining a Mac node by discovery alone, syncing state, connecting the data
   transport, staying up while the other node left and came back, and leaving
   cleanly.
@@ -331,6 +347,9 @@ All on one Windows 11 machine (x86-64), from a clean checkout:
 ## What has not been tested
 
 - Windows on ARM64.
+- Live hardware runs on a discrete NVIDIA GPU (`cuda` + `cudart` archives and
+  NVML telemetry) or a discrete AMD / Intel Arc GPU (unit tests cover the
+  archive pinning, variant fallback, and discrete VRAM sizing).
 - An account that was never an administrator. The test account is an
   administrator that runs Skulk with ordinary rights.
 - The plugin service coming back after signing out and in again.
