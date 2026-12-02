@@ -300,6 +300,28 @@ def test_a_node_being_timed_out_does_not_count_as_back(
     assert planner.commands == []
 
 
+def test_another_node_being_timed_out_is_not_searched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A node timing out in the pass that brings the model back is still in
+    the topology; the search must leave it out like every other node."""
+    video = _video_model()
+    master, planner = _master(monkeypatch, video)
+    _pass(master, connected={LOCAL}, dying={video.instance_id})
+    _tear_down(master, video.instance_id)
+    _identify(master, NEW, KITE2)
+
+    _pass(
+        master,
+        now=START + timedelta(minutes=2),
+        connected={LOCAL, NEW, THIRD},
+        timed_out={THIRD},
+    )
+
+    (command,) = planner.commands
+    assert command.excluded_nodes == sorted([LOCAL, THIRD])
+
+
 def test_a_model_someone_placed_again_is_not_placed_twice(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

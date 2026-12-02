@@ -3222,9 +3222,13 @@ class Master:
                 sharding=intent.sharding,
                 instance_meta=intent.instance_meta,
                 min_nodes=intent.min_nodes,
-                # Only the machines it ran on are searched. The instance
-                # records only the exclusions a person made.
-                excluded_nodes=sorted({*excluded, *(live_nodes - preferred)}),
+                # Only the machines it ran on are searched: every other node
+                # in the topology is left out, a node being timed out too,
+                # which stays in the topology until its timeout is applied.
+                # The instance records only the exclusions a person made.
+                excluded_nodes=sorted(
+                    {*excluded, *(connected_node_ids - preferred)}
+                ),
                 excluded_install_ids=sorted(intent.excluded_install_ids),
                 requested_context_tokens=intent.requested_context_tokens,
                 engine_order=list(entry.engine_order) or None,
