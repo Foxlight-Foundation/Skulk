@@ -342,6 +342,64 @@ def test_a_model_someone_placed_again_is_not_placed_twice(
     assert planner.commands == []
 
 
+def test_a_model_placed_by_hand_and_stopped_again_stays_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The entry is retired when the copy appears, while the machine is still
+    away, so stopping that copy later does not bring the model back."""
+    video = _video_model()
+    master, planner = _master(monkeypatch, video)
+    _pass(master, connected={LOCAL}, dying={video.instance_id})
+    _tear_down(master, video.instance_id)
+    by_hand = sample_instance("by-hand", "org/video", (str(LOCAL),))
+    master.state = master.state.model_copy(
+        update={"instances": {by_hand.instance_id: by_hand}}
+    )
+
+    retired = _pass(master, now=START + timedelta(minutes=1), connected={LOCAL})
+
+    assert [type(event) for event in retired] == [DepartedPlacementsChanged]
+    assert master.state.departed_placements == ()
+    _tear_down(master, by_hand.instance_id)
+    _identify(master, NEW, KITE2)
+    assert _pass(master, now=START + timedelta(minutes=2), connected={LOCAL, NEW}) == []
+    assert planner.commands == []
+
+
+def test_a_machine_first_seen_back_after_the_wait_is_too_late(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    video = _video_model()
+    master, planner = _master(monkeypatch, video)
+    _pass(master, connected={LOCAL}, dying={video.instance_id})
+    _tear_down(master, video.instance_id)
+    _identify(master, NEW, KITE2)
+
+    events = _pass(master, now=START + DEPARTURE_GRACE, connected={LOCAL, NEW})
+
+    assert [type(event) for event in events] == [DepartedPlacementsChanged]
+    assert master.state.departed_placements == ()
+    assert planner.commands == []
+
+
+def test_a_machine_seen_back_in_time_keeps_its_settling_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    video = _video_model()
+    master, planner = _master(monkeypatch, video)
+    _pass(master, connected={LOCAL}, dying={video.instance_id})
+    _tear_down(master, video.instance_id)
+    _identify(master, NEW, KITE2)
+    planner.error = PlacementError("not enough memory on the node")
+    back = START + DEPARTURE_GRACE - timedelta(seconds=10)
+    assert _pass(master, now=back, connected={LOCAL, NEW}) == []
+
+    planner.error = None
+    events = _pass(master, now=back + timedelta(seconds=20), connected={LOCAL, NEW})
+
+    assert InstanceCreated in [type(event) for event in events]
+
+
 def test_one_copy_placed_by_hand_stands_in_for_one_lost_copy_only(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

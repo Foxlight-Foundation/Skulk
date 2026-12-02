@@ -3115,9 +3115,9 @@ class Master:
         again it places the model on those machines.
 
         A placement is placed again once. It is dropped without a placement
-        when its machines stay away for ``DEPARTURE_GRACE``, or when the model
-        is already running as many times as before plus one (someone placed
-        it again). One that cannot be placed on its machines is tried again
+        when its machines are not back within ``DEPARTURE_GRACE``, or as soon
+        as the model runs more times than when it was torn down (someone
+        placed it again, even if they stop that copy later). One that cannot be placed on its machines is tried again
         while the returned machine settles, then reported once as a failure.
         The model is never moved to another machine and nothing is stopped
         to make room. The steward is left to its own placement rule.
@@ -3189,29 +3189,38 @@ class Master:
                 # Its teardown has not been applied yet.
                 kept.append(entry)
                 continue
-            if hosts_back(intent, live) is None:
-                self._departure_returned_at.pop(entry.instance_id, None)
-                if now - entry.departed_at >= DEPARTURE_GRACE:
-                    logger.info(
-                        f"{intent.model_id} is not placed again: its machine "
-                        "did not return in time"
-                    )
-                    continue
-                kept.append(entry)
-                continue
-            returned_at = self._departure_returned_at.setdefault(
-                entry.instance_id, now
-            )
             if running_copies(surviving)[copy_key(intent)] > entry.other_copies:
+                # Checked while the machine is still away too: a copy someone
+                # placed and then stopped must not bring the model back later.
                 logger.info(
-                    f"{intent.model_id} is not placed again on its returned "
-                    "machine: it is already running again"
+                    f"{intent.model_id} is not placed again when its machine "
+                    "returns: it is already running again"
                 )
                 # That copy stands in for this entry only: the other entries
                 # of the model count it as running from now on.
                 kept = with_one_more_copy(kept, copy_key(intent))
                 waiting = with_one_more_copy(waiting, copy_key(intent))
                 continue
+            back = hosts_back(intent, live) is not None
+            seen_back = entry.instance_id in self._departure_returned_at
+            if not (back and seen_back) and (
+                now - entry.departed_at >= DEPARTURE_GRACE
+            ):
+                # The wait ends at the grace for a machine that is away, and
+                # for one first seen back only after it.
+                self._departure_returned_at.pop(entry.instance_id, None)
+                logger.info(
+                    f"{intent.model_id} is not placed again: its machine "
+                    "did not return in time"
+                )
+                continue
+            if not back:
+                self._departure_returned_at.pop(entry.instance_id, None)
+                kept.append(entry)
+                continue
+            returned_at = self._departure_returned_at.setdefault(
+                entry.instance_id, now
+            )
             card = self._ordered_placement_model_card(intent.model_id)
             if card is None:
                 events.append(
