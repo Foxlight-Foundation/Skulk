@@ -86,6 +86,60 @@ class WindowsGpuTelemetrySnapshot:
     system_power_watts: float | None = None
 
 
+PDH_CSTATUS_VALID_DATA: Final = 0x00000000
+"""Win32 ``PDH_CSTATUS_VALID_DATA`` status for an unchanged valid counter item."""
+
+PDH_CSTATUS_NEW_DATA: Final = 0x00000001
+"""Win32 ``PDH_CSTATUS_NEW_DATA`` status when a valid counter value changed."""
+
+ZES_POWER_DOMAIN_CARD: Final = 1
+"""Level Zero Sysman ``zes_power_domain_t::ZES_POWER_DOMAIN_CARD``."""
+
+ZES_POWER_DOMAIN_PACKAGE: Final = 2
+"""Level Zero Sysman ``zes_power_domain_t::ZES_POWER_DOMAIN_PACKAGE``."""
+
+
+def is_valid_pdh_counter_status(status: int) -> bool:
+    """Return whether a Win32 PDH ``FmtValue.CStatus`` code carries valid data.
+
+    PDH marks valid samples with either ``PDH_CSTATUS_VALID_DATA`` (``0``) or
+    ``PDH_CSTATUS_NEW_DATA`` (``1``) when the sample differs from the previous
+    collection; rejecting ``NEW_DATA`` would drop changed VRAM, utilization, and
+    power readings.
+    """
+    return (status & 0xFFFFFFFF) in (PDH_CSTATUS_VALID_DATA, PDH_CSTATUS_NEW_DATA)
+
+
+def select_sysman_power_domain_handles(
+    *,
+    explicit_card_handle: int | None,
+    domain_entries: Sequence[tuple[int, bool, int]],
+) -> tuple[int | None, int | None]:
+    """Select ``(card_power_handle, package_power_handle)`` from Sysman domains.
+
+    Args:
+        explicit_card_handle: Handle returned by ``zesDeviceGetCardPowerDomain``,
+            when supported by the driver and device.
+        domain_entries: ``(handle, on_subdevice, domain_enum)`` tuples inspected
+            via ``zesPowerGetProperties`` + ``zes_power_ext_properties_t``.
+
+    Returns:
+        ``(card_handle, package_handle)`` restricted to root (non-subdevice)
+        domains so discrete cards never report package-only power as board power
+        and unified SoCs use only verified ``ZES_POWER_DOMAIN_PACKAGE`` domains.
+    """
+    card_handle = explicit_card_handle if explicit_card_handle else None
+    package_handle: int | None = None
+    for handle, on_subdevice, domain in domain_entries:
+        if not handle or on_subdevice:
+            continue
+        if card_handle is None and domain == ZES_POWER_DOMAIN_CARD:
+            card_handle = handle
+        elif package_handle is None and domain == ZES_POWER_DOMAIN_PACKAGE:
+            package_handle = handle
+    return card_handle, package_handle
+
+
 _PDH_GPU_ENGINE_INSTANCE_PATTERN: Final = re.compile(
     r"^pid_\d+_luid_0x([0-9a-fA-F]+)_0x([0-9a-fA-F]+)_phys_(\d+)_eng_(\d+)_engtype_"
 )

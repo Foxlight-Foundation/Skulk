@@ -18,6 +18,10 @@ from skulk.utils.info_gatherer.system_info import (
 from skulk.utils.info_gatherer.windows_gpu import (
     DXGI_ADAPTER_FLAG_SOFTWARE,
     MICROSOFT_PCI_VENDOR_ID,
+    PDH_CSTATUS_NEW_DATA,
+    PDH_CSTATUS_VALID_DATA,
+    ZES_POWER_DOMAIN_CARD,
+    ZES_POWER_DOMAIN_PACKAGE,
     DxgiAdapterReading,
     WindowsGpuTelemetrySampler,
     WindowsSystemRegistry,
@@ -29,10 +33,12 @@ from skulk.utils.info_gatherer.windows_gpu import (
     format_windows_os_version,
     is_software_dxgi_adapter,
     is_unified_dxgi_adapter,
+    is_valid_pdh_counter_status,
     read_dxgi_adapters,
     read_dxgi_system_profile,
     read_windows_system_registry,
     select_primary_dxgi_adapter,
+    select_sysman_power_domain_handles,
 )
 
 # Exact empirical reading from Windows 11 Pro 25H2 on an Intel N150 mini-PC:
@@ -348,6 +354,35 @@ def test_read_dxgi_system_profile_maps_unified_vs_discrete_power_and_utilization
     assert arc_profile.accelerator is not None
     assert arc_profile.accelerator.power_watts == pytest.approx(165.0)
     assert arc_profile.accelerator.temperature_celsius == pytest.approx(62.0)
+
+
+def test_pdh_status_and_sysman_power_domain_selection() -> None:
+    assert is_valid_pdh_counter_status(PDH_CSTATUS_VALID_DATA) is True
+    assert is_valid_pdh_counter_status(PDH_CSTATUS_NEW_DATA) is True
+    assert is_valid_pdh_counter_status(0x800007D6) is False
+    assert is_valid_pdh_counter_status(-2147481642) is False
+
+    # When Sysman enumerates PACKAGE before CARD, discrete cards still get CARD
+    # rather than under-reporting package power as whole-card board power.
+    assert select_sysman_power_domain_handles(
+        explicit_card_handle=None,
+        domain_entries=[
+            (101, False, ZES_POWER_DOMAIN_PACKAGE),
+            (202, True, ZES_POWER_DOMAIN_CARD),  # subdevice ignored
+            (303, False, ZES_POWER_DOMAIN_CARD),
+        ],
+    ) == (303, 101)
+
+    # Explicit zesDeviceGetCardPowerDomain wins for card handle, and a device
+    # exposing only PACKAGE leaves card_handle as None (unmeasured on discrete).
+    assert select_sysman_power_domain_handles(
+        explicit_card_handle=404,
+        domain_entries=[(101, False, ZES_POWER_DOMAIN_PACKAGE)],
+    ) == (404, 101)
+    assert select_sysman_power_domain_handles(
+        explicit_card_handle=None,
+        domain_entries=[(101, False, ZES_POWER_DOMAIN_PACKAGE)],
+    ) == (None, 101)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="live Win32 COM/Job check")

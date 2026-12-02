@@ -38,6 +38,13 @@ _PDH_LUID_INSTANCE_PATTERN = re.compile(
     r"^luid_0x([0-9a-fA-F]+)_0x([0-9a-fA-F]+)_phys_\d+$"
 )
 
+_ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES = 0x3
+_ZE_STRUCTURE_TYPE_DEVICE_LUID_EXT_PROPERTIES = 0x1000D
+_ZES_STRUCTURE_TYPE_DEVICE_PROPERTIES = 0x1
+_ZES_STRUCTURE_TYPE_POWER_PROPERTIES = 0x13
+_ZES_STRUCTURE_TYPE_POWER_EXT_PROPERTIES = 0x28
+_ZES_POWER_DOMAIN_SENTINEL = 0xFFFFFFFF
+
 
 class _Guid(ctypes.Structure):
     _fields_ = (
@@ -101,6 +108,79 @@ class _PdhFmtCounterValueItemW(ctypes.Structure):
     )
 
 
+class _ZeDeviceLuidExtProperties(ctypes.Structure):
+    _fields_ = (
+        ("stype", ctypes.c_uint32),
+        ("pNext", ctypes.c_void_p),
+        ("luid", ctypes.c_uint8 * 8),
+        ("nodeMask", ctypes.c_uint32),
+    )
+
+
+class _ZeDeviceProperties(ctypes.Structure):
+    _fields_ = (
+        ("stype", ctypes.c_uint32),
+        ("pNext", ctypes.c_void_p),
+        ("type", ctypes.c_uint32),
+        ("vendorId", ctypes.c_uint32),
+        ("deviceId", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("subdeviceId", ctypes.c_uint32),
+        ("coreClockRate", ctypes.c_uint32),
+        ("maxMemAllocSize", ctypes.c_uint64),
+        ("maxHardwareContexts", ctypes.c_uint32),
+        ("maxCommandQueuePriority", ctypes.c_uint32),
+        ("numThreadsPerEU", ctypes.c_uint32),
+        ("physicalEUSimdWidth", ctypes.c_uint32),
+        ("numEUsPerSubslice", ctypes.c_uint32),
+        ("numSubslicesPerSlice", ctypes.c_uint32),
+        ("numSlices", ctypes.c_uint32),
+        ("timerResolution", ctypes.c_uint64),
+        ("timestampValidBits", ctypes.c_uint32),
+        ("kernelTimestampValidBits", ctypes.c_uint32),
+        ("uuid", ctypes.c_uint8 * 16),
+        ("name", ctypes.c_char * 256),
+    )
+
+
+class _ZesDeviceProperties(ctypes.Structure):
+    _fields_ = (
+        ("stype", ctypes.c_uint32),
+        ("pNext", ctypes.c_void_p),
+        ("core", _ZeDeviceProperties),
+        ("numSubdevices", ctypes.c_uint32),
+        ("serialNumber", ctypes.c_char * 256),
+        ("boardNumber", ctypes.c_char * 256),
+        ("brandName", ctypes.c_char * 256),
+        ("modelName", ctypes.c_char * 256),
+        ("vendorName", ctypes.c_char * 256),
+        ("driverVersion", ctypes.c_char * 256),
+    )
+
+
+class _ZesPowerExtProperties(ctypes.Structure):
+    _fields_ = (
+        ("stype", ctypes.c_uint32),
+        ("pNext", ctypes.c_void_p),
+        ("domain", ctypes.c_uint32),
+        ("defaultLimit", ctypes.c_void_p),
+    )
+
+
+class _ZesPowerProperties(ctypes.Structure):
+    _fields_ = (
+        ("stype", ctypes.c_uint32),
+        ("pNext", ctypes.c_void_p),
+        ("onSubdevice", ctypes.c_bool),
+        ("subdeviceId", ctypes.c_uint32),
+        ("canControl", ctypes.c_bool),
+        ("isEnergyThresholdSupported", ctypes.c_bool),
+        ("defaultLimit", ctypes.c_int32),
+        ("minLimit", ctypes.c_int32),
+        ("maxLimit", ctypes.c_int32),
+    )
+
+
 class _ZesPowerEnergyCounter(ctypes.Structure):
     _fields_ = (
         ("energy", ctypes.c_uint64),
@@ -142,6 +222,8 @@ def _read_pdh_large_items(
     counter: wt.HANDLE,
 ) -> list[tuple[str, int]]:
     """Read ``(instance_name, int64_value)`` pairs from a collected PDH counter."""
+    from skulk.utils.info_gatherer.windows_gpu import is_valid_pdh_counter_status
+
     buffer_size = wt.DWORD(0)
     item_count = wt.DWORD(0)
     first_rc = (
@@ -181,7 +263,7 @@ def _read_pdh_large_items(
     results: list[tuple[str, int]] = []
     for index in range(item_count.value):
         item = items[index]
-        if int(item.FmtValue.CStatus) != 0 or not item.szName:
+        if not is_valid_pdh_counter_status(int(item.FmtValue.CStatus)) or not item.szName:
             continue
         results.append((str(item.szName), int(item.FmtValue.u.largeValue)))
     return results
@@ -192,6 +274,8 @@ def _read_pdh_double_items(
     counter: wt.HANDLE,
 ) -> list[tuple[str, float]]:
     """Read ``(instance_name, float_value)`` pairs from a collected PDH counter."""
+    from skulk.utils.info_gatherer.windows_gpu import is_valid_pdh_counter_status
+
     buffer_size = wt.DWORD(0)
     item_count = wt.DWORD(0)
     first_rc = (
@@ -231,7 +315,7 @@ def _read_pdh_double_items(
     results: list[tuple[str, float]] = []
     for index in range(item_count.value):
         item = items[index]
-        if int(item.FmtValue.CStatus) != 0 or not item.szName:
+        if not is_valid_pdh_counter_status(int(item.FmtValue.CStatus)) or not item.szName:
             continue
         results.append((str(item.szName), float(item.FmtValue.u.doubleValue)))
     return results
@@ -289,24 +373,97 @@ def _query_pdh_dedicated_usage_by_luid() -> dict[tuple[int, int], int]:
 @dataclass
 class _IntelDeviceHandles:
     temp_sensors: tuple[int, ...] = ()
-    power_domains: tuple[int, ...] = ()
+    card_power_domain: int | None = None
+    package_power_domain: int | None = None
     last_energy: dict[int, tuple[int, int]] = field(default_factory=dict)
+
+    def tracked_power_handles(self) -> tuple[int, ...]:
+        handles: list[int] = []
+        if self.card_power_domain is not None:
+            handles.append(self.card_power_domain)
+        if (
+            self.package_power_domain is not None
+            and self.package_power_domain not in handles
+        ):
+            handles.append(self.package_power_domain)
+        return tuple(handles)
 
 
 @final
 class _IntelSysmanReader:
-    """Lazy Intel Level Zero Sysman reader for GPU temperature and energy deltas."""
+    """Lazy LUID-keyed Intel Level Zero Sysman reader for temperature and power."""
 
     def __init__(self) -> None:
         self._initialized = False
         self._ze: Any = None  # pyright: ignore[reportExplicitAny]
-        self._devices: list[_IntelDeviceHandles] = []
+        self._devices_by_luid: dict[tuple[int, int], _IntelDeviceHandles] = {}
+
+    def _query_uuid_to_luid(
+        self,
+        ze: Any,  # pyright: ignore[reportExplicitAny]
+    ) -> dict[bytes, tuple[int, int]]:
+        """Build ``device_uuid -> (luid_high, luid_low)`` from Level Zero Core."""
+        uuid_to_luid: dict[bytes, tuple[int, int]] = {}
+        if int(ze.zeInit(0)) != 0:
+            return uuid_to_luid
+        drv_count = ctypes.c_uint32(0)
+        if int(ze.zeDriverGet(ctypes.byref(drv_count), None)) != 0 or drv_count.value == 0:
+            return uuid_to_luid
+        drivers = (ctypes.c_void_p * drv_count.value)()
+        if int(ze.zeDriverGet(ctypes.byref(drv_count), drivers)) != 0:
+            return uuid_to_luid
+
+        for drv_idx in range(drv_count.value):
+            drv = drivers[drv_idx]
+            if not drv:
+                continue
+            dev_count = ctypes.c_uint32(0)
+            if (
+                int(ze.zeDeviceGet(ctypes.c_void_p(drv), ctypes.byref(dev_count), None))
+                != 0
+                or dev_count.value == 0
+            ):
+                continue
+            devs = (ctypes.c_void_p * dev_count.value)()
+            if int(ze.zeDeviceGet(ctypes.c_void_p(drv), ctypes.byref(dev_count), devs)) != 0:
+                continue
+            for dev_idx in range(dev_count.value):
+                dev = devs[dev_idx]
+                if not dev:
+                    continue
+                luid_ext = _ZeDeviceLuidExtProperties(
+                    stype=_ZE_STRUCTURE_TYPE_DEVICE_LUID_EXT_PROPERTIES,
+                    pNext=None,
+                )
+                props = _ZeDeviceProperties(
+                    stype=_ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES,
+                    pNext=ctypes.cast(ctypes.byref(luid_ext), ctypes.c_void_p),
+                )
+                if (
+                    int(
+                        ze.zeDeviceGetProperties(
+                            ctypes.c_void_p(dev), ctypes.byref(props)
+                        )
+                    )
+                    != 0
+                ):
+                    continue
+                low = int.from_bytes(bytes(luid_ext.luid[:4]), "little") & 0xFFFFFFFF
+                high = int.from_bytes(bytes(luid_ext.luid[4:8]), "little") & 0xFFFFFFFF
+                if luid_ext.nodeMask == 0 and (high, low) == (0, 0):
+                    continue
+                uuid_to_luid[bytes(props.uuid)] = (high, low)
+        return uuid_to_luid
 
     def ensure_initialized(self) -> None:
-        """Initialize ``ze_loader.dll`` Sysman once without raising on failure."""
+        """Initialize ``ze_loader.dll`` Sysman once and index Intel GPUs by DXGI LUID."""
         if self._initialized:
             return
         self._initialized = True
+        from skulk.utils.info_gatherer.windows_gpu import (
+            select_sysman_power_domain_handles,
+        )
+
         try:
             os.environ.setdefault("ZES_ENABLE_SYSMAN", "1")
             kernel32 = ctypes.WinDLL("kernel32")
@@ -317,6 +474,24 @@ class _IntelSysmanReader:
             ze = ctypes.WinDLL("ze_loader.dll")
             ze.zesInit.argtypes = (ctypes.c_uint32,)
             ze.zesInit.restype = ctypes.c_uint32
+            ze.zeInit.argtypes = (ctypes.c_uint32,)
+            ze.zeInit.restype = ctypes.c_uint32
+            ze.zeDriverGet.argtypes = (
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_void_p),
+            )
+            ze.zeDriverGet.restype = ctypes.c_uint32
+            ze.zeDeviceGet.argtypes = (
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_void_p),
+            )
+            ze.zeDeviceGet.restype = ctypes.c_uint32
+            ze.zeDeviceGetProperties.argtypes = (
+                ctypes.c_void_p,
+                ctypes.POINTER(_ZeDeviceProperties),
+            )
+            ze.zeDeviceGetProperties.restype = ctypes.c_uint32
             ze.zesDriverGet.argtypes = (
                 ctypes.POINTER(ctypes.c_uint32),
                 ctypes.POINTER(ctypes.c_void_p),
@@ -328,6 +503,11 @@ class _IntelSysmanReader:
                 ctypes.POINTER(ctypes.c_void_p),
             )
             ze.zesDeviceGet.restype = ctypes.c_uint32
+            ze.zesDeviceGetProperties.argtypes = (
+                ctypes.c_void_p,
+                ctypes.POINTER(_ZesDeviceProperties),
+            )
+            ze.zesDeviceGetProperties.restype = ctypes.c_uint32
             ze.zesDeviceEnumTemperatureSensors.argtypes = (
                 ctypes.c_void_p,
                 ctypes.POINTER(ctypes.c_uint32),
@@ -345,14 +525,31 @@ class _IntelSysmanReader:
                 ctypes.POINTER(ctypes.c_void_p),
             )
             ze.zesDeviceEnumPowerDomains.restype = ctypes.c_uint32
+            ze.zesPowerGetProperties.argtypes = (
+                ctypes.c_void_p,
+                ctypes.POINTER(_ZesPowerProperties),
+            )
+            ze.zesPowerGetProperties.restype = ctypes.c_uint32
             ze.zesPowerGetEnergyCounter.argtypes = (
                 ctypes.c_void_p,
                 ctypes.POINTER(_ZesPowerEnergyCounter),
             )
             ze.zesPowerGetEnergyCounter.restype = ctypes.c_uint32
+            has_card_domain_fn = hasattr(ze, "zesDeviceGetCardPowerDomain")
+            if has_card_domain_fn:
+                ze.zesDeviceGetCardPowerDomain.argtypes = (
+                    ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_void_p),
+                )
+                ze.zesDeviceGetCardPowerDomain.restype = ctypes.c_uint32
 
+            # zesInit must run before zeInit so standalone Sysman drivers stay active.
             if int(ze.zesInit(0)) != 0:
                 return
+            uuid_to_luid = self._query_uuid_to_luid(ze)
+            if not uuid_to_luid:
+                return
+
             drv_count = ctypes.c_uint32(0)
             if int(ze.zesDriverGet(ctypes.byref(drv_count), None)) != 0 or drv_count.value == 0:
                 return
@@ -360,7 +557,7 @@ class _IntelSysmanReader:
             if int(ze.zesDriverGet(ctypes.byref(drv_count), drivers)) != 0:
                 return
 
-            devices: list[_IntelDeviceHandles] = []
+            devices_by_luid: dict[tuple[int, int], _IntelDeviceHandles] = {}
             for drv_idx in range(drv_count.value):
                 drv = drivers[drv_idx]
                 if not drv:
@@ -379,6 +576,24 @@ class _IntelSysmanReader:
                     dev = devs[dev_idx]
                     if not dev:
                         continue
+                    zes_props = _ZesDeviceProperties(
+                        stype=_ZES_STRUCTURE_TYPE_DEVICE_PROPERTIES,
+                        pNext=None,
+                    )
+                    zes_props.core.stype = _ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES
+                    if (
+                        int(
+                            ze.zesDeviceGetProperties(
+                                ctypes.c_void_p(dev), ctypes.byref(zes_props)
+                            )
+                        )
+                        != 0
+                    ):
+                        continue
+                    luid = uuid_to_luid.get(bytes(zes_props.core.uuid))
+                    if luid is None:
+                        continue
+
                     t_count = ctypes.c_uint32(0)
                     temp_handles: list[int] = []
                     if (
@@ -401,8 +616,22 @@ class _IntelSysmanReader:
                         ):
                             temp_handles = [int(h) for h in t_arr if h]
 
+                    explicit_card_handle: int | None = None
+                    if has_card_domain_fn:
+                        card_ptr = ctypes.c_void_p()
+                        if (
+                            int(
+                                ze.zesDeviceGetCardPowerDomain(
+                                    ctypes.c_void_p(dev), ctypes.byref(card_ptr)
+                                )
+                            )
+                            == 0
+                            and card_ptr.value
+                        ):
+                            explicit_card_handle = int(card_ptr.value)
+
                     p_count = ctypes.c_uint32(0)
-                    power_handles: list[int] = []
+                    domain_entries: list[tuple[int, bool, int]] = []
                     if (
                         int(
                             ze.zesDeviceEnumPowerDomains(
@@ -421,31 +650,64 @@ class _IntelSysmanReader:
                             )
                             == 0
                         ):
-                            power_handles = [int(h) for h in p_arr if h]
+                            for raw_handle in p_arr:
+                                if not raw_handle:
+                                    continue
+                                p_ext = _ZesPowerExtProperties(
+                                    stype=_ZES_STRUCTURE_TYPE_POWER_EXT_PROPERTIES,
+                                    pNext=None,
+                                    domain=_ZES_POWER_DOMAIN_SENTINEL,
+                                    defaultLimit=None,
+                                )
+                                p_props = _ZesPowerProperties(
+                                    stype=_ZES_STRUCTURE_TYPE_POWER_PROPERTIES,
+                                    pNext=ctypes.cast(
+                                        ctypes.byref(p_ext), ctypes.c_void_p
+                                    ),
+                                )
+                                if (
+                                    int(
+                                        ze.zesPowerGetProperties(
+                                            ctypes.c_void_p(raw_handle),
+                                            ctypes.byref(p_props),
+                                        )
+                                    )
+                                    == 0
+                                ):
+                                    domain_entries.append(
+                                        (
+                                            int(raw_handle),
+                                            bool(p_props.onSubdevice),
+                                            int(p_ext.domain),
+                                        )
+                                    )
 
-                    devices.append(
-                        _IntelDeviceHandles(
-                            temp_sensors=tuple(temp_handles),
-                            power_domains=tuple(power_handles),
-                        )
+                    card_handle, package_handle = select_sysman_power_domain_handles(
+                        explicit_card_handle=explicit_card_handle,
+                        domain_entries=domain_entries,
+                    )
+                    devices_by_luid[luid] = _IntelDeviceHandles(
+                        temp_sensors=tuple(temp_handles),
+                        card_power_domain=card_handle,
+                        package_power_domain=package_handle,
                     )
 
             self._ze = ze
-            self._devices = devices
+            self._devices_by_luid = devices_by_luid
         except Exception as error:  # noqa: BLE001 - optional vendor DLL probe
             logger.debug(f"Intel Level Zero Sysman unavailable: {error}")
             self._ze = None
-            self._devices = []
+            self._devices_by_luid = {}
 
     def prime(self) -> None:
-        """Record baseline energy counters for each enumerated Intel device."""
+        """Record baseline energy counters for each LUID-matched Intel device."""
         self.ensure_initialized()
         if self._ze is None:
             return
-        for dev in self._devices:
-            for domain_idx, handle in enumerate(dev.power_domains):
+        for dev in self._devices_by_luid.values():
+            for handle in dev.tracked_power_handles():
                 counter = _ZesPowerEnergyCounter()
-                try:
+                with contextlib.suppress(Exception):
                     if (
                         int(
                             self._ze.zesPowerGetEnergyCounter(
@@ -454,19 +716,28 @@ class _IntelSysmanReader:
                         )
                         == 0
                     ):
-                        dev.last_energy[domain_idx] = (
+                        dev.last_energy[handle] = (
                             int(counter.energy),
                             int(counter.timestamp),
                         )
-                except Exception:  # noqa: BLE001
-                    continue
 
-    def read_device(self, ordinal: int) -> tuple[float | None, float | None]:
-        """Return ``(temperature_celsius, power_watts)`` for Intel adapter ``ordinal``."""
+    def read_by_luid(
+        self, luid: tuple[int, int], *, is_unified: bool
+    ) -> tuple[float | None, float | None]:
+        """Return ``(temperature_celsius, power_watts)`` for adapter ``luid``.
+
+        Discrete Intel GPUs read only a verified ``ZES_POWER_DOMAIN_CARD`` domain
+        (never reporting partial package power as whole-card board power). Unified
+        Intel iGPUs read only a verified ``ZES_POWER_DOMAIN_PACKAGE`` domain for
+        the SoC package fallback when PDH ``Energy Meter`` is unavailable.
+        """
         self.ensure_initialized()
-        if self._ze is None or ordinal < 0 or ordinal >= len(self._devices):
+        if self._ze is None:
             return None, None
-        dev = self._devices[ordinal]
+        dev = self._devices_by_luid.get(luid)
+        if dev is None:
+            return None, None
+
         max_temp: float | None = None
         for handle in dev.temp_sensors:
             temp_val = ctypes.c_double(0.0)
@@ -489,16 +760,15 @@ class _IntelSysmanReader:
             except Exception:  # noqa: BLE001
                 continue
 
+        target_power = dev.package_power_domain if is_unified else dev.card_power_domain
         watts: float | None = None
-        if dev.power_domains:
-            # Domain 0 in Level Zero Sysman is the card/package power domain;
-            # summing sub-domains alongside domain 0 would double-count.
+        if target_power is not None:
             counter = _ZesPowerEnergyCounter()
             with contextlib.suppress(Exception):
                 if (
                     int(
                         self._ze.zesPowerGetEnergyCounter(
-                            ctypes.c_void_p(dev.power_domains[0]),
+                            ctypes.c_void_p(target_power),
                             ctypes.byref(counter),
                         )
                     )
@@ -506,8 +776,8 @@ class _IntelSysmanReader:
                 ):
                     cur_energy = int(counter.energy)
                     cur_ts = int(counter.timestamp)
-                    previous = dev.last_energy.get(0)
-                    dev.last_energy[0] = (cur_energy, cur_ts)
+                    previous = dev.last_energy.get(target_power)
+                    dev.last_energy[target_power] = (cur_energy, cur_ts)
                     if (
                         previous is not None
                         and cur_energy >= previous[0]
@@ -553,12 +823,7 @@ def _enumerate_dxgi_adapters_with_metrics(
     igpu_power_watts: float | None = None,
     intel_sysman: _IntelSysmanReader | None = None,
 ) -> tuple["tuple[DxgiAdapterReading, ...]", float | None]:
-    """Enumerate DXGI adapters and attach optional PDH + Sysman readings.
-
-    Returns ``(adapters, intel_unified_package_watts)`` so unified-memory Intel
-    hosts can fall back to Sysman package energy when the PDH ``Energy Meter``
-    object is absent.
-    """
+    """Enumerate DXGI adapters and attach optional PDH + LUID-matched Sysman readings."""
     from skulk.utils.info_gatherer.windows_gpu import DxgiAdapterReading
 
     try:
@@ -580,7 +845,6 @@ def _enumerate_dxgi_adapters_with_metrics(
         return (), None
 
     readings: list[DxgiAdapterReading] = []
-    intel_ordinal = 0
     intel_unified_pkg_watts: float | None = None
     try:
         factory_vtbl = ctypes.cast(
@@ -704,7 +968,9 @@ def _enumerate_dxgi_adapters_with_metrics(
                 power_w: float | None = None
                 if not is_software and vendor_id == _INTEL_PCI_VENDOR_ID:
                     if intel_sysman is not None:
-                        temp_c, sysman_w = intel_sysman.read_device(intel_ordinal)
+                        temp_c, sysman_w = intel_sysman.read_by_luid(
+                            luid_key, is_unified=is_unified
+                        )
                         if is_unified:
                             if intel_unified_pkg_watts is None and sysman_w is not None:
                                 intel_unified_pkg_watts = sysman_w
@@ -713,7 +979,6 @@ def _enumerate_dxgi_adapters_with_metrics(
                             power_w = sysman_w
                     elif is_unified:
                         power_w = igpu_power_watts
-                    intel_ordinal += 1
                 elif not is_software and is_unified:
                     power_w = igpu_power_watts
 
@@ -828,7 +1093,10 @@ class WindowsPdhAndDxgiSampler:
         dedicated_usage: dict[tuple[int, int], int] = {}
         if self._pdh is not None and self._query is not None:
             try:
-                if self._pdh.PdhCollectQueryData(self._query) == 0 and self._vram_counter is not None:
+                if (
+                    self._pdh.PdhCollectQueryData(self._query) == 0
+                    and self._vram_counter is not None
+                ):
                     dedicated_usage = _parse_dedicated_usage_by_luid(
                         _read_pdh_large_items(self._pdh, self._vram_counter)
                     )
