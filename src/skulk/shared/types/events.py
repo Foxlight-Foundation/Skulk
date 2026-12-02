@@ -22,7 +22,7 @@ from skulk.shared.types.engine_packages import (
 )
 from skulk.shared.types.native_music import NativeMusicDevice
 from skulk.shared.types.profiling import NodeResources
-from skulk.shared.types.restart_recovery import PlacementIntent
+from skulk.shared.types.restart_recovery import DepartedPlacement, PlacementIntent
 from skulk.shared.types.state import State
 from skulk.shared.types.steward_actions import StewardActionProposal
 from skulk.shared.types.tasks import Task, TaskId, TaskStatus
@@ -538,6 +538,28 @@ class RestartRecoveryStarted(BaseEvent):
         return value
 
 
+class DepartedPlacementsChanged(BaseEvent):
+    """The placements waiting for their machine to come back changed.
+
+    Replaces ``State.departed_placements`` with the master's current list. It
+    is ordered when a placement is torn down because a machine went away, and
+    again when such a placement is brought back, given up on, or outlives its
+    wait.
+    """
+
+    departed: tuple[DepartedPlacement, ...] = Field(
+        description="Every placement still waiting for its machine, oldest first."
+    )
+
+    @field_validator("departed", mode="before")
+    @classmethod
+    def _coerce_departed(cls, value: object) -> object:
+        """Restore the immutable list from JSON array wire values."""
+        if isinstance(value, list):
+            return tuple(cast("list[object]", value))
+        return value
+
+
 class RestartRecoveryCompleted(BaseEvent):
     """The master finished restoring a cold-started cluster from its record.
 
@@ -586,6 +608,7 @@ Event = (
     | ModelTrustApprovalChanged
     | StewardActionProposalChanged
     | RestartRecoveryStarted
+    | DepartedPlacementsChanged
     | RestartRecoveryCompleted
     | CustomModelCardAdded
     | CustomModelCardDeleted
@@ -623,6 +646,7 @@ _PERSISTED_CONTROL_EVENT_TYPES: tuple[type[BaseEvent], ...] = (
     StewardActionProposalChanged,
     RestartRecoveryStarted,
     RestartRecoveryCompleted,
+    DepartedPlacementsChanged,
     CustomModelCardAdded,
     CustomModelCardDeleted,
     ModelEngineOrderChanged,

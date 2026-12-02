@@ -44,8 +44,20 @@ from skulk.master.steward_staleness import (
     steward_proposal_staleness,
 )
 from skulk.provisioning.ace_step_inventory import ACE_STEP_PACKAGES
+from skulk.recovery.departures import (
+    RETURN_INFO_WAIT_SECONDS,
+    RETURN_SETTLE_SECONDS,
+    add_departures,
+    copy_key,
+    departures_of,
+    hosts_back,
+    return_failure_event,
+    running_copies,
+    with_one_more_copy,
+)
 from skulk.recovery.fetch import RestartRecordFetcher, fetch_peer_record
 from skulk.recovery.record import (
+    DEPARTURE_GRACE,
     ClusterIntentRecord,
     PlacementIntent,
     restored_steward_proposals,
@@ -137,6 +149,7 @@ from skulk.shared.types.events import (
     Event,
     GlobalForwarderEvent,
     IndexedEvent,
+    DepartedPlacementsChanged,
     InstanceCreated,
     InstanceDeleted,
     InstanceFailureRecorded,
@@ -162,6 +175,7 @@ from skulk.shared.types.events import (
 from skulk.shared.types.memory import Memory
 from skulk.shared.types.music_edits import MusicEditingTaskParams
 from skulk.shared.types.profiling import MemoryUsage, NodeResources
+from skulk.shared.types.restart_recovery import DepartedPlacement
 from skulk.shared.types.state import State
 from skulk.shared.types.state_sync import (
     LocalEventReceipt,
@@ -1528,6 +1542,21 @@ class Master:
         self._restart_recovery_fetched: tuple[NodeId, datetime, ClusterIntentRecord] | None = None
         self._restart_recovery_reconciled = False
         self._restart_recovery_accounted_instances: set[InstanceId] = set()
+        # A machine that restarts on its own returns under a new node ID after
+        # the master has torn its placements down. Those placements are kept
+        # here, and in replicated State, until the machine is back. The same
+        # two controls as restart recovery turn this off.
+        self._returns_departed_placements = (
+            restart_recovery_enabled and restart_recovery_restores_placements
+        )
+        self._departed_placements: tuple[DepartedPlacement, ...] = (
+            initial_state.departed_placements if initial_state is not None else ()
+        )
+        # Torn-down instances already considered, while they are still in
+        # State: the teardown takes a moment to be applied.
+        self._departures_noted: set[InstanceId] = set()
+        # When each waiting placement's machines were first seen back.
+        self._departure_returned_at: dict[InstanceId, datetime] = {}
         self._ordered_steward_proposals = dict(
             initial_state.steward_action_proposals
             if initial_state is not None
@@ -1897,23 +1926,40 @@ class Master:
         credited_memory, credited_vram = self._placement_memory_inputs(
             node_resources=resources,
         )
-        return add_instance_to_placements(
-            command,
-            self.state.topology,
-            self.state.instances,
-            credited_memory,
-            node_vram=credited_vram,
-            unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
-                self._telemetry_view.node_system,
-                resources,
-                node_memory=credited_memory,
-            ),
-            approved_remote_code_identities=self._model_trust_approvals,
-            model_engine_orders=self._model_engine_orders,
-            node_resources=resources,
-            native_music_commitments=self._native_music_placement_commitments(command, self.state.instances),
-            package_needs=self.state.engine_package_needs,
+        placement = dict(
+            add_instance_to_placements(
+                command,
+                self.state.topology,
+                self.state.instances,
+                credited_memory,
+                node_vram=credited_vram,
+                unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
+                    self._telemetry_view.node_system,
+                    resources,
+                    node_memory=credited_memory,
+                ),
+                approved_remote_code_identities=self._model_trust_approvals,
+                model_engine_orders=self._model_engine_orders,
+                node_resources=resources,
+                native_music_commitments=self._native_music_placement_commitments(command, self.state.instances),
+                package_needs=self.state.engine_package_needs,
+            )
         )
+        # The caller built this instance; which machine each node is comes
+        # from the master's own view, as for a placement the planner made.
+        created = placement.get(command.instance.instance_id)
+        if created is not None:
+            install_ids = self._node_install_ids()
+            placement[created.instance_id] = created.model_copy(
+                update={
+                    "host_install_ids": {
+                        node_id: install_ids[node_id]
+                        for node_id in created.shard_assignments.node_to_runner
+                        if node_id in install_ids
+                    }
+                }
+            )
+        return placement
 
     def _record_runner_loaded_transitions(
         self, before: Mapping[RunnerId, RunnerStatus]
@@ -3049,6 +3095,183 @@ class Master:
                     f"the machines it ran on now ({error}); letting the planner choose"
                 )
         return self._place_for_steward_action(command, current)
+
+    def _departed_placement_events(
+        self,
+        now: datetime,
+        *,
+        connected_node_ids: set[NodeId],
+        timed_out_node_ids: AbstractSet[NodeId],
+        dying_instance_ids: AbstractSet[InstanceId],
+    ) -> list[Event]:
+        """Keep placements whose machine went away, and place them on its return.
+
+        Restart recovery brings models back after the whole cluster starts
+        cold. When only one machine restarts, the cluster keeps running, the
+        master tears that machine's placements down at the liveness timeout,
+        and the machine joins again under a new node ID. This pass connects
+        the two: it keeps each ordinary placement this pass tears down for
+        node loss, and once every machine the placement ran on is connected
+        again it places the model on those machines.
+
+        A placement is placed again once. It is dropped without a placement
+        when its machines stay away for ``DEPARTURE_GRACE``, or when the model
+        is already running as many times as before plus one (someone placed
+        it again). One that cannot be placed on its machines is tried again
+        while the returned machine settles, then reported once as a failure.
+        The model is never moved to another machine and nothing is stopped
+        to make room. The steward is left to its own placement rule.
+
+        Args:
+            now: UTC time of this planning pass.
+            connected_node_ids: Nodes in the current topology.
+            timed_out_node_ids: Nodes this pass is timing out.
+            dying_instance_ids: Instances this pass tears down for node loss.
+
+        Returns:
+            Placement and failure events, then one
+            ``DepartedPlacementsChanged`` when the waiting list changed.
+        """
+        if not self._returns_departed_placements:
+            if not self._departed_placements:
+                return []
+            # A carried list nobody will act on must not sit in State.
+            self._departed_placements = ()
+            return [DepartedPlacementsChanged(departed=())]
+        if self.state.restart_recovery_pending:
+            # A cold-start restore is bringing the record back; it does its
+            # own accounting of what is running.
+            return []
+        before = self._departed_placements
+        events: list[Event] = []
+        current: dict[InstanceId, Instance] = dict(self.state.instances)
+        current.update(self._pending_instance_reservations)
+        for reservation in self._steward_reserved_placements.values():
+            current.update(reservation)
+        surviving = {
+            instance_id: instance
+            for instance_id, instance in current.items()
+            if instance_id not in dying_instance_ids
+        }
+        waiting_ids = {entry.instance_id for entry in before}
+        torn_down = [
+            instance
+            for instance_id, instance in self.state.instances.items()
+            if instance_id in dying_instance_ids
+            and instance_id not in waiting_ids
+            and instance_id not in self._departures_noted
+        ]
+        self._departures_noted = {
+            instance_id
+            for instance_id in self._departures_noted
+            if instance_id in self.state.instances
+        } | {instance.instance_id for instance in torn_down}
+        new_departures = departures_of(
+            torn_down,
+            install_ids=self._node_install_ids(),
+            surviving_copies=running_copies(surviving),
+            now=now,
+        )
+        for entry in new_departures:
+            logger.warning(
+                f"{entry.intent.model_id} is torn down because its machine went "
+                "away; it will be placed there again if the machine returns "
+                f"within {DEPARTURE_GRACE.total_seconds() / 60:.0f} minutes"
+            )
+        waiting = list(add_departures(before, new_departures))
+        live_nodes = connected_node_ids - timed_out_node_ids
+        live = live_nodes_by_install_id(self._telemetry_view, live_nodes)
+        kept: list[DepartedPlacement] = []
+        while waiting:
+            entry = waiting.pop(0)
+            intent = entry.intent
+            if entry.instance_id in self.state.instances:
+                # Its teardown has not been applied yet.
+                kept.append(entry)
+                continue
+            if hosts_back(intent, live) is None:
+                self._departure_returned_at.pop(entry.instance_id, None)
+                if now - entry.departed_at >= DEPARTURE_GRACE:
+                    logger.info(
+                        f"{intent.model_id} is not placed again: its machine "
+                        "did not return in time"
+                    )
+                    continue
+                kept.append(entry)
+                continue
+            returned_at = self._departure_returned_at.setdefault(
+                entry.instance_id, now
+            )
+            if running_copies(surviving)[copy_key(intent)] > entry.other_copies:
+                logger.info(
+                    f"{intent.model_id} is not placed again on its returned "
+                    "machine: it is already running again"
+                )
+                continue
+            card = self._ordered_placement_model_card(intent.model_id)
+            if card is None:
+                events.append(
+                    return_failure_event(
+                        intent, "it is no longer in the model catalog.", now=now
+                    )
+                )
+                continue
+            preferred, excluded = intent_nodes(intent, live)
+            command = PlaceInstance(
+                model_card=card,
+                sharding=intent.sharding,
+                instance_meta=intent.instance_meta,
+                min_nodes=intent.min_nodes,
+                # Only the machines it ran on are searched. The instance
+                # records only the exclusions a person made.
+                excluded_nodes=sorted({*excluded, *(live_nodes - preferred)}),
+                excluded_install_ids=sorted(intent.excluded_install_ids),
+                requested_context_tokens=intent.requested_context_tokens,
+                engine_order=list(entry.engine_order) or None,
+            )
+            try:
+                placement = self._place_for_steward_action(
+                    command, surviving, stamped_exclusions=set(excluded)
+                )
+            except PlacementInfoPendingError as error:
+                if now < returned_at + timedelta(seconds=RETURN_INFO_WAIT_SECONDS):
+                    kept.append(entry)
+                    continue
+                events.append(
+                    return_failure_event(
+                        intent,
+                        f"node information did not arrive in time ({error}).",
+                        now=now,
+                    )
+                )
+                continue
+            except PlacementError as error:
+                if now < returned_at + timedelta(seconds=RETURN_SETTLE_SECONDS):
+                    kept.append(entry)
+                    continue
+                events.append(return_failure_event(intent, str(error), now=now))
+                continue
+            logger.warning(
+                f"Placing {intent.model_id} again: the machine it ran on is back"
+            )
+            events.extend(
+                get_transition_events(surviving, placement, self.state.tasks)
+            )
+            surviving = dict(placement)
+            kept = with_one_more_copy(kept, copy_key(intent))
+            waiting = with_one_more_copy(waiting, copy_key(intent))
+        self._departed_placements = tuple(kept)
+        kept_ids = {entry.instance_id for entry in kept}
+        self._departure_returned_at = {
+            instance_id: seen
+            for instance_id, seen in self._departure_returned_at.items()
+            if instance_id in kept_ids
+        }
+        if self._departed_placements != before:
+            events.append(
+                DepartedPlacementsChanged(departed=self._departed_placements)
+            )
+        return events
 
     def _node_install_ids(self) -> dict[NodeId, UUID]:
         """Map live node IDs to their machines' stable install IDs, where known.
@@ -4925,6 +5148,20 @@ class Master:
                 if topology_settled
                 else set()
             )
+            # Read before anything below waits: it describes the instances the
+            # dead-node cleanup further down is about to remove.
+            departure_events = (
+                self._departed_placement_events(
+                    now,
+                    connected_node_ids=connected_node_ids,
+                    timed_out_node_ids=timed_out_node_ids,
+                    dying_instance_ids=dying_instance_ids,
+                )
+                if topology_settled
+                else []
+            )
+            for departure_event in departure_events:
+                await self._queue_control_event(departure_event)
             for recovery_event in await self._choose_restart_recovery_record(
                 now,
                 topology_settled=topology_settled,

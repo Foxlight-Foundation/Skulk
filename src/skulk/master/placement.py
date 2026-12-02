@@ -2198,6 +2198,13 @@ def place_instance(
         stamped_exclusions if stamped_exclusions is not None else excluded_nodes
     )
     stamped_exclusions_list = sorted(stamp_source) if stamp_source else []
+    # Which machine each node is, so a later master can recognize one that
+    # comes back under a new node ID.
+    host_install_ids = {
+        node_id: node_install_ids[node_id]
+        for node_id in shard_assignments.node_to_runner
+        if node_install_ids is not None and node_id in node_install_ids
+    }
     target_instances = dict(deepcopy(current_instances))
 
     if selected_is_rpc:
@@ -2228,6 +2235,7 @@ def place_instance(
             requested_context_tokens=command.requested_context_tokens,
             excluded_nodes=stamped_exclusions_list,
             excluded_install_ids=sorted(command.excluded_install_ids),
+            host_install_ids=host_install_ids,
             system_role=command.system_role,
             engine_order=list(command.engine_order or ()),
             driver_node=driver_node,
@@ -2279,6 +2287,7 @@ def place_instance(
                 requested_context_tokens=command.requested_context_tokens,
                 excluded_nodes=stamped_exclusions_list,
                 excluded_install_ids=sorted(command.excluded_install_ids),
+                host_install_ids=host_install_ids,
                 system_role=command.system_role,
                 engine_order=list(command.engine_order or ()),
                 jaccl_devices=mlx_jaccl_devices,
@@ -2301,6 +2310,7 @@ def place_instance(
                 requested_context_tokens=command.requested_context_tokens,
                 excluded_nodes=stamped_exclusions_list,
                 excluded_install_ids=sorted(command.excluded_install_ids),
+                host_install_ids=host_install_ids,
                 system_role=command.system_role,
                 engine_order=list(command.engine_order or ()),
                 hosts_by_node=hosts_by_node,

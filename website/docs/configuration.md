@@ -163,6 +163,12 @@ stopped before the restart stays stopped, and one that no longer fits is
 reported in the placement failure history instead of being retried. While it
 runs, the dashboard shows how many models are coming back.
 
+The same setting covers a restart of one machine while the rest of the cluster
+keeps running. Skulk removes the models on a machine that has been gone for
+about a minute. When that machine is back within ten minutes, Skulk places
+those models on it again. It does not move them to another machine, and it
+leaves a model alone that you placed again yourself in the meantime.
+
 Turning it off means models stay stopped after a restart until you place them
 again; steward proposal history still survives the restart. Skulk keeps
 recording what runs either way, so turning it back on applies from the next

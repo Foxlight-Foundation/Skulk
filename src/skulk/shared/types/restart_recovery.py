@@ -13,7 +13,7 @@ from uuid import UUID
 from pydantic import ConfigDict, Field, field_validator
 
 from skulk.shared.types.common import ModelId
-from skulk.shared.types.worker.instances import InstanceMeta
+from skulk.shared.types.worker.instances import InstanceId, InstanceMeta
 from skulk.shared.types.worker.shards import Sharding
 from skulk.utils.pydantic_ext import FrozenModel, TaggedModel
 
@@ -118,3 +118,52 @@ class PlacementIntent(FrozenModel):
             items = cast("list[object]", value)
             return tuple(UUID(item) if isinstance(item, str) else item for item in items)
         return value
+
+
+class DepartedPlacement(FrozenModel):
+    """An ordinary placement torn down because a machine it ran on went away.
+
+    The master keeps one of these in replicated ``State`` for each such
+    placement, so that when the machine comes back (a restart gives it a new
+    node ID) the model is placed on it again. Failover carries the list, so a
+    master promoted while the machine is away still brings the model back.
+    """
+
+    instance_id: InstanceId = Field(
+        description="The torn-down instance, which identifies this entry."
+    )
+    intent: PlacementIntent = Field(
+        description="What was placed, and the machines it ran on by install ID."
+    )
+    engine_order: tuple[str, ...] = Field(
+        default=(),
+        description="The engines the launch named, kept for the new placement.",
+    )
+    departed_at: datetime = Field(
+        description="UTC time the master tore the placement down."
+    )
+    other_copies: int = Field(
+        ge=0,
+        description=(
+            "Ordinary instances of the same model and width that kept running "
+            "when this one was torn down. More than this many running later "
+            "means someone placed the model again, and this entry is dropped."
+        ),
+    )
+
+    @field_validator("engine_order", mode="before")
+    @classmethod
+    def _coerce_engine_order(cls, value: object) -> object:
+        """Restore the immutable engine order from a JSON array."""
+        return tuple(cast("list[object]", value)) if isinstance(value, list) else value
+
+    @field_validator("departed_at", mode="before")
+    @classmethod
+    def _coerce_departed_at(cls, value: object) -> object:
+        """Restore a strict datetime from JSON, requiring a UTC offset."""
+        parsed = datetime.fromisoformat(value) if isinstance(value, str) else value
+        if isinstance(parsed, datetime) and (
+            parsed.tzinfo is None or parsed.utcoffset() is None
+        ):
+            raise ValueError("departed_at must carry a UTC offset")
+        return parsed

@@ -7,6 +7,17 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- Bring a model back when the one machine it ran on restarts. Restart recovery
+  only ran when the whole cluster started cold. When a single machine of a
+  running cluster restarted, it came back under a new node ID after the master
+  had removed its models, and nothing placed them again; only the steward
+  returned. The master now keeps each model it removes because a machine went
+  away and places it on that machine again when the machine is back within
+  ten minutes. It does this once, does not move the model to another machine,
+  and skips a model someone placed again in the meantime. The **Bring models
+  back after a restart** setting turns this off too. `/state` gains
+  `departedPlacements`, and each instance gains `hostInstallIds`.
+
 - Answer a launch that named its engines with the engine the master placed it
   on. The answer's `engine_pick` came from the answering node's own plan, and
   the master, which decides, can differ: an order for one machine's engine was

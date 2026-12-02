@@ -68,6 +68,21 @@ def test_unknown_install_ids_are_left_out_rather_than_guessed() -> None:
     assert record.placements[1].excluded_install_ids == ()
 
 
+def test_a_machine_stamped_on_the_instance_is_named_without_telemetry() -> None:
+    """A node that restarted has not seen its peers' identities yet; the
+    machine an instance was placed on is on the instance itself."""
+    stamped = sample_instance("stamped", "org/model", ("node-a", "node-b")).model_copy(
+        update={"host_install_ids": {NodeId("node-a"): KITE1}}
+    )
+    state = sample_state().model_copy(update={"instances": {stamped.instance_id: stamped}})
+
+    record = derive_cluster_intent(
+        state, install_ids={NodeId("node-b"): KITE2}, session_id=SESSION, written_at=NOW
+    )
+
+    assert record.placements[0].host_install_ids == (KITE1, KITE2)
+
+
 def test_a_placement_without_nodes_is_left_out_instead_of_failing() -> None:
     """One malformed instance must not stop the record from being kept."""
     state = sample_state()

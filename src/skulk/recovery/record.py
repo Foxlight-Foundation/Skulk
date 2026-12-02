@@ -33,6 +33,7 @@ from skulk.master.placement import (
 from skulk.shared.types.common import NodeId, SessionId
 from skulk.shared.types.restart_recovery import PlacementIntent
 from skulk.shared.types.state import State
+from skulk.shared.types.worker.instances import Instance
 from skulk.shared.types.steward_actions import (
     StewardActionProposal,
     StewardActionProposalId,
@@ -116,6 +117,73 @@ class ClusterIntentRecord(FrozenModel):
         )
 
 
+def placement_intent_of(
+    instance: Instance, install_ids: Mapping[NodeId, UUID]
+) -> PlacementIntent | None:
+    """Describe one placement as what was asked for, free of live IDs.
+
+    A machine is named by the install ID stamped on the instance when it was
+    placed, else by the one known from telemetry. A machine with neither
+    cannot be named across a restart, so it is left out of hosts and
+    exclusions.
+
+    Args:
+        instance: The placement to describe.
+        install_ids: Stable install ID per node, from node telemetry.
+
+    Returns:
+        The intent, or ``None`` (with a warning) for a placement that cannot
+        be placed again: one with no shards, or on no node.
+    """
+    try:
+        intent = replacement_command_for_download_failed_instance(
+            instance, frozenset()
+        )
+    except PlacementError as error:
+        # A placement with no shards cannot be placed again; keeping the
+        # record current for every other placement matters more than it.
+        logger.warning(
+            f"Restart recovery leaves out instance {instance.instance_id}: {error}"
+        )
+        return None
+    if intent.min_nodes < 1:
+        logger.warning(
+            f"Restart recovery leaves out instance {instance.instance_id}: "
+            "it runs on no node"
+        )
+        return None
+    known = {**install_ids, **instance.host_install_ids}
+    hosts = tuple(
+        known[node_id]
+        for node_id in instance.shard_assignments.node_to_runner
+        if node_id in known
+    )
+    # Explicit stable IDs survive a fresh recorder that never saw an old
+    # excluded peer. Known per-session exclusions are included as well.
+    excluded = tuple(
+        sorted(
+            {
+                *(
+                    install_ids[node_id]
+                    for node_id in instance.excluded_nodes
+                    if node_id in install_ids
+                ),
+                *instance.excluded_install_ids,
+            },
+            key=str,
+        )
+    )
+    return PlacementIntent(
+        model_id=instance.shard_assignments.model_id,
+        sharding=intent.sharding,
+        instance_meta=intent.instance_meta,
+        min_nodes=intent.min_nodes,
+        requested_context_tokens=intent.requested_context_tokens,
+        host_install_ids=hosts,
+        excluded_install_ids=excluded,
+    )
+
+
 def derive_cluster_intent(
     state: State,
     *,
@@ -145,54 +213,9 @@ def derive_cluster_intent(
     for instance in state.instances.values():
         if instance.system_role is not None:
             continue
-        try:
-            intent = replacement_command_for_download_failed_instance(
-                instance, frozenset()
-            )
-        except PlacementError as error:
-            # A placement with no shards cannot be placed again; keeping the
-            # record current for every other placement matters more than it.
-            logger.warning(
-                f"Restart recovery leaves out instance {instance.instance_id}: {error}"
-            )
-            continue
-        if intent.min_nodes < 1:
-            logger.warning(
-                f"Restart recovery leaves out instance {instance.instance_id}: "
-                "it runs on no node"
-            )
-            continue
-        hosts = tuple(
-            install_ids[node_id]
-            for node_id in instance.shard_assignments.node_to_runner
-            if node_id in install_ids
-        )
-        # Explicit stable IDs survive a fresh recorder that never saw an old
-        # excluded peer. Known per-session exclusions are included as well.
-        excluded = tuple(
-            sorted(
-                {
-                    *(
-                        install_ids[node_id]
-                        for node_id in instance.excluded_nodes
-                        if node_id in install_ids
-                    ),
-                    *instance.excluded_install_ids,
-                },
-                key=str,
-            )
-        )
-        placements.append(
-            PlacementIntent(
-                model_id=instance.shard_assignments.model_id,
-                sharding=intent.sharding,
-                instance_meta=intent.instance_meta,
-                min_nodes=intent.min_nodes,
-                requested_context_tokens=intent.requested_context_tokens,
-                host_install_ids=hosts,
-                excluded_install_ids=excluded,
-            )
-        )
+        intent = placement_intent_of(instance, install_ids)
+        if intent is not None:
+            placements.append(intent)
     proposals = tuple(
         sorted(
             state.steward_action_proposals.values(),

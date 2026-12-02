@@ -660,7 +660,9 @@ class RestartRecoveryConfig(FrozenModel):
 
     Attributes:
         enabled: Whether a cluster that restarts brings its placed models back
-            on its own. On by default. Turned off, a restart places nothing;
+            on its own, and whether a model is placed again when the one
+            machine it ran on restarts. On by default. Turned off, a restart
+            places nothing;
             steward proposal history (made terminal) still comes back, and
             nodes keep recording what runs, so turning it on again applies
             from the next restart. ``SKULK_NO_RESTART_RECOVERY=1`` turns the

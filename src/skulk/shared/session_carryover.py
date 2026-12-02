@@ -76,6 +76,8 @@ def seed_state_for_new_session(prior: State, now: datetime | None = None) -> Sta
       the promoted master rather than being dropped, with its settled plan, so
       the successor finishes it even when the chosen record left with the
       node that held it.
+    - ``departed_placements`` — placements waiting for their machine to come
+      back. The promoted master places each again when its machine returns.
 
     - ``last_seen`` — carried, but re-stamped to ``now`` for every node the
       seed still knows about (the union of the carried ``node_*`` maps) rather
@@ -143,6 +145,7 @@ def seed_state_for_new_session(prior: State, now: datetime | None = None) -> Sta
         restart_recovery_pending=prior.restart_recovery_pending,
         restart_recovery_placements=prior.restart_recovery_placements,
         restart_recovery_intents=prior.restart_recovery_intents,
+        departed_placements=prior.departed_placements,
         last_seen=last_seen,
         node_network=prior.node_network,
         node_thunderbolt=prior.node_thunderbolt,

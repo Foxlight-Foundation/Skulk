@@ -13,7 +13,7 @@ from skulk.shared.session_carryover import seed_state_for_new_session
 from skulk.shared.topology import Topology
 from skulk.shared.types.common import ModelId, NodeId
 from skulk.shared.types.profiling import NodeNetworkInfo
-from skulk.shared.types.restart_recovery import PlacementIntent
+from skulk.shared.types.restart_recovery import DepartedPlacement, PlacementIntent
 from skulk.shared.types.state import State
 from skulk.shared.types.steward_actions import (
     StewardActionProposal,
@@ -214,6 +214,28 @@ def test_carries_an_unfinished_restart_recovery():
     # flag would be lost) or be overwritten before restore finished.
     assert seed_state_for_new_session(State(restart_recovery_pending=True)).restart_recovery_pending
     assert not seed_state_for_new_session(State()).restart_recovery_pending
+
+
+def test_placements_waiting_for_their_machine_cross_failover() -> None:
+    waiting = (
+        DepartedPlacement(
+            instance_id=InstanceId("torn-down"),
+            intent=PlacementIntent(
+                model_id=ModelId("org/model"),
+                sharding=Sharding.Pipeline,
+                instance_meta=InstanceMeta.MlxRing,
+                min_nodes=1,
+                host_install_ids=(UUID("11111111-1111-4111-8111-111111111111"),),
+            ),
+            departed_at=datetime(2026, 12, 1, 4, 5, 38, tzinfo=timezone.utc),
+            other_copies=0,
+        ),
+    )
+
+    seeded = seed_state_for_new_session(State(departed_placements=waiting))
+
+    assert seeded.departed_placements == waiting
+    assert seed_state_for_new_session(State()).departed_placements == ()
 
 
 def test_an_unfinished_restore_keeps_its_plan_across_failover() -> None:

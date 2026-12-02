@@ -17,7 +17,7 @@ from skulk.shared.types.profiling import (
     NodeThunderboltInfo,
     ThunderboltBridgeStatus,
 )
-from skulk.shared.types.restart_recovery import PlacementIntent
+from skulk.shared.types.restart_recovery import DepartedPlacement, PlacementIntent
 from skulk.shared.types.steward_actions import (
     StewardActionProposal,
     StewardActionProposalId,
@@ -91,6 +91,25 @@ class State(CamelCaseModel):
             "is settled."
         ),
     )
+
+    departed_placements: tuple[DepartedPlacement, ...] = Field(
+        default=(),
+        description=(
+            "Ordinary placements the master tore down because a machine they "
+            "ran on went away, kept for a bounded time so the model is placed "
+            "again when that machine returns. Replicated, and carried by "
+            "failover, so a master promoted while the machine is away still "
+            "brings the model back. Oldest first."
+        ),
+    )
+
+    @field_validator("departed_placements", mode="before")
+    @classmethod
+    def _coerce_departed_placements(cls, value: object) -> object:
+        """Restore the immutable list from JSON array wire values."""
+        if isinstance(value, list):
+            return tuple(cast("list[object]", value))
+        return value
 
     @field_validator("restart_recovery_intents", mode="before")
     @classmethod
