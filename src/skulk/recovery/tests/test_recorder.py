@@ -23,6 +23,7 @@ from skulk.shared.types.restart_recovery import (
 )
 from skulk.shared.types.state import State
 from skulk.shared.types.telemetry import TelemetryView
+from skulk.shared.types.worker.instances import InstanceId
 
 SESSION = SessionId(master_node_id=NodeId("node-a"), election_clock=1)
 
@@ -302,6 +303,41 @@ async def test_a_stopped_placement_leaves_the_record_at_once(tmp_path: Path) -> 
                 if instance_id != "on-b"
             }
         }
+    )
+    clock.now += timedelta(seconds=5)
+    assert await recorder.record_once()
+    assert _recorded_models(path) == ["org/on-a"]
+
+
+async def test_a_stop_on_a_machine_known_only_from_its_placement_leaves_the_record(
+    tmp_path: Path,
+) -> None:
+    """A node that has just started has not heard node-b's identity; the
+    placement names the machine. The machine is connected, so the stop is a
+    stop, not a departure."""
+    path = tmp_path / "cluster-intent.json"
+    clock = _Clock()
+    state = _one_model_per_machine()
+    on_b = state.instances[InstanceId("on-b")].model_copy(
+        update={
+            "host_install_ids": {
+                NodeId("node-b"): UUID("22222222-2222-4222-8222-222222222222")
+            }
+        }
+    )
+    current: list[State | None] = [
+        state.model_copy(update={"instances": {**state.instances, on_b.instance_id: on_b}})
+    ]
+    recorder = _two_machine_recorder(path, current, clock, _telemetry())
+    assert await recorder.record_once()
+    record = read_record(path)
+    assert record is not None
+    assert record.placements[1].host_install_ids == (
+        UUID("22222222-2222-4222-8222-222222222222"),
+    )
+
+    current[0] = state.model_copy(
+        update={"instances": {InstanceId("on-a"): state.instances[InstanceId("on-a")]}}
     )
     clock.now += timedelta(seconds=5)
     assert await recorder.record_once()
