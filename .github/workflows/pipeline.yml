@@ -183,7 +183,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
-      - name: Protect workspace ACL on ephemeral D: volumes
+      - name: Protect workspace ACL on ephemeral runner volumes
         # Some Azure runner VM SKUs mount D:\ as a separate NTFS data volume
         # whose root DACL grants Authenticated Users modify access. Strip
         # inherited non-admin write grants before checkout and copy wheels into
