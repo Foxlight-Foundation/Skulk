@@ -145,6 +145,51 @@ describe('transformTopology memory pool selection', () => {
     expect(node.mactop_info?.temp).toBeUndefined();
     expect(node.mactop_info?.sys_power).toBeUndefined();
   });
+
+  it('keeps measured system power without clamping unmeasured temperature to 30C', () => {
+    const node = transformOne(
+      {
+        ramTotal: { inBytes: 16 * GIB },
+        ramAvailable: { inBytes: 6 * GIB },
+      },
+      {
+        gpuUsage: 42.5,
+        temp: 0,
+        sysPower: 3.7,
+        accelerator: {
+          vendor: 'intel',
+          name: 'Intel(R) Graphics',
+          utilizationRatio: 0.425,
+          temperatureCelsius: null,
+          powerWatts: null,
+        },
+      },
+    );
+    expect(node.mactop_info?.temp).toBeUndefined();
+    expect(node.mactop_info?.sys_power).toBe(3.7);
+    expect(node.mactop_info?.gpu_usage).toEqual([0, 0.425]);
+  });
+
+  it('keeps measured temperature while omitting unmeasured power', () => {
+    const node = transformOne(
+      {
+        ramTotal: { inBytes: 16 * GIB },
+        ramAvailable: { inBytes: 6 * GIB },
+      },
+      {
+        temp: 54,
+        sysPower: 0,
+        accelerator: {
+          vendor: 'intel',
+          name: 'Intel(R) Arc(TM) A770 Graphics',
+          temperatureCelsius: 54,
+          powerWatts: null,
+        },
+      },
+    );
+    expect(node.mactop_info?.temp).toEqual({ gpu_temp_avg: 54 });
+    expect(node.mactop_info?.sys_power).toBeUndefined();
+  });
 });
 
 describe('normalizeCapabilityNodes', () => {

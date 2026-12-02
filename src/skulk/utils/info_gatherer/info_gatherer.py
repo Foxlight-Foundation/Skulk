@@ -69,10 +69,10 @@ from .system_info import (
     get_os_version,
 )
 from .windows_gpu import (
+    WindowsGpuTelemetrySampler,
     dxgi_vendor,
     is_unified_dxgi_adapter,
     preferred_gpu_telemetry_vendor,
-    read_dxgi_adapters,
     read_dxgi_system_profile,
     select_primary_dxgi_adapter,
 )
@@ -1222,57 +1222,68 @@ class InfoGatherer:
         if self.gpu_windows_poll_interval is None:
             return
         vendor_preference = preferred_gpu_telemetry_vendor()
-        initial_adapters = await to_thread.run_sync(read_dxgi_adapters)
-        primary_dxgi = select_primary_dxgi_adapter(
-            initial_adapters, preferred_vendor=vendor_preference
-        )
-        nvml = None
-        if (
-            prefer_nvidia_telemetry()
-            or primary_dxgi is None
-            or (
-                dxgi_vendor(primary_dxgi.vendor_id) == "nvidia"
-                and not is_unified_dxgi_adapter(primary_dxgi)
+        sampler = WindowsGpuTelemetrySampler()
+        try:
+            initial_adapters = await to_thread.run_sync(sampler.prime)
+            primary_dxgi = select_primary_dxgi_adapter(
+                initial_adapters, preferred_vendor=vendor_preference
             )
-        ):
-            candidate_nvml = load_nvml()
-            if candidate_nvml is not None and has_nvidia_gpu(candidate_nvml):
-                nvml = candidate_nvml
+            nvml = None
+            if (
+                prefer_nvidia_telemetry()
+                or primary_dxgi is None
+                or (
+                    dxgi_vendor(primary_dxgi.vendor_id) == "nvidia"
+                    and not is_unified_dxgi_adapter(primary_dxgi)
+                )
+            ):
+                candidate_nvml = load_nvml()
+                if candidate_nvml is not None and has_nvidia_gpu(candidate_nvml):
+                    nvml = candidate_nvml
 
-        if nvml is None and primary_dxgi is None:
-            logger.info(
-                "no hardware DXGI adapter and no NVML device found; skipping "
-                "GPU telemetry on this Windows node"
-            )
-            return
-        if nvml is not None:
-            logger.info("reporting Windows GPU telemetry from NVML device 0")
-        else:
-            assert primary_dxgi is not None
-            logger.info(
-                f"reporting Windows GPU telemetry from DXGI adapter "
-                f"{primary_dxgi.description!r}"
-            )
+            if nvml is None and primary_dxgi is None:
+                logger.info(
+                    "no hardware DXGI adapter and no NVML device found; skipping "
+                    "GPU telemetry on this Windows node"
+                )
+                return
+            if nvml is not None:
+                sampler.close()
+                logger.info("reporting Windows GPU telemetry from NVML device 0")
+            else:
+                assert primary_dxgi is not None
+                logger.info(
+                    f"reporting Windows GPU telemetry from DXGI adapter "
+                    f"{primary_dxgi.description!r}"
+                )
+                # Let PDH rate counters and Sysman energy counters accumulate a
+                # short initial interval so the very first published sample
+                # carries live power and GPU utilization.
+                await anyio.sleep(0.2)
 
-        while True:
-            try:
-                with fail_after(5):
-                    if nvml is not None:
-                        profile = read_nvidia_system_profile(nvml)
-                    else:
-                        adapters = await to_thread.run_sync(read_dxgi_adapters)
-                        profile = read_dxgi_system_profile(
-                            adapters, preferred_vendor=vendor_preference
-                        )
-                    if profile is not None:
-                        await self.info_sender.send(
-                            LinuxGpuMetrics(system_profile=profile)
-                        )
-            except (ClosedResourceError, BrokenResourceError):
-                raise
-            except Exception as error:
-                logger.warning(f"Error gathering Windows GPU telemetry: {error}")
-            await anyio.sleep(self.gpu_windows_poll_interval)
+            while True:
+                try:
+                    with fail_after(5):
+                        if nvml is not None:
+                            profile = read_nvidia_system_profile(nvml)
+                        else:
+                            snapshot = await to_thread.run_sync(sampler.sample)
+                            profile = read_dxgi_system_profile(
+                                snapshot.adapters,
+                                preferred_vendor=vendor_preference,
+                                system_power_watts=snapshot.system_power_watts,
+                            )
+                        if profile is not None:
+                            await self.info_sender.send(
+                                LinuxGpuMetrics(system_profile=profile)
+                            )
+                except (ClosedResourceError, BrokenResourceError):
+                    raise
+                except Exception as error:
+                    logger.warning(f"Error gathering Windows GPU telemetry: {error}")
+                await anyio.sleep(self.gpu_windows_poll_interval)
+        finally:
+            sampler.close()
 
     async def _monitor_mactop(self, mactop_path: str):
         if self.mactop_interval is None:

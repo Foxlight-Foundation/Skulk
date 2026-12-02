@@ -19,7 +19,10 @@ from skulk.utils.info_gatherer.windows_gpu import (
     DXGI_ADAPTER_FLAG_SOFTWARE,
     MICROSOFT_PCI_VENDOR_ID,
     DxgiAdapterReading,
+    WindowsGpuTelemetrySampler,
     WindowsSystemRegistry,
+    aggregate_pdh_energy_meter_watts,
+    aggregate_pdh_gpu_engine_utilization,
     dxgi_accelerator_metrics,
     dxgi_gpu_facts,
     format_windows_os_build,
@@ -27,6 +30,7 @@ from skulk.utils.info_gatherer.windows_gpu import (
     is_software_dxgi_adapter,
     is_unified_dxgi_adapter,
     read_dxgi_adapters,
+    read_dxgi_system_profile,
     read_windows_system_registry,
     select_primary_dxgi_adapter,
 )
@@ -230,6 +234,122 @@ def test_host_architecture_uses_interpreter_platform_on_windows() -> None:
     )
 
 
+def test_aggregate_pdh_gpu_engine_utilization_sums_pids_and_takes_busiest_engine() -> None:
+    samples = [
+        ("pid_100_luid_0x00000000_0x00009F65_phys_0_eng_0_engtype_3D", 62.5),
+        ("pid_200_luid_0x00000000_0x00009F65_phys_0_eng_0_engtype_3D", 25.0),
+        ("pid_100_luid_0x00000000_0x00009F65_phys_0_eng_2_engtype_Copy", 40.0),
+        ("pid_300_luid_0x00000001_0x0000ABCD_phys_0_eng_1_engtype_Compute_0", 75.0),
+        ("pid_400_luid_0x00000001_0x0000ABCD_phys_0_eng_1_engtype_Compute_0", 50.0),
+        ("malformed_instance_name", 99.0),
+        ("pid_500_luid_0x00000000_0x00009F65_phys_0_eng_0_engtype_3D", -5.0),
+    ]
+    by_luid = aggregate_pdh_gpu_engine_utilization(samples)
+    assert by_luid[(0x0, 0x9F65)] == pytest.approx(87.5)
+    assert by_luid[(0x1, 0xABCD)] == pytest.approx(100.0)
+
+
+def test_aggregate_pdh_energy_meter_watts_avoids_rapl_subrail_double_count() -> None:
+    # Real Alder Lake-N PDH sample: PKG encloses PP0/PP1 and _Total is 0.0.
+    rapl_samples = [
+        ("RAPL_Package0_DRAM", 450.0),
+        ("RAPL_Package0_PKG", 3550.0),
+        ("RAPL_Package0_PP0", 800.0),
+        ("RAPL_Package0_PP1", 600.0),
+        ("_Total", 0.0),
+    ]
+    sys_w, igpu_w = aggregate_pdh_energy_meter_watts(rapl_samples)
+    assert sys_w == pytest.approx(4.0)
+    assert igpu_w == pytest.approx(0.6)
+
+    # Zero unprimed RAPL sample yields None rather than a bogus 0W reading.
+    assert aggregate_pdh_energy_meter_watts(
+        [("RAPL_Package0_PKG", 0.0), ("_Total", 0.0)]
+    ) == (None, None)
+
+    # Non-RAPL Windows EMI meters use positive _Total or sum custom rails.
+    assert aggregate_pdh_energy_meter_watts(
+        [("SoC_Rail", 5200.0), ("_Total", 6400.0)]
+    ) == (pytest.approx(6.4), None)
+    assert aggregate_pdh_energy_meter_watts(
+        [("Rail_A", 2500.0), ("Rail_B", 1500.0), ("_Total", 0.0)]
+    ) == (pytest.approx(4.0), None)
+
+
+def test_read_dxgi_system_profile_maps_unified_vs_discrete_power_and_utilization() -> None:
+    unified_intel = DxgiAdapterReading(
+        description="Intel(R) Graphics",
+        vendor_id=0x8086,
+        device_id=0x46D4,
+        flags=0,
+        dedicated_video_memory_bytes=134_217_728,
+        shared_system_memory_bytes=8_454_277_120,
+        local_budget_bytes=7_763_127_808,
+        local_usage_bytes=0,
+        non_local_budget_bytes=0,
+        utilization_percent=64.0,
+        power_watts=None,
+        temperature_celsius=None,
+    )
+    unified_profile = read_dxgi_system_profile(
+        (unified_intel,), system_power_watts=8.5
+    )
+    assert unified_profile is not None
+    assert unified_profile.gpu_usage == pytest.approx(64.0)
+    assert unified_profile.sys_power == pytest.approx(8.5)
+    assert unified_profile.temp == 0.0
+    assert unified_profile.accelerator is not None
+    assert unified_profile.accelerator.utilization_ratio == pytest.approx(0.64)
+    assert unified_profile.accelerator.power_watts is None
+    assert unified_profile.accelerator.temperature_celsius is None
+
+    # Discrete PCIe GPUs must NOT inherit CPU-only RAPL package watts when card
+    # board power is unmeasured, while keeping measured card temp/power when set.
+    discrete_unmeasured_power = DxgiAdapterReading(
+        description="AMD Radeon RX 7900 XTX",
+        vendor_id=0x1002,
+        device_id=0x744C,
+        flags=0,
+        dedicated_video_memory_bytes=24 * 1024**3,
+        shared_system_memory_bytes=32 * 1024**3,
+        local_budget_bytes=23 * 1024**3,
+        local_usage_bytes=0,
+        non_local_budget_bytes=31 * 1024**3,
+        dedicated_usage_bytes=2 * 1024**3,
+        utilization_percent=91.0,
+    )
+    discrete_profile = read_dxgi_system_profile(
+        (discrete_unmeasured_power,), system_power_watts=35.0
+    )
+    assert discrete_profile is not None
+    assert discrete_profile.gpu_usage == pytest.approx(91.0)
+    assert discrete_profile.sys_power == 0.0
+
+    discrete_arc = DxgiAdapterReading(
+        description="Intel(R) Arc(TM) A770 Graphics",
+        vendor_id=0x8086,
+        device_id=0x56A0,
+        flags=0,
+        dedicated_video_memory_bytes=16 * 1024**3,
+        shared_system_memory_bytes=16 * 1024**3,
+        local_budget_bytes=15 * 1024**3,
+        local_usage_bytes=0,
+        non_local_budget_bytes=15 * 1024**3,
+        dedicated_usage_bytes=4 * 1024**3,
+        utilization_percent=80.0,
+        power_watts=165.0,
+        temperature_celsius=62.0,
+    )
+    arc_profile = read_dxgi_system_profile((discrete_arc,), system_power_watts=40.0)
+    assert arc_profile is not None
+    assert arc_profile.gpu_usage == pytest.approx(80.0)
+    assert arc_profile.temp == pytest.approx(62.0)
+    assert arc_profile.sys_power == pytest.approx(165.0)
+    assert arc_profile.accelerator is not None
+    assert arc_profile.accelerator.power_watts == pytest.approx(165.0)
+    assert arc_profile.accelerator.temperature_celsius == pytest.approx(62.0)
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="live Win32 COM/Job check")
 def test_live_windows_registry_dxgi_and_kill_on_close_job() -> None:
     from skulk.worker.runner.server_job import bind_server_to_runner_lifetime
@@ -238,6 +358,15 @@ def test_live_windows_registry_dxgi_and_kill_on_close_job() -> None:
     assert registry.current_build_number != ""
     assert format_windows_os_version(registry).startswith("Windows")
     _ = read_dxgi_adapters()
+
+    sampler = WindowsGpuTelemetrySampler()
+    try:
+        primed = sampler.prime()
+        time.sleep(0.2)
+        snap = sampler.sample()
+        assert len(snap.adapters) == len(primed)
+    finally:
+        sampler.close()
 
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     try:

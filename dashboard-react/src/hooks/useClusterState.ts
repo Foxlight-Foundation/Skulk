@@ -166,11 +166,13 @@ export function transformTopology(
       }
     }
 
-    const hasUnmeasuredSensors =
+    const hasUnmeasuredTemp =
       sys?.accelerator != null &&
       sys.accelerator.temperatureCelsius == null &&
+      (sys.temp ?? 0) === 0;
+    const hasUnmeasuredPower =
+      sys?.accelerator != null &&
       sys.accelerator.powerWatts == null &&
-      (sys.temp ?? 0) === 0 &&
       (sys.sysPower ?? 0) === 0;
 
     nodes[nodeId] = {
@@ -190,7 +192,7 @@ export function transformTopology(
           is_vram: isDiscreteGpu || undefined,
         },
         temp:
-          !hasUnmeasuredSensors && sys?.temp != null
+          !hasUnmeasuredTemp && sys?.temp != null
             ? { gpu_temp_avg: Math.max(30, sys.temp) }
             : undefined,
         // `sys.gpuUsage` is a 0–100 percent; MactopInfo.gpu_usage[1] (and the
@@ -198,7 +200,7 @@ export function transformTopology(
         // Divide here so the GPU bar isn't rendered 100× too high.
         gpu_usage:
           sys?.gpuUsage != null && sys.gpuUsage > 0 ? [0, sys.gpuUsage / 100] : undefined,
-        sys_power: hasUnmeasuredSensors ? undefined : sys?.sysPower,
+        sys_power: hasUnmeasuredPower ? undefined : sys?.sysPower,
       },
       last_mactop_update: Date.now() / 1000,
       friendly_name: identity?.friendlyName,

@@ -1,27 +1,37 @@
 # ruff: noqa: E402
-"""Win32 COM (``dxgi.dll``) and ``winreg`` queries for Windows node telemetry."""
+"""Win32 COM (``dxgi.dll``), PDH (``pdh.dll``), Sysman, and ``winreg`` telemetry."""
 
 import sys
 
 assert sys.platform == "win32"
 
+import contextlib
 import ctypes
 import ctypes.wintypes as wt
+import math
+import os
 import re
 import winreg
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, final
 
 from loguru import logger
 
 if TYPE_CHECKING:
     from skulk.utils.info_gatherer.windows_gpu import (
         DxgiAdapterReading,
+        WindowsGpuTelemetrySnapshot,
         WindowsSystemRegistry,
     )
 
 _DXGI_ERROR_NOT_FOUND = -2005270526  # 0x887A0002 as signed 32-bit HRESULT
 _DXGI_MEMORY_SEGMENT_GROUP_LOCAL = 0
 _DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL = 1
+_INTEL_PCI_VENDOR_ID = 0x8086
+_MICROSOFT_PCI_VENDOR_ID = 0x1414
+_DXGI_ADAPTER_FLAG_SOFTWARE = 0x2
+
+_PDH_FMT_DOUBLE = 0x00000200
 _PDH_FMT_LARGE = 0x00000400
 _PDH_MORE_DATA = 0x800007D2
 _PDH_LUID_INSTANCE_PATTERN = re.compile(
@@ -91,25 +101,173 @@ class _PdhFmtCounterValueItemW(ctypes.Structure):
     )
 
 
-def _query_pdh_dedicated_usage_by_luid() -> dict[tuple[int, int], int]:
-    """Read adapter-wide WDDM dedicated VRAM usage (bytes) keyed by ``(HighPart, LowPart)``.
+class _ZesPowerEnergyCounter(ctypes.Structure):
+    _fields_ = (
+        ("energy", ctypes.c_uint64),
+        ("timestamp", ctypes.c_uint64),
+    )
 
-    ``IDXGIAdapter3::QueryVideoMemoryInfo`` reports only the *calling process's*
-    ``CurrentUsage``, which misses ``llama-server.exe`` and other GPU processes.
-    Windows Performance Counters expose WDDM's true device-wide dedicated memory
-    occupancy under ``\\GPU Adapter Memory(luid_0x<High>_0x<Low>_phys_<N>)\\Dedicated Usage``
-    for all ordinary user accounts without elevation.
-    """
+
+def _bind_pdh(pdh: Any) -> None:  # pyright: ignore[reportExplicitAny]
+    """Bind 64-bit-safe ``argtypes`` and ``restype`` onto ``pdh.dll`` exports."""
+    pdh.PdhOpenQueryW.argtypes = (
+        wt.LPCWSTR,
+        ctypes.c_void_p,
+        ctypes.POINTER(wt.HANDLE),
+    )
+    pdh.PdhOpenQueryW.restype = wt.DWORD
+    pdh.PdhAddEnglishCounterW.argtypes = (
+        wt.HANDLE,
+        wt.LPCWSTR,
+        ctypes.c_void_p,
+        ctypes.POINTER(wt.HANDLE),
+    )
+    pdh.PdhAddEnglishCounterW.restype = wt.DWORD
+    pdh.PdhCollectQueryData.argtypes = (wt.HANDLE,)
+    pdh.PdhCollectQueryData.restype = wt.DWORD
+    pdh.PdhGetFormattedCounterArrayW.argtypes = (
+        wt.HANDLE,
+        wt.DWORD,
+        ctypes.POINTER(wt.DWORD),
+        ctypes.POINTER(wt.DWORD),
+        ctypes.c_void_p,
+    )
+    pdh.PdhGetFormattedCounterArrayW.restype = wt.DWORD
+    pdh.PdhCloseQuery.argtypes = (wt.HANDLE,)
+    pdh.PdhCloseQuery.restype = wt.DWORD
+
+
+def _read_pdh_large_items(
+    pdh: Any,  # pyright: ignore[reportExplicitAny]
+    counter: wt.HANDLE,
+) -> list[tuple[str, int]]:
+    """Read ``(instance_name, int64_value)`` pairs from a collected PDH counter."""
+    buffer_size = wt.DWORD(0)
+    item_count = wt.DWORD(0)
+    first_rc = (
+        int(
+            pdh.PdhGetFormattedCounterArrayW(
+                counter,
+                _PDH_FMT_LARGE,
+                ctypes.byref(buffer_size),
+                ctypes.byref(item_count),
+                None,
+            )
+        )
+        & 0xFFFFFFFF
+    )
+    if (
+        first_rc not in (0, _PDH_MORE_DATA)
+        or buffer_size.value == 0
+        or item_count.value == 0
+    ):
+        return []
+    raw_buffer = (ctypes.c_byte * buffer_size.value)()
+    second_rc = (
+        int(
+            pdh.PdhGetFormattedCounterArrayW(
+                counter,
+                _PDH_FMT_LARGE,
+                ctypes.byref(buffer_size),
+                ctypes.byref(item_count),
+                ctypes.cast(raw_buffer, ctypes.c_void_p),
+            )
+        )
+        & 0xFFFFFFFF
+    )
+    if second_rc != 0:
+        return []
+    items = ctypes.cast(raw_buffer, ctypes.POINTER(_PdhFmtCounterValueItemW))
+    results: list[tuple[str, int]] = []
+    for index in range(item_count.value):
+        item = items[index]
+        if int(item.FmtValue.CStatus) != 0 or not item.szName:
+            continue
+        results.append((str(item.szName), int(item.FmtValue.u.largeValue)))
+    return results
+
+
+def _read_pdh_double_items(
+    pdh: Any,  # pyright: ignore[reportExplicitAny]
+    counter: wt.HANDLE,
+) -> list[tuple[str, float]]:
+    """Read ``(instance_name, float_value)`` pairs from a collected PDH counter."""
+    buffer_size = wt.DWORD(0)
+    item_count = wt.DWORD(0)
+    first_rc = (
+        int(
+            pdh.PdhGetFormattedCounterArrayW(
+                counter,
+                _PDH_FMT_DOUBLE,
+                ctypes.byref(buffer_size),
+                ctypes.byref(item_count),
+                None,
+            )
+        )
+        & 0xFFFFFFFF
+    )
+    if (
+        first_rc not in (0, _PDH_MORE_DATA)
+        or buffer_size.value == 0
+        or item_count.value == 0
+    ):
+        return []
+    raw_buffer = (ctypes.c_byte * buffer_size.value)()
+    second_rc = (
+        int(
+            pdh.PdhGetFormattedCounterArrayW(
+                counter,
+                _PDH_FMT_DOUBLE,
+                ctypes.byref(buffer_size),
+                ctypes.byref(item_count),
+                ctypes.cast(raw_buffer, ctypes.c_void_p),
+            )
+        )
+        & 0xFFFFFFFF
+    )
+    if second_rc != 0:
+        return []
+    items = ctypes.cast(raw_buffer, ctypes.POINTER(_PdhFmtCounterValueItemW))
+    results: list[tuple[str, float]] = []
+    for index in range(item_count.value):
+        item = items[index]
+        if int(item.FmtValue.CStatus) != 0 or not item.szName:
+            continue
+        results.append((str(item.szName), float(item.FmtValue.u.doubleValue)))
+    return results
+
+
+def _parse_dedicated_usage_by_luid(
+    items: list[tuple[str, int]],
+) -> dict[tuple[int, int], int]:
+    """Sum WDDM ``Dedicated Usage`` bytes per DXGI adapter LUID ``(HighPart, LowPart)``."""
+    usage_by_luid: dict[tuple[int, int], int] = {}
+    for instance_name, raw_value in items:
+        match = _PDH_LUID_INSTANCE_PATTERN.match(instance_name)
+        if match is None:
+            continue
+        high = int(match.group(1), 16) & 0xFFFFFFFF
+        low = int(match.group(2), 16) & 0xFFFFFFFF
+        value = max(0, raw_value)
+        usage_by_luid[(high, low)] = usage_by_luid.get((high, low), 0) + value
+    return usage_by_luid
+
+
+def _query_pdh_dedicated_usage_by_luid() -> dict[tuple[int, int], int]:
+    """One-shot adapter-wide WDDM dedicated VRAM usage query keyed by LUID."""
     try:
         pdh = ctypes.WinDLL("pdh")
+        _bind_pdh(pdh)
     except OSError:
         return {}
 
     query = wt.HANDLE()
-    if pdh.PdhOpenQueryW(None, ctypes.c_void_p(0), ctypes.byref(query)) != 0 or not query.value:
+    if (
+        pdh.PdhOpenQueryW(None, ctypes.c_void_p(0), ctypes.byref(query)) != 0
+        or not query.value
+    ):
         return {}
 
-    usage_by_luid: dict[tuple[int, int], int] = {}
     try:
         counter = wt.HANDLE()
         add_status = pdh.PdhAddEnglishCounterW(
@@ -120,55 +278,246 @@ def _query_pdh_dedicated_usage_by_luid() -> dict[tuple[int, int], int]:
         )
         if add_status != 0 or pdh.PdhCollectQueryData(query) != 0:
             return {}
-
-        buffer_size = wt.DWORD(0)
-        item_count = wt.DWORD(0)
-        first_rc = (
-            pdh.PdhGetFormattedCounterArrayW(
-                counter,
-                _PDH_FMT_LARGE,
-                ctypes.byref(buffer_size),
-                ctypes.byref(item_count),
-                None,
-            )
-            & 0xFFFFFFFF
-        )
-        if first_rc not in (0, _PDH_MORE_DATA) or buffer_size.value == 0 or item_count.value == 0:
-            return {}
-
-        raw_buffer = (ctypes.c_byte * buffer_size.value)()
-        second_rc = (
-            pdh.PdhGetFormattedCounterArrayW(
-                counter,
-                _PDH_FMT_LARGE,
-                ctypes.byref(buffer_size),
-                ctypes.byref(item_count),
-                raw_buffer,
-            )
-            & 0xFFFFFFFF
-        )
-        if second_rc != 0:
-            return {}
-
-        items = ctypes.cast(raw_buffer, ctypes.POINTER(_PdhFmtCounterValueItemW))
-        for index in range(item_count.value):
-            item = items[index]
-            if int(item.FmtValue.CStatus) != 0 or not item.szName:
-                continue
-            match = _PDH_LUID_INSTANCE_PATTERN.match(str(item.szName))
-            if match is None:
-                continue
-            high = int(match.group(1), 16) & 0xFFFFFFFF
-            low = int(match.group(2), 16) & 0xFFFFFFFF
-            value = max(0, int(item.FmtValue.u.largeValue))
-            usage_by_luid[(high, low)] = usage_by_luid.get((high, low), 0) + value
+        return _parse_dedicated_usage_by_luid(_read_pdh_large_items(pdh, counter))
     except Exception as error:  # noqa: BLE001 - passive collector never raises
         logger.debug(f"PDH GPU Adapter Memory query failed: {error}")
         return {}
     finally:
         pdh.PdhCloseQuery(query)
 
-    return usage_by_luid
+
+@dataclass
+class _IntelDeviceHandles:
+    temp_sensors: tuple[int, ...] = ()
+    power_domains: tuple[int, ...] = ()
+    last_energy: dict[int, tuple[int, int]] = field(default_factory=dict)
+
+
+@final
+class _IntelSysmanReader:
+    """Lazy Intel Level Zero Sysman reader for GPU temperature and energy deltas."""
+
+    def __init__(self) -> None:
+        self._initialized = False
+        self._ze: Any = None  # pyright: ignore[reportExplicitAny]
+        self._devices: list[_IntelDeviceHandles] = []
+
+    def ensure_initialized(self) -> None:
+        """Initialize ``ze_loader.dll`` Sysman once without raising on failure."""
+        if self._initialized:
+            return
+        self._initialized = True
+        try:
+            os.environ.setdefault("ZES_ENABLE_SYSMAN", "1")
+            kernel32 = ctypes.WinDLL("kernel32")
+            kernel32.SetEnvironmentVariableW.argtypes = (wt.LPCWSTR, wt.LPCWSTR)
+            kernel32.SetEnvironmentVariableW.restype = wt.BOOL
+            kernel32.SetEnvironmentVariableW("ZES_ENABLE_SYSMAN", "1")
+
+            ze = ctypes.WinDLL("ze_loader.dll")
+            ze.zesInit.argtypes = (ctypes.c_uint32,)
+            ze.zesInit.restype = ctypes.c_uint32
+            ze.zesDriverGet.argtypes = (
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_void_p),
+            )
+            ze.zesDriverGet.restype = ctypes.c_uint32
+            ze.zesDeviceGet.argtypes = (
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_void_p),
+            )
+            ze.zesDeviceGet.restype = ctypes.c_uint32
+            ze.zesDeviceEnumTemperatureSensors.argtypes = (
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_void_p),
+            )
+            ze.zesDeviceEnumTemperatureSensors.restype = ctypes.c_uint32
+            ze.zesTemperatureGetState.argtypes = (
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_double),
+            )
+            ze.zesTemperatureGetState.restype = ctypes.c_uint32
+            ze.zesDeviceEnumPowerDomains.argtypes = (
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_void_p),
+            )
+            ze.zesDeviceEnumPowerDomains.restype = ctypes.c_uint32
+            ze.zesPowerGetEnergyCounter.argtypes = (
+                ctypes.c_void_p,
+                ctypes.POINTER(_ZesPowerEnergyCounter),
+            )
+            ze.zesPowerGetEnergyCounter.restype = ctypes.c_uint32
+
+            if int(ze.zesInit(0)) != 0:
+                return
+            drv_count = ctypes.c_uint32(0)
+            if int(ze.zesDriverGet(ctypes.byref(drv_count), None)) != 0 or drv_count.value == 0:
+                return
+            drivers = (ctypes.c_void_p * drv_count.value)()
+            if int(ze.zesDriverGet(ctypes.byref(drv_count), drivers)) != 0:
+                return
+
+            devices: list[_IntelDeviceHandles] = []
+            for drv_idx in range(drv_count.value):
+                drv = drivers[drv_idx]
+                if not drv:
+                    continue
+                dev_count = ctypes.c_uint32(0)
+                if (
+                    int(ze.zesDeviceGet(ctypes.c_void_p(drv), ctypes.byref(dev_count), None))
+                    != 0
+                    or dev_count.value == 0
+                ):
+                    continue
+                devs = (ctypes.c_void_p * dev_count.value)()
+                if int(ze.zesDeviceGet(ctypes.c_void_p(drv), ctypes.byref(dev_count), devs)) != 0:
+                    continue
+                for dev_idx in range(dev_count.value):
+                    dev = devs[dev_idx]
+                    if not dev:
+                        continue
+                    t_count = ctypes.c_uint32(0)
+                    temp_handles: list[int] = []
+                    if (
+                        int(
+                            ze.zesDeviceEnumTemperatureSensors(
+                                ctypes.c_void_p(dev), ctypes.byref(t_count), None
+                            )
+                        )
+                        == 0
+                        and t_count.value > 0
+                    ):
+                        t_arr = (ctypes.c_void_p * t_count.value)()
+                        if (
+                            int(
+                                ze.zesDeviceEnumTemperatureSensors(
+                                    ctypes.c_void_p(dev), ctypes.byref(t_count), t_arr
+                                )
+                            )
+                            == 0
+                        ):
+                            temp_handles = [int(h) for h in t_arr if h]
+
+                    p_count = ctypes.c_uint32(0)
+                    power_handles: list[int] = []
+                    if (
+                        int(
+                            ze.zesDeviceEnumPowerDomains(
+                                ctypes.c_void_p(dev), ctypes.byref(p_count), None
+                            )
+                        )
+                        == 0
+                        and p_count.value > 0
+                    ):
+                        p_arr = (ctypes.c_void_p * p_count.value)()
+                        if (
+                            int(
+                                ze.zesDeviceEnumPowerDomains(
+                                    ctypes.c_void_p(dev), ctypes.byref(p_count), p_arr
+                                )
+                            )
+                            == 0
+                        ):
+                            power_handles = [int(h) for h in p_arr if h]
+
+                    devices.append(
+                        _IntelDeviceHandles(
+                            temp_sensors=tuple(temp_handles),
+                            power_domains=tuple(power_handles),
+                        )
+                    )
+
+            self._ze = ze
+            self._devices = devices
+        except Exception as error:  # noqa: BLE001 - optional vendor DLL probe
+            logger.debug(f"Intel Level Zero Sysman unavailable: {error}")
+            self._ze = None
+            self._devices = []
+
+    def prime(self) -> None:
+        """Record baseline energy counters for each enumerated Intel device."""
+        self.ensure_initialized()
+        if self._ze is None:
+            return
+        for dev in self._devices:
+            for domain_idx, handle in enumerate(dev.power_domains):
+                counter = _ZesPowerEnergyCounter()
+                try:
+                    if (
+                        int(
+                            self._ze.zesPowerGetEnergyCounter(
+                                ctypes.c_void_p(handle), ctypes.byref(counter)
+                            )
+                        )
+                        == 0
+                    ):
+                        dev.last_energy[domain_idx] = (
+                            int(counter.energy),
+                            int(counter.timestamp),
+                        )
+                except Exception:  # noqa: BLE001
+                    continue
+
+    def read_device(self, ordinal: int) -> tuple[float | None, float | None]:
+        """Return ``(temperature_celsius, power_watts)`` for Intel adapter ``ordinal``."""
+        self.ensure_initialized()
+        if self._ze is None or ordinal < 0 or ordinal >= len(self._devices):
+            return None, None
+        dev = self._devices[ordinal]
+        max_temp: float | None = None
+        for handle in dev.temp_sensors:
+            temp_val = ctypes.c_double(0.0)
+            try:
+                if (
+                    int(
+                        self._ze.zesTemperatureGetState(
+                            ctypes.c_void_p(handle), ctypes.byref(temp_val)
+                        )
+                    )
+                    == 0
+                ):
+                    celsius = float(temp_val.value)
+                    if (
+                        math.isfinite(celsius)
+                        and 0.0 < celsius < 150.0
+                        and (max_temp is None or celsius > max_temp)
+                    ):
+                        max_temp = celsius
+            except Exception:  # noqa: BLE001
+                continue
+
+        watts: float | None = None
+        if dev.power_domains:
+            # Domain 0 in Level Zero Sysman is the card/package power domain;
+            # summing sub-domains alongside domain 0 would double-count.
+            counter = _ZesPowerEnergyCounter()
+            with contextlib.suppress(Exception):
+                if (
+                    int(
+                        self._ze.zesPowerGetEnergyCounter(
+                            ctypes.c_void_p(dev.power_domains[0]),
+                            ctypes.byref(counter),
+                        )
+                    )
+                    == 0
+                ):
+                    cur_energy = int(counter.energy)
+                    cur_ts = int(counter.timestamp)
+                    previous = dev.last_energy.get(0)
+                    dev.last_energy[0] = (cur_energy, cur_ts)
+                    if (
+                        previous is not None
+                        and cur_energy >= previous[0]
+                        and cur_ts > previous[1]
+                    ):
+                        candidate = (cur_energy - previous[0]) / (cur_ts - previous[1])
+                        if math.isfinite(candidate) and 0.0 < candidate <= 2000.0:
+                            watts = candidate
+
+        return max_temp, watts
 
 
 _IID_IDXGI_FACTORY1 = _Guid(
@@ -197,8 +546,19 @@ def _release_com_pointer(pointer: ctypes.c_void_p) -> None:
     release(pointer)
 
 
-def query_dxgi_adapters() -> "tuple[DxgiAdapterReading, ...]":
-    """Enumerate all DXGI adapters passively via ``CreateDXGIFactory1``."""
+def _enumerate_dxgi_adapters_with_metrics(
+    *,
+    dedicated_usage_by_luid: dict[tuple[int, int], int],
+    utilization_by_luid: dict[tuple[int, int], float] | None = None,
+    igpu_power_watts: float | None = None,
+    intel_sysman: _IntelSysmanReader | None = None,
+) -> tuple["tuple[DxgiAdapterReading, ...]", float | None]:
+    """Enumerate DXGI adapters and attach optional PDH + Sysman readings.
+
+    Returns ``(adapters, intel_unified_package_watts)`` so unified-memory Intel
+    hosts can fall back to Sysman package energy when the PDH ``Energy Meter``
+    object is absent.
+    """
     from skulk.utils.info_gatherer.windows_gpu import DxgiAdapterReading
 
     try:
@@ -211,16 +571,17 @@ def query_dxgi_adapters() -> "tuple[DxgiAdapterReading, ...]":
         create_factory.restype = ctypes.c_long
     except OSError as error:
         logger.debug(f"dxgi.dll unavailable ({error}); skipping DXGI GPU enumeration")
-        return ()
+        return (), None
 
     factory = ctypes.c_void_p()
     hr = create_factory(ctypes.byref(_IID_IDXGI_FACTORY1), ctypes.byref(factory))
     if hr != 0 or not factory.value:
         logger.debug(f"CreateDXGIFactory1 returned 0x{hr & 0xFFFFFFFF:08x}")
-        return ()
+        return (), None
 
-    dedicated_usage_by_luid = _query_pdh_dedicated_usage_by_luid()
     readings: list[DxgiAdapterReading] = []
+    intel_ordinal = 0
+    intel_unified_pkg_watts: float | None = None
     try:
         factory_vtbl = ctypes.cast(
             ctypes.cast(factory, ctypes.POINTER(ctypes.c_void_p))[0],
@@ -318,22 +679,59 @@ def query_dxgi_adapters() -> "tuple[DxgiAdapterReading, ...]":
                     finally:
                         _release_com_pointer(adapter3)
 
+                vendor_id = int(desc.VendorId)
+                flags = int(desc.Flags)
+                dedicated_mem = int(desc.DedicatedVideoMemory)
+                is_software = bool(flags & _DXGI_ADAPTER_FLAG_SOFTWARE) or (
+                    vendor_id == _MICROSOFT_PCI_VENDOR_ID
+                )
+                is_unified = (
+                    (non_local_budget == 0 or dedicated_mem <= 0)
+                    if non_local_budget is not None
+                    else dedicated_mem <= 0
+                )
+
                 luid_key = (
                     int(desc.AdapterLuid.HighPart) & 0xFFFFFFFF,
                     int(desc.AdapterLuid.LowPart) & 0xFFFFFFFF,
                 )
+                util_pct = (
+                    utilization_by_luid.get(luid_key)
+                    if utilization_by_luid is not None and not is_software
+                    else None
+                )
+                temp_c: float | None = None
+                power_w: float | None = None
+                if not is_software and vendor_id == _INTEL_PCI_VENDOR_ID:
+                    if intel_sysman is not None:
+                        temp_c, sysman_w = intel_sysman.read_device(intel_ordinal)
+                        if is_unified:
+                            if intel_unified_pkg_watts is None and sysman_w is not None:
+                                intel_unified_pkg_watts = sysman_w
+                            power_w = igpu_power_watts
+                        else:
+                            power_w = sysman_w
+                    elif is_unified:
+                        power_w = igpu_power_watts
+                    intel_ordinal += 1
+                elif not is_software and is_unified:
+                    power_w = igpu_power_watts
+
                 readings.append(
                     DxgiAdapterReading(
                         description=str(desc.Description),
-                        vendor_id=int(desc.VendorId),
+                        vendor_id=vendor_id,
                         device_id=int(desc.DeviceId),
-                        flags=int(desc.Flags),
-                        dedicated_video_memory_bytes=int(desc.DedicatedVideoMemory),
+                        flags=flags,
+                        dedicated_video_memory_bytes=dedicated_mem,
                         shared_system_memory_bytes=int(desc.SharedSystemMemory),
                         local_budget_bytes=local_budget,
                         local_usage_bytes=local_usage,
                         non_local_budget_bytes=non_local_budget,
                         dedicated_usage_bytes=dedicated_usage_by_luid.get(luid_key),
+                        utilization_percent=util_pct,
+                        power_watts=power_w,
+                        temperature_celsius=temp_c,
                     )
                 )
             finally:
@@ -343,7 +741,174 @@ def query_dxgi_adapters() -> "tuple[DxgiAdapterReading, ...]":
     finally:
         _release_com_pointer(factory)
 
-    return tuple(readings)
+    return tuple(readings), intel_unified_pkg_watts
+
+
+def query_dxgi_adapters() -> "tuple[DxgiAdapterReading, ...]":
+    """Enumerate all DXGI adapters passively via ``CreateDXGIFactory1``."""
+    dedicated_usage_by_luid = _query_pdh_dedicated_usage_by_luid()
+    adapters, _ = _enumerate_dxgi_adapters_with_metrics(
+        dedicated_usage_by_luid=dedicated_usage_by_luid,
+    )
+    return adapters
+
+
+@final
+class WindowsPdhAndDxgiSampler:
+    """Persistent Win32 PDH + DXGI + Intel Sysman telemetry sampler."""
+
+    def __init__(self) -> None:
+        self._pdh: Any = None  # pyright: ignore[reportExplicitAny]
+        self._query: wt.HANDLE | None = None
+        self._vram_counter: wt.HANDLE | None = None
+        self._engine_counter: wt.HANDLE | None = None
+        self._energy_counter: wt.HANDLE | None = None
+        self._intel_sysman: _IntelSysmanReader | None = None
+        self._open_pdh()
+
+    def _open_pdh(self) -> None:
+        try:
+            pdh = ctypes.WinDLL("pdh")
+            _bind_pdh(pdh)
+        except OSError as error:
+            logger.debug(f"pdh.dll unavailable ({error}); skipping Windows PDH counters")
+            return
+
+        query = wt.HANDLE()
+        if (
+            pdh.PdhOpenQueryW(None, ctypes.c_void_p(0), ctypes.byref(query)) != 0
+            or not query.value
+        ):
+            return
+
+        self._pdh = pdh
+        self._query = query
+
+        vram = wt.HANDLE()
+        if (
+            pdh.PdhAddEnglishCounterW(
+                query,
+                r"\GPU Adapter Memory(*)\Dedicated Usage",
+                ctypes.c_void_p(0),
+                ctypes.byref(vram),
+            )
+            == 0
+            and vram.value
+        ):
+            self._vram_counter = vram
+
+        engine = wt.HANDLE()
+        if (
+            pdh.PdhAddEnglishCounterW(
+                query,
+                r"\GPU Engine(*)\Utilization Percentage",
+                ctypes.c_void_p(0),
+                ctypes.byref(engine),
+            )
+            == 0
+            and engine.value
+        ):
+            self._engine_counter = engine
+
+        energy = wt.HANDLE()
+        if (
+            pdh.PdhAddEnglishCounterW(
+                query,
+                r"\Energy Meter(*)\Power",
+                ctypes.c_void_p(0),
+                ctypes.byref(energy),
+            )
+            == 0
+            and energy.value
+        ):
+            self._energy_counter = energy
+
+    def prime(self) -> "tuple[DxgiAdapterReading, ...]":
+        """Record initial PDH rate-counter and Intel Sysman energy baselines."""
+        dedicated_usage: dict[tuple[int, int], int] = {}
+        if self._pdh is not None and self._query is not None:
+            try:
+                if self._pdh.PdhCollectQueryData(self._query) == 0 and self._vram_counter is not None:
+                    dedicated_usage = _parse_dedicated_usage_by_luid(
+                        _read_pdh_large_items(self._pdh, self._vram_counter)
+                    )
+            except Exception as error:  # noqa: BLE001
+                logger.debug(f"PDH baseline prime failed: {error}")
+
+        adapters, _ = _enumerate_dxgi_adapters_with_metrics(
+            dedicated_usage_by_luid=dedicated_usage,
+        )
+        if any(
+            adapter.vendor_id == _INTEL_PCI_VENDOR_ID
+            and not (adapter.flags & _DXGI_ADAPTER_FLAG_SOFTWARE)
+            for adapter in adapters
+        ):
+            self._intel_sysman = _IntelSysmanReader()
+            self._intel_sysman.prime()
+        return adapters
+
+    def sample(self) -> "WindowsGpuTelemetrySnapshot":
+        """Collect one PDH + DXGI + Intel Sysman telemetry snapshot."""
+        from skulk.utils.info_gatherer.windows_gpu import (
+            WindowsGpuTelemetrySnapshot,
+            aggregate_pdh_energy_meter_watts,
+            aggregate_pdh_gpu_engine_utilization,
+        )
+
+        dedicated_usage: dict[tuple[int, int], int] = {}
+        utilization_by_luid: dict[tuple[int, int], float] | None = None
+        system_power_watts: float | None = None
+        igpu_power_watts: float | None = None
+
+        if self._pdh is not None and self._query is not None:
+            try:
+                if self._pdh.PdhCollectQueryData(self._query) == 0:
+                    if self._vram_counter is not None:
+                        dedicated_usage = _parse_dedicated_usage_by_luid(
+                            _read_pdh_large_items(self._pdh, self._vram_counter)
+                        )
+                    if self._engine_counter is not None:
+                        engine_items = _read_pdh_double_items(
+                            self._pdh, self._engine_counter
+                        )
+                        if engine_items:
+                            utilization_by_luid = aggregate_pdh_gpu_engine_utilization(
+                                engine_items
+                            )
+                    if self._energy_counter is not None:
+                        energy_items = _read_pdh_double_items(
+                            self._pdh, self._energy_counter
+                        )
+                        if energy_items:
+                            system_power_watts, igpu_power_watts = (
+                                aggregate_pdh_energy_meter_watts(energy_items)
+                            )
+            except Exception as error:  # noqa: BLE001
+                logger.debug(f"PDH telemetry sample failed: {error}")
+
+        adapters, intel_unified_pkg_watts = _enumerate_dxgi_adapters_with_metrics(
+            dedicated_usage_by_luid=dedicated_usage,
+            utilization_by_luid=utilization_by_luid,
+            igpu_power_watts=igpu_power_watts,
+            intel_sysman=self._intel_sysman,
+        )
+        if system_power_watts is None and intel_unified_pkg_watts is not None:
+            system_power_watts = intel_unified_pkg_watts
+
+        return WindowsGpuTelemetrySnapshot(
+            adapters=adapters,
+            system_power_watts=system_power_watts,
+        )
+
+    def close(self) -> None:
+        """Close the underlying PDH query handle idempotently."""
+        if self._pdh is not None and self._query is not None:
+            with contextlib.suppress(Exception):
+                self._pdh.PdhCloseQuery(self._query)
+        self._query = None
+        self._vram_counter = None
+        self._engine_counter = None
+        self._energy_counter = None
 
 
 def _reg_str(root: int, subkey: str, value_name: str) -> str:
