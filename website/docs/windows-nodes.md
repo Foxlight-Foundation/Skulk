@@ -356,7 +356,8 @@ a clean checkout:
 - Windows on ARM64.
 - Live hardware runs on a discrete NVIDIA GPU (`cuda` + `cudart` archives and
   NVML telemetry) or a discrete AMD / Intel Arc GPU (unit tests cover the
-  archive pinning, variant fallback, and discrete VRAM sizing).
+  archive pinning, variant fallback, discrete VRAM sizing, and Intel Sysman /
+  AMD `atiadlxx.dll` temperature and board-power telemetry).
 - An account that was never an administrator. The test account is an
   administrator that runs Skulk with ordinary rights.
 - The plugin service coming back after signing out and in again.
