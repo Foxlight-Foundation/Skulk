@@ -27,6 +27,7 @@ from skulk.main import (
     _resolve_zenoh_connect,  # pyright: ignore[reportPrivateUsage]
     _resolve_zenoh_enabled,  # pyright: ignore[reportPrivateUsage]
     _resolve_zenoh_listen,  # pyright: ignore[reportPrivateUsage]
+    _zenoh_endpoint_binds_all_interfaces,  # pyright: ignore[reportPrivateUsage]
 )
 
 
@@ -122,13 +123,16 @@ def test_resolve_zenoh_enabled_rejects_garbage() -> None:
 
 def test_resolve_zenoh_listen_returns_explicit_value() -> None:
     assert _resolve_zenoh_listen("tls/192.168.0.115:7447") == (
-        "tls/192.168.0.115:7447"
+        ["tls/192.168.0.115:7447"],
+        False,
     )
     assert _resolve_zenoh_listen("tls/203.0.113.8:7447") == (
-        "tls/203.0.113.8:7447"
+        ["tls/203.0.113.8:7447"],
+        False,
     )
     assert _resolve_zenoh_listen("  tls/127.0.0.1:7447  ") == (
-        "tls/127.0.0.1:7447"
+        ["tls/127.0.0.1:7447"],
+        False,
     )
 
 
@@ -136,7 +140,8 @@ def test_resolve_zenoh_listen_rewrites_legacy_plaintext_override() -> None:
     # Existing env files written for the plaintext transport keep the same
     # socket address; only the protocol moves to TLS.
     assert _resolve_zenoh_listen("tcp/192.168.0.115:7447") == (
-        "tls/192.168.0.115:7447"
+        ["tls/192.168.0.115:7447"],
+        True,
     )
     with pytest.raises(ValueError, match="IPv6 address"):
         _resolve_zenoh_listen("  tcp/[::1]:7447#iface=en0  ")
@@ -186,25 +191,122 @@ def test_resolve_zenoh_listen_uses_best_routable_address(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(main, "_routable_local_ipv4", lambda: "192.168.0.115")
-    assert _resolve_zenoh_listen("") == "tls/192.168.0.115:7447"
+    assert _resolve_zenoh_listen("") == (["tls/192.168.0.115:7447"], False)
 
 
 def test_resolve_zenoh_listen_accepts_cgnat_fabric(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(main, "_routable_local_ipv4", lambda: "100.64.12.34")
-    assert _resolve_zenoh_listen("") == "tls/100.64.12.34:7447"
+    assert _resolve_zenoh_listen("") == (["tls/100.64.12.34:7447"], False)
 
 
 def test_resolve_zenoh_listen_rejects_automatic_public_address(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(main, "_routable_local_ipv4", lambda: "203.0.113.8")
-    assert _resolve_zenoh_listen("") == "tls/127.0.0.1:7447"
+    assert _resolve_zenoh_listen("") == (["tls/127.0.0.1:7447"], False)
 
 
 def test_resolve_zenoh_listen_uses_loopback_without_network(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(main, "_routable_local_ipv4", lambda: None)
-    assert _resolve_zenoh_listen("   ") == "tls/127.0.0.1:7447"
+    assert _resolve_zenoh_listen("   ") == (["tls/127.0.0.1:7447"], False)
+
+
+def test_resolve_zenoh_listen_accepts_multiple_locators() -> None:
+    raw = "tls/192.168.0.115:7447, tls/100.64.12.34:7447"
+    assert _resolve_zenoh_listen(raw) == (
+        ["tls/192.168.0.115:7447", "tls/100.64.12.34:7447"],
+        False,
+    )
+    with pytest.raises(ValueError, match="tls/HOST:PORT"):
+        _resolve_zenoh_listen("tls/192.168.0.115:7447, udp/100.64.12.34:7447")
+
+
+def test_resolve_zenoh_listen_deduplicates_and_tracks_rewrites() -> None:
+    # A trailing legacy tcp/ entry still sets rewritten=True, and duplicate
+    # locators collapse in order so startup never binds the same socket twice.
+    assert _resolve_zenoh_listen(
+        "tls/192.168.0.115:7447, tcp/100.64.12.34:7447, tls/192.168.0.115:7447"
+    ) == (
+        ["tls/192.168.0.115:7447", "tls/100.64.12.34:7447"],
+        True,
+    )
+    assert _resolve_zenoh_listen(
+        "tls/192.168.0.115:7447, tcp/192.168.0.115:7447"
+    ) == (
+        ["tls/192.168.0.115:7447"],
+        True,
+    )
+
+
+def test_resolve_zenoh_listen_blank_separators_use_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(main, "_routable_local_ipv4", lambda: "192.168.0.115")
+    assert _resolve_zenoh_listen(" ,  , ") == (
+        ["tls/192.168.0.115:7447"],
+        False,
+    )
+
+
+def test_zenoh_endpoint_binds_all_interfaces() -> None:
+    assert _zenoh_endpoint_binds_all_interfaces("tls/0.0.0.0:7447") is True
+    assert _zenoh_endpoint_binds_all_interfaces("tls/0.0.0.0:0#iface=en0") is True
+    assert _zenoh_endpoint_binds_all_interfaces("tls/192.168.0.115:7447") is False
+    assert _zenoh_endpoint_binds_all_interfaces("tls/100.64.0.10:7447") is False
+
+
+def test_zenoh_handle_accepts_multiple_listen_endpoints() -> None:
+    import json
+    import os
+    import subprocess
+    import sys
+
+    script = """
+import asyncio, json, os
+from skulk.main import _resolve_zenoh_listen
+from skulk_pyo3_bindings import ZenohHandle
+
+async def run() -> None:
+    endpoints, rewritten = _resolve_zenoh_listen("tls/127.0.0.1:0, tls/127.0.0.1:0")
+    assert not rewritten
+    listener = ZenohHandle(endpoints, [], "nsmultilistentest", False)
+    bound = await listener.listen_addresses()
+    assert len(bound) == 2 and bound[0] != bound[1], bound
+    await listener.zenoh_subscribe("data/owner")
+    dialer = ZenohHandle(["tls/127.0.0.1:0"], [bound[1]], "nsmultilistentest", False)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 10.0
+    received = None
+    while loop.time() < deadline and received is None:
+        await dialer.zenoh_publish("data/owner", b"multi-listen-ok")
+        try:
+            msg = await asyncio.wait_for(listener.recv(), timeout=0.15)
+            received = bytes(msg.data).decode()
+        except TimeoutError:
+            pass
+    print(json.dumps({"bound": bound, "received": received}), flush=True)
+    os._exit(0)
+
+asyncio.run(run())
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env={**os.environ, "SKULK_LIBP2P_NAMESPACE": "multi-listen-test"},
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=True,
+    )
+    from typing import TypedDict, cast
+
+    class _Payload(TypedDict):
+        bound: list[str]
+        received: str | None
+
+    payload = cast(_Payload, json.loads(proc.stdout.strip().splitlines()[-1]))
+    assert len(payload["bound"]) == 2
+    assert payload["received"] == "multi-listen-ok"

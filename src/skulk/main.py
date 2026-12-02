@@ -402,25 +402,59 @@ def _normalize_zenoh_endpoint(endpoint: str) -> tuple[str, bool]:
     return normalized, rewritten
 
 
-def _resolve_zenoh_listen(env_value: str) -> str:
-    """Return the configured Zenoh listener or a safe zero-config default.
+def _resolve_zenoh_listen(env_value: str) -> tuple[list[str], bool]:
+    """Parse ``SKULK_ZENOH_LISTEN`` into one or more ``tls/`` listener locators.
 
-    Fresh installs use Zenoh just like the qualification fleet, but they must
-    not silently expose a listener on every interface. When no override is
-    present, bind the best private-LAN or CGNAT fabric address selected by the
-    model-store interface policy. An offline or public-only single-node install
-    falls back to loopback and remains functional; binding a public address
-    requires an explicit override. The listener is always a ``tls/`` locator;
-    an override written as ``tcp/`` is returned in its ``tls/`` form.
+    Dual-homed nodes (for example, a LAN host that also accepts Tailscale
+    overlay peers) may pass comma-separated ``tls/HOST:PORT`` locators so both
+    private interfaces are bound without exposing ``0.0.0.0``. Duplicate entries
+    after ``tcp/``-to-``tls/`` normalization are collapsed in order so a repeated
+    locator cannot fail startup with ``EADDRINUSE``.
+
+    When no non-empty locator is supplied, bind the best private-LAN or CGNAT
+    fabric address selected by the model-store interface policy, falling back to
+    loopback on offline or public-only hosts.
+
+    Args:
+        env_value: Raw ``SKULK_ZENOH_LISTEN`` environment value (may be empty).
+
+    Returns:
+        Normalized ``tls/`` listener endpoints and whether any ``tcp/`` entry
+        was rewritten.
+
+    Raises:
+        ValueError: An entry names a protocol other than ``tls/`` or ``tcp/``,
+            or an IPv6 address literal.
     """
-    listen = env_value.strip()
-    if listen:
-        return _normalize_zenoh_endpoint(listen)[0]
+    endpoints: list[str] = []
+    rewritten = False
+    for raw in env_value.split(","):
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        endpoint, changed = _normalize_zenoh_endpoint(stripped)
+        port = (
+            endpoint.removeprefix(_ZENOH_DATA_PLANE_PROTOCOL)
+            .partition("#")[0]
+            .rpartition(":")[2]
+        )
+        if port == "0" or endpoint not in endpoints:
+            endpoints.append(endpoint)
+        rewritten = rewritten or changed
+    if endpoints:
+        return endpoints, rewritten
     candidate = _routable_local_ipv4()
     host = (
         candidate if candidate and _is_trusted_fabric_ipv4(candidate) else "127.0.0.1"
     )
-    return f"{_ZENOH_DATA_PLANE_PROTOCOL}{host}:{_DEFAULT_ZENOH_PORT}"
+    return [f"{_ZENOH_DATA_PLANE_PROTOCOL}{host}:{_DEFAULT_ZENOH_PORT}"], False
+
+
+def _zenoh_endpoint_binds_all_interfaces(endpoint: str) -> bool:
+    """Return whether a normalized ``tls/HOST:PORT`` locator binds ``0.0.0.0``."""
+    host_port = endpoint.removeprefix(_ZENOH_DATA_PLANE_PROTOCOL)
+    host = host_port.partition(":")[0].partition("#")[0]
+    return host == "0.0.0.0"
 
 
 def _resolve_zenoh_connect(env_value: str) -> tuple[list[str], bool]:
@@ -854,14 +888,14 @@ class Node:
             _zenoh_connect, _zenoh_connect_rewritten = _resolve_zenoh_connect(
                 os.environ.get("SKULK_ZENOH_CONNECT", "")
             )
-            _zenoh_listen = _resolve_zenoh_listen(_zenoh_listen_env)
-            _zenoh_listen_endpoints = [_zenoh_listen]
+            _zenoh_listen_endpoints, _zenoh_listen_rewritten = _resolve_zenoh_listen(
+                _zenoh_listen_env
+            )
+            _zenoh_listen = ", ".join(_zenoh_listen_endpoints)
             # The data plane is mutual TLS rooted in the cluster key, so a
             # plaintext endpoint left over in an env file is rewritten rather
             # than refused: the socket address is unchanged.
-            if _zenoh_connect_rewritten or _zenoh_listen_env.strip().startswith(
-                _ZENOH_LEGACY_PLAINTEXT_PROTOCOL
-            ):
+            if _zenoh_connect_rewritten or _zenoh_listen_rewritten:
                 logger.warning(
                     "SKULK_ZENOH_LISTEN/SKULK_ZENOH_CONNECT name tcp/ endpoints; "
                     "the data plane now accepts only mutual TLS, so they were "
@@ -884,10 +918,13 @@ class Node:
             # fingerprint and whether an override was set.
             _ns_raw = _libp2p_namespace_token(os.environ)
             _zenoh_namespace = _derive_zenoh_namespace(_ns_raw)
-            if "0.0.0.0" in _zenoh_listen:
+            if any(
+                _zenoh_endpoint_binds_all_interfaces(endpoint)
+                for endpoint in _zenoh_listen_endpoints
+            ):
                 logger.warning(
                     f"SKULK_ZENOH_LISTEN={_zenoh_listen} binds all interfaces; "
-                    f"prefer a specific private IP on a shared network (#308)."
+                    f"prefer specific private IPs on a shared network (#308)."
                 )
         router = Router.create(
             keypair,
