@@ -25,7 +25,9 @@ and ``winreg`` calls live in :mod:`skulk.utils.info_gatherer._dxgi_windows`.
 
 from __future__ import annotations
 
+import math
 import os
+import re
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -70,6 +72,185 @@ class DxgiAdapterReading:
     local_usage_bytes: int | None = None
     non_local_budget_bytes: int | None = None
     dedicated_usage_bytes: int | None = None
+    utilization_percent: float | None = None
+    power_watts: float | None = None
+    temperature_celsius: float | None = None
+
+
+@final
+@dataclass(frozen=True)
+class WindowsGpuTelemetrySnapshot:
+    """Point-in-time DXGI adapter readings paired with host EMI/RAPL power."""
+
+    adapters: tuple[DxgiAdapterReading, ...] = ()
+    system_power_watts: float | None = None
+
+
+PDH_CSTATUS_VALID_DATA: Final = 0x00000000
+"""Win32 ``PDH_CSTATUS_VALID_DATA`` status for an unchanged valid counter item."""
+
+PDH_CSTATUS_NEW_DATA: Final = 0x00000001
+"""Win32 ``PDH_CSTATUS_NEW_DATA`` status when a valid counter value changed."""
+
+ZES_POWER_DOMAIN_CARD: Final = 1
+"""Level Zero Sysman ``zes_power_domain_t::ZES_POWER_DOMAIN_CARD``."""
+
+ZES_POWER_DOMAIN_PACKAGE: Final = 2
+"""Level Zero Sysman ``zes_power_domain_t::ZES_POWER_DOMAIN_PACKAGE``."""
+
+ZES_TEMP_SENSORS_GPU: Final = 1
+"""Level Zero Sysman ``zes_temp_sensors_t::ZES_TEMP_SENSORS_GPU``."""
+
+
+def is_valid_pdh_counter_status(status: int) -> bool:
+    """Return whether a Win32 PDH ``FmtValue.CStatus`` code carries valid data.
+
+    PDH marks valid samples with either ``PDH_CSTATUS_VALID_DATA`` (``0``) or
+    ``PDH_CSTATUS_NEW_DATA`` (``1``) when the sample differs from the previous
+    collection; rejecting ``NEW_DATA`` would drop changed VRAM, utilization, and
+    power readings.
+    """
+    return (status & 0xFFFFFFFF) in (PDH_CSTATUS_VALID_DATA, PDH_CSTATUS_NEW_DATA)
+
+
+def select_sysman_gpu_temp_sensor_handles(
+    sensor_entries: Sequence[tuple[int, int]],
+) -> tuple[int, ...]:
+    """Retain only ``ZES_TEMP_SENSORS_GPU`` handles from Sysman sensors.
+
+    Sysman enumerates memory (``2``), board (``6``), and voltage-regulator
+    (``8``) sensors alongside GPU die sensors; retaining non-GPU sensors could
+    misreport a hotter VRM or GDDR sensor as GPU die temperature.
+    """
+    return tuple(
+        handle
+        for handle, sensor_type in sensor_entries
+        if handle and sensor_type == ZES_TEMP_SENSORS_GPU
+    )
+
+
+def select_sysman_power_domain_handles(
+    *,
+    explicit_card_handle: int | None,
+    domain_entries: Sequence[tuple[int, bool, int]],
+) -> tuple[int | None, int | None]:
+    """Select ``(card_power_handle, package_power_handle)`` from Sysman domains.
+
+    Args:
+        explicit_card_handle: Handle returned by ``zesDeviceGetCardPowerDomain``,
+            when supported by the driver and device.
+        domain_entries: ``(handle, on_subdevice, domain_enum)`` tuples inspected
+            via ``zesPowerGetProperties`` + ``zes_power_ext_properties_t``.
+
+    Returns:
+        ``(card_handle, package_handle)`` restricted to root (non-subdevice)
+        domains so discrete cards never report package-only power as board power
+        and unified SoCs use only verified ``ZES_POWER_DOMAIN_PACKAGE`` domains.
+    """
+    card_handle = explicit_card_handle if explicit_card_handle else None
+    package_handle: int | None = None
+    for handle, on_subdevice, domain in domain_entries:
+        if not handle or on_subdevice:
+            continue
+        if card_handle is None and domain == ZES_POWER_DOMAIN_CARD:
+            card_handle = handle
+        elif package_handle is None and domain == ZES_POWER_DOMAIN_PACKAGE:
+            package_handle = handle
+    return card_handle, package_handle
+
+
+_PDH_GPU_ENGINE_INSTANCE_PATTERN: Final = re.compile(
+    r"^pid_\d+_luid_0x([0-9a-fA-F]+)_0x([0-9a-fA-F]+)_phys_(\d+)_eng_(\d+)_engtype_"
+)
+_RAPL_PKG_PATTERN: Final = re.compile(r"^rapl_package\d+_pkg$", re.IGNORECASE)
+_RAPL_DRAM_PATTERN: Final = re.compile(r"^rapl_package\d+_dram$", re.IGNORECASE)
+_RAPL_PP1_PATTERN: Final = re.compile(r"^rapl_package\d+_pp1$", re.IGNORECASE)
+_RAPL_ANY_SUBRAIL_PATTERN: Final = re.compile(
+    r"^rapl_package\d+_pp\d+$", re.IGNORECASE
+)
+
+
+def aggregate_pdh_gpu_engine_utilization(
+    samples: Sequence[tuple[str, float]],
+) -> dict[tuple[int, int], float]:
+    """Aggregate WDDM ``\\GPU Engine(*)\\Utilization Percentage`` per adapter LUID.
+
+    Multiple processes share a hardware engine ``(phys, eng)``, so per-PID
+    percentages on the same hardware engine are summed and clamped to ``100.0``.
+    Across distinct hardware engines on one adapter (3D, Compute, Copy, Video),
+    overall adapter utilization follows Windows Task Manager semantics by taking
+    the busiest engine ``max(...)`` in ``[0.0, 100.0]``.
+    """
+    by_engine: dict[tuple[int, int, int, int], float] = {}
+    for instance_name, raw_percent in samples:
+        if not math.isfinite(raw_percent) or raw_percent < 0.0:
+            continue
+        match = _PDH_GPU_ENGINE_INSTANCE_PATTERN.match(instance_name)
+        if match is None:
+            continue
+        high = int(match.group(1), 16) & 0xFFFFFFFF
+        low = int(match.group(2), 16) & 0xFFFFFFFF
+        phys = int(match.group(3))
+        eng = int(match.group(4))
+        key = (high, low, phys, eng)
+        by_engine[key] = min(100.0, by_engine.get(key, 0.0) + raw_percent)
+
+    by_luid: dict[tuple[int, int], float] = {}
+    for (high, low, _phys, _eng), engine_util in by_engine.items():
+        luid = (high, low)
+        if engine_util > by_luid.get(luid, -1.0):
+            by_luid[luid] = engine_util
+    return by_luid
+
+
+def aggregate_pdh_energy_meter_watts(
+    samples: Sequence[tuple[str, float]],
+) -> tuple[float | None, float | None]:
+    """Aggregate Windows EMI ``\\Energy Meter(*)\\Power`` (mW) into ``(system_w, igpu_w)``.
+
+    On Intel/AMD RAPL systems Windows exposes ``RAPL_Package<N>_PKG`` (which
+    already encloses CPU ``PP0`` and iGPU ``PP1``), ``RAPL_Package<N>_DRAM``, and
+    sometimes ``_Total = 0``. Summing ``PKG + DRAM`` avoids both the zero
+    ``_Total`` pitfall and double-counting ``PP0``/``PP1`` on top of ``PKG``.
+    On non-RAPL EMI providers, prefers a positive ``_Total`` and otherwise sums
+    positive non-subrail meters.
+    """
+    saw_rapl_pkg = False
+    pkg_mw = 0.0
+    dram_mw = 0.0
+    pp1_mw = 0.0
+    total_entry_mw = 0.0
+    other_mw = 0.0
+
+    for raw_name, raw_mw in samples:
+        if not math.isfinite(raw_mw) or raw_mw < 0.0:
+            continue
+        name = raw_name.strip()
+        if not name:
+            continue
+        if _RAPL_PKG_PATTERN.match(name):
+            saw_rapl_pkg = True
+            pkg_mw += raw_mw
+        elif _RAPL_DRAM_PATTERN.match(name):
+            dram_mw += raw_mw
+        elif _RAPL_PP1_PATTERN.match(name):
+            pp1_mw += raw_mw
+        elif _RAPL_ANY_SUBRAIL_PATTERN.match(name):
+            continue
+        elif name.lower() == "_total":
+            total_entry_mw = raw_mw
+        else:
+            other_mw += raw_mw
+
+    igpu_watts = (pp1_mw / 1000.0) if pp1_mw > 0.0 else None
+    if saw_rapl_pkg:
+        combined_mw = pkg_mw + dram_mw
+        return ((combined_mw / 1000.0) if combined_mw > 0.0 else None), igpu_watts
+    if total_entry_mw > 0.0:
+        return total_entry_mw / 1000.0, igpu_watts
+    if other_mw > 0.0:
+        return other_mw / 1000.0, igpu_watts
+    return None, igpu_watts
 
 
 @final
@@ -250,6 +431,26 @@ def dxgi_accelerator_metrics(adapter: DxgiAdapterReading) -> AcceleratorMetrics:
     vendor = dxgi_vendor(adapter.vendor_id) or "unknown"
     name = adapter.description.strip() or "Unknown"
     unified = is_unified_dxgi_adapter(adapter)
+    utilization_ratio = (
+        min(max(adapter.utilization_percent / 100.0, 0.0), 1.0)
+        if adapter.utilization_percent is not None
+        and math.isfinite(adapter.utilization_percent)
+        else None
+    )
+    power_watts = (
+        adapter.power_watts
+        if adapter.power_watts is not None
+        and math.isfinite(adapter.power_watts)
+        and adapter.power_watts > 0.0
+        else None
+    )
+    temperature_celsius = (
+        adapter.temperature_celsius
+        if adapter.temperature_celsius is not None
+        and math.isfinite(adapter.temperature_celsius)
+        and adapter.temperature_celsius > 0.0
+        else None
+    )
     if unified:
         addressable = (
             adapter.local_budget_bytes
@@ -261,6 +462,7 @@ def dxgi_accelerator_metrics(adapter: DxgiAdapterReading) -> AcceleratorMetrics:
         return AcceleratorMetrics(
             vendor=vendor,
             name=name,
+            utilization_ratio=utilization_ratio,
             unified_memory=True,
             gtt_total_bytes=(
                 adapter.shared_system_memory_bytes
@@ -268,6 +470,8 @@ def dxgi_accelerator_metrics(adapter: DxgiAdapterReading) -> AcceleratorMetrics:
                 else None
             ),
             addressable_memory_bytes=addressable,
+            power_watts=power_watts,
+            temperature_celsius=temperature_celsius,
         )
     dedicated_total = (
         adapter.dedicated_video_memory_bytes
@@ -279,7 +483,10 @@ def dxgi_accelerator_metrics(adapter: DxgiAdapterReading) -> AcceleratorMetrics:
         return AcceleratorMetrics(
             vendor=vendor,
             name=name,
+            utilization_ratio=utilization_ratio,
             unified_memory=False,
+            power_watts=power_watts,
+            temperature_celsius=temperature_celsius,
         )
     if adapter.dedicated_usage_bytes is not None:
         used_bytes: int | None = min(
@@ -292,14 +499,20 @@ def dxgi_accelerator_metrics(adapter: DxgiAdapterReading) -> AcceleratorMetrics:
         return AcceleratorMetrics(
             vendor=vendor,
             name=name,
+            utilization_ratio=utilization_ratio,
             unified_memory=False,
+            power_watts=power_watts,
+            temperature_celsius=temperature_celsius,
         )
     return AcceleratorMetrics(
         vendor=vendor,
         name=name,
+        utilization_ratio=utilization_ratio,
         unified_memory=False,
         vram_total_bytes=dedicated_total,
         vram_used_bytes=used_bytes,
+        power_watts=power_watts,
+        temperature_celsius=temperature_celsius,
     )
 
 
@@ -307,14 +520,36 @@ def read_dxgi_system_profile(
     adapters: Sequence[DxgiAdapterReading],
     *,
     preferred_vendor: str | None = None,
+    system_power_watts: float | None = None,
 ) -> SystemPerformanceProfile | None:
-    """Build a :class:`SystemPerformanceProfile` from DXGI adapters and CPU load."""
+    """Build a :class:`SystemPerformanceProfile` from DXGI adapters, PDH, and CPU load."""
     selected = select_primary_dxgi_adapter(adapters, preferred_vendor=preferred_vendor)
     if selected is None:
         return None
+    accelerator = dxgi_accelerator_metrics(selected)
+    # Unified-memory SoCs share one package rail between CPU, memory controller,
+    # and iGPU (matching mactop's whole-SoC sys_power), whereas a discrete PCIe
+    # GPU draws outside CPU RAPL and reports only its own measured board power.
+    if is_unified_dxgi_adapter(selected):
+        effective_sys_power = (
+            system_power_watts
+            if system_power_watts is not None
+            and math.isfinite(system_power_watts)
+            and system_power_watts > 0.0
+            else accelerator.power_watts
+        )
+    else:
+        effective_sys_power = accelerator.power_watts
     return SystemPerformanceProfile(
+        gpu_usage=(accelerator.utilization_ratio * 100.0)
+        if accelerator.utilization_ratio is not None
+        else 0.0,
+        temp=accelerator.temperature_celsius
+        if accelerator.temperature_celsius is not None
+        else 0.0,
+        sys_power=effective_sys_power if effective_sys_power is not None else 0.0,
         pcpu_usage=psutil.cpu_percent(interval=None) / 100.0,
-        accelerator=dxgi_accelerator_metrics(selected),
+        accelerator=accelerator,
     )
 
 
@@ -370,3 +605,36 @@ def preferred_gpu_telemetry_vendor() -> str | None:
     """Return ``SKULK_GPU_TELEMETRY_VENDOR`` normalized to lowercase, when set."""
     raw = os.environ.get("SKULK_GPU_TELEMETRY_VENDOR", "").strip().lower()
     return raw or None
+
+
+@final
+class WindowsGpuTelemetrySampler:
+    """Stateful passive Windows GPU + RAPL telemetry sampler.
+
+    Holds a persistent Win32 PDH query and optional Intel Level Zero Sysman
+    handles across poll ticks so rate counters (``\\GPU Engine(*)\\Utilization Percentage``
+    and ``\\Energy Meter(*)\\Power``) and energy counters yield live deltas
+    without sleeping inside every poll. Off-Windows, every method is a safe no-op.
+    """
+
+    def __init__(self) -> None:
+        self._impl = (
+            _windows.WindowsPdhAndDxgiSampler() if sys.platform == "win32" else None
+        )
+
+    def prime(self) -> tuple[DxgiAdapterReading, ...]:
+        """Collect initial rate-counter baselines and return enumerated DXGI adapters."""
+        if self._impl is None:
+            return ()
+        return self._impl.prime()
+
+    def sample(self) -> WindowsGpuTelemetrySnapshot:
+        """Collect one DXGI + PDH + Sysman telemetry snapshot."""
+        if self._impl is None:
+            return WindowsGpuTelemetrySnapshot()
+        return self._impl.sample()
+
+    def close(self) -> None:
+        """Release any open native PDH handles."""
+        if self._impl is not None:
+            self._impl.close()

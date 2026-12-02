@@ -327,17 +327,20 @@ a clean checkout:
 
 - Installing without a compiler, and starting as an ordinary user.
 - Auto-provisioning the pinned Windows `llama-server` Vulkan and CPU `.zip`
-  builds, DXGI GPU / OS / processor telemetry, non-streaming and streaming GGUF
-  chat completions (`llama_server-vulkan`), GGUF embeddings
+  builds, DXGI + PDH GPU / power / OS / processor telemetry, non-streaming and
+  streaming GGUF chat completions (`llama_server-vulkan`), GGUF embeddings
   (`llama_server-vulkan` and `llama_server-cpu`), and Win32 Job Object cleanup
   when a runner exits abruptly.
 - Joining a Mac node by discovery alone, syncing state, connecting the data
   transport, staying up while the other node left and came back, and leaving
   cleanly.
 - Joining a four-node heterogeneous cluster alongside macOS (Apple Silicon),
-  Linux AMD, and Linux NVIDIA nodes over Tailscale, syncing full cluster state
-  and rendering the Windows topology badge alongside the Apple, AMD, and NVIDIA
-  nodes, then leaving cleanly without disturbing running instances.
+  Linux AMD, and Linux NVIDIA nodes over Tailscale with mutual-TLS Zenoh,
+  staging verified GGUF bundles from a remote Linux model store onto the
+  Windows worker, serving cross-node `/v1/embeddings` and streaming
+  `/v1/chat/completions` back over Zenoh, rendering the Windows topology badge
+  alongside the Apple, AMD, and NVIDIA nodes, and leaving cleanly without
+  disturbing running instances.
 - A chat request through the Windows node to a model on a Mac node: the model
   was placed through the Windows node's API, and one whole answer and one
   streamed answer came back from it. In this run the Windows node was given

@@ -2178,10 +2178,14 @@ pinned upstream Windows `.zip` builds (`WINDOWS_LLAMA_SERVER_ARTIFACTS` in
 NVIDIA GPUs, Vulkan on AMD and Intel GPUs (including unified-memory Intel and
 AMD integrated GPUs), and CPU otherwise, verifying GPU builds with
 `--list-devices` and falling down the chain (`cuda` -> `vulkan` -> `cpu`) when
-a driver or runtime cannot initialize a device. Hardware discovery combines
-`nvidia-ml-py` (`nvml.dll`) with passive Win32 DXGI (`dxgi.dll`
-`IDXGIFactory1` + `IDXGIAdapter3::QueryVideoMemoryInfo` in
-`utils/info_gatherer/windows_gpu.py`), distinguishing discrete PCIe VRAM
+a driver or runtime cannot initialize a device. Hardware discovery and live telemetry combine `nvidia-ml-py` (`nvml.dll`) with
+passive Win32 DXGI (`dxgi.dll` `IDXGIFactory1` +
+`IDXGIAdapter3::QueryVideoMemoryInfo`), WDDM / EMI Performance Counters
+(`pdh.dll` `\GPU Adapter Memory(*)\Dedicated Usage`,
+`\GPU Engine(*)\Utilization Percentage`, and `\Energy Meter(*)\Power` for
+unified-memory RAPL watts), and Intel Level Zero Sysman (`ze_loader.dll` for
+Intel GPU temperature and discrete card power) in
+`utils/info_gatherer/windows_gpu.py`, distinguishing discrete PCIe VRAM
 (nonzero WDDM `NON_LOCAL` budget) from unified host-RAM iGPUs (`NON_LOCAL`
 budget zero, admitted against live system RAM). Because Windows has neither
 `PR_SET_PDEATHSIG` nor `os.getppid()` reparenting, runner processes watch a
