@@ -33,11 +33,11 @@ from skulk.master.placement import (
 from skulk.shared.types.common import NodeId, SessionId
 from skulk.shared.types.restart_recovery import PlacementIntent
 from skulk.shared.types.state import State
-from skulk.shared.types.worker.instances import Instance
 from skulk.shared.types.steward_actions import (
     StewardActionProposal,
     StewardActionProposalId,
 )
+from skulk.shared.types.worker.instances import Instance
 from skulk.utils.pydantic_ext import FrozenModel
 from skulk.utils.runtime_files import sync_directory
 

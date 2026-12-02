@@ -10,7 +10,6 @@ by install ID, and places it again when those machines are back.
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from collections.abc import Set as AbstractSet
 from datetime import datetime
 from uuid import UUID
 
