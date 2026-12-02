@@ -38,6 +38,7 @@ _ADL_PMLOG_MAX_SENSORS = 256
 _ADL_OK = 0
 _ODN_GPU_TOTAL_TEMP = 1
 _OD6_POWER_TYPE_ASIC_TOTAL = 0
+_KMTQAITYPE_ADAPTERADDRESS = 6
 
 _PDH_FMT_DOUBLE = 0x00000200
 _PDH_FMT_LARGE = 0x00000400
@@ -247,6 +248,75 @@ class _AdlPmLogDataOutput(ctypes.Structure):
 
 
 _AdlMallocCallback = ctypes.WINFUNCTYPE(ctypes.c_void_p, ctypes.c_int)
+
+
+class _D3dkmtOpenAdapterFromLuid(ctypes.Structure):
+    _fields_ = (
+        ("AdapterLuid", _Luid),
+        ("hAdapter", wt.UINT),
+    )
+
+
+class _D3dkmtCloseAdapter(ctypes.Structure):
+    _fields_ = (("hAdapter", wt.UINT),)
+
+
+class _D3dkmtAdapterAddress(ctypes.Structure):
+    _fields_ = (
+        ("BusNumber", wt.UINT),
+        ("DeviceNumber", wt.UINT),
+        ("FunctionNumber", wt.UINT),
+    )
+
+
+class _D3dkmtQueryAdapterInfo(ctypes.Structure):
+    _fields_ = (
+        ("hAdapter", wt.UINT),
+        ("Type", ctypes.c_uint),
+        ("pPrivateDriverData", ctypes.c_void_p),
+        ("PrivateDriverDataSize", wt.UINT),
+    )
+
+
+def _query_d3dkmt_adapter_bdf(luid: _Luid) -> tuple[int, int, int] | None:
+    """Resolve a DXGI ``AdapterLuid`` to its physical PCI ``(bus, device, function)``."""
+    try:
+        system_root = os.environ.get("SYSTEMROOT") or r"C:\Windows"
+        gdi32 = ctypes.WinDLL(os.path.join(system_root, "System32", "gdi32.dll"))
+        open_fn = gdi32.D3DKMTOpenAdapterFromLuid
+        open_fn.argtypes = (ctypes.POINTER(_D3dkmtOpenAdapterFromLuid),)
+        open_fn.restype = ctypes.c_long
+        query_fn = gdi32.D3DKMTQueryAdapterInfo
+        query_fn.argtypes = (ctypes.POINTER(_D3dkmtQueryAdapterInfo),)
+        query_fn.restype = ctypes.c_long
+        close_fn = gdi32.D3DKMTCloseAdapter
+        close_fn.argtypes = (ctypes.POINTER(_D3dkmtCloseAdapter),)
+        close_fn.restype = ctypes.c_long
+
+        opened = _D3dkmtOpenAdapterFromLuid(AdapterLuid=luid, hAdapter=0)
+        if int(open_fn(ctypes.byref(opened))) != 0 or not opened.hAdapter:
+            return None
+        try:
+            address = _D3dkmtAdapterAddress()
+            query = _D3dkmtQueryAdapterInfo(
+                hAdapter=opened.hAdapter,
+                Type=_KMTQAITYPE_ADAPTERADDRESS,
+                pPrivateDriverData=ctypes.cast(ctypes.byref(address), ctypes.c_void_p),
+                PrivateDriverDataSize=ctypes.sizeof(address),
+            )
+            if int(query_fn(ctypes.byref(query))) != 0:
+                return None
+            return (
+                int(address.BusNumber),
+                int(address.DeviceNumber),
+                int(address.FunctionNumber),
+            )
+        finally:
+            close_req = _D3dkmtCloseAdapter(hAdapter=opened.hAdapter)
+            with contextlib.suppress(Exception):
+                close_fn(ctypes.byref(close_req))
+    except Exception:  # noqa: BLE001 - optional physical-bus resolver
+        return None
 
 
 def _bind_pdh(pdh: Any) -> None:  # pyright: ignore[reportExplicitAny]
@@ -895,7 +965,9 @@ class _AmdAdlReader:
         self._adl: Any = None  # pyright: ignore[reportExplicitAny]
         self._context = ctypes.c_void_p()
         self._malloc_cb: Any = None  # pyright: ignore[reportExplicitAny]
-        self._physical_adapters: tuple[tuple[int, int | None], ...] = ()
+        self._physical_adapters: tuple[
+            tuple[int, tuple[int, int, int], int | None], ...
+        ] = ()
         self._query_pmlog: Any = None  # pyright: ignore[reportExplicitAny]
         self._odn_temp: Any = None  # pyright: ignore[reportExplicitAny]
         self._od6_temp: Any = None  # pyright: ignore[reportExplicitAny]
@@ -1159,23 +1231,23 @@ class _AmdAdlReader:
         return temp_c, power_w
 
     def read_for_dxgi_devices(
-        self, specs: list[tuple[int, bool]]
+        self, specs: list[tuple[int, tuple[int, int, int] | None, bool]]
     ) -> tuple[tuple[float | None, float | None], ...]:
-        """Return ``(temperature_celsius, power_watts)`` per ``(device_id, is_unified)``."""
+        """Return ``(temperature_celsius, power_watts)`` per ``(device_id, pci_bdf, is_unified)``."""
         from skulk.utils.info_gatherer.windows_gpu import match_amd_adl_adapter_indices
 
         self.ensure_initialized()
         if not specs or self._adl is None or not self._physical_adapters:
             return tuple((None, None) for _ in specs)
         matched_indices = match_amd_adl_adapter_indices(
-            [dev_id for dev_id, _is_unified in specs],
+            [(dev_id, bdf) for dev_id, bdf, _is_unified in specs],
             self._physical_adapters,
         )
         return tuple(
             self._read_adapter_index(adl_idx, is_unified=is_unified)
             if adl_idx is not None
             else (None, None)
-            for adl_idx, (_dev_id, is_unified) in zip(
+            for adl_idx, (_dev_id, _bdf, is_unified) in zip(
                 matched_indices, specs, strict=True
             )
         )
@@ -1246,6 +1318,7 @@ def _enumerate_dxgi_adapters_with_metrics(
         return (), None
 
     readings: list[DxgiAdapterReading] = []
+    amd_bdf_by_reading_index: dict[int, tuple[int, int, int] | None] = {}
     intel_unified_pkg_watts: float | None = None
     try:
         factory_vtbl = ctypes.cast(
@@ -1383,6 +1456,15 @@ def _enumerate_dxgi_adapters_with_metrics(
                 elif not is_software and is_unified:
                     power_w = igpu_power_watts
 
+                if (
+                    amd_adl is not None
+                    and not is_software
+                    and vendor_id == _AMD_PCI_VENDOR_ID
+                ):
+                    amd_bdf_by_reading_index[len(readings)] = _query_d3dkmt_adapter_bdf(
+                        desc.AdapterLuid
+                    )
+
                 readings.append(
                     DxgiAdapterReading(
                         description=str(desc.Description),
@@ -1423,6 +1505,7 @@ def _enumerate_dxgi_adapters_with_metrics(
             specs = [
                 (
                     readings[idx].device_id,
+                    amd_bdf_by_reading_index.get(idx),
                     is_unified_dxgi_adapter(readings[idx]),
                 )
                 for idx in amd_indices

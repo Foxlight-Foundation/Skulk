@@ -439,16 +439,34 @@ def test_amd_adl_adapter_deduplication_and_dxgi_device_matching() -> None:
             (4, 12, 0, 0, False, False, 0x73BF),
         ]
     )
-    assert deduped == ((1, 0x744C), (2, 0x744C), (3, 0x15BF))
-
-    # APU + dual identical RX 7900 XTX cards claim distinct ADL indices in order,
-    # while an unmatched device ID never steals another GPU's known PCI ID.
-    assert match_amd_adl_adapter_indices([0x15BF, 0x744C, 0x744C, 0x9999], deduped) == (
-        3,
-        1,
-        2,
-        None,
+    assert deduped == (
+        (1, (3, 0, 0), 0x744C),
+        (2, (9, 0, 0), 0x744C),
+        (3, (101, 0, 0), 0x15BF),
     )
+
+    # Even when DXGI lists bus 9 (desktop-primary) before bus 3 on dual identical
+    # RX 7900 XTX cards, physical PCI BDF routes each card to its exact ADL index.
+    assert match_amd_adl_adapter_indices(
+        [
+            (0x15BF, (101, 0, 0)),
+            (0x744C, (9, 0, 0)),
+            (0x744C, (3, 0, 0)),
+            (0x744C, (42, 0, 0)),
+        ],
+        deduped,
+    ) == (3, 2, 1, None)
+
+    # Without PCI BDF, unique device IDs still match, whereas ambiguous duplicate
+    # identical cards stay None rather than cross-wiring two cards' metrics.
+    assert match_amd_adl_adapter_indices(
+        [(0x15BF, None), (0x744C, None), (0x744C, None)],
+        deduped,
+    ) == (3, None, None)
+    assert match_amd_adl_adapter_indices(
+        [(0x15BF, None), (0x744C, None)],
+        ((1, (3, 0, 0), 0x744C), (3, (101, 0, 0), 0x15BF)),
+    ) == (3, 1)
 
 
 def test_amd_pmlog_and_overdrive_sensor_normalization() -> None:
@@ -504,10 +522,18 @@ def test_windows_amd_adl_reader_graceful_fallback_and_mock_abi(
 
     from skulk.utils.info_gatherer import _dxgi_windows
 
-    # 1. Missing atiadlxx.dll fails closed without raising.
-    missing_reader = _dxgi_windows._AmdAdlReader()
-    assert missing_reader.read_for_dxgi_devices([(0x744C, False)]) == ((None, None),)
-    missing_reader.close()
+    # 1. Force WinDLL to raise OSError so missing atiadlxx.dll is deterministic
+    # even on a Windows machine with a real supported Radeon card installed.
+    def _raise_missing_dll(_path: str) -> object:
+        raise OSError("atiadlxx.dll unavailable")
+
+    with monkeypatch.context() as missing_ctx:
+        missing_ctx.setattr(ctypes, "WinDLL", _raise_missing_dll)
+        missing_reader = _dxgi_windows._AmdAdlReader()
+        assert missing_reader.read_for_dxgi_devices([(0x744C, (3, 0, 0), False)]) == (
+            (None, None),
+        )
+        missing_reader.close()
 
     # 2. Exercise full 64-bit ctypes struct packing and callback ABI against a fake DLL.
     destroyed: list[int] = []
@@ -605,10 +631,12 @@ def test_windows_amd_adl_reader_graceful_fallback_and_mock_abi(
 
     monkeypatch.setattr(ctypes, "WinDLL", lambda _path: _FakeAdlDll())
     reader = _dxgi_windows._AmdAdlReader()
-    readings = reader.read_for_dxgi_devices([(0x744C, False), (0x67DF, False)])
-    assert readings[0] == (61.0, 295.0)
-    assert readings[1][0] == pytest.approx(52.25)
-    assert readings[1][1] == pytest.approx(135.25)
+    readings = reader.read_for_dxgi_devices(
+        [(0x67DF, (9, 0, 0), False), (0x744C, (3, 0, 0), False)]
+    )
+    assert readings[0][0] == pytest.approx(52.25)
+    assert readings[0][1] == pytest.approx(135.25)
+    assert readings[1] == (61.0, 295.0)
     reader.close()
     assert destroyed == [0xAD10_0001]
 

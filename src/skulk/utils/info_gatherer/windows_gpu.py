@@ -194,7 +194,7 @@ def parse_amd_adl_pci_device_id(*identifiers: str) -> int | None:
 
 def deduplicate_amd_adl_adapters(
     entries: Sequence[tuple[int, int, int, int, bool, bool, int | None]],
-) -> tuple[tuple[int, int | None], ...]:
+) -> tuple[tuple[int, tuple[int, int, int], int | None], ...]:
     """Collapse multi-head ADL logical adapters into unique physical AMD GPUs.
 
     ADL enumerates one logical ``AdapterInfo`` entry per display head sharing the
@@ -226,34 +226,78 @@ def deduplicate_amd_adl_adapters(
             chosen_present = prev_present or is_present
             chosen_dev = prev_dev if prev_dev is not None else pci_device_id
             by_bdf[bdf] = (chosen_idx, chosen_present, chosen_dev)
-    return tuple((idx, dev_id) for idx, _present, dev_id in by_bdf.values())
+    return tuple(
+        (idx, bdf, dev_id) for bdf, (idx, _present, dev_id) in by_bdf.items()
+    )
 
 
 def match_amd_adl_adapter_indices(
-    dxgi_device_ids: Sequence[int],
-    adl_adapters: Sequence[tuple[int, int | None]],
+    dxgi_adapters: Sequence[tuple[int, tuple[int, int, int] | None]],
+    adl_adapters: Sequence[tuple[int, tuple[int, int, int], int | None]],
 ) -> tuple[int | None, ...]:
-    """Match enumerated DXGI AMD device IDs 1-to-1 against physical ADL adapters."""
+    """Match DXGI AMD ``(device_id, pci_bdf)`` entries 1-to-1 against ADL adapters.
+
+    Matches by exact physical PCI ``(bus, device, function)`` whenever available
+    (from ``D3DKMTOpenAdapterFromLuid`` + ``KMTQAITYPE_ADAPTERADDRESS``), so
+    multiple identical Radeon cards never swap metrics when DXGI's desktop-primary
+    ordering differs from PCI bus order. When PCI BDF is unavailable (``None``),
+    falls back to ``device_id`` only when unambiguous (single unclaimed DXGI and
+    single unclaimed ADL entry for that ``device_id``), leaving ambiguous
+    multi-identical-GPU matches ``None``.
+    """
     claimed: set[int] = set()
-    matched: list[int | None] = []
-    for dxgi_dev in dxgi_device_ids:
-        chosen: int | None = None
-        for pos, (adl_index, adl_dev) in enumerate(adl_adapters):
-            if pos in claimed:
+    matched: list[int | None] = [None] * len(dxgi_adapters)
+
+    # Pass 1: exact physical PCI (bus, device, function) match.
+    for dxgi_pos, (dxgi_dev, dxgi_bdf) in enumerate(dxgi_adapters):
+        if dxgi_bdf is None:
+            continue
+        for adl_pos, (adl_index, adl_bdf, adl_dev) in enumerate(adl_adapters):
+            if adl_pos in claimed:
                 continue
-            if adl_dev is not None and adl_dev == dxgi_dev:
-                claimed.add(pos)
-                chosen = adl_index
+            if adl_bdf == dxgi_bdf and (adl_dev is None or adl_dev == dxgi_dev):
+                claimed.add(adl_pos)
+                matched[dxgi_pos] = adl_index
                 break
-        if chosen is None:
-            for pos, (adl_index, adl_dev) in enumerate(adl_adapters):
-                if pos in claimed:
-                    continue
-                if adl_dev is None:
-                    claimed.add(pos)
-                    chosen = adl_index
-                    break
-        matched.append(chosen)
+
+    # Pass 2: unambiguous fallback only for DXGI entries lacking PCI BDF.
+    unclaimed_dxgi_without_bdf = [
+        pos
+        for pos, (_dev, bdf) in enumerate(dxgi_adapters)
+        if bdf is None and matched[pos] is None
+    ]
+    for dxgi_pos in unclaimed_dxgi_without_bdf:
+        dxgi_dev, _ = dxgi_adapters[dxgi_pos]
+        same_dev_dxgi = sum(
+            1
+            for other_pos in unclaimed_dxgi_without_bdf
+            if matched[other_pos] is None and dxgi_adapters[other_pos][0] == dxgi_dev
+        )
+        if same_dev_dxgi != 1:
+            continue
+        candidate_adl_positions = [
+            adl_pos
+            for adl_pos, (_adl_idx, _adl_bdf, adl_dev) in enumerate(adl_adapters)
+            if adl_pos not in claimed and adl_dev == dxgi_dev
+        ]
+        if len(candidate_adl_positions) == 1:
+            chosen_pos = candidate_adl_positions[0]
+            claimed.add(chosen_pos)
+            matched[dxgi_pos] = adl_adapters[chosen_pos][0]
+
+    remaining_dxgi = [
+        pos for pos in unclaimed_dxgi_without_bdf if matched[pos] is None
+    ]
+    remaining_untyped_adl = [
+        adl_pos
+        for adl_pos, (_adl_idx, _adl_bdf, adl_dev) in enumerate(adl_adapters)
+        if adl_pos not in claimed and adl_dev is None
+    ]
+    if len(remaining_dxgi) == 1 and len(remaining_untyped_adl) == 1:
+        chosen_pos = remaining_untyped_adl[0]
+        claimed.add(chosen_pos)
+        matched[remaining_dxgi[0]] = adl_adapters[chosen_pos][0]
+
     return tuple(matched)
 
 
