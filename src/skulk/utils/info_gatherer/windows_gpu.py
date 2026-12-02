@@ -29,7 +29,7 @@ import math
 import os
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, final
 
@@ -101,6 +101,28 @@ ZES_POWER_DOMAIN_PACKAGE: Final = 2
 ZES_TEMP_SENSORS_GPU: Final = 1
 """Level Zero Sysman ``zes_temp_sensors_t::ZES_TEMP_SENSORS_GPU``."""
 
+ADL_PMLOG_TEMPERATURE_EDGE: Final = 8
+"""AMD ADL Overdrive8 ``ADL_PMLOG_TEMPERATURE_EDGE`` sensor index (°C)."""
+
+ADL_PMLOG_ASIC_POWER: Final = 23
+"""AMD ADL Overdrive8 ``ADL_PMLOG_ASIC_POWER`` sensor index (W)."""
+
+ADL_PMLOG_TEMPERATURE_GFX: Final = 28
+"""AMD ADL Overdrive8 ``ADL_PMLOG_TEMPERATURE_GFX`` sensor index (°C)."""
+
+ADL_PMLOG_TEMPERATURE_SOC: Final = 29
+"""AMD ADL Overdrive8 ``ADL_PMLOG_TEMPERATURE_SOC`` sensor index (°C)."""
+
+ADL_PMLOG_GFX_POWER: Final = 30
+"""AMD ADL Overdrive8 ``ADL_PMLOG_GFX_POWER`` sensor index (W)."""
+
+ADL_PMLOG_BOARD_POWER: Final = 73
+"""AMD ADL Overdrive8 ``ADL_PMLOG_BOARD_POWER`` sensor index (W)."""
+
+_AMD_PNP_DEV_PATTERN: Final = re.compile(
+    r"VEN_1002&DEV_([0-9A-Fa-f]{4})", re.IGNORECASE
+)
+
 
 def is_valid_pdh_counter_status(status: int) -> bool:
     """Return whether a Win32 PDH ``FmtValue.CStatus`` code carries valid data.
@@ -157,6 +179,148 @@ def select_sysman_power_domain_handles(
         elif package_handle is None and domain == ZES_POWER_DOMAIN_PACKAGE:
             package_handle = handle
     return card_handle, package_handle
+
+
+def parse_amd_adl_pci_device_id(*identifiers: str) -> int | None:
+    """Extract the 16-bit PCI device ID from AMD ADL PnP or UDID strings."""
+    for raw in identifiers:
+        if not raw:
+            continue
+        match = _AMD_PNP_DEV_PATTERN.search(raw)
+        if match is not None:
+            return int(match.group(1), 16)
+    return None
+
+
+def deduplicate_amd_adl_adapters(
+    entries: Sequence[tuple[int, int, int, int, bool, bool, int | None]],
+) -> tuple[tuple[int, int | None], ...]:
+    """Collapse multi-head ADL logical adapters into unique physical AMD GPUs.
+
+    ADL enumerates one logical ``AdapterInfo`` entry per display head sharing the
+    same PCI ``(bus, device, function)``. Existing adapters are grouped by PCI
+    location in enumeration order, preferring an active ``is_present`` head while
+    retaining headless compute GPUs (``is_exist=True, is_present=False``).
+    """
+    by_bdf: dict[tuple[int, int, int], tuple[int, bool, int | None]] = {}
+    for (
+        adapter_index,
+        bus_number,
+        device_number,
+        function_number,
+        is_exist,
+        is_present,
+        pci_device_id,
+    ) in entries:
+        if not is_exist or adapter_index < 0 or bus_number < 0:
+            continue
+        bdf = (bus_number, device_number, function_number)
+        existing = by_bdf.get(bdf)
+        if existing is None:
+            by_bdf[bdf] = (adapter_index, is_present, pci_device_id)
+        else:
+            prev_idx, prev_present, prev_dev = existing
+            chosen_idx = (
+                adapter_index if (is_present and not prev_present) else prev_idx
+            )
+            chosen_present = prev_present or is_present
+            chosen_dev = prev_dev if prev_dev is not None else pci_device_id
+            by_bdf[bdf] = (chosen_idx, chosen_present, chosen_dev)
+    return tuple((idx, dev_id) for idx, _present, dev_id in by_bdf.values())
+
+
+def match_amd_adl_adapter_indices(
+    dxgi_device_ids: Sequence[int],
+    adl_adapters: Sequence[tuple[int, int | None]],
+) -> tuple[int | None, ...]:
+    """Match enumerated DXGI AMD device IDs 1-to-1 against physical ADL adapters."""
+    claimed: set[int] = set()
+    matched: list[int | None] = []
+    for dxgi_dev in dxgi_device_ids:
+        chosen: int | None = None
+        for pos, (adl_index, adl_dev) in enumerate(adl_adapters):
+            if pos in claimed:
+                continue
+            if adl_dev is not None and adl_dev == dxgi_dev:
+                claimed.add(pos)
+                chosen = adl_index
+                break
+        if chosen is None:
+            for pos, (adl_index, adl_dev) in enumerate(adl_adapters):
+                if pos in claimed:
+                    continue
+                if adl_dev is None:
+                    claimed.add(pos)
+                    chosen = adl_index
+                    break
+        matched.append(chosen)
+    return tuple(matched)
+
+
+def extract_amd_pmlog_metrics(
+    sensors: Mapping[int, tuple[bool, int]],
+    *,
+    is_unified: bool,
+) -> tuple[float | None, float | None]:
+    """Extract ``(temperature_celsius, power_watts)`` from ADL Overdrive8 PMLog sensors.
+
+    Discrete Radeon GPUs prefer ``ADL_PMLOG_BOARD_POWER`` (total card power) with
+    fallback to ``ADL_PMLOG_ASIC_POWER``; unified Ryzen APUs read only graphics
+    rails (``ADL_PMLOG_GFX_POWER`` or ``ADL_PMLOG_ASIC_POWER``) and also allow
+    ``ADL_PMLOG_TEMPERATURE_SOC`` when edge/GFX sensors are absent.
+    """
+    temp_candidates = (
+        (
+            ADL_PMLOG_TEMPERATURE_EDGE,
+            ADL_PMLOG_TEMPERATURE_GFX,
+            ADL_PMLOG_TEMPERATURE_SOC,
+        )
+        if is_unified
+        else (ADL_PMLOG_TEMPERATURE_EDGE, ADL_PMLOG_TEMPERATURE_GFX)
+    )
+    power_candidates = (
+        (ADL_PMLOG_GFX_POWER, ADL_PMLOG_ASIC_POWER)
+        if is_unified
+        else (ADL_PMLOG_BOARD_POWER, ADL_PMLOG_ASIC_POWER)
+    )
+
+    temp_c: float | None = None
+    for sensor_id in temp_candidates:
+        entry = sensors.get(sensor_id)
+        if entry is None:
+            continue
+        supported, raw_value = entry
+        if supported and 0 < raw_value < 150:
+            temp_c = float(raw_value)
+            break
+
+    power_w: float | None = None
+    for sensor_id in power_candidates:
+        entry = sensors.get(sensor_id)
+        if entry is None:
+            continue
+        supported, raw_value = entry
+        if supported and 0 < raw_value <= 2000:
+            power_w = float(raw_value)
+            break
+
+    return temp_c, power_w
+
+
+def normalize_amd_overdrive_millidegrees(raw_millidegrees: int) -> float | None:
+    """Convert OverdriveN / Overdrive6 millidegrees Celsius into validated °C."""
+    celsius = raw_millidegrees / 1000.0
+    if math.isfinite(celsius) and 0.0 < celsius < 150.0:
+        return celsius
+    return None
+
+
+def normalize_amd_overdrive6_q8_watts(raw_q8_watts: int) -> float | None:
+    """Convert Overdrive6 8-fractional-bit fixed-point power into validated Watts."""
+    watts = raw_q8_watts / 256.0
+    if math.isfinite(watts) and 0.0 < watts <= 2000.0:
+        return watts
+    return None
 
 
 _PDH_GPU_ENGINE_INSTANCE_PATTERN: Final = re.compile(

@@ -16,6 +16,12 @@ from skulk.utils.info_gatherer.system_info import (
     host_architecture,
 )
 from skulk.utils.info_gatherer.windows_gpu import (
+    ADL_PMLOG_ASIC_POWER,
+    ADL_PMLOG_BOARD_POWER,
+    ADL_PMLOG_GFX_POWER,
+    ADL_PMLOG_TEMPERATURE_EDGE,
+    ADL_PMLOG_TEMPERATURE_GFX,
+    ADL_PMLOG_TEMPERATURE_SOC,
     DXGI_ADAPTER_FLAG_SOFTWARE,
     MICROSOFT_PCI_VENDOR_ID,
     PDH_CSTATUS_NEW_DATA,
@@ -28,13 +34,19 @@ from skulk.utils.info_gatherer.windows_gpu import (
     WindowsSystemRegistry,
     aggregate_pdh_energy_meter_watts,
     aggregate_pdh_gpu_engine_utilization,
+    deduplicate_amd_adl_adapters,
     dxgi_accelerator_metrics,
     dxgi_gpu_facts,
+    extract_amd_pmlog_metrics,
     format_windows_os_build,
     format_windows_os_version,
     is_software_dxgi_adapter,
     is_unified_dxgi_adapter,
     is_valid_pdh_counter_status,
+    match_amd_adl_adapter_indices,
+    normalize_amd_overdrive6_q8_watts,
+    normalize_amd_overdrive_millidegrees,
+    parse_amd_adl_pci_device_id,
     read_dxgi_adapters,
     read_dxgi_system_profile,
     read_windows_system_registry,
@@ -399,6 +411,206 @@ def test_pdh_status_and_sysman_power_domain_selection() -> None:
         ]
     ) == (20, 50)
     assert select_sysman_gpu_temp_sensor_handles([(30, 2), (40, 8)]) == ()
+
+
+def test_amd_adl_adapter_deduplication_and_dxgi_device_matching() -> None:
+    assert (
+        parse_amd_adl_pci_device_id(
+            r"PCI\VEN_1002&DEV_744C&SUBSYS_0E3A1002&REV_C8\6&1A2B3C4D&0&00000008"
+        )
+        == 0x744C
+    )
+    assert (
+        parse_amd_adl_pci_device_id(
+            "", "PCI_VEN_1002&DEV_15bf&SUBSYS_01231002&REV_C1_4&1111"
+        )
+        == 0x15BF
+    )
+    assert parse_amd_adl_pci_device_id(r"PCI\VEN_8086&DEV_46D4") is None
+
+    # Multi-head dGPU on bus 3 (inactive head 0 + active head 1), headless
+    # compute dGPU on bus 9, Ryzen APU on bus 101, and a ghost non-existent entry.
+    deduped = deduplicate_amd_adl_adapters(
+        [
+            (0, 3, 0, 0, True, False, 0x744C),
+            (1, 3, 0, 0, True, True, 0x744C),
+            (2, 9, 0, 0, True, False, 0x744C),
+            (3, 101, 0, 0, True, True, 0x15BF),
+            (4, 12, 0, 0, False, False, 0x73BF),
+        ]
+    )
+    assert deduped == ((1, 0x744C), (2, 0x744C), (3, 0x15BF))
+
+    # APU + dual identical RX 7900 XTX cards claim distinct ADL indices in order,
+    # while an unmatched device ID never steals another GPU's known PCI ID.
+    assert match_amd_adl_adapter_indices([0x15BF, 0x744C, 0x744C, 0x9999], deduped) == (
+        3,
+        1,
+        2,
+        None,
+    )
+
+
+def test_amd_pmlog_and_overdrive_sensor_normalization() -> None:
+    # Discrete Radeon prefers BOARD_POWER (73) over ASIC_POWER (23), and EDGE (8)
+    # over GFX (28), ignoring non-die sensors such as VRM/Hotspot.
+    discrete_sensors = {
+        ADL_PMLOG_TEMPERATURE_EDGE: (True, 63),
+        ADL_PMLOG_TEMPERATURE_GFX: (True, 65),
+        27: (True, 88),  # HOTSPOT ignored
+        ADL_PMLOG_ASIC_POWER: (True, 265),
+        ADL_PMLOG_BOARD_POWER: (True, 312),
+    }
+    assert extract_amd_pmlog_metrics(discrete_sensors, is_unified=False) == (
+        63.0,
+        312.0,
+    )
+
+    # Discrete fallback when BOARD_POWER is unsupported uses ASIC_POWER.
+    asic_only = {
+        ADL_PMLOG_TEMPERATURE_EDGE: (False, 0),
+        ADL_PMLOG_TEMPERATURE_GFX: (True, 58),
+        ADL_PMLOG_ASIC_POWER: (True, 185),
+        ADL_PMLOG_BOARD_POWER: (False, 0),
+    }
+    assert extract_amd_pmlog_metrics(asic_only, is_unified=False) == (58.0, 185.0)
+
+    # Unified Ryzen APU reads GFX_POWER (30) and SOC temperature fallback (29),
+    # never mistaking BOARD_POWER for iGPU draw.
+    apu_sensors = {
+        ADL_PMLOG_TEMPERATURE_SOC: (True, 49),
+        ADL_PMLOG_GFX_POWER: (True, 14),
+        ADL_PMLOG_BOARD_POWER: (True, 54),
+    }
+    assert extract_amd_pmlog_metrics(apu_sensors, is_unified=True) == (49.0, 14.0)
+
+    # OverdriveN millidegrees and Overdrive6 8-fractional-bit Watts fallbacks.
+    assert normalize_amd_overdrive_millidegrees(54_500) == pytest.approx(54.5)
+    assert normalize_amd_overdrive_millidegrees(0) is None
+    assert normalize_amd_overdrive_millidegrees(195_000) is None
+
+    assert normalize_amd_overdrive6_q8_watts(140 * 256 + 128) == pytest.approx(140.5)
+    assert normalize_amd_overdrive6_q8_watts(0) is None
+    assert normalize_amd_overdrive6_q8_watts(3000 * 256) is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Win32 ctypes ADL structure check")
+def test_windows_amd_adl_reader_graceful_fallback_and_mock_abi(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if sys.platform != "win32":
+        return
+    import ctypes
+
+    from skulk.utils.info_gatherer import _dxgi_windows
+
+    # 1. Missing atiadlxx.dll fails closed without raising.
+    missing_reader = _dxgi_windows._AmdAdlReader()
+    assert missing_reader.read_for_dxgi_devices([(0x744C, False)]) == ((None, None),)
+    missing_reader.close()
+
+    # 2. Exercise full 64-bit ctypes struct packing and callback ABI against a fake DLL.
+    destroyed: list[int] = []
+
+    class _FakeFn:
+        def __init__(self, impl: object) -> None:
+            self._impl = impl
+            self.argtypes: object = None
+            self.restype: object = None
+
+        def __call__(self, *args: object) -> int:
+            return self._impl(*args)  # type: ignore[operator]
+
+    def _create_ctx(malloc_cb: object, enum_connected: int, ctx_ptr: object) -> int:
+        assert enum_connected == 1
+        # Verify the registered stdcall malloc callback allocates real CRT heap memory.
+        allocated = malloc_cb(64)  # type: ignore[operator]
+        assert isinstance(allocated, int) and allocated != 0
+        ctypes.cdll.ucrtbase.free(ctypes.c_void_p(allocated))
+        ctx_obj = ctypes.cast(ctx_ptr, ctypes.POINTER(ctypes.c_void_p))  # type: ignore[arg-type]
+        ctx_obj[0] = 0xAD10_0001
+        return 0
+
+    def _destroy_ctx(ctx: ctypes.c_void_p) -> int:
+        val = ctx.value if isinstance(ctx, ctypes.c_void_p) else int(ctx)  # type: ignore[arg-type]
+        if val:
+            destroyed.append(int(val))
+        return 0
+
+    def _num_adapters(_ctx: object, count_ptr: object) -> int:
+        c_ptr = ctypes.cast(count_ptr, ctypes.POINTER(ctypes.c_int))  # type: ignore[arg-type]
+        c_ptr[0] = 2
+        return 0
+
+    def _adapter_info(_ctx: object, info_ptr: object, byte_size: int) -> int:
+        arr = ctypes.cast(info_ptr, ctypes.POINTER(_dxgi_windows._AdlAdapterInfo))  # type: ignore[arg-type]
+        assert byte_size == 2 * ctypes.sizeof(_dxgi_windows._AdlAdapterInfo)
+        arr[0].iAdapterIndex = 0
+        arr[0].iBusNumber = 3
+        arr[0].iDeviceNumber = 0
+        arr[0].iFunctionNumber = 0
+        arr[0].iVendorID = 0x1002
+        arr[0].iExist = 1
+        arr[0].iPresent = 1
+        arr[0].strPNPString = br"PCI\VEN_1002&DEV_744C&SUBSYS_0E3A1002"
+
+        arr[1].iAdapterIndex = 1
+        arr[1].iBusNumber = 9
+        arr[1].iDeviceNumber = 0
+        arr[1].iFunctionNumber = 0
+        arr[1].iVendorID = 1002  # legacy decimal vendor encoding
+        arr[1].iExist = 1
+        arr[1].iPresent = 0
+        arr[1].strPNPString = br"PCI\VEN_1002&DEV_67DF&SUBSYS_0B361002"
+        return 0
+
+    def _query_pmlog(_ctx: object, adapter_index: int, out_ptr: object) -> int:
+        if adapter_index != 0:
+            return -1
+        out = ctypes.cast(out_ptr, ctypes.POINTER(_dxgi_windows._AdlPmLogDataOutput))[0]  # type: ignore[arg-type]
+        out.sensors[ADL_PMLOG_TEMPERATURE_EDGE].supported = 1
+        out.sensors[ADL_PMLOG_TEMPERATURE_EDGE].value = 61
+        out.sensors[ADL_PMLOG_BOARD_POWER].supported = 1
+        out.sensors[ADL_PMLOG_BOARD_POWER].value = 295
+        return 0
+
+    def _odn_temp(
+        _ctx: object, adapter_index: int, temp_type: int, temp_ptr: object
+    ) -> int:
+        assert temp_type == 1
+        if adapter_index != 1:
+            return -1
+        t_ptr = ctypes.cast(temp_ptr, ctypes.POINTER(ctypes.c_int))  # type: ignore[arg-type]
+        t_ptr[0] = 52_250
+        return 0
+
+    def _od6_power(
+        _ctx: object, adapter_index: int, power_type: int, power_ptr: object
+    ) -> int:
+        assert power_type == 0
+        if adapter_index != 1:
+            return -1
+        p_ptr = ctypes.cast(power_ptr, ctypes.POINTER(ctypes.c_int))  # type: ignore[arg-type]
+        p_ptr[0] = 135 * 256 + 64
+        return 0
+
+    class _FakeAdlDll:
+        ADL2_Main_Control_Create = _FakeFn(_create_ctx)
+        ADL2_Main_Control_Destroy = _FakeFn(_destroy_ctx)
+        ADL2_Adapter_NumberOfAdapters_Get = _FakeFn(_num_adapters)
+        ADL2_Adapter_AdapterInfo_Get = _FakeFn(_adapter_info)
+        ADL2_New_QueryPMLogData_Get = _FakeFn(_query_pmlog)
+        ADL2_OverdriveN_Temperature_Get = _FakeFn(_odn_temp)
+        ADL2_Overdrive6_CurrentPower_Get = _FakeFn(_od6_power)
+
+    monkeypatch.setattr(ctypes, "WinDLL", lambda _path: _FakeAdlDll())
+    reader = _dxgi_windows._AmdAdlReader()
+    readings = reader.read_for_dxgi_devices([(0x744C, False), (0x67DF, False)])
+    assert readings[0] == (61.0, 295.0)
+    assert readings[1][0] == pytest.approx(52.25)
+    assert readings[1][1] == pytest.approx(135.25)
+    reader.close()
+    assert destroyed == [0xAD10_0001]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="live Win32 COM/Job check")

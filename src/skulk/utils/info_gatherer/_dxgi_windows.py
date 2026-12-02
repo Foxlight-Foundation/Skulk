@@ -12,7 +12,7 @@ import math
 import os
 import re
 import winreg
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, final
 
 from loguru import logger
@@ -27,9 +27,17 @@ if TYPE_CHECKING:
 _DXGI_ERROR_NOT_FOUND = -2005270526  # 0x887A0002 as signed 32-bit HRESULT
 _DXGI_MEMORY_SEGMENT_GROUP_LOCAL = 0
 _DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL = 1
+_AMD_PCI_VENDOR_ID = 0x1002
+_AMD_LEGACY_DECIMAL_VENDOR_ID = 1002
 _INTEL_PCI_VENDOR_ID = 0x8086
 _MICROSOFT_PCI_VENDOR_ID = 0x1414
 _DXGI_ADAPTER_FLAG_SOFTWARE = 0x2
+
+_ADL_MAX_PATH = 256
+_ADL_PMLOG_MAX_SENSORS = 256
+_ADL_OK = 0
+_ODN_GPU_TOTAL_TEMP = 1
+_OD6_POWER_TYPE_ASIC_TOTAL = 0
 
 _PDH_FMT_DOUBLE = 0x00000200
 _PDH_FMT_LARGE = 0x00000400
@@ -202,6 +210,43 @@ class _ZesPowerEnergyCounter(ctypes.Structure):
         ("energy", ctypes.c_uint64),
         ("timestamp", ctypes.c_uint64),
     )
+
+
+class _AdlAdapterInfo(ctypes.Structure):
+    _fields_ = (
+        ("iSize", ctypes.c_int),
+        ("iAdapterIndex", ctypes.c_int),
+        ("strUDID", ctypes.c_char * _ADL_MAX_PATH),
+        ("iBusNumber", ctypes.c_int),
+        ("iDeviceNumber", ctypes.c_int),
+        ("iFunctionNumber", ctypes.c_int),
+        ("iVendorID", ctypes.c_int),
+        ("strAdapterName", ctypes.c_char * _ADL_MAX_PATH),
+        ("strDisplayName", ctypes.c_char * _ADL_MAX_PATH),
+        ("iPresent", ctypes.c_int),
+        ("iExist", ctypes.c_int),
+        ("strDriverPath", ctypes.c_char * _ADL_MAX_PATH),
+        ("strDriverPathExt", ctypes.c_char * _ADL_MAX_PATH),
+        ("strPNPString", ctypes.c_char * _ADL_MAX_PATH),
+        ("iOSDisplayIndex", ctypes.c_int),
+    )
+
+
+class _AdlSingleSensorData(ctypes.Structure):
+    _fields_ = (
+        ("supported", ctypes.c_int),
+        ("value", ctypes.c_int),
+    )
+
+
+class _AdlPmLogDataOutput(ctypes.Structure):
+    _fields_ = (
+        ("size", ctypes.c_int),
+        ("sensors", _AdlSingleSensorData * _ADL_PMLOG_MAX_SENSORS),
+    )
+
+
+_AdlMallocCallback = ctypes.WINFUNCTYPE(ctypes.c_void_p, ctypes.c_int)
 
 
 def _bind_pdh(pdh: Any) -> None:  # pyright: ignore[reportExplicitAny]
@@ -835,6 +880,316 @@ class _IntelSysmanReader:
         return max_temp, watts
 
 
+@final
+class _AmdAdlReader:
+    """Lazy passive AMD Display Library (``atiadlxx.dll``) sensor reader.
+
+    Queries Overdrive8 ``ADL2_New_QueryPMLogData_Get`` for GPU edge/GFX die
+    temperature and board/ASIC power on discrete Radeon cards (or GFX/ASIC power
+    on Ryzen APUs), falling back to OverdriveN / Overdrive6 temperature and
+    8-fractional-bit ASIC power on older GCN / Vega drivers.
+    """
+
+    def __init__(self) -> None:
+        self._initialized = False
+        self._adl: Any = None  # pyright: ignore[reportExplicitAny]
+        self._context = ctypes.c_void_p()
+        self._malloc_cb: Any = None  # pyright: ignore[reportExplicitAny]
+        self._physical_adapters: tuple[tuple[int, int | None], ...] = ()
+        self._query_pmlog: Any = None  # pyright: ignore[reportExplicitAny]
+        self._odn_temp: Any = None  # pyright: ignore[reportExplicitAny]
+        self._od6_temp: Any = None  # pyright: ignore[reportExplicitAny]
+        self._od6_power: Any = None  # pyright: ignore[reportExplicitAny]
+        self._destroy_ctx: Any = None  # pyright: ignore[reportExplicitAny]
+
+    def ensure_initialized(self) -> None:
+        if self._initialized:
+            return
+        self._initialized = True
+        from skulk.utils.info_gatherer.windows_gpu import (
+            deduplicate_amd_adl_adapters,
+            parse_amd_adl_pci_device_id,
+        )
+
+        try:
+            system_root = os.environ.get("SYSTEMROOT") or r"C:\Windows"
+            dll_path = os.path.join(system_root, "System32", "atiadlxx.dll")
+            adl = ctypes.WinDLL(dll_path)
+
+            crt_malloc = ctypes.cdll.ucrtbase.malloc
+            crt_malloc.argtypes = (ctypes.c_size_t,)
+            crt_malloc.restype = ctypes.c_void_p
+
+            def _alloc(size: int) -> int:
+                ptr = crt_malloc(max(int(size), 1))
+                return int(ptr) if ptr else 0
+
+            malloc_cb = _AdlMallocCallback(_alloc)
+
+            create_ctx = adl.ADL2_Main_Control_Create
+            create_ctx.argtypes = (
+                _AdlMallocCallback,
+                ctypes.c_int,
+                ctypes.POINTER(ctypes.c_void_p),
+            )
+            create_ctx.restype = ctypes.c_int
+
+            destroy_ctx = adl.ADL2_Main_Control_Destroy
+            destroy_ctx.argtypes = (ctypes.c_void_p,)
+            destroy_ctx.restype = ctypes.c_int
+
+            num_adapters_fn = adl.ADL2_Adapter_NumberOfAdapters_Get
+            num_adapters_fn.argtypes = (
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_int),
+            )
+            num_adapters_fn.restype = ctypes.c_int
+
+            adapter_info_fn = adl.ADL2_Adapter_AdapterInfo_Get
+            adapter_info_fn.argtypes = (
+                ctypes.c_void_p,
+                ctypes.POINTER(_AdlAdapterInfo),
+                ctypes.c_int,
+            )
+            adapter_info_fn.restype = ctypes.c_int
+
+            ctx = ctypes.c_void_p()
+            if int(create_ctx(malloc_cb, 1, ctypes.byref(ctx))) != _ADL_OK or not ctx.value:
+                return
+
+            try:
+                count = ctypes.c_int(0)
+                if (
+                    int(num_adapters_fn(ctx, ctypes.byref(count))) != _ADL_OK
+                    or count.value <= 0
+                ):
+                    destroy_ctx(ctx)
+                    return
+
+                capped_count = min(int(count.value), 64)
+                info_array = (_AdlAdapterInfo * capped_count)()
+                for idx in range(capped_count):
+                    info_array[idx].iSize = ctypes.sizeof(_AdlAdapterInfo)
+                if (
+                    int(
+                        adapter_info_fn(
+                            ctx,
+                            ctypes.cast(info_array, ctypes.POINTER(_AdlAdapterInfo)),
+                            ctypes.sizeof(info_array),
+                        )
+                    )
+                    != _ADL_OK
+                ):
+                    destroy_ctx(ctx)
+                    return
+
+                raw_entries: list[tuple[int, int, int, int, bool, bool, int | None]] = []
+                for idx in range(capped_count):
+                    item = info_array[idx]
+                    pnp = bytes(item.strPNPString).split(b"\x00", 1)[0].decode(
+                        "ascii", errors="ignore"
+                    )
+                    udid = bytes(item.strUDID).split(b"\x00", 1)[0].decode(
+                        "ascii", errors="ignore"
+                    )
+                    pci_dev = parse_amd_adl_pci_device_id(pnp, udid)
+                    vendor = int(item.iVendorID)
+                    if (
+                        vendor not in (_AMD_PCI_VENDOR_ID, _AMD_LEGACY_DECIMAL_VENDOR_ID)
+                        and pci_dev is None
+                    ):
+                        continue
+                    raw_entries.append(
+                        (
+                            int(item.iAdapterIndex),
+                            int(item.iBusNumber),
+                            int(item.iDeviceNumber),
+                            int(item.iFunctionNumber),
+                            bool(item.iExist),
+                            bool(item.iPresent),
+                            pci_dev,
+                        )
+                    )
+
+                physical = deduplicate_amd_adl_adapters(raw_entries)
+                if not physical:
+                    destroy_ctx(ctx)
+                    return
+
+                with contextlib.suppress(AttributeError):
+                    fn = adl.ADL2_New_QueryPMLogData_Get
+                    fn.argtypes = (
+                        ctypes.c_void_p,
+                        ctypes.c_int,
+                        ctypes.POINTER(_AdlPmLogDataOutput),
+                    )
+                    fn.restype = ctypes.c_int
+                    self._query_pmlog = fn
+
+                with contextlib.suppress(AttributeError):
+                    fn = adl.ADL2_OverdriveN_Temperature_Get
+                    fn.argtypes = (
+                        ctypes.c_void_p,
+                        ctypes.c_int,
+                        ctypes.c_int,
+                        ctypes.POINTER(ctypes.c_int),
+                    )
+                    fn.restype = ctypes.c_int
+                    self._odn_temp = fn
+
+                with contextlib.suppress(AttributeError):
+                    fn = adl.ADL2_Overdrive6_Temperature_Get
+                    fn.argtypes = (
+                        ctypes.c_void_p,
+                        ctypes.c_int,
+                        ctypes.POINTER(ctypes.c_int),
+                    )
+                    fn.restype = ctypes.c_int
+                    self._od6_temp = fn
+
+                with contextlib.suppress(AttributeError):
+                    fn = adl.ADL2_Overdrive6_CurrentPower_Get
+                    fn.argtypes = (
+                        ctypes.c_void_p,
+                        ctypes.c_int,
+                        ctypes.c_int,
+                        ctypes.POINTER(ctypes.c_int),
+                    )
+                    fn.restype = ctypes.c_int
+                    self._od6_power = fn
+
+                self._adl = adl
+                self._context = ctx
+                self._malloc_cb = malloc_cb
+                self._destroy_ctx = destroy_ctx
+                self._physical_adapters = physical
+            except Exception:
+                with contextlib.suppress(Exception):
+                    destroy_ctx(ctx)
+                raise
+        except Exception as error:  # noqa: BLE001 - optional vendor DLL probe
+            logger.debug(f"AMD Display Library (atiadlxx.dll) unavailable: {error}")
+            self._adl = None
+            self._context = ctypes.c_void_p()
+            self._physical_adapters = ()
+
+    def _read_adapter_index(
+        self, adapter_index: int, *, is_unified: bool
+    ) -> tuple[float | None, float | None]:
+        from skulk.utils.info_gatherer.windows_gpu import (
+            extract_amd_pmlog_metrics,
+            normalize_amd_overdrive6_q8_watts,
+            normalize_amd_overdrive_millidegrees,
+        )
+
+        if self._adl is None or not self._context.value:
+            return None, None
+
+        temp_c: float | None = None
+        power_w: float | None = None
+
+        if self._query_pmlog is not None:
+            pmlog = _AdlPmLogDataOutput(size=ctypes.sizeof(_AdlPmLogDataOutput))
+            with contextlib.suppress(Exception):
+                if (
+                    int(
+                        self._query_pmlog(
+                            self._context, adapter_index, ctypes.byref(pmlog)
+                        )
+                    )
+                    == _ADL_OK
+                ):
+                    sensor_map = {
+                        idx: (
+                            bool(pmlog.sensors[idx].supported),
+                            int(pmlog.sensors[idx].value),
+                        )
+                        for idx in range(_ADL_PMLOG_MAX_SENSORS)
+                        if pmlog.sensors[idx].supported
+                    }
+                    temp_c, power_w = extract_amd_pmlog_metrics(
+                        sensor_map, is_unified=is_unified
+                    )
+
+        if temp_c is None and self._odn_temp is not None:
+            raw_temp = ctypes.c_int(0)
+            with contextlib.suppress(Exception):
+                if (
+                    int(
+                        self._odn_temp(
+                            self._context,
+                            adapter_index,
+                            _ODN_GPU_TOTAL_TEMP,
+                            ctypes.byref(raw_temp),
+                        )
+                    )
+                    == _ADL_OK
+                ):
+                    temp_c = normalize_amd_overdrive_millidegrees(int(raw_temp.value))
+
+        if temp_c is None and self._od6_temp is not None:
+            raw_temp = ctypes.c_int(0)
+            with contextlib.suppress(Exception):
+                if (
+                    int(
+                        self._od6_temp(
+                            self._context, adapter_index, ctypes.byref(raw_temp)
+                        )
+                    )
+                    == _ADL_OK
+                ):
+                    temp_c = normalize_amd_overdrive_millidegrees(int(raw_temp.value))
+
+        if power_w is None and not is_unified and self._od6_power is not None:
+            raw_power = ctypes.c_int(0)
+            with contextlib.suppress(Exception):
+                if (
+                    int(
+                        self._od6_power(
+                            self._context,
+                            adapter_index,
+                            _OD6_POWER_TYPE_ASIC_TOTAL,
+                            ctypes.byref(raw_power),
+                        )
+                    )
+                    == _ADL_OK
+                ):
+                    power_w = normalize_amd_overdrive6_q8_watts(int(raw_power.value))
+
+        return temp_c, power_w
+
+    def read_for_dxgi_devices(
+        self, specs: list[tuple[int, bool]]
+    ) -> tuple[tuple[float | None, float | None], ...]:
+        """Return ``(temperature_celsius, power_watts)`` per ``(device_id, is_unified)``."""
+        from skulk.utils.info_gatherer.windows_gpu import match_amd_adl_adapter_indices
+
+        self.ensure_initialized()
+        if not specs or self._adl is None or not self._physical_adapters:
+            return tuple((None, None) for _ in specs)
+        matched_indices = match_amd_adl_adapter_indices(
+            [dev_id for dev_id, _is_unified in specs],
+            self._physical_adapters,
+        )
+        return tuple(
+            self._read_adapter_index(adl_idx, is_unified=is_unified)
+            if adl_idx is not None
+            else (None, None)
+            for adl_idx, (_dev_id, is_unified) in zip(
+                matched_indices, specs, strict=True
+            )
+        )
+
+    def close(self) -> None:
+        """Destroy the ADL2 context handle idempotently."""
+        if self._destroy_ctx is not None and self._context.value:
+            with contextlib.suppress(Exception):
+                self._destroy_ctx(self._context)
+        self._context = ctypes.c_void_p()
+        self._adl = None
+        self._physical_adapters = ()
+
+
 _IID_IDXGI_FACTORY1 = _Guid(
     0x770AAE78,
     0xF26F,
@@ -867,8 +1222,9 @@ def _enumerate_dxgi_adapters_with_metrics(
     utilization_by_luid: dict[tuple[int, int], float] | None = None,
     igpu_power_watts: float | None = None,
     intel_sysman: _IntelSysmanReader | None = None,
+    amd_adl: _AmdAdlReader | None = None,
 ) -> tuple["tuple[DxgiAdapterReading, ...]", float | None]:
-    """Enumerate DXGI adapters and attach optional PDH + LUID-matched Sysman readings."""
+    """Enumerate DXGI adapters and attach optional PDH, Sysman, and ADL readings."""
     from skulk.utils.info_gatherer.windows_gpu import DxgiAdapterReading
 
     try:
@@ -1051,6 +1407,43 @@ def _enumerate_dxgi_adapters_with_metrics(
     finally:
         _release_com_pointer(factory)
 
+    if amd_adl is not None and readings:
+        from skulk.utils.info_gatherer.windows_gpu import (
+            is_software_dxgi_adapter,
+            is_unified_dxgi_adapter,
+        )
+
+        amd_indices = [
+            idx
+            for idx, reading in enumerate(readings)
+            if reading.vendor_id == _AMD_PCI_VENDOR_ID
+            and not is_software_dxgi_adapter(reading)
+        ]
+        if amd_indices:
+            specs = [
+                (
+                    readings[idx].device_id,
+                    is_unified_dxgi_adapter(readings[idx]),
+                )
+                for idx in amd_indices
+            ]
+            for idx, (adl_temp_c, adl_power_w) in zip(
+                amd_indices, amd_adl.read_for_dxgi_devices(specs), strict=True
+            ):
+                current = readings[idx]
+                merged_power = (
+                    current.power_watts
+                    if current.power_watts is not None
+                    else adl_power_w
+                )
+                readings[idx] = replace(
+                    current,
+                    temperature_celsius=adl_temp_c
+                    if adl_temp_c is not None
+                    else current.temperature_celsius,
+                    power_watts=merged_power,
+                )
+
     return tuple(readings), intel_unified_pkg_watts
 
 
@@ -1065,7 +1458,7 @@ def query_dxgi_adapters() -> "tuple[DxgiAdapterReading, ...]":
 
 @final
 class WindowsPdhAndDxgiSampler:
-    """Persistent Win32 PDH + DXGI + Intel Sysman telemetry sampler."""
+    """Persistent Win32 PDH + DXGI + Intel Sysman + AMD ADL telemetry sampler."""
 
     def __init__(self) -> None:
         self._pdh: Any = None  # pyright: ignore[reportExplicitAny]
@@ -1074,6 +1467,7 @@ class WindowsPdhAndDxgiSampler:
         self._engine_counter: wt.HANDLE | None = None
         self._energy_counter: wt.HANDLE | None = None
         self._intel_sysman: _IntelSysmanReader | None = None
+        self._amd_adl: _AmdAdlReader | None = None
         self._open_pdh()
 
     def _open_pdh(self) -> None:
@@ -1158,6 +1552,13 @@ class WindowsPdhAndDxgiSampler:
         ):
             self._intel_sysman = _IntelSysmanReader()
             self._intel_sysman.prime()
+        if any(
+            adapter.vendor_id == _AMD_PCI_VENDOR_ID
+            and not (adapter.flags & _DXGI_ADAPTER_FLAG_SOFTWARE)
+            for adapter in adapters
+        ):
+            self._amd_adl = _AmdAdlReader()
+            self._amd_adl.ensure_initialized()
         return adapters
 
     def sample(self) -> "WindowsGpuTelemetrySnapshot":
@@ -1204,6 +1605,7 @@ class WindowsPdhAndDxgiSampler:
             utilization_by_luid=utilization_by_luid,
             igpu_power_watts=igpu_power_watts,
             intel_sysman=self._intel_sysman,
+            amd_adl=self._amd_adl,
         )
         if system_power_watts is None and intel_unified_pkg_watts is not None:
             system_power_watts = intel_unified_pkg_watts
@@ -1214,7 +1616,7 @@ class WindowsPdhAndDxgiSampler:
         )
 
     def close(self) -> None:
-        """Close the underlying PDH query handle idempotently."""
+        """Close underlying PDH and AMD ADL handles idempotently."""
         if self._pdh is not None and self._query is not None:
             with contextlib.suppress(Exception):
                 self._pdh.PdhCloseQuery(self._query)
@@ -1222,6 +1624,9 @@ class WindowsPdhAndDxgiSampler:
         self._vram_counter = None
         self._engine_counter = None
         self._energy_counter = None
+        if self._amd_adl is not None:
+            self._amd_adl.close()
+            self._amd_adl = None
 
 
 def _reg_str(root: int, subkey: str, value_name: str) -> str:
