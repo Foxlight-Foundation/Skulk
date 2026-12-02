@@ -16,6 +16,7 @@ from skulk.shared.types.events import (
     CustomModelCardDeleted,
     DemucsPreparationCompleted,
     DemucsPreparationRequested,
+    DepartedPlacementsChanged,
     EnginePackageChangeCompleted,
     EnginePackageChangeRequested,
     EnginePackageNeedStated,
@@ -190,6 +191,8 @@ def event_apply(event: Event, state: State) -> State:
             if event.intents is not None:
                 update["restart_recovery_intents"] = event.intents
             return state.model_copy(update=update)
+        case DepartedPlacementsChanged():
+            return state.model_copy(update={"departed_placements": event.departed})
         case RestartRecoveryCompleted():
             return state.model_copy(
                 update={

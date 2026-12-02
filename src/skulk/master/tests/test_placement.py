@@ -457,6 +457,29 @@ def test_a_machine_excluded_by_install_id_is_excluded_under_its_current_node_id(
     assert instance.excluded_install_ids == [absent_then]
 
 
+def test_a_placement_is_stamped_with_the_machines_it_runs_on() -> None:
+    """A node ID lasts one process; the install ID says which machine it was."""
+    topology, node_a, node_b, node_memory, node_network = _two_node_topology()
+    machine_a, machine_b = UUID(int=1), UUID(int=2)
+    command = place_instance_command(_small_model_card())
+
+    placements = place_instance(
+        command,
+        topology,
+        {},
+        node_memory,
+        node_network,
+        excluded_nodes={node_a},
+        node_install_ids={node_a: machine_a, node_b: machine_b},
+    )
+    unidentified = place_instance(
+        command, topology, {}, node_memory, node_network, excluded_nodes={node_a}
+    )
+
+    assert next(iter(placements.values())).host_install_ids == {node_b: machine_b}
+    assert next(iter(unidentified.values())).host_install_ids == {}
+
+
 def test_excluding_all_candidate_nodes_fails_to_place() -> None:
     """If every cycle that would otherwise satisfy the placement is excluded,
     the planner raises rather than picking an excluded node anyway."""

@@ -4031,6 +4031,17 @@ placement restore off (default on). Steward proposal history is restored
 either way, nodes keep recording what runs, and the setting applies to the
 next restart.
 
+**One machine restarts.** `GET /state` also carries `departedPlacements`: the
+ordinary placements the master removed because a machine they ran on went
+away, which it places again on the same machines when they are all connected
+again within ten minutes. Each entry holds the removed `instanceId`, the
+`intent` (model, sharding, width, requested context, and the machines by
+install ID), the launch's `engineOrder`, `departedAt`, and `otherCopies`. The
+list is empty when nothing is waiting, and the same `restart_recovery.enabled`
+setting turns it off. Every instance in `/state` carries `hostInstallIds`, the
+install ID of each machine it runs on, keyed by node ID; a machine whose
+install ID was not known when the instance was placed is left out.
+
 ## Download Management
 
 ### Start a node download

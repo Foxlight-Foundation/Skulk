@@ -157,8 +157,16 @@ class ClusterIntentRecorder:
         now = self._clock()
         live_ids = node_install_ids(self._telemetry_view)
         self._known_install_ids.update(live_ids)
-        # Keep only IDs still referenced, since node IDs change on every
-        # restart and this map would otherwise grow for the life of the node.
+        # A placement names its machines itself. A node that has just started
+        # has not heard its peers' identities yet, and must still know that a
+        # machine named this way is connected, or a model stopped in that
+        # minute would read as lost with its machine and stay in the record.
+        for instance in state.instances.values():
+            self._known_install_ids.update(instance.host_install_ids)
+        connected = set(state.topology.list_nodes())
+        # Keep only IDs still referenced or connected, since node IDs change
+        # on every restart and this map would otherwise grow for the life of
+        # the node.
         referenced = {
             node_id
             for instance in state.instances.values()
@@ -170,7 +178,7 @@ class ClusterIntentRecorder:
         self._known_install_ids = {
             node_id: install_id
             for node_id, install_id in self._known_install_ids.items()
-            if node_id in live_ids or node_id in referenced
+            if node_id in live_ids or node_id in referenced or node_id in connected
         }
         candidate = derive_cluster_intent(
             state,
@@ -180,7 +188,6 @@ class ClusterIntentRecorder:
         )
         previous = self._last_written
         if previous is not None:
-            connected = set(state.topology.list_nodes())
             placements, self._departed_since = carry_departed_placements(
                 previous.placements,
                 candidate.placements,

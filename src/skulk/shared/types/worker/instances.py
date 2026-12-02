@@ -186,6 +186,18 @@ class BaseInstance(TaggedModel):
             "empty when none were supplied and for legacy instances."
         ),
     )
+    host_install_ids: dict[NodeId, Annotated[UUID, Field(strict=False)]] = Field(
+        default_factory=dict,
+        description=(
+            "The stable install ID of each machine the placement runs on, "
+            "stamped by the master when it places the instance. A node ID "
+            "lasts one process, so this is how a later master, which may "
+            "never have seen that node's identity, recognizes the same "
+            "machine when it returns under a new node ID. Machines whose "
+            "install ID was not known at placement are left out; empty for "
+            "legacy instances."
+        ),
+    )
     system_role: Literal["steward"] | None = Field(
         default=None,
         description=(
