@@ -342,6 +342,30 @@ def test_a_model_someone_placed_again_is_not_placed_twice(
     assert planner.commands == []
 
 
+def test_one_copy_placed_by_hand_stands_in_for_one_lost_copy_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = _stamped(sample_instance("first", "org/video", (str(OLD),)), {OLD: KITE2})
+    second = _stamped(sample_instance("second", "org/video", (str(OLD),)), {OLD: KITE2})
+    master, planner = _master(monkeypatch, first, second)
+    _pass(master, connected={LOCAL}, dying={first.instance_id, second.instance_id})
+    _tear_down(master, first.instance_id, second.instance_id)
+    by_hand = sample_instance("by-hand", "org/video", (str(LOCAL),))
+    master.state = master.state.model_copy(
+        update={"instances": {by_hand.instance_id: by_hand}}
+    )
+    _identify(master, NEW, KITE2)
+
+    events = _pass(master, now=START + timedelta(minutes=2), connected={LOCAL, NEW})
+
+    assert [type(event) for event in events] == [
+        InstanceCreated,
+        DepartedPlacementsChanged,
+    ]
+    assert len(planner.commands) == 1
+    assert master.state.departed_placements == ()
+
+
 def test_a_second_copy_that_kept_running_does_not_stand_in_for_the_lost_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -3207,6 +3207,10 @@ class Master:
                     f"{intent.model_id} is not placed again on its returned "
                     "machine: it is already running again"
                 )
+                # That copy stands in for this entry only: the other entries
+                # of the model count it as running from now on.
+                kept = with_one_more_copy(kept, copy_key(intent))
+                waiting = with_one_more_copy(waiting, copy_key(intent))
                 continue
             card = self._ordered_placement_model_card(intent.model_id)
             if card is None:
