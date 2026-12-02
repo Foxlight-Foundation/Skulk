@@ -41,9 +41,11 @@ _PDH_LUID_INSTANCE_PATTERN = re.compile(
 _ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES = 0x3
 _ZE_STRUCTURE_TYPE_DEVICE_LUID_EXT_PROPERTIES = 0x1000D
 _ZES_STRUCTURE_TYPE_DEVICE_PROPERTIES = 0x1
-_ZES_STRUCTURE_TYPE_POWER_PROPERTIES = 0x13
+_ZES_STRUCTURE_TYPE_POWER_PROPERTIES = 0x0D
+_ZES_STRUCTURE_TYPE_TEMP_PROPERTIES = 0x14
 _ZES_STRUCTURE_TYPE_POWER_EXT_PROPERTIES = 0x28
 _ZES_POWER_DOMAIN_SENTINEL = 0xFFFFFFFF
+_ZES_TEMP_SENSORS_SENTINEL = 0x7FFFFFFF
 
 
 class _Guid(ctypes.Structure):
@@ -178,6 +180,20 @@ class _ZesPowerProperties(ctypes.Structure):
         ("defaultLimit", ctypes.c_int32),
         ("minLimit", ctypes.c_int32),
         ("maxLimit", ctypes.c_int32),
+    )
+
+
+class _ZesTempProperties(ctypes.Structure):
+    _fields_ = (
+        ("stype", ctypes.c_uint32),
+        ("pNext", ctypes.c_void_p),
+        ("type", ctypes.c_uint32),
+        ("onSubdevice", ctypes.c_bool),
+        ("subdeviceId", ctypes.c_uint32),
+        ("maxTemperature", ctypes.c_double),
+        ("isCriticalTempSupported", ctypes.c_bool),
+        ("isThreshold1Supported", ctypes.c_bool),
+        ("isThreshold2Supported", ctypes.c_bool),
     )
 
 
@@ -461,6 +477,7 @@ class _IntelSysmanReader:
             return
         self._initialized = True
         from skulk.utils.info_gatherer.windows_gpu import (
+            select_sysman_gpu_temp_sensor_handles,
             select_sysman_power_domain_handles,
         )
 
@@ -514,6 +531,13 @@ class _IntelSysmanReader:
                 ctypes.POINTER(ctypes.c_void_p),
             )
             ze.zesDeviceEnumTemperatureSensors.restype = ctypes.c_uint32
+            has_temp_props_fn = hasattr(ze, "zesTemperatureGetProperties")
+            if has_temp_props_fn:
+                ze.zesTemperatureGetProperties.argtypes = (
+                    ctypes.c_void_p,
+                    ctypes.POINTER(_ZesTempProperties),
+                )
+                ze.zesTemperatureGetProperties.restype = ctypes.c_uint32
             ze.zesTemperatureGetState.argtypes = (
                 ctypes.c_void_p,
                 ctypes.POINTER(ctypes.c_double),
@@ -595,9 +619,10 @@ class _IntelSysmanReader:
                         continue
 
                     t_count = ctypes.c_uint32(0)
-                    temp_handles: list[int] = []
+                    sensor_entries: list[tuple[int, int]] = []
                     if (
-                        int(
+                        has_temp_props_fn
+                        and int(
                             ze.zesDeviceEnumTemperatureSensors(
                                 ctypes.c_void_p(dev), ctypes.byref(t_count), None
                             )
@@ -614,7 +639,27 @@ class _IntelSysmanReader:
                             )
                             == 0
                         ):
-                            temp_handles = [int(h) for h in t_arr if h]
+                            for raw_temp in t_arr:
+                                if not raw_temp:
+                                    continue
+                                t_props = _ZesTempProperties(
+                                    stype=_ZES_STRUCTURE_TYPE_TEMP_PROPERTIES,
+                                    pNext=None,
+                                    type=_ZES_TEMP_SENSORS_SENTINEL,
+                                )
+                                if (
+                                    int(
+                                        ze.zesTemperatureGetProperties(
+                                            ctypes.c_void_p(raw_temp),
+                                            ctypes.byref(t_props),
+                                        )
+                                    )
+                                    == 0
+                                ):
+                                    sensor_entries.append(
+                                        (int(raw_temp), int(t_props.type))
+                                    )
+                    temp_handles = select_sysman_gpu_temp_sensor_handles(sensor_entries)
 
                     explicit_card_handle: int | None = None
                     if has_card_domain_fn:

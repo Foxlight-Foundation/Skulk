@@ -98,6 +98,9 @@ ZES_POWER_DOMAIN_CARD: Final = 1
 ZES_POWER_DOMAIN_PACKAGE: Final = 2
 """Level Zero Sysman ``zes_power_domain_t::ZES_POWER_DOMAIN_PACKAGE``."""
 
+ZES_TEMP_SENSORS_GPU: Final = 1
+"""Level Zero Sysman ``zes_temp_sensors_t::ZES_TEMP_SENSORS_GPU``."""
+
 
 def is_valid_pdh_counter_status(status: int) -> bool:
     """Return whether a Win32 PDH ``FmtValue.CStatus`` code carries valid data.
@@ -108,6 +111,22 @@ def is_valid_pdh_counter_status(status: int) -> bool:
     power readings.
     """
     return (status & 0xFFFFFFFF) in (PDH_CSTATUS_VALID_DATA, PDH_CSTATUS_NEW_DATA)
+
+
+def select_sysman_gpu_temp_sensor_handles(
+    sensor_entries: Sequence[tuple[int, int]],
+) -> tuple[int, ...]:
+    """Retain only ``ZES_TEMP_SENSORS_GPU`` handles from Sysman sensors.
+
+    Sysman enumerates memory (``2``), board (``6``), and voltage-regulator
+    (``8``) sensors alongside GPU die sensors; retaining non-GPU sensors could
+    misreport a hotter VRM or GDDR sensor as GPU die temperature.
+    """
+    return tuple(
+        handle
+        for handle, sensor_type in sensor_entries
+        if handle and sensor_type == ZES_TEMP_SENSORS_GPU
+    )
 
 
 def select_sysman_power_domain_handles(

@@ -22,6 +22,7 @@ from skulk.utils.info_gatherer.windows_gpu import (
     PDH_CSTATUS_VALID_DATA,
     ZES_POWER_DOMAIN_CARD,
     ZES_POWER_DOMAIN_PACKAGE,
+    ZES_TEMP_SENSORS_GPU,
     DxgiAdapterReading,
     WindowsGpuTelemetrySampler,
     WindowsSystemRegistry,
@@ -38,6 +39,7 @@ from skulk.utils.info_gatherer.windows_gpu import (
     read_dxgi_system_profile,
     read_windows_system_registry,
     select_primary_dxgi_adapter,
+    select_sysman_gpu_temp_sensor_handles,
     select_sysman_power_domain_handles,
 )
 
@@ -383,6 +385,20 @@ def test_pdh_status_and_sysman_power_domain_selection() -> None:
         explicit_card_handle=None,
         domain_entries=[(101, False, ZES_POWER_DOMAIN_PACKAGE)],
     ) == (None, 101)
+
+    # Sysman temperature selection retains only ZES_TEMP_SENSORS_GPU (1),
+    # rejecting memory (2), board (6), VRM (8), and global/composite sensors.
+    assert select_sysman_gpu_temp_sensor_handles(
+        [
+            (10, 0),  # ZES_TEMP_SENSORS_GLOBAL
+            (20, ZES_TEMP_SENSORS_GPU),
+            (30, 2),  # ZES_TEMP_SENSORS_MEMORY
+            (40, 8),  # ZES_TEMP_SENSORS_VOLTAGE_REGULATOR
+            (50, ZES_TEMP_SENSORS_GPU),
+            (0, ZES_TEMP_SENSORS_GPU),  # null handle ignored
+        ]
+    ) == (20, 50)
+    assert select_sysman_gpu_temp_sensor_handles([(30, 2), (40, 8)]) == ()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="live Win32 COM/Job check")
