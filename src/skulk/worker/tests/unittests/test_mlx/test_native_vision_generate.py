@@ -97,8 +97,10 @@ class _FakeTokenizer:
         self.detokenizer = _FakeDetokenizer()
         self.eos_token_ids = [999]
         self.has_thinking = False
-        self.think_start = None
-        self.think_end = None
+        self.think_start: str | None = None
+        self.think_end: str | None = None
+        self.think_start_id: int | None = None
+        self.think_end_id: int | None = None
 
     def decode(self, token_ids: list[int]) -> str:
         return "".join(str(token_id) for token_id in token_ids)
@@ -286,6 +288,93 @@ def test_native_vision_generation_uses_mlx_vlm_generate_step(
     assert responses[-1].usage is not None
     assert responses[-1].usage.prompt_tokens == 3
     assert responses[-1].usage.completion_tokens == 2
+
+
+@pytest.mark.parametrize(
+    ("starts_in_thinking", "expected_reasoning_tokens"),
+    [
+        # The template opened the thinking block in the prompt: the two
+        # tokens before the closing marker are reasoning.
+        (True, 2),
+        # The prompt left thinking closed and the model never opens it.
+        (False, 0),
+    ],
+)
+def test_native_vision_counts_reasoning_tokens_from_the_prompt_state(
+    monkeypatch: pytest.MonkeyPatch,
+    starts_in_thinking: bool,
+    expected_reasoning_tokens: int,
+) -> None:
+    """Native vision reports the tokens generated inside a thinking block."""
+
+    def _fake_generate_step(**_kwargs: object):
+        for token in (101, 102, 103, 101, 999):
+            yield mx.array(token), mx.zeros((8,))
+
+    monkeypatch.setattr(
+        import_module("mlx_vlm.generate"),
+        "generate_step",
+        _fake_generate_step,
+    )
+
+    class _ThinkingDetokenizer(_FakeDetokenizer):
+        """Holds a lone space back and joins it to the next token.
+
+        The real streaming detokenizer does this, so the closing marker
+        arrives as ``" </think>"``. The count must follow token IDs.
+        """
+
+        def add_token(self, token: int) -> None:
+            self.last_segment = {101: "Hello", 102: "", 103: " </think>"}.get(
+                token, ""
+            )
+
+    tokenizer = _FakeTokenizer()
+    tokenizer.detokenizer = _ThinkingDetokenizer()
+    tokenizer.has_thinking = True
+    tokenizer.think_start = "<think>"
+    tokenizer.think_end = "</think>"
+    tokenizer.think_start_id = 100
+    tokenizer.think_end_id = 103
+
+    task = TextGenerationTaskParams(
+        model=ModelId("mlx-community/Qwen3-VL-4B-Instruct-4bit"),
+        input=[InputMessage(role="user", content="what is this?")],
+        max_output_tokens=8,
+        temperature=0.0,
+    )
+    vision = VisionResult(
+        prompt="ignored",
+        prompt_tokens=mx.array([1, 2, 3]),
+        embeddings=mx.zeros((1, 0, 1)),
+        media_regions=[],
+        pixel_values=mx.array([1.0]),
+        image_grid_thw=mx.array([[1, 2, 3]]),
+    )
+
+    responses = list(
+        _mlx_generate_native_vision_fn()(
+            model=_fake_model(),
+            tokenizer=cast(TokenizerWrapper, cast(object, tokenizer)),
+            task=task,
+            all_prompt_tokens=vision.prompt_tokens,
+            vision=vision,
+            sampler=_identity_sampler,
+            logits_processors=[],
+            on_prefill_progress=None,
+            on_generation_token=None,
+            group=None,
+            max_tokens=8,
+            starts_in_thinking=starts_in_thinking,
+        )
+    )
+
+    usage = responses[-1].usage
+    assert usage is not None
+    assert usage.completion_tokens == 4
+    assert (
+        usage.completion_tokens_details.reasoning_tokens == expected_reasoning_tokens
+    )
 
 
 def test_text_vision_text_restores_cached_suffix_position_state(

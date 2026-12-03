@@ -78,6 +78,7 @@ from skulk.worker.engines.mlx.constants import (
 )
 from skulk.worker.engines.mlx.drafters import Drafter, build_drafter
 from skulk.worker.engines.mlx.generator.context_admission import admit_max_tokens
+from skulk.worker.engines.mlx.generator.reasoning_count import ReasoningTokenCount
 from skulk.worker.engines.mlx.generator.speculative_sampling import (
     SamplingParams,
     ratio_accept,
@@ -86,6 +87,7 @@ from skulk.worker.engines.mlx.generator.speculative_sampling import (
 )
 from skulk.worker.engines.mlx.utils_mlx import (
     apply_chat_template,
+    detect_thinking_prompt_suffix,
     fix_unmatched_think_end_tokens,
     log_request_shape,
     mx_barrier,
@@ -2561,6 +2563,7 @@ def _mlx_generate_native_vision_unisolated(
     on_generation_token: Callable[[], None] | None,
     group: mx.distributed.Group | None,
     trace_task_id: str | None = None,
+    starts_in_thinking: bool = False,
 ) -> Generator[GenerationResponse]:
     """Generate for native-vision models via MLX-VLM's multimodal path.
 
@@ -2601,6 +2604,9 @@ def _mlx_generate_native_vision_unisolated(
     first_token_seen = False
     accumulated_text = ""
     completion_tokens = 0
+    reasoning = ReasoningTokenCount.for_tokenizer(
+        tokenizer, starts_in_thinking=starts_in_thinking
+    )
     final_finish_reason: FinishReason = "length"
     final_usage: Usage | None = None
     final_stats: GenerationStats | None = None
@@ -2714,6 +2720,7 @@ def _mlx_generate_native_vision_unisolated(
         detokenizer.add_token(token_id)
         text = detokenizer.last_segment
         accumulated_text += text
+        reasoning.add(token_id)
 
         stop_matched = False
         if stop_sequences:
@@ -2789,7 +2796,9 @@ def _mlx_generate_native_vision_unisolated(
         completion_tokens=completion_tokens,
         total_tokens=prompt_token_count + completion_tokens,
         prompt_tokens_details=PromptTokensDetails(cached_tokens=0),
-        completion_tokens_details=CompletionTokensDetails(reasoning_tokens=0),
+        completion_tokens_details=CompletionTokensDetails(
+            reasoning_tokens=reasoning.tokens
+        ),
     )
 
     if on_generation_token is not None:
@@ -2828,6 +2837,7 @@ def _mlx_generate_native_vision(
     on_generation_token: Callable[[], None] | None,
     group: mx.distributed.Group | None,
     trace_task_id: str | None = None,
+    starts_in_thinking: bool = False,
 ) -> Generator[GenerationResponse]:
     """Generate native vision without leaking multimodal position state."""
 
@@ -2849,6 +2859,7 @@ def _mlx_generate_native_vision(
             on_generation_token=on_generation_token,
             group=group,
             trace_task_id=trace_task_id,
+            starts_in_thinking=starts_in_thinking,
         )
 
 
@@ -3179,6 +3190,7 @@ def mlx_generate(
                 on_generation_token=on_generation_token,
                 group=group,
                 trace_task_id=trace_task_id,
+                starts_in_thinking=detect_thinking_prompt_suffix(prompt, tokenizer),
             )
             return
 
@@ -3393,10 +3405,10 @@ def mlx_generate(
     generated_text_parts: list[str] = []
     generation_start_time = time.perf_counter()
     usage: Usage | None = None
-    in_thinking = False
-    reasoning_tokens = 0
-    think_start = tokenizer.think_start
-    think_end = tokenizer.think_end
+    reasoning = ReasoningTokenCount.for_tokenizer(
+        tokenizer,
+        starts_in_thinking=detect_thinking_prompt_suffix(prompt, tokenizer),
+    )
 
     logger.info(f"Decode context: {decode_context}")
     logger.info("Starting decode")
@@ -3705,12 +3717,7 @@ def mlx_generate(
         generated_text_parts.append(out.text)
         accumulated_text += out.text
 
-        if think_start is not None and out.text == think_start:
-            in_thinking = True
-        elif think_end is not None and out.text == think_end:
-            in_thinking = False
-        if in_thinking:
-            reasoning_tokens += 1
+        reasoning.add(int(out.token))
 
         # Check for stop sequences
         text = out.text
@@ -3756,7 +3763,7 @@ def mlx_generate(
                     cached_tokens=prefix_hit_length
                 ),
                 completion_tokens_details=CompletionTokensDetails(
-                    reasoning_tokens=reasoning_tokens
+                    reasoning_tokens=reasoning.tokens
                 ),
             )
 

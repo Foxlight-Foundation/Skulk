@@ -46,7 +46,9 @@ from skulk.worker.engines.mlx.generator.generate import (
     set_native_vision_inputs,
     slice_native_pixel_values_for_uncached_suffix,
 )
+from skulk.worker.engines.mlx.generator.reasoning_count import ReasoningTokenCount
 from skulk.worker.engines.mlx.utils_mlx import (
+    detect_thinking_prompt_suffix,
     fix_unmatched_think_end_tokens,
     system_prompt_token_count,
 )
@@ -171,8 +173,11 @@ class _EngineTask:
     completion_tokens: int = 0
     generation_start_time: float = 0.0
     generation_time_at_start: float = 0.0
-    in_thinking: bool = False
-    reasoning_tokens: int = 0
+    reasoning: ReasoningTokenCount = field(
+        default_factory=lambda: ReasoningTokenCount(
+            think_start_id=None, think_end_id=None
+        )
+    )
     prefill_tps: float = 0.0
     media_regions: list[MediaRegion] = field(default_factory=list)
 
@@ -436,6 +441,12 @@ class SkulkBatchGenerator:
             matched_index=matched_index,
             cache_snapshots=cache_snapshots or None,
             detokenizer=self.tokenizer.detokenizer,
+            reasoning=ReasoningTokenCount.for_tokenizer(
+                self.tokenizer,
+                starts_in_thinking=detect_thinking_prompt_suffix(
+                    prompt, self.tokenizer
+                ),
+            ),
             on_generation_token=on_generation_token,
             generation_start_time=time.perf_counter(),
             prefill_tps=_prefill_tps,
@@ -481,14 +492,7 @@ class SkulkBatchGenerator:
             state.generated_text_parts.append(text)
             state.potential_stop_sequence_text += text
 
-            think_start = self.tokenizer.think_start
-            think_end = self.tokenizer.think_end
-            if think_start is not None and text == think_start:
-                state.in_thinking = True
-            elif think_end is not None and text == think_end:
-                state.in_thinking = False
-            if state.in_thinking:
-                state.reasoning_tokens += 1
+            state.reasoning.add(int(response.token))
 
             finish_reason: FinishReason | None = cast(
                 FinishReason | None, response.finish_reason
@@ -557,7 +561,7 @@ class SkulkBatchGenerator:
                         cached_tokens=state.prefix_hit_length
                     ),
                     completion_tokens_details=CompletionTokensDetails(
-                        reasoning_tokens=state.reasoning_tokens
+                        reasoning_tokens=state.reasoning.tokens
                     ),
                 )
 
