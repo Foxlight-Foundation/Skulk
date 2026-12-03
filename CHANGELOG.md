@@ -12,7 +12,10 @@ This project records release notes here and mirrors public-facing notes in
   marker, so the model never emits it; the count waited for that marker and
   `usage.completion_tokens_details.reasoning_tokens` was 0 for a reply that
   was all reasoning. The count now starts in the state the prompt left, on
-  the single-request, batched and native-vision paths.
+  the single-request, batched and native-vision paths, and recognizes the
+  markers by token ID: the streamed text of a closing marker can arrive
+  joined to a space the detokenizer held back, which a text comparison
+  missed.
 
 - Bring a model back when the one machine it ran on restarts. Restart recovery
   only ran when the whole cluster started cold. When a single machine of a

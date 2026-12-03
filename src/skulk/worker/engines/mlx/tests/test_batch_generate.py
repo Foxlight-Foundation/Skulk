@@ -433,10 +433,10 @@ def test_batch_generator_counts_reasoning_tokens_from_the_prompt_state() -> None
         names[uid] = name
 
     reasoning: dict[str, int] = {}
-    texts: dict[str, list[str]] = {name: [] for name in prompts}
+    tokens: dict[str, list[int]] = {name: [] for name in prompts}
     for _ in range(max_tokens * 8):
         for uid, response in engine.step():
-            texts[names[uid]].append(response.text)
+            tokens[names[uid]].append(response.token)
             if response.finish_reason is not None:
                 assert response.usage is not None
                 assert response.usage.completion_tokens == max_tokens
@@ -446,6 +446,6 @@ def test_batch_generator_counts_reasoning_tokens_from_the_prompt_state() -> None
         if not engine.has_work:
             break
 
-    assert tokenizer.think_end not in texts["opened"], texts
-    assert tokenizer.think_start not in texts["plain"], texts
+    assert tokenizer.think_end_id not in tokens["opened"], tokens
+    assert tokenizer.think_start_id not in tokens["plain"], tokens
     assert reasoning == {"opened": max_tokens, "plain": 0}

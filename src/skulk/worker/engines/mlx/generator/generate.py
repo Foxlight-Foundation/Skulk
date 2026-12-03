@@ -2604,10 +2604,8 @@ def _mlx_generate_native_vision_unisolated(
     first_token_seen = False
     accumulated_text = ""
     completion_tokens = 0
-    reasoning = ReasoningTokenCount(
-        think_start=tokenizer.think_start,
-        think_end=tokenizer.think_end,
-        in_thinking=starts_in_thinking,
+    reasoning = ReasoningTokenCount.for_tokenizer(
+        tokenizer, starts_in_thinking=starts_in_thinking
     )
     final_finish_reason: FinishReason = "length"
     final_usage: Usage | None = None
@@ -2722,7 +2720,7 @@ def _mlx_generate_native_vision_unisolated(
         detokenizer.add_token(token_id)
         text = detokenizer.last_segment
         accumulated_text += text
-        reasoning.add(text)
+        reasoning.add(token_id)
 
         stop_matched = False
         if stop_sequences:
@@ -3407,10 +3405,9 @@ def mlx_generate(
     generated_text_parts: list[str] = []
     generation_start_time = time.perf_counter()
     usage: Usage | None = None
-    reasoning = ReasoningTokenCount(
-        think_start=tokenizer.think_start,
-        think_end=tokenizer.think_end,
-        in_thinking=detect_thinking_prompt_suffix(prompt, tokenizer),
+    reasoning = ReasoningTokenCount.for_tokenizer(
+        tokenizer,
+        starts_in_thinking=detect_thinking_prompt_suffix(prompt, tokenizer),
     )
 
     logger.info(f"Decode context: {decode_context}")
@@ -3720,7 +3717,7 @@ def mlx_generate(
         generated_text_parts.append(out.text)
         accumulated_text += out.text
 
-        reasoning.add(out.text)
+        reasoning.add(int(out.token))
 
         # Check for stop sequences
         text = out.text

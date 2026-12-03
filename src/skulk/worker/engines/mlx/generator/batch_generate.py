@@ -174,7 +174,9 @@ class _EngineTask:
     generation_start_time: float = 0.0
     generation_time_at_start: float = 0.0
     reasoning: ReasoningTokenCount = field(
-        default_factory=lambda: ReasoningTokenCount(think_start=None, think_end=None)
+        default_factory=lambda: ReasoningTokenCount(
+            think_start_id=None, think_end_id=None
+        )
     )
     prefill_tps: float = 0.0
     media_regions: list[MediaRegion] = field(default_factory=list)
@@ -439,10 +441,11 @@ class SkulkBatchGenerator:
             matched_index=matched_index,
             cache_snapshots=cache_snapshots or None,
             detokenizer=self.tokenizer.detokenizer,
-            reasoning=ReasoningTokenCount(
-                think_start=self.tokenizer.think_start,
-                think_end=self.tokenizer.think_end,
-                in_thinking=detect_thinking_prompt_suffix(prompt, self.tokenizer),
+            reasoning=ReasoningTokenCount.for_tokenizer(
+                self.tokenizer,
+                starts_in_thinking=detect_thinking_prompt_suffix(
+                    prompt, self.tokenizer
+                ),
             ),
             on_generation_token=on_generation_token,
             generation_start_time=time.perf_counter(),
@@ -489,7 +492,7 @@ class SkulkBatchGenerator:
             state.generated_text_parts.append(text)
             state.potential_stop_sequence_text += text
 
-            state.reasoning.add(text)
+            state.reasoning.add(int(response.token))
 
             finish_reason: FinishReason | None = cast(
                 FinishReason | None, response.finish_reason

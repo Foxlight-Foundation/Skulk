@@ -99,6 +99,8 @@ class _FakeTokenizer:
         self.has_thinking = False
         self.think_start: str | None = None
         self.think_end: str | None = None
+        self.think_start_id: int | None = None
+        self.think_end_id: int | None = None
 
     def decode(self, token_ids: list[int]) -> str:
         return "".join(str(token_id) for token_id in token_ids)
@@ -316,8 +318,14 @@ def test_native_vision_counts_reasoning_tokens_from_the_prompt_state(
     )
 
     class _ThinkingDetokenizer(_FakeDetokenizer):
+        """Holds a lone space back and joins it to the next token.
+
+        The real streaming detokenizer does this, so the closing marker
+        arrives as ``" </think>"``. The count must follow token IDs.
+        """
+
         def add_token(self, token: int) -> None:
-            self.last_segment = {101: "Hello", 102: " world", 103: "</think>"}.get(
+            self.last_segment = {101: "Hello", 102: "", 103: " </think>"}.get(
                 token, ""
             )
 
@@ -326,6 +334,8 @@ def test_native_vision_counts_reasoning_tokens_from_the_prompt_state(
     tokenizer.has_thinking = True
     tokenizer.think_start = "<think>"
     tokenizer.think_end = "</think>"
+    tokenizer.think_start_id = 100
+    tokenizer.think_end_id = 103
 
     task = TextGenerationTaskParams(
         model=ModelId("mlx-community/Qwen3-VL-4B-Instruct-4bit"),
