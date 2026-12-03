@@ -634,7 +634,7 @@ class TelemetryTopicRouter(TopicRouter[NodeTelemetry]):
             pending=len(self._pending),
             network_queue=(self.networking_sender.statistics().current_buffer_used),
         )
-        with suppress(WouldBlock):
+        with suppress(BrokenResourceError, ClosedResourceError, WouldBlock):
             self._wake_send.send_nowait(None)
 
     def _send_out_nowait(self, item: NodeTelemetry) -> bool:
@@ -672,7 +672,7 @@ class TelemetryTopicRouter(TopicRouter[NodeTelemetry]):
     def wake_egress(self) -> None:
         """Wake pending latest values after one network packet leaves the queue."""
 
-        with suppress(ClosedResourceError, WouldBlock):
+        with suppress(BrokenResourceError, ClosedResourceError, WouldBlock):
             self._wake_send.send_nowait(None)
 
     async def run(self) -> None:
@@ -1601,7 +1601,7 @@ class Router:
                                 False,
                             )
                         continue
-                    except ClosedResourceError:
+                    except (BrokenResourceError, ClosedResourceError):
                         observer.record_dropped(owner)
                         logger.warning(
                             "Zenoh DATA command queue closed before a late frame; "
