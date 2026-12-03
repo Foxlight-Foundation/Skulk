@@ -58,6 +58,7 @@ from skulk.extensions.runtime_artifacts import (
     VerifiedRuntime,
     canonical_json,
     canonical_platform,
+    family_operating_system,
     platform_matches,
 )
 from skulk.extensions.runtime_attachment import ProfileIdentifier
@@ -306,8 +307,8 @@ class _CatalogEntryClaims(_Contract):
     artifact_sha256: Digest
     artifact_size: int = Field(ge=1, le=67108864)
     transfer_bytes: int = Field(ge=1, le=67108864 + 536870912)
-    platforms: tuple[Literal["darwin", "linux"], ...] = Field(
-        min_length=1, max_length=2
+    platforms: tuple[Literal["darwin", "linux", "win32"], ...] = Field(
+        min_length=1, max_length=3
     )
     skulk_build_sha256: Digest
     skulk_requires: str | None = Field(default=None, max_length=128)
@@ -419,8 +420,8 @@ class _NativeCatalogEntryClaims(_Contract):
     artifact_sha256: Digest
     artifact_size: int = Field(ge=1, le=67108864)
     transfer_bytes: int = Field(ge=1, le=67108864 + 536870912)
-    platforms: tuple[Literal["darwin", "linux"], ...] = Field(
-        min_length=1, max_length=2
+    platforms: tuple[Literal["darwin", "linux", "win32"], ...] = Field(
+        min_length=1, max_length=3
     )
     skulk_build_sha256: Digest
     skulk_requires: str | None = Field(default=None, max_length=128)
@@ -734,9 +735,7 @@ class VerifiedCatalog:
         listing has no range: it was published for one exact Skulk build and
         keeps that rule.
         """
-        expected_os = (
-            "darwin" if platform.startswith("macos") else platform.split("-")[0]
-        )
+        expected_os = family_operating_system(platform)
         return CatalogEntryReview(
             bundle_id=entry.bundle_id,
             bundle_version=entry.bundle_version,

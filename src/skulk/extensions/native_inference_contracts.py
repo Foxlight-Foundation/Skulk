@@ -23,17 +23,21 @@ from pydantic import (
     model_validator,
 )
 
-INFERENCE_KERNEL_VERSION = "0.7.0"
-INFERENCE_KERNEL_SOURCE = "89a86d1f361ab0dfc1ac9aa52af170e5c68c5f83"
+INFERENCE_KERNEL_VERSION = "0.7.1"
+INFERENCE_KERNEL_SOURCE = "88037c5eb1a801794b5131b0a953348b98dd6807"
 # Reader compatibility never rewrites an issued application's signed closure.
 INFERENCE_READER_VERSIONS = (
     "0.7.0rc3",
     "0.7.0rc4",
     "0.7.0rc5",
     "0.7.0rc7",
+    "0.7.0",
     INFERENCE_KERNEL_VERSION,
 )
 INFERENCE_COHORT_SHA256 = (
+    "7039e908ee9c337809e5047c20e68a75e0fd34f3634e370aad0d4ba30cbe147c"
+)
+_ISSUED_STABLE_COHORT_SHA256 = (
     "78edbcc881f26458328af87246379531a9e547f6719be0d328b3a1ce087d991d"
 )
 _ISSUED_DISCOVERY_COHORT_SHA256 = (
@@ -364,9 +368,14 @@ def inference_cohort(version: str = INFERENCE_KERNEL_VERSION) -> dict[str, JsonV
             "native-discovery-cohort.json",
             _ISSUED_DISCOVERY_COHORT_SHA256,
         )
-    elif version == INFERENCE_KERNEL_VERSION:
+    elif version == "0.7.0":
         filename, digest = (
             "native-stable-cohort.json",
+            _ISSUED_STABLE_COHORT_SHA256,
+        )
+    elif version == INFERENCE_KERNEL_VERSION:
+        filename, digest = (
+            "native-windows-cohort.json",
             INFERENCE_COHORT_SHA256,
         )
     else:
@@ -389,7 +398,7 @@ def inference_profile_readers(
         raise ValueError("unqualified native inference reader version")
     return INFERENCE_PROFILE_READERS + (
         (("skulk.discovery/1", "discovery_profile_digest"),)
-        if version in {"0.7.0rc7", "0.7.0"}
+        if version in {"0.7.0rc7", "0.7.0", INFERENCE_KERNEL_VERSION}
         else ()
     )
 
@@ -485,15 +494,16 @@ class _Contract(BaseModel):
 class InferenceProfiles(_Contract):
     """Exact signed execution cohort, separately selected from issued runtimes."""
 
-    version: Literal["0.7.0rc3", "0.7.0rc4", "0.7.0rc5", "0.7.0rc7", "0.7.0"] = Field(
-        description="Published native ABI package version."
-    )
+    version: Literal[
+        "0.7.0rc3", "0.7.0rc4", "0.7.0rc5", "0.7.0rc7", "0.7.0", "0.7.1"
+    ] = Field(description="Published native ABI package version.")
     source_commit: Literal[
         "c8f869ba525d6fdcff64e90cd3c14954eaad34da",
         "3431a3b220f854512d3bb10003e095e00585c443",
         "52a9349252d896c5b0d73af0aa45a746295a4f76",
         "511a5c248b65845919089c2c86c37cdcef122d50",
         "89a86d1f361ab0dfc1ac9aa52af170e5c68c5f83",
+        "88037c5eb1a801794b5131b0a953348b98dd6807",
     ] = Field(description="Immutable public source selected by the closure.")
     portable: Literal[
         "7996ed84e821ddacfb48e00b99a5886948fd20e43bc2c7993c5ed98217834033"
@@ -522,7 +532,7 @@ class InferenceProfiles(_Contract):
         return self
 
     @classmethod
-    @lru_cache(maxsize=4)
+    @lru_cache(maxsize=8)
     def qualified(cls, version: str = INFERENCE_KERNEL_VERSION) -> "InferenceProfiles":
         """Supply publisher defaults; signed parsing requires every field."""
         receipt = inference_cohort(version)

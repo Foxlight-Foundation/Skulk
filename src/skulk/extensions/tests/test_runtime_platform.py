@@ -196,7 +196,7 @@ def test_other_operating_systems_are_refused_by_name(
     """
     monkeypatch.setattr(sys, "platform", "freebsd14")
     monkeypatch.setattr(platform, "machine", lambda: "amd64")
-    with pytest.raises(ValueError, match="macOS and Linux"):
+    with pytest.raises(ValueError, match="macOS, Linux and Windows"):
         runtime_artifacts.current_platform()
     with pytest.raises(ValueError, match="macOS and Linux"):
         service_platform()
