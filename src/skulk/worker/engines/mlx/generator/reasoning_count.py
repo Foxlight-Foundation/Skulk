@@ -1,7 +1,7 @@
 """Counting the generated tokens that fall inside a thinking block."""
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Self, cast
+from typing import TYPE_CHECKING, Self
 
 if TYPE_CHECKING:
     from mlx_lm.tokenizer_utils import TokenizerWrapper
@@ -60,8 +60,8 @@ class ReasoningTokenCount:
         end_id: int | None = None
         if tokenizer.has_thinking:
             try:
-                start_id = cast("int | None", tokenizer.think_start_id)
-                end_id = cast("int | None", tokenizer.think_end_id)
+                start_id = tokenizer.think_start_id
+                end_id = tokenizer.think_end_id
             except ValueError:
                 # mlx-lm raises when a marker is more than one token.
                 start_id = end_id = None
