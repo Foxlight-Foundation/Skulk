@@ -97,8 +97,8 @@ class _FakeTokenizer:
         self.detokenizer = _FakeDetokenizer()
         self.eos_token_ids = [999]
         self.has_thinking = False
-        self.think_start = None
-        self.think_end = None
+        self.think_start: str | None = None
+        self.think_end: str | None = None
 
     def decode(self, token_ids: list[int]) -> str:
         return "".join(str(token_id) for token_id in token_ids)

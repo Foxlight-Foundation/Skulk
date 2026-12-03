@@ -167,13 +167,15 @@ class _EngineTask:
     matched_index: int | None
     cache_snapshots: list[CacheSnapshot] | None
     detokenizer: StreamingDetokenizer
-    reasoning: ReasoningTokenCount
     on_generation_token: Callable[[], None] | None = None
     generated_text_parts: list[str] = field(default_factory=list)
     potential_stop_sequence_text: str = ""
     completion_tokens: int = 0
     generation_start_time: float = 0.0
     generation_time_at_start: float = 0.0
+    reasoning: ReasoningTokenCount = field(
+        default_factory=lambda: ReasoningTokenCount(think_start=None, think_end=None)
+    )
     prefill_tps: float = 0.0
     media_regions: list[MediaRegion] = field(default_factory=list)
 
