@@ -53,7 +53,11 @@ def test_native_frozen_resource_closure_preserves_reader_identity(
     stable = TypeAdapter(dict[str, JsonValue]).validate_json(
         (tmp_path / "skulk/extensions/native-stable-cohort.json").read_bytes()
     )
-    assert stable == inference_cohort()
+    assert stable == inference_cohort("0.7.0")
+    windows_cohort = TypeAdapter(dict[str, JsonValue]).validate_json(
+        (tmp_path / "skulk/extensions/native-windows-cohort.json").read_bytes()
+    )
+    assert windows_cohort == inference_cohort()
     metadata = next(tmp_path.glob("*.dist-info"))
     package = importlib.metadata.Distribution.at(metadata)
     assert package.version == INFERENCE_KERNEL_VERSION
@@ -77,6 +81,7 @@ def test_native_frozen_resource_closure_preserves_reader_identity(
         "native-author-cohort.json",
         "native-discovery-cohort.json",
         "native-stable-cohort.json",
+        "native-windows-cohort.json",
     ],
 )
 def test_native_build_refuses_either_missing_interpretation_receipt(
@@ -94,6 +99,7 @@ def test_native_build_refuses_either_missing_interpretation_receipt(
         "native-author-cohort.json",
         "native-discovery-cohort.json",
         "native-stable-cohort.json",
+        "native-windows-cohort.json",
     ):
         if name != missing:
             (resources / name).write_text("{}")

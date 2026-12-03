@@ -238,11 +238,12 @@ to the Foxlight index by manual dispatch. `pyproject.toml` pins that wheel for
 bindings are a path source and not a uv workspace member (uv refuses an index
 source for a member). The pin must equal the bindings version
 (`tests/test_windows_bindings_wheel.py`), so a bindings version bump moves the
-pin and needs the Windows wheel published from that branch before `uv lock`. Capability
-hosting and signed installs on Windows are not built yet. A Windows node keeps
-its own plugin service (see below): local setup stages the service's copy and
-registers it there. Nothing can be installed into it yet, because no release
-lists a Windows family and the release schema admits macOS and Linux only.
+pin and needs the Windows wheel published from that branch before `uv lock`. Windows
+(`windows-x86_64`) pins the `win_amd64` `skulk-capability-kernel` (`0.7.1` cohort,
+`native-windows-cohort.json` alongside retained `native-stable-cohort.json`) and
+admits `"win32"` in signed capability releases and catalog entries. A Windows node
+keeps its own plugin service (see below): local setup stages the service's copy and
+registers it there.
 Local streams between the node, the plugin manager and plugin owners go through
 `utils/local_transport.py` (endpoint directory, privacy check, `connect`,
 `serve`, `discard`); it is the only module that opens or binds a local socket
@@ -270,8 +271,8 @@ through these functions; a file or folder made by other means inside a private
 folder is refused. `has_root_authority()` is the one test for "runs as root":
 the effective root user on POSIX, the SYSTEM account or a process running as
 administrator on Windows (`utils/_windows_account.py`). With these the plugin
-manager starts and answers on Windows; owner processes and the native kernel
-do not run there yet. Plugin-hosting code in `extensions/` never asks who owns
+manager, native capability kernel (`win_amd64`), and `--lifetime-stdin` owner
+processes run on Windows (`windows-x86_64`). Plugin-hosting code in `extensions/` never asks who owns
 a file or opens one link-safely by calling the operating system itself: it uses
 `is_private_directory`, `open_private`, `sync_directory`, `examine`,
 `open_unfollowed` and `create_file` from the same module, and a guard in

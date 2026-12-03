@@ -247,7 +247,7 @@ class InstalledCapabilityRegistration(BaseModel):
         max_length=128, description="Declared Python version range."
     )
     platforms: tuple[str, ...] = Field(
-        max_length=2, description="Declared runtime platforms."
+        max_length=3, description="Declared runtime platforms."
     )
     configuration_required: bool = Field(
         default=False,

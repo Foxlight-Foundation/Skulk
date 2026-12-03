@@ -691,3 +691,32 @@ def test_older_catalog_protocols_keep_their_original_descriptor_bound(
         )
         == 16
     )
+
+
+def test_catalog_entry_admits_win32_and_matches_windows_hosts_only_when_declared() -> None:
+    """Three-OS listings validate and match Windows hosts via win32 <-> windows-*."""
+    key = Ed25519PrivateKey.generate()
+    multi_os = _entry(
+        1,
+        platforms=["darwin", "linux", "win32"],
+        skulk_requires=">=2.0.3,<3",
+    )
+    posix_only = _entry(
+        2,
+        bundle_id="example.posix",
+        platforms=["darwin", "linux"],
+        skulk_requires=">=2.0.3,<3",
+    )
+    verified = verify_catalog(
+        _catalog(key, [multi_os, posix_only], protocol=3),
+        _trust(key),
+        now=int(time.time()),
+    )
+    win_review = verified.review(
+        skulk_version="2.0.3",
+        skulk_build_sha256="a" * 64,
+        platform="windows-x86_64",
+    )
+    by_id = {item.bundle_id: item for item in win_review.entries}
+    assert by_id["example.plugin"].matches_host is True
+    assert by_id["example.posix"].matches_host is False

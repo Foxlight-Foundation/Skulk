@@ -288,7 +288,9 @@ jobs:
             src/skulk/extensions/tests/test_service_setup.py \
             src/skulk/extensions/tests/test_service_user_scope.py \
             src/skulk/extensions/tests/test_service_task.py \
-            src/skulk/extensions/tests/test_runtime_platform.py
+            src/skulk/extensions/tests/test_runtime_platform.py \
+            src/skulk/extensions/tests/test_native_packaging.py \
+            src/skulk/extensions/tests/test_inference_runtime.py
 
   test:
     name: Test

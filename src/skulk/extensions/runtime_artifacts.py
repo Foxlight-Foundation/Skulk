@@ -108,6 +108,12 @@ WINDOWS_MACHINES: dict[str, str] = {"win-amd64": "x86_64", "win-arm64": "aarch64
 """What ``sysconfig.get_platform()`` calls the Windows builds Skulk names."""
 
 
+def family_operating_system(family: str) -> str:
+    """Map an artifact family (``macos-*``, ``linux-*``, ``windows-*``) to its OS tag."""
+    head = canonical_platform(family).split("-")[0]
+    return {"macos": "darwin", "windows": "win32"}.get(head, head)
+
+
 def current_platform() -> str:
     """Name this host's artifact family; only the operating system is closed."""
     machine = platform.machine().lower().replace("-", "_")
@@ -118,11 +124,6 @@ def current_platform() -> str:
         library, _ = platform.libc_ver()
         return f"linux-{library or 'unknown'}-{architecture}"
     if sys.platform == "win32":
-        # A name for the machine, and nothing more. A Windows node keeps its
-        # own plugin service, so the host has to be measurable; but no release
-        # lists a Windows family, so every install is still refused there, by
-        # the release's own list of platforms.
-        #
         # The machine is asked of the interpreter, not of platform.machine().
         # On Windows that reads an environment variable, or asks a system
         # service an ordinary account's process may not reach, and answers
@@ -137,7 +138,7 @@ def current_platform() -> str:
     # Architecture and C library are open; the operating system is not. Skulk
     # runs on macOS, Linux and Windows, and naming a fourth system here would
     # claim a host nothing serves.
-    raise ValueError("managed runtimes are qualified on macOS and Linux only")
+    raise ValueError("managed runtimes are qualified on macOS, Linux and Windows only")
 
 
 class _Contract(BaseModel):
@@ -252,8 +253,8 @@ class _ReleaseFields(_Contract):
     expires_at: int = Field(gt=0)
     artifact_name: Literal["bundle.pyz"]
     artifact_size: int = Field(ge=1, le=67108864)
-    platforms: tuple[Literal["darwin", "linux"], ...] = Field(
-        min_length=1, max_length=2
+    platforms: tuple[Literal["darwin", "linux", "win32"], ...] = Field(
+        min_length=1, max_length=3
     )
     python_requires: str = Field(max_length=128)
     skulk_build_sha256: Digest
@@ -717,8 +718,7 @@ def verify_runtime(
             or claims.release.manifest.executable != "bundle.pyz"
         ):
             raise ValueError("native runtime requires the qualified kernel closure")
-    family = canonical_platform(host.platform)
-    expected_os = "darwin" if family.startswith("macos") else family.split("-")[0]
+    expected_os = family_operating_system(host.platform)
     # Skulk is the platform and a capability is software installed on it: a
     # release declares the Skulk versions it runs on, and the protocol windows
     # above refuse an incompatible host by name. The build the publisher

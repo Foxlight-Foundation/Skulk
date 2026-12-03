@@ -1,0 +1,3 @@
+# Native cohort receipts are SHA-256 measured at runtime; preserve exact LF bytes
+# across Windows checkouts where core.autocrlf defaults to true.
+src/skulk/extensions/native-*.json text eol=lf
