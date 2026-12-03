@@ -854,6 +854,9 @@ The `usage` object of a reply from an add-on engine carries the engine's own
 counts: `completion_tokens_details.reasoning_tokens` is the number of thinking
 tokens in the reply, and `prompt_tokens_details.cached_tokens` is the number of
 prompt tokens the engine reused.
+The built-in MLX engine counts `reasoning_tokens` itself, for a model that
+marks thinking with an opening and a closing token, whether the model or the
+prompt opened the block. The other built-in engines report 0 there.
 
 An already-assigned remote text request also ends with a
 `data_plane_unavailable` error when fresh resource readings positively show

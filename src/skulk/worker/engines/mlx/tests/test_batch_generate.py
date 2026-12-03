@@ -385,3 +385,67 @@ def test_exo_batch_generator_end_to_end() -> None:
     assert not engine.has_work
     assert finish_reasons == {uid: "length" for uid in uids}
     assert all(count == max_tokens for count in tokens_seen.values()), tokens_seen
+
+
+@pytest.mark.slow
+def test_batch_generator_counts_reasoning_tokens_from_the_prompt_state() -> None:
+    """A prompt that opens the thinking block makes the first token reasoning.
+
+    A reasoning template ends the prompt with the opening marker, so the model
+    never emits it. The count once started closed and reported zero reasoning
+    tokens for every such reply. Random weights do not close the block within
+    a few tokens, so the whole reply of the opened prompt is reasoning and
+    none of the plain one is.
+    """
+    from skulk.shared.types.tasks import TaskId
+    from skulk.shared.types.text_generation import (
+        InputMessage,
+        TextGenerationTaskParams,
+    )
+    from skulk.worker.engines.mlx.generator.batch_generate import SkulkBatchGenerator
+
+    tokenizer = _make_tokenizer()
+    assert tokenizer.think_start is not None
+    engine = SkulkBatchGenerator(
+        model=_tiny_llama(),
+        tokenizer=tokenizer,
+        group=None,
+        kv_prefix_cache=None,
+    )
+
+    max_tokens = 8
+    prompts = {
+        "opened": f"Explain evolution.{tokenizer.think_start}\n",
+        "plain": "Explain evolution.",
+    }
+    names: dict[int, str] = {}
+    for name, prompt in prompts.items():
+        uid = engine.submit(
+            task_id=TaskId(f"task-{name}"),
+            task_params=TextGenerationTaskParams(
+                model="test-model",
+                input=[InputMessage(role="user", content=prompt)],
+                max_output_tokens=max_tokens,
+                temperature=0.0,
+            ),
+            prompt=prompt,
+        )
+        names[uid] = name
+
+    reasoning: dict[str, int] = {}
+    texts: dict[str, list[str]] = {name: [] for name in prompts}
+    for _ in range(max_tokens * 8):
+        for uid, response in engine.step():
+            texts[names[uid]].append(response.text)
+            if response.finish_reason is not None:
+                assert response.usage is not None
+                assert response.usage.completion_tokens == max_tokens
+                reasoning[names[uid]] = (
+                    response.usage.completion_tokens_details.reasoning_tokens
+                )
+        if not engine.has_work:
+            break
+
+    assert tokenizer.think_end not in texts["opened"], texts
+    assert tokenizer.think_start not in texts["plain"], texts
+    assert reasoning == {"opened": max_tokens, "plain": 0}
