@@ -385,3 +385,34 @@ async def test_inference_update_preview_preserves_retained_identity_and_state(
         await selector.preview(
             candidate.digest, expected_revision=1, operation_id="c" * 32, enabled=False
         )
+
+
+def test_inference_windows_x86_64_closure_requires_0_7_1(
+    tmp_path: Path,
+) -> None:
+    """Windows x86_64 native inference runtimes verify on 0.7.1 and refuse 0.7.0."""
+    with pytest.raises(ValueError, match="unavailable for this platform"):
+        inference_native_wheel("windows-x86_64", version="0.7.0")
+    filename, digest, size = inference_native_wheel("windows-x86_64", version="0.7.1")
+    assert filename == "skulk_capability_kernel-0.7.1-cp313-abi3-win_amd64.whl"
+    payload, key, trust, host = inference_fixture(tmp_path, "0.7.1")
+    payload["platform"] = "windows-x86_64"
+    release = OBJECT.validate_python(payload["release"], strict=True)
+    release["platforms"] = ["win32"]
+    payload["release"] = release
+    wheels = payload["wheels"]
+    assert isinstance(wheels, list)
+    wheels[1] = {"filename": filename, "sha256": digest, "size": size}
+    win_host = QualifiedHost(
+        platform="windows-x86_64",
+        python_version=host.python_version,
+        skulk_version=host.skulk_version,
+        skulk_build_sha256=host.skulk_build_sha256,
+    )
+    verified = verify_runtime(
+        sign(payload, key, b"skulk.runtime/5\0"),
+        trust,
+        win_host,
+        now=int(time.time()),
+    )
+    assert verified.digest
