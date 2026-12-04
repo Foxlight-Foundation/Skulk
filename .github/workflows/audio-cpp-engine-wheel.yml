@@ -469,11 +469,18 @@ jobs:
           } elseif ($env:VARIANT -eq 'cuda') {
             $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
             if (-not $vsPath) { throw 'Visual Studio C++ x64 tools not found' }
-            cmd.exe /c "`"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+            $msvc144 = Get-ChildItem "$vsPath\VC\Tools\MSVC" -Directory -Filter '14.4*' | Sort-Object Name -Descending | Select-Object -First 1
+            if (-not $msvc144) {
+              Get-ChildItem "$vsPath\VC\Tools\MSVC" -Directory | ForEach-Object { Write-Host "Installed MSVC: $($_.Name)" }
+              throw 'MSVC 14.4x toolset required for CUDA 12.9 not found'
+            }
+            cmd.exe /c "`"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" -vcvars_ver=$($msvc144.Name) >nul && set" | ForEach-Object {
               if ($_ -match '^([^=]+)=(.*)$') {
                 [System.Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
               }
             }
+            $clExe = (Get-Command cl.exe).Source -replace '\\', '/'
+            Write-Host "Using MSVC host compiler for CUDA: $clExe"
             curl.exe --fail --location --retry 3 `
               https://developer.download.nvidia.com/compute/cuda/12.9.1/network_installers/cuda_12.9.1_windows_network.exe `
               -o cuda_net.exe
@@ -487,16 +494,17 @@ jobs:
             $cudaRootPosix = $cudaRoot -replace '\\', '/'
             $env:CUDA_PATH = $cudaRoot
             $env:PATH = "$cudaRoot\bin;$env:PATH"
-            $env:CXXFLAGS = '/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH'
-            $env:CUDAFLAGS = '-allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH'
             $cmakeArgs += @(
               '-G', 'Ninja',
               '-DCMAKE_BUILD_TYPE=Release',
+              "-DCMAKE_C_COMPILER=$clExe",
+              "-DCMAKE_CXX_COMPILER=$clExe",
+              "-DCMAKE_CUDA_HOST_COMPILER=$clExe",
               '-DENGINE_ENABLE_CUDA=ON',
               '-DENGINE_ENABLE_VULKAN=OFF',
               '-DCMAKE_CUDA_RUNTIME_LIBRARY=Static',
               "-DCMAKE_CUDA_COMPILER=$cudaRootPosix/bin/nvcc.exe",
-              '-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler -D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH -Xcompiler=/bigobj',
+              '-DCMAKE_CUDA_FLAGS=-Xcompiler=/bigobj',
               "-DCMAKE_CUDA_ARCHITECTURES=$env:CUDA_ARCH",
               "-DCUDAToolkit_ROOT=$cudaRootPosix"
             )
