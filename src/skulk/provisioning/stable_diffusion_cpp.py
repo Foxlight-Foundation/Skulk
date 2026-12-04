@@ -546,7 +546,12 @@ def probe_native_image(binary: Path) -> NativeImageProbe:
                 target = binary.parent.parent.parent / relative
                 if not target.is_file() or file_sha256(target) != digest:
                     raise ValueError("native image payload member differs from its identity")
-            if requirements.members.get(f"{binary.parent.parent.name}/bin/{binary.name}") != file_sha256(binary):
+            executable_member = (
+                f"{binary.parent.parent.name}/bin/sd-server.exe"
+                if binary.suffix.lower() == ".exe"
+                else f"{binary.parent.parent.name}/bin/sd-server"
+            )
+            if requirements.members.get(executable_member) != file_sha256(binary):
                 raise ValueError("native image payload does not bind its executable")
             payload_digest = requirements.payload_sha256
     completed = subprocess.run(

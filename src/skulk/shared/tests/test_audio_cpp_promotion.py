@@ -160,6 +160,18 @@ def test_windows_cpu_and_gpu_promotions_select_only_win_amd64(tmp_path: Path) ->
     win_cpu_sha = hashlib.sha256(b"win_amd64").hexdigest()
     assert verifier.verify_artifacts(cpu_dir, "cpu", json.dumps({win_cpu: win_cpu_sha})) == (cpu_dir / win_cpu,)
 
+    posix_expected = {
+        f"skulk_audio_cpp_cpu-0.8.2.post3-py3-none-{platform}.whl": hashlib.sha256(platform.encode()).hexdigest()
+        for platform in ("macosx_15_0_arm64", "manylinux_2_35_x86_64", "manylinux_2_35_aarch64")
+    }
+    assert {
+        wheel.name for wheel in verifier.verify_artifacts(cpu_dir, "cpu", json.dumps(posix_expected))
+    } == set(posix_expected)
+    all_expected = {**posix_expected, win_cpu: win_cpu_sha}
+    assert {
+        wheel.name for wheel in verifier.verify_artifacts(cpu_dir, "cpu", json.dumps(all_expected))
+    } == set(all_expected)
+
     for variant in ("vulkan", "cuda"):
         gpu_dir = tmp_path / variant
         gpu_dir.mkdir()

@@ -41,56 +41,51 @@ def verify_artifacts(
 ) -> tuple[Path, ...]:
     """Check selected wheel bytes and return only the verified publication set.
 
-    CPU promotion requires a JSON filename-to-digest map covering all three
-    supported platforms at one package version. GPU promotion accepts a
-    one-entry filename-to-digest map to select one qualified platform, or the
-    legacy digest when exactly one wheel exists. Only returned paths may be
-    published; downloading another platform does not authorize its promotion.
+    CPU promotion requires a JSON filename-to-digest map covering all four
+    supported platforms, the three POSIX platforms, or Windows (`win_amd64`)
+    alone at one package version. GPU promotion accepts a one-entry
+    filename-to-digest map to select one qualified platform, or the legacy
+    digest when exactly one wheel exists. Only returned paths may be published;
+    downloading another platform does not authorize its promotion.
     """
     wheels = tuple(sorted(directory.glob(f"skulk_audio_cpp_{variant}-*.whl")))
     if variant == "cpu":
         decoded = cast("object", json.loads(expected_sha256, object_pairs_hook=_unique_object))
-        if not isinstance(decoded, dict):
+        if not isinstance(decoded, dict) or not decoded:
             raise ValueError("CPU promotion requires a filename-to-SHA-256 JSON object")
         expected: dict[str, str] = {}
+        selected_platforms: set[str] = set()
+        selected_versions: set[str] = set()
         for name, digest in cast("dict[object, object]", decoded).items():
             if not isinstance(name, str) or not isinstance(digest, str):
                 raise ValueError("CPU wheel names and digests must be strings")
-            expected[name] = digest
-        if len(expected) == 1:
-            name, expected_digest = next(iter(expected.items()))
             selected = _CPU_WHEEL.fullmatch(name)
-            if selected is None or selected.group("platform") != "win_amd64":
-                raise ValueError("single-platform CPU promotion is permitted only for win_amd64")
-            seen_platforms: set[str] = set()
-            for wheel in wheels:
-                match = _CPU_WHEEL.fullmatch(wheel.name)
-                if (
-                    match is None
-                    or match.group("version") != selected.group("version")
-                    or match.group("platform") in seen_platforms
-                ):
-                    raise ValueError(f"unexpected CPU wheel platform or filename: {wheel.name}")
-                seen_platforms.add(match.group("platform"))
-            if name not in {wheel.name for wheel in wheels}:
-                raise ValueError("selected CPU wheel is missing")
-            wheels = (directory / name,)
-        else:
-            if len(wheels) not in {3, 4} or set(expected) != {wheel.name for wheel in wheels}:
-                raise ValueError("CPU promotion requires the complete selected wheel cohort")
-            versions: set[str] = set()
-            cohort_platforms: set[str] = set()
-            for wheel in wheels:
-                match = _CPU_WHEEL.fullmatch(wheel.name)
-                if match is None:
-                    raise ValueError(f"unexpected CPU wheel platform or filename: {wheel.name}")
-                versions.add(match.group("version"))
-                cohort_platforms.add(match.group("platform"))
-            if len(versions) != 1 or frozenset(cohort_platforms) not in {
-                _LEGACY_CPU_PLATFORMS,
-                _ALL_CPU_PLATFORMS,
-            }:
-                raise ValueError("CPU promotion requires one version across all supported platforms")
+            if selected is None or selected.group("platform") in selected_platforms:
+                raise ValueError(f"unexpected CPU wheel platform or filename: {name}")
+            selected_platforms.add(selected.group("platform"))
+            selected_versions.add(selected.group("version"))
+            expected[name] = digest
+        if len(selected_versions) != 1 or frozenset(selected_platforms) not in {
+            frozenset({"win_amd64"}),
+            _LEGACY_CPU_PLATFORMS,
+            _ALL_CPU_PLATFORMS,
+        }:
+            raise ValueError("CPU promotion requires a valid platform cohort at one version")
+        target_version = next(iter(selected_versions))
+        seen_platforms: set[str] = set()
+        for wheel in wheels:
+            match = _CPU_WHEEL.fullmatch(wheel.name)
+            if (
+                match is None
+                or match.group("version") != target_version
+                or match.group("platform") in seen_platforms
+            ):
+                raise ValueError(f"unexpected CPU wheel platform or filename: {wheel.name}")
+            seen_platforms.add(match.group("platform"))
+        available_names = {wheel.name for wheel in wheels}
+        if not (set(expected) <= available_names):
+            raise ValueError("CPU promotion requires the complete selected wheel cohort")
+        wheels = tuple(directory / name for name in sorted(expected))
     elif expected_sha256.lstrip().startswith("{"):
         decoded = cast("object", json.loads(expected_sha256, object_pairs_hook=_unique_object))
         if not isinstance(decoded, dict) or len(decoded) != 1:
