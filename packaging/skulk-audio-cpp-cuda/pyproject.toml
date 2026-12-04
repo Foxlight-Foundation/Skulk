@@ -1,7 +1,7 @@
 [project]
 name = "skulk-audio-cpp-cuda"
-version = "0.8.2.post1"
-description = "Pinned audio.cpp CUDA music server for Skulk on Linux"
+version = "0.8.2.post2"
+description = "Pinned audio.cpp CUDA music server for Skulk"
 readme = "README.md"
 requires-python = ">=3.13"
 license = { text = "Apache-2.0" }
@@ -18,6 +18,7 @@ build-backend = "hatchling.build"
 packages = ["src/skulk_audio_cpp_cuda"]
 artifacts = [
   "src/skulk_audio_cpp_cuda/bin/**",
+  "src/skulk_audio_cpp_cuda/lib/**",
   "src/skulk_audio_cpp_cuda/model_specs/**",
   "src/skulk_audio_cpp_cuda/licenses/**",
 ]

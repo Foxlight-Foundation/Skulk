@@ -379,8 +379,149 @@ jobs:
           path: ${{ env.AUDIO_CPP_PACKAGE_DIR }}/dist/*.whl
           if-no-files-found: error
 
+  build-windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: cpu
+          - variant: vulkan
+          - variant: cuda
+            cuda_arch: "75-real;80-real;86-real;89-real"
+    runs-on: windows-2025
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      VARIANT: ${{ matrix.variant }}
+      CUDA_ARCH: ${{ matrix.cuda_arch }}
+      AUDIO_CPP_PACKAGE_DIR: packaging/skulk-audio-cpp-${{ matrix.variant }}
+      AUDIO_CPP_PACKAGE_MODULE: skulk_audio_cpp_${{ matrix.variant }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Fetch and patch pinned audio.cpp source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git clone --filter=blob:none https://github.com/0xShug0/audio.cpp audio-cpp-src
+          git -C audio-cpp-src checkout --detach $env:AUDIO_CPP_REF
+          if ((git -C audio-cpp-src rev-parse HEAD).Trim() -ne $env:AUDIO_CPP_REF) {
+            throw 'audio.cpp checkout revision mismatch'
+          }
+          if ($env:VARIANT -ne 'cuda') {
+            $patch = "$env:GITHUB_WORKSPACE\packaging\minimax-depth-rng-per-frame.patch"
+            $actual = (Get-FileHash $patch -Algorithm SHA256).Hash.ToLower()
+            if ($actual -ne $env:AUDIO_CPP_PATCH_SHA256) { throw "patch SHA-256 mismatch: $actual" }
+            git -C audio-cpp-src apply --check $patch
+            git -C audio-cpp-src apply $patch
+          }
+          if ($env:VARIANT -eq 'vulkan') {
+            $vpatch = "$env:GITHUB_WORKSPACE\packaging\skulk-audio-cpp-vulkan\minimax-vulkan-f32.patch"
+            $vactual = (Get-FileHash $vpatch -Algorithm SHA256).Hash.ToLower()
+            if ($vactual -ne $env:AUDIO_CPP_VULKAN_PRECISION_PATCH_SHA256) { throw "vulkan patch SHA-256 mismatch: $vactual" }
+            git -C audio-cpp-src apply --check $vpatch
+            git -C audio-cpp-src apply $vpatch
+          }
+      - name: Build Windows audio.cpp server and assemble wheel
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cmakeArgs = @(
+            '-S', 'audio-cpp-src',
+            '-B', 'audio-cpp-build',
+            '-A', 'x64',
+            '-DAUDIOCPP_MODEL_SET=custom',
+            '-DAUDIOCPP_MODELS=ace_step,minimax_music3',
+            '-DAUDIOCPP_BUILD_NATIVE_MODEL_MANAGER=OFF',
+            '-DAUDIOCPP_BUILD_SERVER_FRONTENDS=OFF',
+            '-DAUDIOCPP_DEPLOYMENT_BUILD=OFF',
+            '-DENGINE_ENABLE_NATIVE_CPU=OFF',
+            '-DENGINE_ENABLE_OPENMP=ON',
+            '-DENGINE_ENABLE_HIP=OFF'
+          )
+          $pkgRoot = "$env:AUDIO_CPP_PACKAGE_DIR\src\$env:AUDIO_CPP_PACKAGE_MODULE"
+          New-Item -ItemType Directory -Force -Path "$pkgRoot\bin" | Out-Null
+          if ($env:VARIANT -eq 'cpu') {
+            $cmakeArgs += @('-DENGINE_ENABLE_CUDA=OFF', '-DENGINE_ENABLE_VULKAN=OFF')
+          } elseif ($env:VARIANT -eq 'vulkan') {
+            curl.exe --fail --location --retry 3 `
+              https://sdk.lunarg.com/sdk/download/1.4.357.0/windows/vulkansdk-windows-X64-1.4.357.0.exe `
+              -o vulkansdk.exe
+            $actual = (Get-FileHash vulkansdk.exe -Algorithm SHA256).Hash.ToLower()
+            if ($actual -ne '81f474711e9042f4cd22b31b2f7a8870db2e428b21586fb43dd80150be97310d') {
+              throw "Vulkan SDK SHA-256 mismatch: $actual"
+            }
+            $proc = Start-Process -FilePath .\vulkansdk.exe -ArgumentList '--root','C:\VulkanSDK\1.4.357.0','--accept-licenses','--default-answer','--confirm-command','install' -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "Vulkan SDK installer exited $($proc.ExitCode)" }
+            $env:VULKAN_SDK = 'C:\VulkanSDK\1.4.357.0'
+            $env:PATH = "$env:VULKAN_SDK\Bin;$env:PATH"
+            $cmakeArgs += @(
+              '-DENGINE_ENABLE_CUDA=OFF',
+              '-DENGINE_ENABLE_VULKAN=ON',
+              "-DVulkan_INCLUDE_DIR=$env:VULKAN_SDK\Include",
+              "-DVulkan_LIBRARY=$env:VULKAN_SDK\Lib\vulkan-1.lib",
+              "-DVulkan_GLSLC_EXECUTABLE=$env:VULKAN_SDK\Bin\glslc.exe"
+            )
+          } elseif ($env:VARIANT -eq 'cuda') {
+            curl.exe --fail --location --retry 3 `
+              https://developer.download.nvidia.com/compute/cuda/12.9.1/network_installers/cuda_12.9.1_windows_network.exe `
+              -o cuda_net.exe
+            $actual = (Get-FileHash cuda_net.exe -Algorithm SHA256).Hash.ToLower()
+            if ($actual -ne 'de45c336ab4e9825018b546357dc9de5ded9f89c4f5200ef52b8eeac3b1b4072') {
+              throw "CUDA network installer SHA-256 mismatch: $actual"
+            }
+            $proc = Start-Process -FilePath .\cuda_net.exe -ArgumentList '-s','nvcc_12.9','cudart_12.9','cublas_12.9','cublas_dev_12.9','curand_dev_12.9','visual_studio_integration_12.9' -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "CUDA installer exited $($proc.ExitCode)" }
+            $cudaRoot = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9'
+            $env:CUDA_PATH = $cudaRoot
+            $env:PATH = "$cudaRoot\bin;$env:PATH"
+            $cmakeArgs += @(
+              '-DENGINE_ENABLE_CUDA=ON',
+              '-DENGINE_ENABLE_VULKAN=OFF',
+              '-DCMAKE_CUDA_RUNTIME_LIBRARY=Static',
+              "-DCMAKE_CUDA_ARCHITECTURES=$env:CUDA_ARCH",
+              "-DCUDAToolkit_ROOT=$cudaRoot"
+            )
+            New-Item -ItemType Directory -Force -Path "$pkgRoot\lib" | Out-Null
+            Get-ChildItem "$cudaRoot\bin" -Filter 'cublas*64_*.dll' | ForEach-Object {
+              Copy-Item $_.FullName -Destination "$pkgRoot\lib\"
+            }
+            if (Test-Path "$cudaRoot\EULA.txt") {
+              Copy-Item "$cudaRoot\EULA.txt" "$pkgRoot\lib\CUDA_TOOLKIT_EULA.txt"
+            }
+          }
+          cmake @cmakeArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build audio-cpp-build --config Release --target audiocpp_server --parallel 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $builtExe = @(
+            'audio-cpp-build\bin\Release\audiocpp_server.exe',
+            'audio-cpp-build\bin\audiocpp_server.exe',
+            'audio-cpp-build\Release\audiocpp_server.exe'
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $builtExe) { throw 'audiocpp_server.exe was not found in build output' }
+          Copy-Item $builtExe "$pkgRoot\bin\audiocpp_server.exe"
+          if ($env:VARIANT -ne 'cuda') {
+            & "$pkgRoot\bin\audiocpp_server.exe" --version
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          uv build --wheel $env:AUDIO_CPP_PACKAGE_DIR --out-dir "$env:AUDIO_CPP_PACKAGE_DIR\dist"
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ env.AUDIO_CPP_PACKAGE_DIR }}/dist/*.whl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audio-cpp-windows-amd64-${{ matrix.variant }}
+          path: ${{ env.AUDIO_CPP_PACKAGE_DIR }}/dist/*.whl
+          if-no-files-found: error
+
   publish-index:
-    needs: [build, build-cuda]
+    needs: [build, build-cuda, build-windows]
     if: github.event_name == 'workflow_dispatch' && inputs.publish
     runs-on: ubuntu-latest
     permissions:

@@ -97,12 +97,18 @@ def probe_audio_cpp(binary: str) -> AudioCppProbe:
     A compiled backend is advertised only when its device actually enumerates.
     A loader error, bad source revision, or timeout leaves the engine absent.
     """
+    env = dict(os.environ)
+    if sys.platform == "win32":
+        lib_dir = Path(binary).parent.parent / "lib"
+        if lib_dir.is_dir():
+            existing = env.get("PATH", "")
+            env["PATH"] = f"{lib_dir}{os.pathsep}{existing}" if existing else str(lib_dir)
     try:
         version = subprocess.run(  # noqa: S603 - configured executable
-            [binary, "--version"], capture_output=True, text=True, timeout=20
+            [binary, "--version"], capture_output=True, text=True, timeout=20, env=env
         )
         devices = subprocess.run(  # noqa: S603 - configured executable
-            [binary, "--list-devices"], capture_output=True, text=True, timeout=30
+            [binary, "--list-devices"], capture_output=True, text=True, timeout=30, env=env
         )
     except (OSError, subprocess.SubprocessError) as error:
         return AudioCppProbe(outcome="failed", detail=str(error)[:400])

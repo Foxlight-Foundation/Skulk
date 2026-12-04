@@ -59,7 +59,7 @@ def test_rejects_changed_or_incomplete_cpu_publication(tmp_path: Path, change: s
         (tmp_path / extra).write_bytes(path.read_bytes())
         expected[extra] = expected[name]
     elif change in {"mixed_version", "wrong_platform"}:
-        replacement = name.replace("post2", "post1") if change == "mixed_version" else name.replace("macosx_15_0_arm64", "win_amd64")
+        replacement = name.replace("post2", "post1") if change == "mixed_version" else name.replace("macosx_15_0_arm64", "win32")
         path.rename(tmp_path / replacement)
         expected[replacement] = expected.pop(name)
     else:
@@ -136,7 +136,7 @@ def test_gpu_map_rejects_invalid_selection(tmp_path: Path, change: str) -> None:
     elif change == "changed_bytes":
         (tmp_path / name).write_bytes(b"rebuilt")
     elif change == "wrong_platform":
-        wrong = name.replace("manylinux_2_35_x86_64", "win_amd64")
+        wrong = name.replace("manylinux_2_35_x86_64", "win32")
         (tmp_path / name).rename(tmp_path / wrong)
         selected = {wrong: digest}
     elif change == "extra":
@@ -147,3 +147,24 @@ def test_gpu_map_rejects_invalid_selection(tmp_path: Path, change: str) -> None:
         selected = {name.replace("_cuda-", "_vulkan-"): digest}
     with pytest.raises(ValueError):
         _verifier().verify_artifacts(tmp_path, "cuda", json.dumps(selected))
+
+
+def test_windows_cpu_and_gpu_promotions_select_only_win_amd64(tmp_path: Path) -> None:
+    """Windows win_amd64 wheels can be promoted individually without republishing POSIX wheels."""
+    verifier = _verifier()
+    cpu_dir = tmp_path / "cpu"
+    cpu_dir.mkdir()
+    for platform in ("macosx_15_0_arm64", "manylinux_2_35_x86_64", "manylinux_2_35_aarch64", "win_amd64"):
+        (cpu_dir / f"skulk_audio_cpp_cpu-0.8.2.post3-py3-none-{platform}.whl").write_bytes(platform.encode())
+    win_cpu = "skulk_audio_cpp_cpu-0.8.2.post3-py3-none-win_amd64.whl"
+    win_cpu_sha = hashlib.sha256(b"win_amd64").hexdigest()
+    assert verifier.verify_artifacts(cpu_dir, "cpu", json.dumps({win_cpu: win_cpu_sha})) == (cpu_dir / win_cpu,)
+
+    for variant in ("vulkan", "cuda"):
+        gpu_dir = tmp_path / variant
+        gpu_dir.mkdir()
+        win_gpu = f"skulk_audio_cpp_{variant}-0.8.2.post2-py3-none-win_amd64.whl"
+        (gpu_dir / win_gpu).write_bytes(variant.encode())
+        (gpu_dir / f"skulk_audio_cpp_{variant}-0.8.2.post2-py3-none-manylinux_2_35_x86_64.whl").write_bytes(b"linux")
+        win_gpu_sha = hashlib.sha256(variant.encode()).hexdigest()
+        assert verifier.verify_artifacts(gpu_dir, variant, json.dumps({win_gpu: win_gpu_sha})) == (gpu_dir / win_gpu,)

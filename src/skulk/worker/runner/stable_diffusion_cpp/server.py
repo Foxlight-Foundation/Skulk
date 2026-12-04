@@ -10,6 +10,7 @@ import secrets
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Generator, Sequence
@@ -25,6 +26,10 @@ from skulk.provisioning.stable_diffusion_cpp import (
     probe_native_image,
 )
 from skulk.utils.pydantic_ext import FrozenModel
+from skulk.worker.runner.server_job import (
+    ServerJobGuard,
+    bind_server_to_runner_lifetime,
+)
 
 _MAX_RESPONSE_BYTES = 64 * 1024 * 1024
 _JOB_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -105,6 +110,8 @@ class NativeJob(FrozenModel):
 class NativeImageServer:
     """A single resident native process with bounded requests and deterministic teardown."""
 
+    _server_job: ServerJobGuard | None = None
+
     def __init__(
         self,
         binary: Path,
@@ -131,6 +138,7 @@ class NativeImageServer:
             )
         self._lock = threading.Lock()
         self._process: subprocess.Popen[bytes] | None = None
+        self._server_job = None
         self._client: httpx.Client | None = None
         self._log = log_path.open("wb")
         with socket.socket() as lease:
@@ -141,28 +149,40 @@ class NativeImageServer:
         environment["SKULK_SDCPP_AUTH_TOKEN"] = token
         environment["SKULK_SDCPP_PARENT_PID"] = str(os.getpid())
         try:
-            self._process = subprocess.Popen(
-                [
-                    str(binary),
-                    *arguments,
-                    "--backend",
-                    observed.devices[0],
-                    "--params-backend",
-                    # Unified memory gains no capacity from duplicate CPU/GPU
-                    # parameter copies. GPU residency kept the tested 16 GiB
-                    # Metal default workflow below warning pressure.
-                    observed.devices[0] if compute == "metal" else "cpu",
-                    "--listen-ip",
-                    "127.0.0.1",
-                    "--listen-port",
-                    str(port),
-                ],
-                env=environment,
-                stdin=subprocess.DEVNULL,
-                stdout=self._log,
-                stderr=self._log,
-                start_new_session=True,
-            )
+            command = [
+                str(binary),
+                *arguments,
+                "--backend",
+                observed.devices[0],
+                "--params-backend",
+                # Unified memory gains no capacity from duplicate CPU/GPU
+                # parameter copies. GPU residency kept the tested 16 GiB
+                # Metal default workflow below warning pressure.
+                observed.devices[0] if compute == "metal" else "cpu",
+                "--listen-ip",
+                "127.0.0.1",
+                "--listen-port",
+                str(port),
+            ]
+            if sys.platform == "win32":
+                self._process = subprocess.Popen(
+                    command,
+                    env=environment,
+                    stdin=subprocess.DEVNULL,
+                    stdout=self._log,
+                    stderr=self._log,
+                    creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
+                )
+            else:
+                self._process = subprocess.Popen(
+                    command,
+                    env=environment,
+                    stdin=subprocess.DEVNULL,
+                    stdout=self._log,
+                    stderr=self._log,
+                    start_new_session=True,
+                )
+            self._server_job = bind_server_to_runner_lifetime(self._process)
             self._client = httpx.Client(
                 base_url=f"http://127.0.0.1:{port}",
                 headers={"Authorization": f"Bearer {token}"},
@@ -304,17 +324,29 @@ class NativeImageServer:
                 # A failure observer may already have reaped the native process.
                 # Its former process group is no longer ours to signal.
                 if process.poll() is None:
-                    with contextlib.suppress(ProcessLookupError):
-                        os.killpg(process.pid, signal.SIGTERM)
+                    if sys.platform == "win32":
+                        with contextlib.suppress(OSError):
+                            process.terminate()
+                    else:
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(process.pid, signal.SIGTERM)
                 try:
                     # Large BF16 CUDA contexts can take longer than five seconds
                     # to reclaim. Retain ownership until wait confirms exit.
                     process.wait(timeout=30)
                 except (subprocess.TimeoutExpired, InterruptedError):
                     if process.poll() is None:
-                        with contextlib.suppress(ProcessLookupError):
-                            os.killpg(process.pid, signal.SIGKILL)
+                        if sys.platform == "win32":
+                            with contextlib.suppress(OSError):
+                                process.kill()
+                        else:
+                            with contextlib.suppress(ProcessLookupError):
+                                os.killpg(process.pid, signal.SIGKILL)
                     process.wait(timeout=15)
                 self._process = None
         finally:
+            if self._server_job is not None:
+                with contextlib.suppress(Exception):
+                    self._server_job.close()
+                self._server_job = None
             self._log.close()

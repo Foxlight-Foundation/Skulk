@@ -20,6 +20,8 @@ def wheel_tag(system: str, machine: str) -> str:
         return "py3-none-macosx_15_0_arm64"
     if system == "linux" and machine in _LINUX_TAGS:
         return _LINUX_TAGS[machine]
+    if system == "win32" and machine.lower() in {"amd64", "x86_64"}:
+        return "py3-none-win_amd64"
     raise ValueError(f"unsupported audio.cpp wheel target {system}/{machine}")
 
 

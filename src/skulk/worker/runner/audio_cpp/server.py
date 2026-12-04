@@ -24,6 +24,10 @@ from skulk.worker.runner.audio_cpp.adapter import (
     MusicWav,
     decode_audio_cpp_music_response,
 )
+from skulk.worker.runner.server_job import (
+    ServerJobGuard,
+    bind_server_to_runner_lifetime,
+)
 
 _STARTUP_SECONDS: Final = 600.0
 _REQUEST_SECONDS: Final = 45 * 60.0
@@ -103,6 +107,8 @@ def server_config(
 class AudioCppServer:
     """One supervised sidecar, restricted to the runner's model and backend."""
 
+    _server_job: ServerJobGuard | None = None
+
     def __init__(
         self,
         *,
@@ -130,6 +136,7 @@ class AudioCppServer:
         self.work_dir = work_dir
         self.base_url: str | None = None
         self.process: subprocess.Popen[bytes] | None = None
+        self._server_job = None
         self._log: BinaryIO | None = None
         self._lock = threading.Lock()
 
@@ -155,24 +162,41 @@ class AudioCppServer:
             log = (self.work_dir / "server.log").open("ab")
             self._log = log
             command = [str(self.binary), "--config", str(config_path), "--no-ui"]
-            if sys.platform == "darwin":
-                # macOS has no prctl(PDEATHSIG). A tiny parent watchdog owns
-                # the detached server and kills its process group if the
-                # runner is SIGKILLed before teardown can run.
-                command = [
-                    sys.executable,
-                    str(Path(__file__).with_name("parent_watchdog.py")),
-                    str(os.getpid()),
-                    *command,
-                ]
-            self.process = subprocess.Popen(  # noqa: S603 - pinned executable
-                command,
-                cwd=self.work_dir,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-                preexec_fn=_parent_death_signal if sys.platform == "linux" else None,
-            )
+            env = dict(os.environ)
+            if sys.platform == "win32":
+                lib_dir = self.binary.parent.parent / "lib"
+                if lib_dir.is_dir():
+                    existing = env.get("PATH", "")
+                    env["PATH"] = f"{lib_dir}{os.pathsep}{existing}" if existing else str(lib_dir)
+                self.process = subprocess.Popen(  # noqa: S603 - pinned executable
+                    command,
+                    cwd=self.work_dir,
+                    env=env,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0)),
+                )
+            else:
+                if sys.platform == "darwin":
+                    # macOS has no prctl(PDEATHSIG). A tiny parent watchdog owns
+                    # the detached server and kills its process group if the
+                    # runner is SIGKILLed before teardown can run.
+                    command = [
+                        sys.executable,
+                        str(Path(__file__).with_name("parent_watchdog.py")),
+                        str(os.getpid()),
+                        *command,
+                    ]
+                self.process = subprocess.Popen(  # noqa: S603 - pinned executable
+                    command,
+                    cwd=self.work_dir,
+                    env=env,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                    preexec_fn=_parent_death_signal if sys.platform == "linux" else None,
+                )
+            self._server_job = bind_server_to_runner_lifetime(self.process)
             deadline = time.monotonic() + _STARTUP_SECONDS
             with httpx.Client(timeout=5.0) as client:
                 while time.monotonic() < deadline:
@@ -257,16 +281,29 @@ class AudioCppServer:
         with self._lock:
             process = self.process
             self.process = None
+            job = self._server_job
+            self._server_job = None
         if process is not None and process.poll() is None:
-            with contextlib.suppress(OSError):
-                os.killpg(process.pid, signal.SIGTERM)
+            if sys.platform == "win32":
+                with contextlib.suppress(OSError):
+                    process.terminate()
+            else:
+                with contextlib.suppress(OSError):
+                    os.killpg(process.pid, signal.SIGTERM)
             with contextlib.suppress(subprocess.TimeoutExpired, InterruptedError):
                 process.wait(timeout=5)
             if process.poll() is None:
-                with contextlib.suppress(OSError):
-                    os.killpg(process.pid, signal.SIGKILL)
+                if sys.platform == "win32":
+                    with contextlib.suppress(OSError):
+                        process.kill()
+                else:
+                    with contextlib.suppress(OSError):
+                        os.killpg(process.pid, signal.SIGKILL)
                 with contextlib.suppress(subprocess.TimeoutExpired, InterruptedError):
                     process.wait(timeout=5)
+        if job is not None:
+            with contextlib.suppress(Exception):
+                job.close()
         log = self._log
         self._log = None
         if log is not None:

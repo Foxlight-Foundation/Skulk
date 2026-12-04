@@ -26,7 +26,9 @@ def _candidate(root: Path, *, compute: str = "metal", platform: str = "macosx_15
 def test_promotion_never_includes_an_unselected_architecture(tmp_path: Path) -> None:
     wheel, digest = _candidate(tmp_path)
     _candidate(tmp_path, compute="cuda", platform="manylinux_2_35_aarch64")
+    win_wheel, win_digest = _candidate(tmp_path, compute="vulkan", platform="win_amd64")
     assert verify_artifacts(tmp_path, json.dumps({wheel.name: digest})) == (wheel,)
+    assert verify_artifacts(tmp_path, json.dumps({win_wheel.name: win_digest})) == (win_wheel,)
 
 
 def test_promotion_rejects_changed_qualified_bytes(tmp_path: Path) -> None:

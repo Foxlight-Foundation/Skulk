@@ -9,6 +9,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import zipfile
@@ -40,7 +41,7 @@ COMPATIBLE_PROBE_SOURCES: Final = frozenset({
     "d637cfb935feb2254898a8f1524046c958f3df80",
 })
 SERVER_PATCH_SHA256: Final = (
-    "bd532a36f5f61083e9808d0532ca00b3db7c02886a97d66b53d67a053a90cf5f"
+    "faf5b4dfefa56846ec7c97d3924c45a06097801f295d0fda8b77e3e44ca78228"
 )
 BINARY_ENV: Final = "SKULK_STABLE_DIFFUSION_CPP_BIN"
 ImageCompute = Literal["metal", "cuda", "vulkan", "rocm"]
@@ -96,7 +97,7 @@ class StableDiffusionCppWheel(FrozenModel):
     compute: ImageCompute = Field(
         description="Compiled GPU backend; CPU-only builds are not deliverable."
     )
-    system: Literal["darwin", "linux"] = Field(
+    system: Literal["darwin", "linux", "windows"] = Field(
         description="Supported host operating system."
     )
     architecture: Literal["arm64", "aarch64", "x86_64"] = Field(
@@ -120,6 +121,11 @@ class StableDiffusionCppWheel(FrozenModel):
     def prefix(self) -> str:
         """Return the wheel's fixed runtime payload directory."""
         return f"skulk_stable_diffusion_cpp_{self.compute}/"
+
+    @property
+    def binary_relpath(self) -> str:
+        """Return the platform executable relative path inside the wheel prefix."""
+        return "bin/sd-server.exe" if self.system == "windows" else "bin/sd-server"
 
     @property
     def build_identity(self) -> str:
@@ -485,7 +491,26 @@ class NativeCpuRequirements(FrozenModel):
 
 
 def _host_cpu_features() -> frozenset[str]:
-    if platform.system().lower() != "linux":
+    system = platform.system().lower()
+    if system == "windows" and sys.platform == "win32":
+        import ctypes
+
+        try:
+            kernel32 = ctypes.WinDLL("kernel32")
+            has_feature = kernel32.IsProcessorFeaturePresent
+            has_feature.argtypes = [ctypes.c_uint32]
+            has_feature.restype = ctypes.c_int
+            features: set[str] = set()
+            if has_feature(38):  # PF_SSE4_2_INSTRUCTIONS_AVAILABLE
+                features.add("sse4_2")
+            if has_feature(39):  # PF_AVX_INSTRUCTIONS_AVAILABLE
+                features.add("avx")
+            if has_feature(40):  # PF_AVX2_INSTRUCTIONS_AVAILABLE (x86-64-v3)
+                features.update({"avx2", "fma", "f16c", "bmi2"})
+            return frozenset(features)
+        except (AttributeError, OSError):
+            return frozenset()
+    if system != "linux":
         return frozenset()
     try:
         cpu_info = Path("/proc/cpuinfo").read_text()
@@ -521,7 +546,7 @@ def probe_native_image(binary: Path) -> NativeImageProbe:
                 target = binary.parent.parent.parent / relative
                 if not target.is_file() or file_sha256(target) != digest:
                     raise ValueError("native image payload member differs from its identity")
-            if requirements.members.get(f"{binary.parent.parent.name}/bin/sd-server") != file_sha256(binary):
+            if requirements.members.get(f"{binary.parent.parent.name}/bin/{binary.name}") != file_sha256(binary):
                 raise ValueError("native image payload does not bind its executable")
             payload_digest = requirements.payload_sha256
     completed = subprocess.run(
@@ -600,8 +625,14 @@ def native_image_environment(binary: Path) -> dict[str, str]:
     libraries = binary.parent.parent / "lib"
     for key in ("LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "ROCBLAS_TENSILE_LIBPATH", "HIPBLASLT_TENSILE_LIBPATH"):
         environment.pop(key, None)
-    if platform.system().lower() == "linux":
+    system = platform.system().lower()
+    if system == "linux":
         environment["LD_LIBRARY_PATH"] = str(libraries)
+    elif system == "windows" and libraries.is_dir():
+        existing_path = environment.get("PATH", "")
+        environment["PATH"] = (
+            f"{libraries}{os.pathsep}{existing_path}" if existing_path else str(libraries)
+        )
     for key, component in (("ROCBLAS_TENSILE_LIBPATH", "rocblas"), ("HIPBLASLT_TENSILE_LIBPATH", "hipblaslt")):
         directory = libraries / component / "library"
         if directory.is_dir():
@@ -694,7 +725,7 @@ def wheel_for_host(
     system = platform.system().lower()
     machine = (
         {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
-        if system == "linux"
+        if system in {"linux", "windows"}
         else machine
     )
     # Manual extraction bypasses pip's compatibility check. Use its standard
@@ -799,7 +830,7 @@ def prepared_native_image(
 
 def _verify_payload(root: Path, wheel: StableDiffusionCppWheel) -> Path | None:
     archive_path = root / wheel.filename
-    binary = root / wheel.prefix / "bin/sd-server"
+    binary = root / wheel.prefix / wheel.binary_relpath
     if (
         not archive_path.is_file()
         or archive_path.stat().st_size > (wheel.size_bytes or _MAX_PACKAGE_BYTES)
@@ -847,7 +878,7 @@ def install_native_image(
     env = os.environ if environ is None else environ
     explicit = env.get(BINARY_ENV, "").strip()
     managed_default = explicit and any(
-        Path(explicit) == _root(item) / item.prefix / "bin/sd-server"
+        Path(explicit) == _root(item) / item.prefix / item.binary_relpath
         for item in _known_wheels()
     )
     if explicit and not managed_default:
@@ -957,7 +988,7 @@ def install_native_image(
                                 destination.open("wb") as target,
                             ):
                                 shutil.copyfileobj(source, target)
-                (staging / wheel.prefix / "bin/sd-server").chmod(0o755)
+                (staging / wheel.prefix / wheel.binary_relpath).chmod(0o755)
                 binary = _verify_payload(staging, wheel)
                 if binary is None:
                     raise ImageEngineInstallError(
@@ -976,7 +1007,7 @@ def install_native_image(
                         "prepared binary cannot serve the selected GPU",
                     )
                 staging.rename(root)
-                binary = root / wheel.prefix / "bin/sd-server"
+                binary = root / wheel.prefix / wheel.binary_relpath
         observed = probe_native_image(binary)
         if (
             observed.build_identity != expected_build

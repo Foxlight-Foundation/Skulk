@@ -18,13 +18,18 @@ from typing import Literal
 
 SOURCE_REVISION = "b13a48219d5cdf408edcb93da6cd69b612ed03d3"
 GGML_REVISION = "dc998771e700d49bbdf9a39cede22bb5b3311767"
-PATCH_SHA256 = "bd532a36f5f61083e9808d0532ca00b3db7c02886a97d66b53d67a053a90cf5f"
-VERSION = "0.1.0.post3"
+PATCH_SHA256 = "faf5b4dfefa56846ec7c97d3924c45a06097801f295d0fda8b77e3e44ca78228"
+COMPATIBLE_PATCH_SHA256S = frozenset({
+    PATCH_SHA256,
+    "bd532a36f5f61083e9808d0532ca00b3db7c02886a97d66b53d67a053a90cf5f",
+})
+VERSION = "0.1.0.post4"
 Variant = Literal["metal", "cuda", "vulkan", "rocm"]
 PLATFORMS = {
     "macosx_15_0_arm64": ("darwin", "arm64"),
     "manylinux_2_35_x86_64": ("linux", "x86_64"),
     "manylinux_2_35_aarch64": ("linux", "aarch64"),
+    "win_amd64": ("windows", "x86_64"),
 }
 
 
@@ -69,8 +74,14 @@ def assemble_wheel(
         raise ValueError("server lifecycle patch differs from its digest")
     if _git(source, "diff", "--", ":!examples/server") or _git(source / "ggml", "diff"):
         raise ValueError("unrecorded native source changes are not publishable")
-    binary = build / "bin/sd-server"
-    if not binary.is_file():
+    binary_name = "sd-server.exe" if platform_tag == "win_amd64" else "sd-server"
+    candidates = (
+        (build / f"bin/{binary_name}", build / f"bin/Release/{binary_name}")
+        if platform_tag == "win_amd64"
+        else (build / f"bin/{binary_name}",)
+    )
+    binary = next((path for path in candidates if path.is_file()), None)
+    if binary is None:
         raise ValueError("native server was not built")
     cache = (build / "CMakeCache.txt").read_text()
     if (
@@ -95,24 +106,27 @@ def assemble_wheel(
     }
     required_cpu_features = (
         sorted(feature for key, feature in cpu_flags.items() if cache_values.get(key) == "ON")
-        if platform_tag.endswith("x86_64")
+        if platform_tag.endswith("x86_64") or platform_tag == "win_amd64"
         else []
     )
     if variant == "metal" and cache_values.get("CMAKE_OSX_DEPLOYMENT_TARGET") != "15.0":
         raise ValueError("Metal wheel deployment target differs from its wheel tag")
     # A developer image can silently add NCCL when its headers are present.
     # Single-GPU image serving must not inherit that extra loader dependency.
-    if variant == "cuda" and cache_values.get("GGML_CUDA_NCCL") != "OFF":
+    if variant == "cuda" and (
+        cache_values.get("GGML_CUDA_NCCL", "OFF" if platform_tag == "win_amd64" else None)
+        != "OFF"
+    ):
         raise ValueError("single-GPU CUDA wheels require NCCL explicitly disabled")
     module = f"skulk_stable_diffusion_cpp_{variant}"
     distribution = f"{module}-{VERSION}.dist-info"
-    payload: dict[str, bytes] = {f"{module}/bin/sd-server": binary.read_bytes()}
+    payload: dict[str, bytes] = {f"{module}/bin/{binary_name}": binary.read_bytes()}
     payload[f"{module}/__init__.py"] = (
         '"""Locate the pinned native image engine payload."""\n'
         "from pathlib import Path\n\n"
         "def binary_path() -> Path:\n"
         '    """Return the native executable shipped by this platform wheel."""\n'
-        '    return Path(__file__).parent / "bin" / "sd-server"\n'
+        f'    return Path(__file__).parent / "bin" / "{binary_name}"\n'
     ).encode()
     licenses = {
         "STABLE_DIFFUSION_CPP_LICENSE.txt": source / "LICENSE",
@@ -135,7 +149,7 @@ def assemble_wheel(
         "server_patch_sha256": PATCH_SHA256,
         "backend": variant,
         "platform_tag": platform_tag,
-        "binary_sha256": hashlib.sha256(payload[f"{module}/bin/sd-server"]).hexdigest(),
+        "binary_sha256": hashlib.sha256(payload[f"{module}/bin/{binary_name}"]).hexdigest(),
         "required_cpu_features": required_cpu_features,
         "members": {
             name: hashlib.sha256(data).hexdigest()
@@ -175,7 +189,7 @@ def assemble_wheel(
             item = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
             item.compress_type = zipfile.ZIP_DEFLATED
             item.external_attr = (
-                0o100755 if name.endswith("/bin/sd-server") else 0o100644
+                0o100755 if name.endswith(f"/bin/{binary_name}") else 0o100644
             ) << 16
             archive.writestr(item, data)
     system, architecture = PLATFORMS[platform_tag]
