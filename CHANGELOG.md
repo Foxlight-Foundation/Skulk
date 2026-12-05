@@ -7,6 +7,12 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- Count the thinking of a Gemma 4 tool call on `llama_server`. Gemma 4 is
+  served without the server's own reasoning split, so its thinking is inside
+  `content`, beside a tool call as much as in a prose answer. The tools path
+  counted it only for a prose answer, and a tool call reported 0
+  `reasoning_tokens`.
+
 - Report thinking tokens on the llama.cpp and vLLM engines.
   `usage.completion_tokens_details.reasoning_tokens` was always 0 on
   `llama_server`, `llama_cpp` and `vllm`, for streamed replies, replies to a

@@ -1800,10 +1800,21 @@ class Runner(ServedConcurrentDispatch):
                 stats, self._admission_concurrency(task.task_id)
             )
         reasoning = message.get("reasoning_content") or ""
+        content = message.get("content") or ""
         # The thinking that led to the reply is part of its token count
         # whether the reply is a tool call or prose.
         thinking = ReasoningText()
         thinking.add(reasoning)
+        # A channel-marked model (Gemma 4) is served without the server's
+        # reasoning split, so its thinking is inside ``content``, beside a
+        # tool call as much as in a prose answer. Split it once, here.
+        channel_pieces: list[tuple[str, bool]] | None = None
+        if content and self._uses_channel_parser:
+            parser = GemmaChannelTextParser()
+            channel_pieces = parser.feed(content) + parser.flush()
+            for text, is_thinking in channel_pieces:
+                if is_thinking:
+                    thinking.add(text)
         tool_calls = tool_calls_from_message(message)
         if tool_calls:
             self.event_sender.send(
@@ -1824,21 +1835,14 @@ class Runner(ServedConcurrentDispatch):
         # Preserve the server's finish_reason (e.g. "length" when the answer hit
         # max_tokens) rather than hard-coding "stop", so a truncated prose answer
         # still signals truncation to the client.
-        content = message.get("content") or ""
         if reasoning:
             self._send_token(command_id, model_id, reasoning, is_thinking=True)
-        if content:
-            if self._uses_channel_parser:
-                # Reparse Gemma 4's <|channel> markers out of the prose answer.
-                parser = GemmaChannelTextParser()
-                for text, is_thinking in parser.feed(content) + parser.flush():
-                    if is_thinking:
-                        thinking.add(text)
-                    self._send_token(
-                        command_id, model_id, text, is_thinking=is_thinking
-                    )
-            else:
-                self._send_token(command_id, model_id, content)
+        if channel_pieces is not None:
+            # Gemma 4's <|channel> markers, split out of the prose answer.
+            for text, is_thinking in channel_pieces:
+                self._send_token(command_id, model_id, text, is_thinking=is_thinking)
+        elif content:
+            self._send_token(command_id, model_id, content)
         finish = map_finish_reason(choice.get("finish_reason")) or "stop"
         self._send_token(
             command_id,
