@@ -183,6 +183,10 @@ class NativeImageServer:
                     start_new_session=True,
                 )
             self._server_job = bind_server_to_runner_lifetime(self._process)
+            if sys.platform == "win32" and self._server_job is None:
+                raise RuntimeError(
+                    "native image server could not be bound to a Windows lifetime job"
+                )
             self._client = httpx.Client(
                 base_url=f"http://127.0.0.1:{port}",
                 headers={"Authorization": f"Bearer {token}"},

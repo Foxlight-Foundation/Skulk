@@ -197,6 +197,11 @@ class AudioCppServer:
                     preexec_fn=_parent_death_signal if sys.platform == "linux" else None,
                 )
             self._server_job = bind_server_to_runner_lifetime(self.process)
+            if sys.platform == "win32" and self._server_job is None:
+                self.teardown()
+                raise RuntimeError(
+                    "audio.cpp could not be bound to a Windows lifetime job"
+                )
             deadline = time.monotonic() + _STARTUP_SECONDS
             with httpx.Client(timeout=5.0) as client:
                 while time.monotonic() < deadline:

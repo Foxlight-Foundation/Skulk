@@ -6,6 +6,8 @@ import signal
 import subprocess
 import threading
 from collections.abc import Iterator
+from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -258,4 +260,52 @@ def test_uncertain_submission_closes_producer(
     monkeypatch.setattr(producer, "close", lambda: closed.append(True))
     with pytest.raises(ValueError):
         list(producer.generate({}, threading.Event()))
+    assert closed == [True]
+
+
+def test_windows_missing_job_guard_closes_native_image_server_before_readiness(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A spawned Windows native image server without job custody must fail closed."""
+    from skulk.provisioning.stable_diffusion_cpp import NativeImageProbe
+    from skulk.worker.runner.stable_diffusion_cpp import server as sd_server
+
+    binary = tmp_path / "sd-server.exe"
+    binary.write_bytes(b"pe")
+    closed: list[bool] = []
+    fake_proc = SimpleNamespace(pid=9876, poll=lambda: None)
+    probe = NativeImageProbe(
+        source_revision="a" * 40,
+        binary_sha256="b" * 64,
+        devices=("Vulkan0",),
+        computes=("vulkan",),
+    )
+
+    def ready_probe(_path: Path) -> NativeImageProbe:
+        return probe
+
+    def spawn_fake(*_args: object, **_kwargs: object) -> object:
+        return fake_proc
+
+    def missing_job(_proc: object) -> None:
+        return None
+
+    def record_close(_self: NativeImageServer) -> None:
+        closed.append(True)
+
+    monkeypatch.setattr(sd_server, "probe_native_image", ready_probe)
+    monkeypatch.setattr(sd_server.sys, "platform", "win32")
+    monkeypatch.setattr(sd_server.subprocess, "Popen", spawn_fake)
+    monkeypatch.setattr(
+        sd_server, "bind_server_to_runner_lifetime", missing_job
+    )
+    monkeypatch.setattr(NativeImageServer, "close", record_close)
+    with pytest.raises(RuntimeError, match="Windows lifetime job"):
+        NativeImageServer(
+            binary=binary,
+            expected_build=probe.build_identity,
+            backend="stable_diffusion_cpp-vulkan",
+            arguments=("--diffusion-model", "model.gguf"),
+            log_path=tmp_path / "server.log",
+        )
     assert closed == [True]

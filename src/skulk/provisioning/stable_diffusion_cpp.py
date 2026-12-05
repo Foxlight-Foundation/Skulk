@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 import platform
@@ -490,26 +491,37 @@ class NativeCpuRequirements(FrozenModel):
     )
 
 
+_WINDOWS_NUMPY_CPU_FEATURES: Final[tuple[tuple[str, CpuInstruction], ...]] = (
+    ("SSE42", "sse4_2"),
+    ("AVX", "avx"),
+    ("AVX2", "avx2"),
+    ("FMA3", "fma"),
+    ("F16C", "f16c"),
+    ("BMI2", "bmi2"),
+)
+
+
+def _windows_cpu_features() -> frozenset[str]:
+    """Read independent x86-64 CPUID + XGETBV feature flags via NumPy's C detector."""
+    try:
+        umath = importlib.import_module("numpy._core._multiarray_umath")
+    except ImportError:
+        return frozenset()
+    raw: object = getattr(umath, "__cpu_features__", None)
+    if not isinstance(raw, Mapping):
+        return frozenset()
+    feature_map = cast("Mapping[str, object]", raw)
+    return frozenset(
+        instruction
+        for key, instruction in _WINDOWS_NUMPY_CPU_FEATURES
+        if feature_map.get(key) is True
+    )
+
+
 def _host_cpu_features() -> frozenset[str]:
     system = platform.system().lower()
     if system == "windows" and sys.platform == "win32":
-        import ctypes
-
-        try:
-            kernel32 = ctypes.WinDLL("kernel32")
-            has_feature = kernel32.IsProcessorFeaturePresent
-            has_feature.argtypes = [ctypes.c_uint32]
-            has_feature.restype = ctypes.c_int
-            features: set[str] = set()
-            if has_feature(38):  # PF_SSE4_2_INSTRUCTIONS_AVAILABLE
-                features.add("sse4_2")
-            if has_feature(39):  # PF_AVX_INSTRUCTIONS_AVAILABLE
-                features.add("avx")
-            if has_feature(40):  # PF_AVX2_INSTRUCTIONS_AVAILABLE (x86-64-v3)
-                features.update({"avx2", "fma", "f16c", "bmi2"})
-            return frozenset(features)
-        except (AttributeError, OSError):
-            return frozenset()
+        return _windows_cpu_features()
     if system != "linux":
         return frozenset()
     try:
