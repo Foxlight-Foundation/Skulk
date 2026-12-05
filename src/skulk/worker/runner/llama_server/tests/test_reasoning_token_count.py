@@ -24,6 +24,9 @@ from skulk.shared.types.memory import Memory
 from skulk.shared.types.tasks import TextGeneration
 from skulk.shared.types.text_generation import TextGenerationTaskParams
 from skulk.shared.types.worker.instances import InstanceId
+from skulk.worker.runner.llama_server.channel_text_parser import (
+    GemmaChannelTextParser,
+)
 from skulk.worker.runner.llama_server.runner import Runner
 
 
@@ -312,3 +315,135 @@ def test_tool_call_reports_the_thinking_that_led_to_it(monkeypatch: Any) -> None
     assert usage is not None
     assert usage.completion_tokens == 20
     assert usage.completion_tokens_details.reasoning_tokens == 5
+
+
+CHANNEL_CONTENT = (
+    "<|channel>thought\nThe user wants the weather in Paris, so I call the "
+    "tool.<channel|>"
+)
+
+
+def _channel_thinking(content: str) -> str:
+    parser = GemmaChannelTextParser()
+    pieces = parser.feed(content) + parser.flush()
+    return "".join(text for text, is_thinking in pieces if is_thinking)
+
+
+def test_tool_call_counts_thinking_kept_inside_content(monkeypatch: Any) -> None:
+    # What a running Gemma 4 server returns for a tool call with thinking on:
+    # no reasoning_content, and the thinking channel inside content.
+    task = _task(tools=True)
+    events: list[object] = []
+    server = _Server(
+        payload={
+            "choices": [
+                {
+                    "message": {
+                        "content": CHANNEL_CONTENT,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "get_weather",
+                                    "arguments": '{"city":"Paris"}',
+                                },
+                            }
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+            "usage": {"prompt_tokens": 71, "completion_tokens": 74},
+        }
+    )
+    runner = _runner(events, monkeypatch, task, server)
+    runner._uses_channel_parser = True
+
+    runner._generate_with_tools(task, {}, ModelId("m"), task.command_id)
+
+    calls = [
+        e.chunk
+        for e in events
+        if isinstance(e, ChunkGenerated) and isinstance(e.chunk, ToolCallChunk)
+    ]
+    assert len(calls) == 1
+    expected = _channel_thinking(CHANNEL_CONTENT)
+    assert expected.strip() != ""
+    usage = calls[0].usage
+    assert usage is not None
+    assert usage.completion_tokens == 74
+    assert usage.completion_tokens_details.reasoning_tokens == len(expected.split())
+    assert server.tokenized == [expected]
+
+
+def test_tool_call_with_an_empty_thinking_channel_counts_nothing(
+    monkeypatch: Any,
+) -> None:
+    # Thinking off: the server still returns an empty channel in content.
+    task = _task(tools=True)
+    events: list[object] = []
+    server = _Server(
+        payload={
+            "choices": [
+                {
+                    "message": {
+                        "content": "<|channel>thought\n<channel|>",
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "get_weather", "arguments": "{}"},
+                            }
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+            "usage": {"prompt_tokens": 73, "completion_tokens": 15},
+        }
+    )
+    runner = _runner(events, monkeypatch, task, server)
+    runner._uses_channel_parser = True
+
+    runner._generate_with_tools(task, {}, ModelId("m"), task.command_id)
+
+    calls = [
+        e.chunk
+        for e in events
+        if isinstance(e, ChunkGenerated) and isinstance(e.chunk, ToolCallChunk)
+    ]
+    assert len(calls) == 1
+    assert calls[0].usage is not None
+    assert calls[0].usage.completion_tokens_details.reasoning_tokens == 0
+
+
+def test_channel_marked_prose_answer_to_a_tools_request(monkeypatch: Any) -> None:
+    task = _task(tools=True)
+    events: list[object] = []
+    content = "<|channel>thought\nno tool is needed here<channel|>It is sunny."
+    server = _Server(
+        payload={
+            "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 40, "completion_tokens": 20},
+        }
+    )
+    runner = _runner(events, monkeypatch, task, server)
+    runner._uses_channel_parser = True
+
+    runner._generate_with_tools(task, {}, ModelId("m"), task.command_id)
+
+    chunks = [
+        e.chunk
+        for e in events
+        if isinstance(e, ChunkGenerated) and isinstance(e.chunk, TokenChunk)
+    ]
+    thinking_sent = "".join(c.text for c in chunks if c.is_thinking)
+    visible_sent = "".join(c.text for c in chunks if not c.is_thinking)
+    assert thinking_sent == _channel_thinking(content)
+    assert visible_sent == "It is sunny."
+    usage = _terminal(events).usage
+    assert usage is not None
+    assert usage.completion_tokens_details.reasoning_tokens == len(
+        thinking_sent.split()
+    )
