@@ -7,6 +7,15 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- Report thinking tokens on the llama.cpp and vLLM engines.
+  `usage.completion_tokens_details.reasoning_tokens` was always 0 on
+  `llama_server`, `llama_cpp` and `vllm`, for streamed replies, replies to a
+  request with tools, and tool calls. llama.cpp reports no thinking count, so
+  Skulk now counts the reply's thinking text with the model's own tokenizer
+  when the reply ends. vLLM reports the count itself, with the number of
+  prompt tokens it reused, and Skulk now passes both on instead of rebuilding
+  usage without them.
+
 - Count thinking tokens on the built-in MLX engine when the prompt opens the
   thinking block. A reasoning template can end the prompt with the opening
   marker, so the model never emits it; the count waited for that marker and

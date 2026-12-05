@@ -58,7 +58,7 @@ from typing import Any, Final, Literal, NamedTuple, cast
 import httpx
 import psutil
 
-from skulk.api.types import GenerationStats
+from skulk.api.types import GenerationStats, Usage
 from skulk.download.download_utils import build_model_path
 from skulk.shared.backends import VLLM_BIN_ENV
 from skulk.shared.models.engine_memory_settings import (
@@ -110,6 +110,7 @@ from skulk.worker.runner.diagnostics import record_runner_phase, runner_phase
 from skulk.worker.runner.generation_stats import (
     StreamStatsClock,
     blocking_call_stats,
+    engine_usage,
     subprocess_peak_memory,
 )
 from skulk.worker.runner.llama_cpp.runner import (
@@ -1369,7 +1370,12 @@ class Runner(ServedConcurrentDispatch):
         # stats here. The blocking usage does include prompt_tokens_details
         # (the server runs with --enable-prompt-tokens-details), but these
         # stats do not yet subtract its cached prefix.
-        stats = blocking_call_stats(result.get("usage"), request_seconds, None)
+        raw_usage = result.get("usage")
+        # vLLM's own usage, with its thinking-token count, is passed on.
+        usage = engine_usage(
+            cast("dict[str, Any]", raw_usage) if isinstance(raw_usage, dict) else None
+        )
+        stats = blocking_call_stats(raw_usage, request_seconds, None)
         if stats is not None:
             stats = stats.model_copy(
                 update={"peak_memory_usage": self._server_peak_memory()}
@@ -1386,7 +1392,7 @@ class Runner(ServedConcurrentDispatch):
                     chunk=ToolCallChunk(
                         model=model_id,
                         tool_calls=tool_calls,
-                        usage=None,
+                        usage=usage,
                         stats=stats,
                     ),
                 )
@@ -1414,7 +1420,9 @@ class Runner(ServedConcurrentDispatch):
             if raw_finish == "content_filter"
             else map_finish_reason(raw_finish)
         ) or "stop"
-        self._send_token(command_id, model_id, "", finish_reason=finish, stats=stats)
+        self._send_token(
+            command_id, model_id, "", finish_reason=finish, stats=stats, usage=usage
+        )
 
     def _generate_streaming(
         self,
@@ -1532,12 +1540,16 @@ class Runner(ServedConcurrentDispatch):
                 tail = scrub.flush()
                 if tail:
                     self._send_token(command_id, model_id, tail)
+            # vLLM counts the reply's thinking tokens itself when the model
+            # has a reasoning parser, and the reused part of the prompt; its
+            # usage is passed on as it stands.
             self._send_token(
                 command_id,
                 model_id,
                 "",
                 finish_reason=finish_reason or "stop",
                 stats=final_stats(),
+                usage=engine_usage(last_usage),
             )
 
     def _server_peak_memory(self) -> Memory:
@@ -1561,6 +1573,7 @@ class Runner(ServedConcurrentDispatch):
         is_thinking: bool = False,
         finish_reason: Any = None,
         stats: GenerationStats | None = None,
+        usage: Usage | None = None,
     ) -> None:
         """Emit one TokenChunk; skip empty non-terminal chunks."""
         if not text and finish_reason is None:
@@ -1572,7 +1585,7 @@ class Runner(ServedConcurrentDispatch):
                     model=model_id,
                     text=text,
                     token_id=-1,  # the OpenAI proxy stream does not expose ids
-                    usage=None,
+                    usage=usage,
                     finish_reason=finish_reason,
                     is_thinking=is_thinking,
                     stats=stats,

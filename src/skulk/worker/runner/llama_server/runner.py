@@ -41,7 +41,7 @@ from typing import Any, Final, Literal, NamedTuple, cast
 
 import httpx
 
-from skulk.api.types import GenerationStats
+from skulk.api.types import GenerationStats, Usage
 from skulk.shared.backends import LLAMA_SERVER_BIN_ENV
 from skulk.shared.constants import (
     CONTEXT_LENGTH_EXCEEDED_PREFIX,
@@ -95,11 +95,13 @@ from skulk.worker.runner.audio_cpp import parent_watchdog
 from skulk.worker.runner.bootstrap import logger
 from skulk.worker.runner.diagnostics import record_runner_phase, runner_phase
 from skulk.worker.runner.generation_stats import (
+    ReasoningText,
     StreamStatsClock,
     blocking_call_stats,
     served_stream_stats,
     stats_from_llama_server_timings,
     subprocess_peak_memory,
+    usage_with_reasoning,
 )
 from skulk.worker.runner.llama_cpp.runner import (
     generation_kwargs,
@@ -584,6 +586,11 @@ _HEALTH_DEADLINE_S: Final = 600.0
 # subprocess is still alive (dead server between requests must crash the
 # runner, not wedge it Ready).
 _LIVENESS_POLL_S: Final = 2.0
+
+# How long the count of a finished reply's thinking tokens may take. The
+# server answers a tokenizer request in milliseconds without a generation
+# slot; past this bound the count is given up and reported as zero.
+_TOKEN_COUNT_TIMEOUT_S: Final = 5.0
 
 
 class _StreamDelta(NamedTuple):
@@ -1612,6 +1619,15 @@ class Runner(ServedConcurrentDispatch):
             return self.stamp_runner_stats(base, admission_in_flight)
 
         emitted_finish = False
+        # llama-server reports one completion count; the thinking part of it
+        # is counted from the thinking text when the reply ends.
+        thinking = ReasoningText()
+
+        def final_usage(stats: GenerationStats) -> Usage | None:
+            return usage_with_reasoning(
+                stats, thinking.count(self._count_text_tokens)
+            )
+
         # Gemma 4 emits its reasoning as literal <|channel> markers in content;
         # reparse them here (llama-server can't) into reasoning/content chunks.
         parser = GemmaChannelTextParser() if self._uses_channel_parser else None
@@ -1649,6 +1665,7 @@ class Runner(ServedConcurrentDispatch):
                     # One SSE delta per generated token piece.
                     clock.mark_piece()
                 if delta.reasoning:
+                    thinking.add(delta.reasoning)
                     self._send_token(
                         command_id, model_id, delta.reasoning, is_thinking=True
                     )
@@ -1656,6 +1673,8 @@ class Runner(ServedConcurrentDispatch):
                     if parser is not None:
                         for text, is_thinking in parser.feed(delta.content):
                             emit = text if is_thinking else _content_pieces(text)
+                            if is_thinking:
+                                thinking.add(text)
                             if emit or is_thinking:
                                 self._send_token(
                                     command_id, model_id, emit, is_thinking=is_thinking
@@ -1668,6 +1687,8 @@ class Runner(ServedConcurrentDispatch):
                     if parser is not None:
                         for text, is_thinking in parser.flush():
                             emit = text if is_thinking else _content_pieces(text)
+                            if is_thinking:
+                                thinking.add(text)
                             if emit or is_thinking:
                                 self._send_token(
                                     command_id, model_id, emit, is_thinking=is_thinking
@@ -1676,12 +1697,14 @@ class Runner(ServedConcurrentDispatch):
                         tail = scrub.flush()
                         if tail:
                             self._send_token(command_id, model_id, tail)
+                    stats = final_stats()
                     self._send_token(
                         command_id,
                         model_id,
                         "",
                         finish_reason=delta.finish,
-                        stats=final_stats(),
+                        stats=stats,
+                        usage=final_usage(stats),
                     )
                     emitted_finish = True
         # Guarantee a terminal chunk so the consumer's stream closes even if the
@@ -1690,6 +1713,8 @@ class Runner(ServedConcurrentDispatch):
             if parser is not None:
                 for text, is_thinking in parser.flush():
                     emit = text if is_thinking else _content_pieces(text)
+                    if is_thinking:
+                        thinking.add(text)
                     if emit or is_thinking:
                         self._send_token(
                             command_id, model_id, emit, is_thinking=is_thinking
@@ -1698,8 +1723,14 @@ class Runner(ServedConcurrentDispatch):
                 tail = scrub.flush()
                 if tail:
                     self._send_token(command_id, model_id, tail)
+            stats = final_stats()
             self._send_token(
-                command_id, model_id, "", finish_reason="stop", stats=final_stats()
+                command_id,
+                model_id,
+                "",
+                finish_reason="stop",
+                stats=stats,
+                usage=final_usage(stats),
             )
 
     def _generate_with_tools(
@@ -1768,13 +1799,23 @@ class Runner(ServedConcurrentDispatch):
             stats = self.stamp_runner_stats(
                 stats, self._admission_concurrency(task.task_id)
             )
+        reasoning = message.get("reasoning_content") or ""
+        # The thinking that led to the reply is part of its token count
+        # whether the reply is a tool call or prose.
+        thinking = ReasoningText()
+        thinking.add(reasoning)
         tool_calls = tool_calls_from_message(message)
         if tool_calls:
             self.event_sender.send(
                 ChunkGenerated(
                     command_id=command_id,
                     chunk=ToolCallChunk(
-                        model=model_id, tool_calls=tool_calls, usage=None, stats=stats
+                        model=model_id,
+                        tool_calls=tool_calls,
+                        usage=usage_with_reasoning(
+                            stats, thinking.count(self._count_text_tokens)
+                        ),
+                        stats=stats,
                     ),
                 )
             )
@@ -1783,7 +1824,6 @@ class Runner(ServedConcurrentDispatch):
         # Preserve the server's finish_reason (e.g. "length" when the answer hit
         # max_tokens) rather than hard-coding "stop", so a truncated prose answer
         # still signals truncation to the client.
-        reasoning = message.get("reasoning_content") or ""
         content = message.get("content") or ""
         if reasoning:
             self._send_token(command_id, model_id, reasoning, is_thinking=True)
@@ -1792,13 +1832,46 @@ class Runner(ServedConcurrentDispatch):
                 # Reparse Gemma 4's <|channel> markers out of the prose answer.
                 parser = GemmaChannelTextParser()
                 for text, is_thinking in parser.feed(content) + parser.flush():
+                    if is_thinking:
+                        thinking.add(text)
                     self._send_token(
                         command_id, model_id, text, is_thinking=is_thinking
                     )
             else:
                 self._send_token(command_id, model_id, content)
         finish = map_finish_reason(choice.get("finish_reason")) or "stop"
-        self._send_token(command_id, model_id, "", finish_reason=finish, stats=stats)
+        self._send_token(
+            command_id,
+            model_id,
+            "",
+            finish_reason=finish,
+            stats=stats,
+            usage=usage_with_reasoning(
+                stats, thinking.count(self._count_text_tokens)
+            ),
+        )
+
+    def _count_text_tokens(self, text: str) -> int:
+        """Count a text's tokens with the served model's own tokenizer.
+
+        Asks the server's ``/tokenize`` on a connection of its own, bounded by
+        ``_TOKEN_COUNT_TIMEOUT_S``: the reply it is asked for is already
+        complete, and a server that does not answer must not hold its last
+        chunk back for long.
+
+        Args:
+            text: The text to count.
+
+        Returns:
+            The number of tokens, without the tokenizer's special tokens.
+
+        Raises:
+            httpx.HTTPError: The server did not answer in time or refused.
+            ValueError: The server's reply held no token list.
+        """
+        assert self.base_url is not None
+        with httpx.Client(timeout=_TOKEN_COUNT_TIMEOUT_S) as client:
+            return len(server_tokenize(client, self.base_url, text, add_special=False))
 
     def _server_peak_memory(self) -> Memory:
         """Peak RSS of the llama-server child, or zero when unmeasurable.
@@ -1822,6 +1895,7 @@ class Runner(ServedConcurrentDispatch):
         is_thinking: bool = False,
         finish_reason: Any = None,
         stats: GenerationStats | None = None,
+        usage: Usage | None = None,
     ) -> None:
         """Emit one TokenChunk; skip empty non-terminal chunks."""
         if not text and finish_reason is None:
@@ -1833,7 +1907,7 @@ class Runner(ServedConcurrentDispatch):
                     model=model_id,
                     text=text,
                     token_id=-1,  # the OpenAI proxy stream does not expose ids
-                    usage=None,
+                    usage=usage,
                     finish_reason=finish_reason,
                     is_thinking=is_thinking,
                     stats=stats,
