@@ -17,6 +17,14 @@ This project records release notes here and mirrors public-facing notes in
   joined to a space the detokenizer held back, which a text comparison
   missed.
 
+- Start an answer at its text on the built-in MLX engine. A model writes blank
+  lines between the end of its thinking and its answer, and the MLX engine
+  passed them on, so `content` began with `\n\n` after a thinking block. The
+  visible text that follows a closed thinking block now starts at its first
+  character that is not whitespace, as it does on the llama.cpp engines.
+  Whitespace inside the answer, thinking text, and replies without a thinking
+  block are unchanged.
+
 - Bring a model back when the one machine it ran on restarts. Restart recovery
   only ran when the whole cluster started cold. When a single machine of a
   running cluster restarted, it came back under a new node ID after the master
