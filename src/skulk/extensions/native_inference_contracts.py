@@ -23,8 +23,8 @@ from pydantic import (
     model_validator,
 )
 
-INFERENCE_KERNEL_VERSION = "0.7.1"
-INFERENCE_KERNEL_SOURCE = "88037c5eb1a801794b5131b0a953348b98dd6807"
+INFERENCE_KERNEL_VERSION = "0.7.2"
+INFERENCE_KERNEL_SOURCE = "7d0c2f1412a0ef05af2fdaa310a2db3188700b1f"
 # Reader compatibility never rewrites an issued application's signed closure.
 INFERENCE_READER_VERSIONS = (
     "0.7.0rc3",
@@ -32,9 +32,13 @@ INFERENCE_READER_VERSIONS = (
     "0.7.0rc5",
     "0.7.0rc7",
     "0.7.0",
+    "0.7.1",
     INFERENCE_KERNEL_VERSION,
 )
 INFERENCE_COHORT_SHA256 = (
+    "44ff1cbe253e1d7287d09b249736d5b9e857ff46595ea296a7384192338afeac"
+)
+_ISSUED_WINDOWS_COHORT_SHA256 = (
     "7039e908ee9c337809e5047c20e68a75e0fd34f3634e370aad0d4ba30cbe147c"
 )
 _ISSUED_STABLE_COHORT_SHA256 = (
@@ -373,9 +377,14 @@ def inference_cohort(version: str = INFERENCE_KERNEL_VERSION) -> dict[str, JsonV
             "native-stable-cohort.json",
             _ISSUED_STABLE_COHORT_SHA256,
         )
-    elif version == INFERENCE_KERNEL_VERSION:
+    elif version == "0.7.1":
         filename, digest = (
             "native-windows-cohort.json",
+            _ISSUED_WINDOWS_COHORT_SHA256,
+        )
+    elif version == INFERENCE_KERNEL_VERSION:
+        filename, digest = (
+            "native-node-windows-cohort.json",
             INFERENCE_COHORT_SHA256,
         )
     else:
@@ -398,7 +407,7 @@ def inference_profile_readers(
         raise ValueError("unqualified native inference reader version")
     return INFERENCE_PROFILE_READERS + (
         (("skulk.discovery/1", "discovery_profile_digest"),)
-        if version in {"0.7.0rc7", "0.7.0", INFERENCE_KERNEL_VERSION}
+        if version in {"0.7.0rc7", "0.7.0", "0.7.1", INFERENCE_KERNEL_VERSION}
         else ()
     )
 
@@ -495,7 +504,7 @@ class InferenceProfiles(_Contract):
     """Exact signed execution cohort, separately selected from issued runtimes."""
 
     version: Literal[
-        "0.7.0rc3", "0.7.0rc4", "0.7.0rc5", "0.7.0rc7", "0.7.0", "0.7.1"
+        "0.7.0rc3", "0.7.0rc4", "0.7.0rc5", "0.7.0rc7", "0.7.0", "0.7.1", "0.7.2"
     ] = Field(description="Published native ABI package version.")
     source_commit: Literal[
         "c8f869ba525d6fdcff64e90cd3c14954eaad34da",
@@ -504,6 +513,7 @@ class InferenceProfiles(_Contract):
         "511a5c248b65845919089c2c86c37cdcef122d50",
         "89a86d1f361ab0dfc1ac9aa52af170e5c68c5f83",
         "88037c5eb1a801794b5131b0a953348b98dd6807",
+        "7d0c2f1412a0ef05af2fdaa310a2db3188700b1f",
     ] = Field(description="Immutable public source selected by the closure.")
     portable: Literal[
         "7996ed84e821ddacfb48e00b99a5886948fd20e43bc2c7993c5ed98217834033"

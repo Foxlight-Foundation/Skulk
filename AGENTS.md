@@ -238,10 +238,10 @@ to the Foxlight index by manual dispatch. `pyproject.toml` pins that wheel for
 bindings are a path source and not a uv workspace member (uv refuses an index
 source for a member). The pin must equal the bindings version
 (`tests/test_windows_bindings_wheel.py`), so a bindings version bump moves the
-pin and needs the Windows wheel published from that branch before `uv lock`. Windows
-(`windows-x86_64`) pins the `win_amd64` `skulk-capability-kernel` (`0.7.1` cohort,
-`native-windows-cohort.json` alongside retained `native-stable-cohort.json`) and
-admits `"win32"` in signed capability releases and catalog entries. A Windows node
+pin and needs the Windows wheel published from that branch before `uv lock`. Windows (`windows-x86_64`) pins the `win_amd64` `skulk-capability-kernel` (`0.7.2` cohort,
+`native-node-windows-cohort.json` alongside retained `native-windows-cohort.json`
+and `native-stable-cohort.json`) and admits `"win32"` in signed capability releases
+and catalog entries. A Windows node
 keeps its own plugin service (see below): local setup stages the service's copy and
 registers it there.
 Local streams between the node, the plugin manager and plugin owners go through

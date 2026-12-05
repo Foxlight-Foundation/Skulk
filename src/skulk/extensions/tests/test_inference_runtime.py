@@ -108,7 +108,7 @@ def inference_fixture(
 
 @pytest.mark.parametrize(
     "version",
-    ["0.7.0rc3", "0.7.0rc4", "0.7.0rc5", "0.7.0rc7", "0.7.0", "0.7.1"],
+    ["0.7.0rc3", "0.7.0rc4", "0.7.0rc5", "0.7.0rc7", "0.7.0", "0.7.1", "0.7.2"],
 )
 def test_inference_closure_preserves_exact_domains_and_no_generation_ceiling(
     tmp_path: Path,
@@ -136,11 +136,11 @@ def test_inference_closure_preserves_exact_domains_and_no_generation_ceiling(
 
 @pytest.mark.parametrize(
     "version",
-    ["0.7.0rc3", "0.7.0rc4", "0.7.0rc5", "0.7.0rc7", "0.7.0", "0.7.1"],
+    ["0.7.0rc3", "0.7.0rc4", "0.7.0rc5", "0.7.0rc7", "0.7.0", "0.7.1", "0.7.2"],
 )
 @pytest.mark.parametrize(
     "source_version",
-    ["0.7.0rc3", "0.7.0rc4", "0.7.0rc5", "0.7.0rc7", "0.7.0", "0.7.1"],
+    ["0.7.0rc3", "0.7.0rc4", "0.7.0rc5", "0.7.0rc7", "0.7.0", "0.7.1", "0.7.2"],
 )
 def test_issued_inference_cohorts_bind_their_own_source(
     version: str, source_version: str
@@ -164,6 +164,7 @@ def test_issued_inference_cohorts_bind_their_own_source(
         ("0.7.0rc7", 14),
         ("0.7.0", 14),
         ("0.7.1", 14),
+        ("0.7.2", 14),
     ],
 )
 def test_installed_reader_inventory_selects_the_issued_version(
@@ -204,7 +205,9 @@ def test_real_isolated_installer_probe_reports_every_selected_binary_profile(
     profiles = OBJECT.validate_python(observed["all_profiles"], strict=True)
     assert observed["version"] == version
     assert observed["manifest_digest"] == runtime.native_manifest.digest
-    assert len(profiles) == (14 if version in {"0.7.0rc7", "0.7.0", "0.7.1"} else 13)
+    assert len(profiles) == (
+        14 if version in {"0.7.0rc7", "0.7.0", "0.7.1", "0.7.2"} else 13
+    )
     entries = TypeAdapter(list[dict[str, JsonValue]]).validate_python(
         inference_cohort(version)["profiles"], strict=True
     )
@@ -387,15 +390,17 @@ async def test_inference_update_preview_preserves_retained_identity_and_state(
         )
 
 
+@pytest.mark.parametrize("version", ["0.7.1", "0.7.2"])
 def test_inference_windows_x86_64_closure_requires_0_7_1(
     tmp_path: Path,
+    version: str,
 ) -> None:
-    """Windows x86_64 native inference runtimes verify on 0.7.1 and refuse 0.7.0."""
+    """Windows x86_64 native inference runtimes verify on 0.7.1+ and refuse 0.7.0."""
     with pytest.raises(ValueError, match="unavailable for this platform"):
         inference_native_wheel("windows-x86_64", version="0.7.0")
-    filename, digest, size = inference_native_wheel("windows-x86_64", version="0.7.1")
-    assert filename == "skulk_capability_kernel-0.7.1-cp313-abi3-win_amd64.whl"
-    payload, key, trust, host = inference_fixture(tmp_path, "0.7.1")
+    filename, digest, size = inference_native_wheel("windows-x86_64", version=version)
+    assert filename == f"skulk_capability_kernel-{version}-cp313-abi3-win_amd64.whl"
+    payload, key, trust, host = inference_fixture(tmp_path, version)
     payload["platform"] = "windows-x86_64"
     release = OBJECT.validate_python(payload["release"], strict=True)
     release["platforms"] = ["win32"]
