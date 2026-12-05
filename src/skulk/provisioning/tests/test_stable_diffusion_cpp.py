@@ -429,6 +429,64 @@ def test_native_probe_refuses_missing_cpu_instructions_before_execution(
         image_engine.probe_native_image(binary)
 
 
+@pytest.mark.parametrize("missing_key,missing_flag", [
+    ("FMA3", "fma"),
+    ("F16C", "f16c"),
+    ("BMI2", "bmi2"),
+    ("AVX2", "avx2"),
+])
+def test_windows_cpu_features_checks_each_x86_64_v3_instruction_independently(
+    monkeypatch: pytest.MonkeyPatch, missing_key: str, missing_flag: str
+) -> None:
+    """AVX2 alone must not imply FMA, F16C or BMI2 when a VM masks one feature bit."""
+    from types import SimpleNamespace
+
+    features: dict[str, bool] = {
+        "SSE42": True,
+        "AVX": True,
+        "AVX2": True,
+        "FMA3": True,
+        "F16C": True,
+        "BMI2": True,
+    }
+    features[missing_key] = False
+
+    def fake_import(name: str) -> object:
+        assert name == "numpy._core._multiarray_umath"
+        return SimpleNamespace(__cpu_features__=features)
+
+    wheel = image_engine.StableDiffusionCppWheel(
+        filename="skulk_stable_diffusion_cpp_vulkan-0.1.0-py3-none-win_amd64.whl",
+        sha256="a" * 64,
+        binary_sha256="b" * 64,
+        compute="vulkan",
+        system="windows",
+        architecture="x86_64",
+        qualified_hardware_classes=frozenset({"qualified-gpu"}),
+        required_cpu_features=frozenset({"avx2", "fma", "f16c", "bmi2"}),
+    )
+    monkeypatch.setattr(image_engine, "PUBLISHED_WHEELS", (wheel,))
+    monkeypatch.setattr(image_engine, "platform_tags", lambda: ("win_amd64",))
+    monkeypatch.setattr(image_engine.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(image_engine.platform, "machine", lambda: "AMD64")
+    monkeypatch.setattr(image_engine.sys, "platform", "win32")
+    monkeypatch.setattr(image_engine.importlib, "import_module", fake_import)
+    assert (
+        image_engine.wheel_for_host(
+            "stable_diffusion_cpp-vulkan", frozenset({"qualified-gpu"})
+        )
+        is None
+    )
+    features[missing_key] = True
+    assert (
+        image_engine.wheel_for_host(
+            "stable_diffusion_cpp-vulkan", frozenset({"qualified-gpu"})
+        )
+        == wheel
+    )
+    assert missing_flag in wheel.required_cpu_features
+
+
 def test_installed_native_build_cannot_be_overridden_by_a_declaration() -> None:
     from skulk.shared.types.node_facts import EngineBinaryFact
 

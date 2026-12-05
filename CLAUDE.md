@@ -636,11 +636,15 @@ task on a GGUF music card. The cards have
 their own `[music]` section and declare compatible audio.cpp engine requirements;
 representative signed qualification is evidence, not hardware eligibility. The
 `audio-cpp-engine-wheel` workflow builds the CPU-capable package for Apple
-Silicon macOS and Linux amd64/arm64 plus separate Linux amd64 Vulkan and Linux
-amd64/arm64 CUDA packages from the pinned source. To promote already tested
+Silicon macOS, Linux amd64/arm64, and Windows amd64 (`win_amd64`), plus separate
+Linux amd64 and Windows amd64 Vulkan packages and Linux amd64/arm64 and Windows
+amd64 CUDA packages from the pinned source (with transitive CUDA runtime/cuBLAS/
+cuFFT/cuRAND DLLs bundled inside `lib/` on Windows and verified with the toolkit
+removed from `PATH`). To promote already tested
 artifacts without rebuilding, the workflow accepts `publish_run_id` and
 `publish_sha256`: a one-entry JSON filename-to-digest map for the selected GPU
-wheel, or a map for the complete three-platform CPU/Metal set at one version.
+wheel, or a map for the complete four-platform CPU/Metal set, the three-platform
+POSIX CPU/Metal set, or Windows `win_amd64` CPU alone at one version.
 A plain GPU digest is accepted only when the source run contains one GPU wheel.
 The verifier rejects missing, ambiguous, mixed-version, or digest-mismatched
 selections before attestation checks and publishes only verified paths.
@@ -684,9 +688,9 @@ resources while handling that command so delayed telemetry cannot undo the
 preparation barrier. The API dry-run and master require the prepared node for
 ordinary music placement. Placement
 stamps the exact engine build on music shards; the runner rehashes and probes
-the executable and selected lane before every sidecar start. Linux uses a
-parent-death signal and macOS uses a detached watchdog to end the server when
-its runner disappears. CUDA, ROCm, and
+the executable and selected lane before every sidecar start. Linux uses a parent-death signal, macOS uses a detached watchdog, and Windows
+uses a kill-on-close Win32 Job Object plus `SYNCHRONIZE` parent supervision to
+end the server when its runner disappears. CUDA, ROCm, and
 Vulkan audio.cpp lanes admit against GPU memory in API preflight and placement;
 Metal and CPU use system RAM.
 On GB10, NVML may not report memory even when CUDA is available. The NVIDIA
@@ -3013,10 +3017,12 @@ NodeResources. Candidate wheels grant no normal placement support; no CPU-only
 native image lane is delivered. See the architecture reference and
 `packaging/skulk-stable-diffusion-cpp/README.md` for preparation and build details.
 
-The native image candidate build workflow covers Metal ARM64, CUDA ARM64/x86_64,
-Vulkan x86_64 and ROCm x86_64. Linux compiler images are digest-pinned; CUDA
-embeds runtime/BLAS with an external driver, Vulkan bundles its loader, and the
-ROCm candidate records runtime libraries plus gfx942 code objects. Builds retain
+The native image candidate build workflow covers Metal ARM64, CUDA ARM64/x86_64
+(Linux and Windows), Vulkan x86_64 (Linux and Windows), and ROCm x86_64. Linux
+compiler images are digest-pinned; CUDA embeds runtime/BLAS on Linux and bundles
+transitive toolkit DLLs on Windows with an external driver, Vulkan bundles its
+loader on Linux and uses the host driver/loader on Windows, and the ROCm
+candidate records runtime libraries plus gfx942 code objects. Builds retain
 component notices and nested payload hashes and remain unqualified until exact
 hardware/model, loader and lifecycle gates pass. See
 `packaging/skulk-stable-diffusion-cpp/README.md`.

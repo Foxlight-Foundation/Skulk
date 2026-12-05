@@ -24,13 +24,18 @@ allowed to install it. Eligibility uses actual ABI, CPU and compiled GPU targets
 Package publication is
 append-only: never overwrite a published package or reuse a version with new bytes.
 
-The candidate workflow builds all five OS/CPU/backend targets. Linux compilation
-runs in digest-pinned Ubuntu 22.04 compiler images. CUDA x86 embeds SM 80/86/89
-and SM 90 PTX; ARM CUDA selects SM 121a with CUDA 13. Neither compiled target
+The candidate workflow builds all seven OS/CPU/backend targets (macOS ARM64 Metal,
+Linux x86_64/ARM64 CUDA, Linux x86_64 Vulkan/ROCm, and Windows x86_64 CUDA/Vulkan).
+Linux compilation runs in digest-pinned Ubuntu 22.04 compiler images; Windows
+compilation runs on `windows-2025` against pinned LunarG Vulkan and NVIDIA CUDA
+installers. CUDA x86 embeds SM 80/86/89 and SM 90 PTX on Linux (plus SM 75 on
+Windows); ARM CUDA selects SM 121a with CUDA 13. Neither compiled target
 coverage nor a successful CI build establishes a measured model outcome on
 another GPU. Compatible untested hardware remains eligible for a runtime attempt.
-CUDA runtime/BLAS libraries are statically linked, while the NVIDIA driver stays
-external. Vulkan includes its loader, with the vendor driver external. ROCm
+Linux CUDA runtime/BLAS libraries are statically linked, while Windows CUDA
+bundles transitive toolkit runtime/BLAS DLLs under `lib/`; the NVIDIA driver stays
+external. Vulkan includes its loader on Linux and uses the host driver/loader on
+Windows, with the vendor driver external. ROCm
 candidate assembly includes resolved runtime libraries and the selected gfx942
 code objects. Representative package tests establish evidence before package
 promotion; model-card publication is governed independently by artifact integrity,

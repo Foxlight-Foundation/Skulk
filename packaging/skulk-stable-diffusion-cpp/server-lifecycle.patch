@@ -76,19 +76,33 @@ index 2fe79bb..e0425b7 100644
      int64_t failed_ttl_seconds    = 600;
  };
 diff --git a/examples/server/main.cpp b/examples/server/main.cpp
-index ddfd733..9397d3d 100644
+index ddfd733..8569430 100644
 --- a/examples/server/main.cpp
 +++ b/examples/server/main.cpp
-@@ -4,6 +4,8 @@
+@@ -4,9 +4,22 @@
  #include <string>
  #include <thread>
  #include <vector>
 +#include <chrono>
-+#include <unistd.h>
  
  #include "httplib.h"
  
-@@ -73,7 +75,36 @@ int main(int argc, const char** argv) {
++#ifdef _WIN32
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#else
++#include <unistd.h>
++#endif
++
+ #include "async_jobs.h"
+ #include "common/common.h"
+ #include "common/resource_owners.hpp"
+@@ -73,7 +86,50 @@ int main(int argc, const char** argv) {
          std::cout << version_string() << "\n";
          return EXIT_SUCCESS;
      }
@@ -110,6 +124,19 @@ index ddfd733..9397d3d 100644
 +    }
 +    const std::string authorization = std::string("Bearer ") + token_value;
 +    const char* parent_value = std::getenv("SKULK_SDCPP_PARENT_PID");
++#ifdef _WIN32
++    const DWORD owner = parent_value ? static_cast<DWORD>(std::strtoul(parent_value, nullptr, 10)) : 0;
++    HANDLE parent_handle = owner > 0 ? OpenProcess(SYNCHRONIZE, FALSE, owner) : nullptr;
++    if (parent_handle == nullptr) {
++        std::cerr << "Skulk native server lost its owning runner" << std::endl;
++        return EXIT_FAILURE;
++    }
++    std::thread([parent_handle]() {
++        WaitForSingleObject(parent_handle, INFINITE);
++        CloseHandle(parent_handle);
++        std::_Exit(EXIT_FAILURE);
++    }).detach();
++#else
 +    const pid_t owner = parent_value ? static_cast<pid_t>(std::strtol(parent_value, nullptr, 10)) : getppid();
 +    if (owner <= 1 || owner != getppid()) {
 +        std::cerr << "Skulk native server lost its owning runner" << std::endl;
@@ -122,10 +149,11 @@ index ddfd733..9397d3d 100644
 +        }
 +        std::_Exit(EXIT_FAILURE);
 +    }).detach();
++#endif
      SDContextParams ctx_params;
      // Preserve the CLI default while disabling cwd scans for sd-server.
      ctx_params.lora_model_dir.clear();
-@@ -119,8 +150,22 @@ int main(int argc, const char** argv) {
+@@ -119,8 +175,22 @@ int main(int argc, const char** argv) {
      std::thread async_worker(async_job_worker, std::ref(runtime));
  
      httplib::Server svr;

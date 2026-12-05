@@ -60,6 +60,14 @@ jobs:
             tag: manylinux_2_35_x86_64
             image: rocm/dev-ubuntu-22.04@sha256:e3909c89d9434e2816568f727e89bf6a00d6d9d746defc6b9957dbeb16d1ac31
             gpu_targets: gfx942
+          - runner: windows-2025
+            variant: vulkan
+            tag: win_amd64
+            gpu_targets: ""
+          - runner: windows-2025
+            variant: cuda
+            tag: win_amd64
+            gpu_targets: "75-real;80-real;86-real;89-real;90-virtual"
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     permissions:
@@ -67,9 +75,13 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - name: Preserve LF line endings on Windows before source checkout
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - name: Fetch immutable source and carry recorded lifecycle patch
+        shell: bash
         run: |
           git clone --no-checkout https://github.com/leejet/stable-diffusion.cpp.git native-source
           git -C native-source checkout "$SDCPP_REF"
@@ -103,6 +115,136 @@ jobs:
           PLATFORM_TAG: ${{ matrix.tag }}
         run: |
           uv run --no-project python scripts/build_stable_diffusion_cpp_wheel.py --source native-source --build native-build --output candidate-wheels --variant "$VARIANT" --platform-tag "$PLATFORM_TAG"
+      - name: Build and assemble portable Windows candidate
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VARIANT: ${{ matrix.variant }}
+          PLATFORM_TAG: ${{ matrix.tag }}
+          GPU_TARGETS: ${{ matrix.gpu_targets }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path native-runtime | Out-Null
+          $cmakeArgs = @(
+            '-S', 'native-source',
+            '-B', 'native-build',
+            '-DSD_BUILD_EXAMPLES=ON',
+            '-DSD_SERVER_BUILD_FRONTEND=OFF',
+            '-DSD_RPC=OFF',
+            '-DSD_WEBM=OFF',
+            '-DSD_WEBP=ON',
+            '-DGGML_NATIVE=OFF',
+            '-DGGML_STATIC=ON'
+          )
+          if ($env:VARIANT -eq 'vulkan') {
+            $cmakeArgs += @('-A', 'x64')
+            curl.exe --fail --location --retry 3 `
+              https://sdk.lunarg.com/sdk/download/1.4.350.0/windows/vulkansdk-windows-X64-1.4.350.0.exe `
+              -o vulkansdk.exe
+            $actual = (Get-FileHash vulkansdk.exe -Algorithm SHA256).Hash.ToLower()
+            if ($actual -ne '855b27ba05d2d8119c5114c5d4ff870ca38f2c632b11e1bb9923b9b7e6ecfe7b') {
+              throw "Vulkan SDK SHA-256 mismatch: $actual"
+            }
+            $proc = Start-Process -FilePath .\vulkansdk.exe -ArgumentList '--root','C:\VulkanSDK\1.4.350.0','--accept-licenses','--default-answer','--confirm-command','install' -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "Vulkan SDK installer exited $($proc.ExitCode)" }
+            $env:VULKAN_SDK = 'C:\VulkanSDK\1.4.350.0'
+            $env:PATH = "$env:VULKAN_SDK\Bin;$env:PATH"
+            $cmakeArgs += @(
+              '-DSD_VULKAN=ON',
+              "-DVulkan_INCLUDE_DIR=$env:VULKAN_SDK\Include",
+              "-DVulkan_LIBRARY=$env:VULKAN_SDK\Lib\vulkan-1.lib",
+              "-DVulkan_GLSLC_EXECUTABLE=$env:VULKAN_SDK\Bin\glslc.exe"
+            )
+            if (Test-Path "$env:VULKAN_SDK\LICENSE.txt") {
+              Copy-Item "$env:VULKAN_SDK\LICENSE.txt" native-runtime\VULKAN_SDK_LICENSE.txt
+            }
+          } elseif ($env:VARIANT -eq 'cuda') {
+            $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if (-not $vsPath) { throw 'Visual Studio C++ x64 tools not found' }
+            $msvc144 = Get-ChildItem "$vsPath\VC\Tools\MSVC" -Directory -Filter '14.4*' | Sort-Object Name -Descending | Select-Object -First 1
+            if (-not $msvc144) {
+              Get-ChildItem "$vsPath\VC\Tools\MSVC" -Directory | ForEach-Object { Write-Host "Installed MSVC: $($_.Name)" }
+              throw 'MSVC 14.4x toolset required for CUDA 12.9 not found'
+            }
+            cmd.exe /c "`"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" -vcvars_ver=$($msvc144.Name) >nul && set" | ForEach-Object {
+              if ($_ -match '^([^=]+)=(.*)$') {
+                [System.Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
+              }
+            }
+            $clExe = (Get-Command cl.exe).Source -replace '\\', '/'
+            Write-Host "Using MSVC host compiler for CUDA: $clExe"
+            curl.exe --fail --location --retry 3 `
+              https://developer.download.nvidia.com/compute/cuda/12.9.1/network_installers/cuda_12.9.1_windows_network.exe `
+              -o cuda_net.exe
+            $actual = (Get-FileHash cuda_net.exe -Algorithm SHA256).Hash.ToLower()
+            if ($actual -ne 'de45c336ab4e9825018b546357dc9de5ded9f89c4f5200ef52b8eeac3b1b4072') {
+              throw "CUDA network installer SHA-256 mismatch: $actual"
+            }
+            $proc = Start-Process -FilePath .\cuda_net.exe -ArgumentList '-s','nvcc_12.9','cudart_12.9','cublas_12.9','cublas_dev_12.9','curand_12.9','curand_dev_12.9' -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "CUDA installer exited $($proc.ExitCode)" }
+            $cudaRoot = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9'
+            $cudaRootPosix = $cudaRoot -replace '\\', '/'
+            $env:CUDA_PATH = $cudaRoot
+            $env:PATH = "$cudaRoot\bin;$env:PATH"
+            $cmakeArgs += @(
+              '-G', 'Ninja',
+              '-DCMAKE_BUILD_TYPE=Release',
+              "-DCMAKE_C_COMPILER=$clExe",
+              "-DCMAKE_CXX_COMPILER=$clExe",
+              "-DCMAKE_CUDA_HOST_COMPILER=$clExe",
+              '-DSD_CUDA=ON',
+              '-DGGML_CUDA_NCCL=OFF',
+              '-DGGML_CUDA_NO_VMM=ON',
+              '-DCMAKE_CUDA_RUNTIME_LIBRARY=Static',
+              "-DCMAKE_CUDA_COMPILER=$cudaRootPosix/bin/nvcc.exe",
+              '-DCMAKE_CUDA_FLAGS=-Xcompiler=/bigobj',
+              "-DCMAKE_CUDA_ARCHITECTURES=$env:GPU_TARGETS",
+              "-DCUDAToolkit_ROOT=$cudaRootPosix"
+            )
+            if (Test-Path "$cudaRoot\EULA.txt") {
+              Copy-Item "$cudaRoot\EULA.txt" native-runtime\CUDA_TOOLKIT_EULA.txt
+            }
+          } else {
+            throw "Unsupported Windows variant: $env:VARIANT"
+          }
+          cmake @cmakeArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build native-build --config Release --target sd-server --parallel 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:VARIANT -eq 'cuda') {
+            $builtSd = @(
+              'native-build\bin\sd-server.exe',
+              'native-build\bin\Release\sd-server.exe'
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $builtSd) { throw 'sd-server.exe was not found in build output' }
+            $queue = [System.Collections.Generic.Queue[string]]::new()
+            $visited = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            $queue.Enqueue((Resolve-Path $builtSd).Path)
+            while ($queue.Count -gt 0) {
+              $current = $queue.Dequeue()
+              if (-not $visited.Add($current)) { continue }
+              $lines = & dumpbin.exe /dependents $current
+              if ($LASTEXITCODE -ne 0) { throw "dumpbin /dependents failed on $current" }
+              foreach ($line in $lines) {
+                if ($line -match '^\s+([A-Za-z0-9_.-]+\.dll)\s*$') {
+                  $dll = $Matches[1]
+                  if ($dll -match '^(api-ms-win-|ext-ms-win-)' -or $dll -ieq 'nvcuda.dll') { continue }
+                  $bundled = Join-Path 'native-runtime' $dll
+                  $cudaCandidate = Join-Path "$cudaRoot\bin" $dll
+                  $sysCandidate = Join-Path $env:SystemRoot "System32\$dll"
+                  if (Test-Path $bundled) {
+                    $queue.Enqueue((Resolve-Path $bundled).Path)
+                  } elseif (Test-Path $cudaCandidate) {
+                    Copy-Item $cudaCandidate -Destination $bundled
+                    $queue.Enqueue((Resolve-Path $bundled).Path)
+                  } elseif (-not (Test-Path $sysCandidate)) {
+                    throw "Unresolved runtime DLL dependency '$dll' required by '$current'"
+                  }
+                }
+              }
+            }
+          }
+          uv run --no-project python scripts/build_stable_diffusion_cpp_wheel.py --source native-source --build native-build --output candidate-wheels --variant $env:VARIANT --platform-tag $env:PLATFORM_TAG --runtime native-runtime
       - uses: actions/attest-build-provenance@v3
         with:
           subject-path: candidate-wheels/*.whl

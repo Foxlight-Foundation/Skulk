@@ -59,10 +59,16 @@ def test_missing_cuda_libraries_have_actionable_probe_diagnostic(
     observed: list[tuple[list[str], int]] = []
 
     def failed_loader(
-        arguments: list[str], *, capture_output: bool, text: bool, timeout: int
+        arguments: list[str],
+        *,
+        capture_output: bool,
+        text: bool,
+        timeout: int,
+        env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         """Return an actual loader-failure shape at the subprocess effect boundary."""
         assert capture_output and text
+        _ = env
         observed.append((arguments, timeout))
         return subprocess.CompletedProcess(
             arguments,

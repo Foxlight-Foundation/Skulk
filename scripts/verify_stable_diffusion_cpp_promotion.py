@@ -9,18 +9,23 @@ import sys
 from pathlib import Path
 from typing import cast
 
-from scripts.build_stable_diffusion_cpp_wheel import PATCH_SHA256, SOURCE_REVISION
+from scripts.build_stable_diffusion_cpp_wheel import (
+    COMPATIBLE_PATCH_SHA256S,
+    SOURCE_REVISION,
+)
 
 _WHEEL = re.compile(
     r"skulk_stable_diffusion_cpp_(?P<variant>metal|cuda|vulkan|rocm)-"
     r"[0-9]+(?:\.[0-9]+)*(?:\.post[0-9]+)?-py3-none-"
-    r"(?P<platform>macosx_15_0_arm64|manylinux_2_35_x86_64|manylinux_2_35_aarch64)\.whl"
+    r"(?P<platform>macosx_15_0_arm64|manylinux_2_35_x86_64|manylinux_2_35_aarch64|win_amd64)\.whl"
 )
 _TARGETS = frozenset({
     ("metal", "macosx_15_0_arm64"),
     ("cuda", "manylinux_2_35_x86_64"),
     ("cuda", "manylinux_2_35_aarch64"),
+    ("cuda", "win_amd64"),
     ("vulkan", "manylinux_2_35_x86_64"),
+    ("vulkan", "win_amd64"),
     ("rocm", "manylinux_2_35_x86_64"),
 })
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -68,7 +73,7 @@ def verify_artifacts(directory: Path, expected_sha256: str) -> tuple[Path, ...]:
             or descriptor.get("sha256") != digest
             or descriptor.get("compute") != match.group("variant")
             or descriptor.get("source_revision") != SOURCE_REVISION
-            or descriptor.get("server_patch_sha256") != PATCH_SHA256
+            or descriptor.get("server_patch_sha256") not in COMPATIBLE_PATCH_SHA256S
             or not isinstance(descriptor.get("payload_sha256"), str)
             or _DIGEST.fullmatch(cast("str", descriptor["payload_sha256"])) is None
             or descriptor.get("size_bytes") != wheel.stat().st_size

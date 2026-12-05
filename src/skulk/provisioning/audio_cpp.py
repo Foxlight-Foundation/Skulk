@@ -35,8 +35,8 @@ from skulk.shared.constants import SKULK_ENGINES_DIR
 
 AUDIO_CPP_SOURCE_REVISION: Final = "4d88768fbcae4e6eb3352c6ab1422dabb7d90b58"
 AudioCppVariant: TypeAlias = Literal["cpu", "vulkan", "cuda"]
-_MAX_WHEEL_BYTES: Final = 256 * 1024 * 1024
-_MAX_EXPANDED_BYTES: Final = 512 * 1024 * 1024
+_MAX_WHEEL_BYTES: Final = 1024 * 1024 * 1024
+_MAX_EXPANDED_BYTES: Final = 2 * 1024 * 1024 * 1024
 _PACKAGE_PREFIX: Final = "skulk_audio_cpp_cpu/"
 _BINARY_MEMBER: Final = _PACKAGE_PREFIX + "bin/audiocpp_server"
 _REQUIRED_MEMBERS: Final[frozenset[str]] = frozenset(
@@ -76,7 +76,7 @@ class AudioCppWheel(BaseModel):
     model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
 
     filename: str = Field(
-        pattern=r"^skulk_audio_cpp_(?:cpu-0\.8\.2\.post[12]|vulkan-0\.8\.2\.post[134]|cuda-0\.8\.2\.post1)-.+\.whl$"
+        pattern=r"^skulk_audio_cpp_(?:cpu-0\.8\.2\.post[123]|vulkan-0\.8\.2\.post[1345]|cuda-0\.8\.2\.post[12])-.+\.whl$"
     )
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
@@ -152,10 +152,10 @@ def audio_cpp_wheel_for_host(
 def audio_cpp_vulkan_wheel_for_host(
     *, system: str | None = None, machine: str | None = None
 ) -> AudioCppWheel:
-    """Return the exact Linux Vulkan wheel for a supported host architecture."""
+    """Return the exact Vulkan wheel for a supported host architecture."""
     target = (system or sys.platform, (machine or platform.machine()).lower())
-    if target[0] == "linux" and target[1] == "amd64":
-        target = ("linux", "x86_64")
+    if target[0] in {"linux", "win32"} and target[1] == "amd64":
+        target = (target[0], "x86_64")
     wheel = AUDIO_CPP_VULKAN_WHEELS.get(target)
     if wheel is None:
         raise RuntimeError(
@@ -168,10 +168,13 @@ def audio_cpp_vulkan_wheel_for_host(
 def audio_cpp_cuda_wheel_for_host(
     *, system: str | None = None, machine: str | None = None
 ) -> AudioCppWheel:
-    """Return an exact published CUDA wheel for a supported Linux host."""
+    """Return an exact published CUDA wheel for a supported host."""
     target = (system or sys.platform, (machine or platform.machine()).lower())
-    if target[0] == "linux":
-        target = ("linux", {"amd64": "x86_64", "arm64": "aarch64"}.get(target[1], target[1]))
+    if target[0] in {"linux", "win32"}:
+        target = (
+            target[0],
+            {"amd64": "x86_64", "arm64": "aarch64"}.get(target[1], target[1]),
+        )
     wheel = AUDIO_CPP_CUDA_WHEELS.get(target)
     if wheel is None:
         raise RuntimeError(
@@ -207,10 +210,25 @@ def _package_prefix(wheel: AudioCppWheel) -> str:
     return _PACKAGE_PREFIX
 
 
+def _binary_relpath(wheel: AudioCppWheel) -> str:
+    """Return the platform server relative path inside the wheel prefix."""
+    return (
+        "bin/audiocpp_server.exe"
+        if wheel.filename.endswith("-win_amd64.whl")
+        else "bin/audiocpp_server"
+    )
+
+
 def _required_members(wheel: AudioCppWheel) -> frozenset[str]:
     """Return the complete pinned runtime payload for one package variant."""
     prefix = _package_prefix(wheel)
-    return frozenset(member.replace(_PACKAGE_PREFIX, prefix, 1) for member in _REQUIRED_MEMBERS)
+    binary_member = prefix + _binary_relpath(wheel)
+    return frozenset(
+        binary_member
+        if member == _BINARY_MEMBER
+        else member.replace(_PACKAGE_PREFIX, prefix, 1)
+        for member in _REQUIRED_MEMBERS
+    )
 
 
 def _sha256(path: Path) -> str:
@@ -228,7 +246,8 @@ def _cache_root(wheel: AudioCppWheel) -> Path:
 def _cached_binary(root: Path, wheel: AudioCppWheel) -> Path | None:
     """Verify cached runtime files against the independently pinned wheel."""
     members_required = _required_members(wheel)
-    binary = root / _package_prefix(wheel) / "bin/audiocpp_server"
+    prefix = _package_prefix(wheel)
+    binary = root / prefix / _binary_relpath(wheel)
     wheel_path = root / wheel.filename
     try:
         raw = cast("object", json.loads((root / "provisioned.json").read_text()))
@@ -251,11 +270,17 @@ def _cached_binary(root: Path, wheel: AudioCppWheel) -> Path | None:
         hashes = cast("dict[str, object]", member_hashes)
         with zipfile.ZipFile(wheel_path) as archive:
             members = {item.filename: item for item in archive.infolist()}
-            if not members.keys() >= members_required or sum(
-                members[member].file_size for member in members_required
+            lib_members = {
+                name
+                for name, item in members.items()
+                if name.startswith(f"{prefix}lib/") and not item.is_dir()
+            }
+            checked = members_required | lib_members
+            if not members.keys() >= checked or sum(
+                members[member].file_size for member in checked
             ) > _MAX_EXPANDED_BYTES:
                 return None
-            for member in members_required:
+            for member in checked:
                 expected = hashes.get(member)
                 path = root / member
                 if not isinstance(expected, str) or not path.is_file():
@@ -280,7 +305,7 @@ def verified_cached_audio_cpp_binary(binary: Path) -> bool:
             continue
         root = _cache_root(wheel)
         if (
-            binary == root / _package_prefix(wheel) / "bin/audiocpp_server"
+            binary == root / _package_prefix(wheel) / _binary_relpath(wheel)
             and _cached_binary(root, wheel) == binary
         ):
             return True
@@ -379,7 +404,7 @@ def _download_wheel(wheel: AudioCppWheel, destination: Path) -> None:
         raise RuntimeError("audio.cpp engine package SHA-256 differs from the pin")
 
 
-def _extract_wheel(wheel_path: Path, staging: Path) -> str:
+def _extract_wheel(wheel_path: Path, staging: Path) -> tuple[str, dict[str, str]]:
     """Extract only the fixed runtime payload from a verified wheel."""
     wheel = AudioCppWheel(filename=wheel_path.name, sha256=_sha256(wheel_path))
     required = _required_members(wheel)
@@ -392,18 +417,24 @@ def _extract_wheel(wheel_path: Path, staging: Path) -> str:
             name: item
             for name, item in members.items()
             if name.startswith(prefix)
-            and name in required
+            and (
+                name in required
+                or (name.startswith(f"{prefix}lib/") and not item.is_dir())
+            )
         }
         if sum(item.file_size for item in wanted.values()) > _MAX_EXPANDED_BYTES:
             raise RuntimeError("audio.cpp engine package expands beyond its limit")
         for name, item in wanted.items():
-            target = staging / name
+            relative = Path(name)
+            if relative.is_absolute() or ".." in relative.parts:
+                raise RuntimeError("audio.cpp engine package contains an unsafe path")
+            target = staging / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             with archive.open(item) as source, target.open("wb") as destination:
                 shutil.copyfileobj(source, destination, length=1024 * 1024)
-    binary = staging / prefix / "bin/audiocpp_server"
+    binary = staging / prefix / _binary_relpath(wheel)
     binary.chmod(0o755)
-    return _sha256(binary)
+    return _sha256(binary), {name: _sha256(staging / name) for name in sorted(wanted)}
 
 
 def prepare_audio_cpp(
@@ -437,7 +468,7 @@ def prepare_audio_cpp(
             )
         wheel = _wheel_for_variant(variant)
         root = _cache_root(wheel)
-        if path == root / _package_prefix(wheel) / "bin/audiocpp_server" and _cached_binary(root, wheel) is None:
+        if path == root / _package_prefix(wheel) / _binary_relpath(wheel) and _cached_binary(root, wheel) is None:
             raise RuntimeError("the cached audio.cpp package failed integrity verification")
         audio_cpp_model_specs(path, environ=env)
         return path
@@ -467,7 +498,7 @@ def _prepare_pinned_audio_cpp(
         staging = Path(temporary)
         wheel_path = staging / wheel.filename
         _download_wheel(wheel, wheel_path)
-        binary_sha256 = _extract_wheel(wheel_path, staging)
+        binary_sha256, member_sha256 = _extract_wheel(wheel_path, staging)
         # Offline revalidation needs the original pinned bytes. A mutable
         # provisioned.json beside the payload cannot establish integrity.
         (staging / "provisioned.json").write_text(
@@ -476,10 +507,7 @@ def _prepare_pinned_audio_cpp(
                     "source_revision": AUDIO_CPP_SOURCE_REVISION,
                     "wheel_sha256": wheel.sha256,
                     "binary_sha256": binary_sha256,
-                    "member_sha256": {
-                        member: _sha256(staging / member)
-                        for member in sorted(_required_members(wheel))
-                    },
+                    "member_sha256": member_sha256,
                 }
             )
         )
