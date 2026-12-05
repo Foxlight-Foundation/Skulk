@@ -856,7 +856,13 @@ tokens in the reply, and `prompt_tokens_details.cached_tokens` is the number of
 prompt tokens the engine reused.
 The built-in MLX engine counts `reasoning_tokens` itself, for a model that
 marks thinking with one opening and one closing token, whether the model or
-the prompt opened the block. The other built-in engines report 0 there.
+the prompt opened the block. The llama.cpp engines (`llama_server` and
+`llama_cpp`) get one completion count from llama.cpp and no thinking count, so
+Skulk counts the reply's thinking text with the model's own tokenizer when the
+reply ends; the markers around the thinking block are not counted, and a count
+that cannot be made is reported as 0. The `vllm` engine passes on vLLM's own
+`reasoning_tokens` and `cached_tokens`; vLLM counts thinking only for a model
+whose card names a reasoning parser.
 
 An already-assigned remote text request also ends with a
 `data_plane_unavailable` error when fresh resource readings positively show

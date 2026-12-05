@@ -62,12 +62,12 @@ from skulk.worker.runner.engine_package import runner as runner_module
 from skulk.worker.runner.engine_package.runner import (
     Runner,
     chat_request_body,
-    engine_usage,
     raise_for_engine_status,
     raise_for_stream_error,
     response_id,
     unsupported_request_reason,
 )
+from skulk.worker.runner.generation_stats import engine_usage
 from skulk.worker.runner.llama_cpp.runner import serving_n_ctx
 from skulk.worker.tests.unittests.conftest import get_mlx_ring_instance
 
