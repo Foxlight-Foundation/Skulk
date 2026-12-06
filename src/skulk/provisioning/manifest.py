@@ -32,17 +32,21 @@ from pydantic import ConfigDict
 
 from skulk.utils.pydantic_ext import CamelCaseModel
 
-LLAMA_SERVER_PIN: Final = "b11669"
+LLAMA_SERVER_PIN: Final = "b12977"
 """The pinned upstream llama.cpp release tag for managed llama-server builds.
 
-This is the build behind upstream's stable ``v0.7.0`` release. Upstream now
-flags every ``b``-tag as a prerelease and publishes binaries only there, so
-the pin is resolved through the stable release's ``nightly-tag.txt`` rather
-than taken from the moving head. It carries everything the previous ``b10753``
-pin provided: the DeepSeek V4 RPC tensor-memset protocol, Qwen 3.8 text and
-long context, recurrent state rollback, served reasoning effort, Kimi-K3 text,
-native MTP and DFlash2 speculative decoding, and the gemma4-assistant and
-MTP/next-n loader fixes. The RPC protocol has changed between pins before (the
+This is the build behind upstream's stable ``v1.1.1`` release (2026-12-04).
+Upstream flags every ``b``-tag as a prerelease and publishes binaries only
+there, so the pin is resolved through the stable release's ``nightly-tag.txt``
+rather than taken from the moving head. It carries everything the previous
+``b11669`` pin (stable ``v0.7.0``) provided and adds five stable releases:
+newer model architectures (Qwen4-35B-A3B, DeepSeek V4.1 Flash, Mistral Large
+4, MiniMax-M3.1, Inkling 2, LFM3, Kimi-K3.1-Pro, MiniCPM5 MoE), FP8 and FP4
+tensor formats, cheaper unified KV for several slots, token-aware chat
+parsing, and the ``v1.0.0`` server security fixes. From ``v1.1.0`` the DFlash
+family is four modes (``draft-dflash``, ``draft-dflash2``, ``draft-dspark``,
+``draft-lilicorr``); the two Skulk passes, ``draft-mtp`` and ``draft-dflash``,
+keep their names. The RPC protocol has changed between pins before (the
 b10434 window), so ``llama-server`` and every ``ggml-rpc-server`` donor must
 always advance together. Advance deliberately, re-recording checksums and
 re-running the fresh-box gauntlet.
@@ -104,28 +108,28 @@ class EngineArtifact(CamelCaseModel):
 # (machine, variant) -> artifact. ``platform.machine()`` separates the
 # platforms: Linux reports ``x86_64``/``aarch64``, Apple Silicon macOS reports
 # ``arm64``. Checksums are the upstream release asset digests, recorded
-# 2026-10-16 (verified by streaming each asset and comparing against the
-# release API digest; the macOS archive also by download, size 12,191,582).
+# 2026-12-05 from the release API (the macOS archive also by download, size
+# 17,066,377).
 LLAMA_SERVER_ARTIFACTS: Final[dict[tuple[str, EngineVariant], EngineArtifact]] = {
     ("x86_64", "cpu"): EngineArtifact(
         asset_name=f"llama-{LLAMA_SERVER_PIN}-bin-ubuntu-x64.tar.gz",
-        sha256="cf07c1c112d709bd67e522017471de57ed0ec8bea031d732c5422351c07f65ac",
+        sha256="59087e9af2e630a53bc41949c297b69a34d8c2b5aa6b60e1aa1fe11804d0a76b",
     ),
     ("x86_64", "vulkan"): EngineArtifact(
         asset_name=f"llama-{LLAMA_SERVER_PIN}-bin-ubuntu-vulkan-x64.tar.gz",
-        sha256="e8709e5ba6c1b093dea7f3de57f4aba842f9a188fba6b465782d65d6fcfa4d9f",
+        sha256="0c594d3959fc30b3bec61f7a6a488552bc78d97f3793ebd9e96400a4c168381a",
     ),
     ("aarch64", "cpu"): EngineArtifact(
         asset_name=f"llama-{LLAMA_SERVER_PIN}-bin-ubuntu-arm64.tar.gz",
-        sha256="9ac6fda2058d35677608a06f751a50122ddfa4ce0ddb7f084466b8e79b6d4a99",
+        sha256="529eec8ca95e3efda5bfe0adc5d9b14ea034dfeb43d6916028f75e74aa071b8d",
     ),
     ("aarch64", "vulkan"): EngineArtifact(
         asset_name=f"llama-{LLAMA_SERVER_PIN}-bin-ubuntu-vulkan-arm64.tar.gz",
-        sha256="d283522e479c0d532e3a04d715dd852ffb2d95925caa6d41ef2ba53a65e46a51",
+        sha256="de471cf4f19b56cf41e08ea224ab821977a5d04073e493719e1b37fea0148611",
     ),
     ("arm64", "metal"): EngineArtifact(
         asset_name=f"llama-{LLAMA_SERVER_PIN}-bin-macos-arm64.tar.gz",
-        sha256="dbed55493d72bc1ba2babc8770d669c2289b5bc4ee9fb2a4dfc158d45b7d13fd",
+        sha256="3eca6041c3a4e1a42c56136c34b88c55f5dc52028b8947f3e688548de1d7b1c9",
     ),
 }
 
@@ -141,19 +145,19 @@ WINDOWS_LLAMA_SERVER_ARTIFACTS: Final[
     ("x86_64", "cpu"): (
         EngineArtifact(
             asset_name=f"llama-{LLAMA_SERVER_PIN}-bin-win-cpu-x64.zip",
-            sha256="37b3efcf962847ca869745fd4ccf7f5e7e8dacfeff9fa3523b4ca8cdc66d632b",
+            sha256="1c61e1b217253870cd32b1f8b066c8d9873776b30a3f26720f33468361dd78f8",
         ),
     ),
     ("x86_64", "vulkan"): (
         EngineArtifact(
             asset_name=f"llama-{LLAMA_SERVER_PIN}-bin-win-vulkan-x64.zip",
-            sha256="2c07574e7bde71321cb785282b20cc821e951132149eeceeea32ddebdbf0598e",
+            sha256="7eb25d19b6279242eadcd6bca45a1ffb2660b7de7fe074014ae6e2dc739c511f",
         ),
     ),
     ("x86_64", "cuda"): (
         EngineArtifact(
             asset_name=f"llama-{LLAMA_SERVER_PIN}-bin-win-cuda-12.4-x64.zip",
-            sha256="c2da1f73ed176ae093ac5aceb978a7b167a16113f6d74c6789eeaee2135cb8dc",
+            sha256="0a95aeee1a1289fb88b982f40885d9a404a5d924d127c8f8b75e6242a24a9591",
         ),
         EngineArtifact(
             asset_name="cudart-llama-bin-win-cuda-12.4-x64.zip",
@@ -163,23 +167,23 @@ WINDOWS_LLAMA_SERVER_ARTIFACTS: Final[
     ("aarch64", "cpu"): (
         EngineArtifact(
             asset_name=f"llama-{LLAMA_SERVER_PIN}-bin-win-cpu-arm64.zip",
-            sha256="9cff39ffed17edcd03a7d876073f74d7b48cd43a1e5eafdd59ee094185ad871b",
+            sha256="623c2062368a14660c16d837c6b9c71e36981f21ed0bb80e226ac631552f0782",
         ),
     ),
     ("aarch64", "vulkan"): (
         EngineArtifact(
             asset_name=f"llama-{LLAMA_SERVER_PIN}-bin-win-vulkan-arm64.zip",
-            sha256="963d3b185362cadca3de643409f916a5ce95dd0f7fd8617ba9ee5d8833ac1ef3",
+            sha256="11536dfbebeeecb78a628d7d25cc21cc620f685e90d1493b8cbf334078f79563",
         ),
     ),
     ("aarch64", "cuda"): (
         EngineArtifact(
-            asset_name=f"llama-{LLAMA_SERVER_PIN}-bin-win-cuda-13.4-arm64.zip",
-            sha256="6759d52197bef2955807c53778dc045110ac4e8677c4f113edad9fe5f8e9e97f",
+            asset_name=f"llama-{LLAMA_SERVER_PIN}-bin-win-cuda-13.5-arm64.zip",
+            sha256="fa95776ed7ee6ddcec7d795f67a41f6d93e021c6e82b1b3d68dfc81d66429444",
         ),
         EngineArtifact(
-            asset_name="cudart-llama-bin-win-cuda-13.4-arm64.zip",
-            sha256="642dcde8805b3e3165ca710a5443b3b4044b27d96bd3ee3132473988c9bcb774",
+            asset_name="cudart-llama-bin-win-cuda-13.5-arm64.zip",
+            sha256="f89e7b2457f627d052dd99f42205ddfd01964454809754cdc649cffc74320dca",
         ),
     ),
 }
