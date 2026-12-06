@@ -1,0 +1,121 @@
+"""The signed Qwen 4 card, as Skulk reads it.
+
+The fixture is a copy of the registry seed card for
+``ggml-org/Qwen4-35B-A3B-GGUF``. These tests hold the contract between that
+card and this build: it parses, it resolves to the model's thinking controls,
+its declared cache geometry drives memory admission, and this build offers it
+on the served llama.cpp engine only.
+"""
+
+import tomllib
+
+from skulk.shared.backends import platform_compatible_backends
+from skulk.shared.models.capabilities import (
+    family_predates_in_process_llama_cpp,
+    resolve_model_capability_profile,
+)
+from skulk.shared.models.gguf_memory import qwen4exp_cache_geometry
+from skulk.shared.models.memory_estimate import (
+    estimate_recurrent_cache_bytes,
+    per_token_kv_bytes,
+)
+from skulk.shared.models.model_cards import (
+    ModelCard,
+    ReasoningFormat,
+    card_requires_newer_skulk,
+)
+from skulk.shared.models.tests.test_gguf_memory import (
+    qwen4_compress_ratios,
+    qwen4_metadata,
+    qwen4_recurrent_layers,
+)
+from skulk.shared.tests.model_card_fixtures import fixture_card_path
+from skulk.shared.types.text_generation import resolve_reasoning_params
+
+_MODEL_ID = "ggml-org/Qwen4-35B-A3B-GGUF"
+
+
+def _card() -> ModelCard:
+    return ModelCard.model_validate(
+        tomllib.loads(fixture_card_path(_MODEL_ID).read_text())
+    )
+
+
+def test_card_pins_split_weights_and_projector() -> None:
+    card = _card()
+    assert card.gguf_file == "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
+    assert card.vision is not None and card.vision.has_pinned_projector
+    assert card.artifact_bundle is not None
+    paths = {item.path for item in card.artifact_bundle.files}
+    assert {
+        "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf",
+        "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf",
+        "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf",
+        card.vision.projector_file,
+    } <= paths
+
+
+def test_card_resolves_the_models_thinking_controls() -> None:
+    card = _card()
+    profile = resolve_model_capability_profile(card.model_id, model_card=card)
+    assert profile.supports_thinking and profile.supports_thinking_toggle
+    assert profile.thinking_format == ReasoningFormat.TokenDelimited
+    assert profile.reasoning_effort_levels == ("low", "high", "xhigh")
+    assert profile.preserve_reasoning_history is True
+    assert profile.supports_tool_calling is True
+    assert profile.supports_image_input is True
+    # Thinking on with no effort uses the template's own default.
+    assert resolve_reasoning_params(None, True, profile) == ("high", True)
+    assert resolve_reasoning_params("medium", None, profile) == ("high", True)
+    assert resolve_reasoning_params("minimal", None, profile) == ("low", True)
+    assert resolve_reasoning_params(None, False, profile) == ("none", False)
+
+
+def test_declared_geometry_matches_the_header_mapping_and_drives_admission() -> None:
+    card = _card()
+    # The card's numbers are what the header mapping yields for the real file.
+    assert card.gguf_cache_geometry == qwen4exp_cache_geometry(
+        "qwen4exp",
+        qwen4_metadata(),
+        recurrent_layers=qwen4_recurrent_layers(),
+        has_recurrent_layer_override=True,
+        compress_ratios=qwen4_compress_ratios(),
+        ngram_embedding_layers=1,
+    )
+    assert per_token_kv_bytes(card, resolved_backend="llama_server-vulkan") == 25600
+    # Sixteen slots by default, one FP32 state row each.
+    assert (
+        estimate_recurrent_cache_bytes(
+            card, resolved_backend="llama_server-vulkan"
+        ).in_bytes
+        == 16 * 66158592
+    )
+
+
+def test_card_is_offered_on_the_served_engine_only() -> None:
+    card = _card()
+    assert family_predates_in_process_llama_cpp(card)
+    # The card declares every llama.cpp lane, as any GGUF does. This build's
+    # platform truth removes the in-process binding, which cannot load it.
+    declared = frozenset(card.placement.compatible_backends)
+    assert any(tag.startswith("llama_cpp-") for tag in declared)
+    assert platform_compatible_backends(
+        declared,
+        card_serves_vision=True,
+        card_has_pinned_projector=card.vision is not None
+        and card.vision.has_pinned_projector,
+        card_family_predates_in_process_binding=(
+            family_predates_in_process_llama_cpp(card)
+        ),
+    ) == {
+        "llama_server-vulkan",
+        "llama_server-rocm",
+        "llama_server-cuda",
+        "llama_server-cpu",
+    }
+
+
+def test_card_requires_the_release_that_ships_the_engine() -> None:
+    card = _card()
+    assert card_requires_newer_skulk(card, "2.0.2") is not None
+    assert card_requires_newer_skulk(card, "2.0.3") is None

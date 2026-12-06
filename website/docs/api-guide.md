@@ -902,6 +902,11 @@ the ordinary model-name endpoint.
 
 GGUF cards may include `gguf_cache_geometry`, derived from the selected artifact's
 header, to distinguish per-token attention cache from fixed recurrent state.
+Its `extra_state_width` counts recurrent state that belongs to the model as a
+whole (Qwen 4's n-gram embedding history) and is `0` for other layouts. A Qwen 4
+card from the signed registry declares this geometry itself, because the header
+evidence format below cannot hold the layer vector and indexer width that
+layout needs.
 Registry-backed runtime cards also expose `registry_gguf_metadata`, the separately
 signed exact-file header evidence used for this projection. It names the repository,
 immutable revision, selected file, architecture, scalar dimensions, inspected-prefix
@@ -1222,6 +1227,8 @@ Notes:
   - if `supports_thinking_toggle` is `true`, send `enable_thinking=true` or `false` explicitly
   - if both `enable_thinking` and `reasoning_effort` are omitted for a model with a known toggleable capability profile, Skulk disables thinking using the profile's disabled effort
   - `reasoning_effort="none"` disables thinking for toggleable models
+  - some models accept only part of the effort scale. `resolved_capabilities.reasoning_effort_levels` lists the efforts such a model accepts, lowest first; an empty list means every effort is passed through. A request for any other effort is served at the lowest accepted level at or above it, or at the highest accepted level when it asks for more than the model has. Qwen 4 accepts `low`, `high` and `xhigh`, so `minimal` is served as `low` and `medium` as `high`
+  - `resolved_capabilities.preserve_reasoning_history` is `true` for a model that keeps earlier turns' reasoning in its prompt (Qwen 4). Send back the `reasoning_content` of earlier assistant turns for such a model; for every other model Skulk leaves earlier reasoning out of the prompt
   - if a model does not support toggleable thinking, Skulk ignores explicit toggle overrides but still preserves explicit non-disabled reasoning-effort hints when the model family supports them
 
 ## Builtin Browser Tools

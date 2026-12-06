@@ -1,0 +1,126 @@
+# Qwen4 35B A3B (ggml-org GGUF, Q4_K_M): Alibaba's 2026-12 hybrid MoE, the first
+# open Qwen 4 model, for the llama_server engine on AMD and NVIDIA nodes.
+#
+# ENGINE FLOOR. The GGUF architecture (qwen4exp) loads only on llama.cpp b12977
+# and later (upstream v1.1.1). Two things keep the card away from a Skulk that
+# cannot load it:
+#   - min_skulk_version names the first release that ships that engine;
+#   - the [reasoning] and [gguf_cache_geometry] fields below are vocabulary
+#     older Skulk builds do not know, so they skip the card.
+# Placement lists every llama.cpp lane, because the artifact is an ordinary
+# GGUF. Which engine build can load it is Skulk's platform truth, not card
+# truth: a Skulk that reads this card keeps the family off its in-process
+# llama_cpp binding for as long as that binding vendors an older llama.cpp.
+# Publish this card only once the engine advance to b12977 is in Skulk.
+#
+# ARTIFACT. Pinned to the revision the hand proof ran on. Q4_K_M is a
+# three-file split (11 MB header shard, 28 GB, 4.9 GB; gguf_file names the
+# first) plus the Q8_0 vision projector, all listed in the bundle. The repo
+# also ships Q4_K files that are byte-identical to Q4_K_M, Q2_K and Q8_0
+# quants, and separate MTP draft files; none of those belong to this card.
+#
+# MEMORY. With every layer on the GPU of a 64 GB AMD machine, used memory rose
+# by the whole 33 GB of the weights, so storage_size is the honest admission
+# figure. The repository's note that the 20-billion-parameter n-gram table
+# stays on disk did not hold in that configuration.
+#
+# PROVEN BY HAND on upstream's b12977 Vulkan build at this revision: load,
+# thinking on and off, reasoning_effort low, a structured tool call, an image,
+# about 47 tokens per second. Not checked: the MTP draft files, long contexts,
+# several slots, NVIDIA.
+model_id = "ggml-org/Qwen4-35B-A3B-GGUF"
+n_layers = 40
+hidden_size = 2048
+num_key_value_heads = 2
+supports_tensor = false
+tasks = ["TextGeneration"]
+family = "qwen"
+quantization = "Q4_K_M"
+base_model = "Qwen4 35B A3B"
+capabilities = ["text", "vision", "thinking", "thinking_toggle"]
+context_length = 1048576
+gguf_file = "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
+source_revision = "d41263c4956a3c8eaec6b6f3b7139b0f82fb7f2e"
+trust_remote_code = false
+min_skulk_version = "2.0.3"
+
+[vision]
+projector_file = "mmproj-Qwen4-35B-A3B-Q8_0.gguf"
+projector_size = 614194208
+
+# Read from the chat template embedded in this file (the same text llama.cpp
+# ships as models/templates/Qwen4-35B-A3B.jinja). It accepts the efforts low,
+# high and xhigh, raises on any other, and defaults to high. effort_levels lets
+# Skulk serve minimal as low and medium as high, where the server would answer
+# those with an error. The template also keeps earlier turns' reasoning by
+# default (preserve_thinking), which is how the model was trained.
+[reasoning]
+supports_toggle = true
+format = "token_delimited"
+default_effort = "high"
+disabled_effort = "none"
+effort_levels = ["low", "high", "xhigh"]
+preserve_in_history = true
+
+# The template writes tool calls in the Qwen3 XML dialect
+# (<tool_call><function=NAME><parameter=KEY>...), which llama-server parses
+# into structured calls and Skulk's generic text parser also reads.
+[tooling]
+supports_tool_calling = true
+tool_call_format = "generic"
+
+# Cache dimensions from this file's header and llama.cpp b12977's qwen4exp
+# loader. The header's layer vector marks 30 linear-attention (recurrent)
+# layers and 10 sparse-attention layers. Per token, each sparse layer caches
+# keys and values for 2 heads of width 256 (512 each) plus one indexer row of
+# a raw and a pooled 128-wide key (256), so key_width is 768. Each linear layer
+# keeps FP32 state: convolution (4 - 1) * (4096 + 2 * 16 * 128) = 24576 and
+# recurrent 128 * 4096 = 524288 elements per slot. The n-gram embedding module
+# keeps one more row, (4 - 1) * 3 * 4 * 2048 = 73728 elements. The main file
+# has no embedded MTP layer. At FP16 cache precision that is 25600 bytes per
+# token of context and about 66 MB per slot.
+[gguf_cache_geometry]
+attention_layers = 10
+recurrent_layers = 30
+nextn_layers = 0
+key_width = 768
+value_width = 512
+convolution_width = 24576
+recurrent_width = 524288
+extra_state_width = 73728
+
+[placement]
+compatible_backends = ["llama_cpp-vulkan", "llama_cpp-rocm", "llama_cpp-cuda", "llama_cpp-cpu", "llama_server-vulkan", "llama_server-rocm", "llama_server-cuda", "llama_server-cpu"]
+backend_preference = ["llama_server-cuda", "llama_server-vulkan", "llama_server-rocm", "llama_cpp-cuda", "llama_cpp-vulkan", "llama_cpp-rocm", "llama_server-cpu", "llama_cpp-cpu"]
+
+[storage_size]
+in_bytes = 32897838496
+
+[artifact_bundle]
+bundle_id = "bundle_xo23yzcmf65kj5ajyg7iazjvnz7mo72lgolnb6gqu7f4sojh6fdq"
+download_size = 33512033963
+
+[[artifact_bundle.files]]
+path = "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
+size_bytes = 10948032
+object_id = "sha256:3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c"
+
+[[artifact_bundle.files]]
+path = "Qwen4-35B-A3B-Q4_K_M-00002-of-00003.gguf"
+size_bytes = 27989660224
+object_id = "sha256:5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634"
+
+[[artifact_bundle.files]]
+path = "Qwen4-35B-A3B-Q4_K_M-00003-of-00003.gguf"
+size_bytes = 4897230240
+object_id = "sha256:70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7"
+
+[[artifact_bundle.files]]
+path = "README.md"
+size_bytes = 1259
+object_id = "sha256:c05be12a71ea58bfa2bb3a477319d7ed93d77ebf068c2112a62b49c5be562a8a"
+
+[[artifact_bundle.files]]
+path = "mmproj-Qwen4-35B-A3B-Q8_0.gguf"
+size_bytes = 614194208
+object_id = "sha256:a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491"

@@ -402,6 +402,24 @@ bound to the catalog snapshot, signed role version and exact artifact. Canonical
 cards remain unchanged for older clients. Runtime cards retain the header evidence
 in `registry_gguf_metadata`; it participates in the full-card approval digest.
 
+Qwen 4 (`qwen4exp`, llama.cpp b12977 and later) has its own mapping,
+`qwen4exp_cache_geometry`: sparse-attention layers add one indexer key row to
+`key_width`, linear-attention layers keep the Qwen3.5 state widths, and the
+n-gram embedding history is `extra_state_width`. The layout needs the decoded
+layer vector and indexer fields, which the signed v1 header evidence cannot
+hold (released clients reject unknown fields there), so a signed Qwen 4 card
+declares `gguf_cache_geometry` and unresolvable evidence must not erase it;
+Skulk's own header reader resolves the layout for cards added from Hugging
+Face. The family is matched by model id (`_is_qwen4_family`): its template
+accepts the efforts `low`, `high` and `xhigh` only
+(`reasoning_effort_levels`; requests map on with `accepted_reasoning_effort`
+at API resolution and again in the served runners), it keeps earlier turns'
+reasoning (`preserve_reasoning_history`, which makes the `llama_server` runner
+pass `--reasoning-preserve` in place of the default
+`--no-reasoning-preserve`), and it is kept off the in-process `llama_cpp`
+binding. Cards can set both for any model with `reasoning.effort_levels` and
+`reasoning.preserve_in_history`.
+
 Exact non-RPC placements resolve omitted backends from advertised compatible
 engines before memory admission; restored unstamped GPU-host shards reserve
 conservatively. Exact and quick-launch master refusals retain correlated instance
