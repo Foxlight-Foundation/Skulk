@@ -194,6 +194,10 @@ from skulk.api.performance_envelope import (
 )
 from skulk.api.plugins import create_plugins_router
 from skulk.api.preservation import HostProvider, create_preservation_router
+from skulk.api.preservation_forwarding import (
+    PreservationForwarding,
+    StoreHostUnreachableError,
+)
 from skulk.api.provider_diagnostics import ProviderObserver
 from skulk.api.realtime import (
     REALTIME_WEBSOCKET_MAX_MESSAGE_BYTES,
@@ -2210,6 +2214,7 @@ class API:
         # hanging the caller. Bounded FIFO; consumed at stream registration.
         self._pending_stream_failures: dict[CommandId, ErrorChunk] = {}
         self._preservation_provider: HostProvider | None = None
+        self._preservation_forward_cache: tuple[NodeId, str, float] | None = None
         self._store_client = store_client
         self._pending_override_retirements: set[ModelId] = set()
         self._model_list_store_records_cache: dict[ModelId, InstalledCardRecord] = {}
@@ -2291,6 +2296,12 @@ class API:
             return await call_next(request)
 
         self.app.middleware("http")(log_requests_middleware)
+        # Added before CORS so CORS wraps it: forwarded replies keep CORS headers.
+        self.app.add_middleware(
+            PreservationForwarding,
+            target=self._preservation_forward_url,
+            authorize=self.require_preservation_operator,
+        )
         self._setup_exception_handlers()
         self._setup_cors()
         self._tg: TaskGroup = TaskGroup()
@@ -8248,6 +8259,64 @@ class API:
     def set_preservation_provider(self, provider: HostProvider | None) -> None:
         """Bind preservation to the actual local owner after config convergence."""
         self._preservation_provider = provider
+
+    async def _preservation_peer_url_for(self, node_id: NodeId) -> str | None:
+        """Resolve the store host on an address its operator boundary admits.
+
+        The store host checks a forwarded request like any operator mutation:
+        a direct peer on a private LAN or CGNAT address. A Thunderbolt
+        link-local or private IPv6 route would be refused there, so only
+        addresses of the admitted classes are probed; the request then
+        leaves from this node's address on the same network.
+        """
+        ip_address = await first_reachable_ip(
+            self.state.topology,
+            self.node_id,
+            self.state.node_network,
+            node_id,
+            admit=lambda address: trusted_fabric_mutation_allowed(address, None),
+        )
+        if ip_address is None:
+            return None
+        host = f"[{ip_address}]" if ":" in ip_address else ip_address
+        return f"http://{host}:52415"
+
+    async def _preservation_forward_url(self) -> str | None:
+        """Return the store host's API URL when preservation runs elsewhere.
+
+        ``None`` keeps a request local: this node has its own owner, or no
+        other node reports owning the canonical store (the local route then
+        answers ``configure_model_store_on_this_host`` as before). The store
+        host is the node whose own artifact-inventory telemetry says it owns
+        the canonical store, never a guess from configured names. A resolved
+        address is reused for 30 seconds so page polling does not probe the
+        fabric on every request.
+        """
+        if self._preservation_provider is not None:
+            return None
+        hosts = sorted(
+            (
+                node_id
+                for node_id, reading in (
+                    self._telemetry_view.node_artifact_inventories.items()
+                )
+                if reading.store_host and node_id != self.node_id
+            ),
+            key=str,
+        )
+        if len(hosts) != 1:
+            return None
+        store_host = hosts[0]
+        cached = self._preservation_forward_cache
+        now = time.monotonic()
+        if cached is not None and cached[0] == store_host and cached[2] > now:
+            return cached[1]
+        base_url = await self._preservation_peer_url_for(store_host)
+        if base_url is None:
+            self._preservation_forward_cache = None
+            raise StoreHostUnreachableError(str(store_host))
+        self._preservation_forward_cache = (store_host, base_url, now + 30.0)
+        return base_url
 
     async def preservation_host(self) -> PreservationHost:
         """Refuse absent or stale owners before accepting private controls/effects."""

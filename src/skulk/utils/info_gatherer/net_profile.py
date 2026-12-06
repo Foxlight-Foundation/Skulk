@@ -223,12 +223,15 @@ async def first_reachable_ip(
     self_node_id: NodeId,
     node_network: Mapping[NodeId, NodeNetworkInfo],
     target_node_id: NodeId,
+    admit: Callable[[str], bool] | None = None,
 ) -> str | None:
     """Return the first verified API address for one target node.
 
     Unlike :func:`check_reachable`, this helper owns and closes its probe task
     group before returning. Callers can therefore stop at the first hit without
     finalizing an async generator whose AnyIO cancel scope is still active.
+    ``admit`` limits the probe to addresses the caller can use, for example
+    those the target's operator boundary accepts a request over.
     """
 
     if (
@@ -241,6 +244,7 @@ async def first_reachable_ip(
         interface.ip_address
         for interface in node_network[target_node_id].interfaces
         if _should_probe_remote_ip(interface.ip_address)
+        and (admit is None or admit(interface.ip_address))
     ]
     if not target_ips:
         return None

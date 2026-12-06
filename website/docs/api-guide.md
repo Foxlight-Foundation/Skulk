@@ -6617,9 +6617,15 @@ records are evidence and do not limit compatible untested hardware. See
 
 These operator controls run on the configured **model-store-owning host**. The
 same direct loopback/trusted-fabric or authenticated operator-gateway policy
-protects private reads and mutations. A node without the owner returns
-`503 configure_model_store_on_this_host`; a changed store binding requires a
-restart. No preservation controls are exposed on the unauthenticated store file
+protects private reads and mutations. A node without the owner forwards these
+requests to the store host: it applies the same operator check to its caller,
+then sends the request directly over the cluster fabric (no browser Origin,
+cookie or credential is passed on) and streams the reply back, so Model
+Preservation works from any node. The store host is the node whose own
+telemetry reports owning the canonical store. When no other node reports that,
+the request is answered locally with `503 configure_model_store_on_this_host`;
+when the store host does not answer, `503 model_store_host_unreachable`. A
+changed store binding requires a restart. No preservation controls are exposed on the unauthenticated store file
 listener. Responses contain enrolled handles and public fingerprints, not host
 paths or signing keys.
 
