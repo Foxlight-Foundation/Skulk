@@ -7,6 +7,16 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- The managed llama.cpp served engine advances from b11669 to b12977, the
+  build behind upstream's stable release v1.1.1. This covers the CUDA and
+  Vulkan wheels (0.12977.0), the verified Linux, macOS and Windows archives
+  and the prebaked CUDA pod image. The new build reads GGUF files of newer
+  model architectures (among them Qwen4-35B-A3B, DeepSeek V4.1 Flash, Mistral
+  Large 4, MiniMax-M3.1 and LFM3) and FP8 and FP4 tensors, and carries
+  upstream's server security fixes. `ggml-rpc-server` advances with
+  `llama-server`, so every machine in a multi-node GGUF pool must upgrade
+  together. On Windows ARM64 the CUDA build now uses the CUDA 13.5 runtime.
+
 - Prepare Skulk for Qwen 4 (`Qwen/Qwen4-35B-A3B`) on the `llama_server`
   engine. Three things changed. Requests map onto the efforts the model's chat
   template accepts (`low`, `high`, `xhigh`): `minimal` is served as `low` and

@@ -48,7 +48,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 #   fell back to upstream's newest one, which no longer matches this pin and
 #   fails the build. Skulk only calls the server's API on 127.0.0.1 and never
 #   serves that page, so the image builds without it and without the download.
-ARG LLAMA_CPP_REF=b11669
+ARG LLAMA_CPP_REF=b12977
 RUN git clone --branch "${LLAMA_CPP_REF}" --depth 1 \
          https://github.com/ggml-org/llama.cpp /opt/llama.cpp \
     && cmake -S /opt/llama.cpp -B /opt/llama.cpp/build \
