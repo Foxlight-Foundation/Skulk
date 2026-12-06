@@ -4,8 +4,10 @@
 import pytest
 from pydantic import ValidationError
 
+from skulk.master.placement import PlacementError, place_instance
 from skulk.master.placement_utils import filter_cycles_by_memory
-from skulk.master.tests.conftest import create_node_memory
+from skulk.master.tests.conftest import create_node_memory, create_node_network
+from skulk.master.tests.test_placement import place_instance_command
 from skulk.shared.models.llama_server_settings import LlamaServerSettings
 from skulk.shared.models.memory_estimate import (
     LLAMA_CPP_MEMORY_OVERHEAD_FACTOR,
@@ -20,8 +22,10 @@ from skulk.shared.models.model_cards import (
     PlacementCardConfig,
     RuntimeCapabilityCardConfig,
 )
+from skulk.shared.topology import Topology
 from skulk.shared.types.common import NodeId
 from skulk.shared.types.memory import Memory
+from skulk.shared.types.profiling import NodeResources
 from skulk.shared.types.topology import Cycle
 from skulk.worker.runner.llama_server.runner import _lazy_mode_server_args
 
@@ -134,3 +138,54 @@ def test_on_demand_weights_must_be_part_of_a_gguf() -> None:
                 served_lazy_weight_bytes=_LAZY.in_bytes
             ),
         )
+
+
+def _place(card: ModelCard, backends: frozenset[str]) -> str | None:
+    """Place ``card`` on one node with 26 GB of usable GPU memory."""
+    node = NodeId()
+    topology = Topology()
+    topology.add_node(node)
+    placements = place_instance(
+        place_instance_command(card),
+        topology,
+        {},
+        {node: create_node_memory(Memory.from_gb(64).in_bytes)},
+        {node: create_node_network()},
+        node_resources={
+            node: NodeResources(
+                backends=backends, llama_server_settings=LlamaServerSettings()
+            )
+        },
+        node_vram={node: Memory.from_gb(26)},
+    )
+    instance = next(iter(placements.values()))
+    shard = next(iter(instance.shard_assignments.runner_to_shard.values()))
+    return shard.resolved_backend
+
+
+def test_placement_succeeds_end_to_end_on_a_node_smaller_than_the_file() -> None:
+    """Every placement check counts the same resident weights, start to finish.
+
+    The stored file is 30 GB and the node can use 26 GB. With 10 GB read on
+    demand the served engine fits; shard allocation must agree with the cycle
+    filter, or the placement fails after being admitted.
+    """
+    served = frozenset({"llama_server-vulkan", "llama_server"})
+    assert _place(_card(), served) == "llama_server-vulkan"
+    with pytest.raises(PlacementError):
+        _place(_card(lazy_bytes=None), served)
+    # A node with only the in-process engine keeps every weight in memory.
+    with pytest.raises(PlacementError):
+        _place(_card(), frozenset({"llama_cpp-vulkan", "llama_cpp"}))
+
+
+def test_cards_without_the_new_fields_keep_their_serialized_form() -> None:
+    """Unset fields are left out, so earlier card digests do not change."""
+    plain = _card(lazy_bytes=None)
+    dumped = plain.model_dump(mode="json")
+    assert "served_lazy_weight_bytes" not in dumped["runtime"]
+    assert _card().model_dump(mode="json")["runtime"]["served_lazy_weight_bytes"] == (
+        _LAZY.in_bytes
+    )
+    assert ModelCard.model_validate(dumped) == plain
+    assert ModelCard.model_validate(_card().model_dump(mode="json")) == _card()

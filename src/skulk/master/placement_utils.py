@@ -1233,8 +1233,10 @@ def _allocate_and_validate_layers(
     total_memory: Memory,
     model_card: ModelCard,
     node_vram: Mapping[NodeId, Memory] | None = None,
+    resolved_backends: Mapping[NodeId, str | None] | None = None,
 ) -> list[int]:
     node_vram = node_vram or {}
+    resolved_backends = resolved_backends or {}
     layer_allocations = allocate_pipeline_layers(
         model_card=model_card,
         memory_fractions=[
@@ -1244,11 +1246,15 @@ def _allocate_and_validate_layers(
         ],
     )
 
-    total_storage = model_card.storage_size
     total_layers = model_card.n_layers
     for i, node_id in enumerate(node_ids):
         node_layers = layer_allocations[i]
-        required_memory = (total_storage * node_layers) // total_layers
+        # The same resident weights the cycle filter admitted: weights this
+        # node's engine reads from disk on demand are not held in memory.
+        resident_storage = model_card.storage_size - lazy_weight_bytes(
+            model_card, resolved_backend=resolved_backends.get(node_id)
+        )
+        required_memory = (resident_storage * node_layers) // total_layers
         usable_memory = _node_usable_memory(
             node_memory[node_id], node_vram.get(node_id)
         )
@@ -1350,8 +1356,13 @@ def get_shard_assignments_for_pipeline_parallel(
     cycle: Cycle,
     node_memory: Mapping[NodeId, MemoryUsage],
     node_vram: Mapping[NodeId, Memory] | None = None,
+    resolved_backends: Mapping[NodeId, str | None] | None = None,
 ) -> ShardAssignments:
-    """Create shard assignments for pipeline parallel execution."""
+    """Create shard assignments for pipeline parallel execution.
+
+    ``resolved_backends`` names the engine lane each node will serve on, so the
+    per-node memory check counts the weights that lane keeps resident.
+    """
     world_size = len(cycle)
     use_cfg_parallel = model_card.uses_cfg and world_size >= 2 and world_size % 2 == 0
 
@@ -1361,7 +1372,7 @@ def get_shard_assignments_for_pipeline_parallel(
         )
     else:
         return _get_shard_assignments_for_pure_pipeline(
-            model_card, cycle, node_memory, node_vram
+            model_card, cycle, node_memory, node_vram, resolved_backends
         )
 
 
@@ -1434,13 +1445,19 @@ def _get_shard_assignments_for_pure_pipeline(
     cycle: Cycle,
     node_memory: Mapping[NodeId, MemoryUsage],
     node_vram: Mapping[NodeId, Memory] | None = None,
+    resolved_backends: Mapping[NodeId, str | None] | None = None,
 ) -> ShardAssignments:
     """Create shard assignments for pure pipeline execution."""
     _validate_cycle(cycle)
     total_memory = _compute_total_memory(cycle.node_ids, node_memory, node_vram)
 
     layer_allocations = _allocate_and_validate_layers(
-        cycle.node_ids, node_memory, total_memory, model_card, node_vram
+        cycle.node_ids,
+        node_memory,
+        total_memory,
+        model_card,
+        node_vram,
+        resolved_backends,
     )
 
     runner_to_shard: dict[RunnerId, ShardMetadata] = {}
@@ -1509,6 +1526,7 @@ def get_shard_assignments(
     sharding: Sharding,
     node_memory: Mapping[NodeId, MemoryUsage],
     node_vram: Mapping[NodeId, Memory] | None = None,
+    resolved_backends: Mapping[NodeId, str | None] | None = None,
 ) -> ShardAssignments:
     match sharding:
         case Sharding.Pipeline:
@@ -1517,6 +1535,7 @@ def get_shard_assignments(
                 cycle=cycle,
                 node_memory=node_memory,
                 node_vram=node_vram,
+                resolved_backends=resolved_backends,
             )
         case Sharding.Tensor:
             return get_shard_assignments_for_tensor_parallel(
