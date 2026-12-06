@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -10,7 +10,8 @@ from typing import cast
 import httpx
 import pytest
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from starlette.types import Message, Receive, Scope, Send
 
 from skulk.api.main import API
 from skulk.api.preservation import create_preservation_router
@@ -60,6 +61,8 @@ def store_host_app(seen: list[dict[str, object]], kit: Path | None = None) -> Fa
                 media_type="application/octet-stream",
                 headers={"Content-Disposition": 'attachment; filename="a.foxkit"'},
             )
+        if rest == "moved":
+            return RedirectResponse(STORE_URL + "/preservation/library", 307)
         if rest == "jobs":
             return JSONResponse({"job_id": "j"}, status_code=202)
         return JSONResponse({"rest": rest, "size": len(body)})
@@ -332,3 +335,100 @@ def test_forwarding_resolves_only_addresses_the_store_host_admits(
 ) -> None:
     # The same policy the store host applies to the forwarded request's source.
     assert trusted_fabric_mutation_allowed(address, None) is admitted
+
+
+@pytest.mark.asyncio
+async def test_a_refused_caller_causes_no_store_host_lookup() -> None:
+    lookups = 0
+
+    async def unreachable() -> str | None:
+        nonlocal lookups
+        lookups += 1
+        raise StoreHostUnreachableError("store")
+
+    app = this_node(unreachable, upstream_from([]))
+    async with client_for(app, address="8.8.8.8") as client:
+        reply = await client.get("/preservation/library")
+    assert reply.status_code == 403
+    assert lookups == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/preservation/%2e%2e/v1/chat/completions",
+        "/preservation/%2E%2E/state",
+        "/preservation/./library",
+    ],
+)
+async def test_a_path_that_resolves_elsewhere_is_never_forwarded(path: str) -> None:
+    seen: list[dict[str, object]] = []
+    app = this_node(store_is_remote, upstream_from(seen))
+    async with client_for(app) as client:
+        reply = await client.get(path)
+    assert reply.status_code == 400
+    assert reply.json() == {"detail": "invalid_path"}
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_a_store_host_redirect_points_back_at_this_node() -> None:
+    app = this_node(store_is_remote, upstream_from([]))
+    async with client_for(app) as client:
+        reply = await client.get("/preservation/moved")
+    assert reply.status_code == 307
+    assert reply.headers["location"] == "/preservation/library"
+
+
+@pytest.mark.asyncio
+async def test_the_upstream_closes_when_the_reply_cannot_be_delivered() -> None:
+    closed: list[str] = []
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"x" * 10
+
+        async def aclose(self) -> None:
+            closed.append("upstream")
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=Body())
+
+    async def target() -> str | None:
+        return STORE_URL
+
+    async def unused(scope: Scope, receive: Receive, send: Send) -> None:
+        raise AssertionError("not reached")
+
+    middleware = PreservationForwarding(
+        unused,
+        target=target,
+        authorize=API.require_preservation_operator,
+        transport=httpx.MockTransport(answer),
+    )
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def broken_send(message: Message) -> None:
+        raise OSError("client went away")
+
+    scope: Scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/preservation/kits/" + "a" * 64,
+        "raw_path": b"/preservation/kits/" + b"a" * 64,
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", b"localhost:52415")],
+        "client": ("127.0.0.1", 4000),
+        "server": ("127.0.0.1", 52415),
+    }
+    # Starlette may surface the send failure inside an exception group.
+    with pytest.raises((OSError, BaseExceptionGroup)):
+        await middleware(scope, receive, broken_send)
+    assert closed == ["upstream"]

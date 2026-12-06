@@ -27,8 +27,10 @@ requests are handled locally exactly as before.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import suppress
 from typing import Final
 
+import anyio
 import httpx
 from fastapi import HTTPException
 from starlette.requests import Request
@@ -107,6 +109,13 @@ class PreservationForwarding:
         if HOP_HEADER in request.headers:
             await self._app(scope, receive, send)
             return
+        # The caller is checked before anything else, so a refused caller
+        # never causes a fabric probe and always gets the ordinary refusal.
+        try:
+            self._authorize(request)
+        except HTTPException as error:
+            await _refuse(scope, receive, send, error.status_code, error.detail)
+            return
         try:
             base_url = await self._target()
         except StoreHostUnreachableError:
@@ -115,10 +124,8 @@ class PreservationForwarding:
         if base_url is None:
             await self._app(scope, receive, send)
             return
-        try:
-            self._authorize(request)
-        except HTTPException as error:
-            await _refuse(scope, receive, send, error.status_code, error.detail)
+        if not _plain_preservation_path(str(scope.get("path", ""))):
+            await _refuse(scope, receive, send, 400, "invalid_path")
             return
         body = bytearray()
         async for chunk in request.stream():
@@ -137,7 +144,8 @@ class PreservationForwarding:
         base_url: str,
         body: bytes,
     ) -> None:
-        url = base_url.rstrip("/") + request.url.path
+        base = base_url.rstrip("/")
+        url = base + request.url.path
         if request.url.query:
             url += "?" + request.url.query
         headers = {
@@ -154,36 +162,67 @@ class PreservationForwarding:
             trust_env=False,
             follow_redirects=False,
         )
+        upstream: httpx.Response | None = None
         try:
-            upstream = await client.send(
-                client.build_request(
-                    request.method, url, content=body, headers=headers
-                ),
-                stream=True,
+            outgoing = client.build_request(
+                request.method, url, content=body, headers=headers
             )
-        except httpx.HTTPError:
-            await client.aclose()
-            await _refuse(scope, receive, send, 503, "model_store_host_unreachable")
-            return
-
-        async def relay() -> AsyncIterator[bytes]:
+            # HTTPX normalizes the path; the store host must receive exactly a
+            # preservation path, never one that resolved somewhere else.
+            if not is_preservation_path(outgoing.url.path) or (
+                outgoing.url.path != request.url.path
+            ):
+                await _refuse(scope, receive, send, 400, "invalid_path")
+                return
             try:
-                async for chunk in upstream.aiter_raw():
-                    yield chunk
-            finally:
-                await upstream.aclose()
-                await client.aclose()
+                upstream = await client.send(outgoing, stream=True)
+            except httpx.HTTPError:
+                await _refuse(scope, receive, send, 503, "model_store_host_unreachable")
+                return
+            reply = upstream
 
-        response = StreamingResponse(
-            relay(),
-            status_code=upstream.status_code,
-            headers={
+            async def relay() -> AsyncIterator[bytes]:
+                async for chunk in reply.aiter_raw():
+                    yield chunk
+
+            response_headers = {
                 name: value
                 for name, value in upstream.headers.items()
                 if name.lower() in RESPONSE_HEADERS
-            },
-        )
-        await response(scope, receive, send)
+            }
+            location = _local_location(upstream.headers.get("location"), base)
+            if location is not None:
+                response_headers["location"] = location
+            response = StreamingResponse(
+                relay(), status_code=upstream.status_code, headers=response_headers
+            )
+            await response(scope, receive, send)
+        finally:
+            # Runs on success, on a failed downstream send and on cancellation,
+            # so an interrupted download never leaves the upstream open.
+            with anyio.CancelScope(shield=True):
+                if upstream is not None:
+                    with suppress(Exception):
+                        await upstream.aclose()
+                await client.aclose()
+
+
+def _plain_preservation_path(path: str) -> bool:
+    """Refuse dot segments (also when percent-encoded) before forwarding."""
+    if not is_preservation_path(path):
+        return False
+    return not any(segment in {".", ".."} for segment in path.split("/"))
+
+
+def _local_location(location: str | None, base: str) -> str | None:
+    """Keep a redirect usable: point a store-host Location at this node."""
+    if not location:
+        return None
+    if location.startswith(base + "/"):
+        location = location[len(base) :]
+    if location.startswith("/") and not location.startswith("//"):
+        return location if is_preservation_path(location.split("?", 1)[0]) else None
+    return None
 
 
 async def _refuse(
