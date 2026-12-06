@@ -117,6 +117,12 @@ store's mutation fence until its worker stops; archive-only Check does not hold
 the canonical store fence. `api/preservation.py` adds operator-gated private
 inventory, built-in archive setup, exact plans, idempotent jobs and cancellation
 on the Core API, never the unauthenticated store-file listener.
+`api/preservation_forwarding.py` sends `/preservation` requests from a node
+without an owner to the store host (the node whose artifact-inventory
+telemetry reports `store_host`): local operator check first, then a direct
+Origin-less fabric request marked `x-skulk-preservation-hop`, which is never
+forwarded again. Never name that header `x-forwarded-*`: the operator boundary
+treats forwarding headers as a proxied request and refuses it.
 
 Mounted preservation I/O uses `preservation_io.py`: two effect slots and a separate capped
 availability pool, 250-ms reused probes, cancellation draining and retained directory
