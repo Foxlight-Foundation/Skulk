@@ -46,11 +46,14 @@ which the operator boundary treats as a proxied (untrusted) request."""
 MAX_FORWARDED_BODY: Final = KIT_CHUNK_BYTES + 64 * 1024
 """The largest preservation request: one kit chunk, or bounded control JSON."""
 
-REQUEST_HEADERS: Final = frozenset({"content-type", "accept"})
+REQUEST_HEADERS: Final = frozenset({"content-type", "accept", "range", "if-range"})
+"""Range headers keep a multi-gigabyte kit download resumable through any node."""
 RESPONSE_HEADERS: Final = frozenset(
     {
         "content-type",
         "content-length",
+        "content-range",
+        "accept-ranges",
         "content-disposition",
         "cache-control",
         "etag",

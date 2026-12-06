@@ -8249,6 +8249,27 @@ class API:
         """Bind preservation to the actual local owner after config convergence."""
         self._preservation_provider = provider
 
+    async def _preservation_peer_url_for(self, node_id: NodeId) -> str | None:
+        """Resolve the store host on an address its operator boundary admits.
+
+        The store host checks a forwarded request like any operator mutation:
+        a direct peer on a private LAN or CGNAT address. A Thunderbolt
+        link-local or private IPv6 route would be refused there, so only
+        addresses of the admitted classes are probed; the request then
+        leaves from this node's address on the same network.
+        """
+        ip_address = await first_reachable_ip(
+            self.state.topology,
+            self.node_id,
+            self.state.node_network,
+            node_id,
+            admit=lambda address: trusted_fabric_mutation_allowed(address, None),
+        )
+        if ip_address is None:
+            return None
+        host = f"[{ip_address}]" if ":" in ip_address else ip_address
+        return f"http://{host}:52415"
+
     async def _preservation_forward_url(self) -> str | None:
         """Return the store host's API URL when preservation runs elsewhere.
 
@@ -8279,7 +8300,7 @@ class API:
         now = time.monotonic()
         if cached is not None and cached[0] == store_host and cached[2] > now:
             return cached[1]
-        base_url = await self._peer_api_url_for(store_host)
+        base_url = await self._preservation_peer_url_for(store_host)
         if base_url is None:
             self._preservation_forward_cache = None
             raise StoreHostUnreachableError(str(store_host))

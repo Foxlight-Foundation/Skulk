@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
 import httpx
 import pytest
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 from skulk.api.main import API
 from skulk.api.preservation import create_preservation_router
@@ -19,6 +20,7 @@ from skulk.api.preservation_forwarding import (
     PreservationForwarding,
     StoreHostUnreachableError,
 )
+from skulk.shared.models.remote_code_approval import trusted_fabric_mutation_allowed
 from skulk.shared.types.artifact_inventory import NodeArtifactInventory
 from skulk.shared.types.common import NodeId
 from skulk.store.preservation_host import PreservationHost
@@ -27,9 +29,15 @@ from skulk.store.preservation_journal import PreservationHostError
 STORE_URL = "http://100.88.129.94:52415"
 
 
-def store_host_app(seen: list[dict[str, object]]) -> FastAPI:
+def store_host_app(seen: list[dict[str, object]], kit: Path | None = None) -> FastAPI:
     """Stand in for the store host: its real operator check, then echo."""
     app = FastAPI()
+
+    @app.get("/preservation/kit-file")
+    async def kit_file(request: Request) -> FileResponse:
+        API.require_preservation_operator(request)
+        assert kit is not None
+        return FileResponse(kit, filename="a.foxkit")
 
     @app.api_route("/preservation/{rest:path}", methods=["GET", "POST", "PUT"])
     async def owner(request: Request, rest: str) -> Response:
@@ -97,10 +105,12 @@ def client_for(app: FastAPI, address: str = "127.0.0.1") -> httpx.AsyncClient:
     )
 
 
-def upstream_from(seen: list[dict[str, object]]) -> httpx.AsyncBaseTransport:
+def upstream_from(
+    seen: list[dict[str, object]], kit: Path | None = None
+) -> httpx.AsyncBaseTransport:
     # The store host sees this node as a direct Tailscale (CGNAT) peer.
     return httpx.ASGITransport(
-        app=store_host_app(seen), client=("100.108.198.107", 51000)
+        app=store_host_app(seen, kit), client=("100.108.198.107", 51000)
     )
 
 
@@ -138,6 +148,21 @@ async def test_a_kit_download_streams_through_with_its_headers() -> None:
     assert reply.content == b"k" * 10_000
     assert reply.headers["content-length"] == "10000"
     assert reply.headers["content-disposition"] == 'attachment; filename="a.foxkit"'
+
+
+@pytest.mark.asyncio
+async def test_a_kit_download_resumes_through_another_node(tmp_path: Path) -> None:
+    kit = tmp_path / "a.foxkit"
+    kit.write_bytes(bytes(range(256)) * 40)
+    app = this_node(store_is_remote, upstream_from([], kit))
+    async with client_for(app) as client:
+        reply = await client.get(
+            "/preservation/kit-file", headers={"Range": "bytes=1000-1099"}
+        )
+    assert reply.status_code == 206
+    assert reply.content == kit.read_bytes()[1000:1100]
+    assert reply.headers["content-range"] == f"bytes 1000-1099/{256 * 40}"
+    assert reply.headers["accept-ranges"] == "bytes"
 
 
 @pytest.mark.asyncio
@@ -247,7 +272,7 @@ class FakeApi:
         self.url = url
         self.probes = 0
 
-    async def _peer_api_url_for(self, node_id: NodeId) -> str | None:
+    async def _preservation_peer_url_for(self, node_id: NodeId) -> str | None:
         self.probes += 1
         return self.url
 
@@ -289,3 +314,21 @@ async def test_a_store_host_without_an_answering_address_is_unreachable() -> Non
     api = FakeApi({NodeId("store"): inventory(True)}, url=None)
     with pytest.raises(StoreHostUnreachableError):
         await forward_url(api)
+
+
+@pytest.mark.parametrize(
+    ("address", "admitted"),
+    [
+        ("100.88.129.94", True),
+        ("192.168.1.20", True),
+        ("10.0.0.4", True),
+        ("169.254.12.34", False),
+        ("fd7a:115c:a1e0::5", False),
+        ("8.8.8.8", False),
+    ],
+)
+def test_forwarding_resolves_only_addresses_the_store_host_admits(
+    address: str, admitted: bool
+) -> None:
+    # The same policy the store host applies to the forwarded request's source.
+    assert trusted_fabric_mutation_allowed(address, None) is admitted
