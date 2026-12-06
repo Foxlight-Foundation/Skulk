@@ -322,6 +322,12 @@ Declares advanced reasoning behavior:
   - reasoning effort used when thinking is enabled without an explicit effort
 - `disabled_effort`
   - reasoning effort used when thinking is explicitly disabled
+- `effort_levels`
+  - the reasoning efforts the model's chat template accepts while thinking, lowest first. Set it for a model that takes only part of Skulk's scale (`minimal`, `low`, `medium`, `high`, `xhigh`) and refuses the rest. A request for any other effort is served at the lowest accepted level at or above it, or at the highest accepted level when it asks for more than the model has. Absent means every effort is passed through unchanged.
+- `preserve_in_history`
+  - whether earlier assistant turns keep their reasoning in the conversation the model sees. Set it to `true` for a model trained that way. Absent or `false` keeps earlier reasoning out of the prompt, which is the default for every card. The `llama_server` engine reads it to start the server with `--reasoning-preserve`; the other engines leave the template's own default.
+
+Qwen 4 needs neither field written out: Skulk recognizes the family by model id and applies `effort_levels = ["low", "high", "xhigh"]`, a default effort of `high` and `preserve_in_history = true`. So `minimal` is served as `low` and `medium` as `high`. A card's own `[reasoning]` values override the family default.
 
 ### `[modalities]`
 

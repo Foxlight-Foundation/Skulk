@@ -399,6 +399,13 @@ The selected header supplies attention and recurrent dimensions through
 repository config describes a different base-layer count. For the supported
 Qwen3.5 scalar layout, admission charges FP32 recurrent state across configured
 slots and rollback rows, plus the target and embedded-MTP attention caches.
+The Qwen 4 layout (`qwen4exp`) has its own mapping: its sparse-attention layers
+cache keys, values and one indexer key row per token, its linear-attention
+layers keep the same fixed state as Qwen3.5, and its n-gram embedding module
+keeps one more history row. That layout is described by a per-layer vector and
+indexer fields the signed header evidence cannot carry, so a signed Qwen 4 card
+declares the geometry and Skulk's own header reader resolves it for a card
+added from Hugging Face.
 `NodeResources.llama_server_settings` advertises the existing environment
 controls, and placement stamps them into shard metadata. The runner rejects a
 changed stamp before launch. For registry models, the TUF client reads the separate

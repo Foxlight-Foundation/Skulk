@@ -107,6 +107,28 @@ def test_vllm_reasoning_overrides_maps_thinking_controls() -> None:
     assert vllm_reasoning_overrides(_params()) == {}
 
 
+def test_vllm_reasoning_overrides_use_an_effort_the_template_accepts() -> None:
+    # Qwen 4's template raises on any effort but low, high and xhigh.
+    card = ModelCard(
+        model_id=ModelId("Qwen/Qwen4-35B-A3B-FP8"),
+        storage_size=Memory.from_mb(100),
+        n_layers=40,
+        hidden_size=2048,
+        supports_tensor=False,
+        tasks=[ModelTask.TextGeneration],
+        family="qwen",
+    )
+    assert vllm_reasoning_overrides(
+        _params(enable_thinking=True, reasoning_effort="medium"), card
+    ) == {
+        "chat_template_kwargs": {"enable_thinking": True},
+        "reasoning_effort": "high",
+    }
+    assert vllm_reasoning_overrides(
+        _params(enable_thinking=False, reasoning_effort="low"), card
+    ) == {"chat_template_kwargs": {"enable_thinking": False}}
+
+
 def _serve_args(**overrides: object) -> list[str]:
     kwargs: dict[str, object] = dict(
         binary="/opt/vllm/bin/vllm",

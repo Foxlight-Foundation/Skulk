@@ -37,6 +37,11 @@ class ResolvedCapabilityProfile(FrozenModel):
     supports_thinking_budget: bool = False
     default_reasoning_effort: ReasoningEffort = "medium"
     disabled_reasoning_effort: ReasoningEffort = "none"
+    reasoning_effort_levels: tuple[ReasoningEffort, ...] = ()
+    """Efforts the chat template accepts while thinking, lowest first. Empty
+    means every effort is passed through unchanged."""
+    preserve_reasoning_history: bool = False
+    """Whether earlier assistant turns keep their reasoning in the prompt."""
     thinking_format: ReasoningFormat = ReasoningFormat.None_
     supports_image_input: bool = False
     supports_audio_input: bool = False
@@ -171,15 +176,18 @@ def family_predates_in_process_llama_cpp(card: ModelCard) -> bool:
     """Whether the card's family postdates the in-process llama.cpp binding.
 
     The platform gate in ``shared/backends.py`` subtracts the in-process
-    ``llama_cpp`` engine for these families; today that is Muse Glimmer alone
-    (upstream support 2026-08-10, after the build llama-cpp-python 0.3.30
-    vendors). Keyed on the family identity (card family or model id), which a
+    ``llama_cpp`` engine for these families: Muse Glimmer (upstream support
+    2026-08-10) and Qwen 4 (the ``qwen4exp`` architecture, upstream support
+    from build b12977, 2026-12), both after the build llama-cpp-python 0.3.30
+    vendors. Keyed on the family identity (card family or model id), which a
     card cannot override the way it can override ``runtime.output_parser``,
     so the signed registry's cards, bundled cards, and custom cards with
     explicit runtime choices are all gated the same way.
     """
-    return _is_muse_glimmer_family(
-        _infer_family(card.model_id, card), card.model_id.normalize().lower()
+    family = _infer_family(card.model_id, card)
+    normalized_model_id = card.model_id.normalize().lower()
+    return _is_muse_glimmer_family(family, normalized_model_id) or _is_qwen4_family(
+        family, normalized_model_id
     )
 
 
@@ -247,6 +255,25 @@ def _is_qwen3_thinking_family(profile_family: str, normalized_model_id: str) -> 
     if "coder" in normalized_model_id:
         return False
     return "qwen3" in normalized_model_id or profile_family.lower().startswith("qwen3")
+
+
+def _is_qwen4_family(profile_family: str, normalized_model_id: str) -> bool:
+    """Qwen 4 (Alibaba, 2026-12): a hybrid thinking model with its own effort scale.
+
+    Matched on the model id or the inferred family token, so a quant added
+    from Hugging Face resolves to the family contract before any card declares
+    it. The signed registry compiles the family as plain ``qwen``, which is why
+    the id is the primary signal. The contract is fixed by the chat template
+    shipped with every artifact: reasoning sits behind a ``<think>`` toggle,
+    the template accepts the efforts ``low``, ``high`` and ``xhigh`` only and
+    raises on any other, its own default is ``high``, and earlier turns keep
+    their reasoning (``preserve_thinking`` defaults to true).
+    """
+    return "qwen4" in normalized_model_id or profile_family.lower().startswith("qwen4")
+
+
+#: The efforts Qwen 4's chat template accepts while thinking, lowest first.
+QWEN4_REASONING_EFFORT_LEVELS: tuple[ReasoningEffort, ...] = ("low", "high", "xhigh")
 
 
 def resolve_model_capability_profile(
@@ -438,6 +465,24 @@ def resolve_model_capability_profile(
                 "supports_native_multimodal": supports_image_input,
             }
         )
+    elif _is_qwen4_family(profile.family, normalized_model_id) and (
+        card is None or not card.capabilities or "thinking" in card.capabilities
+    ):
+        # Same card-truth gate as Qwen3 below: a card that declares
+        # capabilities without "thinking" is stating that this variant does
+        # not think. Only the thinking contract is set; tool, prompt and
+        # parser behavior stay generic, and an explicit card.reasoning still
+        # overrides every field below.
+        profile = profile.model_copy(
+            update={
+                "supports_thinking": True,
+                "supports_thinking_toggle": True,
+                "thinking_format": ReasoningFormat.TokenDelimited,
+                "default_reasoning_effort": "high",
+                "reasoning_effort_levels": QWEN4_REASONING_EFFORT_LEVELS,
+                "preserve_reasoning_history": True,
+            }
+        )
     elif _is_qwen3_thinking_family(profile.family, normalized_model_id) and (
         card is None or not card.capabilities or "thinking" in card.capabilities
     ):
@@ -475,6 +520,10 @@ def resolve_model_capability_profile(
             updates["default_reasoning_effort"] = card.reasoning.default_effort
         if card.reasoning.disabled_effort is not None:
             updates["disabled_reasoning_effort"] = card.reasoning.disabled_effort
+        if card.reasoning.effort_levels is not None:
+            updates["reasoning_effort_levels"] = tuple(card.reasoning.effort_levels)
+        if card.reasoning.preserve_in_history is not None:
+            updates["preserve_reasoning_history"] = card.reasoning.preserve_in_history
         if updates:
             profile = profile.model_copy(update=updates)
 

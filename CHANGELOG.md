@@ -7,6 +7,19 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- Prepare Skulk for Qwen 4 (`Qwen/Qwen4-35B-A3B`) on the `llama_server`
+  engine. Three things changed. Requests map onto the efforts the model's chat
+  template accepts (`low`, `high`, `xhigh`): `minimal` is served as `low` and
+  `medium` as `high`, where the server used to answer those with an error.
+  Earlier turns keep their thinking in the prompt for this model, as it was
+  trained; every other model still has it left out. Memory admission knows the
+  model's cache layout (25.6 KB per token of context and 66 MB per slot) in
+  place of the generic estimate.
+  Cards can declare the first two for any model with `reasoning.effort_levels`
+  and `reasoning.preserve_in_history`. A card may also count MTP layers that
+  ship as a separate draft file, as Qwen 4's head does. The model itself needs
+  llama.cpp b12977 or later and a card from the registry.
+
 - Count the thinking of a Gemma 4 tool call on `llama_server`. Gemma 4 is
   served without the server's own reasoning split, so its thinking is inside
   `content`, beside a tool call as much as in a prose answer. The tools path
