@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
+import anyio
 import httpx
 import pytest
 from fastapi import FastAPI, Request
@@ -359,7 +360,7 @@ async def test_a_refused_caller_causes_no_store_host_lookup() -> None:
     [
         "/preservation/%2e%2e/v1/chat/completions",
         "/preservation/%2E%2E/state",
-        "/preservation/./library",
+        "/preservation/%2e/library",
     ],
 )
 async def test_a_path_that_resolves_elsewhere_is_never_forwarded(path: str) -> None:
@@ -408,8 +409,16 @@ async def test_the_upstream_closes_when_the_reply_cannot_be_delivered() -> None:
         transport=httpx.MockTransport(answer),
     )
 
+    delivered = False
+
     async def receive() -> Message:
-        return {"type": "http.request", "body": b"", "more_body": False}
+        # One request, then wait like a real server until the client leaves.
+        nonlocal delivered
+        if not delivered:
+            delivered = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await anyio.sleep_forever()
+        raise AssertionError("unreachable")
 
     async def broken_send(message: Message) -> None:
         raise OSError("client went away")
@@ -429,6 +438,6 @@ async def test_the_upstream_closes_when_the_reply_cannot_be_delivered() -> None:
         "server": ("127.0.0.1", 52415),
     }
     # Starlette may surface the send failure inside an exception group.
-    with pytest.raises((OSError, BaseExceptionGroup)):
+    with anyio.fail_after(10), pytest.raises((OSError, BaseExceptionGroup)):
         await middleware(scope, receive, broken_send)
     assert closed == ["upstream"]
