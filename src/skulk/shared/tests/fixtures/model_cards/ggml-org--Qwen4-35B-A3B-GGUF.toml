@@ -20,11 +20,19 @@
 # Q4_K_M, Q2_K and Q8_0 quants, and Q8_0 and BF16 copies of the MTP head; none
 # of those belong to this card.
 #
-# MEMORY. With every layer on the GPU of a 64 GB AMD machine, used memory rose
-# by the whole 33 GB of the weights, so file size is the honest admission
-# figure. The repository's note that the 20-billion-parameter n-gram table
-# stays on disk did not hold in that configuration. storage_size is the three
-# weight shards plus the MTP head (1.1 GB), which is loaded beside them.
+# MEMORY. storage_size is the three weight shards plus the MTP head (1.1 GB),
+# which is loaded beside them: 34.0 GB on disk. A third of that is one tensor,
+# the n-gram embedding table (per_layer_token_embd.weight, 128 x 160,003,584 at
+# IQ4_NL, 11,520,258,048 bytes), whose rows are looked up by index. llama.cpp
+# can read those rows from disk on demand (--lazy-mode on). Its default keeps
+# the table in memory on a GPU backend that cannot map files, which is why a
+# 64 GB AMD machine first showed the whole file resident. Measured there on
+# b12977 (Vulkan, one slot, 16,384-token context, disk cache dropped first):
+# 31.9 GB taken at load by default and 21.2 GB with lazy mode on; over a
+# seven-minute session 48.6 and 48.1 tokens per second. served_lazy_weight_bytes
+# names the table so that Skulk starts the server in lazy mode and admits the
+# model without it. Not measured: CUDA, and a machine short enough on memory
+# to evict table rows.
 #
 # PROVEN BY HAND on upstream's b12977 Vulkan build at this revision: load,
 # thinking on and off, reasoning_effort low, a structured tool call, an image,
@@ -88,6 +96,7 @@ served_spec_type = "draft_mtp"
 served_spec_n_max = 2
 served_spec_draft_repo = "ggml-org/Qwen4-35B-A3B-GGUF"
 served_spec_draft_file = "mtp-Qwen4-35B-A3B-Q4_0.gguf"
+served_lazy_weight_bytes = 11520258048
 
 # Cache dimensions from this file's header and llama.cpp b12977's qwen4exp
 # loader. The header's layer vector marks 30 linear-attention (recurrent)

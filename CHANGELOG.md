@@ -7,6 +7,15 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- Qwen 4 needs about a third less memory on the `llama_server` engine. A third
+  of its file is one lookup table that llama.cpp can read from disk as it is
+  needed, and llama.cpp's default keeps it in memory on GPU backends. A card
+  can now name such weights (`runtime.served_lazy_weight_bytes`); Skulk starts
+  the server with `--lazy-mode on` and no longer counts them as resident.
+  Measured on a 64 GB AMD machine: 21.2 GB taken at load against 31.9 GB, at
+  48.1 against 48.6 tokens per second over a seven-minute session. Cards
+  without the field are unchanged.
+
 - The managed llama.cpp served engine advances from b11669 to b12977, the
   build behind upstream's stable release v1.1.1. This covers the CUDA and
   Vulkan wheels (0.12977.0), the verified Linux, macOS and Windows archives

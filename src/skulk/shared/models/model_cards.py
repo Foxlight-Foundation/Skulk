@@ -3079,6 +3079,15 @@ class RuntimeCapabilityCardConfig(CamelCaseModel):
     ``served_spec_draft_repo``), e.g. ``"mtp-gemma-4-31B-it.gguf"``. Required when
     ``served_spec_draft_repo`` is set; selects the exact draft quant the runner
     passes to ``--model-draft``."""
+    served_lazy_weight_bytes: int | None = Field(default=None, gt=0)
+    """Bytes of the selected GGUF's weights that ``llama-server`` can read from
+    disk on demand in place of keeping them in memory: a lookup table whose rows
+    are fetched by index, such as Qwen 4's n-gram embedding table. Setting it
+    makes the ``llama_server`` engine start the server with ``--lazy-mode on``
+    and leaves these bytes out of that engine's memory admission. The file's
+    download size (``storage_size``) is unchanged. Absent means every weight is
+    counted as resident, which is right for every other model: llama.cpp's own
+    default keeps such a table in memory on GPU backends."""
     vllm_spec_method: Literal["mtp", "dflash"] | None = None
     """Speculative-decoding method for the ``vllm`` served engine.
 
@@ -3444,6 +3453,23 @@ class ModelCard(CamelCaseModel):
         for component in profile.components:
             if component.repository == str(self.artifact_repository) and component.revision != self.source_revision:
                 raise ValueError("image component revision differs from its primary artifact")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_lazy_weight_bytes(self) -> "ModelCard":
+        """Keep the on-demand weight bytes inside the GGUF they belong to."""
+
+        lazy_bytes = (
+            self.runtime.served_lazy_weight_bytes if self.runtime is not None else None
+        )
+        if lazy_bytes is None:
+            return self
+        if self.gguf_file is None:
+            raise ValueError("served_lazy_weight_bytes requires gguf_file")
+        if lazy_bytes >= self.storage_size.in_bytes:
+            raise ValueError(
+                "served_lazy_weight_bytes must be smaller than the stored weights"
+            )
         return self
 
     @model_validator(mode="after")

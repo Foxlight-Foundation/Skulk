@@ -435,6 +435,32 @@ def _chat_template_server_args(card: ModelCard | None = None) -> list[str]:
     return ["--jinja", preserve]
 
 
+def _lazy_mode_server_args(runtime: Any) -> list[str]:
+    """``--lazy-mode on`` for a card whose weights include an on-demand table.
+
+    llama.cpp can read the rows of certain tensors (per-layer embedding tables)
+    from disk as they are looked up. Its default, ``auto``, does that only for
+    tensors over 4 GiB and falls back to keeping them in memory when the GPU
+    backend cannot map files and mmap is not otherwise in use, which is the
+    case on Vulkan: Qwen 4's 11.5 GB n-gram table then sits in the server
+    process. ``on`` maps just those tensors whatever the load mode.
+
+    The flag is passed only for a card that names such weights
+    (``runtime.served_lazy_weight_bytes``), because ``on`` also applies to
+    small tensors, where upstream says the overhead is not worth it. Memory
+    admission leaves the same bytes out for this engine (``lazy_weight_bytes``),
+    so the flag and the reservation must stay together.
+
+    Args:
+        runtime: Resolved runtime capability section from the model card.
+
+    Returns:
+        The flags to splice into the llama-server command line.
+    """
+    lazy_bytes = getattr(runtime, "served_lazy_weight_bytes", None) if runtime else None
+    return ["--lazy-mode", "on"] if lazy_bytes else []
+
+
 def _draft_model_args(
     runtime: Any,
     spec_type: str,
@@ -1157,6 +1183,7 @@ class Runner(ServedConcurrentDispatch):
         if self._rpc_donor_endpoints:
             cmd += ["--rpc", ",".join(sorted(self._rpc_donor_endpoints.values()))]
         cmd += ["--cache-type-k", "f16", "--cache-type-v", "f16"]
+        cmd += _lazy_mode_server_args(runtime)
         cmd += _projector_server_args(
             projector_path,
             self.shard_metadata.resolved_backend,

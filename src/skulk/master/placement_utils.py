@@ -23,6 +23,7 @@ from skulk.shared.models.memory_estimate import (
     gb10_unified_memory_pool,
     gpu_working_set_ceiling,
     is_gb10_accelerator,
+    lazy_weight_bytes,
     memory_overhead_factor,
     shard_admission_context_tokens,
     shard_fraction_of_model,
@@ -1028,14 +1029,26 @@ def filter_cycles_by_memory(
                 else 0.0
             )
             kv_share = share * node_kv_ratio
+            # Weights this node's engine reads from disk on demand are not
+            # resident (``lazy_weight_bytes``, keyed on the same resolved
+            # backend the worker guard uses). ``share`` stays the node's part
+            # of the whole file for the cache ratios above.
+            resident_share = share - lazy_weight_bytes(
+                model_card, resolved_backend=backend
+            ) * (
+                share.in_bytes / required_memory.in_bytes
+                if required_memory.in_bytes
+                else 0.0
+            )
             # An engine package's declared overhead replaces the multiplier
             # and floor, exactly as in ``estimate_weight_runtime_bytes``.
             package_overhead = declared_package_overhead(policy)
             required_with_overhead = (
                 (
-                    share + package_overhead
+                    resident_share + package_overhead
                     if package_overhead is not None
-                    else share * overhead_factor + PLACEMENT_MEMORY_OVERHEAD_FLOOR
+                    else resident_share * overhead_factor
+                    + PLACEMENT_MEMORY_OVERHEAD_FLOOR
                 )
                 + kv_share
                 + recurrent_share
@@ -1069,7 +1082,7 @@ def filter_cycles_by_memory(
                     if native_cpu
                     else f"min of available and {GPU_WORKING_SET_FRACTION:.0%} of RAM"
                 )
-                weight_description = "complete native workload reservation" if native_single_host else f"{share.in_gb:.1f}GB weights"
+                weight_description = "complete native workload reservation" if native_single_host else f"{resident_share.in_gb:.1f}GB weights"
                 overloaded.append(
                     f"node {node_id} needs ~{required_with_overhead.in_gb:.1f}GB "
                     f"({weight_description} + {kv_share.in_gb:.1f}GB "
