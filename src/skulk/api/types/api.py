@@ -504,6 +504,21 @@ class ResolvedModelCapabilities(BaseModel):
         default="none",
         description="Reasoning effort used when thinking is explicitly disabled.",
     )
+    reasoning_effort_levels: list[ReasoningEffort] = Field(
+        default_factory=list,
+        description=(
+            "Reasoning efforts the model accepts while thinking, lowest first. A "
+            "request for any other effort is served at the lowest accepted level "
+            "at or above it. Empty means every effort is passed through unchanged."
+        ),
+    )
+    preserve_reasoning_history: bool = Field(
+        default=False,
+        description=(
+            "Whether earlier assistant turns keep their reasoning in the prompt "
+            "the model sees."
+        ),
+    )
     thinking_format: str = Field(
         default="none",
         description="Resolved reasoning marker format expected from this model family.",
@@ -580,6 +595,8 @@ class ResolvedModelCapabilities(BaseModel):
             supports_thinking_budget=profile.supports_thinking_budget,
             default_reasoning_effort=profile.default_reasoning_effort,
             disabled_reasoning_effort=profile.disabled_reasoning_effort,
+            reasoning_effort_levels=list(profile.reasoning_effort_levels),
+            preserve_reasoning_history=profile.preserve_reasoning_history,
             thinking_format=profile.thinking_format.value,
             supports_image_input=profile.supports_image_input,
             supports_audio_input=profile.supports_audio_input,
@@ -614,6 +631,8 @@ class ReasoningCapabilitySection(BaseModel):
     format: str | None = None
     default_effort: ReasoningEffort | None = None
     disabled_effort: ReasoningEffort | None = None
+    effort_levels: list[ReasoningEffort] | None = None
+    preserve_in_history: bool | None = None
 
     @classmethod
     def from_model_card(
@@ -628,6 +647,8 @@ class ReasoningCapabilitySection(BaseModel):
             format=config.format.value if config.format is not None else None,
             default_effort=config.default_effort,
             disabled_effort=config.disabled_effort,
+            effort_levels=config.effort_levels,
+            preserve_in_history=config.preserve_in_history,
         )
 
 

@@ -1744,6 +1744,99 @@ def test_signed_header_projects_geometry_without_changing_canonical_card() -> No
     )
 
 
+_QWEN4_GEOMETRY = {
+    "attention_layers": 10,
+    "recurrent_layers": 30,
+    "nextn_layers": 0,
+    "key_width": 768,
+    "value_width": 512,
+    "convolution_width": 24576,
+    "recurrent_width": 524288,
+    "extra_state_width": 73728,
+}
+
+
+def _qwen4_catalog() -> RegistryCatalog:
+    """A signed card that declares the Qwen 4 geometry its header evidence cannot."""
+    document = cast(
+        "dict[str, list[dict[str, dict[str, object]]]]", json.loads(_catalog_payload())
+    )
+    document["cards"][0]["card"] |= {
+        "n_layers": 40,
+        "hidden_size": 2048,
+        "gguf_cache_geometry": _QWEN4_GEOMETRY,
+    }
+    return RegistryCatalog.model_validate_json(json.dumps(document), strict=False)
+
+
+def _qwen4_header_metadata() -> RegistryGgufMetadata:
+    """The fields the signed evidence format can hold for a Qwen 4 header."""
+    document = cast(
+        "dict[str, dict[str, dict[str, dict[str, object]]]]",
+        json.loads(_gguf_metadata_payload()),
+    )
+    document["artifacts"][f"card_{'a' * 52}"]["header"] |= {
+        "architecture": "qwen4exp",
+        "scalars": {
+            "block_count": 40,
+            "embedding_length": 2048,
+            "attention.head_count_kv": 2,
+            "attention.key_length": 256,
+            "attention.value_length": 256,
+            "full_attention_interval": 4,
+            "ssm.conv_kernel": 4,
+            "ssm.inner_size": 4096,
+            "ssm.state_size": 128,
+            "ssm.group_count": 16,
+        },
+        "has_recurrent_layer_override": True,
+    }
+    return RegistryGgufMetadata.model_validate_json(json.dumps(document))
+
+
+def test_signed_card_declares_the_geometry_its_header_evidence_cannot() -> None:
+    """Qwen 4's layer vector and indexer width are not in the evidence format."""
+    catalog = _qwen4_catalog()
+    card = registry_model_cards(catalog)[0]
+    assert card.gguf_cache_geometry is not None
+    assert card.gguf_cache_geometry.model_dump() == _QWEN4_GEOMETRY
+    # Evidence that cannot resolve the layout must not erase the declaration.
+    with_evidence = registry_model_cards(
+        catalog.with_gguf_metadata(_qwen4_header_metadata())
+    )[0]
+    assert with_evidence.registry_gguf_metadata is not None
+    assert with_evidence.gguf_cache_geometry == card.gguf_cache_geometry
+    assert with_evidence.n_layers == 40
+    assert ModelCard.model_validate_json(with_evidence.model_dump_json()) == (
+        with_evidence
+    )
+
+
+def test_resolvable_header_evidence_still_overrides_a_card_declaration() -> None:
+    """Where the evidence resolves a layout, it decides, as before."""
+    document = cast(
+        "dict[str, list[dict[str, dict[str, object]]]]", json.loads(_catalog_payload())
+    )
+    document["cards"][0]["card"]["gguf_cache_geometry"] = _QWEN4_GEOMETRY | {
+        "attention_layers": 2,
+        "recurrent_layers": 2,
+        "extra_state_width": 0,
+    }
+    catalog = RegistryCatalog.model_validate_json(json.dumps(document), strict=False)
+    metadata = RegistryGgufMetadata.model_validate_json(_gguf_metadata_payload())
+    card = registry_model_cards(catalog.with_gguf_metadata(metadata))[0]
+    assert card.gguf_cache_geometry is not None
+    assert card.gguf_cache_geometry.attention_layers == 8
+    assert card.gguf_cache_geometry.recurrent_layers == 24
+    with pytest.raises(ValueError, match="disagrees with signed header evidence"):
+        ModelCard.model_validate(
+            card.model_dump()
+            | {"gguf_cache_geometry": card.gguf_cache_geometry.model_copy(
+                update={"key_width": 1}
+            )}
+        )
+
+
 @pytest.mark.parametrize("field", ["repository", "revision", "selected_file"])
 def test_header_metadata_rejects_cross_artifact_binding(field: str) -> None:
     """A same-name artifact or copied card ID cannot supply another file's geometry."""

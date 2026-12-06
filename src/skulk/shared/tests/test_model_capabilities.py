@@ -1050,3 +1050,83 @@ def test_muse_glimmer_predates_the_in_process_llama_cpp_binding() -> None:
     )
     assert family_predates_in_process_llama_cpp(overridden)
     assert not family_predates_in_process_llama_cpp(_base_model_card("example/other"))
+
+
+def test_qwen4_resolves_its_effort_levels_and_preserved_reasoning() -> None:
+    # A Qwen 4 quant added from Hugging Face has empty capabilities and a raw
+    # family token; the registry card says family "qwen". Both must resolve to
+    # the template's contract: three accepted efforts, default high, and
+    # earlier reasoning kept.
+    for model_id, family in (
+        ("ggml-org/Qwen4-35B-A3B-GGUF", "qwen"),
+        ("unsloth/Qwen4-35B-A3B-GGUF", "Qwen4"),
+        ("Qwen/Qwen4-35B-A3B", ""),
+    ):
+        card = _autoimport_card(model_id, family)
+        profile = resolve_model_capability_profile(card.model_id, model_card=card)
+        assert profile.supports_thinking is True, model_id
+        assert profile.supports_thinking_toggle is True, model_id
+        assert profile.thinking_format == ReasoningFormat.TokenDelimited, model_id
+        assert profile.default_reasoning_effort == "high", model_id
+        assert profile.disabled_reasoning_effort == "none", model_id
+        assert profile.reasoning_effort_levels == ("low", "high", "xhigh"), model_id
+        assert profile.preserve_reasoning_history is True, model_id
+
+
+def test_other_families_keep_every_effort_and_drop_earlier_reasoning() -> None:
+    for model_id in (
+        "mlx-community/Qwen3.6-27B-4bit",
+        "unsloth/gemma-4-31B-it-GGUF",
+        "example/plain-model",
+    ):
+        card = _autoimport_card(model_id, "")
+        profile = resolve_model_capability_profile(card.model_id, model_card=card)
+        assert profile.reasoning_effort_levels == (), model_id
+        assert profile.preserve_reasoning_history is False, model_id
+
+
+def test_card_reasoning_section_overrides_the_qwen4_family_default() -> None:
+    card = _autoimport_card("ggml-org/Qwen4-35B-A3B-GGUF", "qwen").model_copy(
+        update={
+            "reasoning": ReasoningCardConfig(
+                effort_levels=["low", "high"], preserve_in_history=False
+            )
+        }
+    )
+    profile = resolve_model_capability_profile(card.model_id, model_card=card)
+    assert profile.reasoning_effort_levels == ("low", "high")
+    assert profile.preserve_reasoning_history is False
+
+
+def test_card_can_declare_effort_levels_for_any_family() -> None:
+    card = _autoimport_card("example/plain-model", "custom").model_copy(
+        update={
+            "reasoning": ReasoningCardConfig(
+                effort_levels=["minimal", "high"], preserve_in_history=True
+            )
+        }
+    )
+    profile = resolve_model_capability_profile(card.model_id, model_card=card)
+    assert profile.reasoning_effort_levels == ("minimal", "high")
+    assert profile.preserve_reasoning_history is True
+
+
+@pytest.mark.parametrize(
+    "levels",
+    [[], ["none", "low"], ["high", "low"], ["low", "low"]],
+)
+def test_effort_levels_must_be_distinct_enabled_and_ascending(
+    levels: list[str],
+) -> None:
+    with pytest.raises(ValidationError, match="effort_levels"):
+        ReasoningCardConfig.model_validate({"effort_levels": levels})
+
+
+def test_qwen4_is_kept_off_the_in_process_llama_cpp_binding() -> None:
+    # The binding's vendored llama.cpp predates the qwen4exp architecture.
+    assert family_predates_in_process_llama_cpp(
+        _autoimport_card("ggml-org/Qwen4-35B-A3B-GGUF", "qwen")
+    )
+    assert not family_predates_in_process_llama_cpp(
+        _autoimport_card("unsloth/Qwen3.6-35B-A3B-GGUF", "qwen")
+    )

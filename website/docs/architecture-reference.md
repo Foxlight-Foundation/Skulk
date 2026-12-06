@@ -412,7 +412,18 @@ This file is intentionally dense. If you find a stale fact, fix it inline rather
 - **GGUF cache admission:** `shared/models/gguf_memory.py` resolves Qwen3.5 scalar
   header geometry into fixed FP32 recurrent state and per-token FP16 attention
   widths. `ModelCard.gguf_cache_geometry` is artifact metadata; unknown layouts
-  remain unknown. `NodeResources.llama_server_settings` carries configured slots
+  remain unknown. `qwen4exp_cache_geometry` maps the Qwen 4 layout (llama.cpp
+  b12977): 10 sparse-attention layers whose `key_width` includes the indexer
+  key row, 30 linear-attention layers with the Qwen3.5 state widths, and the
+  n-gram embedding history in `extra_state_width`. `nextn_layers` counts MTP
+  layers whether they are blocks of the artifact (Qwen3.5) or live in a
+  separate served draft file (Qwen 4's head, one sparse-attention layer); in
+  the second case they sit on top of the card's `n_layers`. It needs the decoded
+  `attention.recurrent_layers` and `attention.compress_ratios` arrays, which
+  `read_gguf_structural_fields` reads and the signed v1 header evidence cannot
+  hold; `card_declares_cache_geometry` marks the layouts whose signed card
+  declares the geometry instead. `gguf_cache_geometry_from_header` picks the
+  mapping by architecture. `NodeResources.llama_server_settings` carries configured slots
   and speculation enablement. Placement copies it to served shard metadata;
   `memory_estimate.py` charges rollback rows separately from weights/KV, and the
   llama-server runner rejects local settings that differ from the stamp.
@@ -1652,6 +1663,8 @@ Note: there is no `master_node_id` field on `State`. Master identity lives outsi
 - `supports_tool_calling`
 - `thinking_format: ReasoningFormat`: None_ / TokenDelimited / ChannelDelimited
 - `default_reasoning_effort`, `disabled_reasoning_effort`
+- `reasoning_effort_levels`: efforts the chat template accepts while thinking, lowest first; empty means all. `resolve_reasoning_params` and the served runners map a request onto them with `accepted_reasoning_effort`. Qwen 4 (family default, matched by model id): `low`, `high`, `xhigh`
+- `preserve_reasoning_history`: earlier turns keep their reasoning in the prompt; the `llama_server` runner starts the server with `--reasoning-preserve` when true and `--no-reasoning-preserve` otherwise. Qwen 4: true
 - `prompt_renderer: PromptRendererType`: Tokenizer / Gemma4 / Dsml
 - `output_parser: OutputParserType`: Generic / Gemma4 / GptOss / DeepseekV32 / MuseGlimmer
 - `tool_call_format: ToolCallFormat`: Generic / Gemma4 / GptOss / Dsml / Atem

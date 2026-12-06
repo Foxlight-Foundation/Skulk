@@ -3,7 +3,13 @@
 
 from __future__ import annotations
 
-from skulk.shared.models.model_cards import ModelCard, ModelTask
+import pytest
+
+from skulk.shared.models.model_cards import (
+    ModelCard,
+    ModelTask,
+    ReasoningCardConfig,
+)
 from skulk.shared.types.common import ModelId
 from skulk.shared.types.memory import Memory
 from skulk.shared.types.text_generation import (
@@ -131,3 +137,82 @@ def test_server_keeps_earlier_reasoning_out_of_rendered_prompts() -> None:
     assert "--jinja" in args
     assert "--no-reasoning-preserve" in args
     assert "--reasoning-preserve" not in args
+
+
+def _qwen4_card() -> ModelCard:
+    return ModelCard(
+        model_id=ModelId("ggml-org/Qwen4-35B-A3B-GGUF"),
+        storage_size=Memory.from_mb(100),
+        n_layers=40,
+        hidden_size=2048,
+        supports_tensor=False,
+        tasks=[ModelTask.TextGeneration],
+        family="qwen",
+        capabilities=["text", "vision", "thinking", "thinking_toggle"],
+    )
+
+
+@pytest.mark.parametrize(
+    ("requested", "served"),
+    [
+        ("minimal", "low"),
+        ("low", "low"),
+        ("medium", "high"),
+        ("high", "high"),
+        ("xhigh", "xhigh"),
+    ],
+)
+def test_qwen4_gets_an_effort_its_template_accepts(requested: str, served: str) -> None:
+    # Qwen 4's template raises on any effort but low, high and xhigh, and
+    # llama-server answers a refused level with an error.
+    overrides = reasoning_request_overrides(
+        _params(enable_thinking=True, reasoning_effort=requested), _qwen4_card()
+    )
+    assert overrides == {
+        "chat_template_kwargs": {"enable_thinking": True},
+        "reasoning_effort": served,
+    }
+
+
+def test_qwen4_thinking_off_sends_the_toggle_alone() -> None:
+    # The template refuses an effort beside enable_thinking=False.
+    overrides = reasoning_request_overrides(
+        _params(enable_thinking=False, reasoning_effort="low"), _qwen4_card()
+    )
+    assert overrides == {"chat_template_kwargs": {"enable_thinking": False}}
+    assert reasoning_request_overrides(
+        _params(enable_thinking=False, reasoning_effort="none"), _qwen4_card()
+    ) == {"chat_template_kwargs": {"enable_thinking": False}}
+
+
+def test_qwen4_without_controls_leaves_the_template_default() -> None:
+    assert reasoning_request_overrides(_params(), _qwen4_card()) == {}
+
+
+def test_qwen4_server_keeps_earlier_reasoning_in_rendered_prompts() -> None:
+    """Qwen 4 is trained with earlier thinking kept, so its server preserves it."""
+    args = _chat_template_server_args(_qwen4_card())
+    assert args == ["--jinja", "--reasoning-preserve"]
+
+
+def test_preserved_reasoning_is_a_per_card_choice() -> None:
+    """A card can ask for it or decline it; every other card keeps the drop."""
+    other = _qwen4_card().model_copy(
+        update={"model_id": ModelId("unsloth/Qwen3.6-35B-A3B-GGUF")}
+    )
+    assert _chat_template_server_args(other) == ["--jinja", "--no-reasoning-preserve"]
+    opted_in = other.model_copy(
+        update={"reasoning": ReasoningCardConfig(preserve_in_history=True)}
+    )
+    assert _chat_template_server_args(opted_in) == ["--jinja", "--reasoning-preserve"]
+    opted_out = _qwen4_card().model_copy(
+        update={"reasoning": ReasoningCardConfig(preserve_in_history=False)}
+    )
+    assert _chat_template_server_args(opted_out) == [
+        "--jinja",
+        "--no-reasoning-preserve",
+    ]
+    assert _chat_template_server_args(_muse_card()) == [
+        "--jinja",
+        "--no-reasoning-preserve",
+    ]

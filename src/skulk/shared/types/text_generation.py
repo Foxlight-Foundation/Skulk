@@ -4,6 +4,7 @@ All external API formats (Chat Completions, Claude Messages, OpenAI Responses)
 are converted to TextGenerationTaskParams at the API boundary via adapters.
 """
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, Field
@@ -15,6 +16,49 @@ if TYPE_CHECKING:
 
 MessageRole = Literal["user", "assistant", "system", "developer"]
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh"]
+REASONING_EFFORT_ORDER: tuple[ReasoningEffort, ...] = (
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+)
+"""Every reasoning effort, lowest first."""
+
+
+def accepted_reasoning_effort(
+    effort: ReasoningEffort, levels: Sequence[ReasoningEffort]
+) -> ReasoningEffort:
+    """Map a requested effort onto the levels a model's chat template accepts.
+
+    Some templates accept only part of the public scale and refuse the rest
+    (Qwen 4 takes ``low``, ``high`` and ``xhigh``; llama-server answers any
+    other level with an error). The request is served at the lowest accepted
+    level at or above the one asked for, so it never gets less reasoning than
+    requested, or at the highest accepted level when it asked for more than
+    the model has.
+
+    Args:
+        effort: The requested effort.
+        levels: The efforts the model accepts while thinking, in any order.
+            Empty means the model accepts every effort.
+
+    Returns:
+        ``effort`` unchanged when ``levels`` is empty, when it is already
+        accepted, or when it is ``"none"`` (turning reasoning off is a separate
+        control); otherwise the accepted level chosen as described.
+    """
+    if not levels or effort == "none" or effort in levels:
+        return effort
+    requested = REASONING_EFFORT_ORDER.index(effort)
+    for level in REASONING_EFFORT_ORDER[requested:]:
+        if level in levels:
+            return level
+    for level in reversed(REASONING_EFFORT_ORDER):
+        if level in levels:
+            return level
+    return effort
 
 
 def resolve_reasoning_params(
@@ -36,6 +80,8 @@ def resolve_reasoning_params(
       non-disabled effort or the profile default effort
     - when only ``reasoning_effort`` is provided, it determines thinking on/off
       relative to the profile's disabled effort
+    - an enabled effort the model's chat template does not accept is replaced
+      by an accepted one (see ``accepted_reasoning_effort``)
     - when neither value is provided for a toggleable model with a known
       capability profile, use the profile's disabled effort so a missing UI/API
       control does not let tokenizer defaults route the whole answer into hidden
@@ -61,13 +107,18 @@ def resolve_reasoning_params(
         if capability_profile is not None
         else True
     )
+    levels = (
+        capability_profile.reasoning_effort_levels
+        if capability_profile is not None
+        else ()
+    )
 
     if not supports_thinking:
         return None, None
 
     if not supports_toggle:
         if reasoning_effort is not None and reasoning_effort != "none":
-            return reasoning_effort, None
+            return accepted_reasoning_effort(reasoning_effort, levels), None
         return None, None
 
     if reasoning_effort == "none" or enable_thinking is False:
@@ -75,11 +126,13 @@ def resolve_reasoning_params(
 
     if enable_thinking is True:
         if reasoning_effort is not None and reasoning_effort != disabled_effort:
-            return reasoning_effort, True
-        return enabled_effort, True
+            return accepted_reasoning_effort(reasoning_effort, levels), True
+        return accepted_reasoning_effort(enabled_effort, levels), True
 
     if reasoning_effort is not None:
-        return reasoning_effort, reasoning_effort != disabled_effort
+        if reasoning_effort == disabled_effort:
+            return reasoning_effort, False
+        return accepted_reasoning_effort(reasoning_effort, levels), True
 
     if capability_profile is not None:
         return disabled_effort, False

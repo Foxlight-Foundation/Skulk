@@ -63,7 +63,11 @@ from skulk.shared.constants import (
     SKULK_MODELS_DIRS,
     offline_mode,
 )
-from skulk.shared.models.gguf_memory import GgufCacheGeometry, qwen35_cache_geometry
+from skulk.shared.models.gguf_memory import (
+    GgufCacheGeometry,
+    card_declares_cache_geometry,
+    gguf_cache_geometry_from_header,
+)
 from skulk.shared.models.image import ImageCardConfig
 from skulk.shared.models.native_music_layout import NativeMusicTensorLayouts
 from skulk.shared.models.registry import (
@@ -79,7 +83,10 @@ from skulk.shared.models.registry_gguf_metadata import RegistryGgufArtifactMetad
 from skulk.shared.models.separation import SeparationCardConfig, separation_is_absent
 from skulk.shared.types.common import CommandId, ModelId
 from skulk.shared.types.memory import Memory
-from skulk.shared.types.text_generation import ReasoningEffort
+from skulk.shared.types.text_generation import (
+    REASONING_EFFORT_ORDER,
+    ReasoningEffort,
+)
 from skulk.shared.version import get_skulk_version
 from skulk.utils.pydantic_ext import CamelCaseModel, FrozenModel
 
@@ -395,12 +402,19 @@ def registry_model_cards(catalog: RegistryCatalog) -> list["ModelCard"]:
         payload["registry_gguf_metadata"] = header_evidence
         if header_evidence is not None:
             header = header_evidence.header
-            geometry = qwen35_cache_geometry(
+            geometry = gguf_cache_geometry_from_header(
                 header.architecture,
                 header.scalars,
                 has_recurrent_layer_override=header.has_recurrent_layer_override,
             )
-            payload["gguf_cache_geometry"] = geometry
+            if geometry is not None or not card_declares_cache_geometry(
+                header.architecture
+            ):
+                # The signed header facts decide wherever they resolve a layout.
+                # Qwen 4 needs facts this evidence format does not carry (the
+                # layer vector and indexer width), so its signed card declares
+                # the geometry and that declaration stands.
+                payload["gguf_cache_geometry"] = geometry
             if geometry is not None:
                 # Repository config can omit an embedded NextN block. Exact
                 # signed header facts govern this runtime projection, while
@@ -2576,6 +2590,32 @@ class ReasoningCardConfig(CamelCaseModel):
     """Reasoning effort applied when the request does not specify one."""
     disabled_effort: ReasoningEffort | None = None
     """The effort value that means "reasoning off" for this model."""
+    effort_levels: list[ReasoningEffort] | None = None
+    """The reasoning efforts the model's chat template accepts while thinking is
+    on, lowest first (Qwen 4: ``low``, ``high``, ``xhigh``). A request for any
+    other effort is served at the lowest accepted level at or above it, or the
+    highest accepted level when none is. ``None`` means every effort is passed
+    through unchanged."""
+    preserve_in_history: bool | None = None
+    """Whether earlier assistant turns keep their reasoning in the rendered
+    conversation. Set it for a model trained that way (Qwen 4). ``None`` or
+    ``False`` keeps earlier reasoning out of the prompt, the default for every
+    other card. Read by the ``llama_server`` engine, which must pass one choice
+    to the server; the other engines leave the template's own default."""
+
+    @field_validator("effort_levels")
+    @classmethod
+    def _validate_effort_levels(
+        cls, value: list[ReasoningEffort] | None
+    ) -> list[ReasoningEffort] | None:
+        if value is None:
+            return None
+        order = [REASONING_EFFORT_ORDER.index(level) for level in value]
+        if not value or "none" in value or order != sorted(set(order)):
+            raise ValueError(
+                "effort_levels must list distinct enabled efforts, lowest first"
+            )
+        return value
 
     @field_validator("format", mode="before")
     @classmethod
@@ -3488,11 +3528,17 @@ class ModelCard(CamelCaseModel):
             raise ValueError(
                 "registry GGUF header evidence does not match runtime artifact"
             )
-        geometry = qwen35_cache_geometry(
+        geometry = gguf_cache_geometry_from_header(
             evidence.header.architecture,
             evidence.header.scalars,
             has_recurrent_layer_override=evidence.header.has_recurrent_layer_override,
         )
+        if geometry is None and card_declares_cache_geometry(
+            evidence.header.architecture
+        ):
+            # This evidence format cannot resolve the layout, so the geometry
+            # is the signed card's own declaration, bound by the card identity.
+            return self
         if geometry != self.gguf_cache_geometry:
             raise ValueError(
                 "runtime GGUF geometry disagrees with signed header evidence"
@@ -3849,12 +3895,21 @@ class ModelCard(CamelCaseModel):
     def _validate_gguf_cache_geometry(self) -> "ModelCard":
         """Keep artifact-derived cache dimensions attached to the matching layer set."""
         geometry = self.gguf_cache_geometry
-        if geometry is not None and (
-            self.gguf_file is None
-            or geometry.attention_layers
-            + geometry.recurrent_layers
-            + geometry.nextn_layers
-            != self.n_layers
+        if geometry is None:
+            return self
+        target_layers = geometry.attention_layers + geometry.recurrent_layers
+        # An embedded MTP block is one of the artifact's own blocks. A head
+        # shipped as a separate served draft file (Qwen 4) is counted by that
+        # file, so the artifact's layer count covers the target layers alone.
+        head_is_separate = (
+            geometry.nextn_layers > 0
+            and self.runtime is not None
+            and self.runtime.served_spec_draft_file is not None
+            and target_layers == self.n_layers
+        )
+        if self.gguf_file is None or (
+            target_layers + geometry.nextn_layers != self.n_layers
+            and not head_is_separate
         ):
             raise ValueError("GGUF cache geometry must match the artifact layer count")
         return self
@@ -4694,6 +4749,20 @@ _GGUF_KEY_BLOCK_COUNT: Final = "block_count"
 _GGUF_KEY_EMBEDDING_LENGTH: Final = "embedding_length"
 _GGUF_KEY_HEAD_COUNT_KV: Final = "attention.head_count_kv"
 _GGUF_KEY_CONTEXT_LENGTH: Final = "context_length"
+# Architectures whose cache geometry needs the hybrid fields that follow the
+# basic dimensions, so their header is read through to the tokenizer section.
+_GGUF_HYBRID_ARCHITECTURES: Final = frozenset({"qwen35", "qwen4exp"})
+# Short per-layer arrays the Qwen 4 layout is described by.
+_GGUF_KEY_RECURRENT_LAYERS: Final = "attention.recurrent_layers"
+_GGUF_KEY_COMPRESS_RATIOS: Final = "attention.compress_ratios"
+_GGUF_KEY_NGRAM_EMBEDDING_LAYERS: Final = "ple.layers"
+_GGUF_LAYOUT_ARRAY_SUFFIXES: Final = (
+    _GGUF_KEY_RECURRENT_LAYERS,
+    _GGUF_KEY_COMPRESS_RATIOS,
+    _GGUF_KEY_NGRAM_EMBEDDING_LAYERS,
+)
+# llama.cpp caps a model at 512 layers; anything longer is not a layer vector.
+_GGUF_LAYOUT_ARRAY_MAX_ITEMS: Final = 512
 _GGUF_WANTED_SUFFIXES: Final = (
     _GGUF_KEY_BLOCK_COUNT,
     _GGUF_KEY_EMBEDDING_LENGTH,
@@ -4792,9 +4861,32 @@ class _GgufHeaderReader:
             return None
         return cast(int, struct.unpack(fmt, raw)[0])
 
+    async def read_small_int_array(self) -> list[int] | None:
+        """Read a per-layer integer or boolean array, or skip one that is not.
+
+        Hybrid layouts describe their layers with short arrays (one entry per
+        block). Returns ``None`` after advancing past an array that is too long
+        to be a layer vector or whose elements are not integers or booleans.
+        """
+        element_type = await self._u32()
+        count = await self._u64()
+        fmt = _GGUF_SCALAR_FMT.get(element_type)
+        if (
+            fmt is None
+            or element_type in (6, 12)  # float32, float64
+            or count > _GGUF_LAYOUT_ARRAY_MAX_ITEMS
+        ):
+            await self._skip_array_items(element_type, count)
+            return None
+        raw = await self._take(_GGUF_SCALAR_SIZE[element_type] * count)
+        return [cast(int, item[0]) for item in struct.iter_unpack(fmt, raw)]
+
     async def _skip_array(self) -> None:
         element_type = await self._u32()
         count = await self._u64()
+        await self._skip_array_items(element_type, count)
+
+    async def _skip_array_items(self, element_type: int, count: int) -> None:
         if element_type in _GGUF_SCALAR_SIZE:
             # Bulk-skip fixed-width elements (e.g. a token-score float array).
             self.pos += _GGUF_SCALAR_SIZE[element_type] * count
@@ -4832,6 +4924,7 @@ class _GgufHeaderReader:
         architecture: str | None = None
         collected: dict[str, int] = {}
         recurrent_layer_override = False
+        layout_arrays: dict[str, list[int]] = {}
 
         def _has(suffixes: "tuple[str, ...]") -> bool:
             return architecture is not None and all(
@@ -4848,7 +4941,21 @@ class _GgufHeaderReader:
                 break
             if key.endswith(".attention.recurrent_layers"):
                 recurrent_layer_override = True
-            value = await self.read_value(await self._u32())
+            value_type = await self._u32()
+            layout_key = next(
+                (
+                    suffix
+                    for suffix in _GGUF_LAYOUT_ARRAY_SUFFIXES
+                    if architecture is not None and key == f"{architecture}.{suffix}"
+                ),
+                None,
+            )
+            if layout_key is not None and value_type == _GGUF_TYPE_ARRAY:
+                decoded = await self.read_small_int_array()
+                if decoded is not None:
+                    layout_arrays[layout_key] = decoded
+                continue
+            value = await self.read_value(value_type)
             if key == "general.architecture" and isinstance(value, str):
                 architecture = value
             elif isinstance(value, int):
@@ -4858,7 +4965,9 @@ class _GgufHeaderReader:
             # Hybrid metadata follows the basic dimensions. Stopping at the
             # first four scalars loses its fixed recurrent-state allocation and
             # can also miss an explicit layer vector overriding the interval.
-            if architecture != "qwen35" and _has(_GGUF_WANTED_SUFFIXES):
+            if architecture not in _GGUF_HYBRID_ARCHITECTURES and _has(
+                _GGUF_WANTED_SUFFIXES
+            ):
                 break
 
         if architecture is None:
@@ -4879,7 +4988,7 @@ class _GgufHeaderReader:
             hidden_size=hidden_size,
             num_key_value_heads=field(_GGUF_KEY_HEAD_COUNT_KV) or None,
             context_length=field(_GGUF_KEY_CONTEXT_LENGTH) or 0,
-            cache_geometry=qwen35_cache_geometry(
+            cache_geometry=gguf_cache_geometry_from_header(
                 architecture,
                 {
                     key.removeprefix(architecture + "."): value
@@ -4887,6 +4996,15 @@ class _GgufHeaderReader:
                     if key.startswith(architecture + ".")
                 },
                 has_recurrent_layer_override=recurrent_layer_override,
+                recurrent_layers=(
+                    [bool(flag) for flag in layout_arrays[_GGUF_KEY_RECURRENT_LAYERS]]
+                    if _GGUF_KEY_RECURRENT_LAYERS in layout_arrays
+                    else None
+                ),
+                compress_ratios=layout_arrays.get(_GGUF_KEY_COMPRESS_RATIOS),
+                ngram_embedding_layers=len(
+                    layout_arrays.get(_GGUF_KEY_NGRAM_EMBEDDING_LAYERS, ())
+                ),
             ),
         )
 

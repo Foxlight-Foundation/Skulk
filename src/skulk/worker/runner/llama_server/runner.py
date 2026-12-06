@@ -125,6 +125,8 @@ from skulk.worker.runner.llama_server.embeddings import (
 )
 from skulk.worker.runner.llm_inference.reasoning_controls import (
     muse_glimmer_strength_kwargs,
+    preserves_reasoning_history,
+    served_reasoning_effort,
 )
 from skulk.worker.runner.llm_inference.scaffolding_scrub import (
     StreamingScaffoldingScrub,
@@ -398,7 +400,7 @@ def _slot_server_args(max_concurrency: int) -> list[str]:
     return args
 
 
-def _chat_template_server_args() -> list[str]:
+def _chat_template_server_args(card: ModelCard | None = None) -> list[str]:
     """llama-server flags that fix how chat templates render a conversation.
 
     ``--jinja`` selects the GGUF's own chat template, which is what makes
@@ -412,13 +414,25 @@ def _chat_template_server_args() -> list[str]:
     (``common/arg.cpp``, upstream #28174), and no flag restores the template's
     own default. Accepting that would change multi-turn prompts, their token
     counts and their KV reservations as a side effect of an engine pin
-    advance, so Skulk asks for the drop. Adopting preserved reasoning is a
-    separate, cross-engine decision.
+    advance, so Skulk asks for the drop by default.
+
+    A card whose model is trained with earlier reasoning kept (Qwen 4, by
+    family default or ``reasoning.preserve_in_history``) gets
+    ``--reasoning-preserve`` instead. The choice is per card because it is
+    model truth: it changes that model's multi-turn prompts and nothing else.
+
+    Args:
+        card: The card being served; ``None`` keeps the default.
 
     Returns:
         The flags to splice into the llama-server command line.
     """
-    return ["--jinja", "--no-reasoning-preserve"]
+    preserve = (
+        "--reasoning-preserve"
+        if preserves_reasoning_history(card)
+        else "--no-reasoning-preserve"
+    )
+    return ["--jinja", preserve]
 
 
 def _draft_model_args(
@@ -564,6 +578,9 @@ def reasoning_request_overrides(
     - Muse Glimmer (resolved from ``card``) reads neither: its template steers
       always-on reasoning with a ``reasoning_strength`` template kwarg, so the
       effort is translated onto that and the other two levers are omitted.
+    - A model whose template accepts only some efforts (Qwen 4, resolved from
+      ``card``) gets the nearest accepted one, because llama-server answers a
+      refused level with an error; see ``served_reasoning_effort``.
     """
     overrides: dict[str, Any] = {}
     effort = getattr(task_params, "reasoning_effort", None)
@@ -572,6 +589,7 @@ def reasoning_request_overrides(
         overrides["chat_template_kwargs"] = strength_kwargs
         return overrides
     enable_thinking = getattr(task_params, "enable_thinking", None)
+    effort = served_reasoning_effort(card, effort, enable_thinking)
     if enable_thinking is not None:
         overrides["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
     if effort is not None and effort != "none":
@@ -1131,7 +1149,7 @@ class Runner(ServedConcurrentDispatch):
             "127.0.0.1",
             "--port",
             str(port),
-            *_chat_template_server_args(),
+            *_chat_template_server_args(self.shard_metadata.model_card),
         ]
         # RPC driver (#328): dial the placement-stamped donor endpoints so
         # llama.cpp pools their GPU memory with the local device. Sorted for a

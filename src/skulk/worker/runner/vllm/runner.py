@@ -122,6 +122,7 @@ from skulk.worker.runner.llama_cpp.runner import (
 )
 from skulk.worker.runner.llm_inference.reasoning_controls import (
     muse_glimmer_strength_kwargs,
+    served_reasoning_effort,
 )
 from skulk.worker.runner.llm_inference.scaffolding_scrub import (
     StreamingScaffoldingScrub,
@@ -696,7 +697,9 @@ def vllm_reasoning_overrides(
     not a valid server value (disabling goes through ``enable_thinking=False``), so
     it is dropped. A Muse Glimmer card (resolved from ``card``) reads neither
     lever: its template takes a ``reasoning_strength`` kwarg, which the effort
-    is translated onto instead.
+    is translated onto instead. A model whose template accepts only some
+    efforts (Qwen 4) gets the nearest accepted one; see
+    ``served_reasoning_effort``.
     """
     overrides: dict[str, Any] = {}
     effort = getattr(task_params, "reasoning_effort", None)
@@ -705,6 +708,7 @@ def vllm_reasoning_overrides(
         overrides["chat_template_kwargs"] = strength_kwargs
         return overrides
     enable_thinking = getattr(task_params, "enable_thinking", None)
+    effort = served_reasoning_effort(card, effort, enable_thinking)
     if enable_thinking is not None:
         overrides["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
     if effort is not None and effort != "none":
