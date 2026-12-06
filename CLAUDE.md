@@ -405,7 +405,10 @@ in `registry_gguf_metadata`; it participates in the full-card approval digest.
 Qwen 4 (`qwen4exp`, llama.cpp b12977 and later) has its own mapping,
 `qwen4exp_cache_geometry`: sparse-attention layers add one indexer key row to
 `key_width`, linear-attention layers keep the Qwen3.5 state widths, and the
-n-gram embedding history is `extra_state_width`. The layout needs the decoded
+n-gram embedding history is `extra_state_width`. Its MTP head is a separate
+served draft file in the same repository (`served_spec_draft_file`, listed in
+the card's bundle), so `nextn_layers` may sit on top of `n_layers` when a card
+names that file. The layout needs the decoded
 layer vector and indexer fields, which the signed v1 header evidence cannot
 hold (released clients reject unknown fields there), so a signed Qwen 4 card
 declares `gguf_cache_geometry` and unresolvable evidence must not erase it;

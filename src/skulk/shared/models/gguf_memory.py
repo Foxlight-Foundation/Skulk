@@ -25,7 +25,13 @@ class GgufCacheGeometry(FrozenModel):
 
     attention_layers: int = Field(ge=0, description="Target full-attention layers.")
     recurrent_layers: int = Field(ge=0, description="Target recurrent layers.")
-    nextn_layers: int = Field(ge=0, description="Embedded MTP attention layers.")
+    nextn_layers: int = Field(
+        ge=0,
+        description=(
+            "MTP attention layers, embedded in the artifact or carried by its "
+            "served draft file."
+        ),
+    )
     key_width: int = Field(gt=0, description="Key elements per token per layer.")
     value_width: int = Field(gt=0, description="Value elements per token per layer.")
     convolution_width: int = Field(
@@ -83,10 +89,11 @@ class GgufCacheGeometry(FrozenModel):
         )
 
     def attention_bytes_per_token(self, *, embedded_mtp: bool) -> int:
-        """Return FP16 K/V bytes for target and, when enabled, embedded MTP.
+        """Return FP16 K/V bytes for target and, when enabled, the MTP layers.
 
-        The MTP context shares target weights but owns only the NextN layers'
-        attention cache. Its full context window is charged once, not per slot.
+        The MTP context owns only the NextN layers' attention cache, whether
+        those layers sit in the artifact or in its separate draft file. Its
+        full context window is charged once, not per slot.
         """
         layers = self.attention_layers + (self.nextn_layers if embedded_mtp else 0)
         return layers * (self.key_width + self.value_width) * 2

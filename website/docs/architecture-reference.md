@@ -415,7 +415,10 @@ This file is intentionally dense. If you find a stale fact, fix it inline rather
   remain unknown. `qwen4exp_cache_geometry` maps the Qwen 4 layout (llama.cpp
   b12977): 10 sparse-attention layers whose `key_width` includes the indexer
   key row, 30 linear-attention layers with the Qwen3.5 state widths, and the
-  n-gram embedding history in `extra_state_width`. It needs the decoded
+  n-gram embedding history in `extra_state_width`. `nextn_layers` counts MTP
+  layers whether they are blocks of the artifact (Qwen3.5) or live in a
+  separate served draft file (Qwen 4's head, one sparse-attention layer); in
+  the second case they sit on top of the card's `n_layers`. It needs the decoded
   `attention.recurrent_layers` and `attention.compress_ratios` arrays, which
   `read_gguf_structural_fields` reads and the signed v1 header evidence cannot
   hold; `card_declares_cache_geometry` marks the layouts whose signed card

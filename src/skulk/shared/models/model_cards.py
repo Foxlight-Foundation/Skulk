@@ -3895,12 +3895,21 @@ class ModelCard(CamelCaseModel):
     def _validate_gguf_cache_geometry(self) -> "ModelCard":
         """Keep artifact-derived cache dimensions attached to the matching layer set."""
         geometry = self.gguf_cache_geometry
-        if geometry is not None and (
-            self.gguf_file is None
-            or geometry.attention_layers
-            + geometry.recurrent_layers
-            + geometry.nextn_layers
-            != self.n_layers
+        if geometry is None:
+            return self
+        target_layers = geometry.attention_layers + geometry.recurrent_layers
+        # An embedded MTP block is one of the artifact's own blocks. A head
+        # shipped as a separate served draft file (Qwen 4) is counted by that
+        # file, so the artifact's layer count covers the target layers alone.
+        head_is_separate = (
+            geometry.nextn_layers > 0
+            and self.runtime is not None
+            and self.runtime.served_spec_draft_file is not None
+            and target_layers == self.n_layers
+        )
+        if self.gguf_file is None or (
+            target_layers + geometry.nextn_layers != self.n_layers
+            and not head_is_separate
         ):
             raise ValueError("GGUF cache geometry must match the artifact layer count")
         return self

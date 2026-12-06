@@ -15,19 +15,21 @@
 #
 # ARTIFACT. Pinned to the revision the hand proof ran on. Q4_K_M is a
 # three-file split (11 MB header shard, 28 GB, 4.9 GB; gguf_file names the
-# first) plus the Q8_0 vision projector, all listed in the bundle. The repo
-# also ships Q4_K files that are byte-identical to Q4_K_M, Q2_K and Q8_0
-# quants, and separate MTP draft files; none of those belong to this card.
+# first) plus the Q8_0 vision projector and the Q4_0 MTP head, all listed in
+# the bundle. The repo also ships Q4_K files that are byte-identical to
+# Q4_K_M, Q2_K and Q8_0 quants, and Q8_0 and BF16 copies of the MTP head; none
+# of those belong to this card.
 #
 # MEMORY. With every layer on the GPU of a 64 GB AMD machine, used memory rose
-# by the whole 33 GB of the weights, so storage_size is the honest admission
+# by the whole 33 GB of the weights, so file size is the honest admission
 # figure. The repository's note that the 20-billion-parameter n-gram table
-# stays on disk did not hold in that configuration.
+# stays on disk did not hold in that configuration. storage_size is the three
+# weight shards plus the MTP head (1.1 GB), which is loaded beside them.
 #
 # PROVEN BY HAND on upstream's b12977 Vulkan build at this revision: load,
 # thinking on and off, reasoning_effort low, a structured tool call, an image,
-# about 47 tokens per second. Not checked: the MTP draft files, long contexts,
-# several slots, NVIDIA.
+# about 47 tokens per second without drafting. Not checked: long contexts,
+# several slots, NVIDIA, and anything through Skulk.
 model_id = "ggml-org/Qwen4-35B-A3B-GGUF"
 n_layers = 40
 hidden_size = 2048
@@ -69,6 +71,24 @@ preserve_in_history = true
 supports_tool_calling = true
 tool_call_format = "generic"
 
+# MTP. The model has one trained MTP layer, shipped here as a separate head
+# file that llama-server loads with --spec-type draft-mtp --model-draft.
+# Measured on the same build, one slot, greedy, up to 600 tokens: no drafting
+# 47.5 (code) and 47.9 (prose) tokens per second; the Q4_0 head at depth 2
+# 76.4 and 70.9; the Q8_0 head at depth 2 71.8 and 64.0; depth 3 is slower
+# than depth 2. So this card pins the Q4_0 head at depth 2. Drafting is not
+# token-identical: one of three greedy answers differed in wording.
+#
+# This card has both vision and MTP. Skulk currently serves that combination
+# one request at a time, a runner rule that lifts when concurrent multimodal
+# drafting is qualified. An operator who wants several slots more than the
+# speed turns speculation off on the node.
+[runtime]
+served_spec_type = "draft_mtp"
+served_spec_n_max = 2
+served_spec_draft_repo = "ggml-org/Qwen4-35B-A3B-GGUF"
+served_spec_draft_file = "mtp-Qwen4-35B-A3B-Q4_0.gguf"
+
 # Cache dimensions from this file's header and llama.cpp b12977's qwen4exp
 # loader. The header's layer vector marks 30 linear-attention (recurrent)
 # layers and 10 sparse-attention layers. Per token, each sparse layer caches
@@ -77,12 +97,14 @@ tool_call_format = "generic"
 # keeps FP32 state: convolution (4 - 1) * (4096 + 2 * 16 * 128) = 24576 and
 # recurrent 128 * 4096 = 524288 elements per slot. The n-gram embedding module
 # keeps one more row, (4 - 1) * 3 * 4 * 2048 = 73728 elements. The main file
-# has no embedded MTP layer. At FP16 cache precision that is 25600 bytes per
-# token of context and about 66 MB per slot.
+# has no embedded MTP layer; the head file adds one sparse-attention layer
+# (its header: 41 blocks, 1 of them the MTP layer), counted as nextn_layers.
+# At FP16 cache precision that is 25600 bytes per token of context without
+# drafting, 28160 with it, and about 66 MB of state per slot.
 [gguf_cache_geometry]
 attention_layers = 10
 recurrent_layers = 30
-nextn_layers = 0
+nextn_layers = 1
 key_width = 768
 value_width = 512
 convolution_width = 24576
@@ -94,11 +116,11 @@ compatible_backends = ["llama_cpp-vulkan", "llama_cpp-rocm", "llama_cpp-cuda", "
 backend_preference = ["llama_server-cuda", "llama_server-vulkan", "llama_server-rocm", "llama_cpp-cuda", "llama_cpp-vulkan", "llama_cpp-rocm", "llama_server-cpu", "llama_cpp-cpu"]
 
 [storage_size]
-in_bytes = 32897838496
+in_bytes = 33985027136
 
 [artifact_bundle]
-bundle_id = "bundle_xo23yzcmf65kj5ajyg7iazjvnz7mo72lgolnb6gqu7f4sojh6fdq"
-download_size = 33512033963
+bundle_id = "bundle_3aaoanhwx73q2t5eofq7qvowpgmw24agpzpyt3okqnfszuymey2q"
+download_size = 34599222603
 
 [[artifact_bundle.files]]
 path = "Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"
@@ -124,3 +146,8 @@ object_id = "sha256:c05be12a71ea58bfa2bb3a477319d7ed93d77ebf068c2112a62b49c5be56
 path = "mmproj-Qwen4-35B-A3B-Q8_0.gguf"
 size_bytes = 614194208
 object_id = "sha256:a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491"
+
+[[artifact_bundle.files]]
+path = "mtp-Qwen4-35B-A3B-Q4_0.gguf"
+size_bytes = 1087188640
+object_id = "sha256:65db70f620a446b38b027c5e74ae6414b4a082b0fb357fc2d92cdd245f1256e5"
