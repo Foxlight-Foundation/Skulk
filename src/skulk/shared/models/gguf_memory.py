@@ -19,6 +19,10 @@ from pydantic import Field, model_validator
 from skulk.utils.pydantic_ext import FrozenModel
 
 
+def _is_zero(value: object) -> bool:
+    return value == 0
+
+
 @final
 class GgufCacheGeometry(FrozenModel):
     """Fixed recurrent state and per-token attention dimensions of one artifact."""
@@ -43,6 +47,10 @@ class GgufCacheGeometry(FrozenModel):
     extra_state_width: int = Field(
         default=0,
         ge=0,
+        # A card's authorization digest binds its serialized form; leaving the
+        # field out while it is zero keeps the identity of every geometry
+        # written before the field existed.
+        exclude_if=_is_zero,
         description=(
             "Recurrent-state elements per row that belong to the model rather "
             "than to each recurrent layer, such as Qwen 4's n-gram embedding "

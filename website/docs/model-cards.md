@@ -665,6 +665,31 @@ fields: `served_spec_type`, `served_spec_n_max`, `served_spec_draft_repo`, and
 `served_spec_draft_file`. See [Speculative Decoding](speculative-decoding) for
 how those fields map to the served backend.
 
+### Weights read from disk on demand
+
+Some GGUF models carry a large lookup table whose rows are fetched by index
+rather than multiplied as a whole. Qwen 4's n-gram embedding table is one: a
+single 11.5 GB tensor, a third of the file. llama.cpp can read those rows from
+disk as they are needed, but its default keeps the table in memory on a GPU
+backend that cannot map files.
+
+`served_lazy_weight_bytes` in `[runtime]` names the size of such weights in
+bytes:
+
+```toml
+[runtime]
+served_lazy_weight_bytes = 11520258048
+```
+
+With the field set, the `llama_server` engine starts the server with
+`--lazy-mode on`, and memory admission for that engine leaves these bytes out of
+the model's resident weights. `storage_size` stays the full download. The
+saving is counted only for a shard whose resolved backend is a `llama_server`
+lane, which is where the flag is passed; the in-process `llama_cpp` engine and
+an unresolved backend count the whole file. Set it only for a table looked up
+by row, with a measured speed on the engine. It must be smaller than
+`storage_size` and requires `gguf_file`. Cards without the field are unchanged.
+
 ## Declarative vs Resolved
 
 The model card is the **declarative** capability source.

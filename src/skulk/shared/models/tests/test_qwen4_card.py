@@ -19,7 +19,9 @@ from skulk.shared.models.capabilities import (
 from skulk.shared.models.gguf_memory import qwen4exp_cache_geometry
 from skulk.shared.models.llama_server_settings import LlamaServerSettings
 from skulk.shared.models.memory_estimate import (
+    engine_parameter_bytes,
     estimate_recurrent_cache_bytes,
+    estimate_shard_footprint,
     per_token_kv_bytes,
 )
 from skulk.shared.models.model_cards import (
@@ -34,7 +36,10 @@ from skulk.shared.models.tests.test_gguf_memory import (
 )
 from skulk.shared.tests.model_card_fixtures import fixture_card_path
 from skulk.shared.types.text_generation import resolve_reasoning_params
-from skulk.worker.runner.llama_server.runner import _effective_server_parallel
+from skulk.worker.runner.llama_server.runner import (
+    _effective_server_parallel,
+    _lazy_mode_server_args,
+)
 
 _MODEL_ID = "ggml-org/Qwen4-35B-A3B-GGUF"
 
@@ -136,6 +141,37 @@ def test_declared_geometry_matches_the_header_mapping_and_drives_admission() -> 
         ).in_bytes
         == plain.effective_slots(speculative_vision=False) * 66158592
     )
+
+
+def test_card_keeps_its_ngram_table_on_disk_on_the_served_engine() -> None:
+    card = _card()
+    assert card.runtime is not None
+    # per_layer_token_embd.weight in the second shard: 128 x 160,003,584
+    # elements at IQ4_NL (32 elements in 18 bytes).
+    table = 128 * 160_003_584 // 32 * 18
+    assert card.runtime.served_lazy_weight_bytes == table == 11_520_258_048
+    assert _lazy_mode_server_args(card.runtime) == ["--lazy-mode", "on"]
+    stored = card.storage_size.in_bytes
+    assert (
+        engine_parameter_bytes(card, resolved_backend="llama_server-vulkan").in_bytes
+        == stored - table
+    )
+    assert (
+        engine_parameter_bytes(card, resolved_backend="llama_cpp-vulkan").in_bytes
+        == stored
+    )
+    # At the default 32,768-token window the served engine is admitted at
+    # about 24.9 GiB (26.7 GB) where the whole file needs about 36.5 GiB.
+    # Measured at load on a 64 GB AMD machine, with the head and projector:
+    # 23.1 GB.
+    served = estimate_shard_footprint(
+        card, 1.0, 32768, resolved_backend="llama_server-vulkan"
+    )
+    whole = estimate_shard_footprint(
+        card, 1.0, 32768, resolved_backend="llama_cpp-vulkan"
+    )
+    assert 24.5 < served.in_gb < 25.2
+    assert 36.0 < whole.in_gb < 37.0
 
 
 def test_card_is_offered_on_the_served_engine_only() -> None:

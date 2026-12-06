@@ -255,3 +255,22 @@ def test_header_geometry_picks_the_mapping_by_architecture() -> None:
     assert gguf_cache_geometry_from_header("llama", metadata()) is None
     assert card_declares_cache_geometry("qwen4exp")
     assert not card_declares_cache_geometry("qwen35")
+
+
+def test_zero_extra_state_is_left_out_of_the_serialized_geometry() -> None:
+    """A geometry written before the field existed keeps its serialized form."""
+    qwen35 = qwen35_cache_geometry("qwen35", metadata())
+    assert qwen35 is not None
+    assert "extra_state_width" not in qwen35.model_dump(mode="json")
+    qwen4 = qwen4exp_cache_geometry(
+        "qwen4exp",
+        qwen4_metadata(),
+        recurrent_layers=qwen4_recurrent_layers(),
+        has_recurrent_layer_override=True,
+        compress_ratios=qwen4_compress_ratios(),
+        ngram_embedding_layers=1,
+    )
+    assert qwen4 is not None
+    dumped = qwen4.model_dump(mode="json")
+    assert dumped["extra_state_width"] == 73728
+    assert type(qwen4).model_validate(dumped) == qwen4

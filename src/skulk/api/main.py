@@ -485,6 +485,7 @@ from skulk.shared.models.memory_estimate import (
     backend_offloads_to_vram,
     estimate_shard_footprint,
     gpu_working_set_ceiling,
+    lazy_weight_bytes,
     per_token_kv_bytes,
     shard_fraction_of_model,
     shard_preallocates_kv_upfront,
@@ -4779,7 +4780,17 @@ class API:
         if not {ModelTask.TextToMusic, ModelTask.AudioSeparation}.intersection(
             model_card.tasks
         ):
-            required_memory = model_card.storage_size
+            # Weights the placed engine reads from disk on demand are not
+            # resident; the planner and worker leave them out the same way.
+            placed_shard = next(
+                iter(instance.shard_assignments.runner_to_shard.values()), None
+            )
+            required_memory = model_card.storage_size - lazy_weight_bytes(
+                model_card,
+                resolved_backend=(
+                    placed_shard.resolved_backend if placed_shard is not None else None
+                ),
+            )
             available_memory = self._calculate_total_available_memory()
 
             if required_memory > available_memory:

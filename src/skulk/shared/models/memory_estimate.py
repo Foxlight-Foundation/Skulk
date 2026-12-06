@@ -810,15 +810,47 @@ def per_token_kv_bytes(
     return (rank_bytes * model_card.n_layers + active_layers - 1) // active_layers
 
 
+def lazy_weight_bytes(model_card: ModelCard, *, resolved_backend: str | None) -> Memory:
+    """Weight bytes the serving engine reads from disk on demand, not into memory.
+
+    A card may name a lookup table that ``llama-server`` fetches row by row
+    (``runtime.served_lazy_weight_bytes``; Qwen 4's n-gram embedding table is a
+    third of its file). The ``llama_server`` runner starts the server with
+    ``--lazy-mode on`` for such a card, so those bytes are not part of its
+    resident weights.
+
+    The saving is counted only where the setting is really on: for a shard
+    whose resolved backend is a ``llama_server`` lane. The card and the
+    resolved backend both travel on the placed shard, so the planner and the
+    worker reach the same figure. An unresolved backend, the in-process
+    ``llama_cpp`` engine and every other engine count the whole file.
+    """
+    runtime = model_card.runtime
+    if (
+        runtime is None
+        or runtime.served_lazy_weight_bytes is None
+        or resolved_backend is None
+        or not resolved_backend.startswith("llama_server")
+    ):
+        return Memory()
+    return Memory.from_bytes(
+        min(runtime.served_lazy_weight_bytes, model_card.storage_size.in_bytes)
+    )
+
+
 def engine_parameter_bytes(model_card: ModelCard, *, resolved_backend: str | None) -> Memory:
-    """Budget native packed-weight expansion without changing download size.
+    """Budget the weights an engine keeps resident, without changing download size.
 
     NVFP4 is prepared as BF16. Native FP8 kernels may preserve FP8 or expand
     weights on a backend without that operation, so reserve two bytes per logical
-    parameter until the engine reports a narrower resident allocation.
+    parameter until the engine reports a narrower resident allocation. Weights
+    the served llama.cpp engine reads on demand are left out (see
+    ``lazy_weight_bytes``).
     """
     if model_card.image is None or (resolved_backend is not None and not resolved_backend.startswith("stable_diffusion_cpp")):
-        return model_card.storage_size
+        return model_card.storage_size - lazy_weight_bytes(
+            model_card, resolved_backend=resolved_backend
+        )
     expanded = sum(
         max(0, 2 * component.parameter_count - sum(item.size_bytes for item in component.files))
         for component in model_card.image.components

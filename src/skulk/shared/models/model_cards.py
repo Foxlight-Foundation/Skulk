@@ -2576,6 +2576,13 @@ class BuiltinToolType(str, Enum):
     ExtractPage = "extract_page"
 
 
+def _omit_absent_card_field(value: object) -> bool:
+    # A card's authorization digest
+    # binds its complete serialized form, so a field added later is left out
+    # while unset and every card written before it keeps its identity.
+    return value is None
+
+
 class ReasoningCardConfig(CamelCaseModel):
     """Optional advanced reasoning capability declarations for a model card."""
 
@@ -2590,13 +2597,17 @@ class ReasoningCardConfig(CamelCaseModel):
     """Reasoning effort applied when the request does not specify one."""
     disabled_effort: ReasoningEffort | None = None
     """The effort value that means "reasoning off" for this model."""
-    effort_levels: list[ReasoningEffort] | None = None
+    effort_levels: list[ReasoningEffort] | None = Field(
+        default=None, exclude_if=_omit_absent_card_field
+    )
     """The reasoning efforts the model's chat template accepts while thinking is
     on, lowest first (Qwen 4: ``low``, ``high``, ``xhigh``). A request for any
     other effort is served at the lowest accepted level at or above it, or the
     highest accepted level when none is. ``None`` means every effort is passed
     through unchanged."""
-    preserve_in_history: bool | None = None
+    preserve_in_history: bool | None = Field(
+        default=None, exclude_if=_omit_absent_card_field
+    )
     """Whether earlier assistant turns keep their reasoning in the rendered
     conversation. Set it for a model trained that way (Qwen 4). ``None`` or
     ``False`` keeps earlier reasoning out of the prompt, the default for every
@@ -3079,6 +3090,17 @@ class RuntimeCapabilityCardConfig(CamelCaseModel):
     ``served_spec_draft_repo``), e.g. ``"mtp-gemma-4-31B-it.gguf"``. Required when
     ``served_spec_draft_repo`` is set; selects the exact draft quant the runner
     passes to ``--model-draft``."""
+    served_lazy_weight_bytes: int | None = Field(
+        default=None, gt=0, exclude_if=_omit_absent_card_field
+    )
+    """Bytes of the selected GGUF's weights that ``llama-server`` can read from
+    disk on demand in place of keeping them in memory: a lookup table whose rows
+    are fetched by index, such as Qwen 4's n-gram embedding table. Setting it
+    makes the ``llama_server`` engine start the server with ``--lazy-mode on``
+    and leaves these bytes out of that engine's memory admission. The file's
+    download size (``storage_size``) is unchanged. Absent means every weight is
+    counted as resident, which is right for every other model: llama.cpp's own
+    default keeps such a table in memory on GPU backends."""
     vllm_spec_method: Literal["mtp", "dflash"] | None = None
     """Speculative-decoding method for the ``vllm`` served engine.
 
@@ -3444,6 +3466,23 @@ class ModelCard(CamelCaseModel):
         for component in profile.components:
             if component.repository == str(self.artifact_repository) and component.revision != self.source_revision:
                 raise ValueError("image component revision differs from its primary artifact")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_lazy_weight_bytes(self) -> "ModelCard":
+        """Keep the on-demand weight bytes inside the GGUF they belong to."""
+
+        lazy_bytes = (
+            self.runtime.served_lazy_weight_bytes if self.runtime is not None else None
+        )
+        if lazy_bytes is None:
+            return self
+        if self.gguf_file is None:
+            raise ValueError("served_lazy_weight_bytes requires gguf_file")
+        if lazy_bytes >= self.storage_size.in_bytes:
+            raise ValueError(
+                "served_lazy_weight_bytes must be smaller than the stored weights"
+            )
         return self
 
     @model_validator(mode="after")

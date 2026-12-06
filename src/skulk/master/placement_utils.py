@@ -23,6 +23,7 @@ from skulk.shared.models.memory_estimate import (
     gb10_unified_memory_pool,
     gpu_working_set_ceiling,
     is_gb10_accelerator,
+    lazy_weight_bytes,
     memory_overhead_factor,
     shard_admission_context_tokens,
     shard_fraction_of_model,
@@ -1028,14 +1029,26 @@ def filter_cycles_by_memory(
                 else 0.0
             )
             kv_share = share * node_kv_ratio
+            # Weights this node's engine reads from disk on demand are not
+            # resident (``lazy_weight_bytes``, keyed on the same resolved
+            # backend the worker guard uses). ``share`` stays the node's part
+            # of the whole file for the cache ratios above.
+            resident_share = share - lazy_weight_bytes(
+                model_card, resolved_backend=backend
+            ) * (
+                share.in_bytes / required_memory.in_bytes
+                if required_memory.in_bytes
+                else 0.0
+            )
             # An engine package's declared overhead replaces the multiplier
             # and floor, exactly as in ``estimate_weight_runtime_bytes``.
             package_overhead = declared_package_overhead(policy)
             required_with_overhead = (
                 (
-                    share + package_overhead
+                    resident_share + package_overhead
                     if package_overhead is not None
-                    else share * overhead_factor + PLACEMENT_MEMORY_OVERHEAD_FLOOR
+                    else resident_share * overhead_factor
+                    + PLACEMENT_MEMORY_OVERHEAD_FLOOR
                 )
                 + kv_share
                 + recurrent_share
@@ -1069,7 +1082,7 @@ def filter_cycles_by_memory(
                     if native_cpu
                     else f"min of available and {GPU_WORKING_SET_FRACTION:.0%} of RAM"
                 )
-                weight_description = "complete native workload reservation" if native_single_host else f"{share.in_gb:.1f}GB weights"
+                weight_description = "complete native workload reservation" if native_single_host else f"{resident_share.in_gb:.1f}GB weights"
                 overloaded.append(
                     f"node {node_id} needs ~{required_with_overhead.in_gb:.1f}GB "
                     f"({weight_description} + {kv_share.in_gb:.1f}GB "
@@ -1220,8 +1233,10 @@ def _allocate_and_validate_layers(
     total_memory: Memory,
     model_card: ModelCard,
     node_vram: Mapping[NodeId, Memory] | None = None,
+    resolved_backends: Mapping[NodeId, str | None] | None = None,
 ) -> list[int]:
     node_vram = node_vram or {}
+    resolved_backends = resolved_backends or {}
     layer_allocations = allocate_pipeline_layers(
         model_card=model_card,
         memory_fractions=[
@@ -1231,11 +1246,15 @@ def _allocate_and_validate_layers(
         ],
     )
 
-    total_storage = model_card.storage_size
     total_layers = model_card.n_layers
     for i, node_id in enumerate(node_ids):
         node_layers = layer_allocations[i]
-        required_memory = (total_storage * node_layers) // total_layers
+        # The same resident weights the cycle filter admitted: weights this
+        # node's engine reads from disk on demand are not held in memory.
+        resident_storage = model_card.storage_size - lazy_weight_bytes(
+            model_card, resolved_backend=resolved_backends.get(node_id)
+        )
+        required_memory = (resident_storage * node_layers) // total_layers
         usable_memory = _node_usable_memory(
             node_memory[node_id], node_vram.get(node_id)
         )
@@ -1337,8 +1356,13 @@ def get_shard_assignments_for_pipeline_parallel(
     cycle: Cycle,
     node_memory: Mapping[NodeId, MemoryUsage],
     node_vram: Mapping[NodeId, Memory] | None = None,
+    resolved_backends: Mapping[NodeId, str | None] | None = None,
 ) -> ShardAssignments:
-    """Create shard assignments for pipeline parallel execution."""
+    """Create shard assignments for pipeline parallel execution.
+
+    ``resolved_backends`` names the engine lane each node will serve on, so the
+    per-node memory check counts the weights that lane keeps resident.
+    """
     world_size = len(cycle)
     use_cfg_parallel = model_card.uses_cfg and world_size >= 2 and world_size % 2 == 0
 
@@ -1348,7 +1372,7 @@ def get_shard_assignments_for_pipeline_parallel(
         )
     else:
         return _get_shard_assignments_for_pure_pipeline(
-            model_card, cycle, node_memory, node_vram
+            model_card, cycle, node_memory, node_vram, resolved_backends
         )
 
 
@@ -1421,13 +1445,19 @@ def _get_shard_assignments_for_pure_pipeline(
     cycle: Cycle,
     node_memory: Mapping[NodeId, MemoryUsage],
     node_vram: Mapping[NodeId, Memory] | None = None,
+    resolved_backends: Mapping[NodeId, str | None] | None = None,
 ) -> ShardAssignments:
     """Create shard assignments for pure pipeline execution."""
     _validate_cycle(cycle)
     total_memory = _compute_total_memory(cycle.node_ids, node_memory, node_vram)
 
     layer_allocations = _allocate_and_validate_layers(
-        cycle.node_ids, node_memory, total_memory, model_card, node_vram
+        cycle.node_ids,
+        node_memory,
+        total_memory,
+        model_card,
+        node_vram,
+        resolved_backends,
     )
 
     runner_to_shard: dict[RunnerId, ShardMetadata] = {}
@@ -1496,6 +1526,7 @@ def get_shard_assignments(
     sharding: Sharding,
     node_memory: Mapping[NodeId, MemoryUsage],
     node_vram: Mapping[NodeId, Memory] | None = None,
+    resolved_backends: Mapping[NodeId, str | None] | None = None,
 ) -> ShardAssignments:
     match sharding:
         case Sharding.Pipeline:
@@ -1504,6 +1535,7 @@ def get_shard_assignments(
                 cycle=cycle,
                 node_memory=node_memory,
                 node_vram=node_vram,
+                resolved_backends=resolved_backends,
             )
         case Sharding.Tensor:
             return get_shard_assignments_for_tensor_parallel(

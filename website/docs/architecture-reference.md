@@ -423,7 +423,13 @@ This file is intentionally dense. If you find a stale fact, fix it inline rather
   `read_gguf_structural_fields` reads and the signed v1 header evidence cannot
   hold; `card_declares_cache_geometry` marks the layouts whose signed card
   declares the geometry instead. `gguf_cache_geometry_from_header` picks the
-  mapping by architecture. `NodeResources.llama_server_settings` carries configured slots
+  mapping by architecture.
+- **On-demand weights:** `runtime.served_lazy_weight_bytes` names GGUF weights
+  the served engine reads from disk by row. `_lazy_mode_server_args` in the
+  `llama_server` runner passes `--lazy-mode on` for such a card;
+  `memory_estimate.lazy_weight_bytes` returns those bytes only for a
+  `llama_server-*` resolved backend, and `engine_parameter_bytes`, the planner's
+  `filter_cycles_by_memory` and the exact-create precheck subtract them. `NodeResources.llama_server_settings` carries configured slots
   and speculation enablement. Placement copies it to served shard metadata;
   `memory_estimate.py` charges rollback rows separately from weights/KV, and the
   llama-server runner rejects local settings that differ from the stamp.

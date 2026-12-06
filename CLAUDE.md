@@ -423,6 +423,18 @@ pass `--reasoning-preserve` in place of the default
 binding. Cards can set both for any model with `reasoning.effort_levels` and
 `reasoning.preserve_in_history`.
 
+A third of the Qwen 4 GGUF is one lookup table (the n-gram embeddings). A card
+names such weights with `runtime.served_lazy_weight_bytes`; the `llama_server`
+runner then passes `--lazy-mode on` (llama.cpp's `auto` keeps the table in
+memory on a GPU backend that cannot map files) and `lazy_weight_bytes` in
+`memory_estimate.py` leaves those bytes out of resident weights. The saving
+is keyed on the shard's resolved backend being a `llama_server` lane, so the
+planner (`filter_cycles_by_memory`), the worker guard
+(`estimate_shard_footprint`) and the API precheck agree and count the whole
+file anywhere the flag is not passed. Keep the flag and the discount together.
+llama-server's own prompt cache (`--cache-ram`, default 8,192 MiB of host
+memory) is not passed or counted for any `llama_server` model.
+
 Exact non-RPC placements resolve omitted backends from advertised compatible
 engines before memory admission; restored unstamped GPU-host shards reserve
 conservatively. Exact and quick-launch master refusals retain correlated instance

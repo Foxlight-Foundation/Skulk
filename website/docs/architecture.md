@@ -406,6 +406,14 @@ keeps one more history row. That layout is described by a per-layer vector and
 indexer fields the signed header evidence cannot carry, so a signed Qwen 4 card
 declares the geometry and Skulk's own header reader resolves it for a card
 added from Hugging Face.
+
+Weights are admitted at file size, with one exception. A card may name weights
+the served llama.cpp engine reads from disk on demand
+(`runtime.served_lazy_weight_bytes`, Qwen 4's n-gram table). The `llama_server`
+runner starts the server with `--lazy-mode on` for such a card, and admission
+leaves those bytes out of resident weights for a shard resolved to a
+`llama_server` lane and nowhere else, so the reservation follows the launch
+flag.
 `NodeResources.llama_server_settings` advertises the existing environment
 controls, and placement stamps them into shard metadata. The runner rejects a
 changed stamp before launch. For registry models, the TUF client reads the separate

@@ -2044,7 +2044,23 @@ def place_instance(
         )
     else:
         shard_assignments = get_shard_assignments(
-            command.model_card, selected_cycle, command.sharding, node_memory, node_vram
+            command.model_card,
+            selected_cycle,
+            command.sharding,
+            node_memory,
+            node_vram,
+            # The lane each node will be stamped with below, resolved the same
+            # way the cycle filter resolved it, so both memory checks count
+            # the same resident weights.
+            resolved_backends={
+                node_id: resolve_node_backend(
+                    _card_platform_backends(command.model_card, resources),
+                    backend_preference,
+                    resources.backends,
+                )
+                for node_id in selected_cycle.node_ids
+                if (resources := resolved_node_resources.get(node_id)) is not None
+            },
         )
 
     # Persist the per-node resolved backend tag on each shard (#330). The worker

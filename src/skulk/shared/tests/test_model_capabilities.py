@@ -1130,3 +1130,18 @@ def test_qwen4_is_kept_off_the_in_process_llama_cpp_binding() -> None:
     assert not family_predates_in_process_llama_cpp(
         _autoimport_card("unsloth/Qwen3.6-35B-A3B-GGUF", "qwen")
     )
+
+
+def test_unset_reasoning_fields_are_left_out_of_the_serialized_card() -> None:
+    # A card's authorization digest binds its serialized form, so the fields
+    # added for Qwen 4 must not appear on cards that do not set them.
+    plain = ReasoningCardConfig(supports_toggle=True).model_dump(mode="json")
+    assert "effort_levels" not in plain
+    assert "preserve_in_history" not in plain
+    declared = ReasoningCardConfig(
+        effort_levels=["low", "high"], preserve_in_history=True
+    )
+    dumped = declared.model_dump(mode="json")
+    assert dumped["effort_levels"] == ["low", "high"]
+    assert dumped["preserve_in_history"] is True
+    assert ReasoningCardConfig.model_validate(dumped) == declared
