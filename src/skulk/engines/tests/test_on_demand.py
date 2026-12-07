@@ -186,14 +186,13 @@ class _Store:
 
     def refresh(self) -> bool:
         return refresh_engine_package_list(
-            offline=False, environ={}, trust_client=self.trust, index_client=self.index
+            environ={}, trust_client=self.trust, index_client=self.index
         )
 
     def offers(
         self,
         facts: NodeFacts,
         *,
-        offline: bool = False,
         environ: dict[str, str] | None = None,
         channels: frozenset[EngineChannel] = frozenset({"stable"}),
     ) -> dict[str, str]:
@@ -201,7 +200,6 @@ class _Store:
             tag: entry.manifest_digest
             for tag, entry in engine_package_offers(
                 facts,
-                offline=offline,
                 environ=environ if environ is not None else {},
                 channels=channels,
                 trust_client=self.trust,
@@ -215,7 +213,6 @@ class _Store:
             tag,
             build,
             facts,
-            offline=False,
             stop=threading.Event(),
             environ={},
             trust_client=self.trust,
@@ -282,7 +279,6 @@ def test_an_offered_build_is_reported_with_what_installing_it_means(
     store.refresh()
     offers = engine_package_offers(
         strix,
-        offline=False,
         environ={},
         channels=frozenset({"stable"}),
         trust_client=store.trust,
@@ -326,12 +322,6 @@ def test_a_node_that_may_not_install_is_offered_nothing(
 
     assert store.offers(strix, environ=environ) == {}
     assert not on_demand_gates_pass(environ)
-
-
-def test_an_offline_node_is_offered_nothing(store: _Store, strix: NodeFacts) -> None:
-    store.refresh()
-
-    assert store.offers(strix, offline=True) == {}
 
 
 def test_packages_turned_off_offer_and_fetch_nothing(
@@ -504,27 +494,22 @@ def test_a_node_the_build_does_not_fit_refuses_to_install_it(store: _Store) -> N
     assert _failed_step(store, nvidia, store.digest) == "the manifest check"
 
 
-def test_an_offline_or_opted_out_node_installs_nothing(
+def test_an_opted_out_node_installs_nothing(
     store: _Store, strix: NodeFacts
 ) -> None:
-    for offline, environ, step in (
-        (True, {}, "the network check"),
-        (False, {AUTOPROVISION_OPT_OUT_ENV: "1"}, "the install check"),
-    ):
-        with pytest.raises(EnginePackageInstallError) as caught:
-            install_engine_package_on_demand(
-                TAG,
-                store.digest,
-                strix,
-                offline=offline,
-                stop=threading.Event(),
-                environ=environ,
-                trust_client=store.trust,
-                index_client=store.index,
-                transport=store.transport,
-                store_url=STORE,
-                root=store.packages,
-                platform_name=PLATFORM,
-            )
-        assert caught.value.step == step
+    with pytest.raises(EnginePackageInstallError) as caught:
+        install_engine_package_on_demand(
+            TAG,
+            store.digest,
+            strix,
+            stop=threading.Event(),
+            environ={AUTOPROVISION_OPT_OUT_ENV: "1"},
+            trust_client=store.trust,
+            index_client=store.index,
+            transport=store.transport,
+            store_url=STORE,
+            root=store.packages,
+            platform_name=PLATFORM,
+        )
+    assert caught.value.step == "the install check"
     assert store.seen == []

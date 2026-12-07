@@ -7,6 +7,18 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- The per-node `--offline` flag and the `SKULK_OFFLINE` environment variable
+  no longer do anything. They were set on one node at a time in a system that
+  works as a cluster, and the cluster did not honor them everywhere (the model
+  store and some engine downloads ignored them), so they promised more than
+  they kept. Both are still accepted for now, so an existing launch
+  configuration keeps starting, and the node logs a warning at startup when
+  either is set; they will be removed in a later release. A node without
+  internet access now behaves like any other: downloads and registry refreshes
+  fail, and installed and cached models keep working. A setting that keeps the
+  whole cluster off the internet is planned. Phone pairing no longer reports
+  `offline` as a reason a node cannot register with the relay.
+
 - Clearing a node's staging (`POST /store/purge-staging`) no longer
   deletes the model store's copies. A node can point its staging folder at the
   store to load models straight from it, on the store host or through a shared

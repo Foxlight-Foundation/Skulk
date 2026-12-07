@@ -55,7 +55,7 @@ turn phone pairing off and on again. ``managed_elsewhere``: another node holds
 the cluster's relay route.
 """
 
-type RegistrationBlockedReason = Literal["disabled", "offline", "not_configured"]
+type RegistrationBlockedReason = Literal["disabled", "not_configured"]
 
 type RemotePairingRefusal = Literal["managed_elsewhere", "device_limit", "busy"]
 
@@ -78,7 +78,7 @@ class RemotePairingStatus(FrozenModel):
     registration_available: bool = Field(
         description=(
             "Whether this node can register a relay route: registration is "
-            "turned on, the node is online, and a relay is configured."
+            "turned on and a relay is configured."
         )
     )
     registration_blocked_reason: RegistrationBlockedReason | None = Field(
@@ -154,7 +154,6 @@ class RemotePairingController:
         *,
         service: OperatorPairingService,
         relay_settings: Callable[[], RelayConnectivityConfig | None],
-        offline: Callable[[], bool],
         remote_access_state: Callable[[], OperatorRemoteAccessState],
         relay_link: Callable[[], RelayLink | None],
         request_remote_access_check: Callable[[], None],
@@ -170,7 +169,6 @@ class RemotePairingController:
         Args:
             service: This node's pairing service.
             relay_settings: Current ``connectivity.relay`` settings, if any.
-            offline: Whether the node runs offline.
             remote_access_state: State of the relay ingress supervisor.
             relay_link: Liveness of the running connector; ``None`` when no
                 relay session is running.
@@ -187,7 +185,6 @@ class RemotePairingController:
 
         self._service = service
         self._relay_settings = relay_settings
-        self._offline = offline
         self._remote_access_state = remote_access_state
         self._relay_link = relay_link
         self._request_remote_access_check = request_remote_access_check
@@ -351,8 +348,6 @@ class RemotePairingController:
         except RelayRegistrationError as exc:
             if exc.failure == "disabled":
                 return "disabled"
-            if exc.failure == "offline":
-                return "offline"
             return "not_configured"
         return None
 
@@ -365,7 +360,6 @@ class RemotePairingController:
             configured_origin=(
                 settings.registration_url if settings is not None else None
             ),
-            offline=self._offline(),
         )
 
     def _registration_host(self) -> str | None:

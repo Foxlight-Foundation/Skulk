@@ -1494,7 +1494,6 @@ class Worker:
         download_command_sender: Sender[ForwarderDownloadCommand],
         telemetry_sender: TelemetrySender | Sender[NodeTelemetry] | None = None,
         telemetry_view: TelemetryView | None = None,
-        offline: bool = False,
         api_available: bool = True,
         data_transport: NodeDataTransport = "gossipsub",
         zenoh_peer_sampler: ZenohPeerSampler | None = None,
@@ -1520,22 +1519,19 @@ class Worker:
         self.command_sender = command_sender
         self.download_command_sender = download_command_sender
         self._telemetry_sender = telemetry_sender
-        self._offline = offline
         self._demucs_platforms = frozenset(platform_tags())
         self._demucs_manager = DemucsRuntimeManager(
             SKULK_ENGINES_DIR / "demucs",
             DEMUCS_PACKAGES,
             self._demucs_platforms,
         )
-        self._demucs_preparation = DemucsPreparationController(
-            self._demucs_manager, offline=offline
-        )
+        self._demucs_preparation = DemucsPreparationController(self._demucs_manager)
         self._ace_step_platforms = frozenset(platform_tags())
         self._ace_step_manager = AceStepRuntimeManager(
             SKULK_ENGINES_DIR / "ace-step", ACE_STEP_PACKAGES, self._ace_step_platforms
         )
         self._ace_step_preparation = AceStepPreparationController(
-            self._ace_step_manager, offline=offline
+            self._ace_step_manager
         )
         # A verified library must stay current until its runner owns the exact
         # context. Bound waiting owners as well as the active preparation.
@@ -1929,7 +1925,7 @@ class Worker:
             error = (
                 "Native music preparation needs more free disk space on the selected worker; free storage and retry."
                 if isinstance(failure, DemucsStorageError)
-                else "Native music package/device preparation failed; inspect worker diagnostics, verified cache availability and offline policy."
+                else "Native music package/device preparation failed; inspect worker diagnostics, verified cache availability and network access."
             )
             logger.opt(exception=failure).warning("native music preparation failed")
             # Failed revalidation withdraws the manager's old receipt. Publish
@@ -1988,7 +1984,7 @@ class Worker:
             error = (
                 "Native separator preparation needs more free disk space on the selected worker; free storage and retry."
                 if isinstance(failure, DemucsStorageError)
-                else "Native separator package/device preparation failed; inspect worker diagnostics, cached package availability and offline policy."
+                else "Native separator package/device preparation failed; inspect worker diagnostics, cached package availability and network access."
             )
             logger.opt(exception=failure).warning(
                 "native separation preparation failed"
@@ -2019,9 +2015,7 @@ class Worker:
         resources: NodeResources | None = None
         try:
             await to_thread.run_sync(
-                lambda: prepare_audio_cpp(
-                    allow_download=not self._offline, variant=request.variant
-                )
+                lambda: prepare_audio_cpp(variant=request.variant)
             )
             await to_thread.run_sync(refresh_node_facts)
             resources = await self._gather_node_resources()
@@ -5184,7 +5178,7 @@ class Worker:
                 # again for any instance still waiting.
                 if job.engine == "vllm":
                     await to_thread.run_sync(
-                        lambda: install_vllm_on_demand(facts, offline=self._offline, stop=stop, run=stoppable_runner(stop), expected_build=job.expected_build),
+                        lambda: install_vllm_on_demand(facts, stop=stop, run=stoppable_runner(stop), expected_build=job.expected_build),
                         abandon_on_cancel=True,
                     )
                 elif job.engine == "mlx_video":
@@ -5192,7 +5186,7 @@ class Worker:
                     if backend is None or build is None:
                         raise MlxVideoInstallError("the placement check", "native video placement lacks backend/build identity")
                     await to_thread.run_sync(
-                        lambda: install_mlx_video(backend, build, offline=self._offline, stop=stop),
+                        lambda: install_mlx_video(backend, build, stop=stop),
                         abandon_on_cancel=True,
                     )
                 elif job.engine == "stable_diffusion_cpp":
@@ -5200,7 +5194,7 @@ class Worker:
                     if backend is None or build is None:
                         raise ImageEngineInstallError("the placement check", "native image placement lacks backend/build identity")
                     await to_thread.run_sync(
-                        lambda: install_native_image(backend, build, hardware_class_inventory(facts), offline=self._offline, stop=stop),
+                        lambda: install_native_image(backend, build, hardware_class_inventory(facts), stop=stop),
                         abandon_on_cancel=True,
                     )
                 elif job.engine == "comfy" and extension_payload(job.expected_build) is not None:
@@ -5208,12 +5202,12 @@ class Worker:
                     if backend is None or build is None:
                         raise ComfyInstallError("the placement check", "Comfy overlay placement lacks backend/build identity")
                     await to_thread.run_sync(
-                        lambda: prepare_comfy_extension(facts, build, backend, offline=self._offline, stop=stop, run=stoppable_runner(stop)),
+                        lambda: prepare_comfy_extension(facts, build, backend, stop=stop, run=stoppable_runner(stop)),
                         abandon_on_cancel=True,
                     )
                 else:
                     await to_thread.run_sync(
-                        lambda: install_comfy_on_demand(facts, offline=self._offline, run=stoppable_runner(stop)),
+                        lambda: install_comfy_on_demand(facts, run=stoppable_runner(stop)),
                         abandon_on_cancel=True,
                     )
             except anyio.get_cancelled_exc_class():
@@ -5282,7 +5276,7 @@ class Worker:
             try:
                 await to_thread.run_sync(
                     lambda: install_engine_package_on_demand(
-                        backend, build, facts, offline=self._offline, stop=stop
+                        backend, build, facts, stop=stop
                     ),
                     abandon_on_cancel=True,
                 )
@@ -5340,8 +5334,8 @@ class Worker:
 
         Two things can change it while the node runs. The store may publish a
         newer package list: the node asks a minute after start and hourly
-        after that, unless it may not install packages (offline, or installs
-        or packages turned off). And Settings may change which builds the
+        after that, unless it may not install packages (installs or packages
+        turned off). And Settings may change which builds the
         cluster follows or turn packages off or on: that is read from the
         node's saved settings every minute, with no network access, so a
         change made in Settings takes effect without a restart.
@@ -5371,14 +5365,13 @@ class Worker:
             try:
                 if (
                     anyio.current_time() >= next_list_refresh
-                    and not self._offline
                     and await to_thread.run_sync(on_demand_gates_pass)
                 ):
                     next_list_refresh = (
                         anyio.current_time() + _ENGINE_PACKAGE_LIST_REFRESH_SECONDS
                     )
                     await to_thread.run_sync(
-                        lambda: refresh_engine_package_list(offline=self._offline),
+                        refresh_engine_package_list,
                         abandon_on_cancel=True,
                     )
                 off_now = await to_thread.run_sync(engine_packages_disabled)
@@ -5386,9 +5379,7 @@ class Worker:
                 packages_off = off_now
                 facts = await to_thread.run_sync(current_node_facts)
                 offered = await to_thread.run_sync(
-                    lambda facts=facts: installable_engine_package_builds(
-                        facts, offline=self._offline
-                    )
+                    lambda facts=facts: installable_engine_package_builds(facts)
                 )
                 if switched or offered != facts.engine_package_installable_builds:
                     await to_thread.run_sync(refresh_node_facts)

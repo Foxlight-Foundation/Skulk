@@ -472,7 +472,6 @@ from skulk.shared.constants import (
     SKULK_TRACING_CACHE_DIR,
     SKULK_VIDEO_STORE_DIR,
     SKULK_VIDEO_STORE_MAX_BYTES,
-    offline_mode,
     preferred_env_value,
 )
 from skulk.shared.data_plane_health import zenoh_isolated_nodes
@@ -2352,7 +2351,6 @@ class API:
                     remote_pairing=RemotePairingController(
                         service=operator_pairing_service,
                         relay_settings=self._relay_connectivity_settings,
-                        offline=offline_mode,
                         remote_access_state=lambda: self.operator_remote_access_state,
                         relay_link=self._operator_relay_link,
                         request_remote_access_check=(

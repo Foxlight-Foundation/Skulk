@@ -129,7 +129,7 @@ class AceStepMountPreparer:
 
         A declaration and generic hardware make a node a candidate, never ready.
         All attempts share one absolute deadline, including send/queue time.
-        Worker offline policy only allows independently verified cached bytes.
+        Workers independently verify cached or downloaded bytes before use.
         Returned facts are request-scoped; Master admission independently checks
         authoritative pending commitments and its current platform limitations.
         """

@@ -82,7 +82,6 @@ from skulk.extensions.service_autosetup import (
 )
 from skulk.operator.pairing import OperatorPairingService
 from skulk.operator.plugin_scopes import PluginScope
-from skulk.shared.constants import offline_mode
 
 _FIRST_OBSERVATION_SECONDS = 15.0
 """How long the first service status read after a start waits for the manager.
@@ -469,16 +468,14 @@ def create_managed_plugins_router(
         "/catalog",
         response_model=CatalogReview,
         summary="Read the host's signed capability catalog",
-        description="Fetch the host's signed catalog, from the owner-configured private catalog or the built-in capability store, and verify it against the host's discovery trust before listing its releases: identity, sequence, platforms, size and digests, the signed permissions, capability ids, surfaces, durable operations and steward risk classes, and whether each release matches this host. When the source is the built-in store, its publisher trust is first verified and renewed through the store's TUF repository from the root this build ships (a newer revision is applied as published, never an older one; offline, the last verified copy is used). Requires plugins:read. Returns no addresses or credentials; selects, stages and installs nothing. A refused read answers 409 with one sentence naming the cause and the next step, such as an unconfigured or unreachable catalog, the HTTP status the catalog server answered, an untrusted publisher, an expired catalog, or built-in store trust that could not be verified.",
+        description="Fetch the host's signed catalog, from the owner-configured private catalog or the built-in capability store, and verify it against the host's discovery trust before listing its releases: identity, sequence, platforms, size and digests, the signed permissions, capability ids, surfaces, durable operations and steward risk classes, and whether each release matches this host. When the source is the built-in store, its publisher trust is first verified and renewed through the store's TUF repository from the root this build ships (a newer revision is applied as published, never an older one; when the store cannot be reached, the last verified copy is used). Requires plugins:read. Returns no addresses or credentials; selects, stages and installs nothing. A refused read answers 409 with one sentence naming the cause and the next step, such as an unconfigured or unreachable catalog, the HTTP status the catalog server answered, an untrusted publisher, an expired catalog, or built-in store trust that could not be verified.",
     )
     async def catalog(request: Request, response: Response) -> CatalogReview:
         """Read the one host-scoped catalog without touching any installation."""
         services = await authorized(request, response, "plugins:read")
 
         async def action() -> CatalogReview:
-            result = await services.request(
-                CatalogRequest(action="read_catalog", offline=offline_mode())
-            )
+            result = await services.request(CatalogRequest(action="read_catalog"))
             return CatalogRead.from_reply(result).review
 
         return await invoke(action)
@@ -534,9 +531,7 @@ def create_managed_plugins_router(
         services = await authorized(request, response, "plugins:manage")
 
         async def action() -> CatalogSourceStatus:
-            result = await services.request(
-                CatalogStoreRequest(request=body, offline=offline_mode())
-            )
+            result = await services.request(CatalogStoreRequest(request=body))
             return CatalogSourceStatus.model_validate_json(json.dumps(result))
 
         return await invoke(action)

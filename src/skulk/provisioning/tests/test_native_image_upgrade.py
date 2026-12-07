@@ -71,7 +71,7 @@ def _cache(wheel: engines.StableDiffusionCppWheel, archives: dict[str, bytes]) -
     return binary
 
 
-def test_offline_restart_restores_old_exact_cache_without_changing_default(
+def test_restart_restores_old_exact_cache_without_changing_default(
     packages: tuple[engines.StableDiffusionCppWheel, engines.StableDiffusionCppWheel, dict[str, bytes]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -82,7 +82,7 @@ def test_offline_restart_restores_old_exact_cache_without_changing_default(
     assert engines.wheel_for_host(_BACKEND, _HARDWARE) == new
     assert engines.prepared_native_image(_BACKEND, old.build_identity, _HARDWARE) == old_binary
     assert engines.install_native_image(_BACKEND, old.build_identity, _HARDWARE,
-        offline=True, stop=threading.Event()) == old_binary
+        stop=threading.Event()) == old_binary
     assert engines.probe_native_image(old_binary).source_revision == _OLD_SOURCE
     assert engines.os.environ[engines.BINARY_ENV] == str(new_binary)
     # The previous protocol also remains valid for explicit operator builds.
@@ -107,14 +107,14 @@ def test_previous_source_operator_override_retains_exact_build_enforcement(
     assert engines.probe_native_image(binary).build_identity == expected
     override = {engines.BINARY_ENV: str(binary)}
     assert engines.install_native_image(_BACKEND, expected, _HARDWARE,
-        offline=True, stop=threading.Event(), environ=override) == binary
+        stop=threading.Event(), environ=override) == binary
     with pytest.raises(engines.ImageEngineInstallError, match="override build"):
         engines.install_native_image(_BACKEND, "different-stamped-build", _HARDWARE,
-            offline=True, stop=threading.Event(), environ=override)
+            stop=threading.Event(), environ=override)
     binary.write_bytes(b"replaced operator executable")
     with pytest.raises(engines.ImageEngineInstallError, match="override build"):
         engines.install_native_image(_BACKEND, expected, _HARDWARE,
-            offline=True, stop=threading.Event(), environ=override)
+            stop=threading.Event(), environ=override)
     source = "f" * 40
     with pytest.raises(ValueError, match="unrecognized protocol or source"):
         engines.probe_native_image(binary)
@@ -140,7 +140,7 @@ def test_cold_retained_preparation_downloads_exact_old_bytes_beside_ready_new_de
 
     monkeypatch.setattr(engines.httpx, "Client", client)
     binary = engines.install_native_image(_BACKEND, old.build_identity, _HARDWARE,
-        offline=False, stop=threading.Event())
+        stop=threading.Event())
     assert requests == [old.url]
     assert engines.probe_native_image(binary).build_identity == old.build_identity
     assert _OLD_SOURCE in binary.parts
@@ -151,7 +151,7 @@ def test_cold_retained_preparation_downloads_exact_old_bytes_beside_ready_new_de
     override.write_bytes(new_binary.read_bytes())
     with pytest.raises(engines.ImageEngineInstallError, match="override build"):
         engines.install_native_image(_BACKEND, old.build_identity, _HARDWARE,
-            offline=True, stop=threading.Event(), environ={engines.BINARY_ENV: str(override)})
+            stop=threading.Event(), environ={engines.BINARY_ENV: str(override)})
 
 
 def test_retained_build_family_limit_does_not_disqualify_untested_hardware() -> None:

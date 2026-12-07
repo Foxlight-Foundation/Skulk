@@ -108,8 +108,8 @@ last verified registry catalog cached on the node without its age limit. It
 uses that cache only to associate legacy installed artifacts that predate card
 records with their signed card; an associated artifact gains its own card
 record and is then listed. The cached catalog is never listed or placed from by itself.
-`SKULK_OFFLINE=true` and `skulk --offline` both skip registry network
-refreshes, so the catalog is the installed and custom cards.
+A node without internet access fails its registry refresh, so its catalog is
+the installed and custom cards.
 
 A node that has never reached the registry and has no installed model and no
 custom card has an empty catalog. It logs a warning that names the cause and

@@ -800,19 +800,6 @@ def test_registry_rejects_catalog_metadata_outside_card_identity() -> None:
         registry_model_cards(catalog)
 
 
-def test_offline_mode_disables_registry_network_refresh(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Air-gapped nodes use bundled cards without contacting public TUF."""
-    from skulk.shared import constants
-
-    monkeypatch.delenv("SKULK_TESTS", raising=False)
-    monkeypatch.setattr(model_cards_module, "SKULK_MODEL_REGISTRY_ENABLED", True)
-    monkeypatch.setattr(constants, "SKULK_OFFLINE", True)
-
-    assert not model_cards_module._registry_enabled()
-
-
 @pytest.mark.asyncio
 async def test_air_gap_restart_loads_installed_card_without_registry_lkg(
     tmp_path: Path,

@@ -49,7 +49,6 @@ from skulk.extensions.runtime_manager import (
     SubmitRequest,
 )
 from skulk.extensions.runtime_selection import RuntimeSelection
-from skulk.shared.constants import offline_mode
 
 _OBJECT = TypeAdapter(dict[str, JsonValue])
 _IDENTIFIER = TypeAdapter[str](InstallationIdentifier)
@@ -567,9 +566,7 @@ class TerminalInstaller:
         # bare review. A read that deferred followers sets the manager's retry
         # flag, which the node reads and renews within five minutes.
         review = CatalogRead.from_reply(
-            await self._call(
-                CatalogRequest(action="read_catalog", offline=offline_mode())
-            )
+            await self._call(CatalogRequest(action="read_catalog"))
         ).review
         listing = self._listed(review, bundle_id, sequence, platform)
         self.output(json.dumps(listing.model_dump(mode="json"), indent=2))

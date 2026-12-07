@@ -1,4 +1,4 @@
-"""Exact-byte overlays: isolation, atomic installation, offline reuse and cancellation."""
+"""Exact-byte overlays: isolation, atomic installation, cache reuse and cancellation."""
 
 from __future__ import annotations
 
@@ -71,7 +71,7 @@ def test_issued_inpaint_features_never_expand_an_older_payload(torch_build: str)
     assert "inpaint" not in extension.extension_features_for_build(previous.build_identity(base))
 
 
-def install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, offline: bool = False, stop: threading.Event | None = None, fail_probe: bool = False) -> tuple[extension.ComfyExtensionWheel, Path, list[str]]:
+def install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, stop: threading.Event | None = None, fail_probe: bool = False) -> tuple[extension.ComfyExtensionWheel, Path, list[str]]:
     """Drive the real installer with bounded local download and probe effects."""
     wheel, archive = candidate(tmp_path)
     monkeypatch.setattr(extension, "SKULK_ENGINES_DIR", tmp_path / "engines")
@@ -90,7 +90,7 @@ def install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, offline: bool = 
         if fail_probe:
             raise ValueError("controlled GPU probe failure")
 
-    path = extension.install_extension_payload(wheel, BASE_BUILD, Path(sys.executable), "comfy-cuda", offline=offline, stop=stop or threading.Event(), download=download, probe=probe)
+    path = extension.install_extension_payload(wheel, BASE_BUILD, Path(sys.executable), "comfy-cuda", stop=stop or threading.Event(), download=download, probe=probe)
     return wheel, path, calls
 
 
@@ -128,22 +128,19 @@ def test_modified_or_expanded_installation_never_reports_ready(tmp_path: Path, m
     assert extension.verify_extension_root(root, wheel, BASE_BUILD, Path(sys.executable)) is None
 
 
-def test_offline_cache_reuse_still_probes_the_selected_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cache_reuse_still_probes_the_selected_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     wheel, package, _ = install(tmp_path, monkeypatch)
     calls: list[Path] = []
 
     def download(_url: str, _destination: Path, _size: int, _stop: threading.Event) -> None:
-        raise AssertionError("offline reuse must not download")
+        raise AssertionError("cache reuse must not download")
 
     def probe(interpreter: Path, selected: Path, _base: str, _backend: str, _stop: threading.Event) -> None:
         assert interpreter == Path(sys.executable)
         calls.append(selected)
 
-    observed = extension.install_extension_payload(wheel, BASE_BUILD, Path(sys.executable), "comfy-cuda", offline=True, stop=threading.Event(), download=download, probe=probe)
+    observed = extension.install_extension_payload(wheel, BASE_BUILD, Path(sys.executable), "comfy-cuda", stop=threading.Event(), download=download, probe=probe)
     assert observed == package and calls == [package]
-    shutil.rmtree(package)
-    with pytest.raises(ValueError, match="offline"):
-        extension.install_extension_payload(wheel, BASE_BUILD, Path(sys.executable), "comfy-cuda", offline=True, stop=threading.Event(), download=download, probe=probe)
 
 
 def test_probe_failure_and_cancellation_leave_no_ready_or_staged_overlay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -167,11 +164,11 @@ def test_unpublished_build_never_executes_or_downloads(tmp_path: Path) -> None:
         raise AssertionError("unpublished candidates must not execute")
 
     with pytest.raises(ValueError, match="unavailable"):
-        extension.install_comfy_extension(build, tmp_path / "python", "comfy-cuda", offline=False, stop=threading.Event(), run=run)
+        extension.install_comfy_extension(build, tmp_path / "python", "comfy-cuda", stop=threading.Event(), run=run)
 
 
-@pytest.mark.parametrize("offline,opt_out", [(False, False), (True, False), (False, True)])
-def test_overlay_upgrade_offer_does_not_hide_the_installed_base_or_older_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offline: bool, opt_out: bool) -> None:
+@pytest.mark.parametrize("opt_out", [False, True])
+def test_overlay_upgrade_offer_does_not_hide_the_installed_base_or_older_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, opt_out: bool) -> None:
     """New installs use the offered build; retained instances keep their exact bytes."""
     from skulk.facts import inventory
     from skulk.facts.derive import derive_node_backends
@@ -189,8 +186,8 @@ def test_overlay_upgrade_offer_does_not_hide_the_installed_base_or_older_cache(t
 
     monkeypatch.setattr(inventory, "comfy_base_build", measured_base)
     facts = make_facts(platform="linux", gpus=(NVIDIA_A40.model_copy(update={"name": "Previously untested NVIDIA GPU"}),)).model_copy(update={"comfy_binary": EngineBinaryFact(env_var="SKULK_COMFY_BIN", configured_path=sys.executable, state="ok"), "comfy_root": str(tmp_path), "comfy_root_state": "ok", "declared_comfy_backends": "cuda"})
-    offers, installed = extension.comfy_extension_inventory(facts, offline=offline, environ={"SKULK_NO_AUTO_PROVISION": "1" if opt_out else "0"})
-    expected = older if offline or opt_out else newer
+    offers, installed = extension.comfy_extension_inventory(facts, environ={"SKULK_NO_AUTO_PROVISION": "1" if opt_out else "0"})
+    expected = older if opt_out else newer
     assert offers == {"comfy-cuda": expected.build_identity(BASE_BUILD)}
     assert installed == {"comfy-cuda": older.build_identity(BASE_BUILD)}
     facts = facts.model_copy(update={"comfy_extension_installable_builds": offers, "comfy_extension_installed_builds": installed})

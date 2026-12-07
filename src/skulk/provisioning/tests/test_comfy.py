@@ -312,28 +312,27 @@ def _no_uv(name: str) -> str | None:
 
 def test_on_demand_variants_require_every_gate(monkeypatch: pytest.MonkeyPatch) -> None:
     facts = make_facts(gpus=(NVIDIA_A40,))
-    assert comfy_on_demand_variants(facts, offline=False, environ={}) == ("cuda",)
-    assert comfy_on_demand_variants(facts, offline=True, environ={}) == ()
+    assert comfy_on_demand_variants(facts, environ={}) == ("cuda",)
     assert (
         comfy_on_demand_variants(
-            facts, offline=False, environ={"SKULK_NODE_PARTICIPATION": "management"}
+            facts, environ={"SKULK_NODE_PARTICIPATION": "management"}
         )
         == ()
     )
     assert (
         comfy_on_demand_variants(
-            facts, offline=False, environ={"SKULK_NO_ENGINE_AUTOPROVISION": "1"}
+            facts, environ={"SKULK_NO_ENGINE_AUTOPROVISION": "1"}
         )
         == ()
     )
     overridden = facts.model_copy(update={"comfy_binary": ok_bin(COMFY_BIN_ENV)})
-    assert comfy_on_demand_variants(overridden, offline=False, environ={}) == ()
-    assert comfy_on_demand_variants(make_facts(), offline=False, environ={}) == ()
+    assert comfy_on_demand_variants(overridden, environ={}) == ()
+    assert comfy_on_demand_variants(make_facts(), environ={}) == ()
     monkeypatch.setattr(comfy, "_tool_path", _no_uv)
-    assert comfy_on_demand_variants(facts, offline=False, environ={}) == ()
+    assert comfy_on_demand_variants(facts, environ={}) == ()
     monkeypatch.setattr(comfy, "_tool_path", _fake_tool)
     monkeypatch.setattr(comfy, "_video_models_enabled", lambda: False)
-    assert comfy_on_demand_variants(facts, offline=False, environ={}) == ()
+    assert comfy_on_demand_variants(facts, environ={}) == ()
 
 
 def _eligible(monkeypatch: pytest.MonkeyPatch, *, free_bytes: int = 10**15) -> None:
@@ -348,7 +347,7 @@ def test_on_demand_install_provisions_checks_the_gpu_and_exports(
 ) -> None:
     _eligible(monkeypatch)
     run = _FakeRun()
-    root = install_comfy_on_demand(make_facts(gpus=(NVIDIA_A40,)), offline=False, run=run)
+    root = install_comfy_on_demand(make_facts(gpus=(NVIDIA_A40,)), run=run)
     assert os.environ[COMFY_BIN_ENV] == str(root / "venv" / "bin" / "python")
     assert os.environ[COMFY_ROOT_ENV] == str(root / "ComfyUI")
     assert any(
@@ -363,21 +362,19 @@ def test_on_demand_install_wires_an_existing_install_without_downloading(
     _eligible(monkeypatch)
     root = provision_comfy("cuda", run=_FakeRun())
     untouched = _FakeRun(fail_on="")
-    assert install_comfy_on_demand(make_facts(gpus=(NVIDIA_A40,)), offline=True, run=untouched) == root
+    assert install_comfy_on_demand(make_facts(gpus=(NVIDIA_A40,)), run=untouched) == root
     assert untouched.commands == []
 
 
 @pytest.mark.parametrize(
-    ("offline", "gpus", "free_bytes", "step"),
+    ("gpus", "free_bytes", "step"),
     [
-        (True, (NVIDIA_A40,), 10**15, "the download"),
-        (False, (), 10**15, "the eligibility check"),
-        (False, (NVIDIA_A40,), 1024**3, "the disk-space check"),
+        ((), 10**15, "the eligibility check"),
+        ((NVIDIA_A40,), 1024**3, "the disk-space check"),
     ],
 )
 def test_on_demand_install_refuses_with_a_named_step(
     monkeypatch: pytest.MonkeyPatch,
-    offline: bool,
     gpus: tuple[GpuDeviceFact, ...],
     free_bytes: int,
     step: str,
@@ -386,7 +383,6 @@ def test_on_demand_install_refuses_with_a_named_step(
     with pytest.raises(ComfyInstallError) as raised:
         install_comfy_on_demand(
             make_facts(gpus=gpus),
-            offline=offline,
             run=_FakeRun(),
         )
     assert raised.value.step == step
@@ -399,7 +395,7 @@ def test_on_demand_install_fails_the_gpu_check_on_an_unusable_engine(
     _eligible(monkeypatch)
     facts = make_facts(gpus=(NVIDIA_A40,))
     with pytest.raises(ComfyInstallError) as raised:
-        install_comfy_on_demand(facts, offline=False, run=_FakeRun(fail_on="torch.cuda.is_available"))
+        install_comfy_on_demand(facts, run=_FakeRun(fail_on="torch.cuda.is_available"))
     assert raised.value.step == "the GPU check"
     assert COMFY_BIN_ENV not in os.environ
     # Startup would wire a complete install without checking it again.
@@ -410,7 +406,7 @@ def test_on_demand_install_reports_a_failed_download(monkeypatch: pytest.MonkeyP
     _eligible(monkeypatch)
     with pytest.raises(ComfyInstallError) as raised:
         install_comfy_on_demand(
-            make_facts(gpus=(NVIDIA_A40,)), offline=False, run=_FakeRun(fail_on="pip install")
+            make_facts(gpus=(NVIDIA_A40,)), run=_FakeRun(fail_on="pip install")
         )
     assert raised.value.step == "the engine download and install"
 
@@ -428,7 +424,7 @@ def test_on_demand_install_removes_only_abandoned_staging(
     stale = abandoned.stat().st_mtime - comfy._ABANDONED_STAGING_SECONDS - 60
     os.utime(abandoned, (stale, stale))
 
-    install_comfy_on_demand(make_facts(gpus=(NVIDIA_A40,)), offline=False, run=_FakeRun())
+    install_comfy_on_demand(make_facts(gpus=(NVIDIA_A40,)), run=_FakeRun())
 
     assert not abandoned.exists()
     assert live.is_dir()
@@ -476,7 +472,7 @@ def test_a_stopped_install_leaves_nothing_behind(monkeypatch: pytest.MonkeyPatch
     _eligible(monkeypatch)
     facts = make_facts(gpus=(NVIDIA_A40,))
     with pytest.raises(ComfyInstallCancelledError):
-        install_comfy_on_demand(facts, offline=False, run=_StoppedRun("pip install"))
+        install_comfy_on_demand(facts, run=_StoppedRun("pip install"))
     assert managed_comfy_install(facts) is None
     assert _staging_left() == []
     assert COMFY_BIN_ENV not in os.environ
@@ -486,7 +482,7 @@ def test_a_stop_during_the_gpu_check_removes_the_install(monkeypatch: pytest.Mon
     _eligible(monkeypatch)
     facts = make_facts(gpus=(NVIDIA_A40,))
     with pytest.raises(ComfyInstallCancelledError):
-        install_comfy_on_demand(facts, offline=False, run=_StoppedRun("torch.cuda.is_available"))
+        install_comfy_on_demand(facts, run=_StoppedRun("torch.cuda.is_available"))
     assert managed_comfy_install(facts) is None
 
 

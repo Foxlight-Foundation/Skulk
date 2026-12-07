@@ -81,11 +81,10 @@ class NativePreparationController[Package: RuntimePackage, Device: str, Prepared
         self,
         manager: PreparationManager[Package, Device, Prepared],
         *,
-        offline: bool,
         clock: Callable[[], float] = time.time,
     ) -> None:
-        """Bind the worker policy without disk, native process or network effects."""
-        self.manager, self.offline, self.clock = manager, offline, clock
+        """Bind the worker's manager without disk, native process or network effects."""
+        self.manager, self.clock = manager, clock
         self._active: dict[
             CommandId, tuple[threading.Event, asyncio.Task[Prepared]]
         ] = {}
@@ -124,12 +123,13 @@ class NativePreparationController[Package: RuntimePackage, Device: str, Prepared
 
         The deadline includes manager queue time, archive verification, install
         and device probing. The manager validates the immutable host package and
-        actual explicit device; this controller supplies no fallback or download
-        authority beyond the worker's fixed offline policy.
+        actual explicit device; this controller supplies no fallback. An explicit
+        preparation may download the pinned package when its cache is missing;
+        only the startup cached-library recovery is restricted to cached bytes.
         """
         return await self._prepare(
             request_id, wheel, device=device, expires_at=expires_at,
-            progress=progress, offline=self.offline,
+            progress=progress, offline=False,
         )
 
     async def _prepare(

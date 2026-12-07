@@ -60,8 +60,6 @@ def fixture(
     root: Path,
     monkeypatch: pytest.MonkeyPatch,
     installed: fixtures.NativeInstall,
-    *,
-    offline: bool = False,
 ) -> tuple[Worker, Receiver[Event], Receiver[NodeTelemetry]]:
     """Keep real Worker/cache verification; replace only network and native execution."""
     _, indexed = channel[IndexedEvent]()
@@ -76,13 +74,12 @@ def fixture(
         command_sender=commands,
         download_command_sender=downloads,
         telemetry_sender=telemetry,
-        offline=offline,
     )
     worker._demucs_platforms = frozenset()
     worker._ace_step_platforms = installed.wheel.required_platform_tags
     worker._ace_step_manager = manager(root / "cache", installed)
     worker._ace_step_preparation = AceStepPreparationController(
-        worker._ace_step_manager, offline=offline
+        worker._ace_step_manager
     )
 
     def select(
@@ -132,15 +129,15 @@ async def test_cold_worker_recovers_only_freshly_verified_cached_libraries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     installed: fixtures.NativeInstall, corrupt_archive: bool,
 ) -> None:
-    """A fresh worker owner restores readiness without downloading, including online mode."""
-    worker, _, observations = fixture(tmp_path, monkeypatch, installed, offline=False)
+    """A fresh worker owner restores readiness without downloading."""
+    worker, _, observations = fixture(tmp_path, monkeypatch, installed)
     try:
         await worker._prepare_ace_step_engine(request(worker, installed))
         await observations.receive()
         await worker._ace_step_preparation.close()
         worker._ace_step_manager = manager(tmp_path / "cache", installed)
         worker._ace_step_preparation = AceStepPreparationController(
-            worker._ace_step_manager, offline=False
+            worker._ace_step_manager
         )
         if corrupt_archive:
             archive = tmp_path / "cache" / installed.wheel.sha256 / "objects" / installed.wheel.filename
@@ -248,7 +245,7 @@ async def test_failed_revalidation_immediately_withdraws_old_library_observation
 
 
 @pytest.mark.parametrize(
-    "fault", ["unknown-package", "offline-empty", "foreign-payload"]
+    "fault", ["unknown-package", "foreign-payload"]
 )
 async def test_failed_preparation_preserves_worker_and_other_engines(
     tmp_path: Path,
@@ -257,9 +254,7 @@ async def test_failed_preparation_preserves_worker_and_other_engines(
     fault: str,
 ) -> None:
     """Actionable mount failure cannot publish false native capacity or install unknown bytes."""
-    worker, output, _ = fixture(
-        tmp_path, monkeypatch, installed, offline=fault == "offline-empty"
-    )
+    worker, output, _ = fixture(tmp_path, monkeypatch, installed)
     installed.foreign_payload = fault == "foreign-payload"
     try:
         await worker._prepare_ace_step_engine(

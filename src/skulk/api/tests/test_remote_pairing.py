@@ -73,7 +73,6 @@ class _Node:
         self.settings: RelayConnectivityConfig | None = RelayConnectivityConfig(
             registration_url="https://relay.example.invalid"
         )
-        self.offline = False
         self.remote_access_state: OperatorRemoteAccessState = "not_configured"
         self.link: RelayLink | None = None
         self.elsewhere: tuple[str, str | None] | None = None
@@ -85,7 +84,6 @@ class _Node:
         self.controller = RemotePairingController(
             service=self.service,
             relay_settings=lambda: self.settings,
-            offline=lambda: self.offline,
             remote_access_state=lambda: self.remote_access_state,
             relay_link=lambda: self.link,
             request_remote_access_check=self._check,
@@ -186,27 +184,18 @@ def test_a_fresh_node_is_not_set_up_and_can_register(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("settings", "offline", "reason"),
-    [
-        (RelayConnectivityConfig(enabled=False), False, "disabled"),
-        (
-            RelayConnectivityConfig(registration_url="https://r.invalid"),
-            True,
-            "offline",
-        ),
-    ],
+    ("settings", "reason"),
+    [(RelayConnectivityConfig(enabled=False), "disabled")],
 )
 def test_registration_blocked_reasons(
     tmp_path: Path,
     settings: RelayConnectivityConfig | None,
-    offline: bool,
     reason: str,
 ) -> None:
     """The status names why this node cannot register, and enabling refuses."""
 
     node = _Node(tmp_path)
     node.settings = settings
-    node.offline = offline
 
     status = node.controller.status()
     assert (status.registration_available, status.registration_blocked_reason) == (
@@ -335,7 +324,6 @@ def test_a_concurrent_enable_returns_the_in_flight_status(tmp_path: Path) -> Non
     node.controller = RemotePairingController(
         service=node.service,
         relay_settings=lambda: node.settings,
-        offline=lambda: node.offline,
         remote_access_state=lambda: node.remote_access_state,
         relay_link=lambda: node.link,
         request_remote_access_check=lambda: None,

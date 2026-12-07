@@ -137,12 +137,8 @@ def _has_local_download_state(model_card: ModelCard) -> bool:
     return any(path.is_file() for path in model_directory.rglob("*"))
 
 
-def skulk_shard_downloader(
-    max_parallel_downloads: int = 8, offline: bool = False
-) -> ShardDownloader:
-    return SingletonShardDownloader(
-        ResumableShardDownloader(max_parallel_downloads, offline=offline)
-    )
+def skulk_shard_downloader(max_parallel_downloads: int = 8) -> ShardDownloader:
+    return SingletonShardDownloader(ResumableShardDownloader(max_parallel_downloads))
 
 
 async def build_base_shard(model_id: ModelId) -> ShardMetadata:
@@ -206,9 +202,8 @@ class SingletonShardDownloader(ShardDownloader):
 
 
 class ResumableShardDownloader(ShardDownloader):
-    def __init__(self, max_parallel_downloads: int = 8, offline: bool = False):
+    def __init__(self, max_parallel_downloads: int = 8):
         self.max_parallel_downloads = max_parallel_downloads
-        self.offline = offline
         self._direct_transfer_lock = asyncio.Lock()
         self.on_progress_callbacks: list[
             Callable[[ShardMetadata, RepoDownloadProgress], Awaitable[None]]
@@ -262,7 +257,6 @@ class ResumableShardDownloader(ShardDownloader):
                     self.on_progress_wrapper,
                     max_parallel_downloads=self.max_parallel_downloads,
                     allow_patterns=allow_patterns,
-                    skip_internet=self.offline,
                     capacity_preflight=preflight,
                     replacement_identity=replacement_identity,
                 )
@@ -271,7 +265,6 @@ class ResumableShardDownloader(ShardDownloader):
                 self.on_progress_wrapper,
                 max_parallel_downloads=self.max_parallel_downloads,
                 allow_patterns=allow_patterns,
-                skip_internet=self.offline,
                 capacity_preflight=preflight,
             )
 
@@ -300,11 +293,6 @@ class ResumableShardDownloader(ShardDownloader):
             f"{bundle_root}/config.json" if bundle_root is not None else "config.json"
         )
         allow_patterns = [config_path] if config_only else None
-        if self.offline and not config_only and shard.model_card.native_music_artifact_sources():
-            from skulk.download.download_utils import model_companions_present_on_disk
-
-            if not await asyncio.to_thread(model_companions_present_on_disk, shard.model_card, True):
-                raise FileNotFoundError("Offline native music model requires every pinned base, text encoder and autoencoder file in the local cache")
 
         # Companions download before the base so required sidecar failures
         # surface before spending bandwidth on the base. ensure_shard must
@@ -315,7 +303,7 @@ class ResumableShardDownloader(ShardDownloader):
         # without them is broken), while MTP sidecars and assistants are
         # best-effort (the runtime degrades to run-without-speculation;
         # failures log loudly instead).
-        if not config_only and not self.offline:
+        if not config_only:
             for companion_shard, allow, required in companion_download_specs(
                 shard.model_card
             ):
@@ -444,7 +432,6 @@ class ResumableShardDownloader(ShardDownloader):
                 shard,
                 self.on_progress_wrapper,
                 skip_download=True,
-                skip_internet=self.offline,
             )
 
         semaphore = asyncio.Semaphore(self.max_parallel_downloads)
@@ -481,7 +468,6 @@ class ResumableShardDownloader(ShardDownloader):
             shard,
             self.on_progress_wrapper,
             skip_download=True,
-            skip_internet=self.offline,
         )
         # A base cached before its card declared companion repos
         # (mtp_sidecar_repo / assistant_model_repo) reports complete here and
@@ -489,23 +475,13 @@ class ResumableShardDownloader(ShardDownloader):
         # never fetched (phase-c spec gotcha, flagged on PR #185). Degrade
         # the reported status when a declared companion is missing on disk
         # so the download path runs and pulls it.
-        # Offline mode degrades only for LOAD-BEARING companions (split
-        # vision weights): optional companions can never be fetched there
-        # and load_mlx_items degrades to run-without-speculation, so
-        # degrading for them would turn a perfectly loadable cached base
-        # into DownloadFailed on air-gapped nodes — but a vision model
-        # without its weights is broken and must not report complete.
-        if progress.status == "complete" and self._missing_companion(
-            shard, required_only=self.offline
-        ):
+        if progress.status == "complete" and self._missing_companion(shard):
             return progress.model_copy(update={"status": "in_progress"})
         return progress
 
     @staticmethod
-    def _missing_companion(shard: ShardMetadata, required_only: bool = False) -> bool:
+    def _missing_companion(shard: ShardMetadata) -> bool:
         """True when the card declares a companion repo absent from disk."""
         from skulk.download.download_utils import model_companions_present_on_disk
 
-        return not model_companions_present_on_disk(
-            shard.model_card, required_only=required_only
-        )
+        return not model_companions_present_on_disk(shard.model_card)
