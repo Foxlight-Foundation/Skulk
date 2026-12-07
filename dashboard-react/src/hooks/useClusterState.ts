@@ -366,6 +366,11 @@ export interface RawInstanceInner {
   instanceId?: string;
   shardAssignments?: RawShardAssignments;
   /**
+   * Context window, in tokens, the placement was stamped with: the window a
+   * served engine loaded with, and the most context the API admits for it.
+   */
+  contextTokenLimit?: number | null;
+  /**
    * Fabric-maintained system placement marker ("steward" = the
    * intelligent-fabric resident). System placements are hidden from
    * ordinary instance surfaces; the steward has its own chat surface.
