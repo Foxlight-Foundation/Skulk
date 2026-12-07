@@ -2456,6 +2456,9 @@ separately installed `skulk.extensions` plugin (they live outside the locked
 resolution, like the source-built GPU llama.cpp wheel the wrapper already
 preserves); setting `SKULK_PRESERVE_VENV_EXTRAS=1` in the node's environment
 switches that sync to `uv sync --inexact` so such plugins survive restarts.
+On a GPU Linux node the wrapper also checks that the llama.cpp Python binding
+still offloads to the GPU and rebuilds it from source once if it does not. It
+skips that check on macOS, where the CUDA or Vulkan rebuild cannot succeed.
 
 ## The inference engine
 

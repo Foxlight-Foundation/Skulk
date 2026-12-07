@@ -10,6 +10,74 @@ import pytest
 _REPO_ROOT = Path(__file__).parents[3]
 
 
+def _llama_wheel_self_heal(tmp_path: Path, system: str) -> tuple[str, list[str]]:
+    """Run the startup script's llama.cpp wheel step on a stand-in host.
+
+    The step is cut out of the real script and run by bash with ``uname``,
+    ``uv`` and ``log`` replaced, so no package is installed. ``uv`` records
+    each call and fails, which is a node whose wheel is missing.
+
+    Args:
+        tmp_path: Working directory for the run.
+        system: What ``uname -s`` answers, for example ``Darwin``.
+
+    Returns:
+        The step's log lines and the ``uv`` calls it made.
+    """
+    script = (_REPO_ROOT / "deployment/install/skulk-startup.sh").read_text()
+    start = script.index("    # GPU llama.cpp wheel self-heal (#568).")
+    end = script.index("    # Explicitly headless nodes intentionally serve", start)
+    calls = tmp_path / "uv-calls"
+    calls.touch()
+    (tmp_path / "uv.lock").write_text('name = "llama-cpp-python"\nversion = "0.3.30"\n')
+    harness = "\n".join(
+        [
+            "set -u",
+            'log() { echo "LOG: $*"; }',
+            f'uname() {{ echo "{system}"; }}',
+            f'uv() {{ echo "$*" >> "{calls}"; return 1; }}',
+            "PREP_LOG=/dev/null",
+            'SYNC_FLAGS="--inexact"',
+            'DECLARED_BACKENDS=""',
+            script[start:end],
+        ]
+    )
+    result = subprocess.run(
+        ["bash", "-c", harness],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    return result.stdout, calls.read_text().splitlines()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the supervised startup script is POSIX only")
+def test_supervised_startup_skips_the_llama_wheel_rebuild_on_macos(tmp_path: Path) -> None:
+    """A Mac that keeps venv extras must not try a CUDA or Vulkan rebuild."""
+
+    log, uv_calls = _llama_wheel_self_heal(tmp_path, "Darwin")
+
+    assert "macOS: skipping the GPU llama.cpp wheel check" in log
+    assert uv_calls == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the supervised startup script is POSIX only")
+def test_supervised_startup_still_rebuilds_a_missing_llama_wheel_on_linux(
+    tmp_path: Path,
+) -> None:
+    """Linux keeps the self-heal: a missing wheel is rebuilt at the locked version."""
+
+    log, uv_calls = _llama_wheel_self_heal(tmp_path, "Linux")
+
+    assert "rebuilding llama-cpp-python==0.3.30 from source" in log
+    assert any(
+        call.startswith("pip install --force-reinstall") and "llama-cpp-python==0.3.30" in call
+        for call in uv_calls
+    )
+
+
 @pytest.mark.parametrize(
     "relative_path",
     [

@@ -7,6 +7,11 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- A Mac run as a service no longer tries to rebuild the llama.cpp Python
+  binding at every start. The rebuild compiles with CUDA or Vulkan, so it
+  failed on a Mac each time, and a stalled download inside it could hold the
+  node's startup for many minutes. Linux nodes keep the check.
+
 - The dashboard chat follows each model's own reasoning controls. A model
   that accepts only part of the effort scale (Qwen 4: low, high and max)
   gets an effort picker beside the Thinking button, and the chosen level is
