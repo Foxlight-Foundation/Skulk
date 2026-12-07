@@ -8,7 +8,7 @@ This project records release notes here and mirrors public-facing notes in
 ## [Unreleased]
 
 - The dashboard chat follows each model's own reasoning controls. A model
-  that accepts only part of the effort scale (Qwen 4: low, high, extra high)
+  that accepts only part of the effort scale (Qwen 4: low, high and max)
   gets an effort picker beside the Thinking button, and the chosen level is
   sent with each message. For a model trained to see its earlier reasoning
   (Qwen 4), the chat now sends that reasoning back on later turns; before, it

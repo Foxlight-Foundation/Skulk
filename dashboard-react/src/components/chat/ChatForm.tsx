@@ -341,7 +341,10 @@ const ThinkingBtn = styled.button<{ $active: boolean }>`
 
 const EffortGroup = styled.span`
   display: inline-flex;
+  flex-shrink: 0;
   gap: 4px;
+  /* Keep each level on one line when the form column is narrow. */
+  white-space: nowrap;
 `;
 
 /** Display name for one reasoning effort; an unknown level shows as sent. */
@@ -351,7 +354,7 @@ function reasoningEffortLabel(level: string, t: SkulkTranslate): string {
     case 'low': return t('chat.form.reasoningEffort.low', 'Low');
     case 'medium': return t('chat.form.reasoningEffort.medium', 'Medium');
     case 'high': return t('chat.form.reasoningEffort.high', 'High');
-    case 'xhigh': return t('chat.form.reasoningEffort.xhigh', 'Extra high');
+    case 'xhigh': return t('chat.form.reasoningEffort.xhigh', 'Max');
     default: return level;
   }
 }

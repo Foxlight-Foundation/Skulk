@@ -124,7 +124,7 @@
   "chat.form.reasoningEffort.low": "Low",
   "chat.form.reasoningEffort.medium": "Medium",
   "chat.form.reasoningEffort.minimal": "Minimal",
-  "chat.form.reasoningEffort.xhigh": "Extra high",
+  "chat.form.reasoningEffort.xhigh": "Max",
   "chat.form.referenceAudioFile": "Reference audio file",
   "chat.form.referenceLabel": "Reference",
   "chat.form.referenceTranscript": "Reference transcript",

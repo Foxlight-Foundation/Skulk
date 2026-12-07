@@ -587,7 +587,7 @@ describe('ChatForm speech controls', () => {
 
     const group = container?.querySelector('[role="radiogroup"][aria-label="Reasoning effort"]');
     const radios = [...(group?.querySelectorAll<HTMLButtonElement>('[role="radio"]') ?? [])];
-    expect(radios.map((radio) => radio.textContent?.trim())).toEqual(['Low', 'High', 'Extra high']);
+    expect(radios.map((radio) => radio.textContent?.trim())).toEqual(['Low', 'High', 'Max']);
     expect(radios.map((radio) => radio.getAttribute('aria-checked'))).toEqual(['false', 'true', 'false']);
     expect(radios.every((radio) => radio.type === 'button')).toBe(true);
 
