@@ -12,9 +12,16 @@ export type ApiMessagePayload = Record<string, unknown>;
  * Image attachments are emitted as `image_url` content parts before the text
  * part. The data URLs are retained verbatim so the API receives the exact
  * bytes selected by the user.
+ *
+ * With `options.preserveReasoning`, an assistant message carries its saved
+ * reasoning as `reasoning_content`. Send it only for a model whose capability
+ * profile reports `preserve_reasoning_history`: such a model is trained to see
+ * its earlier reasoning, while for every other model it would only spend
+ * context.
  */
 export function buildApiMessages(
   messages: ChatMessage[], documents: { text: boolean; pdf: boolean } = { text: false, pdf: false },
+  options: { preserveReasoning?: boolean } = {},
 ): ApiMessagePayload[] {
   let documentCount = 0;
   return messages.flatMap((message): ApiMessagePayload[] => {
@@ -36,6 +43,9 @@ export function buildApiMessages(
         parts.push({ type: 'text', text: message.content });
       }
       return [{ role: message.role, content: parts }];
+    }
+    if (options.preserveReasoning && message.role === 'assistant' && message.thinkingContent) {
+      return [{ role: message.role, content: message.content, reasoning_content: message.thinkingContent }];
     }
     return [{ role: message.role, content: message.content }];
   });

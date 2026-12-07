@@ -55,6 +55,7 @@ import {
 } from '../../audio/speechSynthesisRequest';
 import { speechModelOption } from '../../audio/speechModelOption';
 import { buildApiMessages, type ApiMessagePayload } from './chatApiPayload';
+import { effectiveReasoningEffort } from './chatReasoning';
 import { safeExternalHttpUrl } from '../../utils/safeUrl';
 
 /* ── Types ────────────────────────────────────────────── */
@@ -570,6 +571,7 @@ export function ChatView({
   const [streamingThinking, setStreamingThinking] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [thinkingEnabled, setThinkingEnabled] = useState(false);
+  const [chosenReasoningEffort, setChosenReasoningEffort] = useState<string | null>(null);
   const [ttftMs, setTtftMs] = useState<number | null>(null);
   const [tps, setTps] = useState<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -674,6 +676,29 @@ export function ChatView({
       setThinkingEnabled(false);
     }
   }, [supportsThinking, thinkingEnabled]);
+
+  // Model truth from the capability profile: the efforts this model accepts
+  // while thinking, and whether it expects its earlier reasoning sent back.
+  const selectedCapabilities = selectedModelId
+    ? modelCatalogById[selectedModelId]?.resolved_capabilities
+    : undefined;
+  const reasoningEffortLevels = useMemo(
+    () => selectedCapabilities?.reasoning_effort_levels ?? [],
+    [selectedCapabilities],
+  );
+  const reasoningEffort = effectiveReasoningEffort(
+    reasoningEffortLevels, chosenReasoningEffort, selectedCapabilities?.default_reasoning_effort,
+  );
+  // A model with no off switch thinks on every request.
+  const thinkingActive = supportsThinking
+    ? thinkingEnabled
+    : (selectedCapabilities?.supports_thinking ?? false);
+  const preservesReasoning = selectedCapabilities?.preserve_reasoning_history ?? false;
+
+  // A level picked for one model says nothing about the next one.
+  useEffect(() => {
+    setChosenReasoningEffort(null);
+  }, [selectedModelId]);
 
   const readyRunnableInstances = useMemo(
     () => readyInstances.filter((i) => i.status === 'ready' || i.status === 'running'),
@@ -1296,7 +1321,7 @@ export function ChatView({
       const apiMessages: ApiMessagePayload[] = buildApiMessages(await hydrateChatDocuments(allMessages), {
         text: modelCatalogById[selectedModelId]?.inference_capability?.features?.includes('text_file_input') ?? false,
         pdf: modelCatalogById[selectedModelId]?.inference_capability?.features?.includes('pdf_input') ?? false,
-      });
+      }, { preserveReasoning: preservesReasoning });
       const requestTools = selectedBuiltinTools.length > 0
         ? builtinToolDefinitions(selectedBuiltinTools)
         : undefined;
@@ -1323,6 +1348,10 @@ export function ChatView({
           model: selectedModelId, messages: apiMessages, stream: true,
           ...(requestTools ? { tools: requestTools } : {}),
           ...(supportsThinking ? { enable_thinking: thinkingEnabled } : {}),
+          // Only a model with its own effort scale gets an explicit level, and
+          // only while it thinks: a level sent with thinking off is refused by
+          // such a model's template.
+          ...(thinkingActive && reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
         });
         if ((selectedModelId.startsWith('capability/') || selectedModelId.startsWith('native/')) && new TextEncoder().encode(requestBody).byteLength > MAX_CHAT_REQUEST_BYTES) {
           throw new Error('The conversation exceeds the 16 MiB chat transport limit. Remove older attachments or start a new conversation.');
@@ -1544,6 +1573,9 @@ export function ChatView({
         fullThinking = mergeThinkingContent(fullThinking, iterationThinking);
 
         if (publicAssistant) apiMessages.push(publicAssistant);
+        // A model that keeps its reasoning must see what it thought before it
+        // called the tools, on the first assistant message of this round.
+        let roundReasoning = preservesReasoning ? iterationThinking : '';
         for (const toolCall of iterationToolCalls) {
           const toolName = toolCall.function?.name ?? 'unknown';
           const toolCallId = toolCall.id || uuidv4();
@@ -1561,6 +1593,7 @@ export function ChatView({
           if (!publicAssistant) apiMessages.push({
             role: 'assistant',
             content: '',
+            ...(roundReasoning ? { reasoning_content: roundReasoning } : {}),
             tool_calls: [{
               id: toolCallId,
               type: toolCall.type ?? 'function',
@@ -1570,6 +1603,7 @@ export function ChatView({
               },
             }],
           });
+          roundReasoning = '';
           const toolResult: ApiMessagePayload = {
             role: 'tool',
             tool_call_id: toolCallId,
@@ -1722,6 +1756,9 @@ export function ChatView({
     stopSpeechPlayback,
     supportsThinking,
     thinkingEnabled,
+    thinkingActive,
+    reasoningEffort,
+    preservesReasoning,
     t,
     voiceCatalogReady,
     voiceOptions,
@@ -1867,6 +1904,9 @@ export function ChatView({
           showThinkingToggle={canSendMessages && !selectedImageProfile && supportsThinking}
           thinkingEnabled={thinkingEnabled}
           onToggleThinking={() => setThinkingEnabled((v) => !v)}
+          reasoningEffortLevels={canSendMessages && !selectedImageProfile && thinkingActive ? reasoningEffortLevels : []}
+          reasoningEffort={reasoningEffort}
+          onSelectReasoningEffort={setChosenReasoningEffort}
           supportsImageAttachments={canSendMessages && (selectedImageProfile ? selectedImageProfile.maxReferenceImages > 0 : supportsImageAttachments)}
           supportsTextAttachments={canSendMessages && (modelCatalogById[selectedModelId ?? '']?.inference_capability?.features?.includes('text_file_input') ?? false)}
           supportsPdfAttachments={canSendMessages && (modelCatalogById[selectedModelId ?? '']?.inference_capability?.features?.includes('pdf_input') ?? false)}

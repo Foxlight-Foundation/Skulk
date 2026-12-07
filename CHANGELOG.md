@@ -7,6 +7,14 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- The dashboard chat follows each model's own reasoning controls. A model
+  that accepts only part of the effort scale (Qwen 4: low, high, extra high)
+  gets an effort picker beside the Thinking button, and the chosen level is
+  sent with each message. For a model trained to see its earlier reasoning
+  (Qwen 4), the chat now sends that reasoning back on later turns; before, it
+  was dropped. Other models keep the plain on and off toggle and are sent no
+  earlier reasoning.
+
 - Qwen 4 needs about a third less memory on the `llama_server` engine. A third
   of its file is one lookup table that llama.cpp can read from disk as it is
   needed, and llama.cpp's default keeps it in memory on GPU backends. A card

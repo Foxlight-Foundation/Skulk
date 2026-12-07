@@ -49,6 +49,13 @@ export interface ResolvedModelCapabilities {
   supports_thinking_budget: boolean;
   default_reasoning_effort: string;
   disabled_reasoning_effort: string;
+  /**
+   * Reasoning efforts the model accepts while thinking, lowest first. Empty or
+   * absent means the model has no effort scale of its own.
+   */
+  reasoning_effort_levels?: string[];
+  /** Whether the model expects earlier turns' reasoning in the conversation it is sent. */
+  preserve_reasoning_history?: boolean;
   thinking_format: string;
   supports_image_input: boolean;
   supports_audio_input: boolean;

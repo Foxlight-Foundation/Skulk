@@ -6,7 +6,7 @@ import { FiMic, FiPaperclip, FiSend, FiSquare, FiVolume2, FiVolumeX, FiX } from 
 import type { ChatSpeechModelOption, ChatUploadedFile, ChatVoiceOption } from '../../types/chat';
 import { ChatAttachments } from './ChatAttachments';
 import { Button } from '../common/Button';
-import { useSkulkTranslation } from '../../i18n/tolgee';
+import { useSkulkTranslation, type SkulkTranslate } from '../../i18n/tolgee';
 import {
   finalizeRealtimeCaptureStartup,
   RealtimeConversationSocket,
@@ -49,6 +49,15 @@ export interface ChatFormProps {
   showThinkingToggle?: boolean;
   thinkingEnabled?: boolean;
   onToggleThinking?: () => void;
+  /**
+   * Reasoning efforts the selected model accepts while it thinks, lowest
+   * first. Two or more show a picker; pass an empty list to hide it.
+   */
+  reasoningEffortLevels?: string[];
+  /** The effort the next message asks for. */
+  reasoningEffort?: string | null;
+  /** Called with the level the user picked. */
+  onSelectReasoningEffort?: (level: string) => void;
   /** Whether the selected model accepts image attachments. */
   supportsImageAttachments?: boolean;
   /** Whether the selected serving path accepts inline UTF-8 text documents. */
@@ -330,6 +339,23 @@ const ThinkingBtn = styled.button<{ $active: boolean }>`
       : css`border-color: ${({ theme }) => theme.colors.border}; color: ${({ theme }) => theme.colors.subtleText}; &:hover { border-color: ${({ theme }) => theme.colors.accentText}; color: ${({ theme }) => theme.colors.accentText}; }`}
 `;
 
+const EffortGroup = styled.span`
+  display: inline-flex;
+  gap: 4px;
+`;
+
+/** Display name for one reasoning effort; an unknown level shows as sent. */
+function reasoningEffortLabel(level: string, t: SkulkTranslate): string {
+  switch (level) {
+    case 'minimal': return t('chat.form.reasoningEffort.minimal', 'Minimal');
+    case 'low': return t('chat.form.reasoningEffort.low', 'Low');
+    case 'medium': return t('chat.form.reasoningEffort.medium', 'Medium');
+    case 'high': return t('chat.form.reasoningEffort.high', 'High');
+    case 'xhigh': return t('chat.form.reasoningEffort.xhigh', 'Extra high');
+    default: return level;
+  }
+}
+
 const Stat = styled.span`
   color: ${({ theme }) => theme.colors.subtleText};
   font-variant-numeric: tabular-nums;
@@ -437,6 +463,9 @@ export function ChatForm({
   showThinkingToggle = false,
   thinkingEnabled = false,
   onToggleThinking,
+  reasoningEffortLevels = [],
+  reasoningEffort = null,
+  onSelectReasoningEffort,
   supportsImageAttachments = false,
   supportsTextAttachments = false,
   supportsPdfAttachments = false,
@@ -1183,7 +1212,9 @@ export function ChatForm({
     return `${minutes}:${remaining}`;
   };
 
-  const showHeader = modelLabel || modelSelector || showThinkingToggle || ttftMs != null || tps != null || contextLength > 0;
+  // One accepted level leaves nothing to choose.
+  const showReasoningEffort = reasoningEffortLevels.length > 1;
+  const showHeader = modelLabel || modelSelector || showThinkingToggle || showReasoningEffort || ttftMs != null || tps != null || contextLength > 0;
 
   return (
     <Form
@@ -1216,6 +1247,22 @@ export function ChatForm({
             <ThinkingBtn type="button" $active={thinkingEnabled} onClick={onToggleThinking}>
               {t('chat.form.thinking', 'Thinking')}
             </ThinkingBtn>
+          )}
+          {showReasoningEffort && (
+            <EffortGroup role="radiogroup" aria-label={t('chat.form.reasoningEffort.label', 'Reasoning effort')}>
+              {reasoningEffortLevels.map((level) => (
+                <ThinkingBtn
+                  key={level}
+                  type="button"
+                  role="radio"
+                  aria-checked={level === reasoningEffort}
+                  $active={level === reasoningEffort}
+                  onClick={() => onSelectReasoningEffort?.(level)}
+                >
+                  {reasoningEffortLabel(level, t)}
+                </ThinkingBtn>
+              ))}
+            </EffortGroup>
           )}
           <Spacer />
           {ttftMs != null && (

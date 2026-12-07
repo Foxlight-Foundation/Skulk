@@ -571,4 +571,41 @@ describe('ChatForm speech controls', () => {
     expect(onToggleThinking).toHaveBeenCalledTimes(1);
     expect(onSend).not.toHaveBeenCalled();
   });
+
+  it('shows a reasoning effort picker only when the model accepts more than one level', async () => {
+    const onSend = vi.fn();
+    const onSelectReasoningEffort = vi.fn();
+
+    await renderChatForm({
+      onSend,
+      showThinkingToggle: true,
+      thinkingEnabled: true,
+      reasoningEffortLevels: ['low', 'high', 'xhigh'],
+      reasoningEffort: 'high',
+      onSelectReasoningEffort,
+    });
+
+    const group = container?.querySelector('[role="radiogroup"][aria-label="Reasoning effort"]');
+    const radios = [...(group?.querySelectorAll<HTMLButtonElement>('[role="radio"]') ?? [])];
+    expect(radios.map((radio) => radio.textContent?.trim())).toEqual(['Low', 'High', 'Extra high']);
+    expect(radios.map((radio) => radio.getAttribute('aria-checked'))).toEqual(['false', 'true', 'false']);
+    expect(radios.every((radio) => radio.type === 'button')).toBe(true);
+
+    await act(async () => {
+      await userEvent.click(radios[2]);
+    });
+    expect(onSelectReasoningEffort).toHaveBeenCalledExactlyOnceWith('xhigh');
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it.each([[[]], [['high']]])('hides the reasoning effort picker for levels %j', async (levels) => {
+    await renderChatForm({
+      onSend: vi.fn(),
+      showThinkingToggle: true,
+      thinkingEnabled: true,
+      reasoningEffortLevels: levels,
+      reasoningEffort: levels[0] ?? null,
+    });
+    expect(container?.querySelector('[role="radiogroup"]')).toBeNull();
+  });
 });
