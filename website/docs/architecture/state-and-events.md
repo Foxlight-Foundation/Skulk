@@ -311,8 +311,10 @@ produces a new master, each node replaces its event router, worker and API with
 fresh ones bound to the new session; the new master starts a fresh event log at
 index 0. (The election itself is described in [Cluster](./cluster.md).)
 
-Starting the new session empty would be a serving outage: every worker would see
-no instances and stop its healthy runners. So the promoted node seeds the new
+Starting the new session empty would lose every placement: the replacement
+workers would see no instances and bring no models back up. (Their runners are
+restarted either way, because a change of master replaces every worker; see
+[Workers and runners](./workers-and-runners.md).) So the promoted node seeds the new
 session from its own last replicated view, which it already held as a follower
 (the worker's `State`, or the API's on a node with no worker).
 `seed_state_for_new_session()` in `shared/session_carryover.py` decides what

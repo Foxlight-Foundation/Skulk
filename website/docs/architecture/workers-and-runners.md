@@ -352,8 +352,11 @@ its shutdown complete, then cancels the supervisor. The supervisor's teardown is
 shielded from cancellation: it closes the queues, sends a cancel-all, joins the
 process for a grace period (5 seconds; 45 for add-on engines; 50 for native
 image engines, whose own cleanup takes longer), then sends SIGTERM, waits again,
-and finally SIGKILL. It reaps the process before returning, so memory is
-actually free before anything else is admitted against it. Staged model files
+and finally SIGKILL followed by one more five-second wait. That reaps the
+process in practice, so memory is free before anything else is admitted
+against it. A process stuck in the kernel (uninterruptible sleep, typically
+in a GPU driver) can outlast even SIGKILL; the supervisor then logs an error
+and leaves it unclosed rather than raise out of the teardown. Staged model files
 are evicted only when the instance itself is gone.
 
 Engine servers a runner starts are tied to its lifetime so a dead runner never
@@ -600,9 +603,10 @@ Related parts:
 - **A deterministic failure is never relaunched.** Wedges, refused models,
   incomplete files and missing engines fail the instance once, because every
   relaunch would fail again and a wedge relaunch leaks GPU memory.
-- **Memory is reclaimed before it is counted again.** Teardown reaps the runner
-  process before returning, even under cancellation, so a replacement worker
-  admits against memory that is actually free.
+- **Memory is reclaimed before it is counted again.** Teardown waits for the
+  runner process to exit, even under cancellation, escalating to SIGKILL, so a
+  replacement worker admits against memory that is actually free. Only a
+  process stuck in the kernel can outlast that, and it is logged.
 - **No engine server outlives its runner.** Death signals, watchdogs, Job
   Objects, process-group teardown and startup sweeps each cover a different way
   a server could be left behind.
