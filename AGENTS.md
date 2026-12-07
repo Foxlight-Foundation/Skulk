@@ -220,12 +220,16 @@ Rust code in `rust/` provides:
   covers it.
 - `system_custodian`: System-level operations
 
-Windows (`win32`) serves GGUF models through managed `llama-server` builds
-(`WINDOWS_LLAMA_SERVER_ARTIFACTS` in `provisioning/manifest.py`, DXGI + NVML
-GPU observation in `utils/info_gatherer/windows_gpu.py`, and kill-on-close Job
-Object + `SYNCHRONIZE` parent supervision in `worker/runner/_windows_job.py`),
-defaulting to `full` participation while honoring `--no-worker` and
-`SKULK_NODE_PARTICIPATION=management`. Ctrl-Break requests the same orderly
+Windows (`win32`) serves GGUF text/vision/embedding models through managed
+`llama-server` builds (`WINDOWS_LLAMA_SERVER_ARTIFACTS` in
+`provisioning/manifest.py`), music models through pinned `audio.cpp` `win_amd64`
+wheels (`cpu`, `vulkan`, and `cuda` in `provisioning/audio_cpp.py`), and native
+image models through pinned `stable-diffusion.cpp` `win_amd64` wheels (`vulkan`
+and `cuda` in `provisioning/stable_diffusion_cpp.py`), backed by DXGI + NVML GPU
+observation in `utils/info_gatherer/windows_gpu.py` and kill-on-close Job Object
++ `SYNCHRONIZE` parent supervision in `worker/runner/_windows_job.py` /
+`worker/runner/server_job.py`, defaulting to `full` participation while honoring
+`--no-worker` and `SKULK_NODE_PARTICIPATION=management`. Ctrl-Break requests the same orderly
 shutdown as SIGTERM, and outbound libp2p dials use a fresh local port
 (`DIAL_FROM_FRESH_PORT` in `rust/networking/src/discovery.rs`) because Windows
 refuses the listening-port rebind. No module may import a POSIX-only standard-library module
@@ -335,12 +339,15 @@ ends what the program left running and exits with its exit code.
 `has_borrowed_identity()` in `utils/runtime_files.py` is the one test for a
 set-user-ID process; it is always false on Windows.
 The fixed environment an owned child starts with (`isolated_environment()`)
-names the account's home on Windows: `USERPROFILE`, set to the profile folder
-Windows itself records for the account (`profile_directory()` in
-`utils/_windows_account.py`), never copied from this process's environment. A
-POSIX program finds its home in the account database whatever its environment
-holds; a Windows program finds it only through that variable, and Skulk's own
-modules ask for it when they are imported.
+names the account's home and the interpreter's compiled architecture on Windows:
+`USERPROFILE`, set to the profile folder Windows itself records for the account
+(`profile_directory()` in `utils/_windows_account.py`), and
+`PROCESSOR_ARCHITECTURE`, derived from `sysconfig.get_platform()` (`AMD64` or
+`ARM64`), neither ever copied from this process's environment. A POSIX program
+finds its home in the account database and its machine in `uname` whatever its
+environment holds; on Windows an ordinary account's process finds its home only
+through `USERPROFILE` and `platform.machine()` / PEP 508 `default_environment()`
+only through `PROCESSOR_ARCHITECTURE`.
 `utils/tests/test_owned_process.py` names the one module that still replaces
 its own process itself, `service_bootstrap.py`, which does so on POSIX only.
 The owner launcher (`extensions/runtime_service.py`) starts a plugin's owner
@@ -365,10 +372,10 @@ Where the owner finds its end of the pipe is the one platform difference, and
 `--lifetime-fd <number>` on POSIX, unchanged, and `--lifetime-stdin` on
 Windows, where the pipe is the owner's standard input. The Windows argument is
 explicit so that an owner started by hand never takes a closed standard input
-for the end of a launcher. No issued owner runtime accepts it: an owner has to
-be built for it (a new qualified owner release, with the native kernel port),
-and until then a real owner on Windows exits at once and the lifetime reads
-`owner_exited`. Never send it on POSIX. The tests use a stand-in owner
+for the end of a launcher. Qualified owner runtimes (`skulk-capability-nodes >= 0.18.2`,
+current `0.18.3`) accept `--lifetime-stdin` and run over Windows named pipes
+alongside the `win_amd64` native capability kernel (`0.7.2`); an older owner not
+built for it exits at once and the lifetime reads `owner_exited`. Never send it on POSIX. The tests use a stand-in owner
 (`OWNER_SOURCE` in `extensions/tests/test_runtime_service.py`, one source for
 every platform). On Windows an owner takes the supervisor lock the way
 `RuntimeLock` does there: an exclusive `LockFileEx` on one byte at offset
@@ -422,12 +429,12 @@ environment, which is how the plugin manager runs and how a service copy is
 asked what it is. The first real copy on Windows named itself `windows-` and
 every setup failed on it. The name describes the machine
 and admits nothing: what a release may be installed on is decided by the
-release, and `_ReleaseFields.platforms`, the release and catalog schemas, the
-claim profiles and the published native targets name macOS and Linux only. Do
-not widen any of them to make a Windows install pass; that is a coordinated
-change with the owner runtime and the native kernel, and until it is made
-every install on Windows is refused by the release's own platform list
-(`test_no_published_release_installs_on_a_windows_host`). Only x86_64 has
+release. `_ReleaseFields.platforms`, the release and catalog schemas, and the
+`0.7.2` native cohort admit `windows-x86_64` (`"win32"`), while POSIX-only
+releases remain refused on Windows
+(`test_no_published_release_installs_on_a_windows_host`) and `windows-x86_64`
+releases install only on `windows-x86_64`
+(`test_windows_release_installs_only_on_matching_windows_host`). Only x86_64 has
 been run; `windows-aarch64` is a name and nothing is claimed for it.
 On Windows the tests therefore use no stand-in host: a copy of the whole
 installed environment is measured, sealed, asked for itself what it is,

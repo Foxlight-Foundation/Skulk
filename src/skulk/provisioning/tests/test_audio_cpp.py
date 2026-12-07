@@ -4,6 +4,7 @@
 import hashlib
 import json
 import os
+import sys
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
@@ -224,6 +225,24 @@ def test_strix_vulkan_wheel_uses_exact_listening_tested_artifact() -> None:
     assert wheel.sha256 == "a077d3627b96430a8359c707e608296955501bc8042c7b1efe49f3e407fa1071"
 
 
+@pytest.mark.parametrize("machine", ["x86_64", "amd64", "AMD64"])
+def test_windows_audio_cpp_wheels_select_attested_win_amd64_artifacts(
+    machine: str,
+) -> None:
+    """Windows x86_64 aliases select the attested CPU, Vulkan, and CUDA packages."""
+    cpu = audio_cpp.audio_cpp_wheel_for_host(system="win32", machine=machine)
+    assert cpu.filename == "skulk_audio_cpp_cpu-0.8.2.post3-py3-none-win_amd64.whl"
+    assert cpu.sha256 == "537f33cee3afe6f10817ef4ecbefb4185699cc73e5587890a723547bed49a036"
+
+    vulkan = audio_cpp.audio_cpp_vulkan_wheel_for_host(system="win32", machine=machine)
+    assert vulkan.filename == "skulk_audio_cpp_vulkan-0.8.2.post5-py3-none-win_amd64.whl"
+    assert vulkan.sha256 == "b27f3625030e9eec1310c712f0002f0fffa8e03a0c476117af7b8621e40a1341"
+
+    cuda = audio_cpp.audio_cpp_cuda_wheel_for_host(system="win32", machine=machine)
+    assert cuda.filename == "skulk_audio_cpp_cuda-0.8.2.post2-py3-none-win_amd64.whl"
+    assert cuda.sha256 == "a990ce7d1307cd3924d6ea07df16734f6886c342b4e7c6cdefd68c2a4d4ac2bd"
+
+
 def test_audio_cpp_wheel_filename_rejects_unbuilt_variant_versions() -> None:
     """Version validation cannot accept a plausible wheel from another lane."""
     with pytest.raises(ValueError, match="filename"):
@@ -317,28 +336,50 @@ def test_standalone_override_requires_pinned_model_specs(
         audio_cpp.prepare_audio_cpp(allow_download=False, environ=env)
 
 
+def _write_probe_stub(directory: Path, *, compute: str, device: str) -> Path:
+    """Create a cross-platform probe executable stub for standalone override tests."""
+    directory.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        binary = directory / "audiocpp_server.cmd"
+        binary.write_text(
+            "@echo off\n"
+            'if "%~1"=="--version" (\n'
+            f"  echo git: {audio_cpp.AUDIO_CPP_SOURCE_REVISION}\n"
+            f"  echo backends: {compute}\n"
+            ") else (\n"
+            '  if "%~1"=="--list-devices" (\n'
+            f"    echo {device}\n"
+            "  )\n"
+            ")\n"
+        )
+    else:
+        binary = directory / "audiocpp_server"
+        binary.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "--version" ]; then\n'
+            f"  echo 'git: {audio_cpp.AUDIO_CPP_SOURCE_REVISION}'\n"
+            f"  echo 'backends: {compute}'\n"
+            'elif [ "$1" = "--list-devices" ]; then\n'
+            f"  echo '{device}'\n"
+            "fi\n"
+        )
+        binary.chmod(0o755)
+    return binary
+
+
 @pytest.mark.parametrize("compute", ["vulkan", "cpu"])
 def test_primary_override_preserves_qualified_vulkan_route(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compute: str,
 ) -> None:
     """A standalone primary Vulkan build remains usable after adding the GPU wheel."""
-    binary = tmp_path / "operator" / "bin" / "audiocpp_server"
-    binary.parent.mkdir(parents=True)
-    specs = binary.parent.parent / "model_specs"
-    specs.mkdir()
+    specs = tmp_path / "operator" / "model_specs"
+    specs.mkdir(parents=True)
     for source in _SPECS_SOURCE.glob("*.json"):
         (specs / source.name).write_bytes(source.read_bytes())
     device = "VK:0 Radeon" if compute == "vulkan" else "CPU:0 Host"
-    binary.write_text(
-        "#!/bin/sh\n"
-        'if [ "$1" = "--version" ]; then\n'
-        f"  echo 'git: {audio_cpp.AUDIO_CPP_SOURCE_REVISION}'\n"
-        f"  echo 'backends: {compute}'\n"
-        'elif [ "$1" = "--list-devices" ]; then\n'
-        f"  echo '{device}'\n"
-        "fi\n"
+    binary = _write_probe_stub(
+        tmp_path / "operator" / "bin", compute=compute, device=device
     )
-    binary.chmod(0o755)
 
     def managed_fallback(**_kwargs: object) -> Path:
         raise RuntimeError("managed Vulkan fallback invoked")
@@ -372,22 +413,13 @@ def test_standalone_vulkan_override_outweighs_cached_vulkan_wheel(
     assert cached.is_file()
     monkeypatch.delenv("SKULK_AUDIO_CPP_VULKAN_BIN", raising=False)
 
-    binary = tmp_path / "operator" / "bin" / "audiocpp_server"
-    binary.parent.mkdir(parents=True)
-    specs = binary.parent.parent / "model_specs"
-    specs.mkdir()
+    specs = tmp_path / "operator" / "model_specs"
+    specs.mkdir(parents=True)
     for pinned in _SPECS_SOURCE.glob("*.json"):
         (specs / pinned.name).write_bytes(pinned.read_bytes())
-    binary.write_text(
-        "#!/bin/sh\n"
-        'if [ "$1" = "--version" ]; then\n'
-        f"  echo 'git: {audio_cpp.AUDIO_CPP_SOURCE_REVISION}'\n"
-        "  echo 'backends: vulkan'\n"
-        'elif [ "$1" = "--list-devices" ]; then\n'
-        "  echo 'VK:0 Radeon'\n"
-        "fi\n"
+    binary = _write_probe_stub(
+        tmp_path / "operator" / "bin", compute="vulkan", device="VK:0 Radeon"
     )
-    binary.chmod(0o755)
     environment = {"SKULK_AUDIO_CPP_BIN": str(binary)}
 
     assert audio_cpp.rehydrate_cached_audio_cpp(environ=environment) is None

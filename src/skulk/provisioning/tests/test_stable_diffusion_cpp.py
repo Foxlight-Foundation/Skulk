@@ -131,9 +131,16 @@ def test_managed_build_binds_runtime_and_isolates_inherited_libraries(
     monkeypatch.setattr(image_engine.platform, "system", lambda: "Linux")
 
     def record_manifest() -> str:
-        members = {str(path.relative_to(tmp_path)): image_engine.file_sha256(path) for path in (binary, library)}
-        digest = hashlib.sha256(json.dumps(members, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        (root / "build.json").write_text(json.dumps({"payload_sha256": digest, "members": members}))
+        members = {
+            path.relative_to(tmp_path).as_posix(): image_engine.file_sha256(path)
+            for path in (binary, library)
+        }
+        digest = hashlib.sha256(
+            json.dumps(members, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        (root / "build.json").write_text(
+            json.dumps({"payload_sha256": digest, "members": members})
+        )
         return digest
 
     def run_probe(*_args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -346,6 +353,9 @@ def test_unpublished_package_is_not_installable(
         ),
         ("Linux", "x86_64", "vulkan", "amd:pci-1002-1586", "intel", True),
         ("Linux", "x86_64", "rocm", "amd:pci-1002-74b9", "amd:pci-1002-74a1", True),
+        ("Windows", "AMD64", "vulkan", "intel", "amd", True),
+        ("Windows", "AMD64", "cuda", "nvidia:sm-8.9", "nvidia:sm-7.5", True),
+        ("Windows", "AMD64", "cuda", "nvidia:sm-8.9", "nvidia:sm-6.1", False),
     ],
 )
 def test_published_packages_accept_compatible_untested_hardware(
@@ -592,7 +602,16 @@ def test_compiled_targets_remain_real_requirements_not_qualification() -> None:
     cuda = next(
         wheel
         for wheel in image_engine.PUBLISHED_WHEELS
-        if wheel.compute == "cuda" and wheel.architecture == "x86_64"
+        if wheel.system == "linux"
+        and wheel.compute == "cuda"
+        and wheel.architecture == "x86_64"
+    )
+    windows_cuda = next(
+        wheel
+        for wheel in image_engine.PUBLISHED_WHEELS
+        if wheel.system == "windows"
+        and wheel.compute == "cuda"
+        and wheel.architecture == "x86_64"
     )
     hip = next(
         wheel for wheel in image_engine.PUBLISHED_WHEELS if wheel.compute == "rocm"
@@ -602,6 +621,12 @@ def test_compiled_targets_remain_real_requirements_not_qualification() -> None:
     )
     assert not image_engine.native_image_build_hardware_matches(
         cuda.build_identity, frozenset({"nvidia", "nvidia:sm-7.5"})
+    )
+    assert image_engine.native_image_build_hardware_matches(
+        windows_cuda.build_identity, frozenset({"nvidia", "nvidia:sm-7.5"})
+    )
+    assert not image_engine.native_image_build_hardware_matches(
+        windows_cuda.build_identity, frozenset({"nvidia", "nvidia:sm-6.1"})
     )
     assert image_engine.native_image_build_hardware_matches(
         hip.build_identity, frozenset({"amd", "amd:gfx942"})

@@ -68,6 +68,7 @@ import msvcrt
 import os
 import signal
 import subprocess
+import sysconfig
 import tempfile
 from asyncio import windows_utils
 from collections.abc import Callable, Sequence
@@ -278,16 +279,26 @@ def isolated_environment() -> dict[str, str]:
     ``USERPROFILE``, and Skulk's own modules ask for it when they are
     imported, so the account's profile folder is named here: the one Windows
     records for the account, not whatever this process's variable says.
+    ``PROCESSOR_ARCHITECTURE`` is likewise derived from what this interpreter
+    was built for (never copied from ``os.environ``), because for an ordinary
+    account ``platform.machine()`` and ``packaging.markers.default_environment()``
+    answer empty string when that variable is absent.
     """
     system_root = os.environ.get("SYSTEMROOT", r"C:\Windows")
     temporary = tempfile.gettempdir()
-    return {
+    environment = {
         "SystemRoot": system_root,
         "PATH": str(Path(system_root) / "System32"),
         "TEMP": temporary,
         "TMP": temporary,
         "USERPROFILE": _windows_account.profile_directory(),
     }
+    architecture = {"win-amd64": "AMD64", "win-arm64": "ARM64"}.get(
+        sysconfig.get_platform()
+    )
+    if architecture is not None:
+        environment["PROCESSOR_ARCHITECTURE"] = architecture
+    return environment
 
 
 def _new_job(*, kill_on_close: bool = True) -> int:

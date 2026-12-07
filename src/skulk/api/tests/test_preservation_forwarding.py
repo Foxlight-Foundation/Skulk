@@ -36,13 +36,17 @@ def store_host_app(seen: list[dict[str, object]], kit: Path | None = None) -> Fa
     app = FastAPI()
 
     @app.get("/preservation/kit-file")
-    async def kit_file(request: Request) -> FileResponse:
+    async def kit_file(  # pyright: ignore[reportUnusedFunction]
+        request: Request,
+    ) -> FileResponse:
         API.require_preservation_operator(request)
         assert kit is not None
         return FileResponse(kit, filename="a.foxkit")
 
     @app.api_route("/preservation/{rest:path}", methods=["GET", "POST", "PUT"])
-    async def owner(request: Request, rest: str) -> Response:
+    async def owner(  # pyright: ignore[reportUnusedFunction]
+        request: Request, rest: str
+    ) -> Response:
         API.require_preservation_operator(request)
         body = await request.body()
         seen.append(
@@ -86,7 +90,7 @@ def this_node(
     )
 
     @app.get("/state")
-    async def state() -> dict[str, str]:
+    async def state() -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
         return {"ok": "yes"}
 
     app.add_middleware(
@@ -282,7 +286,7 @@ class FakeApi:
 
 
 async def forward_url(api: FakeApi) -> str | None:
-    return await API._preservation_forward_url(cast(API, api))  # pyright: ignore[reportPrivateUsage]
+    return await API._preservation_forward_url(cast(API, cast(object, api)))  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.asyncio
