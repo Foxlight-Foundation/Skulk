@@ -29,8 +29,8 @@ dependencies = [
   "skulk_pyo3_bindings; sys_platform != 'win32'",
   "skulk_pyo3_bindings==0.2.13; sys_platform == 'win32'",
   "anyio==4.14.2",
-  "mlx==0.32.4; sys_platform == 'darwin'",
-  "mlx[cpu]==0.32.4; sys_platform == 'linux'",
+  "mlx==0.32.5; sys_platform == 'darwin'",
+  "mlx[cpu]==0.32.5; sys_platform == 'linux'",
   # mlx-lm is a Foxlight fork installed as a wheel from the Foxlight index
   # (see [tool.uv.sources]); a .postN version is a Foxlight build of one
   # pinned fork commit.
@@ -62,16 +62,16 @@ dependencies = [
   "zstandard>=0.23.0",
   "pyyaml>=6.0.2",
   "types-PyYAML>=6.0.12",
-  # 0.7.8 moves with mlx 0.32.4 and mlx-audio 0.5.9 (it requires mlx >= 0.32.3
-  # and mlx-audio >= 0.5.2). Its Qwen3.5 sanitize detects converted
+  # 0.8.3 moves with mlx 0.32.5 and mlx-audio 0.6.9 (it requires mlx >= 0.32.4
+  # and mlx-audio >= 0.6.2). Its Qwen3.5 sanitize detects converted
   # checkpoints itself; Skulk's older converted-norm guard stays as an
   # idempotent backstop that only restores keys upstream keeps.
-  "mlx-vlm==0.7.8; sys_platform == 'darwin'",
+  "mlx-vlm==0.8.3; sys_platform == 'darwin'",
   # Upstream 0.4.3 fails to advance Fish S2's hidden state while generating
   # codebooks, producing fluent but unrelated speech. The Foxlight post-release
   # Upstream mlx-audio: the Foxlight fork (0.4.3 + upstream #693) is retired
   # as of the Lane C stack bump; 0.5.1 carries #693 and everything since.
-  "mlx-audio==0.5.9; sys_platform == 'darwin'",
+  "mlx-audio==0.6.9; sys_platform == 'darwin'",
   # HARD dependency of encoded MLX speech output. mlx-audio delegates MP3,
   # FLAC, OGG, and Opus encoding to an ffmpeg executable; the packaged binary
   # keeps those advertised formats working on a fresh install without requiring
