@@ -104,9 +104,15 @@ async function click(label: string): Promise<void> {
 
 async function send(text: string, bodies: Array<Record<string, unknown>>): Promise<Record<string, unknown>> {
   const expected = bodies.length + 1;
-  const input = container?.querySelector<HTMLTextAreaElement>('[aria-label="Chat message"]');
-  const sendButton = container?.querySelector<HTMLButtonElement>('[aria-label="Send message"]');
-  if (!input || !sendButton) throw new Error('chat form was not rendered');
+  const messageInput = (): HTMLTextAreaElement | null | undefined =>
+    container?.querySelector<HTMLTextAreaElement>('[aria-label="Chat message"]');
+  const sendControl = (): HTMLButtonElement | null | undefined =>
+    container?.querySelector<HTMLButtonElement>('[aria-label="Send message"]');
+  // The form swaps its send control while a turn is in flight, so wait for it
+  // rather than reading it once: a slow machine is still settling here.
+  await waitForReact(() => Boolean(messageInput()) && Boolean(sendControl()), 'chat form was not rendered');
+  const input = messageInput() as HTMLTextAreaElement;
+  const sendButton = sendControl() as HTMLButtonElement;
   await act(async () => {
     await userEvent.fill(input, text);
     await userEvent.click(sendButton);
