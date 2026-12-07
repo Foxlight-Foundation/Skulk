@@ -192,7 +192,9 @@ downloads stay idempotent under a retry.
 **Handoffs are ordered.** A cancelled or failing task can still be cleaning up
 when the next command arrives. The coordinator then holds the new start
 (`_pending_download_starts`) and launches it from the old task's cleanup, so
-two tasks never own one model and no files are deleted underneath a transfer.
+two tasks never own one model. Deleting or purging a model is different: it
+cancels the active download and starts removing files without waiting for that
+task to finish.
 A retry that arrives while a failure is still being published suppresses the
 old task's remaining readings and waits for the same handoff. One admission
 lock (`_download_admission_lock`) orders that whole handoff with every start,
@@ -328,8 +330,10 @@ copy, the download fails before writing anything. The direct Hugging Face
 downloader refuses on the same 10 GiB reserve against the model cache's
 filesystem, but evicts nothing.
 
-Eviction never touches the canonical store: the worker skips eviction entirely
-if the staging folder is the store folder. After evicting a model it had
+On the store host, eviction never touches the canonical store: the worker
+skips eviction entirely if the staging folder is the store folder. Other nodes
+have no local store root to compare against, so a node whose staging folder is
+a writable mount of the store can evict canonical copies. After evicting a model it had
 reported as downloaded, the worker sends a pending download event for it so the
 planner re-stages it instead of loading deleted files.
 
@@ -526,8 +530,10 @@ Related parts:
   download; only `RetryDownload` for the same artifact clears it.
 - **One owner per model download.** Starts, cancels, deletes and purges pass
   one admission lock, and a new start waits for the old task's cleanup.
-- **The canonical store is never evicted.** Store downloads fail rather than
-  free space, and staging eviction refuses to run on the store folder.
+- **The store host never evicts the canonical store.** Store downloads fail
+  rather than free space, and staging eviction refuses to run on the store
+  folder. This holds only on the store host; see Limits for a store mounted
+  as another node's staging folder.
 - **Every transfer leaves 10 GiB free.** Store downloads, staging, imports and
   direct downloads all refuse before writing if the volume would drop below
   that reserve.
@@ -569,6 +575,10 @@ Related parts:
   staging folder's model folders and the model cache's on every node. It does
   not check for the canonical store, so on a store host whose staging folder is
   set to the store path it would delete canonical copies.
+- **Staging eviction protects the store only on the store host.**
+  `Worker._enforce_staging_budget` compares the staging folder with the local
+  store root, which only the store host has. A node whose staging folder is a
+  writable mount of the store can evict canonical copies when it makes room.
 - **Resetting a record in `State` does not clear the coordinator's memory of a
   failure.** A pending event written by the worker, for example after an
   eviction, changes the cluster's view but not the coordinator's own status;
