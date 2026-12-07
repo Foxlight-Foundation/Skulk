@@ -3,11 +3,233 @@
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 _REPO_ROOT = Path(__file__).parents[3]
+
+
+def _rebuild_supervision() -> str:
+    """The rebuild supervision functions, cut out of the real startup script."""
+    script = (_REPO_ROOT / "deployment/install/skulk-startup.sh").read_text()
+    start = script.index("# >>> llama wheel rebuild supervision")
+    end = script.index("# <<< llama wheel rebuild supervision", start)
+    return script[start:end]
+
+
+def _supervised(
+    tmp_path: Path, installer: str, **settings: int
+) -> subprocess.CompletedProcess[str]:
+    """Run a stand-in installer under the real supervision functions.
+
+    The functions are run the way the startup script runs them: inside a
+    pipeline, with the limits shortened to seconds. ``installer`` is the body
+    of a Python script, so that like the real installer it is one process
+    unless it starts a child itself. It has ``scratch`` (its ``TMPDIR``) and
+    ``attempt`` (1 for the first run) and the modules ``os``, ``subprocess``,
+    ``sys`` and ``time``.
+
+    Args:
+        tmp_path: Working directory for the run.
+        installer: Body of the stand-in installer script, in Python.
+        **settings: Limits to set, for example ``REBUILD_STALL_SECONDS=2``.
+
+    Returns:
+        The finished run; stdout carries the supervision's notes and a final
+        ``status=<exit status>`` line.
+    """
+    fake = tmp_path / "installer.sh"
+    fake.write_text(
+        "import os, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        f"count = Path({str(tmp_path / 'attempts')!r})\n"
+        "attempt = int(count.read_text()) + 1 if count.exists() else 1\n"
+        "count.write_text(str(attempt))\n"
+        'scratch = Path(os.environ["TMPDIR"])\n' + installer
+    )
+    limits = {"REBUILD_POLL_SECONDS": 1, **settings}
+    harness = "\n".join(
+        [
+            "set -u",
+            "set -o pipefail",
+            *(f"{name}={value}" for name, value in limits.items()),
+            _rebuild_supervision(),
+            f'supervised_rebuild "{sys.executable}" "{fake}" 2>&1 | cat',
+            'echo "status=${PIPESTATUS[0]}"',
+        ]
+    )
+    return subprocess.run(
+        ["bash", "-c", harness],
+        cwd=tmp_path,
+        env={**os.environ, "TMPDIR": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=120,
+    )
+
+
+def _leftovers(tmp_path: Path) -> list[str]:
+    """Scratch directories and stamps a run left behind."""
+    return sorted(path.name for path in tmp_path.glob("skulk-llama-rebuild.*"))
+
+
+_POSIX_ONLY = pytest.mark.skipif(
+    os.name == "nt", reason="the supervised startup script is POSIX only"
+)
+
+
+@_POSIX_ONLY
+def test_rebuild_supervision_lets_a_healthy_rebuild_finish(tmp_path: Path) -> None:
+    """A rebuild that keeps writing and compiling runs once and keeps its status."""
+
+    run = _supervised(
+        tmp_path,
+        "for part in range(3):\n"
+        '    (scratch / f"part{part}").write_bytes(bytes(400_000))\n'
+        "    time.sleep(1)\n"
+        "sys.exit(7)\n",
+        REBUILD_STALL_SECONDS=3,
+        REBUILD_CRAWL_SECONDS=30,
+    )
+
+    assert "status=7" in run.stdout
+    assert "stopped" not in run.stdout
+    assert (tmp_path / "attempts").read_text().strip() == "1"
+    assert _leftovers(tmp_path) == []
+
+
+@_POSIX_ONLY
+def test_rebuild_supervision_stops_a_rebuild_that_makes_no_progress(tmp_path: Path) -> None:
+    """Nothing written and no CPU used for the stall limit ends the rebuild."""
+
+    run = _supervised(
+        tmp_path,
+        "time.sleep(60)\n",
+        REBUILD_STALL_SECONDS=3,
+        REBUILD_CRAWL_SECONDS=30,
+    )
+
+    assert "status=124" in run.stdout
+    assert "wrote no file and used no CPU for 3s" in run.stdout
+    assert (tmp_path / "attempts").read_text().strip() == "1"
+    assert _leftovers(tmp_path) == []
+
+
+@_POSIX_ONLY
+def test_rebuild_supervision_starts_a_crawling_download_over(tmp_path: Path) -> None:
+    """A slow first attempt is replaced by a fresh one, which finishes."""
+
+    run = _supervised(
+        tmp_path,
+        "while attempt == 1:\n"
+        '    with (scratch / "trickle").open("a") as trickle:\n'
+        '        trickle.write("x")\n'
+        "    time.sleep(1)\n"
+        '(scratch / "archive").write_bytes(bytes(2_000_000))\n',
+        REBUILD_STALL_SECONDS=20,
+        REBUILD_CRAWL_SECONDS=3,
+        REBUILD_CRAWL_MIN_KB=1024,
+    )
+
+    assert "status=0" in run.stdout
+    assert "attempt 1: stopped" in run.stdout and "starting over" in run.stdout
+    assert (tmp_path / "attempts").read_text().strip() == "2"
+    assert _leftovers(tmp_path) == []
+
+
+@_POSIX_ONLY
+def test_rebuild_supervision_leaves_the_last_attempt_to_a_slow_link(tmp_path: Path) -> None:
+    """Every attempt crawls: the last one is not judged and finishes in its own time."""
+
+    run = _supervised(
+        tmp_path,
+        "for second in range(8):\n"
+        '    with (scratch / "trickle").open("a") as trickle:\n'
+        '        trickle.write("x")\n'
+        "    time.sleep(1)\n",
+        REBUILD_STALL_SECONDS=20,
+        REBUILD_CRAWL_SECONDS=3,
+        REBUILD_CRAWL_MIN_KB=1024,
+        REBUILD_ATTEMPTS=2,
+    )
+
+    assert "status=0" in run.stdout
+    assert run.stdout.count("starting over") == 1
+    assert "attempt 2: stopped" not in run.stdout
+    assert (tmp_path / "attempts").read_text().strip() == "2"
+
+
+@_POSIX_ONLY
+def test_rebuild_supervision_does_not_take_a_running_build_for_a_crawl(tmp_path: Path) -> None:
+    """With a compiler-like child running, little written is not a slow download."""
+
+    run = _supervised(
+        tmp_path,
+        'compiler = subprocess.Popen(["sleep", "6"])\n'
+        "for second in range(6):\n"
+        '    with (scratch / "object").open("a") as built:\n'
+        '        built.write("x")\n'
+        "    time.sleep(1)\n"
+        "compiler.wait()\n",
+        REBUILD_STALL_SECONDS=20,
+        REBUILD_CRAWL_SECONDS=3,
+        REBUILD_CRAWL_MIN_KB=1024,
+    )
+
+    assert "status=0" in run.stdout
+    assert "stopped" not in run.stdout
+    assert (tmp_path / "attempts").read_text().strip() == "1"
+
+
+@_POSIX_ONLY
+def test_rebuild_supervision_ends_at_the_total_time(tmp_path: Path) -> None:
+    """A rebuild that never finishes is stopped when the total time is up."""
+
+    run = _supervised(
+        tmp_path,
+        "while True:\n"
+        '    with (scratch / "archive").open("ab") as archive:\n'
+        "        archive.write(bytes(2_000_000))\n"
+        "    time.sleep(1)\n",
+        REBUILD_STALL_SECONDS=20,
+        REBUILD_CRAWL_SECONDS=30,
+        SKULK_LLAMA_WHEEL_REBUILD_MAX_SECONDS=4,
+    )
+
+    assert "status=124" in run.stdout
+    assert "all attempts together reached the time allowed" in run.stdout
+    assert _leftovers(tmp_path) == []
+
+
+@_POSIX_ONLY
+def test_rebuild_supervision_ignores_a_time_limit_that_is_not_a_number(tmp_path: Path) -> None:
+    """A mistyped limit falls back to the default; it never disables the rebuild."""
+
+    script = (_REPO_ROOT / "deployment/install/skulk-startup.sh").read_text()
+    assert "REBUILD_TOTAL_DEFAULT_SECONDS=2700" in script
+    harness = "\n".join(
+        [
+            "set -u",
+            _rebuild_supervision(),
+            "SKULK_LLAMA_WHEEL_REBUILD_MAX_SECONDS=soon supervised_rebuild true",
+            'echo "status=$?"',
+        ]
+    )
+    run = subprocess.run(
+        ["bash", "-c", harness],
+        cwd=tmp_path,
+        env={**os.environ, "TMPDIR": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+
+    assert "status=0" in run.stdout
+    assert "is not a whole number of seconds; using 2700" in run.stderr
 
 
 def _llama_wheel_self_heal(tmp_path: Path, system: str) -> tuple[str, list[str]]:
@@ -33,6 +255,7 @@ def _llama_wheel_self_heal(tmp_path: Path, system: str) -> tuple[str, list[str]]
     harness = "\n".join(
         [
             "set -u",
+            _rebuild_supervision(),
             'log() { echo "LOG: $*"; }',
             f'uname() {{ echo "{system}"; }}',
             f'uv() {{ echo "$*" >> "{calls}"; return 1; }}',
@@ -53,7 +276,7 @@ def _llama_wheel_self_heal(tmp_path: Path, system: str) -> tuple[str, list[str]]
     return result.stdout, calls.read_text().splitlines()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="the supervised startup script is POSIX only")
+@_POSIX_ONLY
 def test_supervised_startup_skips_the_llama_wheel_rebuild_on_macos(tmp_path: Path) -> None:
     """A Mac that keeps venv extras must not try a CUDA or Vulkan rebuild."""
 
@@ -63,7 +286,7 @@ def test_supervised_startup_skips_the_llama_wheel_rebuild_on_macos(tmp_path: Pat
     assert uv_calls == []
 
 
-@pytest.mark.skipif(os.name == "nt", reason="the supervised startup script is POSIX only")
+@_POSIX_ONLY
 def test_supervised_startup_still_rebuilds_a_missing_llama_wheel_on_linux(
     tmp_path: Path,
 ) -> None:

@@ -50,6 +50,135 @@ log() {
     printf '[%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | tee -a "$PREP_LOG" >&2
 }
 
+# >>> llama wheel rebuild supervision
+# The llama.cpp wheel self-heal below downloads a source archive and compiles
+# it. Nothing used to bound that step, and on 2026-12-07 a node's startup sat
+# in it for 17 minutes. Measured afterwards on a Strix Halo node: a healthy
+# rebuild downloads and unpacks about 200 MB in 10 to 34 s, compiles for
+# about 90 s, and never went more than 5 s without writing a file or using
+# CPU. But roughly one connection in ten to the package host ran at about
+# 20 KB/s for its whole life (an hour for this archive), while a fresh
+# connection, six times out of six, was fast.
+#
+# So the rebuild is watched for two signs of progress: files changing under
+# a scratch directory it is given as TMPDIR (the download unpacks there and
+# the build compiles there), and its process group (its members and their
+# CPU time). Three things stop it:
+#   crawl  An early attempt that, after REBUILD_CRAWL_SECONDS, is still only
+#          the installer itself (no compiler running) and has written less
+#          than REBUILD_CRAWL_MIN_KB is started over: a slow connection is
+#          not a failure, but a fresh one is almost always fast. The last
+#          attempt is never judged this way, so a node on a link that is
+#          slow for everything still gets the whole time.
+#   stall  No file written and no CPU used for REBUILD_STALL_SECONDS.
+#   total  All attempts together have taken SKULK_LLAMA_WHEEL_REBUILD_MAX_SECONDS.
+# A stopped rebuild fails like any other: the node starts without the
+# in-process GGUF engine and tries again at its next start.
+: "${REBUILD_POLL_SECONDS:=5}"
+: "${REBUILD_STALL_SECONDS:=300}"
+: "${REBUILD_CRAWL_SECONDS:=120}"
+: "${REBUILD_CRAWL_MIN_KB:=16384}"
+: "${REBUILD_ATTEMPTS:=3}"
+REBUILD_TOTAL_DEFAULT_SECONDS=2700
+
+# Timestamped note on stderr only. The rebuild's output is already piped
+# into the prep log, so `log` here would write each line there twice.
+rebuild_note() {
+    printf '[%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2
+}
+
+# rebuild_attempt ATTEMPT DEADLINE command...
+# One watched run of the command. Returns its exit status, 124 when it was
+# stopped for good (stall or total time), 125 when it was crawling and a
+# fresh attempt should follow.
+rebuild_attempt() {
+    local attempt="$1" deadline="$2"
+    shift 2
+    local scratch stamp pid start now last_progress group prev_group members written
+    local judged_crawl=0 reason="" code=0 waited
+    scratch="$(mktemp -d "${TMPDIR:-/tmp}/skulk-llama-rebuild.XXXXXX")" || return 1
+    stamp="${scratch}.stamp"
+    : > "$stamp"
+    # Job control gives the command its own process group, so the whole tree
+    # (installer, build backend, compilers) can be read and stopped as one.
+    set -m
+    TMPDIR="$scratch" "$@" &
+    pid=$!
+    set +m
+    start="$(date +%s)"
+    last_progress="$start"
+    prev_group=""
+    while kill -0 "$pid" 2>/dev/null; do
+        sleep "$REBUILD_POLL_SECONDS"
+        now="$(date +%s)"
+        group="$(ps -A -o pgid=,pid=,time= 2>/dev/null | awk -v g="$pid" '$1 == g { printf "%s:%s ", $2, $3 }')"
+        if [ -n "$(find "$scratch" -newer "$stamp" -print -quit 2>/dev/null)" ] \
+            || [ "$group" != "$prev_group" ]; then
+            last_progress="$now"
+        fi
+        touch "$stamp"
+        prev_group="$group"
+        if [ "$now" -ge "$deadline" ]; then
+            reason="all attempts together reached the time allowed"
+            code=124
+        elif [ $((now - last_progress)) -ge "$REBUILD_STALL_SECONDS" ]; then
+            reason="it wrote no file and used no CPU for ${REBUILD_STALL_SECONDS}s"
+            code=124
+        elif [ "$judged_crawl" = 0 ] && [ "$attempt" -lt "$REBUILD_ATTEMPTS" ] \
+            && [ $((now - start)) -ge "$REBUILD_CRAWL_SECONDS" ]; then
+            judged_crawl=1
+            members="$(printf '%s' "$group" | wc -w | tr -d ' ')"
+            written="$(du -sk "$scratch" 2>/dev/null | cut -f1)"
+            if [ "${members:-0}" -le 1 ] && [ "${written:-0}" -lt "$REBUILD_CRAWL_MIN_KB" ]; then
+                reason="after ${REBUILD_CRAWL_SECONDS}s it had fetched only ${written:-0} KB and was not building yet (a slow connection); starting over"
+                code=125
+            fi
+        fi
+        if [ -n "$reason" ]; then
+            rebuild_note "llama.cpp wheel rebuild, attempt ${attempt}: stopped, ${reason}"
+            # The braces send the shell's own "Terminated" job notice to
+            # /dev/null along with any complaint from kill.
+            {
+                kill -TERM -- "-$pid"
+                waited=0
+                while kill -0 "$pid" && [ "$waited" -lt 10 ]; do
+                    sleep 1
+                    waited=$((waited + 1))
+                done
+                kill -KILL -- "-$pid"
+                wait "$pid"
+            } 2>/dev/null
+            rm -rf "$scratch" "$stamp"
+            return "$code"
+        fi
+    done
+    wait "$pid" 2>/dev/null
+    code=$?
+    rm -rf "$scratch" "$stamp"
+    return "$code"
+}
+
+# supervised_rebuild command...
+# Run the rebuild under the rules above. Returns the command's exit status,
+# or 124 when it was stopped without finishing.
+supervised_rebuild() {
+    local total="${SKULK_LLAMA_WHEEL_REBUILD_MAX_SECONDS:-$REBUILD_TOTAL_DEFAULT_SECONDS}"
+    case "$total" in
+    '' | *[!0-9]*)
+        rebuild_note "warning: SKULK_LLAMA_WHEEL_REBUILD_MAX_SECONDS='${total}' is not a whole number of seconds; using ${REBUILD_TOTAL_DEFAULT_SECONDS}"
+        total="$REBUILD_TOTAL_DEFAULT_SECONDS"
+        ;;
+    esac
+    local deadline=$(($(date +%s) + total)) attempt=1 status=0
+    while :; do
+        rebuild_attempt "$attempt" "$deadline" "$@"
+        status=$?
+        [ "$status" = 125 ] || return "$status"
+        attempt=$((attempt + 1))
+    done
+}
+# <<< llama wheel rebuild supervision
+
 # Source the operator env file if present. `set -a` exports every
 # assignment so child processes (uv, npm, skulk) inherit them.
 if [[ -f "$ENV_FILE" ]]; then
@@ -276,7 +405,9 @@ run_prep() {
             rm -f "$LLAMA_DEPS_REQ"
             # --no-deps: the extra's deps are handled above at locked versions;
             # this step only swaps the wheel artifact and must not re-resolve.
-            if CMAKE_ARGS="$WHEEL_CMAKE" uv pip install --force-reinstall \
+            # Watched for progress (see "llama wheel rebuild supervision" above):
+            # a crawling download is started over, a stalled one is stopped.
+            if CMAKE_ARGS="$WHEEL_CMAKE" supervised_rebuild uv pip install --force-reinstall \
                 --no-deps --no-cache-dir --no-binary llama-cpp-python \
                 --python .venv/bin/python "$WHEEL_SPEC" 2>&1 \
                 | tee -a "$PREP_LOG" >&2; then

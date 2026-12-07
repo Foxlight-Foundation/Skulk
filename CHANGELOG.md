@@ -19,6 +19,15 @@ This project records release notes here and mirrors public-facing notes in
   whole cluster off the internet is planned. Phone pairing no longer reports
   `offline` as a reason a node cannot register with the relay.
 
+- A Linux GPU node's startup can no longer be held indefinitely by the
+  llama.cpp binding's self-heal rebuild. The rebuild is watched for progress:
+  an early attempt that is still downloading slowly after two minutes is
+  started over (a fresh connection is usually fast), an attempt that makes no
+  progress for five minutes is stopped, and all attempts together get 45
+  minutes (`SKULK_LLAMA_WHEEL_REBUILD_MAX_SECONDS`). A healthy rebuild is
+  unaffected. A stopped one leaves the node without the in-process GGUF
+  engine until its next start, when it is tried again.
+
 - Clearing a node's staging (`POST /store/purge-staging`) no longer
   deletes the model store's copies. A node can point its staging folder at the
   store to load models straight from it, on the store host or through a shared
