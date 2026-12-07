@@ -37,6 +37,24 @@ describe('buildApiMessages', () => {
     }]);
   });
 
+  it('sends saved reasoning back only when the model keeps it', () => {
+    const messages: ChatMessage[] = [
+      { id: 'u1', role: 'user', content: 'Pick a number.', timestamp: 1, thinkingContent: 'not an assistant turn' },
+      { id: 'a1', role: 'assistant', content: '53', timestamp: 2, thinkingContent: 'A prime between 50 and 60.' },
+      { id: 'a2', role: 'assistant', content: 'No reasoning here.', timestamp: 3 },
+    ];
+    expect(buildApiMessages(messages)).toEqual([
+      { role: 'user', content: 'Pick a number.' },
+      { role: 'assistant', content: '53' },
+      { role: 'assistant', content: 'No reasoning here.' },
+    ]);
+    expect(buildApiMessages(messages, undefined, { preserveReasoning: true })).toEqual([
+      { role: 'user', content: 'Pick a number.' },
+      { role: 'assistant', content: '53', reasoning_content: 'A prime between 50 and 60.' },
+      { role: 'assistant', content: 'No reasoning here.' },
+    ]);
+  });
+
   it('keeps text-only history in the scalar content form', () => {
     const messages: ChatMessage[] = [{
       id: 'assistant-1',

@@ -1,7 +1,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { ThemeProvider } from 'styled-components';
-import { userEvent } from 'vitest/browser';
+import { page, userEvent } from 'vitest/browser';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { darkTheme } from '../../theme/theme';
@@ -570,5 +570,77 @@ describe('ChatForm speech controls', () => {
     expect(onOpenModelPicker).toHaveBeenCalledTimes(1);
     expect(onToggleThinking).toHaveBeenCalledTimes(1);
     expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it('shows a reasoning effort picker only when the model accepts more than one level', async () => {
+    const onSend = vi.fn();
+    const onSelectReasoningEffort = vi.fn();
+
+    await renderChatForm({
+      onSend,
+      showThinkingToggle: true,
+      thinkingEnabled: true,
+      reasoningEffortLevels: ['low', 'high', 'xhigh'],
+      reasoningEffort: 'high',
+      onSelectReasoningEffort,
+    });
+
+    const group = container?.querySelector('[role="group"][aria-label="Reasoning effort"]');
+    const levelButtons = [...(group?.querySelectorAll<HTMLButtonElement>('button') ?? [])];
+    expect(levelButtons.map((candidate) => candidate.textContent?.trim())).toEqual(['Low', 'High', 'Max']);
+    expect(levelButtons.map((candidate) => candidate.getAttribute('aria-pressed'))).toEqual(['false', 'true', 'false']);
+    expect(levelButtons.every((candidate) => candidate.type === 'button')).toBe(true);
+
+    await act(async () => {
+      await userEvent.click(levelButtons[2]);
+    });
+    expect(onSelectReasoningEffort).toHaveBeenCalledExactlyOnceWith('xhigh');
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it('keeps every effort level inside a narrow chat column', async () => {
+    // A desktop-width window, so the header row's mobile wrapping is off, with
+    // a column too narrow for the toggle and the levels side by side.
+    const original = { width: window.innerWidth, height: window.innerHeight };
+    await page.viewport(1280, 800);
+    try {
+      await renderChatForm({
+        onSend: vi.fn(),
+        showThinkingToggle: true,
+        thinkingEnabled: true,
+        reasoningEffortLevels: ['low', 'high', 'xhigh'],
+        reasoningEffort: 'high',
+      });
+      if (!container) throw new Error('chat form was not rendered');
+      container.style.width = '170px';
+      await act(async () => {
+        await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
+      });
+
+      const form = container.querySelector('form');
+      const levelButtons = [...container.querySelectorAll<HTMLButtonElement>('[aria-label="Reasoning effort"] button')];
+      expect(levelButtons).toHaveLength(3);
+      const edge = form?.getBoundingClientRect().right ?? 0;
+      for (const candidate of levelButtons) {
+        const box = candidate.getBoundingClientRect();
+        expect(box.width).toBeGreaterThan(0);
+        expect(box.right).toBeLessThanOrEqual(edge);
+      }
+      // The levels really did not fit on one line at this width.
+      expect(new Set(levelButtons.map((candidate) => Math.round(candidate.getBoundingClientRect().top))).size).toBeGreaterThan(1);
+    } finally {
+      await page.viewport(original.width, original.height);
+    }
+  });
+
+  it.each([[[]], [['high']]])('hides the reasoning effort picker for levels %j', async (levels) => {
+    await renderChatForm({
+      onSend: vi.fn(),
+      showThinkingToggle: true,
+      thinkingEnabled: true,
+      reasoningEffortLevels: levels,
+      reasoningEffort: levels[0] ?? null,
+    });
+    expect(container?.querySelector('[aria-label="Reasoning effort"]')).toBeNull();
   });
 });
