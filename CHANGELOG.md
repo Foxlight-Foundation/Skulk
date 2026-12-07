@@ -7,6 +7,14 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- Clearing a node's staging (`POST /store/purge-staging`) no longer
+  deletes the model store's copies. A node can point its staging folder at the
+  store to load models straight from it, on the store host or through a shared
+  volume; clearing staging there removed every model folder in the store. The
+  purge now keeps any folder that is the store, lies inside it, or holds its
+  `registry.json` index, and logs that it kept it. Ordinary staging and the
+  node's own models folder are cleared as before.
+
 - The dashboard chat follows each model's own reasoning controls. A model
   that accepts only part of the effort scale (Qwen 4: low, high and max)
   gets an effort picker beside the Thinking button, and the chosen level is
