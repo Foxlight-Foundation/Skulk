@@ -676,7 +676,8 @@ Related parts:
   weights live in the engine process, which the adapter owns.
 - A **packaged Skulk** (frozen application) cannot run a Python adapter, so it
   is neither offered nor able to run such a build.
-- A node that is **offline** offers and installs nothing.
+- A node that cannot reach the engine store installs nothing new; builds
+  already installed keep working.
 - Load results and `unsupported_model` answers live in memory and are lost on
   restart; the engine is then asked again.
 - The installer has a directory source for carrying a package to an

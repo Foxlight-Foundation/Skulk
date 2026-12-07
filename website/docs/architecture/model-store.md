@@ -12,8 +12,8 @@ nodes, which copy them into a local **staging** folder before loading. Every
 node also has a **download coordinator** that carries out download commands,
 reports progress, and decides whether bytes come from the store or straight
 from Hugging Face. Each complete copy carries a small record of exactly which
-model card and files it holds, so a node can still serve its models when it is
-offline.
+model card and files it holds, so a node can still serve its models when it
+cannot reach the internet.
 
 ## How it works
 
@@ -51,8 +51,7 @@ A fresh node needs no setup to have a store. A node that starts without
 `skulk.yaml` writes one naming itself as the store host, with the store in its
 data folder and `store_http_host` set to loopback
 (`write_bootstrap_config_if_absent`). `install.sh` writes the same file for
-source installs, so packaged and source installs start alike. An offline node
-gets no store, because the store's own downloader fetches from Hugging Face.
+source installs, so packaged and source installs start alike.
 Turning the store on in Settings fills a blank host and path with the same
 defaults (`fill_model_store_defaults`). An enabled store with a blank host or
 path in a hand-edited file is refused at startup, because it matches no node.
@@ -81,9 +80,8 @@ of exactly this card, in the model cache, staging folder and read-only roots,
 with every declared companion present. If it finds one it reports the download
 complete without transferring anything; if only the installed card is older
 but the files are proven identical, it refreshes the record in place
-(`_resolve_or_refresh_complete_artifact`). An offline node that finds nothing
-fails the download there. Otherwise the coordinator starts a task that calls
-the downloader's `ensure_shard`.
+(`_resolve_or_refresh_complete_artifact`). Otherwise the coordinator starts a
+task that calls the downloader's `ensure_shard`.
 
 ```mermaid
 flowchart TD
@@ -186,7 +184,7 @@ cannot start a download loop. Only `RetryDownload` consumes the failure, and
 only for the same artifact. `POST /download/start` first checks that the card
 in the request is exactly the catalog's card, then sends `RetryDownload`. The
 retry clears the old attempt's progress throttle and runs through the normal
-path: local check, offline rule, capacity check. Active and completed
+path: local check, then capacity check. Active and completed
 downloads stay idempotent under a retry.
 
 **Handoffs are ordered.** A cancelled or failing task can still be cleaning up
@@ -411,25 +409,21 @@ never block a download, a placement or a running model. This view is lossy and
 for operators: reconciliation always reads `/store/storage` directly before it
 transfers anything.
 
-### Offline operation
+### Without internet access
 
-`SKULK_OFFLINE=true` and `skulk --offline` are the same switch. An offline node
-writes no bootstrap store, refreshes no registry, and downloads nothing: the
-coordinator reports a model complete only if it is already fully on disk with
-its load-bearing companions (optional companions are not required offline,
-since they could never arrive), and otherwise fails the download at once. The
-catalog is then the installed records plus custom cards; see
-[Model catalog](./model-catalog.md).
+Skulk has no offline mode. A node that cannot reach the internet behaves like
+any other: downloads from Hugging Face and registry refreshes fail, and every
+model already complete on disk keeps working, with its installed card. The
+retired `--offline` flag and `SKULK_OFFLINE` variable are still accepted so
+old launch configurations start, but they change nothing and log a warning. A
+cluster-wide setting that keeps the cluster off the internet, enforced on every
+path, is planned.
 
-Two paths bypass this. The store server is not told the node is offline: a
-store host started offline with an existing store configuration still accepts
-an explicit store download (`POST /store/models/{model_id}/download`) and
-fetches the model from Hugging Face. And a vLLM card with a separate
-speculator model
+`download.allow_hf_fallback` only decides whether a node may go to Hugging Face
+itself when the store does not have a model or cannot be reached. It does not
+cover every outbound path: a vLLM card with a separate speculator model
 (`runtime.vllm_spec_draft_repo`) hands vLLM the speculator's repository name,
-and the vLLM runner does not set Hugging Face's offline switch, so vLLM can
-fetch the speculator through its own Hugging Face cache when the engine starts.
-That fetch is outside the store, the offline rule and `allow_hf_fallback`.
+so vLLM can fetch it from Hugging Face when the engine starts.
 
 ### The event log on disk
 
@@ -540,10 +534,13 @@ Related parts:
   download; only `RetryDownload` for the same artifact clears it.
 - **One owner per model download.** Starts, cancels, deletes and purges pass
   one admission lock, and a new start waits for the old task's cleanup.
-- **The store host never evicts the canonical store.** Store downloads fail
-  rather than free space, and staging eviction refuses to run on the store
-  folder. This holds only on the store host; see Limits for a store mounted
-  as another node's staging folder.
+- **The canonical store is never cleared or evicted.** Store downloads fail
+  rather than free space. Staging purges and staging eviction both keep any
+  folder that is the store, lies inside it, or holds its `registry.json`
+  index (`holds_model_store`), so a node whose staging folder is a store
+  mount, or the store host itself, never deletes canonical copies. A purge
+  logs what it kept; an eviction that cannot make room fails the download
+  before it writes.
 - **Every transfer leaves 10 GiB free.** Store downloads, staging, imports and
   direct downloads all refuse before writing if the volume would drop below
   that reserve.
@@ -574,27 +571,17 @@ Related parts:
   model ID; switching generations replaces it.
 - **Some nodes bypass the store.** A node with staging disabled that is not the
   store host downloads straight from Hugging Face.
-- **Offline nodes do not stage from the store.** An offline node fails any
-  download it cannot satisfy from disk, even when the store holds the model.
 - **With `allow_hf_fallback` off,** a model missing from the store, or an
   unreachable store, is a failure. That is the air-gapped setting.
-- **Offline mode does not reach the store server.** A store host started
-  offline with an existing store configuration still downloads from Hugging
-  Face when someone explicitly asks the store for a model.
 - **vLLM speculators are fetched by vLLM.** A card naming a separate speculator
   (`runtime.vllm_spec_draft_repo`) can make vLLM download it from Hugging Face
-  at engine start, even offline or with `allow_hf_fallback` off.
+  at engine start, even with `allow_hf_fallback` off.
 - **Reconciliation needs APIs.** It runs in the store host's API and reads
   peers through their APIs, so a store host started with `--no-api` never
   reconciles, and a node without an API is never inventoried or imported from.
-- **Purge deletes more than staging.** `POST /store/purge-staging` deletes the
-  staging folder's model folders and the model cache's on every node. It does
-  not check for the canonical store, so on a store host whose staging folder is
-  set to the store path it would delete canonical copies.
-- **Staging eviction protects the store only on the store host.**
-  `Worker._enforce_staging_budget` compares the staging folder with the local
-  store root, which only the store host has. A node whose staging folder is a
-  writable mount of the store can evict canonical copies when it makes room.
+- **Purge clears more than staging.** `POST /store/purge-staging` clears the
+  staging folder's model folders and the node's own models folder and
+  file-list cache on every node, keeping only what belongs to a model store.
 - **Resetting a record in `State` does not clear the coordinator's memory of a
   failure.** A pending event written by the worker, for example after an
   eviction, changes the cluster's view but not the coordinator's own status;
@@ -608,7 +595,6 @@ Related parts:
   `staging.enabled`, `node_cache_path`, `cleanup_on_deactivate`,
   `staging_keep_recent_gb`, and per-node `node_overrides`;
   `reconciliation.enabled`, `inventory_only`, `interval_seconds`;
-  `SKULK_HOME`, `SKULK_MODELS_DIR`, `SKULK_MODELS_PATH`, `SKULK_OFFLINE` and
-  `--offline`, `--no-downloads`. Setup steps are in the
+  `SKULK_HOME`, `SKULK_MODELS_DIR`, `SKULK_MODELS_PATH`, `--no-downloads`. Setup steps are in the
   [Model Store guide](../model-store.md); the full list is in the
   [reference](../architecture-reference.md#configuration-knobs).
