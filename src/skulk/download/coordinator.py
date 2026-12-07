@@ -579,33 +579,54 @@ class DownloadCoordinator:
         except Exception as exc:
             logger.warning(f"DownloadCoordinator: failed to sync config: {exc}")
 
-    def _is_store_custody(self, directory: Path) -> bool:
+    def _is_store_custody(
+        self, directory: Path, *, include_contents: bool = True
+    ) -> bool:
         """Return whether clearing *directory* would delete model store files.
 
         Clearing staging must never touch the canonical copies a model store
         holds. A node may point its staging folder at the store to load models
         straight from it, either on the store host or through a shared volume
         on another machine, so the staging folder cannot be trusted to be
-        node-local.
+        node-local. Blocking file-system work: call it off the event loop.
 
         Args:
-            directory: A purge root or one model folder inside it.
+            directory: A purge root or one folder about to be removed.
+            include_contents: Also look below *directory*. A folder removed as
+                a whole needs this, since a store may sit at any depth inside
+                it. A purge root does not: its entries are each checked before
+                they are removed, so ordinary siblings of a nested store are
+                still cleared.
 
         Returns:
-            True for this node's authoritative store root or anything inside
-            it, and for any folder that holds a store registry index, or lies
-            inside one that does. The index check is what recognizes a store
-            mounted from another machine, where this node has no local store
-            root. Staging folders never hold that index.
+            True for this node's authoritative store root, anything inside it,
+            and, with *include_contents*, a folder containing it. Also True for
+            any folder that holds a store registry index or lies inside one,
+            and, with *include_contents*, one with an index anywhere below it.
+            The index check is what recognizes a store mounted from another
+            machine, where this node has no local store root. Staging folders
+            never hold that index.
         """
-        if isinstance(
-            self.shard_downloader, ModelStoreDownloader
-        ) and self.shard_downloader.is_store_owned_path(directory):
+        if isinstance(self.shard_downloader, ModelStoreDownloader) and (
+            self.shard_downloader.is_store_owned_path(directory)
+            or (
+                include_contents
+                and self.shard_downloader.contains_store_root(directory)
+            )
+        ):
             return True
         resolved = directory.expanduser().resolve()
-        return any(
+        if any(
             (candidate / _STORE_REGISTRY_INDEX).is_file()
             for candidate in (resolved, *resolved.parents)
+        ):
+            return True
+        if not include_contents:
+            return False
+        # os.walk does not follow symbolic links, matching shutil.rmtree, which
+        # removes a link without touching what it points to.
+        return any(
+            _STORE_REGISTRY_INDEX in files for _, _, files in os.walk(resolved)
         )
 
     async def _purge_dir(self, path: Path, label: str) -> int:
@@ -615,7 +636,9 @@ class DownloadCoordinator:
         """
         if not path.exists():
             return 0
-        if self._is_store_custody(path):
+        if await asyncio.to_thread(
+            self._is_store_custody, path, include_contents=False
+        ):
             logger.warning(
                 f"PurgeStagingCache: not clearing {path} ({label}): it holds "
                 "model store files"
@@ -624,7 +647,7 @@ class DownloadCoordinator:
         purged = 0
         for entry in path.iterdir():
             if entry.is_dir():
-                if self._is_store_custody(entry):
+                if await asyncio.to_thread(self._is_store_custody, entry):
                     logger.warning(
                         f"PurgeStagingCache: keeping {entry} ({label}): it "
                         "holds model store files"
@@ -660,7 +683,7 @@ class DownloadCoordinator:
             for dir_path, label in purge_dirs:
                 model_dir = dir_path / sanitized
                 if model_dir.exists():
-                    if self._is_store_custody(model_dir):
+                    if await asyncio.to_thread(self._is_store_custody, model_dir):
                         logger.warning(
                             f"PurgeStagingCache: keeping {model_dir} ({label}): "
                             "it holds model store files"
@@ -672,7 +695,9 @@ class DownloadCoordinator:
             if not found:
                 # Also try the normalized form used by SKULK_MODELS_DIR
                 norm_dir = SKULK_MODELS_DIR / model_id.normalize()
-                if norm_dir.exists() and self._is_store_custody(norm_dir):
+                if norm_dir.exists() and await asyncio.to_thread(
+                    self._is_store_custody, norm_dir
+                ):
                     logger.warning(
                         f"PurgeStagingCache: keeping {norm_dir} (models): it "
                         "holds model store files"

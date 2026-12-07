@@ -116,3 +116,39 @@ async def test_purge_all_keeps_a_store_inside_staging(
 
     assert not staged.exists()
     assert (canonical / "model.safetensors").read_bytes() == b"weights"
+
+
+async def test_purge_all_keeps_a_store_nested_deeper_in_staging(
+    tmp_path: Path, models_dir: Path
+) -> None:
+    """A folder holding a store further down is kept whole; siblings are cleared."""
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    staged = _model_folder(staging, "org--model-a")
+    container = staging / "volumes"
+    nested_store = container / "shared" / "store"
+    nested_store.mkdir(parents=True)
+    (nested_store / "registry.json").write_text('{"schema_version": 1, "entries": {}}')
+    canonical = _model_folder(nested_store, "org--model-b")
+
+    await _make_coordinator(staging)._purge_staging_cache(None)
+
+    assert not staged.exists()
+    assert (nested_store / "registry.json").is_file()
+    assert (canonical / "model.safetensors").read_bytes() == b"weights"
+
+
+async def test_purge_one_model_keeps_a_folder_holding_a_store(
+    tmp_path: Path, models_dir: Path
+) -> None:
+    """A one-model purge keeps a model folder that has a store somewhere below it."""
+    staging = tmp_path / "staging"
+    model_folder = staging / "org--model-a"
+    nested_store = model_folder / "mirror"
+    nested_store.mkdir(parents=True)
+    (nested_store / "registry.json").write_text('{"schema_version": 1, "entries": {}}')
+    canonical = _model_folder(nested_store, "org--model-b")
+
+    await _make_coordinator(staging)._purge_staging_cache(ModelId("org/model-a"))
+
+    assert (canonical / "model.safetensors").read_bytes() == b"weights"
