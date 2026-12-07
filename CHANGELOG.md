@@ -7,6 +7,17 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- A model can be launched as soon as the model store has finished updating
+  it. Before, a launch in the seconds after the store took a newer signed
+  card for a model still named the older card: every node that tried to
+  fetch the model was refused by the store, the launch failed with "A node
+  could not stage the model", and the automatic retry failed the same way.
+  A launch now reads the store before it picks the model's card, and the
+  master reads it once more before it refuses a card that differs from its
+  own. When a node is refused by the store while fetching a model, its log
+  and the recorded failure now carry the store's reason and not only
+  "HTTP 409".
+
 - The per-node `--offline` flag and the `SKULK_OFFLINE` environment variable
   no longer do anything. They were set on one node at a time in a system that
   works as a cluster, and the cluster did not honor them everywhere (the model

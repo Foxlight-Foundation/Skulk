@@ -1400,8 +1400,16 @@ class ModelStoreClient:
                 session.post(url, **post_kwargs) as resp,  # pyright: ignore[reportArgumentType]
             ):
                 if resp.status not in (200, 201):
+                    # Keep the store's own explanation. This message is what
+                    # the node logs and what the master records for a failed
+                    # staging; a bare "HTTP 409" does not say that the store
+                    # holds a newer card than the placement named.
+                    detail = (await resp.text()).strip()
                     raise RuntimeError(
-                        f"Store download request failed: HTTP {resp.status}"
+                        f"Store download request failed: HTTP {resp.status}: "
+                        f"{detail[:300]}"
+                        if detail
+                        else f"Store download request failed: HTTP {resp.status}"
                     )
                 data: object = await resp.json()
                 if not isinstance(data, dict) or data.get("status") != "complete":

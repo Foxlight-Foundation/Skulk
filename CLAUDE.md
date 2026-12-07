@@ -2272,7 +2272,12 @@ active only after its new generation commits atomically. With a model store,
 the store's generation is the cluster's installed truth: every node reads the
 store registry on each inventory pass and whenever its API lists models
 (`record_store_installed_cards`), and places an alias the store holds with the
-store's card. That holds for a node with a staged copy of another generation
+store's card. A launch reads it too, before the API resolves the card
+(`API._load_launch_model_card`), and the master reads it once more before it
+refuses a placement whose card differs from its own
+(`Master._reread_store_for_placement_card`, bounded, only on a difference):
+a launch seconds after the store takes a newer card would otherwise name the
+older one and be refused by the store on every node. That holds for a node with a staged copy of another generation
 and for a node with no copy at all; a custom card keeps its precedence. Nodes
 that disagree about a model's card cannot launch it through each other, because
 the master compares the card in a placement with its own. The store server

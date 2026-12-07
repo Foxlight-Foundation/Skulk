@@ -284,6 +284,91 @@ async def test_a_store_read_reaches_the_catalog_only_when_it_succeeds(
     assert store_reads_passed_to_the_catalog == [{card.model_id: record}]
 
 
+async def test_a_launch_reads_the_store_before_it_resolves_the_card(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    store_reads_passed_to_the_catalog: list[dict[ModelId, InstalledCardRecord]],
+) -> None:
+    """A launch places with the card the store holds now, not a moment ago.
+
+    The store can take a newer signed card for an alias between two of this
+    node's reads, for example through a download requested a second earlier.
+    A launch that still named the older card would be refused by the store on
+    every node that tried to stage it.
+    """
+
+    older, newer = _card("a"), _card("c")
+    older_record = _installed_record(tmp_path, older)
+    newer_record = _installed_record(tmp_path, newer)
+    store_client = _RegistryStoreClient(
+        [
+            {
+                "model_id": str(older.model_id),
+                "installed_card": older_record.model_dump(mode="json"),
+            }
+        ]
+    )
+    api = _api_with_store(store_client)
+    await api._cached_store_installed_records()
+    assert store_reads_passed_to_the_catalog == [{older.model_id: older_record}]
+
+    # The store takes the newer card while this node's read is still fresh
+    # enough for a model listing.
+    store_client.entries = [
+        {
+            "model_id": str(newer.model_id),
+            "installed_card": newer_record.model_dump(mode="json"),
+        }
+    ]
+    catalog_reads_at_card_load: list[int] = []
+
+    async def catalog_card(_model_id: ModelId) -> ModelCard:
+        catalog_reads_at_card_load.append(len(store_reads_passed_to_the_catalog))
+        return newer
+
+    monkeypatch.setattr(api, "_load_authorized_model_card", catalog_card)
+
+    assert await api._load_launch_model_card(newer.model_id) == newer
+
+    assert store_client.fetch_count == 2
+    assert store_reads_passed_to_the_catalog[-1] == {newer.model_id: newer_record}
+    # The catalog had the store's newer card before the launch read its card.
+    assert catalog_reads_at_card_load == [2]
+
+
+async def test_a_launch_is_not_blocked_by_a_store_that_does_not_answer(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    store_reads_passed_to_the_catalog: list[dict[ModelId, InstalledCardRecord]],
+) -> None:
+    """An unreachable store keeps the last answer and the launch goes on."""
+
+    card = _card("a")
+    record = _installed_record(tmp_path, card)
+    store_client = _RegistryStoreClient(
+        [
+            {
+                "model_id": str(card.model_id),
+                "installed_card": record.model_dump(mode="json"),
+            }
+        ]
+    )
+    api = _api_with_store(store_client)
+    await api._cached_store_installed_records()
+    store_client.block = True
+    monkeypatch.setattr(api_main, "_LAUNCH_STORE_FETCH_TIMEOUT_SECONDS", 0.01)
+
+    async def catalog_card(_model_id: ModelId) -> ModelCard:
+        return card
+
+    monkeypatch.setattr(api, "_load_authorized_model_card", catalog_card)
+
+    assert await api._load_launch_model_card(card.model_id) == card
+
+    assert store_client.fetch_count == 2
+    assert store_reads_passed_to_the_catalog == [{card.model_id: record}]
+
+
 @pytest.mark.parametrize("local", [False, True])
 @pytest.mark.parametrize("same_identity", [False, True])
 @pytest.mark.parametrize("verified", [False, True])

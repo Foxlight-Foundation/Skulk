@@ -4153,7 +4153,11 @@ bytes, otherwise a download of the signed artifact starts.
 Every node places a model the store holds with the store's card, whether the
 node has a copy of its own, a copy of another generation, or none. A node
 reads the store's registry once a minute and whenever its API lists models, so
-after an update the new card takes effect on each node within a minute. Until
+after an update the new card takes effect on each node within a minute. A
+launch does not wait for that: `POST /place_instance` and `POST /instance`
+read the store before they resolve the model's card, and the master reads it
+again before it refuses a placement whose card differs from its own, so a
+model can be launched as soon as its store download reports `complete`. Until
 the store takes an update, the newer signed card stays an update on offer.
 
 An installed-card schema-3 record recovered through the local preservation

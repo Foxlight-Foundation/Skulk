@@ -842,6 +842,10 @@ class Node:
             self._artifact_inventory_trigger_sender,
             self._artifact_inventory_trigger_receiver,
         ) = channel[None](1)
+        if self.master is not None:
+            # The first master is built before this node exists. A master
+            # elected later is given the same reader when it is constructed.
+            self.master.refresh_store_cards = self._refresh_store_installed_cards
 
     @classmethod
     async def create(cls, args: "Args") -> Self:
@@ -2011,6 +2015,7 @@ class Node:
                         restart_recovery_record=_load_restart_recovery_record(),
                         restart_recovery_enabled=RESTART_RECOVERY_ENABLED,
                         restart_recovery_restores_placements=_restart_recovery_restores_placements(),
+                        refresh_store_cards=self._refresh_store_installed_cards,
                         event_sender=self.event_router.sender(),
                         global_event_sender=self.router.sender(topics.GLOBAL_EVENTS),
                         local_event_receiver=self.router.receiver(topics.LOCAL_EVENTS),
