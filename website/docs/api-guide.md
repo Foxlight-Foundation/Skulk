@@ -4506,7 +4506,9 @@ download for that alias completes successfully.
 **POST** `/store/purge-staging`
 
 Use this to remove staged model artifacts from nodes without deleting the store
-copy itself. Each artifact directory is removed as one unit, so its model bytes,
+copy itself. A node whose staging folder is the store, lies inside it, or holds
+the store's `registry.json` index keeps those folders and logs that it skipped
+them. Each artifact directory is removed as one unit, so its model bytes,
 installed-card sidecar, revision markers, and last-use marker are evicted
 together. The optional JSON body accepts `modelId` to restrict the purge to one
 model; omit it for a general purge. The response acknowledges `commandId` and

@@ -7,6 +7,18 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- Clearing a node's staging (`POST /store/purge-staging`) no longer
+  deletes the model store's copies. A node can point its staging folder at the
+  store to load models straight from it, on the store host or through a shared
+  volume; clearing staging there removed every model folder in the store. The
+  purge now keeps any folder that is the store, lies inside it, or holds its
+  `registry.json` index, and logs that it kept it. Ordinary staging and the
+  node's own models folder are cleared as before. Staging eviction follows the
+  same rule: it used to protect the store only on the store host, so a node
+  whose staging folder was a shared store mount could evict the store's copies
+  when it made room. Such a node now evicts nothing there; a download that
+  needs the space fails before writing instead.
+
 - A Mac run as a service no longer tries to rebuild the llama.cpp Python
   binding at every start. The rebuild compiles with CUDA or Vulkan, so it
   failed on a Mac each time, and a stalled download inside it could hold the

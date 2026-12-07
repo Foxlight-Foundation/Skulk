@@ -401,3 +401,65 @@ def test_store_host_direct_load_is_never_evicted(tmp_path: Path) -> None:
     (tmp_path / "alias").mkdir()
 
     assert store_dir.resolve() == alias.resolve()
+
+
+def _mark_as_store(root: Path) -> None:
+    (root / "registry.json").write_text('{"schema_version": 1, "entries": {}}')
+
+
+def test_a_store_used_as_staging_is_never_evicted(tmp_path: Path) -> None:
+    """A staging root that is a model store evicts nothing, even over budget.
+
+    A node that is not the store host can point its staging folder at a shared
+    store mount; it has no local store root to compare against, so the store's
+    own index is what keeps its canonical copies.
+    """
+    store = tmp_path / "store"
+    store.mkdir()
+    _mark_as_store(store)
+    _stage_model(store, "org/old", size_bytes=100, last_used_age_seconds=1000)
+
+    report = enforce_staging_budget(store, keep_recent_bytes=0)
+
+    assert report.evicted_model_ids == []
+    assert (store / "org--old" / "model.safetensors").exists()
+
+
+def test_capacity_pressure_on_a_store_fails_instead_of_evicting(
+    tmp_path: Path,
+) -> None:
+    """A capacity request on a store reports the shortfall and evicts nothing."""
+    store = tmp_path / "store"
+    store.mkdir()
+    _mark_as_store(store)
+    _stage_model(store, "org/old", size_bytes=100, last_used_age_seconds=1000)
+
+    report = enforce_staging_budget(
+        store,
+        keep_recent_bytes=0,
+        required_free_bytes=2**62,
+        enforce_recent_budget=False,
+    )
+
+    assert not report.capacity_satisfied
+    assert report.evicted_model_ids == []
+    assert (store / "org--old" / "model.safetensors").exists()
+
+
+def test_a_staged_folder_holding_a_store_is_skipped(tmp_path: Path) -> None:
+    """An ordinary copy is evicted; a folder with a store inside it is kept."""
+    ordinary = _stage_model(
+        tmp_path, "org/ordinary", size_bytes=100, last_used_age_seconds=1000
+    )
+    holder = _stage_model(
+        tmp_path, "org/holder", size_bytes=100, last_used_age_seconds=2000
+    )
+    nested_store = holder / "mirror"
+    nested_store.mkdir()
+    _mark_as_store(nested_store)
+
+    report = enforce_staging_budget(tmp_path, keep_recent_bytes=0)
+
+    assert report.evicted_model_ids == ["org/ordinary"]
+    assert not ordinary.exists()
+    assert (nested_store / "registry.json").is_file()
