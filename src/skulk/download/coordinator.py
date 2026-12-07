@@ -733,7 +733,14 @@ class DownloadCoordinator:
 
             # Also clear the HF file list cache so stale entries don't linger
             hf_cache = SKULK_MODELS_DIR / "caches"
-            if hf_cache.exists():
+            if hf_cache.exists() and await asyncio.to_thread(
+                self._is_store_custody, hf_cache
+            ):
+                logger.warning(
+                    f"PurgeStagingCache: keeping {hf_cache}: it holds model "
+                    "store files"
+                )
+            elif hf_cache.exists():
                 logger.info(
                     f"PurgeStagingCache: clearing file list cache at {hf_cache}"
                 )

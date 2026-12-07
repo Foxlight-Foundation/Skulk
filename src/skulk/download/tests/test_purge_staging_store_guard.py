@@ -8,32 +8,29 @@ staging and the node's own models folder.
 """
 
 from pathlib import Path
-from typing import cast
 
 import pytest
 
 from skulk.download import coordinator as coordinator_mod
 from skulk.download.coordinator import DownloadCoordinator
+from skulk.download.shard_downloader import NoopShardDownloader
 from skulk.shared.models.model_cards import ModelId
+from skulk.shared.types.commands import ForwarderDownloadCommand
 from skulk.shared.types.common import NodeId
+from skulk.shared.types.events import Event
 from skulk.shared.types.telemetry import NodeTelemetry
 from skulk.utils.channels import channel
 
 
-class _FakeDownloader:
-    def on_progress(self, callback: object) -> None:
-        pass
-
-
 def _make_coordinator(staging: Path) -> DownloadCoordinator:
-    _, command_receiver = channel[object]()
-    event_sender, _ = channel[object]()
+    _, command_receiver = channel[ForwarderDownloadCommand]()
+    event_sender, _ = channel[Event]()
     telemetry_sender, _ = channel[NodeTelemetry]()
     return DownloadCoordinator(
         node_id=NodeId("n1"),
-        shard_downloader=cast("object", _FakeDownloader()),  # pyright: ignore[reportArgumentType]
-        download_command_receiver=cast("object", command_receiver),  # pyright: ignore[reportArgumentType]
-        event_sender=cast("object", event_sender),  # pyright: ignore[reportArgumentType]
+        shard_downloader=NoopShardDownloader(),
+        download_command_receiver=command_receiver,
+        event_sender=event_sender,
         telemetry_sender=telemetry_sender,
         staging_cache_path=staging,
     )
@@ -152,3 +149,33 @@ async def test_purge_one_model_keeps_a_folder_holding_a_store(
     await _make_coordinator(staging)._purge_staging_cache(ModelId("org/model-a"))
 
     assert (canonical / "model.safetensors").read_bytes() == b"weights"
+
+
+async def test_purge_all_keeps_a_store_inside_the_file_list_cache(
+    tmp_path: Path, models_dir: Path
+) -> None:
+    """The models folder's file-list cache is kept when a store lies inside it."""
+    nested_store = models_dir / "caches" / "shared-store"
+    nested_store.mkdir(parents=True)
+    (nested_store / "registry.json").write_text('{"schema_version": 1, "entries": {}}')
+    canonical = _model_folder(nested_store, "org--model-a")
+
+    await _make_coordinator(nested_store)._purge_staging_cache(None)
+
+    assert (nested_store / "registry.json").is_file()
+    assert (canonical / "model.safetensors").read_bytes() == b"weights"
+
+
+async def test_purge_all_clears_an_ordinary_file_list_cache(
+    tmp_path: Path, models_dir: Path
+) -> None:
+    """An ordinary file-list cache is still cleared."""
+    cache = models_dir / "caches"
+    cache.mkdir()
+    (cache / "file-list.json").write_text("{}")
+    staging = tmp_path / "staging"
+    staging.mkdir()
+
+    await _make_coordinator(staging)._purge_staging_cache(None)
+
+    assert not cache.exists()
