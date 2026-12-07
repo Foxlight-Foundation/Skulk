@@ -535,7 +535,7 @@ engine dispatches on those fields, plus a few direct checks on the model class
 | gpt-oss | Harmony channels parsed at token level on MLX and from detokenized text on llama.cpp (`HarmonyTextParser`), `analysis` to reasoning, `final` to answer. |
 | Muse Glimmer | Always-on channel reasoning steered by `reasoning_strength`, ATEM tool calls, one channel parser on MLX; kept off in-process llama.cpp. |
 | Nemotron | `/think` or `/no_think` written into the system turn. |
-| Llama | Unmarked tool dialect closed by `<|eom_id|>`. |
+| Llama | Unmarked tool dialect, closed by the end-of-message token (`eom_id`). |
 | Mistral | `[TOOL_CALLS]` arrays; call IDs normalized to the nine alphanumeric characters its template requires. |
 
 Where each family's code lives is in the
