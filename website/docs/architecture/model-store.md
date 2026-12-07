@@ -421,7 +421,11 @@ since they could never arrive), and otherwise fails the download at once. The
 catalog is then the installed records plus custom cards; see
 [Model catalog](./model-catalog.md).
 
-One path bypasses this. A vLLM card with a separate speculator model
+Two paths bypass this. The store server is not told the node is offline: a
+store host started offline with an existing store configuration still accepts
+an explicit store download (`POST /store/models/{model_id}/download`) and
+fetches the model from Hugging Face. And a vLLM card with a separate
+speculator model
 (`runtime.vllm_spec_draft_repo`) hands vLLM the speculator's repository name,
 and the vLLM runner does not set Hugging Face's offline switch, so vLLM can
 fetch the speculator through its own Hugging Face cache when the engine starts.
@@ -574,6 +578,9 @@ Related parts:
   download it cannot satisfy from disk, even when the store holds the model.
 - **With `allow_hf_fallback` off,** a model missing from the store, or an
   unreachable store, is a failure. That is the air-gapped setting.
+- **Offline mode does not reach the store server.** A store host started
+  offline with an existing store configuration still downloads from Hugging
+  Face when someone explicitly asks the store for a model.
 - **vLLM speculators are fetched by vLLM.** A card naming a separate speculator
   (`runtime.vllm_spec_draft_repo`) can make vLLM download it from Hugging Face
   at engine start, even offline or with `allow_hf_fallback` off.
