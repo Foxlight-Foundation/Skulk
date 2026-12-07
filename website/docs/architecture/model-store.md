@@ -421,6 +421,12 @@ since they could never arrive), and otherwise fails the download at once. The
 catalog is then the installed records plus custom cards; see
 [Model catalog](./model-catalog.md).
 
+One path bypasses this. A vLLM card with a separate speculator model
+(`runtime.vllm_spec_draft_repo`) hands vLLM the speculator's repository name,
+and the vLLM runner does not set Hugging Face's offline switch, so vLLM can
+fetch the speculator through its own Hugging Face cache when the engine starts.
+That fetch is outside the store, the offline rule and `allow_hf_fallback`.
+
 ### The event log on disk
 
 The master writes every indexed event to `event_log/master/events.bin` in the
@@ -568,6 +574,9 @@ Related parts:
   download it cannot satisfy from disk, even when the store holds the model.
 - **With `allow_hf_fallback` off,** a model missing from the store, or an
   unreachable store, is a failure. That is the air-gapped setting.
+- **vLLM speculators are fetched by vLLM.** A card naming a separate speculator
+  (`runtime.vllm_spec_draft_repo`) can make vLLM download it from Hugging Face
+  at engine start, even offline or with `allow_hf_fallback` off.
 - **Reconciliation needs APIs.** It runs in the store host's API and reads
   peers through their APIs, so a store host started with `--no-api` never
   reconciles, and a node without an API is never inventoried or imported from.
