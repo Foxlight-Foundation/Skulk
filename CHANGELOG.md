@@ -13,7 +13,11 @@ This project records release notes here and mirrors public-facing notes in
   volume; clearing staging there removed every model folder in the store. The
   purge now keeps any folder that is the store, lies inside it, or holds its
   `registry.json` index, and logs that it kept it. Ordinary staging and the
-  node's own models folder are cleared as before.
+  node's own models folder are cleared as before. Staging eviction follows the
+  same rule: it used to protect the store only on the store host, so a node
+  whose staging folder was a shared store mount could evict the store's copies
+  when it made room. Such a node now evicts nothing there; a download that
+  needs the space fails before writing instead.
 
 - The chat header shows the context window the loaded model serves. It used to
   show the model card's maximum, which for Qwen 4 read "1024K ctx" while the

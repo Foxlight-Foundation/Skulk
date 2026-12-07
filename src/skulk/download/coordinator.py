@@ -4,7 +4,7 @@ import shutil
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import ClassVar, Final, cast
+from typing import ClassVar, cast
 
 import anyio
 import yaml
@@ -60,16 +60,11 @@ from skulk.store.installed_cards import (
     refresh_registry_installed_card_if_same_artifact,
 )
 from skulk.store.model_store_client import ModelStoreDownloader
+from skulk.store.staging_eviction import holds_model_store
 from skulk.utils.channels import Receiver, Sender
 from skulk.utils.task_group import TaskGroup
 
 JsonObject = dict[str, object]
-
-
-_STORE_REGISTRY_INDEX: Final = "registry.json"
-"""The index file at the root of every model store (``ModelStore``'s
-``{store_path}/registry.json``). Staging folders never hold one, so its presence
-marks a folder whose contents are canonical store copies."""
 
 
 def _coerce_json_object(value: object) -> JsonObject:
@@ -615,19 +610,7 @@ class DownloadCoordinator:
             )
         ):
             return True
-        resolved = directory.expanduser().resolve()
-        if any(
-            (candidate / _STORE_REGISTRY_INDEX).is_file()
-            for candidate in (resolved, *resolved.parents)
-        ):
-            return True
-        if not include_contents:
-            return False
-        # os.walk does not follow symbolic links, matching shutil.rmtree, which
-        # removes a link without touching what it points to.
-        return any(
-            _STORE_REGISTRY_INDEX in files for _, _, files in os.walk(resolved)
-        )
+        return holds_model_store(directory, include_contents=include_contents)
 
     async def _purge_dir(self, path: Path, label: str) -> int:
         """Remove all model subdirectories from *path*. Returns count purged.
