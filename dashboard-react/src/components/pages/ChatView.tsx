@@ -659,7 +659,21 @@ export function ChatView({
     setModelContextLengths(contextLengths);
   }, [modelCatalogById]);
 
-  const contextLength = selectedModelId ? modelContextLengths[selectedModelId] ?? 0 : 0;
+  // The window the loaded model serves, not the most its card allows: a
+  // served engine loads with a fixed window (32K by default) however large
+  // the card's maximum is. With several instances of the model a request can
+  // land on any of them, so the smallest window is the one to count on.
+  const servedContextLength = useMemo(() => {
+    if (!selectedModelId) return 0;
+    const windows = readyInstances
+      .filter((instance) => instance.modelId === selectedModelId
+        && (instance.status === 'ready' || instance.status === 'running'))
+      .map((instance) => instance.contextTokenLimit)
+      .filter((limit): limit is number => typeof limit === 'number' && limit > 0);
+    return windows.length > 0 ? Math.min(...windows) : 0;
+  }, [readyInstances, selectedModelId]);
+  const contextLength = servedContextLength
+    || (selectedModelId ? modelContextLengths[selectedModelId] ?? 0 : 0);
 
   const supportsThinking = selectedModelId
     ? (modelThinkingToggleSupport[selectedModelId] ?? false)

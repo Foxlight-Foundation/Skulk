@@ -583,6 +583,7 @@ export function App() {
         isEmbedding,
         supportsTextChat,
         speculation,
+        contextTokenLimit: inner.contextTokenLimit ?? null,
       });
     }
     return cards;
