@@ -269,8 +269,11 @@ node in `last_seen`, computes three ages:
 
 The **effective age** is the youngest of the three. A node whose effective age
 exceeds `NODE_LIVENESS_TIMEOUT` (30 seconds, in `shared/types/telemetry.py`) is
-timed out. Ages use the time the reading was received locally, never the
-sender's clock. Any one signal keeps a node alive, so a defect in the heartbeat
+timed out. The heartbeat and telemetry ages use the time the reading was
+received locally. The last-event age does not: the master's `last_seen` keeps
+the timestamp the node put on its own `NodeGatheredInfo`, so a node whose clock
+runs ahead can look fresher than it is while its heartbeat and telemetry are
+missing. Any one signal keeps a node alive, so a defect in the heartbeat
 collector cannot remove a node that is still publishing other telemetry. A
 heartbeat late by ten seconds (`NODE_HEARTBEAT_GAP_WARNING`) logs one warning,
 and one recovery line when it returns.

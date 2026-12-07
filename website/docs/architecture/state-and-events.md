@@ -560,8 +560,9 @@ in the [API guide](../api-guide.md).
 - **`last_seen` on the master can differ from the followers' copy.** The master
   applies a `NodeGatheredInfo` with the sender's timestamp, then replaces the
   timestamp with its own before logging and broadcasting it, so followers
-  record the master's time. Liveness does not depend on it (see
-  [Cluster](./cluster.md)).
+  record the master's time. The master's copy is one of the three liveness
+  ages, so a sender's clock skew can affect a timeout when that node's
+  heartbeat and telemetry are stale or missing (see [Cluster](./cluster.md)).
 - **Mixed builds are not supported.** A snapshot or event from another build
   with different fields is refused.
 

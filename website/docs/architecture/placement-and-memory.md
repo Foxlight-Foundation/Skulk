@@ -29,12 +29,20 @@ Two rules shape everything on this page:
 ## How it works
 
 A placement starts as a `PlaceInstance` command (from the dashboard,
-`POST /place_instance`, the steward, or a repair) or as a `CreateInstance`
-command carrying a caller-built exact instance (`POST /instance`). The master
-handles it in its command loop, one command at a time, with `place_instance`
-in `master/placement.py`. The result is a new instance, announced as an
-`InstanceCreated` event; the workers on the chosen nodes then download and load
-it.
+`POST /place_instance`, the steward, or a repair). The master handles it in its
+command loop, one command at a time, with `place_instance` in
+`master/placement.py`, which runs the whole flow below. The result is a new
+instance, announced as an `InstanceCreated` event; the workers on the chosen
+nodes then download and load it.
+
+An **exact** placement is different. A `CreateInstance` command
+(`POST /instance`) carries an instance the caller built, and the master adds it
+with `add_instance_to_placements` rather than planning it: it checks the card
+and the memory fit, but it does not recheck current topology or whether each
+node still supports the chosen engine and build. A client that creates exact
+instances must take a fresh preview for its target, check live node support
+before submitting, and keep checking support and readiness afterwards, as the
+[API guide](../api-guide.md) says.
 
 ```mermaid
 flowchart TB
@@ -348,8 +356,10 @@ node ever recomputes a decision from its own, possibly different, view:
   MLX, the RDMA device matrix and coordinator for `MlxJaccl`, or the donor
   endpoints for RPC.
 
-The instance ID is the command ID, so a client can match its acknowledgement
-to exactly one instance.
+For a `PlaceInstance`, the instance ID is the command ID, so a client can match
+its acknowledgement to exactly one instance. An exact `CreateInstance` keeps
+the instance ID the caller chose and gets its own command ID; the API returns
+both, and a client must look the instance up by its instance ID.
 
 ### 9. Context window sizing
 

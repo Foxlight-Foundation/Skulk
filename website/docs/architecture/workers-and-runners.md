@@ -626,8 +626,9 @@ Related parts:
 - **Engines that do not queue hold the planning loop.** In-process llama.cpp,
   llama-server and vLLM read one generation past their slots and then block, so
   the worker plans nothing (including a cancel) until a slot frees.
-- **An election restarts every runner on every node.** Serving pauses for about
-  one model load.
+- **A change of master restarts every runner on every node.** Serving pauses
+  for about one model load. An election that re-elects the current master
+  (after a peer joins, say) keeps its session, and nothing restarts.
 - **Tensor parallelism needs a sharding strategy** for the model's family;
   other families can only use pipeline parallelism.
 - **Knobs worth knowing:** `SKULK_WARMUP_DEADLINE_SECONDS`,
