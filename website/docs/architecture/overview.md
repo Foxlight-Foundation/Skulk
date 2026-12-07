@@ -96,12 +96,16 @@ flowchart TB
 
 ## The four planes
 
-Everything that crosses between nodes travels on one of four planes. Each has
-its own rules, so a flood on one cannot starve another.
+Everything that crosses between nodes travels on one of four planes. Each plane
+has its own rules and its own queues inside Skulk. Telemetry, election and
+model output also have their own transport queues, so a flood of readings or
+tokens cannot hold up control or election traffic. Authority messages have
+their own queue inside Skulk but share the default gossip transport with
+ordinary control traffic.
 
 | Plane | What travels | Ordered? | Kept? | Topics |
 |---|---|---|---|---|
-| **Control** | Commands, the events that change cluster state, election, downloads, state sync | Yes, by the master | Events, in the event log | `COMMANDS`, `GLOBAL_EVENTS`, `LOCAL_EVENTS`, `LOCAL_EVENT_RECEIPTS`, `ELECTION_MESSAGES`, `DOWNLOAD_COMMANDS`, `STATE_SYNC_MESSAGES`, `CONNECTION_MESSAGES` |
+| **Control** | Commands, the events that change cluster state, election, downloads, state sync | Commands and events: yes, by the master. Election, download and connection messages are handled directly by the nodes that receive them. | Events only, in the event log | `COMMANDS`, `GLOBAL_EVENTS`, `LOCAL_EVENTS`, `LOCAL_EVENT_RECEIPTS`, `ELECTION_MESSAGES`, `DOWNLOAD_COMMANDS`, `STATE_SYNC_MESSAGES`, `CONNECTION_MESSAGES` |
 | **Telemetry** | Each node's latest readings: resources, heartbeat, downloads in progress, installed models | No; latest value wins | No | `TELEMETRY` |
 | **Data** | Model output, media in and out, realtime audio, traces | Per stream | No | `DATA`, `PROVIDER_DATA`, `REALTIME_AUDIO`, `SPEECH_MEDIA`, `VISION_MEDIA`, `OUTPUT_MEDIA`, `TRACE_DATA` |
 | **Authority** | Signed votes for operator identity and device authority | By its own consensus | Its own log | `AUTHORITY_MESSAGES` |
@@ -114,8 +118,10 @@ Rules that follow from this:
 - **Bytes never enter the event log.** Tokens, images, audio and video travel
   on the data plane. Events carry only what is needed to agree on what
   happened.
-- **Telemetry is not state.** It can be lost or arrive late; nothing that must
-  be agreed depends on it.
+- **Telemetry is an observation, not a decision.** The master reads it (free
+  memory, GPU readings, heartbeats) when it places a model or decides a node
+  is gone, and records what it decided as an event. Telemetry itself can be
+  lost or arrive late, and is never replayed.
 - **Secrets and authority stay off the shared state.** Operator identity,
   paired devices and their keys live in their own encrypted store and signed
   log, never in `State`, telemetry or diagnostics.
@@ -139,12 +145,13 @@ A model is placed first, then asked. Placing it:
 Then a chat request, from the client to the answer:
 
 1. **The API takes it.** Any node with an API accepts the request, turns it
-   into Skulk's internal form, checks the model's card for what the model can
-   do, and picks a running instance. If none is running, the request is
-   refused rather than placing the model.
-2. **The task is dispatched.** The API sends the task to the master, which
-   orders it as an event; the worker on the chosen node hands it to its
-   runner.
+   into Skulk's internal form, and checks the model's card for what the model
+   can do. If the model isn't running, the request is refused rather than
+   placing the model.
+2. **The master assigns it.** The API sends a command to the master, which
+   picks a running instance of the model (or the one the caller named) and
+   records the task as an event. The worker on that instance's node hands the
+   task to its runner.
 3. **The answer streams back.** The runner sends output on the data plane
    directly to the API node that took the request, which streams it to the
    client.
