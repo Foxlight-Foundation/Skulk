@@ -4,8 +4,8 @@ title: Next release
 sidebar_position: 0
 ---
 
-Changes merged after Skulk 2.0.2 appear here. The
-[2.0.2 release notes](2.0.2.md) describe the release itself.
+Changes merged after Skulk 2.0.3 appear here. The
+[2.0.3 release notes](2.0.3.md) describe the release itself.
 
 If a remote model's output connection is known to be disconnected, Chat and
 API requests now end with an actionable `data_plane_unavailable` error instead

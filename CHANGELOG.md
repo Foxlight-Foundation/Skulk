@@ -7,6 +7,8 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+## [2.0.3] - 2026-12-07
+
 - The dashboard chat follows each model's own reasoning controls. A model
   that accepts only part of the effort scale (Qwen 4: low, high and max)
   gets an effort picker beside the Thinking button, and the chosen level is
@@ -198,21 +200,30 @@ This project records release notes here and mirrors public-facing notes in
 - A cluster that uses no add-on engine behaves as before. See
   [Add-on engines](website/docs/add-on-engines.md).
 
-### Windows management node
+### Windows 11 desktop, inference, media engines, and capabilities
 
-- A Skulk node now starts on Windows from a source checkout, as a management node only. It
-  joins a cluster by discovery, syncs state, connects the data transport and leaves cleanly;
-  it never runs an inference engine. Windows always declares management participation, and
-  asking for `full` or `ffn_only` there is refused at startup. Ctrl-Break requests the same
-  orderly shutdown that SIGTERM does on macOS and Linux. No compiler is needed: the Rust
-  networking bindings install as a published wheel (CPython 3.13). Not built yet on Windows:
-  an installer, signed installs, an unattended service and capability hosting.
+- Skulk now ships on Windows 11 (`x86_64`) as a full inference, media, and capability host,
+  matching Apple Silicon macOS and Linux (`amd64` / `arm64`). A signed per-user **Skulk for
+  Windows** `.msi` notification-area app installs under `%LOCALAPPDATA%\Programs\Skulk` without
+  requiring administrator privileges, manages node start/stop and cluster namespaces, and checks
+  for signed updates.
+- Windows nodes default to `full` participation (`--no-worker` and
+  `SKULK_NODE_PARTICIPATION=management` remain supported), observe GPUs through DXGI and NVML,
+  supervise native sidecars in kill-on-close Win32 Job Objects, and run:
+  - **GGUF text, vision, and embedding inference** via managed `llama-server` builds (NVIDIA
+    CUDA + `cudart`, Intel/AMD Vulkan, and CPU), including multi-node `llama.cpp` RPC pools.
+  - **Local music generation** via pinned `audio.cpp` `win_amd64` wheels (`skulk-audio-cpp-cuda`,
+    `skulk-audio-cpp-vulkan`, and `skulk-audio-cpp-cpu`), with DXGI shared-memory admission for
+    integrated Intel and AMD GPUs alongside discrete VRAM accounting.
+  - **Local image generation and editing** via pinned `stable-diffusion.cpp` `win_amd64` wheels
+    (`skulk-stable-diffusion-cpp-cuda` and `skulk-stable-diffusion-cpp-vulkan`).
+  - **Four-platform Store capabilities** (`windows-x86_64` alongside `macos-arm64`,
+    `linux-glibc-x86_64`, and `linux-glibc-aarch64`) over owner-only Windows named pipes,
+    sealed `--copies` runtimes, and `--lifetime-stdin` owner supervision.
 - Installs on macOS and Linux resolve the same packages as before, with one exception: the
-  `foxlight-model-preservation` pin moves from 0.29.0 to 0.38.0 on every platform, because
-  0.38.0 is the first release that imports on Windows.
-- The Windows bindings wheel workflow no longer rebuilds when it publishes. It promotes the
-  wheel of an earlier tested run, after checking that the Rust sources are unchanged and
-  that the wheel has the expected SHA-256.
+  `foxlight-model-preservation` pin moves from 0.29.0 to 0.38.0 on every platform.
+- The Windows bindings and media-engine wheel workflows promote tested build artifacts by
+  verified SHA-256 digest instead of rebuilding at publish time.
 
 ### Management nodes and the master role
 

@@ -24,9 +24,9 @@ Choose the path that matches the machine:
 
 ## macOS
 
-Download the pinned Skulk 2.0.2 signed and notarized app directly:
+Download the pinned Skulk 2.0.3 signed and notarized app directly:
 
-**[Download Skulk 2.0.2 for Apple Silicon (.dmg)](https://releases.foxlight.ai/desktop/macos/2.0.2/1/Skulk-2.0.2-1-macOS-arm64.dmg)**
+**[Download Skulk 2.0.3 for Apple Silicon (.dmg)](https://releases.foxlight.ai/desktop/macos/2.0.3/1/Skulk-2.0.3-1-macOS-arm64.dmg)**
 
 Open the DMG, drag **Skulk** to **Applications**, eject the DMG, and open Skulk
 from Applications. macOS verifies the Developer ID signature and stapled
@@ -160,8 +160,11 @@ sudo loginctl enable-linger "$USER"
 
 ## Windows
 
-Download the signed per-user **Skulk for Windows** `.msi` installer from the
-[Skulk download page](https://foxlight.ai/skulk#install) (or follow
+Download the pinned signed per-user **Skulk 2.0.3 for Windows** `.msi` installer directly:
+
+**[Download Skulk 2.0.3 for Windows (.msi)](https://releases.foxlight.ai/desktop/windows/2.0.3/4/Skulk-2.0.3-build4-windows-x64.msi)**
+
+You can also grab the latest installer from the [Skulk download page](https://foxlight.ai/skulk#install) (or follow
 [Windows nodes](windows-nodes.md) for a source checkout). Every executable and
 native library inside the bundle is Authenticode-signed by FoxlightAI Inc., and
 the MSI installs under `%LOCALAPPDATA%\Programs\Skulk` without requiring

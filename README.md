@@ -10,7 +10,7 @@
 
 [![Documentation](https://img.shields.io/badge/docs-documentation-2ea44f?style=flat-square&logo=readthedocs&logoColor=white)](https://docs.foxlight.ai/skulk/)
 [![Install Skulk](https://img.shields.io/badge/docs-install_skulk-2ea44f?style=flat-square&logo=readthedocs&logoColor=white)](https://docs.foxlight.ai/skulk/install/)
-[![Release Notes](https://img.shields.io/badge/release_notes-v2.0.2-2ea44f?style=flat-square&logo=readthedocs&logoColor=white)](https://docs.foxlight.ai/skulk/release-notes/2.0.2/)
+[![Release Notes](https://img.shields.io/badge/release_notes-v2.0.3-2ea44f?style=flat-square&logo=readthedocs&logoColor=white)](https://docs.foxlight.ai/skulk/release-notes/2.0.3/)
 [![Architecture](https://img.shields.io/badge/docs-architecture-2ea44f?style=flat-square&logo=readthedocs&logoColor=white)](https://docs.foxlight.ai/skulk/architecture/)
 
   <br>
@@ -55,11 +55,15 @@ desktop control for starting the node, opening the dashboard, and viewing logs.
 
 **Apple Silicon macOS 15 or newer:**
 
-[Download the signed and notarized Skulk 2.0.2 DMG](https://releases.foxlight.ai/desktop/macos/2.0.2/1/Skulk-2.0.2-1-macOS-arm64.dmg), or install with Homebrew:
+[Download the signed and notarized Skulk 2.0.3 DMG](https://releases.foxlight.ai/desktop/macos/2.0.3/1/Skulk-2.0.3-1-macOS-arm64.dmg), or install with Homebrew:
 
 ```bash
 brew install --cask Foxlight-Foundation/skulk/skulk
 ```
+
+**Windows 11 (`x86_64`):**
+
+[Download the signed Skulk 2.0.3 for Windows (.msi)](https://releases.foxlight.ai/desktop/windows/2.0.3/4/Skulk-2.0.3-build4-windows-x64.msi) per-user installer (no administrator privileges required).
 
 **Ubuntu or Debian desktop (`amd64` or `arm64`):**
 
@@ -702,7 +706,7 @@ The full documentation site is published at
 [docs.foxlight.ai/skulk](https://docs.foxlight.ai/skulk/).
 Highlights:
 
-- [Install Skulk](https://docs.foxlight.ai/skulk/install/) (recommended macOS and Linux apps, headless Linux, and source/development paths)
+- [Install Skulk](https://docs.foxlight.ai/skulk/install/) (recommended macOS, Windows, and Linux apps, headless Linux, and source/development paths)
 - [Source builds & runtime paths](https://docs.foxlight.ai/skulk/build-and-runtime/) (source installer and engine provisioning) and [Node doctor](https://docs.foxlight.ai/skulk/node-doctor/)
 - [AMD / Strix Halo node guide](https://docs.foxlight.ai/skulk/amd-strix-halo-nodes/) (heterogeneous clusters, the llama.cpp engine)
 - [Speech providers and realtime transcription](https://docs.foxlight.ai/skulk/speech-fabric-realtime/) (TTS, STT, and the realtime WebSocket)
@@ -712,7 +716,7 @@ Highlights:
 - [Thunderbolt clustering](https://docs.foxlight.ai/skulk/thunderbolt-clustering/) and [RDMA on macOS](https://docs.foxlight.ai/skulk/build-and-runtime/)
 - [Speculative decoding](https://docs.foxlight.ai/skulk/speculative-decoding/)
 - [API guide](https://docs.foxlight.ai/skulk/api-guide/) and [architecture](https://docs.foxlight.ai/skulk/architecture/)
-- [Release notes](https://docs.foxlight.ai/skulk/release-notes/2.0.2/)
+- [Release notes](https://docs.foxlight.ai/skulk/release-notes/2.0.3/)
 - [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## Contributing
