@@ -1150,6 +1150,11 @@ def registry_supported_backends_for_node(
         required_cuda_class = AUDIO_CPP_CUDA_TARGETS_BY_BUILD.get(
             engine_builds.get(backend, engine_builds.get("audio_cpp", ""))
         )
+        observed_cuda_sms = {
+            hardware_class
+            for hardware_class in hardware_classes
+            if hardware_class.startswith("nvidia:sm-")
+        }
         for claim in support_claims:
             if claim.status != "supported":
                 continue
@@ -1160,10 +1165,10 @@ def registry_supported_backends_for_node(
                     not audio_cpp_cuda_hardware_matches(
                         required_cuda_class, hardware_classes
                     )
-                    or required_cuda_class not in claim.hardware_classes
+                    or not (observed_cuda_sms <= set(claim.hardware_classes))
                 )
             ):
-                # A managed CUDA wheel contains one compiled SM target. A broad
+                # A managed CUDA wheel contains fixed compiled SM targets. A broad
                 # claim must not authorize it through the CPU/override path.
                 continue
             if claim.hardware_classes and not (

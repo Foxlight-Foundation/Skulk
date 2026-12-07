@@ -10,6 +10,7 @@ from skulk.api.types.api import MusicCapabilitySection
 from skulk.shared.backends import (
     GB10_AUDIO_CPP_CUDA_BUILD,
     L40S_AUDIO_CPP_CUDA_BUILD,
+    WINDOWS_AUDIO_CPP_CUDA_BUILD,
     platform_compatible_backends,
     resolve_node_backend,
 )
@@ -327,6 +328,16 @@ def test_music_signed_support_omits_aggregate_engine_tag(
         (L40S_AUDIO_CPP_CUDA_BUILD, ("nvidia:sm-8.9",), ("nvidia:sm-8.9", "amd"), False),
         (GB10_AUDIO_CPP_CUDA_BUILD, ("nvidia:sm-12.1",), ("nvidia:sm-12.1", "amd"), False),
         (GB10_AUDIO_CPP_CUDA_BUILD, ("nvidia:sm-12.1",), ("nvidia:sm-12.1", "nvidia:sm-9.0"), False),
+        (WINDOWS_AUDIO_CPP_CUDA_BUILD, (), ("nvidia:sm-8.9",), False),
+        (WINDOWS_AUDIO_CPP_CUDA_BUILD, ("nvidia",), ("nvidia:sm-8.9", "nvidia"), False),
+        (WINDOWS_AUDIO_CPP_CUDA_BUILD, ("nvidia:sm-7.5",), ("nvidia:sm-7.5",), True),
+        (WINDOWS_AUDIO_CPP_CUDA_BUILD, ("nvidia:sm-8.0",), ("nvidia:sm-8.0",), True),
+        (WINDOWS_AUDIO_CPP_CUDA_BUILD, ("nvidia:sm-8.6",), ("nvidia:sm-8.6",), True),
+        (WINDOWS_AUDIO_CPP_CUDA_BUILD, ("nvidia:sm-8.9",), ("nvidia:sm-8.9",), True),
+        (WINDOWS_AUDIO_CPP_CUDA_BUILD, ("nvidia:sm-8.9",), ("nvidia:sm-8.0",), False),
+        (WINDOWS_AUDIO_CPP_CUDA_BUILD, ("nvidia:sm-9.0",), ("nvidia:sm-9.0",), False),
+        (WINDOWS_AUDIO_CPP_CUDA_BUILD, ("nvidia:sm-8.9",), ("nvidia:sm-8.9", "nvidia:sm-8.0"), False),
+        (WINDOWS_AUDIO_CPP_CUDA_BUILD, ("nvidia:sm-8.9",), ("nvidia:sm-8.9", "amd"), False),
     ],
 )
 def test_managed_cuda_build_requires_exact_signed_sm_even_for_ready_cache(

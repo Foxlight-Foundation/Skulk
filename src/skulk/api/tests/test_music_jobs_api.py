@@ -36,11 +36,18 @@ from skulk.shared.backends import (
     AUDIO_CPP_CUDA_BUILDS_BY_ARCHITECTURE,
     GB10_AUDIO_CPP_CUDA_BUILD,
     L40S_AUDIO_CPP_CUDA_BUILD,
+    WINDOWS_AUDIO_CPP_CUDA_BUILD,
 )
 from skulk.shared.models.model_cards import ModelCard, ModelId
 from skulk.shared.topology import Topology
 from skulk.shared.types.chunks import MusicChunk
-from skulk.shared.types.commands import MusicGeneration, PrepareAudioCpp, TaskCancelled
+from skulk.shared.types.commands import (
+    CreateInstance,
+    MusicGeneration,
+    PlaceInstance,
+    PrepareAudioCpp,
+    TaskCancelled,
+)
 from skulk.shared.types.common import CommandId, NodeId, SystemId
 from skulk.shared.types.events import AudioCppPreparationCompleted
 from skulk.shared.types.memory import Memory
@@ -1391,3 +1398,261 @@ async def test_music_cancel_send_failure_removes_marker(
         await api._cancel_music_job(command_id)
 
     assert command_id not in api._cancelled_command_ids
+
+
+@pytest.mark.parametrize(
+    ("architecture", "hardware_classes", "expected_variant", "resolved_backend", "build"),
+    [
+        (
+            "x86_64",
+            frozenset({"platform:win32"}),
+            "cpu",
+            "audio_cpp-cpu",
+            "win-cpu-build",
+        ),
+        (
+            "amd64",
+            frozenset({"platform:win32", "intel:pci-8086-46d4"}),
+            "vulkan",
+            "audio_cpp-vulkan",
+            "win-vulkan-build",
+        ),
+        (
+            "x86_64",
+            frozenset({"platform:win32", "nvidia", "nvidia:sm-7.5"}),
+            "cuda",
+            "audio_cpp-cuda",
+            WINDOWS_AUDIO_CPP_CUDA_BUILD,
+        ),
+        (
+            "x86_64",
+            frozenset({"platform:win32", "nvidia", "nvidia:sm-8.0"}),
+            "cuda",
+            "audio_cpp-cuda",
+            WINDOWS_AUDIO_CPP_CUDA_BUILD,
+        ),
+        (
+            "x86_64",
+            frozenset({"platform:win32", "nvidia", "nvidia:sm-8.6"}),
+            "cuda",
+            "audio_cpp-cuda",
+            WINDOWS_AUDIO_CPP_CUDA_BUILD,
+        ),
+        (
+            "amd64",
+            frozenset({"platform:win32", "nvidia", "nvidia:sm-8.9"}),
+            "cuda",
+            "audio_cpp-cuda",
+            WINDOWS_AUDIO_CPP_CUDA_BUILD,
+        ),
+    ],
+)
+async def test_windows_public_music_mounts_prepare_ordinary_and_exact_routes(
+    monkeypatch: pytest.MonkeyPatch,
+    architecture: str,
+    hardware_classes: frozenset[str],
+    expected_variant: str,
+    resolved_backend: str,
+    build: str,
+) -> None:
+    """Windows-only clusters mount audio.cpp music models via both public routes."""
+    card = _card()
+    node = NodeId("win-music-node")
+    runner = RunnerId("win-music-runner")
+    topology = Topology()
+    topology.add_node(node)
+    initial = NodeResources(
+        backends=frozenset(),
+        architecture=architecture,
+        engine_builds={},
+        hardware_classes=hardware_classes,
+    )
+    ready = initial.model_copy(
+        update={
+            "backends": frozenset({"audio_cpp", resolved_backend}),
+            "engine_builds": {resolved_backend: build},
+        }
+    )
+    memory = MemoryUsage.from_bytes(
+        ram_total=Memory.from_gb(16).in_bytes,
+        ram_available=Memory.from_gb(12).in_bytes,
+        swap_total=0,
+        swap_available=0,
+    )
+    system = (
+        {
+            node: SystemPerformanceProfile(
+                accelerator=AcceleratorMetrics(
+                    vendor="nvidia" if expected_variant == "cuda" else "intel",
+                    vram_total_bytes=Memory.from_gb(8).in_bytes,
+                )
+            )
+        }
+        if expected_variant in {"cuda", "vulkan"}
+        else {}
+    )
+    api: Any = object.__new__(API)
+    api.node_id = NodeId("win-api-node")
+    api.paused = False
+    api.paused_ev = anyio.Event()
+    api.state = SimpleNamespace(
+        topology=topology,
+        instances={},
+        instance_failures=(),
+        node_network={},
+        downloads={},
+        engine_package_needs={},
+        model_engine_orders={},
+    )
+    def passthrough_downloads(downloads: dict[object, object]) -> dict[object, object]:
+        return downloads
+
+    def no_remote_code_approvals(_api: API) -> frozenset[str]:
+        return frozenset()
+
+    def no_engine_install(_api: API, _inst: object) -> None:
+        return None
+
+    api._telemetry_view = SimpleNamespace(
+        node_resources={node: initial},
+        node_memory={node: memory},
+        node_system=system,
+        effective_downloads=passthrough_downloads,
+    )
+    api._audio_cpp_prepare_events = {}
+    api._audio_cpp_prepare_results = {}
+    monkeypatch.setattr(
+        API, "_load_authorized_model_card", AsyncMock(return_value=card)
+    )
+    monkeypatch.setattr(
+        API, "_cluster_remote_code_approvals", no_remote_code_approvals
+    )
+    monkeypatch.setattr(API, "_engine_install_for_instance", no_engine_install)
+
+    sent_commands: list[object] = []
+
+    async def handle_send(command: object) -> None:
+        sent_commands.append(command)
+        if isinstance(command, PrepareAudioCpp):
+            assert command.target_node == node
+            if expected_variant == "cpu" and command.variant == "vulkan":
+                api._audio_cpp_prepare_results[command.command_id] = (
+                    AudioCppPreparationCompleted(
+                        request_id=command.command_id,
+                        target_node=node,
+                        owner_node=command.owner_node,
+                        success=False,
+                        error="no usable vulkan device on CPU-only host",
+                    )
+                )
+                api._audio_cpp_prepare_events[command.command_id].set()
+                return
+            assert command.variant == expected_variant
+            api._audio_cpp_prepare_results[command.command_id] = (
+                AudioCppPreparationCompleted(
+                    request_id=command.command_id,
+                    target_node=node,
+                    owner_node=command.owner_node,
+                    success=True,
+                    resources=ready,
+                )
+            )
+            api._audio_cpp_prepare_events[command.command_id].set()
+
+    api._send = AsyncMock(side_effect=handle_send)
+
+    # 1. Ordinary mount route (/place_instance)
+    await api.place_instance(PlaceInstanceParams(model_id=card.model_id))
+    prepare_calls = [c for c in sent_commands if isinstance(c, PrepareAudioCpp)]
+    assert prepare_calls[-1].variant == expected_variant
+    assert isinstance(sent_commands[-1], PlaceInstance)
+    assert sent_commands[-1].prepared_node_resources == {node: ready}
+
+    # 2. Exact mount route (/instance)
+    sent_commands.clear()
+    exact_instance = MlxRingInstance(
+        instance_id=InstanceId(),
+        shard_assignments=ShardAssignments(
+            model_id=card.model_id,
+            runner_to_shard={
+                runner: PipelineShardMetadata(
+                    model_card=card,
+                    device_rank=0,
+                    world_size=1,
+                    start_layer=0,
+                    end_layer=1,
+                    n_layers=1,
+                    resolved_backend=resolved_backend,
+                )
+            },
+            node_to_runner={node: runner},
+        ),
+        hosts_by_node={node: []},
+        ephemeral_port=52415,
+    )
+    await api.create_instance(CreateInstanceParams(instance=exact_instance))
+    assert len(sent_commands) == 2
+    assert isinstance(sent_commands[0], PrepareAudioCpp)
+    assert isinstance(sent_commands[1], CreateInstance)
+    assert sent_commands[1].prepared_node_resources == {node: ready}
+
+
+@pytest.mark.parametrize(
+    ("platform_class", "architecture", "sm_class"),
+    [
+        # Linux x86_64 wheel only compiles SM 8.9; Windows SM 8.0/7.5 must not leak to Linux.
+        ("platform:linux", "x86_64", "nvidia:sm-8.0"),
+        ("platform:linux", "x86_64", "nvidia:sm-7.5"),
+        # Windows x86_64 wheel compiles 75/80/86/89; SM 9.0/12.1/6.1 must fail closed.
+        ("platform:win32", "x86_64", "nvidia:sm-9.0"),
+        ("platform:win32", "x86_64", "nvidia:sm-12.1"),
+        ("platform:win32", "arm64", "nvidia:sm-8.9"),
+    ],
+)
+async def test_platform_specific_cuda_sm_targets_do_not_bleed_across_os(
+    platform_class: str,
+    architecture: str,
+    sm_class: str,
+) -> None:
+    """Windows multi-SM CUDA wheel support never widens Linux or uncompiled SMs."""
+    node = NodeId("cuda-mismatch-node")
+    topology = Topology()
+    topology.add_node(node)
+    resources = NodeResources(
+        backends=frozenset(),
+        architecture=architecture,
+        engine_builds={},
+        hardware_classes=frozenset({platform_class, "nvidia", sm_class}),
+    )
+    memory = MemoryUsage.from_bytes(
+        ram_total=Memory.from_gb(32).in_bytes,
+        ram_available=Memory.from_gb(24).in_bytes,
+        swap_total=0,
+        swap_available=0,
+    )
+    api: Any = object.__new__(API)
+    api.node_id = NodeId("api-node")
+    api.state = SimpleNamespace(
+        topology=topology, instances={}, engine_package_needs={}
+    )
+    api._telemetry_view = SimpleNamespace(
+        node_resources={node: resources},
+        node_memory={node: memory},
+        node_system={
+            node: SystemPerformanceProfile(
+                accelerator=AcceleratorMetrics(
+                    vendor="nvidia", vram_total_bytes=Memory.from_gb(16).in_bytes
+                )
+            )
+        },
+    )
+    api._audio_cpp_prepare_events = {}
+    api._audio_cpp_prepare_results = {}
+    api._send = AsyncMock()
+
+    with pytest.raises(HTTPException) as error:
+        await api._prepare_music_engine_for_mount(
+            _card(), set(), requested_backend="audio_cpp-cuda"
+        )
+    assert error.value.status_code == 503
+    api._send.assert_not_awaited()
