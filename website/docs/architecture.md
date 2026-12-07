@@ -2052,6 +2052,13 @@ switches that sync to `uv sync --inexact` so such plugins survive restarts.
 On a GPU Linux node the wrapper also checks that the llama.cpp Python binding
 still offloads to the GPU and rebuilds it from source once if it does not. It
 skips that check on macOS, where the CUDA or Vulkan rebuild cannot succeed.
+The rebuild is watched while it runs, so that it cannot hold a node's startup
+for long. An early attempt that is still downloading slowly after two minutes
+is started over, because a fresh connection is usually fast; an attempt that
+writes no file and uses no CPU for five minutes is stopped; and all attempts
+together get 45 minutes (`SKULK_LLAMA_WHEEL_REBUILD_MAX_SECONDS`). A rebuild
+that is stopped leaves the node without the in-process GGUF engine until its
+next start, when it is tried again.
 
 ## The inference engine
 
