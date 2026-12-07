@@ -341,9 +341,11 @@ const ThinkingBtn = styled.button<{ $active: boolean }>`
 
 const EffortGroup = styled.span`
   display: inline-flex;
-  flex-shrink: 0;
+  /* The header row does not wrap on desktop widths and the form clips what
+     overflows, so in a narrow chat column the levels stack inside the group
+     instead of running past the form's edge. Each label stays on one line. */
+  flex-wrap: wrap;
   gap: 4px;
-  /* Keep each level on one line when the form column is narrow. */
   white-space: nowrap;
 `;
 
