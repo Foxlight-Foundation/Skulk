@@ -7,6 +7,10 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- The chat header shows the context window the loaded model serves. It used to
+  show the model card's maximum, which for Qwen 4 read "1024K ctx" while the
+  loaded instance served 32K.
+
 - The dashboard chat follows each model's own reasoning controls. A model
   that accepts only part of the effort scale (Qwen 4: low, high and max)
   gets an effort picker beside the Thinking button, and the chosen level is
