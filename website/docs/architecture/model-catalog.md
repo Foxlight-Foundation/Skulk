@@ -186,13 +186,20 @@ The same refresh also reads three auxiliary signed targets:
 
 | Target | What it holds | If absent or unavailable |
 |---|---|---|
-| `v1/gguf-metadata.json` | Header facts read from each signed GGUF file (below) | Cards load without header evidence |
+| `v1/gguf-metadata.json` | Header facts read from each signed GGUF file (below) | Absent: cards load without header evidence. Listed but failing to download or verify: the whole refresh fails (see below) |
 | `v1/engine-support.json` | The engine-support matrix: which engines implement which architecture and artifact format, plus qualification records | Its own 30-day cache; placement falls back to card-declared engines |
 | `v1/advisories.json` | Warn-only security notices | An empty list; the previous notices stay in memory |
 
 Each has its own hash-bound cache. The support matrix and the GGUF metadata
 must carry the same version as the signed `targets` role that delivered them,
 so a stale file cannot be paired with newer metadata.
+
+The GGUF metadata is fetched inside the catalog refresh, so when the registry
+lists it and it then fails to download, parse or match the `targets` version,
+the refresh fails as a whole. The node keeps serving its last-known-good
+catalog; a node that has none yet has no signed catalog until a refresh
+succeeds. A listed signed file that will not verify is treated as a fault, not
+skipped.
 
 ### GGUF header evidence
 
