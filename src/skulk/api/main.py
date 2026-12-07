@@ -4423,7 +4423,11 @@ class API:
             memory = node_ram.get(node_id)
             if resources is None or memory is None or resources.participation != "full":
                 continue
-            gpu_pool = node_vram.get(node_id) or node_shared_gpu.get(node_id)
+            gpu_pool = (
+                vram
+                if (vram := node_vram.get(node_id)) is not None
+                else node_shared_gpu.get(node_id)
+            )
             available = max(
                 min(
                     memory.ram_available, gpu_working_set_ceiling(memory.ram_total)

@@ -274,12 +274,12 @@ def shared_unified_gpu_memory_by_node(
     invalid_nodes: set[NodeId] = set()
     for instance in instances.values():
         if isinstance(instance, LlamaRpcInstance):
-            if any(
-                shard.model_card.music is not None
-                and shard.model_card.music.native is not None
-                for shard in instance.shard_assignments.runner_to_shard.values()
-            ):
-                invalid_nodes.update(instance.shard_assignments.node_to_runner)
+            # Unlike discrete VRAM, DXGI carve-less UMA GPUs expose only total
+            # shared-memory caps (no live free-GPU telemetry), and llama.cpp
+            # RPC splits weights/KV dynamically across driver and donor ranks.
+            # Conservatively block additional GPU admission on every RPC member
+            # node while still allowing non-GPU CPU fallback.
+            invalid_nodes.update(instance.shard_assignments.node_to_runner)
             continue
         assignments = instance.shard_assignments
         for node_id, runner_id in assignments.node_to_runner.items():

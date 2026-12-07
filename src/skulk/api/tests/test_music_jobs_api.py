@@ -2076,6 +2076,83 @@ async def test_windows_unified_igpu_reservations_and_unmeasured_discrete_refusal
         )
         assert fallback_shard.resolved_backend == "audio_cpp-cpu"
 
+    # 2d. Retained LlamaRpcInstance on a carve-less UMA iGPU conservatively blocks
+    # additional GPU admission (0 remaining shared GPU budget) while permitting CPU fallback.
+    from skulk.shared.types.worker.instances import LlamaRpcInstance
+    from skulk.shared.types.worker.shards import RpcDonorShardMetadata
+
+    rpc_donor_node = NodeId("win-rpc-donor")
+    rpc_donor_runner = RunnerId("win-rpc-donor-runner")
+    rpc_card = big_card.model_copy(
+        update={
+            "music": None,
+            "tasks": [],
+            "placement": big_card.placement.model_copy(
+                update={"compatible_backends": ["llama_server-vulkan"]}
+            ),
+        }
+    )
+    rpc_instance = LlamaRpcInstance(
+        instance_id=InstanceId(),
+        shard_assignments=ShardAssignments(
+            model_id=rpc_card.model_id,
+            runner_to_shard={
+                existing_runner: PipelineShardMetadata(
+                    model_card=rpc_card,
+                    device_rank=0,
+                    world_size=2,
+                    start_layer=0,
+                    end_layer=1,
+                    n_layers=1,
+                    resolved_backend="llama_server-vulkan",
+                ),
+                rpc_donor_runner: RpcDonorShardMetadata(
+                    model_card=rpc_card,
+                    device_rank=1,
+                    world_size=2,
+                    start_layer=0,
+                    end_layer=0,
+                    n_layers=1,
+                    resolved_backend="llama_server-vulkan",
+                ),
+            },
+            node_to_runner={node: existing_runner, rpc_donor_node: rpc_donor_runner},
+        ),
+        driver_node=node,
+        donor_endpoints={rpc_donor_node: "198.51.100.10:52420"},
+    )
+    master._pending_instance_reservations = {}
+    master._steward_reserved_placements = {}
+    master.state.instances = {rpc_instance.instance_id: rpc_instance}
+    rpc_shared = master._shared_gpu_memory_for_placement(
+        master._telemetry_view.node_memory,
+        {},
+        master.state.instances,
+        master._telemetry_view.node_resources,
+    )
+    assert rpc_shared[node] == Memory()
+    with pytest.raises(PlacementError, match="Insufficient GPU memory"):
+        master._create_requested_instance(CreateInstance(instance=second_vulkan))
+    rpc_fallback = master._place_requested_instance(
+        PlaceInstance(
+            model_card=big_card,
+            sharding=Sharding.Pipeline,
+            instance_meta=InstanceMeta.MlxRing,
+            min_nodes=1,
+            prepared_node_resources={node: cached},
+        )
+    )
+    rpc_new = [
+        inst
+        for iid, inst in rpc_fallback.items()
+        if iid != rpc_instance.instance_id
+    ]
+    assert len(rpc_new) == 1
+    assert (
+        next(iter(rpc_new[0].shard_assignments.runner_to_shard.values())).resolved_backend
+        == "audio_cpp-cpu"
+    )
+
     # 3. Unmeasured discrete GPUs (unified_memory=False or None, vram_total_bytes=None)
     # remain refused on exact Vulkan mount even when gtt_total_bytes is populated.
     for unmeasured_flag in (False, None):
