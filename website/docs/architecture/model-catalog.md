@@ -179,9 +179,11 @@ root as a copy rather than a symbolic link so Windows accounts can use it).
   listed or placed from; an artifact they match gains its own installed record
   and from then on is listed like any installed model.
 - **Without internet access.** A node that cannot reach the registry fails its
-  refresh like any other outage: the catalog is installed plus custom cards,
-  and signed cards fall back to the last-known-good cache within its 30 days.
-  Skulk has no offline switch; the retired `--offline` flag and
+  refresh like any other outage: signed cards come from the last-known-good
+  cache for up to 30 days, and after that the catalog is installed plus custom
+  cards. The last verified engine-support list stays in use without expiry
+  (`_cached_engine_support_claims`), so an installed model that an installed
+  add-on engine serves keeps launching. Skulk has no offline switch; the retired `--offline` flag and
   `SKULK_OFFLINE` are accepted but change nothing.
 
 The same refresh also reads three auxiliary signed targets:

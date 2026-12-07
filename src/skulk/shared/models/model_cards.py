@@ -453,6 +453,37 @@ def registry_model_cards(catalog: RegistryCatalog) -> list["ModelCard"]:
     return cards
 
 
+async def _cached_engine_support_claims() -> tuple[RegistryEngineSupportClaim, ...]:
+    """Return the last verified engine-support claims, or none.
+
+    Used when the registry cannot be read. The support matrix is what makes an
+    installed engine package eligible for an installed model whose card does
+    not name it, so dropping it on a failed refresh would stop that model from
+    launching on a node that cannot reach the registry, though both are still
+    installed. Like installed cards, the verified copy does not expire here.
+
+    Returns:
+        The active claims from the hash-bound cache, or an empty tuple when no
+        verified copy exists or it cannot be read.
+    """
+    # Tests run without a real registry cache; reading the operator's cache
+    # would make results depend on the machine.
+    if os.environ.get("SKULK_TESTS") == "1":
+        return ()
+    try:
+        support = await to_thread.run_sync(
+            _registry_client.load_cached_engine_support
+        )
+    except Exception as error:  # noqa: BLE001 - optional verified fallback
+        logger.warning(f"cached signed engine support unavailable ({error})")
+        return ()
+    logger.info(
+        "using the last verified signed engine support while the registry is "
+        "unavailable"
+    )
+    return support.active_claims()
+
+
 async def _load_cards_from_registry() -> bool:
     """Refresh a complete registry snapshot and report whether it is authoritative."""
     global _registry_advisories, _registry_engine_support  # noqa: PLW0603
@@ -472,7 +503,7 @@ async def _load_cards_from_registry() -> bool:
             "installed and custom models until it answers"
         )
         _registry_current_cards.clear()
-        _registry_engine_support = ()
+        _registry_engine_support = await _cached_engine_support_claims()
         for model_id, card in tuple(_card_cache.items()):
             if card.registry_card_id is not None and not card.is_custom:
                 del _card_cache[model_id]
