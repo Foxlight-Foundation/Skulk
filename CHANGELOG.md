@@ -7,6 +7,15 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- A Linux GPU node's startup can no longer be held indefinitely by the
+  llama.cpp binding's self-heal rebuild. The rebuild is watched for progress:
+  an early attempt that is still downloading slowly after two minutes is
+  started over (a fresh connection is usually fast), an attempt that makes no
+  progress for five minutes is stopped, and all attempts together get 45
+  minutes (`SKULK_LLAMA_WHEEL_REBUILD_MAX_SECONDS`). A healthy rebuild is
+  unaffected. A stopped one leaves the node without the in-process GGUF
+  engine until its next start, when it is tried again.
+
 - A Mac run as a service no longer tries to rebuild the llama.cpp Python
   binding at every start. The rebuild compiles with CUDA or Vulkan, so it
   failed on a Mac each time, and a stalled download inside it could hold the
