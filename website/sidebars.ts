@@ -54,7 +54,7 @@ const sidebars: SidebarsConfig = {
       type: "category",
       label: "Develop and integrate",
       items: [
-        "api-guide", "architecture", "architecture-reference", "build-and-runtime",
+        "api-guide", "architecture/overview", "architecture", "architecture-reference", "build-and-runtime",
         "run-skulk-as-a-service", "human-release-qualification", "operator-workload-fixture",
       ],
     },
