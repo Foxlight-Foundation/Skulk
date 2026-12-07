@@ -164,31 +164,32 @@ separation) are held as jobs the client polls.
 
 Each row is one part of the system, with a one-line summary and where its code
 lives (under `src/skulk/` unless it says otherwise). Sizes are lines of code
-on `dev`, rounded, to show where the weight is. Each part gets its own page;
-until then, the detail is in the [architecture narrative](../architecture.md).
+on `dev`, rounded, to show where the weight is. Each part has its own page. A
+page not yet written points to where its part is described in the
+[architecture narrative](../architecture.md) today.
 
 | Part | What it does | Code | Size |
 |---|---|---|---|
-| Networking and routing | Finding peers, gossip, the Zenoh data plane, encryption between nodes | `routing/`, `connectivity/`, `rust/networking` | 6k Python, 4k Rust |
-| Cluster membership and election | Who is in the cluster, who is master, when a node is gone | `shared/election.py`, `shared/topology.py` | small |
-| State and events | The event log, `State`, how a new master takes over | `shared/apply.py`, `shared/types/`, `master/main.py` | 11k in types |
-| Placement and memory | Choosing computers and engines, memory admission, context sizing | `master/placement*.py`, `shared/models/*memory*.py` | part of master's 12k |
-| Workers and runners | Downloads, runner processes, the generation loop | `worker/`, `worker/runner/` | 43k |
-| Built-in engines | MLX, llama.cpp, llama-server, vLLM, Comfy, stable-diffusion.cpp, audio.cpp, ACE-Step, Demucs, MLX video | `worker/runner/<engine>/`, `provisioning/` | part of the runners, plus 9k provisioning |
-| Add-on engines | Signed engine packages installed on demand; TensorFold today | `engines/`, `provisioning/engine_*.py`, `worker/runner/engine_package/` | 6k |
-| Model catalog | Model cards, the signed registry, installed cards, capability profiles | `shared/models/` | 11k |
-| Model store and downloads | Downloading once, serving to nodes, staging, reconciliation | `store/model_store*.py`, `download/` | 15k |
-| Text inference | The request path, API formats, tool-call and reasoning handling | `api/main.py`, `api/adapters/`, `worker/engines/` | 22k in the API core |
-| Media | Image, video, music, speech and source separation jobs | `api/video_*`, `api/music_*`, `api/separation_*`, runners | 7k in the API, plus runners |
-| Model preservation | Private archives, recovery kits, public copies, mirrors, peer sharing | `store/preservation*`, `store/mirror*`, `store/peer*`, `store/discovery*` | 17k |
-| Extensions and capabilities | Plugins, the capability store, managed owners, setup | `extensions/` | 24k |
-| Native calls and delegated inference | Signed capability calls and inference through installed capabilities | `extensions/native_*`, `api/native_*`, `api/inference_*` | 8k |
-| Operator identity and remote access | Stable identity, phone pairing, the relay, Tailscale | `operator/`, `connectivity/`, `api/operator_*` | 14k |
-| Steward | The built-in operator assistant and its proposals | `api/steward*.py` | 4k |
-| Restart recovery | Bringing models back after a restart or a machine's return | `recovery/` | 1k |
-| Node facts and doctor | What a node has (GPUs, engines), and `skulk doctor` | `facts/`, `doctor/` | 4k |
-| Dashboard | The web interface | `dashboard-react/` | 46k TypeScript |
-| Diagnostics and observability | Health, diagnostics endpoints, tracing, logging, performance envelopes | `api/node_health.py`, `shared/tracing.py`, `shared/logging.py` | spread across parts |
+| [Networking and routing](./networking.md) | Finding peers, gossip, the Zenoh data plane, encryption between nodes | `routing/`, `connectivity/`, `rust/networking` | 6k Python, 4k Rust |
+| [Cluster membership and election](./cluster.md) | Who is in the cluster, who is master, when a node is gone | `shared/election.py`, `shared/topology.py` | small |
+| [State and events](./state-and-events.md) | The event log, `State`, how a new master takes over | `shared/apply.py`, `shared/types/`, `master/main.py` | 11k in types |
+| [Placement and memory](./placement-and-memory.md) | Choosing computers and engines, memory admission, context sizing | `master/placement*.py`, `shared/models/*memory*.py` | part of master's 12k |
+| [Workers and runners](./workers-and-runners.md) | Downloads, runner processes, the generation loop | `worker/`, `worker/runner/` | 43k |
+| [Built-in engines](./engines.md) | MLX, llama.cpp, llama-server, vLLM, Comfy, stable-diffusion.cpp, audio.cpp, ACE-Step, Demucs, MLX video | `worker/runner/<engine>/`, `provisioning/` | part of the runners, plus 9k provisioning |
+| [Add-on engines](./add-on-engines.md) | Signed engine packages installed on demand; TensorFold today | `engines/`, `provisioning/engine_*.py`, `worker/runner/engine_package/` | 6k |
+| [Model catalog](./model-catalog.md) | Model cards, the signed registry, installed cards, capability profiles | `shared/models/` | 11k |
+| [Model store and downloads](./model-store.md) | Downloading once, serving to nodes, staging, reconciliation | `store/model_store*.py`, `download/` | 15k |
+| [Text inference](./text-inference.md) | The request path, API formats, tool-call and reasoning handling | `api/main.py`, `api/adapters/`, `worker/engines/` | 22k in the API core |
+| [Media](./media.md) | Image, video, music, speech and source separation jobs | `api/video_*`, `api/music_*`, `api/separation_*`, runners | 7k in the API, plus runners |
+| [Model preservation](./preservation.md) | Private archives, recovery kits, public copies, mirrors, peer sharing | `store/preservation*`, `store/mirror*`, `store/peer*`, `store/discovery*` | 17k |
+| [Extensions and capabilities](./extensions.md) | Plugins, the capability store, managed owners, setup | `extensions/` | 24k |
+| [Native calls and delegated inference](./native-calls.md) | Signed capability calls and inference through installed capabilities | `extensions/native_*`, `api/native_*`, `api/inference_*` | 8k |
+| [Operator identity and remote access](./operator-identity.md) | Stable identity, phone pairing, the relay, Tailscale | `operator/`, `connectivity/`, `api/operator_*` | 14k |
+| [Steward](./steward.md) | The built-in operator assistant and its proposals | `api/steward*.py` | 4k |
+| [Restart recovery](./restart-recovery.md) | Bringing models back after a restart or a machine's return | `recovery/` | 1k |
+| [Node facts and doctor](./node-facts.md) | What a node has (GPUs, engines), and `skulk doctor` | `facts/`, `doctor/` | 4k |
+| [Dashboard](./dashboard.md) | The web interface | `dashboard-react/` | 46k TypeScript |
+| [Diagnostics and observability](./diagnostics.md) | Health, diagnostics endpoints, tracing, logging, performance envelopes | `api/node_health.py`, `shared/tracing.py`, `shared/logging.py` | spread across parts |
 
 ## Services outside Skulk
 
@@ -218,8 +219,9 @@ until then, the detail is in the [architecture narrative](../architecture.md).
 
 ## Where to read next
 
-- [Architecture narrative](../architecture.md): the full current description,
-  being split into the part pages above.
+- [Architecture narrative](../architecture.md): the older single-page
+  description, being split into the part pages above. Where a part's page is
+  written, that page is the current description.
 - [Architecture reference](../architecture-reference.md): lookup tables for
   topics, events, commands, endpoints and settings.
 - [API guide](../api-guide.md): every endpoint.
