@@ -7,6 +7,13 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- Every part of Skulk now has its own architecture page, linked from the
+  system map. The steward's documentation search now reads those pages too,
+  so it keeps its knowledge of the system as the long narrative page shrinks.
+  Exact music placement no longer tells the caller a "signed support claim"
+  is missing: no such claim is checked, and the message now asks for a ready
+  audio.cpp build for the requested lane.
+
 - The per-node `--offline` flag and the `SKULK_OFFLINE` environment variable
   no longer do anything. They were set on one node at a time in a system that
   works as a cluster, and the cluster did not honor them everywhere (the model

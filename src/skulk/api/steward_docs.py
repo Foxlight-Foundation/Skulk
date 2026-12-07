@@ -51,17 +51,30 @@ _ANCHOR_SOURCES: tuple[str, ...] = (
 LLM-readable fact sheet, making it the corpus anchor."""
 
 
-def _doc_sources(root: Path) -> list[str]:
-    """Every top-level docs page plus the README, anchors first.
+_AUTHORED_SUBDIRECTORIES: tuple[str, ...] = ("architecture",)
+"""Hand-written docs subdirectories indexed beside the top-level pages.
 
-    Globbing instead of an allowlist keeps dedicated how-to guides (service
-    setup, logging, and future pages) searchable without maintenance;
-    generated content lives in gitignored subdirectories and is untouched
-    by the top-level glob.
+The architecture narrative is split into one page per part of the system
+under ``website/docs/architecture/``; without this the steward would lose
+that material as the top-level narrative shrinks to pointers. Generated
+subdirectories (the OpenAPI pages under ``api/``) stay out of the index.
+"""
+
+
+def _doc_sources(root: Path) -> list[str]:
+    """Every top-level docs page, the authored subpages, and the README.
+
+    Anchors come first. Globbing instead of an allowlist keeps dedicated
+    how-to guides (service setup, logging, and future pages) searchable
+    without maintenance; generated content lives in gitignored
+    subdirectories that are not named in ``_AUTHORED_SUBDIRECTORIES``.
     """
     sources = [s for s in _ANCHOR_SOURCES if (root / s).is_file()]
     docs_dir = root / "website" / "docs"
-    for path in sorted(docs_dir.glob("*.md")):
+    pages = sorted(docs_dir.glob("*.md"))
+    for subdirectory in _AUTHORED_SUBDIRECTORIES:
+        pages.extend(sorted((docs_dir / subdirectory).glob("*.md")))
+    for path in pages:
         relative = str(path.relative_to(root))
         if relative not in sources:
             sources.append(relative)

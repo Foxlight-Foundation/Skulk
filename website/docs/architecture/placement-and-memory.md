@@ -285,7 +285,7 @@ in `master/placement_utils.py`):
   at runtime, so there is no concrete per-node share to reserve.
 
 Native music and separation admission use the same reservations with their own
-three-pool phase budgets; see [media](./media.md).
+three-pool phase budgets; see [Music and source separation](./music-and-separation.md).
 
 ### 6. Choosing one cycle
 
@@ -426,7 +426,7 @@ later placements reserve it.
 
 RPC placements skip the guard (the driver's shard nominally spans the whole
 model, which llama.cpp then splits), and native music has its own preparation
-and guard ([media](./media.md)).
+and guard ([Music and source separation](./music-and-separation.md)).
 
 When the guard has refused the same instance three times within a minute (the
 runner crash breaker, which counts crashes and refusals together), the worker
@@ -560,7 +560,7 @@ download inputs are read fresh from the telemetry view each time.
   stamped settings), [add-on engines](./add-on-engines.md),
   [model catalog](./model-catalog.md) (cards, registry mappings, the card
   identity and code authorization the master rechecks before placing),
-  [media](./media.md) (native music and separation admission),
+  [Music and source separation](./music-and-separation.md) (native music and separation admission),
   [steward](./steward.md) (keeps its own placement and approves placements
   through this planner), [restart recovery](./restart-recovery.md),
   [workers and runners](./workers-and-runners.md),

@@ -423,7 +423,7 @@ def add_instance_to_placements(
                     and shard.resolved_backend not in supported
                 ):
                     raise PlacementError(
-                        "Exact music placement requires a ready audio.cpp build and matching signed support claim"
+                        "Exact music placement requires a ready audio.cpp build for the requested lane"
                     )
             if shard.resolved_backend is not None:
                 if shard.model_card.music is not None:
