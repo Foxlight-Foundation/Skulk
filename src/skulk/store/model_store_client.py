@@ -1946,6 +1946,21 @@ class ModelStoreDownloader(ShardDownloader):
             root.expanduser().resolve()
         )
 
+    def contains_store_root(self, directory: Path) -> bool:
+        """Return whether deleting a directory would delete this node's Store.
+
+        Args:
+            directory: Directory about to be removed as a whole.
+
+        Returns:
+            True when the authoritative Store root is the directory itself or
+            lies anywhere below it. False on non-Store nodes.
+        """
+        root = self._store_client.local_store_path
+        return root is not None and root.expanduser().resolve().is_relative_to(
+            directory.expanduser().resolve()
+        )
+
     def set_staging_capacity_callback(
         self,
         callback: StagingCapacityCallback,
