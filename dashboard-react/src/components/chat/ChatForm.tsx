@@ -1252,13 +1252,15 @@ export function ChatForm({
             </ThinkingBtn>
           )}
           {showReasoningEffort && (
-            <EffortGroup role="radiogroup" aria-label={t('chat.form.reasoningEffort.label', 'Reasoning effort')}>
+            // A group of toggle buttons, not a radio group: each level is its
+            // own Tab stop activated with Enter or Space, which is what the
+            // pressed state promises. A radio role would promise arrow keys.
+            <EffortGroup role="group" aria-label={t('chat.form.reasoningEffort.label', 'Reasoning effort')}>
               {reasoningEffortLevels.map((level) => (
                 <ThinkingBtn
                   key={level}
                   type="button"
-                  role="radio"
-                  aria-checked={level === reasoningEffort}
+                  aria-pressed={level === reasoningEffort}
                   $active={level === reasoningEffort}
                   onClick={() => onSelectReasoningEffort?.(level)}
                 >

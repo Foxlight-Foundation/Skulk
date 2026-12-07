@@ -585,14 +585,14 @@ describe('ChatForm speech controls', () => {
       onSelectReasoningEffort,
     });
 
-    const group = container?.querySelector('[role="radiogroup"][aria-label="Reasoning effort"]');
-    const radios = [...(group?.querySelectorAll<HTMLButtonElement>('[role="radio"]') ?? [])];
-    expect(radios.map((radio) => radio.textContent?.trim())).toEqual(['Low', 'High', 'Max']);
-    expect(radios.map((radio) => radio.getAttribute('aria-checked'))).toEqual(['false', 'true', 'false']);
-    expect(radios.every((radio) => radio.type === 'button')).toBe(true);
+    const group = container?.querySelector('[role="group"][aria-label="Reasoning effort"]');
+    const levelButtons = [...(group?.querySelectorAll<HTMLButtonElement>('button') ?? [])];
+    expect(levelButtons.map((candidate) => candidate.textContent?.trim())).toEqual(['Low', 'High', 'Max']);
+    expect(levelButtons.map((candidate) => candidate.getAttribute('aria-pressed'))).toEqual(['false', 'true', 'false']);
+    expect(levelButtons.every((candidate) => candidate.type === 'button')).toBe(true);
 
     await act(async () => {
-      await userEvent.click(radios[2]);
+      await userEvent.click(levelButtons[2]);
     });
     expect(onSelectReasoningEffort).toHaveBeenCalledExactlyOnceWith('xhigh');
     expect(onSend).not.toHaveBeenCalled();
@@ -606,6 +606,6 @@ describe('ChatForm speech controls', () => {
       reasoningEffortLevels: levels,
       reasoningEffort: levels[0] ?? null,
     });
-    expect(container?.querySelector('[role="radiogroup"]')).toBeNull();
+    expect(container?.querySelector('[aria-label="Reasoning effort"]')).toBeNull();
   });
 });

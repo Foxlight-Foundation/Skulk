@@ -92,7 +92,7 @@ function button(label: string): HTMLButtonElement | undefined {
 }
 
 function effortButtons(): HTMLButtonElement[] {
-  return Array.from(container?.querySelectorAll<HTMLButtonElement>('[role="radiogroup"] [role="radio"]') ?? []);
+  return Array.from(container?.querySelectorAll<HTMLButtonElement>('[role="group"][aria-label="Reasoning effort"] button') ?? []);
 }
 
 async function click(label: string): Promise<void> {
@@ -154,7 +154,7 @@ describe('ChatView reasoning controls', () => {
     await click('Thinking');
     await waitForReact(() => effortButtons().length === 3, 'effort picker was not rendered');
     expect(effortButtons().map((candidate) => candidate.textContent?.trim())).toEqual(['Low', 'High', 'Max']);
-    expect(effortButtons().map((candidate) => candidate.getAttribute('aria-checked'))).toEqual(['false', 'true', 'false']);
+    expect(effortButtons().map((candidate) => candidate.getAttribute('aria-pressed'))).toEqual(['false', 'true', 'false']);
 
     const first = await send('first', bodies);
     expect(first.enable_thinking).toBe(true);
