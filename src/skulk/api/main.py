@@ -4588,6 +4588,32 @@ class API:
             + "; ".join(errors),
         )
 
+    def _shared_gpu_memory_for_placement(
+        self,
+        resources_map: dict[NodeId, NodeResources],
+        vram_map: dict[NodeId, Memory],
+    ) -> dict[NodeId, Memory]:
+        ram_map = reserve_system_ram_usage(
+            self._telemetry_view.node_memory,
+            self.state.instances,
+            vram_map,
+            unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
+                self._telemetry_view.node_system,
+                resources_map,
+                node_memory=self._telemetry_view.node_memory,
+            ),
+            node_resources=resources_map,
+            package_needs=self.state.engine_package_needs,
+        )
+        return shared_unified_gpu_memory_by_node(
+            self._telemetry_view.node_system,
+            ram_map,
+            node_vram=vram_map,
+            current_instances=self.state.instances,
+            node_resources=resources_map,
+            package_needs=self.state.engine_package_needs,
+        )
+
     async def place_instance(
         self, payload: PlaceInstanceParams
     ) -> CreateInstanceResponse:
@@ -4639,6 +4665,13 @@ class API:
         deadline = time.monotonic() + _PLACEMENT_INFO_WAIT_SECONDS
         while True:
             try:
+                dry_run_vram = usable_vram_by_node(
+                    self._telemetry_view.node_system,
+                    placement_resources,
+                    node_memory=self._telemetry_view.node_memory,
+                    current_instances=self.state.instances,
+                    package_needs=self.state.engine_package_needs,
+                )
                 planned = get_instance_placements(
                     copy.deepcopy(command),
                     topology=self.state.topology,
@@ -4651,13 +4684,7 @@ class API:
                     ),
                     excluded_nodes=set(command.excluded_nodes),
                     node_resources=placement_resources,
-                    node_vram=usable_vram_by_node(
-                        self._telemetry_view.node_system,
-                        placement_resources,
-                        node_memory=self._telemetry_view.node_memory,
-                        current_instances=self.state.instances,
-                        package_needs=self.state.engine_package_needs,
-                    ),
+                    node_vram=dry_run_vram,
                     unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
                         self._telemetry_view.node_system,
                         placement_resources,
@@ -4665,6 +4692,9 @@ class API:
                     ),
                     approved_remote_code_identities=self._cluster_remote_code_approvals(),
                     model_engine_orders=self.state.model_engine_orders,
+                    shared_gpu_memory=self._shared_gpu_memory_for_placement(
+                        placement_resources, dry_run_vram
+                    ),
                 )
                 break
             except PlacementInfoPendingError as exc:
@@ -4899,6 +4929,13 @@ class API:
         model_card = await self._load_authorized_model_card(model_id)
 
         try:
+            get_placement_vram = usable_vram_by_node(
+                self._telemetry_view.node_system,
+                self._telemetry_view.node_resources,
+                node_memory=self._telemetry_view.node_memory,
+                current_instances=self.state.instances,
+                package_needs=self.state.engine_package_needs,
+            )
             placements = get_instance_placements(
                 PlaceInstance(
                     model_card=model_card,
@@ -4914,13 +4951,7 @@ class API:
                     self.state.downloads
                 ),
                 node_resources=self._telemetry_view.node_resources,
-                node_vram=usable_vram_by_node(
-                    self._telemetry_view.node_system,
-                    self._telemetry_view.node_resources,
-                    node_memory=self._telemetry_view.node_memory,
-                    current_instances=self.state.instances,
-                    package_needs=self.state.engine_package_needs,
-                ),
+                node_vram=get_placement_vram,
                 unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
                     self._telemetry_view.node_system,
                     self._telemetry_view.node_resources,
@@ -4928,6 +4959,9 @@ class API:
                 ),
                 approved_remote_code_identities=self._cluster_remote_code_approvals(),
                 model_engine_orders=self.state.model_engine_orders,
+                shared_gpu_memory=self._shared_gpu_memory_for_placement(
+                    self._telemetry_view.node_resources, get_placement_vram
+                ),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -5147,6 +5181,9 @@ class API:
                     unified_memory_gpu_nodes=placement_unified_memory_gpu_nodes,
                     approved_remote_code_identities=self._cluster_remote_code_approvals(),
                     model_engine_orders=self.state.model_engine_orders,
+                    shared_gpu_memory=self._shared_gpu_memory_for_placement(
+                        self._telemetry_view.node_resources, placement_node_vram
+                    ),
                 )
             except ValueError as exc:
                 if (model_card.model_id, sharding, instance_meta, 0) not in seen:
@@ -5309,6 +5346,10 @@ class API:
                             unified_memory_gpu_nodes=placement_unified_memory_gpu_nodes,
                             approved_remote_code_identities=self._cluster_remote_code_approvals(),
                             model_engine_orders=self.state.model_engine_orders,
+                            shared_gpu_memory=self._shared_gpu_memory_for_placement(
+                                self._telemetry_view.node_resources,
+                                placement_node_vram,
+                            ),
                         )
                     except ValueError:
                         continue

@@ -1867,6 +1867,215 @@ async def test_windows_unified_igpu_reservations_and_unmeasured_discrete_refusal
     assert "audio_cpp-vulkan" not in prepared_for_place.backends
     assert "audio_cpp-cpu" in prepared_for_place.backends
 
+    # 2b. Concurrent PlaceInstance prepared before existing_instance committed (still
+    # advertising audio_cpp-vulkan + audio_cpp-cpu) is rechecked by authoritative
+    # master place_instance against shared_gpu_memory: dual-lane falls back to
+    # audio_cpp-cpu, and a GPU-only card rejects against usable shared GPU memory
+    # instead of falling through to the 20 GiB host RAM pool.
+    from skulk.master.placement import PlacementError, place_instance
+    from skulk.shared.types.worker.instances import InstanceMeta
+    from skulk.shared.types.worker.shards import Sharding
+
+    committed_instances = {existing_instance.instance_id: existing_instance}
+    committed_needs = {existing_runner: int(Memory.from_mb(2950).in_bytes)}
+    committed_vram = usable_vram_by_node(
+        igpu_system,
+        node_resources_map,
+        node_memory={node: memory},
+        current_instances=committed_instances,
+        package_needs=committed_needs,
+    )
+    committed_ram = reserve_system_ram_usage(
+        {node: memory},
+        committed_instances,
+        committed_vram,
+        unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
+            igpu_system, node_resources_map, node_memory={node: memory}
+        ),
+        node_resources=node_resources_map,
+        package_needs=committed_needs,
+    )
+    committed_shared = shared_unified_gpu_memory_by_node(
+        igpu_system,
+        committed_ram,
+        node_vram=committed_vram,
+        current_instances=committed_instances,
+        node_resources=node_resources_map,
+        package_needs=committed_needs,
+    )
+    concurrent_placed = place_instance(
+        PlaceInstance(
+            model_card=card,
+            sharding=Sharding.Pipeline,
+            instance_meta=InstanceMeta.MlxRing,
+            min_nodes=1,
+            prepared_node_resources={node: cached},
+        ),
+        topology,
+        committed_instances,
+        committed_ram,
+        {},
+        required_nodes={node},
+        node_resources=node_resources_map,
+        node_vram=committed_vram,
+        unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
+            igpu_system, node_resources_map, node_memory=committed_ram
+        ),
+        package_needs=committed_needs,
+        shared_gpu_memory=committed_shared,
+    )
+    new_instances = [
+        inst
+        for iid, inst in concurrent_placed.items()
+        if iid != existing_instance.instance_id
+    ]
+    assert len(new_instances) == 1
+    placed_shard = next(iter(new_instances[0].shard_assignments.runner_to_shard.values()))
+    assert placed_shard.resolved_backend == "audio_cpp-cpu"
+
+    vulkan_only_card = card.model_copy(
+        update={
+            "placement": card.placement.model_copy(
+                update={"compatible_backends": ["audio_cpp-vulkan"]}
+            )
+        }
+    )
+    with pytest.raises(PlacementError, match="usable shared GPU memory"):
+        place_instance(
+            PlaceInstance(
+                model_card=vulkan_only_card,
+                sharding=Sharding.Pipeline,
+                instance_meta=InstanceMeta.MlxRing,
+                min_nodes=1,
+                prepared_node_resources={node: cached},
+            ),
+            topology,
+            committed_instances,
+            committed_ram,
+            {},
+            required_nodes={node},
+            node_resources=node_resources_map,
+            node_vram=committed_vram,
+            unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
+                igpu_system, node_resources_map, node_memory=committed_ram
+            ),
+            package_needs=committed_needs,
+            shared_gpu_memory=committed_shared,
+        )
+
+    # 2c. Master._create_requested_instance and Master._place_requested_instance charge
+    # unindexed _pending_instance_reservations and _steward_reserved_placements against
+    # the DXGI shared-GPU cap before InstanceCreated applies (state.instances == {}).
+    from skulk.master.main import Master
+    from skulk.shared.types.state import State
+    from skulk.shared.types.telemetry import TelemetryView
+
+    big_card = card.model_copy(update={"storage_size": Memory.from_gb(4)})
+    pending_vulkan = MlxRingInstance(
+        instance_id=InstanceId(),
+        shard_assignments=ShardAssignments(
+            model_id=big_card.model_id,
+            runner_to_shard={
+                existing_runner: PipelineShardMetadata(
+                    model_card=big_card,
+                    device_rank=0,
+                    world_size=1,
+                    start_layer=0,
+                    end_layer=1,
+                    n_layers=1,
+                    resolved_backend="audio_cpp-vulkan",
+                )
+            },
+            node_to_runner={node: existing_runner},
+        ),
+        hosts_by_node={node: []},
+        ephemeral_port=52417,
+    )
+    second_vulkan = MlxRingInstance(
+        instance_id=InstanceId(),
+        shard_assignments=ShardAssignments(
+            model_id=big_card.model_id,
+            runner_to_shard={
+                runner: PipelineShardMetadata(
+                    model_card=big_card,
+                    device_rank=0,
+                    world_size=1,
+                    start_layer=0,
+                    end_layer=1,
+                    n_layers=1,
+                    resolved_backend="audio_cpp-vulkan",
+                )
+            },
+            node_to_runner={node: runner},
+        ),
+        hosts_by_node={node: []},
+        ephemeral_port=52418,
+    )
+    master: Any = object.__new__(Master)
+    master.state = State()
+    master.state.topology.add_node(node)
+    master._telemetry_view = TelemetryView()
+    master._telemetry_view.node_resources[node] = cached
+    master._telemetry_view.node_memory[node] = MemoryUsage.from_bytes(
+        ram_total=Memory.from_gb(32).in_bytes,
+        ram_available=Memory.from_gb(24).in_bytes,
+        swap_total=0,
+        swap_available=0,
+    )
+    master._telemetry_view.node_system[node] = SystemPerformanceProfile(
+        accelerator=AcceleratorMetrics(
+            vendor="intel",
+            name="Intel(R) Graphics",
+            unified_memory=True,
+            vram_total_bytes=None,
+            gtt_total_bytes=Memory.from_gb(6).in_bytes,
+            addressable_memory_bytes=Memory.from_gb(6).in_bytes,
+        )
+    )
+    master._runner_loaded_at = {}
+    master._recently_freed_bytes = {}
+    master._model_trust_approvals = set()
+    master._model_engine_orders = {}
+    master._ordered_model_cards = {big_card.model_id: big_card}
+
+    def accept_order(_cmd: object) -> None:
+        return None
+
+    def empty_install_ids() -> dict[NodeId, str]:
+        return {}
+
+    monkeypatch.setattr(master, "_require_ordered_create_instance_card", accept_order)
+    monkeypatch.setattr(master, "_require_ordered_place_instance_card", accept_order)
+    monkeypatch.setattr(master, "_node_install_ids", empty_install_ids)
+
+    for reservation_kind in ("pending", "steward"):
+        master._pending_instance_reservations = (
+            {pending_vulkan.instance_id: pending_vulkan}
+            if reservation_kind == "pending"
+            else {}
+        )
+        master._steward_reserved_placements = (
+            {"proposal-1": {pending_vulkan.instance_id: pending_vulkan}}
+            if reservation_kind == "steward"
+            else {}
+        )
+        with pytest.raises(PlacementError, match="Insufficient GPU memory"):
+            master._create_requested_instance(CreateInstance(instance=second_vulkan))
+        fallback_placed = master._place_requested_instance(
+            PlaceInstance(
+                model_card=big_card,
+                sharding=Sharding.Pipeline,
+                instance_meta=InstanceMeta.MlxRing,
+                min_nodes=1,
+                prepared_node_resources={node: cached},
+            )
+        )
+        fallback_inst = next(iter(fallback_placed.values()))
+        fallback_shard = next(
+            iter(fallback_inst.shard_assignments.runner_to_shard.values())
+        )
+        assert fallback_shard.resolved_backend == "audio_cpp-cpu"
+
     # 3. Unmeasured discrete GPUs (unified_memory=False or None, vram_total_bytes=None)
     # remain refused on exact Vulkan mount even when gtt_total_bytes is populated.
     for unmeasured_flag in (False, None):

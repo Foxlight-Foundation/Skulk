@@ -989,6 +989,7 @@ def filter_cycles_by_memory(
     llama_server_settings: Mapping[NodeId, LlamaServerSettings | None] | None = None,
     engine_memory_settings: Mapping[NodeId, Mapping[str, EngineMemorySettings]]
     | None = None,
+    shared_gpu_memory: Mapping[NodeId, Memory] | None = None,
 ) -> tuple[list[Cycle], CycleMemoryDiagnostics]:
     """Keep cycles whose every node can hold its shard with runtime headroom.
 
@@ -1182,15 +1183,27 @@ def filter_cycles_by_memory(
                 ) + fixed_memory_by_node.get(node_id, Memory())
             native_cpu = model_card.separation is not None and backend == "demucs-cpu"
             node_vram_usable = None if native_cpu else node_vram.get(node_id)
+            node_shared_gpu = (
+                (shared_gpu_memory or {}).get(node_id)
+                if not native_cpu
+                and node_vram_usable is None
+                and backend_offloads_to_vram(backend)
+                else None
+            )
+            effective_gpu_pool = (
+                node_vram_usable if node_vram_usable is not None else node_shared_gpu
+            )
             available = (
                 node_memory[node_id].ram_available
                 if native_cpu
-                else _node_usable_memory(node_memory[node_id], node_vram_usable)
+                else _node_usable_memory(node_memory[node_id], effective_gpu_pool)
             )
             if required_with_overhead > available:
                 pool = (
                     "usable GPU VRAM"
                     if node_vram_usable is not None
+                    else "usable shared GPU memory"
+                    if node_shared_gpu is not None
                     else "available system RAM"
                     if native_cpu
                     else f"min of available and {GPU_WORKING_SET_FRACTION:.0%} of RAM"
