@@ -202,61 +202,7 @@ full rule and how a mismatch is reported are in
 
 ## Lifecycle of a request
 
-Worker replacement during an election joins the retiring worker's entire run,
-including startup before its task group exists. A pending retirement prevents a
-queued worker from starting; an in-flight startup read drains before cancellation
-finishes. Native owners and child tasks are cleaned up before the replacement
-can take over, so a fast cached startup cannot crash the node by cancelling an
-unstarted task group.
-
-This is the path a chat completion takes from HTTP through to SSE response:
-
-```mermaid
-sequenceDiagram
-    participant C as HTTP Client
-    participant API as API (any node)
-    participant M as Master
-    participant W as Worker (rank 0)
-    participant R as Runner (rank 0)
-    participant Rn as Runners (ranks 1..N)
-    participant Cb as Owning API node
-
-    C->>API: POST /v1/chat/completions
-    API->>API: normalize → internal Task
-    API->>API: resolve ModelCard + capability profile
-    API->>M: command: place / find runner
-    M->>W: GLOBAL_EVENTS: command-derived events (placement / task setup)
-    W->>R: send Task on mp channel
-    R->>M: LOCAL_EVENTS: TaskAcknowledged
-    M->>W: GLOBAL_EVENTS: TaskAcknowledged (indexed)
-    Note over R,Rn: distributed prefill via<br/>mlx.distributed (ring)
-    R->>Rn: pipeline_parallel_prefill collectives
-    Rn-->>R: returns through pipeline
-    Note over R: decode loop<br/>(per-token sampling)
-    R->>Cb: DataChunk on DATA topic<br/>(token / finish_reason)
-    Cb-->>API: chunk arrives in queue
-    API-->>C: SSE: data: {...}\n\n
-    Note over R,API: ...repeat per token...
-    R->>Cb: DataChunk(finish_reason="stop")
-    Cb-->>API: terminal chunk
-    API-->>C: data: [DONE]\n\n
-```
-
-The eleven steps in detail:
-
-1. **HTTP arrival.** Request hits FastAPI on any node's port (default 52415). The adapter for the wire format (OpenAI / Ollama / Claude / Responses) lives in `src/skulk/api/adapters/`.
-2. **Normalization.** The adapter transforms the wire-format payload into an internal `Task` (`src/skulk/shared/types/tasks.py`).
-3. **Capability resolution.** The API resolves the request against the bound `ModelCard` and computes a `ResolvedCapabilityProfile` (`src/skulk/shared/models/capabilities.py`). This decides prompt rendering, output parsing, tool-call format, reasoning format, vision handling, speech metadata, and a few MLX runtime knobs. Output parsing for channel-delimited reasoning formats (notably gpt-oss "harmony") is applied in the runner per engine: the MLX runner parses harmony at the token level (`parse_gpt_oss`), and the llama.cpp runner reparses it from llama.cpp's detokenized text (`HarmonyTextParser`), both splitting the `analysis` channel into reasoning and the `final` channel into content so control markers never reach the client.
-4. **Runner discovery.** The API resolves the request against running instances via `_resolve_and_validate_text_model`. If no instance is currently placed for the model, the API returns HTTP 404: placement is **not** automatic on chat requests; operators must call `/instance` or `/place_instance` first to spin up the model. Once an instance exists, the API issues a command on the `COMMANDS` topic that the master indexes.
-5. **Worker dispatch and runner acknowledgement.** Each rank's worker forwards the `Task` over an `mp.Queue` to its runner subprocess. The runner emits `TaskAcknowledged` on its outgoing event channel (see `src/skulk/worker/runner/llm_inference/runner.py:236`); the worker forwards that to `LOCAL_EVENTS`, the master indexes it, and it is republished on `GLOBAL_EVENTS` so every node observes the same acknowledged-state transition.
-6. **Prompt rendering.** The runner renders the chat history into tokens. Family-specific renderers (e.g., Gemma 4's `<|turn>` template, DeepSeek's DSML) handle the format. For a single-node MLX vision placement, Skulk loads the model and processor through that model family's native `mlx-vlm` implementation; this preserves family-specific image grids and multimodal positional encoding without routing supported native processors through PyTorch or `torchvision`. The macOS runtime nevertheless installs a pinned `torchvision` because Transformers 5 gates its `AutoImageProcessor` fallback behind that package, and supported families still exercise that fallback. Converted Qwen3.5/3.6 MLX bundles are protected from the `mlx-vlm` 0.6.4 norm sanitizer while the project remains on MLX 0.31.2. Vision requests fail explicitly when processor loading or image preprocessing fails—the runner must never silently continue as text-only and invite a hallucinated description. MLX vision-capable instances use a request-aware dual-mode scheduler: consecutive text-only requests enter the normal batch generator, while an image-bearing request enters the native reference generator alone. The engines never overlap, FIFO modality boundaries prevent starvation, and terminal generation statistics report the actual path and admission width per request.
-7. **Distributed prefill.** Pipeline-parallel models split the layer stack across ranks. Each rank computes its slice's prefill, sends activations to the next rank via `mx.distributed.send`, and barriers synchronize phase transitions. Tensor-parallel models do per-layer collectives within a rank.
-8. **Decode loop.** Per token, the runner runs forward through its layer slice, exchanges activations with peers, samples (or accepts an injected token from speculative decoding), and emits the resulting chunk. Speculative decoding runs on single-node, tensor-parallel, and pipeline placements via one loop; on multi-node *pipeline* placements exactly one rank, the decider (the last rank), drafts and makes every accept/reject decision, broadcasting draft tokens and the per-round accept outcome through fixed-shape collectives so the committed stream is identical on every rank by construction rather than by numerical luck (heterogeneous chips produce divergent per-rank logits, and relying on every rank recomputing the same decision is exactly what desynchronizes and crashes mixed-chip clusters). Multi-node *tensor* placements instead load the drafter on every rank and draft rank-symmetrically: a lone TP decider cannot draft "locally" because draft logits go through the TP-sharded lm_head, an all-rank collective that idle receivers would never join; rank-symmetric drafting relies on bit-identical per-rank logits, which TP placements already require in practice. Assistant-style drafters that cross-attend the target's KV occupy the same decider seat, since the last pipeline rank is the only rank holding the KV layers they attend; such drafters declare `reads_target_cache` so the loop keeps the target cache fully committed before every draft. It is mechanism-agnostic: the loop owns verification, accept/reject, and cache reconciliation, and talks to a `Drafter` protocol (`src/skulk/worker/engines/mlx/drafters/`) behind which family-specific draft mechanisms live: Qwen3.5 sidecar MTP heads (fc projection plus the sidecar's transformer block with a private KV cache, quantized on load to match the target), DeepSeek projection-only heads, and the Gemma 4 assistant model (a chain-trained companion that cross-attends the target's KV cache). Family facts (sidecar norm conventions, fc concat orders, hidden-state convention) are declarative data resolved from layout-keyed defaults plus model-card overrides, never constants in drafter code. The loop guarantees drafters a gapless, exactly-once stream of committed `(hidden, next-token)` pairs so stateful drafters keep positional history aligned with the target sequence. Rounds are *bonus-driven*: the loop carries an emitted-but-unforwarded bonus token, drafts up to the card's `mtp_max_depth` candidates from the bonus position, verifies `[bonus, drafts]` in a single K+1-token forward (the round's only target forward), commits the longest matching prefix, and samples the next bonus from the first non-matching row (the correction on a partial reject, the free next token on a full accept); the next round drafts from that position, so post-correction drafts, statistically the easiest, are never skipped. Cache reconciliation on a reject prefers the model's native `rollback_speculative_cache` (gemma4), else restores an SSM snapshot and *defers* the committed prefix to ride at the front of the next verify forward (extra verify width is effectively free on memory-bound decode), else plainly trims pure-KV caches. Depth is a per-model tuning knob set by measurement on the carded artifact. At temperature > 0, acceptance switches to Leviathan-Chen probability-ratio rejection sampling over the effective sampler distributions (with residual resampling on reject), preserving the output distribution exactly while keeping the speedup; depth is forced to 1 under sampling.
-9. **Output streaming.** One model-family output runner publishes `started`, ordered payload frames, and one terminal frame on `DATA`: rank 0 for text, embedding, and speech families, or the primary terminal pipeline stage for image generation. The owning API validates that lifecycle before draining payloads into the request queue. On Zenoh each remote command has an independent bounded egress worker with a renewed-on-frame 30-minute idle lease, while same-node output short-circuits network egress. An omitted terminal therefore ends in typed failure and queue reclamation instead of retaining admission forever. The master does not index or relay output (see the Data plane note above).
-10. **SSE serialization.** The API's adapter for the wire format converts each chunk to its on-the-wire shape (`data: {...}\n\n`) and yields it on the SSE stream.
-11. **Termination.** A chunk with `finish_reason != None` sends `data: [DONE]\n\n` and closes the stream. (Stream termination is hardened against cancel races and silent worker failures.)
-
-For non-streaming responses the same flow happens but the API accumulates chunks before responding once. For embeddings and image generation the runner type and Task type differ but the master/worker/runner shape stays the same.
+See [Text inference](architecture/text-inference.md) for the path of a text request, from the API formats through instance selection, dispatch and streaming back.
 
 ## State and events
 
@@ -991,94 +937,7 @@ failed and completed artifacts re-verified before they are served.
 
 ### ComfyUI engine provisioning
 
-The served video engine runs a pinned ComfyUI checkout headless from its own
-managed environment, because ComfyUI ships as a repository rather than a
-wheel and needs a torch build matched to the node's GPU stack. Provisioning
-follows the store pattern the llama-server engine established: a pinned
-commit and a hash-pinned torch wheel set recorded in the manifest, fetched
-on demand, verified before use, and installed under the engines directory
-keyed by pin, variant, and the wheel set's digest (a wheel change without
-a pin change reprovisions rather than reusing an environment built on
-other torch builds), built in a staging directory and renamed into place so
-a half-finished install is never adopted.
-
-Unlike llama-server, the video engine is never fetched at startup: its wheel
-set is about 7 GB and most nodes never render video. Startup only wires an
-install already on disk. A node that could install it (full participation,
-video models enabled, online, no `SKULK_COMFY_BIN`/`SKULK_COMFY_ROOT` override
-or autoprovision opt-out, git and uv available, and a wheel set recorded for
-its machine and GPU; on AMD, only the Strix Halo GPU the ROCm wheels are built
-for) advertises the `comfy` tags before installing anything:
-`NodeResources.backends` includes them and `NodeResources.on_demand_backends`
-names them. Placement treats such a node as capable, preferring a node whose
-engine is already installed when nothing more important separates two
-candidates, and the placement preview carries an `engine_install` notice so the
-dashboard tells the operator, before the first placement, that the engine will
-be installed with the model and placement will take longer; `POST
-/place_instance` returns the same notice from its dry run, so a launch without a
-preview is told too. When the instance
-lands, the worker plans an `InstallEngine` task beside the model download,
-holds `LoadModel` until it finishes, then re-derives its facts and publishes
-fresh resources. Instances waiting for the same engine share one install. A
-worker that shuts down mid-install, including the replacement that follows a
-master change, ends the installer's commands and returns at once instead of
-waiting out the download; the next worker plans the install again. The
-install checks free disk space, provisions each eligible variant, and must see
-the GPU from the new environment; an install that fails that check is removed,
-because startup wires any complete install without checking it again. A failure
-gives every waiting instance up with the `engine_install_failed` code and a
-message naming the step that failed, and the next placement tries again. The
-runner process starts before the install finishes, so it looks the managed
-install up on disk rather than trusting its inherited environment; a runner that
-finds no engine fails with the `engine-not-installed` marker and is not
-relaunched. `skulk doctor --fix` installs the engine ahead of time through the
-same path. Two lanes are
-recorded: cu130 wheels from the PyTorch index for NVIDIA nodes (aarch64
-and x86_64), and for x86_64 AMD nodes AMD's own stable ROCm 10.0.0 channel,
-where torch is a host wheel plus a gfx1151 device package on top of the
-`rocm` runtime packages, all bundling the HIP runtime so the host needs
-only the amdgpu kernel driver; the ROCm lane
-launches ComfyUI with `--bf16-vae`, validated for MiniMax H3 on Strix Halo
-(the fp32 VAE decode does not fit beside the transformer), plus
-`--disable-mmap` only when a weight file exceeds 64 GB, since memory-mapping
-one that large through unified memory is pathologically slow. Models stay
-resident between renders under ComfyUI's RAM-pressure cache with 40% of
-host RAM kept free (`--cache-ram`, sized from the host at launch; HIP
-allocations on the APU come out of host RAM, and the default 10% headroom
-made the text encoder and transformer evict each other on each new prompt),
-which cuts a warm render with a new prompt on gfx1151 from about 210 s to
-about 105 s. The CUDA lane launches ComfyUI
-with `--disable-cuda-malloc`: on the async allocator backend ComfyUI would
-otherwise choose, a render that applies the Fun ControlNet patch aborts the
-server on its first sampling step on the GB10, while PyTorch's own allocator
-renders it and costs a plain render nothing. LTX-2.5 CUDA servers also use
-`--fast-disk`, the pinned engine's disk-backed dynamic weight-loading policy.
-This limits RAM offload residency competing with GPU allocations on
-unified-memory systems while preserving GPU execution and ordinary memory
-admission. It applies to compatible CUDA hardware without a tested-device
-allowlist; other model families retain their existing loading policy.
-LTX-2.5 ROCm servers add `--use-split-cross-attention` to preserve prompt
-subject adherence: matched GPU renders with the pinned engine's default
-attention path produced unrelated subjects, while split attention recovered
-the requested subjects with the same weights, graph and seed. This family
-policy retains GPU execution, ordinary memory admission and eligibility for
-compatible untested hardware. H3 retains its existing attention path.
-The AMD channel is the one whose
-gfx1151 BLAS libraries are complete for H3: the rocm7.2 torch wheel from the
-PyTorch index, the lane's first wheel set, shipped a gfx1151 rocBLAS without
-the single-precision batched GEMM the Qwen3-VL text encoder's vision tower
-issues for image-conditioned prompts and a hipBLASLt without the bf16
-bias-fused GEMM a second prompt in one process reaches, and each missing
-kernel is a segfault in the HIP runtime. The ROCm 10 set renders every
-prompt shape in one warm server, so the hipBLASLt routing and the
-server-per-render policy that bridged the gap are gone. An
-operator with a hand-built ComfyUI points `SKULK_COMFY_BIN` at its
-interpreter and `SKULK_COMFY_ROOT` at the checkout; both must be valid or
-the engine stays off with a loud conflict. The engine's build identity in
-node telemetry is the checkout's commit and the torch build its interpreter
-runs, `comfy@<commit>/torch@<version>`, so the same checkout on another
-torch is another build to a signed engine-support claim; a checkout whose
-torch cannot be read keeps the commit-only form.
+See [Built-in engines](architecture/engines.md) for how the managed ComfyUI engine is provisioned on demand.
 
 ### ComfyUI runner
 
@@ -1159,43 +1018,11 @@ Skulk's user directory.
 
 ### Test video engine
 
-For testing without a production video engine, `SKULK_TEST_VIDEO_ENGINE=1` advertises the deterministic test engine
-(`test_video`, `test_video-cpu`). It serves only the bundled
-`foxlight/test-video` card; the worker writes a stand-in model directory at
-startup so the card places without a download. A render walks every real
-stage: the request is resolved against the card's duration grid, canvas
-rules, and step default, progress frames report encoding, sampling,
-decoding, and muxing, the runner writes a seeded synthetic clip (MJPEG
-frames and a stereo PCM tone in a minimal MP4, plus a JPEG thumbnail), and
-the terminal frame carries the manifest the worker streams from. The same
-seed always produces the same bytes, cancellation between sampling steps
-leaves nothing behind, and `SKULK_TEST_VIDEO_STEP_SECONDS` stretches a
-render so cancel and progress paths can be exercised at human speed. It is
-a test instrument, not a product engine. The card is registered as a
-custom card on the node advertising the engine; a multi-node fleet needs it
-on any node that may be elected master too.
+See [Built-in engines](architecture/engines.md) for the deterministic test video engine.
 
 ### Advisory model requirements
 
-`GET /models/requirements` reads the same effective catalog and installed-card
-precedence as `/models`. It binds complete card contents with
-`authorized_model_card_digest` (all JSON-mode fields except the publication
-snapshot) and uses `estimate_shard_footprint` for whole-model text memory at the
-requested context. Unknown KV geometry produces a null estimate. The response
-also exposes declared storage, backend evidence and core working-set fractions;
-it performs no placement, download, reservation or external-provider action.
-External controllers must revalidate identity and live admission before execution.
-See [API contract](./api-guide.md#read-model-capacity-requirements).
-
-
-The requirements response exports `required_capabilities` from the same pure
-`get_model_required_capabilities` resolver used by signed engine admission.
-External planners must cover its entire nonempty set, exact engine build and
-hardware restrictions. Launchable placement previews expose the same complete
-`card_digest` for binding approved requirements to the submitted instance;
-the API/master card checks and resource-derived context ceiling still apply.
-Exact-instance creation does not atomically revalidate topology or backend/build
-support, so controllers must check live node support before and after submission.
+See [Model catalog](architecture/model-catalog.md) for advisory whole-model sizing from `GET /models/requirements`.
 
 ## Music engine admission
 
@@ -2174,202 +2001,7 @@ Object (`worker/runner/_windows_job.py`).
 
 ### Engine packages (add-on engines)
 
-The engines above are built into Skulk or pinned by it. An **engine package**
-adds an engine Skulk does not name anywhere in its own code: one build of one
-inference engine for one platform and one accelerator class, with a small
-adapter program, described by a manifest that an engine publisher signs. The
-dashboard and the doctor call these **add-on engines**. An engine reaches a
-node only through a manifest, so a new engine, or a new build of one, needs no
-Skulk release.
-
-**What a package is.** The manifest (`provisioning/engine_packages.py`) names
-the engine archive, the adapter (a standard-library Python program or a native
-one) and any pinned requirement files, each with its exact size and digest. A
-requirement is either kept whole or, for a wheel or zip from a third party,
-unpacked to only the members the manifest lists. The manifest also states what
-the build needs from a host: platform, accelerator class (`metal`, `cuda`,
-`rocm`, `vulkan` or `cpu`), device targets, the range of Skulk versions, the
-range of control-protocol versions, the adapter's Python range, and the memory
-the build takes beyond a model's weights. The SHA-256 of the signed claims is
-the **build identity**. It names the build on disk, in a node's telemetry and
-on every placement stamped with it.
-
-**Who may sign one.** The capability store's targets role signs a second
-document, `v1/engine-trust.json`, that lists the engine publishers
-(`provisioning/engine_trust.py`). It is a different signed target from the
-capability publisher trust, read by its own client into its own folder, so a
-key that may sign a capability release cannot sign an engine. An engine
-signature also covers a domain prefix, so a capability signature is never
-accepted as an engine manifest. Engine trust is consulted when a package is
-installed and at no other time: a package that is already installed starts
-without it, and an expired trust document or an unreachable store stops only
-a new installation.
-
-**How a node learns what exists.** Engine files are served from the engine
-store, `https://engines.foxlight.ai/`, an address of its own. It is kept apart
-from the capability store on purpose: the capability store keeps a single
-writer and vouches only for which key may sign an engine, while the engine
-store holds files that are each covered by that key's signature or by a digest
-in a signed manifest, so it is trusted for nothing. It publishes one signed
-list of every published build, the package index
-(`provisioning/engine_index.py`, `index-v1.json`). A node keeps the last
-index it verified; that copy is the revision floor and is all a node reads to
-decide what it offers, so offering needs no network. A worker fetches a newer
-index about a minute after it starts and then hourly. The index decides only
-what a node offers. At install the build's own manifest is fetched and
-verified, and its identity must be the one the index named.
-
-**On disk.** A verified manifest and its files become a **generation**: a
-directory named by the build identity, under the node's engines directory in
-`packages/<engine id>/<accelerator>/`, holding the unpacked engine, the
-adapter, the requirements, the manifest and an inventory of every file
-(`provisioning/engine_install.py`). Generations sit side by side. A small
-record names the one new launches use and the one kept for rollback; changing
-it touches no generation and needs no restart, and a model that is already
-running keeps the generation it started on. A generation appears under its
-final name only when it is complete, and is later checked against its
-inventory, so it keeps working offline and after its manifest expires.
-
-**What a node reports.** A package's backend tag is `<engine name>-<accelerator>`,
-for example `tensorfold-rocm`. A node that holds a usable build advertises
-the tag in its backends and the build identity beside it; a node that holds
-none but could install one from its kept index advertises the tag as
-installable on demand, the way the built-in on-demand engines are. Each node
-also reports one entry per package it holds or is offered, with the builds on
-its disk, how the last model load on each ended and the models a build could
-not load, for `GET /v1/engines`. A
-build whose files are damaged, or that the running Skulk can no longer run, is
-reported as unusable with a short reason and is not offered. A tag that two
-installed engines claim is offered by neither, and a package can never take a
-built-in engine's tag.
-
-**Which engine runs a model.** Several engines can often run one model. The
-first of three levels that has an answer for a node decides: a person's own
-order for that model (`State.model_engine_orders`, set only by an explicit
-request and saved on every node), the model card's default order, then the
-built-in fallback, in which installed engine packages come after the built-in
-engines. A launch may also carry an order for that launch only, which is
-stamped on the instance so a repair ranks engines the way the launch did. An
-order only ranks: entries a node does not have are skipped, so an order can
-never make a model impossible to launch.
-
-**Which models a package may run.** An order ranks only engines that are
-eligible for the model, and a package becomes eligible in one of two ways. The
-card names it in `placement.compatible_backends`, which is how a person lists
-it for a card they add. Or the registry's signed engine-support list carries a
-supported upstream-compatibility entry for the card's architecture and artifact
-format that names the engine (or one of its backend tags), which is how it is
-listed for a signed card nobody on the cluster can edit. A signed card with no
-curated architecture has an architecture that is its own identity, so an entry
-for it covers that card and no other. A system placement, which today is the
-steward, is never put on a package whichever way the package became eligible:
-the steward runs every turn with tools, and the chat dialect of a package
-carries none. A chat model that also understands images stays eligible: the
-package serves its text, and a request that carries an image is refused when
-it arrives. A request with tools, an image or per-token log probabilities for
-a model that nothing but engine packages serves is refused by the API with a
-400 before it is dispatched; the package runner makes the same check as the
-final guard. A card for another operation (music, image, video, speech,
-embeddings, source separation) is never offered a package.
-
-**A launch on a package.** Admission counts the model's weights plus the memory
-the build declares. If the chosen node only offers the build, the worker's
-`InstallEngine` task installs and activates exactly that build beside the model
-download, and the load waits for it. Just before it dispatches the load, the
-worker asks the package's adapter what this exact load needs
-(`engines/estimate.py`). The worker's own memory check uses the larger figure,
-and the master records it (`EnginePackageNeedStated`,
-`State.engine_package_needs`) so a later placement on that node is not
-admitted against memory the engine is about to take. An engine that does not
-know changes nothing.
-
-A load states its settings outright: the stamped window, one stream, the
-engine's default cache precision, and whether to draft. Because the engine is
-loaded for one stream, further requests wait in the runner's own queue and are
-answered oldest first; a request whose caller cancels or disconnects while it
-waits is dropped before it reaches the engine, and at most 256 wait. Drafting is on only
-when the installed build's signed manifest carries `drafting: true`. Whether
-drafting helps is a property of an engine build (measured: a gain on one
-accelerator's build, a small loss on another's), so the build's publisher
-states it and no setting in Skulk does. With it on, the engine drafts with
-what the model's own files bring and checks each drafted token.
-
-**The runner.** One generic runner serves every package
-(`worker/runner/engine_package/`). It starts the adapter in its own process
-group with an environment built from nothing (`engines/launch.py`): the
-package's own locations and identity, a private state directory, and a minimal
-`PATH`. Nothing is inherited from the host. Host and adapter speak a strict
-framed control protocol over the adapter's standard input and output
-(`engines/protocol.py`): hello, describe, probe, estimate, load, health,
-cancel, unload and stop. Unknown fields and unknown message types are refused.
-Tokens never travel that channel: a successful load returns a loopback port
-that serves one pinned chat dialect, and the runner proxies generation to it.
-Any failure of the channel ends the session and its whole process group.
-The generation worker owns asynchronous HTTP reads and an independent
-cancellation observer. Cancellation uses the serialized control channel, then
-interrupts a silent read without imposing a generation timeout. An absent
-response ID or unconfirmed cancellation retires the adapter before its permit
-can be reused; the normal failed health check then replaces the runner.
-Successful streaming requires both a finish event and `[DONE]`; early EOF is
-an incomplete response and also settles the engine request before permit
-reuse. Declared HTTP/stream refusals remain terminal protocol outcomes. The
-observer and control thread drain with the request; settlement is never replayed
-after an uncertain outcome. Incomplete generation cannot report successful task
-completion, while normal cancellation and runner replacement keep their usual
-terminal states. Retirement withdraws the loopback endpoint before queued
-work can reuse the permit, preventing requests to a listener that takes the
-former port.
-
-Unloading cannot skip owned adapter cleanup: the adapter context closes in
-`finally`, including a signal interrupting unload. The supervisor allows a
-packaged engine 45 seconds for an in-progress control exchange, unload and
-process-group drain, then 10 seconds after SIGTERM before escalating to KILL.
-Built-in runners retain their existing shutdown grace.
-
-**When an engine refuses a model.** An engine's typed refusal of a load is not
-a crash, and loading again on the same build would repeat it. The worker
-reports the refusal to the master (`RefuseInstancePlacement` with the engine's
-code), and the master places the model again without the build that refused,
-so the next engine in the model's order serves it. The machine the model was
-on is tried first, because the model's files are already there; the rest of
-the cluster is searched only when that machine has no other engine for the
-model. The instance that was refused leaves with a failure record that says
-what happened, and when no other engine can take the model the record says
-that instead. The node stays eligible for other models.
-
-One refusal is also remembered: `unsupported_model`, the engine saying it
-cannot load this model at all. That answer depends on the build and the model
-only, so the node keeps it and reports it with its engines, and placement
-stops offering that build for that model on every node, for launches, repairs
-and previews alike. A different build of the same engine (an update, or the
-build for another accelerator) has not answered and is still tried. The node
-forgets the answer when it restarts or when the build leaves it. A model whose
-only engine is such a build is refused at launch, before anything is
-downloaded.
-
-**Changing what a node holds.** A person can make another build on a node's
-disk the one new launches use, return to the earlier build, or remove a build
-or the whole package, from the dashboard (Settings, Add-on engines), from
-`skulk engines`, or through the routes under `/v1/engines`. Only the node that
-holds the package can change it, so the request is a command
-(`ChangeEnginePackage`) that the master orders and the target node's worker
-carries out and answers with its fresh facts. A build a model is running on is
-never removed. `skulk doctor` reports an engine a node cannot use and, with
-`--fix`, switches new launches to another intact build on disk; it deletes
-nothing.
-
-**Turning them off.** Two cluster settings in the `engines` section of
-`skulk.yaml` govern packages, because a packaged Skulk has no launch
-environment a person can change. `packages_enabled` (on by default) decides
-whether nodes use packages at all: turned off, every node offers none,
-installs none and loads no model on one, while packages on disk stay there and
-a model already running keeps running. `package_channel` decides whether nodes
-also install builds still being tested. A worker re-reads both about once a
-minute. `SKULK_ENGINE_PACKAGES_DISABLE=1` turns packages off on one node at
-launch, whatever the setting says.
-
-A node with no engine package and none offered behaves exactly as it did
-before packages existed, down to the bytes of its telemetry.
+See [Add-on engines](architecture/add-on-engines.md) for engine packages: their identity, trust, install, launch, control protocol, eligibility and fallback.
 
 ### Packaged apps and the source installer
 
@@ -2449,16 +2081,7 @@ For the practical effect today: the model card declares a family (or family hint
 
 ### KV cache backends
 
-Skulk supports multiple KV cache backends, selectable per-cluster via config:
-
-- `default`: standard MLX cache, fp16
-- `mlx_quantized`: upstream MLX quantized cache
-- `turboquant` / `turboquant_adaptive`: random-orthogonal-rotation + scalar quant
-- `optiq`: rotated-space attention trick, decode-time perf benefit
-
-See [KV cache backends](kv-cache-backends.md) for the supported choices and their model constraints.
-
-The choice affects memory footprint and decode throughput. See [KV Cache Backends](kv-cache-backends) for the operator-facing trade-offs.
+See [Built-in engines](architecture/engines.md) for the MLX KV cache backends.
 
 ### Runner memory on a Mac
 
@@ -2847,116 +2470,15 @@ Companion repos follow a single download contract: `companion_download_specs()` 
 
 ### Custom model cards
 
-User-added model cards live under `SKULK_CUSTOM_MODEL_CARDS_DIR` (default `SKULK_DATA_HOME/custom_model_cards`) as TOML files. On Linux that resolves to `~/.local/share/skulk/custom_model_cards`; on macOS/Windows to `~/.skulk/custom_model_cards`. They load after the registry and installed sources and therefore remain the final operator-owned override for the same `model_id`. Deleting one rebuilds the catalog: the signed or installed card for that `model_id` takes its place, or the model leaves the catalog when neither exists.
+See [Model catalog](architecture/model-catalog.md) for custom model cards.
 
 ### Signed external model-card registry
 
-Skulk's current supported catalog is the signed external registry.
-`TufRegistryClient`
-(`src/skulk/shared/models/registry.py`) starts from the public root embedded in
-the Python package, verifies standard TUF metadata, and downloads the complete
-`v1/catalog.json` target. Refresh is serialized across callers and runs at most
-once per 60 seconds. A successful refresh also writes a hash-bound
-last-known-good copy; when the registry is unreachable, that copy is accepted
-for at most 30 days. Complete installed-card sidecars load before any registry
-work and remain active indefinitely while their manifests verify, so that age
-limit never expires an installed artifact. Skulk ships no model cards; when a
-model is downloaded, so is its card. The catalog is the signed registry cards,
-the installed cards, and the custom cards. `SKULK_OFFLINE=true` (equivalently
-`skulk --offline`) suppresses registry network refreshes entirely, leaving
-complete installed generations and custom cards as the catalog. Whenever the
-registry cannot be read, the last verified catalog is also read without its
-age limit, but only to associate installed artifacts
-that predate their card records with the signed card they were downloaded
-with. The cached catalog is never listed or placed from; an artifact it
-matches gains its own installed-card record and from then on is listed and
-served like any installed model. Custom cards still load last and override
-every other source. A node that has never reached the registry and has no
-installed or custom card has an empty catalog and logs a warning naming the
-remedies: connect once, copy a model directory together with its
-`.skulk/installed-card.json`, or add a custom card. Curated cards are maintained
-in the `foxlight-model-registry` repository's `seed/cards/`, never in Skulk.
-
-A registry card separates its selectable `model_id` alias from
-`source_repository`. The alias is the fabric/store identity; metadata and byte
-requests use the source repository. This allows one exact card per quant or
-selected file even when several artifacts share a Hugging Face repository.
-Signed aliases are restricted to path-safe repository identifiers, and signed
-payloads are always forced to non-custom cards so they cannot survive catalog
-replacement or revocation using operator-owned override semantics.
-The external registry publishes provenance-stamped cards that pass deterministic
-structural validation. Runtime qualification remains separate evidence for an
-exact artifact, engine build, hardware class, and capability; it governs
-verification and recommendation policy rather than global catalog existence.
-Catalog provenance (`foxlight`, `agent`, or `community`) is signed metadata and
-does not participate in the content-derived `registry_card_id`.
-
-Repository-code authorization follows the card's entry path, not provenance or
-vision capability. Every immutable card in a TUF-verified signed publication is
-authorized for the exact revision and files it selects; provenance remains
-evidence metadata. An explicit operator add authorizes the resulting custom
-card, and ordinary Hugging Face additions resolve mutable `main` to a full
-commit before metadata compilation. The MLX vision processor path may enable
-repository code internally, but vision capability alone no longer creates a
-separate permission prompt.
-When a card names any separately hosted companion—vision weights or processor,
-an MTP sidecar, an assistant model, a served-engine/vLLM draft, or a video
-card's guide preprocessor weights—its signed
-content must also name that repository's full immutable revision. Every download
-and loader receives the corresponding pin; a companion in the base artifact
-repository inherits `source_revision`. The card therefore authorizes immutable
-processor code, not whatever its repository serves later, and qualification
-continues to identify exact companion bytes. Immediately before load, a runner
-rechecks that a signed card's installed sidecar, repository, revision marker,
-selected file, and manifest all identify that card. A deterministic identity
-failure reports `RunnerFailed` and tears down the instance without retrying the
-unchanged generation. A worker requesting a canonical-store download forwards
-the immutable card ID; the store host verifies it against its own signed catalog
-before fetching bytes. Installed-card sidecars, revision markers, selected
-files, manifests, and bundle identities remain independent integrity checks and
-are never weakened by execution authorization.
-
-Model discovery feeds this card system. `GET /models/search` searches Hugging Face repositories, and `POST /models/add` resolves the repository to an immutable commit and builds a custom card from its metadata, detecting GGUF repositories (which `mlx-lm` cannot load) and giving them a llama.cpp card instead of the MLX default. The ordinary add waits for command-correlated catalog convergence before acknowledging success. `POST /models/add-card` is the narrower exact-card operator boundary: it accepts an already compiled immutable card, retains its bundle and artifact pins, strips registry identity and provenance, and persists it as operator-authorized custom truth. Registry qualification uses that path before publication, then exercises the normal store, placement, runner, and cleanup lifecycle without manufacturing a private signing channel. Hugging Face's search indexes repository metadata, not file manifests, so a pasted GGUF filename can come back empty even when the file exists somewhere on the Hub. Filename-shaped queries therefore get a bounded fallback: Skulk progressively broadens the model-name prefix, inspects a capped set of candidate repositories' file manifests, keeps only repositories containing the exact basename, and returns the matched repo-relative path alongside each result. Adding such a result pins that exact quant file on the generated card instead of applying the default quant preference, and the pin is honored end to end: the store download request names the pinned file, a staged directory that lacks the pinned quant (or its complete shard group) is not treated as a cache hit, and the store recovers a missing selected file before staging.
-
-Headless registry automation authenticates that temporary exact-card lifecycle
-with one high-entropy `SKULK_EXACT_CARD_QUALIFICATION_TOKEN` shared with Scout.
-Constant-time validation grants that token only the exact-card install and
-its server-marked `qualification_only` custom-card cleanup operation, not
-general cluster authority. Only service-authenticated installs receive that
-marker. The service path rejects a collision with any pre-existing
-non-qualification card and requires a full immutable source revision. Service
-cleanup carries the complete expected temporary card to the elected master,
-whose serialized command processor requires exact equality and advances a local ordered card view
-before emitting the replicated event; API-node cache timing cannot authorize a
-stale overwrite or let an older job delete a replacement under the same alias.
-Indexed event echoes do not rewrite that view,
-because an older echo may return after a newer command decision; a promoted
-master lazily seeds its fresh view from the converged local catalog.
-The add endpoint waits for that exact command ID's indexed event to persist and
-update its local catalog before returning success, so a pre-existing identical
-card cannot acknowledge a retry and callers cannot race a download or placement
-against an uncommitted card.
-Signed-registry refreshes are reconciled into the master's ownership view even
-though they do not use the command/event stream. Cleanup waits for its own
-command acknowledgement; downloaded qualification artifacts remain durable and
-self-describing, but their `qualification_only` sidecars are not projected into
-the catalog after the lifecycle-owned custom card file is removed.
+See [Model catalog](architecture/model-catalog.md) for the signed model registry, installed cards and repository-code authorization.
 
 ## API adapters
 
-Skulk exposes inference through several wire-format families. The adapters all converge on the same internal `Task`:
-
-```text
-OpenAI Chat Completions  → adapter → internal text generation Task
-OpenAI Responses         → adapter → internal text generation Task
-Anthropic Messages       → adapter → internal text generation Task
-Ollama (chat / generate) → adapter → internal text generation Task
-Skulk-native             → adapter → internal text / image / embedding Task
-```
-
-This is why one placed model can be accessed through several compatibility formats simultaneously: the underlying execution path doesn't care which adapter normalized the input.
-
-The adapters live in `src/skulk/api/adapters/`. Each one handles request normalization (incoming) and chunk serialization (outgoing) for its wire format. The internal Task and Chunk types are the integration boundary.
+See [Text inference](architecture/text-inference.md) for the API formats Skulk speaks (OpenAI, Responses, Ollama, Claude).
 
 ## Extensions (plugins)
 
@@ -3661,21 +3183,7 @@ switch that skips discovery entirely.
 
 ## NVIDIA / CUDA nodes
 
-NVIDIA GPUs join a cluster the same way AMD Strix nodes do: through the
-llama.cpp engines. The GPU is detected automatically and the node derives its
-CUDA backends from it; declaring `SKULK_LLAMA_CPP_BACKENDS=cuda` remains
-available as an explicit override, and either way the installed build is
-cross-checked so a CPU-only wheel can never masquerade as a GPU node.
-Telemetry comes from a passive NVML collector that fills the same
-normalized accelerator profile as the Apple and AMD collectors (the
-`nvidia-ml-py` binding is a hard dependency on Linux, so full NVIDIA
-detection never hinges on an optional install), and
-placement admission uses that telemetry identically. A one-shot install
-recipe at `deployment/cuda/install-deps.sh` takes a machine with the NVIDIA
-driver present (rented GPU pods ship it) to a serving node: build
-toolchain, the CUDA llama-cpp-python build, the NVML binding, and
-optionally the CUDA `llama-server` for native speculative decoding and the
-RPC donor daemon for multi-node GGUF pooling.
+See [Built-in engines](architecture/engines.md) for CUDA nodes and their engines.
 
 ## Field telemetry (opt-in)
 
@@ -4022,41 +3530,7 @@ Exact image qualification uses `POST /v1/instances/{instance_id}/images/generati
 
 ## Managed vLLM first-use runtime
 
-`provisioning/vllm_runtime.py` consumes three SHA-256-pinned runtime recipe wheels
-(CUDA 12.9 x86_64/aarch64, ROCm 7.2.3 x86_64). They bind upstream vLLM 0.32.0,
-complete hashed binary dependencies, and managed Python 3.12.13. The upstream
-vLLM wheels are mirrored without modification. Runtime environments stay separate
-from Skulk and model weights, keyed by the complete recipe digest.
-
-Node facts expose `vllm_installable_builds`; the observed
-`vllm_managed_variant` binds installed tags to the verified recipe even on a
-mixed-vendor host. Explicit backend selection chooses the corresponding
-visible GPU variant. Backend derivation marks installable tags
-on demand, separately from installed backends. Existing `NodeResources.engineBuilds`
-and `onDemandBackends` carry installed identities and readiness;
-`installableEngineBuilds` separately binds recipes available for first use.
-`InstallEngine` serializes and shares installation, holds load until completion,
-publishes fresh resources, and gives every waiter a named failure on error.
-Cross-process file locks, staged adoption, hash/version/GPU checks and cancellable
-subprocess groups protect first use. The child runner resolves completed cache
-paths independently because it may start before the worker installs the engine.
-
-Startup only wires a completed cache, including offline restarts. Explicit
-`SKULK_VLLM_BIN` runtimes win; offline, opt-out and management policy prevent new
-downloads. `install.sh --with-vllm` eagerly invokes the same provisioner. Build and
-exact-byte promotion live in `.github/workflows/vllm-runtime-wheel.yml`; source
-recipes and lockfiles live in `packaging/skulk-vllm-runtime/`. Publication is
-append-only and qualification never becomes a tested-hardware allowlist. The
-runner's `--kv-cache-dtype auto` keeps the full-precision shared estimate; new
-compressed cache modes need explicit runner and admission support. A shared
-3 GiB minimum runtime reserve covers cold compilation in placement, worker
-admission, context sizing and server memory allocation. Native MTP adds a
-geometry/concurrency/depth workspace estimate independent of weight precision;
-`EngineMemorySettings.vllm_max_concurrent_requests` binds node advertisement,
-placement and worker admission to the same sequence cap as the runner. The
-text runner disables unused encoders with `--language-model-only` without
-shrinking model modality truth. See
-[the vLLM runtime guide](vllm-engine.md) for user setup and prerequisites.
+See [Built-in engines](architecture/engines.md) for the managed vLLM runtime installed on first use.
 
 ### Native Apple video runtime
 
@@ -5241,22 +4715,7 @@ availability is not loaded readiness or empirical hardware/music qualification.
 
 ## Explicit node-download retry
 
-The operator-authorized `POST /download/start` dispatches `RetryDownload` on
-`DOWNLOAD_COMMANDS` after validating exact catalog truth. This distinct typed
-variant preserves the existing `StartDownload` wire shape and automatic planner
-semantics. `DownloadCoordinator` consumes only a same-artifact terminal failure
-for an explicit retry, clears that attempt's progress throttle and starts a new
-attempt identity through the normal verifier/offline/capacity path. A retry
-arriving during failure publication suppresses old callbacks and waits on the
-existing cleanup-to-queued-start handoff; it does not overlap owners or delete
-files. One admission lock orders the entire handoff preflight and registration
-with targeted start, cancel and delete commands, so a second request cannot
-create a competing owner. Unscoped cancellation also withdraws a queued retry;
-an old attempt-scoped cancellation cannot withdraw that new intent.
-Active/completed starts remain idempotent. Deploy compatible target
-readers before using the new command. This does not reset coordinator state for
-master-generated `DownloadPending` placement recovery; that cross-component
-recovery remains a separate contract and test obligation.
+See [Model store and downloads](architecture/model-store.md) for explicit download retries (`RetryDownload`).
 
 ### Protected installed native reads
 
