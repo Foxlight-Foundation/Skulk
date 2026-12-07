@@ -33,6 +33,7 @@ from skulk.master.placement_utils import (
     carve_first_gpu_node_ids,
     reserve_instance_vram,
     reserve_system_ram_usage,
+    shared_unified_gpu_memory_by_node,
     unified_memory_gpu_node_ids,
     usable_vram_by_node,
 )
@@ -1943,6 +1944,14 @@ class Master:
                 node_resources=resources,
                 native_music_commitments=self._native_music_placement_commitments(command, self.state.instances),
                 package_needs=self.state.engine_package_needs,
+                shared_gpu_memory=shared_unified_gpu_memory_by_node(
+                    self._telemetry_view.node_system,
+                    credited_memory,
+                    node_vram=credited_vram,
+                    current_instances=self.state.instances,
+                    node_resources=resources,
+                    package_needs=self.state.engine_package_needs,
+                ),
             )
         )
         # The caller built this instance; which machine each node is comes

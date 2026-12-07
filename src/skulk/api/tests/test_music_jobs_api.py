@@ -1419,6 +1419,13 @@ async def test_music_cancel_send_failure_removes_marker(
         ),
         (
             "x86_64",
+            frozenset({"platform:win32", "amd:pci-1002-15bf"}),
+            "vulkan",
+            "audio_cpp-vulkan",
+            "win-amd-igpu-vulkan-build",
+        ),
+        (
+            "x86_64",
             frozenset({"platform:win32", "nvidia", "nvidia:sm-7.5"}),
             "cuda",
             "audio_cpp-cuda",
@@ -1479,16 +1486,30 @@ async def test_windows_public_music_mounts_prepare_ordinary_and_exact_routes(
         swap_total=0,
         swap_available=0,
     )
+    is_amd_igpu = any(cls.startswith("amd:") for cls in hardware_classes)
     system = (
         {
             node: SystemPerformanceProfile(
                 accelerator=AcceleratorMetrics(
-                    vendor="nvidia" if expected_variant == "cuda" else "intel",
+                    vendor="nvidia",
+                    unified_memory=False,
                     vram_total_bytes=Memory.from_gb(8).in_bytes,
                 )
             )
         }
-        if expected_variant in {"cuda", "vulkan"}
+        if expected_variant == "cuda"
+        else {
+            node: SystemPerformanceProfile(
+                accelerator=AcceleratorMetrics(
+                    vendor="amd" if is_amd_igpu else "intel",
+                    unified_memory=True,
+                    vram_total_bytes=None,
+                    gtt_total_bytes=Memory.from_gb(8).in_bytes,
+                    addressable_memory_bytes=Memory.from_mb(7680).in_bytes,
+                )
+            )
+        }
+        if expected_variant == "vulkan"
         else {}
     )
     api: Any = object.__new__(API)
@@ -1656,3 +1677,214 @@ async def test_platform_specific_cuda_sm_targets_do_not_bleed_across_os(
         )
     assert error.value.status_code == 503
     api._send.assert_not_awaited()
+
+
+async def test_windows_unified_igpu_reservations_and_unmeasured_discrete_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DXGI shared budget honors existing reservations and keeps unmeasured dGPUs refused."""
+    from skulk.master.placement import add_instance_to_placements
+    from skulk.master.placement_utils import (
+        reserve_system_ram_usage,
+        shared_unified_gpu_memory_by_node,
+        unified_memory_gpu_node_ids,
+        usable_vram_by_node,
+    )
+
+    card = _card()
+    node = NodeId("win-igpu-node")
+    runner = RunnerId("win-igpu-runner")
+    existing_runner = RunnerId("existing-gpu-runner")
+    topology = Topology()
+    topology.add_node(node)
+    cached = NodeResources(
+        backends=frozenset({"audio_cpp", "audio_cpp-vulkan", "audio_cpp-cpu"}),
+        architecture="x86_64",
+        engine_builds={
+            "audio_cpp-vulkan": "win-vulkan-build",
+            "audio_cpp-cpu": "win-cpu-build",
+        },
+        hardware_classes=frozenset({"platform:win32", "intel:pci-8086-46d4"}),
+    )
+    memory = MemoryUsage.from_bytes(
+        ram_total=Memory.from_gb(32).in_bytes,
+        ram_available=Memory.from_gb(20).in_bytes,
+        swap_total=0,
+        swap_available=0,
+    )
+    # 1. Master exact placement admits confirmed DXGI UMA iGPU when shared budget fits.
+    igpu_system = {
+        node: SystemPerformanceProfile(
+            accelerator=AcceleratorMetrics(
+                vendor="intel",
+                name="Intel(R) Graphics",
+                unified_memory=True,
+                vram_total_bytes=None,
+                gtt_total_bytes=Memory.from_gb(4).in_bytes,
+                addressable_memory_bytes=Memory.from_gb(3).in_bytes,
+            )
+        )
+    }
+    exact_vulkan = MlxRingInstance(
+        instance_id=InstanceId(),
+        shard_assignments=ShardAssignments(
+            model_id=card.model_id,
+            runner_to_shard={
+                runner: PipelineShardMetadata(
+                    model_card=card,
+                    device_rank=0,
+                    world_size=1,
+                    start_layer=0,
+                    end_layer=1,
+                    n_layers=1,
+                    resolved_backend="audio_cpp-vulkan",
+                )
+            },
+            node_to_runner={node: runner},
+        ),
+        hosts_by_node={node: []},
+        ephemeral_port=52415,
+    )
+    node_resources_map = {node: cached}
+    vram_map = usable_vram_by_node(
+        igpu_system, node_resources_map, node_memory={node: memory}
+    )
+    assert node not in vram_map
+    ram_map = reserve_system_ram_usage(
+        {node: memory},
+        {},
+        vram_map,
+        unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
+            igpu_system, node_resources_map, node_memory={node: memory}
+        ),
+        node_resources=node_resources_map,
+    )
+    shared_map = shared_unified_gpu_memory_by_node(
+        igpu_system,
+        ram_map,
+        node_vram=vram_map,
+        current_instances={},
+        node_resources=node_resources_map,
+    )
+    placed = add_instance_to_placements(
+        CreateInstance(instance=exact_vulkan),
+        topology,
+        {},
+        ram_map,
+        node_vram=vram_map,
+        node_resources=node_resources_map,
+        shared_gpu_memory=shared_map,
+    )
+    assert exact_vulkan.instance_id in placed
+
+    # 2. Existing GPU reservation exhausting the 3 GiB DXGI shared budget (while 20 GiB
+    # host RAM remains) refuses exact Vulkan mount (503) and falls back to CPU on
+    # ordinary place_instance.
+    existing_instance = MlxRingInstance(
+        instance_id=InstanceId(),
+        shard_assignments=ShardAssignments(
+            model_id=card.model_id,
+            runner_to_shard={
+                existing_runner: PipelineShardMetadata(
+                    model_card=card,
+                    device_rank=0,
+                    world_size=1,
+                    start_layer=0,
+                    end_layer=1,
+                    n_layers=1,
+                    resolved_backend="audio_cpp-vulkan",
+                )
+            },
+            node_to_runner={node: existing_runner},
+        ),
+        hosts_by_node={node: []},
+        ephemeral_port=52416,
+    )
+    def passthrough_downloads(downloads: dict[object, object]) -> dict[object, object]:
+        return downloads
+
+    def no_remote_code_approvals(_api: API) -> frozenset[str]:
+        return frozenset()
+
+    def no_engine_install(_api: API, _inst: object) -> None:
+        return None
+
+    api: Any = object.__new__(API)
+    api.node_id = NodeId("win-api-node")
+    api.paused = False
+    api.paused_ev = anyio.Event()
+    api.state = SimpleNamespace(
+        topology=topology,
+        instances={existing_instance.instance_id: existing_instance},
+        instance_failures=(),
+        node_network={},
+        downloads={},
+        engine_package_needs={existing_runner: int(Memory.from_mb(2950).in_bytes)},
+        model_engine_orders={},
+    )
+    api._telemetry_view = SimpleNamespace(
+        node_resources=node_resources_map,
+        node_memory={node: memory},
+        node_system=igpu_system,
+        effective_downloads=passthrough_downloads,
+    )
+    api._audio_cpp_prepare_events = {}
+    api._audio_cpp_prepare_results = {}
+    monkeypatch.setattr(
+        API, "_load_authorized_model_card", AsyncMock(return_value=card)
+    )
+    monkeypatch.setattr(
+        API, "_cluster_remote_code_approvals", no_remote_code_approvals
+    )
+    monkeypatch.setattr(API, "_engine_install_for_instance", no_engine_install)
+
+    sent: list[object] = []
+
+    async def handle_send(command: object) -> None:
+        sent.append(command)
+        if isinstance(command, PrepareAudioCpp):
+            api._audio_cpp_prepare_results[command.command_id] = (
+                AudioCppPreparationCompleted(
+                    request_id=command.command_id,
+                    target_node=node,
+                    owner_node=command.owner_node,
+                    success=True,
+                    resources=cached,
+                )
+            )
+            api._audio_cpp_prepare_events[command.command_id].set()
+
+    api._send = AsyncMock(side_effect=handle_send)
+
+    with pytest.raises(HTTPException) as vulkan_err:
+        await api.create_instance(CreateInstanceParams(instance=exact_vulkan))
+    assert vulkan_err.value.status_code == 503
+
+    sent.clear()
+    await api.place_instance(PlaceInstanceParams(model_id=card.model_id))
+    assert isinstance(sent[-1], PlaceInstance)
+    prepared_for_place = sent[-1].prepared_node_resources[node]
+    assert "audio_cpp-vulkan" not in prepared_for_place.backends
+    assert "audio_cpp-cpu" in prepared_for_place.backends
+
+    # 3. Unmeasured discrete GPUs (unified_memory=False or None, vram_total_bytes=None)
+    # remain refused on exact Vulkan mount even when gtt_total_bytes is populated.
+    for unmeasured_flag in (False, None):
+        api.state.instances = {}
+        api.state.engine_package_needs = {}
+        api._telemetry_view.node_system = {
+            node: SystemPerformanceProfile(
+                accelerator=AcceleratorMetrics(
+                    vendor="intel",
+                    name="Unmeasured Discrete GPU",
+                    unified_memory=unmeasured_flag,
+                    vram_total_bytes=None,
+                    gtt_total_bytes=Memory.from_gb(8).in_bytes,
+                    addressable_memory_bytes=Memory.from_gb(8).in_bytes,
+                )
+            )
+        }
+        sent.clear()
+        with pytest.raises(HTTPException) as dgpu_err:
+            await api.create_instance(CreateInstanceParams(instance=exact_vulkan))
+        assert dgpu_err.value.status_code == 503

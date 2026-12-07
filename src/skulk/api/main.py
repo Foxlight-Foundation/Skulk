@@ -424,6 +424,7 @@ from skulk.master.placement import (
 from skulk.master.placement import place_instance as get_instance_placements
 from skulk.master.placement_utils import (
     reserve_system_ram_usage,
+    shared_unified_gpu_memory_by_node,
     unified_memory_gpu_node_ids,
     usable_vram_by_node,
 )
@@ -4277,7 +4278,11 @@ class API:
             )
         def pools_for_resources(
             resources_map: dict[NodeId, NodeResources],
-        ) -> tuple[dict[NodeId, Memory], dict[NodeId, MemoryUsage]]:
+        ) -> tuple[
+            dict[NodeId, Memory],
+            dict[NodeId, MemoryUsage],
+            dict[NodeId, Memory],
+        ]:
             vram_by_node = usable_vram_by_node(
                 self._telemetry_view.node_system,
                 node_memory=self._telemetry_view.node_memory,
@@ -4297,9 +4302,19 @@ class API:
                 node_resources=resources_map,
                 package_needs=self.state.engine_package_needs,
             )
-            return vram_by_node, ram_by_node
+            shared_gpu_by_node = shared_unified_gpu_memory_by_node(
+                self._telemetry_view.node_system,
+                ram_by_node,
+                node_vram=vram_by_node,
+                current_instances=self.state.instances,
+                node_resources=resources_map,
+                package_needs=self.state.engine_package_needs,
+            )
+            return vram_by_node, ram_by_node, shared_gpu_by_node
 
-        node_vram, node_ram = pools_for_resources(self._telemetry_view.node_resources)
+        node_vram, node_ram, node_shared_gpu = pools_for_resources(
+            self._telemetry_view.node_resources
+        )
 
         def supports_with_capacity(
             node_id: NodeId,
@@ -4309,16 +4324,21 @@ class API:
         ) -> bool:
             """Check compatible lanes against the pool their runner actually allocates."""
             if fresh_resources is None:
-                vram_map, ram_map = node_vram, node_ram
+                vram_map, ram_map, shared_gpu_map = (
+                    node_vram,
+                    node_ram,
+                    node_shared_gpu,
+                )
             else:
-                vram_map, ram_map = pools_for_resources(
+                vram_map, ram_map, shared_gpu_map = pools_for_resources(
                     {**self._telemetry_view.node_resources, node_id: fresh_resources}
                 )
             memory = ram_map[node_id]
             vram = vram_map.get(node_id)
+            shared_gpu = shared_gpu_map.get(node_id)
             for backend in backends:
                 pool = (
-                    vram
+                    (vram if vram is not None else shared_gpu)
                     if backend_offloads_to_vram(backend)
                     else min(
                         memory.ram_available,
@@ -4403,11 +4423,12 @@ class API:
             memory = node_ram.get(node_id)
             if resources is None or memory is None or resources.participation != "full":
                 continue
+            gpu_pool = node_vram.get(node_id) or node_shared_gpu.get(node_id)
             available = max(
                 min(
                     memory.ram_available, gpu_working_set_ceiling(memory.ram_total)
                 ).in_bytes,
-                node_vram[node_id].in_bytes if node_id in node_vram else 0,
+                gpu_pool.in_bytes if gpu_pool is not None else 0,
             )
             if available < estimate_shard_footprint(card, 1.0).in_bytes:
                 continue
@@ -4475,6 +4496,7 @@ class API:
                 ),
             )
         errors: list[str] = []
+        disqualified_by_node: dict[NodeId, set[str]] = {}
         for _priority, ready, _memory, node_id, variant in candidates:
             resources = self._telemetry_view.node_resources.get(node_id)
             if resources is None:
@@ -4493,6 +4515,7 @@ class API:
                     )
                     continue
                 if not supports_with_capacity(node_id, supported):
+                    disqualified_by_node.setdefault(node_id, set()).update(supported)
                     errors.append(
                         f"{node_id}: supported music backend lacks available model memory"
                     )
@@ -4546,7 +4569,13 @@ class API:
                 if supports_with_capacity(
                     node_id, supported, fresh_resources=fresh
                 ):
+                    disqualified = disqualified_by_node.get(node_id)
+                    if disqualified and (fresh.backends & disqualified):
+                        fresh = fresh.model_copy(
+                            update={"backends": fresh.backends - disqualified}
+                        )
                     return node_id, fresh
+                disqualified_by_node.setdefault(node_id, set()).update(supported)
                 errors.append(
                     f"{node_id}: supported music backend lacks available model memory"
                 )

@@ -261,6 +261,7 @@ def add_instance_to_placements(
     native_music_commitments: Mapping[InstanceId, Instance] | None = None,
     model_engine_orders: Mapping[ModelId, Sequence[str]] | None = None,
     package_needs: Mapping[RunnerId, int] | None = None,
+    shared_gpu_memory: Mapping[NodeId, Memory] | None = None,
 ) -> Mapping[InstanceId, Instance]:
     """Validate and add one caller-specified exact instance placement.
 
@@ -554,7 +555,10 @@ def add_instance_to_placements(
             if not uses_vram and not music_instance and not separation_instance:
                 continue
             available = (
-                (node_vram or {}).get(node_id)
+                (
+                    (node_vram or {}).get(node_id)
+                    or (shared_gpu_memory or {}).get(node_id)
+                )
                 if uses_vram
                 else (
                     (
