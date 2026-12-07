@@ -1875,7 +1875,7 @@ class ModelStoreDownloader(ShardDownloader):
 
     Wrapping pattern (mirrors how Skulk wraps its own downloaders)::
 
-        base = skulk_shard_downloader(offline=args.offline)
+        base = skulk_shard_downloader()
         downloader = ModelStoreDownloader(
             inner=base,
             store_client=store_client,

@@ -468,16 +468,17 @@ async def test_completed_native_download_revalidates_lost_required_object(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Repeated offline StartDownload refuses stale success, then survives restart."""
+    """Repeated StartDownload refuses stale success, then survives restart."""
     from skulk.download import coordinator as coordinator_module
     from skulk.download.coordinator import DownloadCoordinator
+    from skulk.download.download_utils import RepoDownloadProgress
     from skulk.download.impl_shard_downloader import ResumableShardDownloader
     from skulk.shared.types.commands import ForwarderDownloadCommand
     from skulk.shared.types.common import NodeId
     from skulk.shared.types.events import Event
     from skulk.shared.types.telemetry import NodeTelemetry
-    from skulk.shared.types.worker.downloads import DownloadCompleted, DownloadFailed
-    from skulk.shared.types.worker.shards import PipelineShardMetadata
+    from skulk.shared.types.worker.downloads import DownloadCompleted
+    from skulk.shared.types.worker.shards import PipelineShardMetadata, ShardMetadata
     from skulk.utils.channels import channel
 
     card, objects = native_music_fixture(shared_primary=shared_primary)
@@ -492,12 +493,21 @@ async def test_completed_native_download_revalidates_lost_required_object(
     telemetry, _ = channel[NodeTelemetry]()
     coordinator = DownloadCoordinator(
         NodeId("native-repeat"),
-        ResumableShardDownloader(offline=True),
+        ResumableShardDownloader(),
         incoming,
         events,
         telemetry,
-        offline=True,
     )
+    started: list[ShardMetadata] = []
+
+    def record_download_start(
+        started_shard: ShardMetadata, _progress: RepoDownloadProgress
+    ) -> None:
+        # The coordinator's task group is not running here; record the
+        # transfer it would start instead of starting it.
+        started.append(started_shard)
+
+    monkeypatch.setattr(coordinator, "_start_download_task", record_download_start)
     shard = PipelineShardMetadata(
         model_card=card,
         device_rank=0,
@@ -518,16 +528,17 @@ async def test_completed_native_download_revalidates_lost_required_object(
     removed = directory / item.path
     removed.unlink()
     await coordinator._start_download(shard)
-    assert isinstance(coordinator.download_status[card.model_id], DownloadFailed)
+    # The lost member makes the earlier success stale: the coordinator goes
+    # back to the download path instead of re-advertising completion.
+    assert not isinstance(coordinator.download_status[card.model_id], DownloadCompleted)
     assert not coordinator.active_downloads
     removed.write_bytes(objects[source.repository, source.revision, item.path])
     restarted = DownloadCoordinator(
         NodeId("native-repeat"),
-        ResumableShardDownloader(offline=True),
+        ResumableShardDownloader(),
         incoming,
         events,
         telemetry,
-        offline=True,
     )
     await restarted._start_download(shard)
     assert isinstance(restarted.download_status[card.model_id], DownloadCompleted)
@@ -658,11 +669,10 @@ async def test_native_metadata_lookup_keeps_unrelated_http_responsive(
     telemetry, _ = channel[NodeTelemetry]()
     coordinator = DownloadCoordinator(
         NodeId("native-held"),
-        ResumableShardDownloader(offline=True),
+        ResumableShardDownloader(),
         incoming,
         events,
         telemetry,
-        offline=True,
     )
     shard = PipelineShardMetadata(
         model_card=card,

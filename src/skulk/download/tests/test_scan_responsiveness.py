@@ -65,9 +65,8 @@ async def _blocked_scan(
             block()
         return directory
 
-    def companions(card: ModelCard, *, required_only: bool) -> bool:
+    def companions(card: ModelCard) -> bool:
         assert card == harness.shard.model_card
-        assert required_only == harness.coordinator.offline
         if phase == "companions":
             block()
         return True

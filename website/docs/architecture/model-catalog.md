@@ -178,9 +178,13 @@ root as a copy rather than a symbolic link so Windows accounts can use it).
   they were downloaded with (`get_association_cards`). Such cards are never
   listed or placed from; an artifact they match gains its own installed record
   and from then on is listed like any installed model.
-- **Offline mode.** `SKULK_OFFLINE=true` (equivalently `skulk --offline`) stops
-  every registry request. The catalog is installed plus custom cards, and the
-  engine-support matrix is read from its cache.
+- **Without internet access.** A node that cannot reach the registry fails its
+  refresh like any other outage: signed cards come from the last-known-good
+  cache for up to 30 days, and after that the catalog is installed plus custom
+  cards. The last verified engine-support list stays in use without expiry
+  (`_cached_engine_support_claims`), so an installed model that an installed
+  add-on engine serves keeps launching. Skulk has no offline switch; the retired `--offline` flag and
+  `SKULK_OFFLINE` are accepted but change nothing.
 
 The same refresh also reads three auxiliary signed targets:
 
@@ -628,13 +632,13 @@ only if its event is still in the retained tail the node replays.
   never narrowed to today's runners or to tested hardware.
 - **Advisories warn and never block.** The schema itself allows nothing but
   warnings.
-- **Offline is a supported mode.** Installed cards load before any network
-  work and never expire; only signed cards not yet installed depend on the
-  registry's freshness.
+- **Installed models outlive the registry.** Installed cards load before any
+  network work and never expire; only signed cards not yet installed depend
+  on the registry's freshness.
 
 ## Limits
 
-- **Signed cards not yet installed disappear after 30 days offline.**
+- **Signed cards not yet installed disappear after 30 days without the registry.**
   Installed and custom models keep working; the old catalog is used only to
   associate old installs.
 - **The catalog is per process and refreshed on read.** It is rebuilt at most
@@ -654,8 +658,7 @@ only if its event is still in the retained tail the node replays.
 - **The requirements estimate is text-only and whole-model.** It is not a
   placement decision and does not cover engine-specific workspace for other
   model kinds.
-- **Knobs worth knowing:** `SKULK_OFFLINE` / `--offline`,
-  `SKULK_MODEL_REGISTRY_ENABLED`, `SKULK_MODEL_REGISTRY_URL`,
+- **Knobs worth knowing:** `SKULK_MODEL_REGISTRY_ENABLED`, `SKULK_MODEL_REGISTRY_URL`,
   `SKULK_MODEL_REGISTRY_REFRESH_SECONDS` (60), `SKULK_MODEL_REGISTRY_TIMEOUT_SECONDS`
   (5), `SKULK_MODEL_REGISTRY_MAX_STALE_DAYS` (30), `SKULK_MODEL_REGISTRY_CACHE_DIR`,
   `SKULK_ENABLE_IMAGE_MODELS`, `SKULK_ENABLE_VIDEO_MODELS` and

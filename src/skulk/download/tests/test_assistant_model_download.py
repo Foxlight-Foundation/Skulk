@@ -48,7 +48,7 @@ def _make_shard(card: ModelCard) -> PipelineShardMetadata:
 
 @pytest.fixture
 def downloader() -> ResumableShardDownloader:
-    return ResumableShardDownloader(max_parallel_downloads=4, offline=False)
+    return ResumableShardDownloader(max_parallel_downloads=4)
 
 
 def _capture(tmp_path: Path):
@@ -104,18 +104,6 @@ class TestAssistantModelDownload:
             "skulk.download.impl_shard_downloader.download_shard", side_effect=fake
         ):
             await downloader.ensure_shard(shard)
-
-        assert [c for c in calls if "assistant" in c["model_id"]] == []
-
-    async def test_skips_assistant_in_offline_mode(self, tmp_path: Path) -> None:
-        offline = ResumableShardDownloader(max_parallel_downloads=4, offline=True)
-        shard = _make_shard(_make_card(assistant_model_repo="test-org/test-assistant"))
-        calls, fake = _capture(tmp_path)
-
-        with patch(
-            "skulk.download.impl_shard_downloader.download_shard", side_effect=fake
-        ):
-            await offline.ensure_shard(shard)
 
         assert [c for c in calls if "assistant" in c["model_id"]] == []
 

@@ -59,21 +59,18 @@ def test_native_companion_selection_retains_encoder_and_vae_once() -> None:
     assert companion_selections(card) == (("music_component", shard.model_card),)
 
 
-@pytest.mark.parametrize("required_only", [False, True])
-def test_native_profile_cannot_be_inferred_download_complete(required_only: bool) -> None:
-    """Cached and offline shortcuts cannot mistake primary bytes for full closure."""
-    assert not download_utils.model_companions_present_on_disk(_card(), required_only=required_only)
+def test_native_profile_cannot_be_inferred_download_complete() -> None:
+    """Cached shortcuts cannot mistake primary bytes for full closure."""
+    assert not download_utils.model_companions_present_on_disk(_card())
 
 
 @pytest.mark.parametrize("shared_primary", [False, True])
-async def test_native_direct_download_and_verified_offline_reopen(
+async def test_native_direct_download_retains_every_pin(
     shared_primary: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Ordinary downloader retains all fourteen pins and reopens without any network."""
+    """Ordinary downloader retains all fourteen pins; a lost member breaks completeness."""
     card, objects = native_music_fixture(shared_primary=shared_primary)
     fetched: list[tuple[str, str, str]] = []
-    original_listing = download_utils.fetch_file_list_with_cache
-    original_download = download_utils.download_file_with_retry
 
     async def listing(repository: ModelId, revision: str, **_kwargs: object) -> list[FileListEntry]:
         return [FileListEntry(type="file", path=path, size=len(data))
@@ -101,25 +98,16 @@ async def test_native_direct_download_and_verified_offline_reopen(
     primary = await ResumableShardDownloader().ensure_shard(_shard(card))
     assert primary == tmp_path / card.model_id.normalize()
     assert set(fetched) == set(objects) and len(fetched) == 14
-    assert download_utils.model_companions_present_on_disk(card, required_only=True)
+    assert download_utils.model_companions_present_on_disk(card)
     record = read_installed_card(primary)
     assert record and len(record.files) == (14 if shared_primary else 3)
     assert not (primary / "unselected.py").exists()
 
-    async def no_network(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("offline reopening attempted network access")
-
-    monkeypatch.setattr(download_utils, "fetch_file_list_with_cache", original_listing)
-    monkeypatch.setattr(download_utils, "download_file_with_retry", original_download)
-    monkeypatch.setattr(download_utils, "file_meta", no_network)
-    assert await ResumableShardDownloader(offline=True).ensure_shard(_shard(card)) == primary
     missing = card.native_music_artifact_sources()[-1].files[-1]
     source = card.native_music_artifact_sources()[-1]
     alias, _ = download_utils.companion_artifact_location(card, source.repository, source.revision)
     (tmp_path / alias.normalize() / missing.path).unlink()
     assert not download_utils.model_companions_present_on_disk(card)
-    with pytest.raises(FileNotFoundError, match="Offline native music"):
-        await ResumableShardDownloader(offline=True).ensure_shard(_shard(card))
 
 
 @pytest.mark.parametrize("skip_download", [False, True])
@@ -149,10 +137,9 @@ def test_native_installed_record_rejects_missing_primary_files(tmp_path: Path) -
         build_installed_card_record(tmp_path, card)
 
 
-@pytest.mark.parametrize("offline", [False, True])
 @pytest.mark.parametrize("failure_kind", ["missing_repository", "missing_primary", "wrong_size"])
 async def test_native_download_failure_keeps_coordinator_available(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offline: bool, failure_kind: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_kind: str
 ) -> None:
     """Real queued admission must fail only native work, then complete a cached model."""
     native = _card()
@@ -191,9 +178,9 @@ async def test_native_download_failure_keeps_coordinator_available(
     events, received = channel[Event]()
     telemetry, _ = channel[NodeTelemetry]()
     coordinator = DownloadCoordinator(
-        node_id=node, shard_downloader=ResumableShardDownloader(offline=offline),
+        node_id=node, shard_downloader=ResumableShardDownloader(),
         download_command_receiver=incoming, event_sender=events,
-        telemetry_sender=telemetry, offline=offline,
+        telemetry_sender=telemetry,
     )
 
     async def observe(model: ModelId) -> DownloadFailed | DownloadCompleted:

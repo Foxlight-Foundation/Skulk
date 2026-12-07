@@ -13,7 +13,7 @@ the store cannot be reached. Fetching a newer list and installing a package
 are the only steps here that use the network, and each is a separate call.
 
 Every gate that stops a built-in engine from being installed on demand stops
-a package too: the node is offline, installs are turned off
+a package too: installs are turned off
 (``SKULK_NO_ENGINE_AUTOPROVISION=1``), the node does not run models, or
 engine packages are turned off (the cluster setting
 ``engines.packages_enabled``, or ``SKULK_ENGINE_PACKAGES_DISABLE=1`` at
@@ -127,8 +127,7 @@ def on_demand_gates_pass(environ: Mapping[str, str] | None = None) -> bool:
     """Whether this node may install an engine package at all.
 
     The same switches that stop a built-in engine from installing on demand,
-    plus the engine-package off switch. Offline mode is passed separately by
-    each caller, as it is for the built-in engines.
+    plus the engine-package off switch.
     """
     env = os.environ if environ is None else environ
     return (
@@ -210,7 +209,6 @@ def _kept_index(
 def engine_package_offers(
     facts: NodeFacts,
     *,
-    offline: bool,
     environ: Mapping[str, str] | None = None,
     channels: frozenset[EngineChannel] | None = None,
     trust_client: StoreTrustClient | None = None,
@@ -227,8 +225,6 @@ def engine_package_offers(
 
     Args:
         facts: The node's observed facts, including the packages it holds.
-        offline: The node must not reach the network, so it can install
-            nothing and offers nothing.
         environ: Environment to read switches from; the process's by default.
         channels: The channels to offer from; the cluster setting by default.
         trust_client: Engine trust reader, for tests.
@@ -241,7 +237,7 @@ def engine_package_offers(
         for any reason; a problem with the optional package list never stops
         a node from gathering its facts.
     """
-    if offline or not on_demand_gates_pass(environ):
+    if not on_demand_gates_pass(environ):
         return {}
     host = engine_host_of(facts, platform_name=platform_name)
     if host is None:
@@ -287,15 +283,11 @@ def offered_engine_package_reports(
     )
 
 
-def installable_engine_package_builds(
-    facts: NodeFacts, *, offline: bool
-) -> dict[str, str]:
+def installable_engine_package_builds(facts: NodeFacts) -> dict[str, str]:
     """Backend tag to build identity for each package offered on demand."""
     return {
         tag: entry.manifest_digest
-        for tag, entry in sorted(
-            engine_package_offers(facts, offline=offline).items()
-        )
+        for tag, entry in sorted(engine_package_offers(facts).items())
     }
 
 
@@ -354,7 +346,6 @@ def engine_package_download_bytes(manifest_digest: str | None) -> int:
 
 def refresh_engine_package_list(
     *,
-    offline: bool,
     environ: Mapping[str, str] | None = None,
     trust_client: StoreTrustClient | None = None,
     index_client: EngineIndexClient | None = None,
@@ -375,7 +366,7 @@ def refresh_engine_package_list(
     Side effects:
         Network access to both stores; writes the kept trust and package list.
     """
-    if offline or not on_demand_gates_pass(environ):
+    if not on_demand_gates_pass(environ):
         return False
     try:
         trust = load_engine_trust(offline=False, now=now, client=trust_client)
@@ -411,7 +402,6 @@ def install_engine_package_on_demand(
     expected_build: str,
     facts: NodeFacts,
     *,
-    offline: bool,
     stop: threading.Event,
     environ: Mapping[str, str] | None = None,
     trust_client: StoreTrustClient | None = None,
@@ -434,7 +424,6 @@ def install_engine_package_on_demand(
         backend_tag: The backend the placement resolved to.
         expected_build: The build identity the placement was stamped with.
         facts: The node's observed facts.
-        offline: The node must not reach the network.
         stop: Set to cancel; a partial installation is removed.
         environ: Environment to read switches from; the process's by default.
         trust_client: Engine trust reader, for tests.
@@ -456,10 +445,6 @@ def install_engine_package_on_demand(
         Network access to the store; writes under ``root`` and the kept
         trust and package list.
     """
-    if offline:
-        raise EnginePackageInstallError(
-            "the network check", "this node is offline and cannot fetch a package"
-        )
     if not on_demand_gates_pass(environ):
         raise EnginePackageInstallError(
             "the install check", "engine package installs are turned off on this node"

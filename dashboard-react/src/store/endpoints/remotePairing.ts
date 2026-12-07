@@ -24,7 +24,7 @@ export type RemotePairingState =
   | 'managed_elsewhere';
 
 /** Why this node cannot register a relay route. */
-export type RegistrationBlockedReason = 'disabled' | 'offline' | 'not_configured';
+export type RegistrationBlockedReason = 'disabled' | 'not_configured';
 
 /** Phone-pairing status shown in Devices & pairing. */
 export interface RemotePairingStatus {
@@ -126,7 +126,6 @@ function isOptionalBlockedReason(
     value === null ||
     value === undefined ||
     value === 'disabled' ||
-    value === 'offline' ||
     value === 'not_configured'
   );
 }

@@ -269,10 +269,10 @@ def prepared_runtime(expected_build: str) -> Path | None:
     return verified_interpreter(runtime_root(wheel), wheel) if wheel is not None else None
 
 
-def installable_video_builds(facts: NodeFacts, *, offline: bool) -> dict[str, str]:
-    """Offer only a published compatible runtime to participating online GPU nodes."""
+def installable_video_builds(facts: NodeFacts) -> dict[str, str]:
+    """Offer only a published compatible runtime to participating GPU nodes."""
     wheel = wheel_for_host()
-    if wheel is None or offline or not SKULK_ENABLE_VIDEO_MODELS or facts.platform != "darwin" or not facts.gpus_of("apple") or facts.mlx_video_build_identity is not None or os.environ.get(AUTOPROVISION_OPT_OUT_ENV) == "1" or os.environ.get("SKULK_NODE_PARTICIPATION", "full") != "full" or shutil.which("uv") is None:
+    if wheel is None or not SKULK_ENABLE_VIDEO_MODELS or facts.platform != "darwin" or not facts.gpus_of("apple") or facts.mlx_video_build_identity is not None or os.environ.get(AUTOPROVISION_OPT_OUT_ENV) == "1" or os.environ.get("SKULK_NODE_PARTICIPATION", "full") != "full" or shutil.which("uv") is None:
         return {}
     return {"mlx_video-metal": wheel.build_identity}
 
@@ -280,7 +280,7 @@ def installable_video_builds(facts: NodeFacts, *, offline: bool) -> dict[str, st
 def installed_video_runtime() -> tuple[Path, str] | None:
     """Rehydrate a verified published package and test its actual GPU on restart."""
     # Publication preference selects a new install, not whether an older valid
-    # cache remains installed. Offline upgrades must retain their actual build.
+    # cache remains installed. An upgrade must retain its actual build.
     for wheel in PUBLISHED_WHEELS:
         if wheel_for_host(wheel.build_identity) is None:
             continue
@@ -292,12 +292,12 @@ def installed_video_runtime() -> tuple[Path, str] | None:
     return None
 
 
-def install_mlx_video(backend: str, expected_build: str, *, offline: bool, stop: threading.Event) -> Path:
+def install_mlx_video(backend: str, expected_build: str, *, stop: threading.Event) -> Path:
     """Download verified owned bytes, install locally and atomically publish readiness.
 
     Cancellation leaves no final runtime. Concurrent workers share a file lock;
-    offline retries reuse only a fully verified cache. No package index or source
-    checkout is consulted during placement.
+    retries reuse a fully verified cache before downloading. No package index or
+    source checkout is consulted during placement.
     """
     wheel = wheel_for_host(expected_build)
     if backend != "mlx_video-metal" or wheel is None:
@@ -328,7 +328,7 @@ def install_mlx_video(backend: str, expected_build: str, *, offline: bool, stop:
             return cached
         if root.exists():
             raise MlxVideoInstallError("the integrity check", "cached runtime is corrupt; refusing to replace active files")
-        if offline or os.environ.get(AUTOPROVISION_OPT_OUT_ENV) == "1":
+        if os.environ.get(AUTOPROVISION_OPT_OUT_ENV) == "1":
             raise MlxVideoInstallError("the download", "engine is not cached and automatic download is unavailable")
         if shutil.disk_usage(root.parent).free < wheel.size_bytes + 2 * _MAX_EXPANDED_BYTES:
             raise MlxVideoInstallError("the disk-space check", "insufficient runtime staging space")

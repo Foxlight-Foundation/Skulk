@@ -132,7 +132,7 @@ def test_untested_hardware_uses_runtime_abi_instead_of_qualification() -> None:
     recipe = runtime.select_vllm_recipe(facts)
     assert recipe is not None and recipe.variant == "cuda"
     # No tested GPU name or hardware class participates in eligibility.
-    assert runtime.installable_vllm_builds(facts, offline=False) == {
+    assert runtime.installable_vllm_builds(facts) == {
         "vllm-cuda": recipe.build_identity
     }
     assert (
@@ -196,7 +196,7 @@ def test_completed_cache_snapshot_keeps_mixed_gpu_tags_honest(
     recipe = _channel(monkeypatch)
     hardware = make_facts(gpus=(NVIDIA_A40, AMD_STRIX))
     binary = runtime.install_vllm_on_demand(
-        hardware, offline=False, stop=threading.Event(), run=_run([]),
+        hardware, stop=threading.Event(), run=_run([]),
         expected_build=recipe.build_identity,
     )
     observed = hardware.model_copy(update={
@@ -273,24 +273,21 @@ def test_policy_and_explicit_overrides_prevent_installation(
 ) -> None:
     facts = make_facts(gpus=(NVIDIA_A40,))
     assert (
-        runtime.installable_vllm_builds(facts, offline=False, environ=environment) == {}
+        runtime.installable_vllm_builds(facts, environ=environment) == {}
     )
     assert runtime.rehydrate_vllm(facts, environ=environment) is None
 
 
-def test_offline_or_broken_explicit_binary_never_advertises_download() -> None:
-    facts = make_facts(gpus=(NVIDIA_A40,))
-    assert runtime.installable_vllm_builds(facts, offline=True) == {}
+def test_broken_explicit_binary_never_advertises_download() -> None:
     assert (
         runtime.installable_vllm_builds(
             make_facts(gpus=(NVIDIA_A40,), vllm_bin=bad_bin(VLLM_BIN_ENV)),
-            offline=False,
         )
         == {}
     )
 
 
-def test_first_use_publishes_only_verified_runtime_then_reuses_it_offline(
+def test_first_use_publishes_only_verified_runtime_then_reuses_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     recipe = _channel(monkeypatch)
@@ -300,7 +297,6 @@ def test_first_use_publishes_only_verified_runtime_then_reuses_it_offline(
     facts = make_facts(gpus=(NVIDIA_A40,))
     binary = runtime.install_vllm_on_demand(
         facts,
-        offline=False,
         stop=threading.Event(),
         run=_run(calls),
         expected_build=recipe.build_identity,
@@ -322,7 +318,7 @@ def test_first_use_publishes_only_verified_runtime_then_reuses_it_offline(
     before = len(calls)
     assert (
         runtime.install_vllm_on_demand(
-            facts, offline=True, stop=threading.Event(), run=_run(calls)
+            facts, stop=threading.Event(), run=_run(calls)
         )
         == binary
     )
@@ -330,7 +326,6 @@ def test_first_use_publishes_only_verified_runtime_then_reuses_it_offline(
     with pytest.raises(runtime.VllmInstallError, match="placement check"):
         runtime.install_vllm_on_demand(
             facts,
-            offline=True,
             stop=threading.Event(),
             run=_run(calls),
             expected_build="different-recipe",
@@ -347,7 +342,6 @@ def test_failed_install_is_absent_and_a_retry_recovers(
     with pytest.raises((runtime.VllmInstallError, ComfyInstallCancelledError)):
         runtime.install_vllm_on_demand(
             facts,
-            offline=False,
             stop=stop,
             run=_run(
                 [],
@@ -360,7 +354,7 @@ def test_failed_install_is_absent_and_a_retry_recovers(
     assert VLLM_BIN_ENV not in runtime.os.environ
     _channel(monkeypatch)
     binary = runtime.install_vllm_on_demand(
-        facts, offline=False, stop=threading.Event(), run=_run([])
+        facts, stop=threading.Event(), run=_run([])
     )
     assert binary.is_file()
 
@@ -372,7 +366,6 @@ def test_stamped_build_mismatch_cannot_install_a_newer_recipe(
     with pytest.raises(runtime.VllmInstallError, match="placement check"):
         runtime.install_vllm_on_demand(
             make_facts(gpus=(NVIDIA_A40,)),
-            offline=False,
             stop=threading.Event(),
             run=_run([]),
             expected_build="vllm@other",
@@ -385,7 +378,7 @@ def test_partial_or_changed_receipt_is_never_adopted(
     _channel(monkeypatch)
     facts = make_facts(gpus=(NVIDIA_A40,))
     binary = runtime.install_vllm_on_demand(
-        facts, offline=False, stop=threading.Event(), run=_run([])
+        facts, stop=threading.Event(), run=_run([])
     )
     monkeypatch.delenv(VLLM_BIN_ENV)
     (binary.parent.parent.parent / "provisioned.json").write_text(

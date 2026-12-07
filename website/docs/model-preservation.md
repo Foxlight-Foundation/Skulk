@@ -254,7 +254,7 @@ check, choose a private cluster namespace as described in
 
 ```sh
 cd /path/to/new-recovery-home
-SKULK_HOME="$PWD" SKULK_LIBP2P_NAMESPACE="your-private-recovery-namespace" skulk --offline
+SKULK_HOME="$PWD" SKULK_LIBP2P_NAMESPACE="your-private-recovery-namespace" skulk
 ```
 
 Use the normal model selector and inference request when the required engine is

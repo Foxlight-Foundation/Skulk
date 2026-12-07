@@ -44,10 +44,9 @@ from skulk.worker.runner.runner_supervisor import RunnerSupervisor
 
 @pytest.mark.parametrize("store_is_local", [False, True])
 @pytest.mark.parametrize("staging_enabled", [False, True])
-@pytest.mark.parametrize("offline", [False, True])
 @pytest.mark.parametrize("startup_candidate", [False, True])
 async def test_worker_dispatches_store_direct_separator_through_deferred_load(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, staging_enabled: bool, offline: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, staging_enabled: bool,
     startup_candidate: bool, store_is_local: bool,
 ) -> None:
     """Configured discovery reaches staged or Store-direct deferred loading.
@@ -91,7 +90,7 @@ async def test_worker_dispatches_store_direct_separator_through_deferred_load(
         enabled=staging_enabled, node_cache_path=str(staging)
     )
     store_client = ModelStoreClient(store_host="store.invalid", local_store_path=store if store_is_local else None)
-    inner = ResumableShardDownloader(offline=offline)
+    inner = ResumableShardDownloader()
     downloader = ModelStoreDownloader(inner, store_client, staging_configuration)
     _, download_receiver = channel[ForwarderDownloadCommand]()
     discovery_events, _ = channel[Event]()
@@ -102,7 +101,6 @@ async def test_worker_dispatches_store_direct_separator_through_deferred_load(
         download_command_receiver=download_receiver,
         event_sender=discovery_events,
         telemetry_sender=telemetry,
-        offline=offline,
         staging_cache_path=staging,
     )
     assert await coordinator._resolve_or_refresh_complete_artifact(
@@ -276,7 +274,7 @@ async def test_download_delete_preserves_store_custody_and_removes_only_cache(
         enabled=staging_enabled, node_cache_path=str(staged_root)
     )
     downloader = ModelStoreDownloader(
-        ResumableShardDownloader(offline=True),
+        ResumableShardDownloader(),
         ModelStoreClient(store_host="store.invalid", local_store_path=store if store_is_local else None),
         configuration,
     )

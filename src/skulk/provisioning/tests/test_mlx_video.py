@@ -1,4 +1,4 @@
-"""Native video package integrity, host eligibility and offline/cancel boundaries."""
+"""Native video package integrity, host eligibility and cache/cancel boundaries."""
 
 from __future__ import annotations
 
@@ -71,7 +71,7 @@ def test_untested_apple_gpu_is_eligible_for_published_build(tmp_path: Path, monk
     def available_tool(_program: str) -> str:
         return "/tools/uv"
     monkeypatch.setattr(mlx_video.shutil, "which", available_tool)
-    builds = mlx_video.installable_video_builds(facts, offline=False)
+    builds = mlx_video.installable_video_builds(facts)
     assert builds == {"mlx_video-metal": wheel.build_identity}
     offered = facts.model_copy(update={"mlx_video_installable_builds": builds})
     derivation = derive_node_backends(offered)
@@ -80,7 +80,6 @@ def test_untested_apple_gpu_is_eligible_for_published_build(tmp_path: Path, monk
     ready = offered.model_copy(update={"mlx_video_build_identity": wheel.build_identity})
     assert "mlx_video-metal" in derive_node_backends(ready).installed_backends
     assert engine_build_inventory(frozenset({"mlx_video-metal"}), ready, environ={"SKULK_ENGINE_BUILDS": '{"mlx_video-metal":"fake"}'}) == {**builds, "mlx_video": wheel.build_identity}
-    assert mlx_video.installable_video_builds(facts, offline=True) == {}
 
 
 def test_real_abi_and_os_requirements_remain_enforced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -93,7 +92,7 @@ def test_real_abi_and_os_requirements_remain_enforced(tmp_path: Path, monkeypatc
 
 @pytest.mark.parametrize("newer_cache", ["missing", "corrupt", "valid"])
 def test_restart_rehydrates_cached_published_version_without_auto_provisioning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, newer_cache: str) -> None:
-    """A new publication never hides valid installed capacity on an offline host."""
+    """A new publication never hides valid installed capacity on a host that cannot download."""
     older_root, newer_root = tmp_path / "older", tmp_path / "newer"
     older = _cache(older_root)
     newer = _cache(newer_root, version="0.2.0")
@@ -116,7 +115,7 @@ def test_restart_rehydrates_cached_published_version_without_auto_provisioning(t
     assert mlx_video.installed_video_runtime() == (selected_root / "venv/bin/python", selected.build_identity)
     assert probed == [selected.build_identity]
     facts = make_facts(platform="darwin", gpus=(APPLE_GPU,)).model_copy(update={"mlx_video_build_identity": selected.build_identity})
-    assert mlx_video.installable_video_builds(facts, offline=True) == {}
+    assert mlx_video.installable_video_builds(facts) == {}
     assert "mlx_video-metal" in derive_node_backends(facts).installed_backends
     assert engine_build_inventory(frozenset({"mlx_video-metal"}), facts, environ={})["mlx_video-metal"] == selected.build_identity
     monkeypatch.setattr(mlx_video, "sys_tags", lambda: iter(()))
@@ -196,7 +195,7 @@ def test_streamed_dependency_verification_rejects_overlapping_packages(tmp_path:
     assert mlx_video.verified_interpreter(root, wheel) is None
 
 
-def test_offline_reuse_and_cancel_do_not_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cache_reuse_and_cancel_do_not_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path / "cache"
     wheel = _cache(root)
     _host(monkeypatch, wheel)
@@ -207,17 +206,18 @@ def test_offline_reuse_and_cancel_do_not_download(tmp_path: Path, monkeypatch: p
     def record_probe(_interpreter: Path, build: str) -> None:
         probed.append(build)
     monkeypatch.setattr(mlx_video, "probe_runtime", record_probe)
-    path = mlx_video.install_mlx_video("mlx_video-metal", wheel.build_identity, offline=True, stop=threading.Event())
+    path = mlx_video.install_mlx_video("mlx_video-metal", wheel.build_identity, stop=threading.Event())
     assert path == root / "venv/bin/python" and probed == [wheel.build_identity]
     cancelled = threading.Event()
     cancelled.set()
     with pytest.raises(mlx_video.MlxVideoInstallError, match="cancelled"):
-        mlx_video.install_mlx_video("mlx_video-metal", wheel.build_identity, offline=False, stop=cancelled)
+        mlx_video.install_mlx_video("mlx_video-metal", wheel.build_identity, stop=cancelled)
     def absent_root(_wheel: mlx_video.MlxVideoWheel) -> Path:
         return tmp_path / "absent"
     monkeypatch.setattr(mlx_video, "runtime_root", absent_root)
+    monkeypatch.setenv(mlx_video.AUTOPROVISION_OPT_OUT_ENV, "1")
     with pytest.raises(mlx_video.MlxVideoInstallError, match="not cached"):
-        mlx_video.install_mlx_video("mlx_video-metal", wheel.build_identity, offline=True, stop=threading.Event())
+        mlx_video.install_mlx_video("mlx_video-metal", wheel.build_identity, stop=threading.Event())
 
 
 def test_runtime_environment_blocks_independent_downloads_and_injection() -> None:
@@ -250,5 +250,5 @@ def test_corrupt_download_never_promotes_or_executes(tmp_path: Path, monkeypatch
         return client(timeout=timeout, transport=httpx.MockTransport(respond))
     monkeypatch.setattr(mlx_video.httpx, "Client", create_client)
     with pytest.raises(mlx_video.MlxVideoInstallError, match="integrity check"):
-        mlx_video.install_mlx_video("mlx_video-metal", wheel.build_identity, offline=False, stop=threading.Event())
+        mlx_video.install_mlx_video("mlx_video-metal", wheel.build_identity, stop=threading.Event())
     assert not root.exists() and list(tmp_path.glob(".mlx-video-*")) == []

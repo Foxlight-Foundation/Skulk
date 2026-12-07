@@ -35,7 +35,7 @@ from skulk.utils.channels import channel
 async def test_public_retry_recovers_complete_native_sources_without_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared_primary: bool
 ) -> None:
-    """Retry a source refusal, retain every pin, and reopen entirely offline."""
+    """Retry a source refusal and retain every pin of the complete closure."""
     card, objects = native_music_fixture(shared_primary=shared_primary)
     node = NodeId("native-retry-node")
     shard = PipelineShardMetadata(
@@ -48,8 +48,6 @@ async def test_public_retry_recovers_complete_native_sources_without_restart(
     )
     refuse_listing = True
     fetched: list[tuple[str, str, str]] = []
-    original_listing = download_utils.fetch_file_list_with_cache
-    original_download = download_utils.download_file_with_retry
 
     async def listing(
         repository: ModelId, revision: str, **_kwargs: object
@@ -186,13 +184,3 @@ async def test_public_retry_recovers_complete_native_sources_without_restart(
             assert (root / item.path).read_bytes() == objects[
                 str(source.repository), source.revision, item.path
             ]
-
-    async def no_network(*_args: object, **_kwargs: object) -> None:
-        """An offline reopen may only reuse the complete verified closure."""
-        raise AssertionError("Offline native reopen attempted network access")
-
-    monkeypatch.setattr(download_utils, "fetch_file_list_with_cache", original_listing)
-    monkeypatch.setattr(download_utils, "download_file_with_retry", original_download)
-    monkeypatch.setattr(download_utils, "file_meta", no_network)
-    monkeypatch.setattr(httpx.AsyncClient, "send", no_network)
-    assert await ResumableShardDownloader(offline=True).ensure_shard(shard) == primary

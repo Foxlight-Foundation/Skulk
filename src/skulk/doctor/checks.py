@@ -430,9 +430,8 @@ def _fix_comfy_engine(facts: NodeFacts) -> str | None:
     if "comfy" in derive_node_backends(facts).installed_backends:
         return None
     from skulk.provisioning.comfy import install_comfy_on_demand
-    from skulk.shared.constants import offline_mode
 
-    root = install_comfy_on_demand(facts, offline=offline_mode())
+    root = install_comfy_on_demand(facts)
     return f"provisioned pinned ComfyUI at {root}"
 
 
@@ -914,13 +913,14 @@ def _check_installed_card_records(facts: NodeFacts) -> Sequence[CheckResult]:
                 f"{names}{f' and {more} more' if more > 0 else ''}{ignored}"
             ),
             consequence=(
-                "offline, this node cannot serve these: Skulk ships no model "
+                "without network access, this node cannot serve these: Skulk "
+                "ships no model "
                 "cards, so a model's own card record is what keeps it "
                 "servable without the network"
             ),
             remediation=(
-                "start Skulk once with network access, or offline with a "
-                "cached registry catalog: it records the card for every "
+                "start Skulk once with network access, or without it but "
+                "with a cached registry catalog: it records the card for every "
                 "complete model a current or cached signed card recognizes. A "
                 "model no card recognizes can be downloaded again or added as "
                 "a custom card"
@@ -981,17 +981,11 @@ def _fetching_role(facts: NodeFacts) -> tuple[bool, str]:
     explain itself instead of asserting a role the operator cannot see.
     """
     del facts
-    from skulk.shared.constants import SKULK_OFFLINE
     from skulk.store.config import (
         load_skulk_config,
         node_matches_store_host,
         resolve_config_path,
     )
-
-    if SKULK_OFFLINE:
-        # Offline mode is an explicit declaration that this node fetches
-        # nothing from the network, so a missing token cannot bite.
-        return False, "this node runs in offline mode and downloads nothing"
 
     participation = _declared_participation()
 
@@ -1307,8 +1301,8 @@ REGISTRY: tuple[DoctorCheck, ...] = (
             "installed under the engines directory, or installable on demand: a "
             "Linux node with a supported NVIDIA or AMD GPU installs it (about 7 GB) "
             "the first time a video model is placed there, and `--fix` installs "
-            "it now. A GPU node that cannot install it (opted out, offline, git or "
-            "uv missing, or an unsupported GPU) is degraded: video cards never "
+            "it now. A GPU node that cannot install it (opted out, git or uv "
+            "missing, or an unsupported GPU) is degraded: video cards never "
             "place there. Management nodes and nodes with video models hidden "
             "(SKULK_ENABLE_VIDEO_MODELS=false) pass."
         ),

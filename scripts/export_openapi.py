@@ -53,7 +53,6 @@ def build_docs_api() -> API:
             remote_pairing=RemotePairingController(
                 service=service,
                 relay_settings=lambda: None,
-                offline=lambda: False,
                 remote_access_state=lambda: "not_configured",
                 relay_link=lambda: None,
                 request_remote_access_check=lambda: None,

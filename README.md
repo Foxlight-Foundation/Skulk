@@ -584,7 +584,6 @@ Current common options:
 - `--api-port`
 - `--no-worker`
 - `--no-downloads`
-- `--offline`
 - `--no-batch`
 - `--bootstrap-peers`
 - `--libp2p-port`
@@ -594,7 +593,6 @@ Current common options:
 Examples:
 
 ```bash
-uv run skulk --offline
 uv run skulk --no-worker
 uv run skulk --api-port 52416
 uv run skulk --bootstrap-peers /ip4/192.168.1.20/tcp/5678/p2p/12D3KooW...
@@ -606,7 +604,6 @@ uv run skulk --bootstrap-peers /ip4/192.168.1.20/tcp/5678/p2p/12D3KooW...
 |----------|-------------|---------|
 | `SKULK_MODELS_PATH` | Extra colon-separated search paths for local or shared models | None |
 | `SKULK_MODELS_DIR` | Primary downloaded-model directory | platform-specific |
-| `SKULK_OFFLINE` | Use only local or pre-staged models | `false` |
 | `SKULK_ENABLE_IMAGE_MODELS` | Show image model cards and image workflows; set to `false` to hide them | `true` |
 | `SKULK_ENABLE_VIDEO_MODELS` | Show video model cards; set to `false` to hide them. A Linux node with an NVIDIA GPU or an AMD Strix Halo GPU installs the video engine the first time a video model is placed on it | `true` |
 | `SKULK_LIBP2P_NAMESPACE` | Custom namespace for cluster isolation | None |
@@ -634,7 +631,6 @@ uv run skulk --bootstrap-peers /ip4/192.168.1.20/tcp/5678/p2p/12D3KooW...
 Examples:
 
 ```bash
-SKULK_OFFLINE=true uv run skulk
 SKULK_ENABLE_IMAGE_MODELS=false uv run skulk
 SKULK_KV_CACHE_BACKEND=optiq SKULK_OPTIQ_BITS=4 SKULK_OPTIQ_FP16_LAYERS=4 uv run skulk
 ```

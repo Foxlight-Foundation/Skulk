@@ -35,9 +35,8 @@ def owner(root: Path) -> PreservationHost:
 
 
 async def test_folder_survives_original_core_and_restores_complete_closure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    monkeypatch.setenv("SKULK_OFFLINE", "true")
     original = tmp_path / "original"
     host = owner(original)
     archive = tmp_path / "mounted-storage" / "models"

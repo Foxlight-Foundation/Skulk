@@ -1,4 +1,4 @@
-"""Actual ACE cache/controller assembly retains explicit offline and owner policy."""
+"""Actual ACE cache/controller assembly retains its cache and owner policy."""
 
 from pathlib import Path
 
@@ -20,9 +20,7 @@ async def test_actual_ace_cache_preparation_preserves_probe_and_withdrawal(
     installed: cache_fixtures.NativeInstall,
 ) -> None:
     """Native math facts follow a real sealed-cache check and disappear on close."""
-    controller = AceStepPreparationController(
-        manager(tmp_path / "cache", installed), offline=False
-    )
+    controller = AceStepPreparationController(manager(tmp_path / "cache", installed))
     assert controller.library_probes() == {} and installed.installs == 0
     prepared = await controller.prepare(
         CommandId("prepare-ace"),
@@ -45,9 +43,7 @@ async def test_cancelled_ace_preparation_never_installs_or_probes(
     installed: cache_fixtures.NativeInstall,
 ) -> None:
     """Cancellation arriving before its ordered request cannot cause late native work."""
-    controller = AceStepPreparationController(
-        manager(tmp_path / "cache", installed), offline=True
-    )
+    controller = AceStepPreparationController(manager(tmp_path / "cache", installed))
     identifier = CommandId("cancel-before-prepare")
     controller.cancel(identifier)
     with pytest.raises(DemucsPreparationCancelledError):

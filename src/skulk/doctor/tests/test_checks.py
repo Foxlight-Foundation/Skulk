@@ -263,7 +263,6 @@ def _clear_token_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Make token resolution hermetic: no ambient env var, file, or env file."""
     monkeypatch.delenv("HF_TOKEN", raising=False)
     monkeypatch.delenv("SKULK_NODE_PARTICIPATION", raising=False)
-    monkeypatch.setattr("skulk.shared.constants.SKULK_OFFLINE", False)
     # HF_TOKEN_PATH is resolved at huggingface_hub import time, so HF_HOME
     # alone would leave these tests touching the real token file.
     from huggingface_hub import constants as hf_constants
@@ -523,17 +522,6 @@ def test_hf_token_warns_on_a_non_serving_store_host(
     results = _check_hf_token(make_facts())
     assert [r.verdict for r in results] == ["degraded"]
     assert "store host" in results[0].detail
-
-
-def test_hf_token_ok_when_the_node_is_offline(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Offline mode declares that this node fetches nothing."""
-    _clear_token_env(monkeypatch, tmp_path)
-    monkeypatch.setattr("skulk.shared.constants.SKULK_OFFLINE", True)
-    results = _check_hf_token(make_facts())
-    assert [r.verdict for r in results] == ["ok"]
-    assert "offline" in results[0].detail
 
 
 # --- vllm prerequisites ------------------------------------------------------
@@ -818,18 +806,18 @@ def test_comfy_fix_installs_through_the_placement_path(
     monkeypatch.setattr(comfy_module.platform_module, "machine", lambda: "aarch64")
     monkeypatch.setattr(comfy_module, "_video_models_enabled", lambda: True)
     monkeypatch.delenv("SKULK_NO_ENGINE_AUTOPROVISION", raising=False)
-    offline_requests: list[bool] = []
+    install_requests: list[object] = []
 
-    def installed(_facts: object, *, offline: bool) -> Path:
-        offline_requests.append(offline)
+    def installed(facts: object) -> Path:
+        install_requests.append(facts)
         return tmp_path / "engines" / "comfy"
 
     monkeypatch.setattr(comfy_module, "install_comfy_on_demand", installed)
     action = checks_module._fix_comfy_engine(make_facts(gpus=(NVIDIA_A40,)))
     assert action is not None and action.startswith("provisioned pinned ComfyUI")
-    assert offline_requests == [False]
+    assert len(install_requests) == 1
 
-    def refused(_facts: object, *, offline: bool) -> Path:
+    def refused(_facts: object) -> Path:
         raise comfy_module.ComfyInstallError("the GPU check", "no GPU")
 
     monkeypatch.setattr(comfy_module, "install_comfy_on_demand", refused)

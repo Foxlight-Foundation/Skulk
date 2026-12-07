@@ -429,9 +429,10 @@ class CatalogRequest(_Request):
     action: Literal["read_catalog", "catalog_status"]
     offline: bool = Field(
         default=False,
-        description="The calling node runs offline: the built-in store's trust "
-        "comes from its last verified copy, without network access. The manager "
-        "runs with a fixed environment, so the node states it per request.",
+        description="Read the built-in store's trust from its last verified "
+        "copy, without network access. Current nodes never set it; it stays "
+        "so a request from an older node, which always sends the field, is "
+        "still accepted.",
     )
 
 
@@ -445,15 +446,15 @@ class CatalogRegistration(_Request):
 class StoreTrustRequest(_Request):
     """Renew the built-in store's trust and bring store-bound installations up to it.
 
-    The node sends this periodically. The manager runs with a fixed
-    environment, so the node states its offline mode here: offline, only the
-    store's last verified trust is used and nothing reaches the network.
+    The node sends this periodically.
     """
 
     action: Literal["refresh_store_trust"] = "refresh_store_trust"
     offline: bool = Field(
         default=False,
-        description="Use only the store's last verified trust, without network access.",
+        description="Use only the store's last verified trust, without network "
+        "access. Current nodes never set it; it stays so a request from an "
+        "older node, which always sends the field, is still accepted.",
     )
 
 
@@ -565,8 +566,9 @@ class CatalogStoreRequest(_Request):
     )
     offline: bool = Field(
         default=False,
-        description="The calling node runs offline: use the store's last "
-        "verified trust without network access.",
+        description="Use the store's last verified trust without network "
+        "access. Current nodes never set it; it stays so a request from an "
+        "older node, which always sends the field, is still accepted.",
     )
 
 

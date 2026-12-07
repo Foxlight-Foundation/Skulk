@@ -209,7 +209,6 @@ async def test_election_restarts_event_router_after_receivers_are_rewired(
         master=None,
         api=cast(API, cast(object, _FakeApi(order_events))),
         node_id=NodeId("self"),
-        offline=False,
         skulk_config=None,
         store_client=None,
         store_server=None,
@@ -338,7 +337,6 @@ async def test_election_attaches_capacity_guard_before_coordinator_start(
         master=None,
         api=cast(API, cast(object, _FakeApi(order_events))),
         node_id=NodeId("self"),
-        offline=False,
         skulk_config=SkulkConfig(
             model_store=ModelStoreConfig(
                 store_host="store",
@@ -437,7 +435,6 @@ async def test_new_master_does_not_wait_on_unavailable_state_sync_config(
         master=None,
         api=cast(API, cast(object, _FakeApi(order_events))),
         node_id=NodeId("self"),
-        offline=False,
         skulk_config=None,
         store_client=None,
         store_server=None,
@@ -523,7 +520,6 @@ async def test_api_only_promotion_seeds_master_from_replicated_trust_state(
         master=None,
         api=cast(API, cast(object, _FakeApi(order_events, state=api_state))),
         node_id=NodeId("self"),
-        offline=False,
         skulk_config=SkulkConfig(
             model_trust=ModelTrustConfig(
                 approved_remote_code_identities=[stale_identity]
@@ -612,7 +608,6 @@ async def test_never_synced_promotion_is_a_cold_start_with_recovery(
         master=None,
         api=cast(API, cast(object, _FakeApi(order_events, state=State()))),
         node_id=NodeId("self"),
-        offline=False,
         skulk_config=SkulkConfig(),
         store_client=None,
         store_server=None,
@@ -665,7 +660,6 @@ async def test_request_cluster_config_ignores_non_master_origin() -> None:
         master=None,
         api=None,
         node_id=NodeId("self"),
-        offline=False,
         skulk_config=None,
         store_client=None,
         store_server=None,
@@ -738,7 +732,6 @@ async def test_request_cluster_config_survives_delayed_master_readiness(
         master=None,
         api=None,
         node_id=NodeId("self"),
-        offline=False,
         skulk_config=None,
         store_client=None,
         store_server=None,
@@ -826,7 +819,6 @@ async def test_authoritative_config_rewires_api_and_stops_superseded_store(
         master=None,
         api=cast(API, cast(object, _FakeApi(events))),
         node_id=NodeId("worker"),
-        offline=False,
         skulk_config=SkulkConfig(
             model_store=ModelStoreConfig(
                 store_host="worker",

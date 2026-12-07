@@ -68,7 +68,6 @@ from skulk.extensions.service_snapshot import (
     stage_service_runtime,
 )
 from skulk.extensions.types import ExtensionContext
-from skulk.shared.constants import offline_mode
 
 _WINDOW = TypeAdapter(list[int])
 
@@ -983,9 +982,9 @@ class ManagedServices:
         """Renew the built-in store's trust for installations bound to it.
 
         The manager runs with a fixed environment, so the node drives the
-        renewal and states its own offline mode: offline, the manager uses
-        only the store's last verified trust. Runs in the background so a
-        slow store never holds the inventory refresh.
+        renewal. When the store cannot be reached, the manager keeps the
+        store's last verified trust. Runs in the background so a slow store
+        never holds the inventory refresh.
         """
         if self.store_trust is not None and not self.store_trust.done():
             return
@@ -998,9 +997,7 @@ class ManagedServices:
         """Ask the manager to renew store trust; a refusal is retried sooner."""
         deferrals = self.store_trust_deferrals
         try:
-            result = await manager_request(
-                root, StoreTrustRequest(offline=offline_mode())
-            )
+            result = await manager_request(root, StoreTrustRequest())
         except (OSError, ValueError, TimeoutError):
             return
         payload = result.get("result")

@@ -1781,8 +1781,8 @@ def test_video_model_on_a_mac_only_cluster_names_the_missing_hardware() -> None:
 
 
 def test_gpu_node_without_the_video_engine_keeps_the_detailed_message() -> None:
-    """An NVIDIA node that cannot install the video engine right now (offline,
-    say) owns the hardware, so the planner does not claim the cluster lacks it."""
+    """An NVIDIA node that cannot install the video engine right now (opted
+    out, say) owns the hardware, so the planner does not claim the cluster lacks it."""
     topology, node_a, node_b, node_memory, node_network = _two_node_topology()
 
     with pytest.raises(PlacementError) as raised:

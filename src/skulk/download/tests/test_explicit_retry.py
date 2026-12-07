@@ -413,26 +413,6 @@ async def test_cancellation_withdraws_queued_retry_only_when_unscoped(
             harness.coordinator._tg.cancel_tasks()
 
 
-async def test_explicit_retry_preserves_offline_refusal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A retry does not bypass the coordinator's offline download boundary."""
-    harness = _harness(tmp_path, monkeypatch)
-    harness.coordinator.offline = True
-    with anyio.fail_after(6):
-        async with harness.coordinator._tg:
-            harness.coordinator._tg.start_soon(harness.coordinator._command_processor)
-            await _post(harness)
-            failed = await _terminal(harness)
-            assert isinstance(failed, DownloadFailed)
-            await _post(harness)
-            retried = await _terminal(harness)
-            assert isinstance(retried, DownloadFailed)
-            assert retried.attempt_id != failed.attempt_id
-            assert harness.downloader.calls == 0
-            harness.coordinator._tg.cancel_tasks()
-
-
 def test_retry_wire_variant_preserves_ordinary_start_shape() -> None:
     """Explicit retry round-trips without adding fields to legacy planner starts."""
     shard = _make_shard()

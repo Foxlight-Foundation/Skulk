@@ -475,7 +475,7 @@ async def test_a_refused_store_binding_restores_the_private_trust(
 async def test_the_node_renews_store_trust_hourly_and_retries_busy_installations(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The node states its offline mode; a deferred installation is retried soon."""
+    """The node asks for a renewal; a deferred installation is retried soon."""
     from skulk.extensions import managed_services
     from skulk.extensions.managed_services import ManagedServices
 
@@ -492,11 +492,10 @@ async def test_the_node_renews_store_trust_hourly_and_retries_busy_installations
         return replies.pop(0)
 
     monkeypatch.setattr(managed_services, "manager_request", request)
-    monkeypatch.setattr(managed_services, "offline_mode", lambda: True)
     services = ManagedServices(tmp_path / "connection.json")
     services._schedule_store_trust(tmp_path)  # pyright: ignore[reportPrivateUsage]
     await services._settle_store_trust()  # pyright: ignore[reportPrivateUsage]
-    assert sent == [StoreTrustRequest(offline=True)]
+    assert sent == [StoreTrustRequest()]
     due = services.store_trust_due
     assert due is not None and due - time.monotonic() <= 300
     # Not due yet: nothing is sent.

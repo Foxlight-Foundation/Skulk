@@ -20,11 +20,10 @@ class AceStepPreparationController(
         self,
         manager: AceStepRuntimeManager,
         *,
-        offline: bool,
         clock: Callable[[], float] = time.time,
     ) -> None:
-        """Bind the worker's manager and download policy without preparation effects."""
-        super().__init__(manager, offline=offline, clock=clock)
+        """Bind the worker's manager without preparation effects."""
+        super().__init__(manager, clock=clock)
         self._ace_manager = manager
 
     def library_probes(self) -> dict[str, NativeMusicLibraryProbe]:

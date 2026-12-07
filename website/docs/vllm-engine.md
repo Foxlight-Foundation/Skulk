@@ -129,9 +129,9 @@ and leaves earlier runtime versions available. Retry by placing the model again
 after correcting the reported prerequisite.
 
 Startup only discovers a completed cache and never downloads this engine. An
-installed runtime remains available on an offline restart. A fresh offline node,
-management-only node, or node with `SKULK_NO_ENGINE_AUTOPROVISION=1` does not
-advertise a download it cannot perform. Explicit operator runtimes remain usable
+installed runtime remains available on a restart without network access. A
+management-only node, or a node with `SKULK_NO_ENGINE_AUTOPROVISION=1`, does
+not advertise a download it cannot perform. Explicit operator runtimes remain usable
 under those policies when their normal runtime requirements are met.
 
 `--with-vllm` remains an optional eager preparation flag. It uses the same managed

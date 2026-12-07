@@ -1021,9 +1021,7 @@ def dormant_llama_server(facts: NodeFacts) -> Path | None:
     return None
 
 
-def ensure_llama_server(
-    facts: NodeFacts, *, allow_download: bool = True
-) -> Path | None:
+def ensure_llama_server(facts: NodeFacts) -> Path | None:
     """Ensure a usable llama-server for this node, honoring overrides.
 
     Called at node startup (before the first serving decision) and by
@@ -1033,16 +1031,12 @@ def ensure_llama_server(
 
     Args:
         facts: The current facts snapshot (decides variant and applicability).
-        allow_download: When ``False`` (an ``--offline`` node), never touch
-            the network: an already-provisioned managed install still wires,
-            so offline restarts keep their served GGUF capability, but a
-            missing build is simply absent.
 
     Returns:
         The managed binary path when provisioning happened or an existing
         managed install was wired, else ``None`` (override present, opted
-        out, non-Linux, nothing on disk while offline, or provisioning
-        failed).
+        out, non-Linux, or provisioning failed, for example without internet
+        access and nothing on disk).
     """
     if os.environ.get(AUTOPROVISION_OPT_OUT_ENV, "").strip() == "1":
         return None
@@ -1068,7 +1062,6 @@ def ensure_llama_server(
         if (
             vendor == "nvidia"
             and not _cuda_lane_ready(facts)
-            and allow_download
             and try_install_cuda_wheel(facts)
         ):
             # Completing the CUDA lane on demand (#661): the tarball chain
@@ -1094,24 +1087,6 @@ def ensure_llama_server(
             if not rpc_override and rpc_shim is not None:
                 os.environ[RPC_SERVER_BIN_ENV] = str(rpc_shim)
             return server_shim
-    if not allow_download:
-        # Prefer the same variant order a download would use: with multiple
-        # variants on disk (a cpu install from a pre-GPU run plus a later
-        # vulkan/cuda one), an offline restart must not wire the weakest
-        # build just because it sorts first.
-        for variant in select_variant_chain(facts):
-            existing = _binary_in(
-                SKULK_ENGINES_DIR / "llama-server" / LLAMA_SERVER_PIN / variant,
-                platform=facts.platform,
-            )
-            if existing is not None and os.access(existing, os.X_OK):
-                if facts.platform == "win32" and not _windows_gpu_variant_usable(
-                    existing, variant
-                ):
-                    continue
-                os.environ[LLAMA_SERVER_BIN_ENV] = str(existing)
-                return existing
-        return None
     binary: Path | None = None
     last_error: Exception | None = None
     for variant in select_variant_chain(facts):

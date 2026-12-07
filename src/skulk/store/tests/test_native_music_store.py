@@ -176,14 +176,14 @@ async def test_offline_download_reopens_indexed_native_store_without_direct_cach
     monkeypatch.setattr(coordinator_module, "SKULK_MODELS_DIR", direct)
 
     async def no_network(*_args: object, **_kwargs: object) -> list[FileListEntry]:
-        raise AssertionError("a complete offline store must not probe the upstream repository")
+        raise AssertionError("a complete store must not probe the upstream repository")
 
     monkeypatch.setattr(download_utils, "fetch_file_list_with_cache", no_network)
     _commands, incoming = channel[ForwarderDownloadCommand]()
     events, _received = channel[Event]()
     telemetry, _ = channel[NodeTelemetry]()
     coordinator = DownloadCoordinator(NodeId("native-store-reopen"),
-        ResumableShardDownloader(offline=True), incoming, events, telemetry, offline=True)
+        ResumableShardDownloader(), incoming, events, telemetry)
     shard = PipelineShardMetadata(model_card=card, device_rank=0, world_size=1,
         start_layer=0, end_layer=card.n_layers, n_layers=card.n_layers)
     await coordinator._start_download(shard)

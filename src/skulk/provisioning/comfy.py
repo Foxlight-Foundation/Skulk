@@ -187,7 +187,7 @@ def _existing_install(variant: EngineVariant, machine: str) -> Path | None:
     """A complete install for this wheel set: the digest-keyed root, or a legacy
     root whose record proves it was built on exactly these wheels. An install
     made before roots carried the digest is reused rather than rebuilt, so an
-    upgraded node (offline or not) keeps the engine it already has."""
+    upgraded node keeps the engine it already has without downloading it."""
     root = managed_comfy_root(variant, machine)
     if _install_complete(root):
         return root
@@ -445,21 +445,19 @@ def ensure_comfy(facts: NodeFacts) -> Path | None:
 def comfy_on_demand_variants(
     facts: NodeFacts,
     *,
-    offline: bool,
     environ: Mapping[str, str] | None = None,
 ) -> tuple[EngineVariant, ...]:
     """Variants this node may install when a video model is placed on it.
 
     Empty unless every gate holds: the node fully participates, managed
     provisioning is not opted out, no explicit ``SKULK_COMFY_BIN`` or
-    ``SKULK_COMFY_ROOT`` override is set, video models are enabled, the node
-    is online, git and uv are available, and a recorded wheel set matches this
+    ``SKULK_COMFY_ROOT`` override is set, video models are enabled, git and
+    uv are available, and a recorded wheel set matches this
     hardware. A node advertises the video engine before installing it only
     when this is non-empty, so it never promises an install it cannot do.
 
     Args:
         facts: This node's facts.
-        offline: Whether the node runs in offline mode.
         environ: Environment to read (the process environment by default).
 
     Returns:
@@ -470,7 +468,7 @@ def comfy_on_demand_variants(
         return ()
     if not _gates_pass(facts, environ=env):
         return ()
-    if offline or _tool_path("git") is None or _tool_path("uv") is None:
+    if _tool_path("git") is None or _tool_path("uv") is None:
         return ()
     return select_comfy_variant_chain(facts)
 
@@ -615,7 +613,6 @@ def _verify_gpu(root: Path, run: Runner) -> None:
 def install_comfy_on_demand(
     facts: NodeFacts,
     *,
-    offline: bool,
     run: Runner = subprocess.run,
 ) -> Path:
     """Install the managed ComfyUI engine because a video model was placed here.
@@ -630,7 +627,6 @@ def install_comfy_on_demand(
 
     Args:
         facts: This node's current facts.
-        offline: Whether the node runs in offline mode.
         run: Subprocess runner; the worker passes ``stoppable_runner``.
 
     Returns:
@@ -644,9 +640,7 @@ def install_comfy_on_demand(
         existing = managed_comfy_install(facts)
         if existing is not None:
             return _export(existing)
-        if offline:
-            raise ComfyInstallError("the download", "this node runs offline")
-        variants = comfy_on_demand_variants(facts, offline=offline)
+        variants = comfy_on_demand_variants(facts)
         if not variants:
             raise ComfyInstallError(
                 "the eligibility check", "this node cannot install the video engine"

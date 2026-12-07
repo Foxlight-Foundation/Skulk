@@ -822,12 +822,11 @@ def _package_lock(root: Path, stop: threading.Event) -> Iterator[None]:
 
 
 def installable_image_builds(
-    facts: NodeFacts, hardware_classes: frozenset[str], *, offline: bool
+    facts: NodeFacts, hardware_classes: frozenset[str]
 ) -> dict[str, str]:
-    """Advertise only published packages an online participating node may acquire."""
+    """Advertise only published packages a participating node may acquire."""
     if (
-        offline
-        or os.environ.get(AUTOPROVISION_OPT_OUT_ENV) == "1"
+        os.environ.get(AUTOPROVISION_OPT_OUT_ENV) == "1"
         or (os.environ.get("SKULK_NODE_PARTICIPATION", "full") != "full")
         or facts.stable_diffusion_cpp_binary.state != "not_configured"
         # No device-visibility selector is qualified yet. Reject ambiguous
@@ -912,14 +911,14 @@ def install_native_image(
     expected_build: str,
     hardware_classes: frozenset[str],
     *,
-    offline: bool,
     stop: threading.Event,
     environ: Mapping[str, str] | None = None,
 ) -> Path:
     """Prepare one pinned package, verify actual build/device, then wire the cache.
 
     Runs off the worker loop. Concurrent requests share a serialized install;
-    interruption leaves no final cache. Offline mode only reuses verified bytes.
+    interruption leaves no final cache. Verified cached bytes are reused before
+    any download.
     """
     env = os.environ if environ is None else environ
     explicit = env.get(BINARY_ENV, "").strip()
@@ -957,7 +956,7 @@ def install_native_image(
                     "the integrity check",
                     "cached image engine is corrupt; refusing to replace potentially active files",
                 )
-            if offline or env.get(AUTOPROVISION_OPT_OUT_ENV) == "1":
+            if env.get(AUTOPROVISION_OPT_OUT_ENV) == "1":
                 raise ImageEngineInstallError(
                     "the download",
                     "engine is not cached and automatic download is unavailable",

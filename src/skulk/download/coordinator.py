@@ -96,7 +96,6 @@ class DownloadCoordinator:
     download_command_receiver: Receiver[ForwarderDownloadCommand]
     event_sender: Sender[Event]
     telemetry_sender: TelemetrySender | Sender[NodeTelemetry]
-    offline: bool = False
     staging_cache_path: Path | None = None
     config_applied_callback: Callable[[], None] | None = None
 
@@ -403,9 +402,7 @@ class DownloadCoordinator:
             await self._emit_status(ongoing)
 
     async def run(self) -> None:
-        logger.info(
-            f"Starting DownloadCoordinator{' (offline mode)' if self.offline else ''}"
-        )
+        logger.info("Starting DownloadCoordinator")
         try:
             async with self._tg as tg:
                 tg.start_soon(self._command_processor)
@@ -833,7 +830,7 @@ class DownloadCoordinator:
                     or not (model_dir / "config.json").exists()
                     or (native_sources and (
                         native_path != model_dir
-                        or not await asyncio.to_thread(model_companions_present_on_disk, shard.model_card, self.offline)
+                        or not await asyncio.to_thread(model_companions_present_on_disk, shard.model_card)
                     ))
                 ):
                     logger.info(
@@ -865,14 +862,8 @@ class DownloadCoordinator:
         # review on the launch-smoke fix). Fall through to the download
         # path instead so the companion gets fetched.
         found_path = await self._resolve_or_refresh_complete_artifact(shard)
-        # In offline mode optional companions can never be fetched and the
-        # runner degrades to run-without-speculation, so only load-bearing
-        # companions (split vision weights) block the shortcut there —
-        # hiding a loadable base behind a doomed download would produce
-        # DownloadFailed for a usable model, but advertising a vision model
-        # without its weights would hand out a broken one.
-        if found_path is not None and not await asyncio.to_thread(model_companions_present_on_disk,
-            shard.model_card, required_only=self.offline
+        if found_path is not None and not await asyncio.to_thread(
+            model_companions_present_on_disk, shard.model_card
         ):
             logger.info(
                 f"DownloadCoordinator: {model_id} base model is on disk at "
@@ -942,19 +933,6 @@ class DownloadCoordinator:
             initial_progress = initial_progress.model_copy(
                 update={"status": "in_progress"}
             )
-
-        if self.offline:
-            logger.warning(
-                f"Offline mode: model {model_id} is not fully available locally, cannot download"
-            )
-            failed = DownloadFailed(
-                shard_metadata=shard,
-                node_id=self.node_id,
-                error_message=f"Model files not found locally in offline mode: {model_id}",
-                model_directory=self._model_dir(model_id),
-            )
-            await self._emit_status(failed)
-            return
 
         # Start actual download
         self._start_download_task(shard, initial_progress)
@@ -1118,8 +1096,7 @@ class DownloadCoordinator:
                                 )
                             )
                             companions_present = model_companions_present_on_disk(
-                                progress.shard.model_card,
-                                required_only=self.offline,
+                                progress.shard.model_card
                             )
                             if completed_path is not None and companions_present:
                                 status: DownloadProgress = DownloadCompleted(
@@ -1205,13 +1182,10 @@ class DownloadCoordinator:
                         if found is not None and not await asyncio.to_thread(
                             model_companions_present_on_disk,
                             card,
-                            required_only=self.offline,
                         ):
                             # Same companion gate as _start_download: a staged
                             # base missing a companion must not be advertised
-                            # as complete (offline nodes check only the
-                            # load-bearing vision weights — optional companions
-                            # can never arrive there).
+                            # as complete.
                             continue
                         if found is not None:
                             logger.info(

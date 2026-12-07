@@ -394,36 +394,29 @@ def test_unknown_response_fields_are_ignored() -> None:
     assert provisioning.version == 2
 
 
-def test_origin_resolution_honors_the_switch_offline_mode_and_default(
+def test_origin_resolution_honors_the_switch_and_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Disabled, offline, and unconfigured nodes refuse before any network call."""
+    """Disabled and unconfigured nodes refuse before any network call."""
 
     assert (
-        resolve_registration_origin(enabled=True, configured_origin=None, offline=False)
+        resolve_registration_origin(enabled=True, configured_origin=None)
         == "https://relay.foxlight.ai"
     )
     # A build without a default relay registers only when skulk.yaml names one.
     monkeypatch.setattr(relay_registration, "DEFAULT_RELAY_REGISTRATION_ORIGIN", None)
 
     with pytest.raises(RelayRegistrationError) as disabled:
-        resolve_registration_origin(
-            enabled=False, configured_origin=_RELAY_ORIGIN, offline=False
-        )
-    with pytest.raises(RelayRegistrationError) as offline:
-        resolve_registration_origin(
-            enabled=True, configured_origin=_RELAY_ORIGIN, offline=True
-        )
+        resolve_registration_origin(enabled=False, configured_origin=_RELAY_ORIGIN)
     with pytest.raises(RelayRegistrationError) as unconfigured:
-        resolve_registration_origin(enabled=True, configured_origin=None, offline=False)
+        resolve_registration_origin(enabled=True, configured_origin=None)
 
-    assert (disabled.value.failure, offline.value.failure) == ("disabled", "offline")
+    assert disabled.value.failure == "disabled"
     assert unconfigured.value.failure == "not_configured"
     assert (
         resolve_registration_origin(
             enabled=True,
             configured_origin="HTTPS://Relay.Example.Invalid/",
-            offline=False,
         )
         == _RELAY_ORIGIN
     )

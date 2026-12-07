@@ -794,7 +794,7 @@ def installed_artifact_in_path(
     complete; answering with it would skip the download that fetches the
     companion and the runner would then refuse the card. ``None`` sends the
     caller down the download path, where the coordinator fetches what is
-    missing and, offline, decides which companions are load-bearing.
+    missing.
 
     Canonical Store-index hints require explicit loader support with staging
     disabled. Otherwise the configured downloader must stage those bytes
@@ -803,7 +803,7 @@ def installed_artifact_in_path(
     Args:
         model_card: The card whose artifact and companions must be present.
         include_store_index: Whether the caller can load a canonical Store copy
-            directly without staging, including in offline mode.
+            directly without staging, including without network access.
 
     Returns:
         The complete matching model directory, or ``None``.
@@ -824,15 +824,8 @@ def installed_artifact_in_path(
     return found
 
 
-def model_companions_present_on_disk(
-    model_card: ModelCard, required_only: bool = False
-) -> bool:
+def model_companions_present_on_disk(model_card: ModelCard) -> bool:
     """True when every *checkable* companion the card declares is on disk.
-
-    ``required_only`` restricts the check to load-bearing companions (split
-    vision weights) — used in offline mode, where optional companions can
-    never arrive (run-without-speculation is fine) but a vision model
-    without its weights is broken and must not be advertised complete.
 
     Used to decide whether an already-on-disk base model can be treated as
     download-complete: a staged base with a missing MTP sidecar or assistant
@@ -905,8 +898,6 @@ def model_companions_present_on_disk(
                 continue
             if build_sidecar_path(ModelId(item.repo), item.path, item.revision) is None:
                 return False
-    if required_only:
-        return True
     runtime = model_card.runtime
     if runtime is None:
         return True
@@ -1570,9 +1561,9 @@ async def _build_file_list_from_local_directory(
     Installed bundles are resolved from their verified manifest. Safetensors
     repos are otherwise resolved from their ``*.safetensors.index.json``. GGUF
     repos have no index, so when the scanner finds none we fall back to listing
-    the files on disk directly, which lets a pre-staged GGUF serve under
-    ``--offline`` (no cached HF file-list), where the remote fetch would
-    otherwise report ``not_started``.
+    the files on disk directly, which lets a pre-staged GGUF serve when no
+    cached HF file-list exists and the remote fetch would otherwise report
+    ``not_started``.
     """
     model_dir = (await ensure_models_dir()) / model_id.normalize()
     if not await aios.path.exists(model_dir):

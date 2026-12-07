@@ -279,9 +279,9 @@ under `skulk doctor --fix`, in this order:
    install is never used.
 
 The binary path is exported as `SKULK_LLAMA_SERVER_BIN` for the process, so
-runners inherit it. Offline nodes (`--offline`) never download, but still wire
-a build already on disk. A provisioning failure, such as no network, logs a
-warning and the node starts without the engine. Supervised startup detects an
+runners inherit it. A build already on disk is wired without the network. A
+provisioning failure, such as no network, logs a warning and the node starts
+without the engine. Supervised startup detects an
 installed engine wheel and syncs with `uv sync --inexact` so a restart does
 not remove it.
 
@@ -432,8 +432,8 @@ separate from Skulk and from model weights, so a new recipe installs beside
 the old one. First use is protected by a cross-process file lock, a staging
 directory that is adopted only when complete, hash, version and GPU checks,
 20 GiB of free space, and subprocess groups the worker can stop. A completed
-runtime records `provisioned.json`; startup only wires a completed runtime,
-including on offline restarts. `install.sh --with-vllm` installs the same
+runtime records `provisioned.json`; startup only wires a completed runtime, so
+a restart needs no network. `install.sh --with-vllm` installs the same
 runtime eagerly. An explicit `SKULK_VLLM_BIN` always wins. Setup for
 operators is in the [vLLM guide](../vllm-engine.md).
 
@@ -581,8 +581,8 @@ package files and interpreter are verified; the child disables bytecode,
 whitelists only the verified package (`--whitelist-custom-nodes
 skulk_comfy_ltx`) and confines custom-node search to it. Readiness also
 checks that the expected node schemas registered, and a failed probe tears
-the process down before the runner reports ready. Offline or opted-out nodes
-may reuse a complete verified cache. Which feature enables which workflow is
+the process down before the runner reports ready. Opted-out nodes, or a node
+that cannot reach the internet, may reuse a complete verified cache. Which feature enables which workflow is
 on [Media](./media.md).
 
 ### Native image engine (`stable_diffusion_cpp`)

@@ -232,60 +232,25 @@ def test_ensure_swallows_download_failure(
     assert ensure_llama_server(make_facts(gpus=(NVIDIA_A40,))) is None
 
 
-def test_ensure_offline_wires_existing_managed_install(
+def test_ensure_wires_existing_managed_install_without_downloading(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # An --offline restart must keep its served capability: the managed build
-    # already on disk wires without any network touch (PR #615 review).
+    # A restart keeps its served capability: the managed build already on
+    # disk wires without any network touch, so a node without internet
+    # access still serves (PR #615 review).
     _isolate_engines_dir(monkeypatch, tmp_path)
     _pin_fake_artifact(monkeypatch, _fake_archive())
     provisioned = provision_llama_server("vulkan")
 
     def _must_not_download(art: EngineArtifact, destination: Path) -> None:
-        raise AssertionError("offline ensure touched the network")
+        raise AssertionError("ensure touched the network for an installed build")
 
     monkeypatch.setattr(provisioning, "_download", _must_not_download)
     monkeypatch.delenv(provisioning.AUTOPROVISION_OPT_OUT_ENV, raising=False)
     monkeypatch.delenv(LLAMA_SERVER_BIN_ENV, raising=False)
-    wired = ensure_llama_server(make_facts(gpus=(NVIDIA_A40,)), allow_download=False)
+    wired = ensure_llama_server(make_facts(gpus=(NVIDIA_A40,)))
     assert wired == provisioned
     assert os.environ[LLAMA_SERVER_BIN_ENV] == str(provisioned)
-
-
-def test_ensure_offline_without_install_is_absent_not_downloading(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    _isolate_engines_dir(monkeypatch, tmp_path)
-
-    def _must_not_download(art: EngineArtifact, destination: Path) -> None:
-        raise AssertionError("offline ensure touched the network")
-
-    monkeypatch.setattr(provisioning, "_download", _must_not_download)
-    monkeypatch.delenv(provisioning.AUTOPROVISION_OPT_OUT_ENV, raising=False)
-    assert (
-        ensure_llama_server(make_facts(gpus=(NVIDIA_A40,)), allow_download=False)
-        is None
-    )
-
-
-def test_ensure_offline_prefers_capable_variant_over_cpu(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    # With a stale cpu install AND a vulkan install on disk, an offline GPU
-    # node must wire the vulkan build, not the alphabetically-first cpu one
-    # (PR #615 review).
-    engines = _isolate_engines_dir(monkeypatch, tmp_path)
-    for variant in ("cpu", "vulkan"):
-        vdir = engines / "llama-server" / LLAMA_SERVER_PIN / variant
-        vdir.mkdir(parents=True)
-        binary = vdir / "llama-server"
-        binary.write_text("#!/bin/sh\n")
-        binary.chmod(0o755)
-    monkeypatch.delenv(provisioning.AUTOPROVISION_OPT_OUT_ENV, raising=False)
-    monkeypatch.delenv(LLAMA_SERVER_BIN_ENV, raising=False)
-    wired = ensure_llama_server(make_facts(gpus=(NVIDIA_A40,)), allow_download=False)
-    assert wired is not None
-    assert "vulkan" in str(wired)
 
 
 def test_interrupted_extraction_leaves_no_partial_install(
@@ -400,11 +365,11 @@ def test_dormant_reports_wheel_without_wiring(
     assert LLAMA_SERVER_BIN_ENV not in os.environ
 
 
-def test_dormant_matches_ensure_offline_adoption(
+def test_dormant_matches_ensure_adoption(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # Drift guard: the diagnostic answer must be the binary offline startup
-    # actually wires. Hermetic against the developer/CI environment: a real
+    # Drift guard: the diagnostic answer must be the binary startup actually
+    # wires. Hermetic against the developer/CI environment: a real
     # installed engine wheel would outrank the provisioned tarball for BOTH
     # functions, silently weakening the comparison (PR #634 review).
     _isolate_engines_dir(monkeypatch, tmp_path)
@@ -415,13 +380,18 @@ def test_dormant_matches_ensure_offline_adoption(
     monkeypatch.setattr(provisioning, "wheel_llama_server", _no_wheel)
     _pin_fake_artifact(monkeypatch, _fake_archive())
     provisioned = provision_llama_server("vulkan")
+
+    def _must_not_download(art: EngineArtifact, destination: Path) -> None:
+        raise AssertionError("ensure touched the network for an installed build")
+
+    monkeypatch.setattr(provisioning, "_download", _must_not_download)
     monkeypatch.delenv(provisioning.AUTOPROVISION_OPT_OUT_ENV, raising=False)
     monkeypatch.delenv(LLAMA_SERVER_BIN_ENV, raising=False)
     facts = make_facts(gpus=(NVIDIA_A40,))
     dormant = provisioning.dormant_llama_server(facts)
     assert dormant == provisioned
     assert LLAMA_SERVER_BIN_ENV not in os.environ
-    wired = ensure_llama_server(facts, allow_download=False)
+    wired = ensure_llama_server(facts)
     assert wired == dormant
 
 
@@ -682,29 +652,6 @@ def test_ensure_installs_cuda_wheel_on_demand(
     assert ensure_llama_server(facts) == shim
     assert installed["done"]
     assert os.environ.get(LLAMA_SERVER_BIN_ENV) == str(shim)
-
-
-def test_ensure_skips_wheel_install_when_offline(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """--offline nodes never attempt the network wheel install."""
-    _isolate_engines_dir(monkeypatch, tmp_path)
-    monkeypatch.delenv(LLAMA_SERVER_BIN_ENV, raising=False)
-
-    def _unexpected_install(installed_facts: object) -> bool:
-        raise AssertionError("offline must not attempt a wheel install")
-
-    monkeypatch.setattr(provisioning, "try_install_cuda_wheel", _unexpected_install)
-
-    def _no_wheel(vendor: str, wheel_facts: object) -> None:
-        return None
-
-    monkeypatch.setattr(provisioning, "wheel_llama_server", _no_wheel)
-
-    assert (
-        ensure_llama_server(make_facts(gpus=(NVIDIA_A40,)), allow_download=False)
-        is None
-    )
 
 
 def test_installed_vulkan_wheel_does_not_shadow_cuda_install(

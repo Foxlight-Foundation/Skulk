@@ -47,7 +47,6 @@ _REQUEST_TIMEOUT: Final = httpx.Timeout(15.0, connect=10.0)
 
 type RelayRegistrationFailure = Literal[
     "disabled",
-    "offline",
     "not_configured",
     "invalid_request",
     "already_registered",
@@ -88,7 +87,6 @@ _FAILURE_MESSAGES: Final[dict[RelayRegistrationFailure, str]] = {
     "disabled": (
         "relay registration is turned off (connectivity.relay.enabled is false)"
     ),
-    "offline": "relay registration needs network access, and this node runs offline",
     "not_configured": (
         "no relay is configured for registration; set "
         "connectivity.relay.registration_url in skulk.yaml"
@@ -218,27 +216,23 @@ def resolve_registration_origin(
     *,
     enabled: bool,
     configured_origin: str | None,
-    offline: bool,
 ) -> str:
     """Choose the relay origin this gateway registers with.
 
     Args:
         enabled: ``connectivity.relay.enabled`` from ``skulk.yaml``.
         configured_origin: ``connectivity.relay.registration_url``, if set.
-        offline: Whether the node runs in offline mode.
 
     Returns:
         A canonical relay origin.
 
     Raises:
-        RelayRegistrationError: Registration is disabled, the node is offline,
-            or no relay is configured and the build has no default.
+        RelayRegistrationError: Registration is disabled, or no relay is
+            configured and the build has no default.
     """
 
     if not enabled:
         raise RelayRegistrationError("disabled")
-    if offline:
-        raise RelayRegistrationError("offline")
     origin = configured_origin or DEFAULT_RELAY_REGISTRATION_ORIGIN
     if not origin:
         raise RelayRegistrationError("not_configured")
