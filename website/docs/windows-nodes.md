@@ -1,18 +1,18 @@
 # Windows nodes
 
-A Windows PC can join a Skulk cluster as a **full GGUF inference node** or as a
-**management node**. By default it provisions the pinned `llama-server` build
-for its hardware (CUDA on NVIDIA GPUs, Vulkan on AMD and Intel GPUs, or CPU),
-serves the dashboard and the API, and takes part in model placement and master
-election like a Linux or macOS node.
+A Windows 11 (`x86_64`) PC can join a Skulk cluster as a **full inference node**
+or as a **management node**. By default it serves GGUF text, vision, and
+embedding models through the pinned `llama-server` build (CUDA on NVIDIA GPUs,
+Vulkan on AMD and Intel GPUs, or CPU), music models through pinned `audio.cpp`
+packages (`cpu`, `vulkan`, `cuda`), and native image models through pinned
+`stable-diffusion.cpp` packages (`vulkan`, `cuda`), hosts signed
+`windows-x86_64` capabilities from the built-in store, serves the dashboard and
+the API, and takes part in model placement and master election like a Linux or
+macOS node.
 
-This page covers what a Windows node does, how to install and start one, how
-its plugin service works, and what has and has not been tested.
-
-Windows support is on the development branch (`dev`), which the `/next/`
-documentation describes. It is not in a stable release yet, and there is no
-packaged app or installer for Windows: a Windows node runs from a source
-checkout.
+This page covers what a Windows node does, how to install and start one (through
+the signed per-user `.msi` app or a source checkout), how its plugin service
+works, and what has and has not been tested.
 
 ## What a Windows node does
 
@@ -27,26 +27,55 @@ checkout.
   usable GPU backend is present). Pass `--no-worker` or set
   `SKULK_NODE_PARTICIPATION=management` to run as a coordinator/API-only
   management node instead.
+- **Serves music and native image models on demand.** When a music model or a
+  native image model is placed on the Windows node, Skulk fetches and verifies
+  the pinned `win_amd64` `audio.cpp` (`cpu`, `vulkan`, or `cuda`) or
+  `stable-diffusion.cpp` (`vulkan` or `cuda`) engine package from the Foxlight
+  engine channel and binds each sidecar server to a kill-on-close Win32 Job
+  Object so no orphan server survives an abrupt runner exit.
 - **Serves the dashboard and the API** on port 52415, for this machine and for
   others on the network.
 - **Takes part in choosing the master.** A default (`full`) Windows node is an
   ordinary election candidate; a Windows node started with `--no-worker` or
   `SKULK_NODE_PARTICIPATION=management` campaigns as a last-resort candidate
   only when no inference node is present.
-- **Keeps its own plugin service**, described [below](#plugins-on-windows).
+- **Keeps its own plugin service and installs `windows-x86_64` capabilities**,
+  described [below](#plugins-on-windows).
 
 ## What it does not do
 
-- **It runs GGUF models only.** MLX, `vllm`, `comfy` video, and native speech
-  engines run on macOS or Linux nodes.
-- **No plugin can be installed on it yet.** The plugin service can be set up,
-  but no published plugin release lists Windows.
-- **It does not start by itself.** There is no Windows service for the node.
-  It runs for as long as its terminal window is open.
-  [Run Skulk as a service](run-skulk-as-a-service.md) covers macOS and Linux
-  only.
+- **Platform-specific macOS/Linux engines stay on macOS or Linux.** Apple
+  Silicon `mlx` / `mlx_audio`, Linux `vllm`, and `comfy` video engines run on
+  macOS or Linux nodes; a Windows node in the same cluster still routes requests
+  to and from those nodes transparently.
+- **Local Model Preservation byte-worker jobs run on a macOS or Linux model-store
+  host.** The signed `foxlight.model-preservation` capability installs and runs
+  on Windows, while local preservation byte-worker jobs require a macOS or Linux
+  model-store host (requests from a Windows node forward to the cluster's
+  model-store host automatically).
+- **There is no machine-wide Windows service.** In the packaged app you can tick
+  **Start Skulk When I Sign In** in the notification-area menu so Skulk launches
+  in your signed-in desktop session; from a source checkout it runs for as long
+  as its terminal window is open. [Run Skulk as a service](run-skulk-as-a-service.md)
+  covers unattended background daemons on macOS and Linux.
 
-## What you need
+## Install
+
+### Packaged app (recommended)
+
+For most Windows 11 (`x86_64`) PCs, install the signed per-user **Skulk for
+Windows** `.msi` from [Install Skulk](install.md#windows). Every executable and
+native DLL in `%LOCALAPPDATA%\Programs\Skulk` is Authenticode-signed by
+FoxlightAI Inc., so you do not need Git, `uv`, Node.js, or Smart App Control
+workarounds for unsigned virtual-environment launchers. On a clean Windows
+installation that does not yet have the
+**[Microsoft Visual C++ 2015–2022 Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)**
+installed (`MSVCP140.dll` and `VCOMP140.DLL`), install it once so managed
+`llama-server.exe` and `audiocpp_server.exe` sidecars can load.
+
+### Source checkout (for contributors and custom branches)
+
+For a source checkout you need:
 
 - **Windows 11 on an x86-64 PC.** Windows on ARM64 has not been tried.
 - **[Git](https://git-scm.com/download/win)** and
@@ -54,22 +83,23 @@ checkout.
   installs the right Python itself.
 - **[Node.js](https://nodejs.org/)**, to build the dashboard once: version
   20.19 or newer in the 20 line, or 22.12 or newer. The dashboard's build tool
-  refuses anything older. Skulk brings its own Node.js on macOS and Linux and
-  does not on Windows. The test machine had 26.13.
-- **No compiler.** The networking component comes as a prebuilt package.
+  refuses anything older.
+- **No compiler.** The networking and capability-kernel components come as
+  prebuilt `win_amd64` packages. On a clean Windows installation without the
+  **[Microsoft Visual C++ 2015–2022 Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)**,
+  install it so managed `llama-server.exe` and `audiocpp_server.exe` sidecars
+  find `MSVCP140.dll` and `VCOMP140.DLL`.
 - **The same Skulk build as the rest of the cluster.** Every node in a cluster
   must run the same version of Skulk.
 - **The same network as the other nodes**, for them to find each other
   automatically.
-
-## Install
 
 In PowerShell, from the folder you want Skulk in:
 
 ```powershell
 git clone https://github.com/Foxlight-Foundation/Skulk.git
 cd Skulk
-git checkout dev
+git checkout main
 uv sync --locked
 cd dashboard-react
 npm ci
@@ -117,7 +147,9 @@ the cluster and exits within a few seconds.
 
 | What | Where |
 | --- | --- |
-| The cluster's settings, `skulk.yaml` | The folder you start Skulk from |
+| The packaged Windows app (MSI install) | `%LOCALAPPDATA%\Programs\Skulk` |
+| Packaged app settings (`settings.env`) and runtime logs | `%LOCALAPPDATA%\Skulk\Desktop` |
+| The cluster's settings, `skulk.yaml` | `%USERPROFILE%\.skulk` in the packaged app, or the folder you start Skulk from in a source checkout |
 | The node's own settings, data and cache | `.skulk` in your user folder (`%USERPROFILE%\.skulk`) |
 | The plugin service | `%LOCALAPPDATA%\Skulk\plugins` |
 
@@ -225,7 +257,9 @@ where setup was first refused. The only other way is a user folder with a
 shorter name.
 
 Installing a plugin has the same kind of check, with its own message, for the
-folder the plugin goes into. No plugin can be installed on Windows yet.
+folder the plugin goes into. Signed `windows-x86_64` releases in the built-in
+store (`skulkapps.foxlight.ai`) are verified against this limit before any files
+are staged.
 
 ## Troubleshooting
 
@@ -322,15 +356,26 @@ can add 15–20 seconds to the very first device probe.
 
 ## What has been tested
 
-All on one Windows 11 machine (x86-64, Intel integrated Vulkan graphics), from
-a clean checkout:
+On a Windows 11 PC (x86-64, Intel integrated Vulkan graphics) and a discrete
+NVIDIA L4 (`sm_89`) Windows x86-64 machine, running with ordinary user rights
+(`LongPathsEnabled = 0`):
 
 - Installing without a compiler, and starting as an ordinary user.
-- Auto-provisioning the pinned Windows `llama-server` Vulkan and CPU `.zip`
-  builds, DXGI + PDH GPU / power / OS / processor telemetry, non-streaming and
-  streaming GGUF chat completions (`llama_server-vulkan`), GGUF embeddings
-  (`llama_server-vulkan` and `llama_server-cpu`), and Win32 Job Object cleanup
-  when a runner exits abruptly.
+- Auto-provisioning the pinned Windows `llama-server` CUDA + `cudart`, Vulkan,
+  and CPU `.zip` builds, pinned `audio.cpp` `win_amd64` CPU, Vulkan, and CUDA
+  packages, and pinned `stable-diffusion.cpp` `win_amd64` Vulkan and CUDA
+  packages, NVML + DXGI + PDH GPU / power / OS / processor telemetry,
+  non-streaming and streaming GGUF chat completions (`llama_server-cuda` and
+  `llama_server-vulkan`), GGUF embeddings (`llama_server-vulkan` and
+  `llama_server-cpu`), `audio.cpp` CPU / Vulkan / CUDA server readiness,
+  `stable-diffusion.cpp` Vulkan (`Vulkan0`) and CUDA (`CUDA0`) runtime probes,
+  and Win32 Job Object cleanup when a runner exits abruptly.
+- Upgrading the signed per-user Windows `.msi` package in place while Smart App
+  Control actively blocked unsigned local executables, verifying `Skulk.exe`
+  checks and interactive cluster join.
+- Discovering all five `windows-x86_64` capability bundles from the live
+  built-in store (`skulkapps.foxlight.ai`) and installing, activating, and
+  opening a live `windows-x86_64` capability surface as an ordinary user.
 - Joining a Mac node by discovery alone, syncing state, connecting the data
   transport, staying up while the other node left and came back, and leaving
   cleanly.
@@ -354,15 +399,13 @@ a clean checkout:
 ## What has not been tested
 
 - Windows on ARM64.
-- Live hardware runs on a discrete NVIDIA GPU (`cuda` + `cudart` archives and
-  NVML telemetry) or a discrete AMD / Intel Arc GPU (unit tests cover the
+- Live hardware runs on a discrete AMD or Intel Arc GPU (unit tests cover the
   archive pinning, variant fallback, discrete VRAM sizing, and Intel Sysman /
   AMD `atiadlxx.dll` temperature and board-power telemetry).
 - An account that was never an administrator. The test account is an
   administrator that runs Skulk with ordinary rights.
 - The plugin service coming back after signing out and in again.
-- Removing the plugin service by hand with a plugin installed. No plugin can
-  be installed on Windows yet.
+- Removing the plugin service by hand with a plugin installed.
 - Multi-node GGUF sharding (`LlamaRpc`) spanning a Windows node and another
   Linux or Windows node.
 - A chat request with the nodes left to find each other by themselves.

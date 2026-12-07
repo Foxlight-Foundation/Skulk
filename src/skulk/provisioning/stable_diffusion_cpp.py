@@ -221,6 +221,35 @@ PUBLISHED_WHEELS: Final[tuple[StableDiffusionCppWheel, ...]] = (
             ["avx", "avx2", "bmi2", "f16c", "fma", "sse4_2"]
         ),
     ),
+    StableDiffusionCppWheel(
+        source_revision="b13a48219d5cdf408edcb93da6cd69b612ed03d3",
+        filename="skulk_stable_diffusion_cpp_vulkan-0.1.0.post4-py3-none-win_amd64.whl",
+        sha256="15d50acf32857015a3e6537a7ddd8fdcea850eb90d7cf6ca9f32ee29fa26ca59",
+        binary_sha256="78d8f417400e5ea70bebaa8c8deeebfd9bcafec76132bf5e6908cd188c308841",
+        payload_sha256="36355c9b23d5b2e537fd1ad954ae5bc1666c3d41f508affe94c57dfb17ddf439",
+        size_bytes=27700147,
+        expanded_size_bytes=78104332,
+        compute="vulkan",
+        system="windows",
+        architecture="x86_64",
+        qualified_hardware_classes=frozenset(["intel:pci-8086-46d4"]),
+        required_cpu_features=frozenset(["avx", "avx2", "bmi2", "sse4_2"]),
+    ),
+    StableDiffusionCppWheel(
+        source_revision="b13a48219d5cdf408edcb93da6cd69b612ed03d3",
+        filename="skulk_stable_diffusion_cpp_cuda-0.1.0.post4-py3-none-win_amd64.whl",
+        sha256="48ad5f833945756da83bf139593b5355c2aacc352e524b1b8cf36c4f3b55daf7",
+        binary_sha256="7aff7aec8b0611a66e3ef9a6f68dd625292e5cba3d0fe3c509b816ad2a7c6f5a",
+        payload_sha256="f7d72a6559be39c2b7326fce3ef3f0db82767b94d23eafb563bdbc1c118fa3e3",
+        size_bytes=659899994,
+        expanded_size_bytes=914719738,
+        compute="cuda",
+        system="windows",
+        architecture="x86_64",
+        qualified_hardware_classes=frozenset(["nvidia:nvidia-l4"]),
+        gpu_targets=("75-real", "80-real", "86-real", "89-real", "90-virtual"),
+        required_cpu_features=frozenset(["avx", "avx2", "bmi2", "sse4_2"]),
+    ),
 )
 
 # Existing placements retain their exact build across source upgrades. These

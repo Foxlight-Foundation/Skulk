@@ -894,11 +894,12 @@ def manager_environment(root: Path) -> dict[str, str]:
     service's own variable.
     """
     if sys.platform == "win32":
+        import sysconfig
         import tempfile
 
         system_root = os.environ.get("SYSTEMROOT", r"C:\Windows")
         temporary = tempfile.gettempdir()
-        return {
+        environment = {
             "SystemRoot": system_root,
             "PATH": str(Path(system_root) / "System32"),
             "TEMP": temporary,
@@ -906,6 +907,12 @@ def manager_environment(root: Path) -> dict[str, str]:
             "USERPROFILE": _profile_directory(),
             "SKULK_HOME": str(root),
         }
+        architecture = {"win-amd64": "AMD64", "win-arm64": "ARM64"}.get(
+            sysconfig.get_platform()
+        )
+        if architecture is not None:
+            environment["PROCESSOR_ARCHITECTURE"] = architecture
+        return environment
     return {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "SKULK_HOME": str(root)}
 
 

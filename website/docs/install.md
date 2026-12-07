@@ -2,7 +2,7 @@
 id: install
 title: Install Skulk
 sidebar_position: 2
-description: Install the signed Skulk desktop app on macOS or the packaged app and runtime on Ubuntu and Debian.
+description: Install the signed Skulk desktop app on macOS or Windows, or the packaged app and runtime on Ubuntu and Debian.
 ---
 
 <!-- Copyright 2025 Foxlight Foundation -->
@@ -20,7 +20,7 @@ Choose the path that matches the machine:
 | Ubuntu or Debian desktop, `amd64` or `arm64` | Skulk app and runtime through the Foxlight APT repository |
 | Headless Ubuntu or Debian, `amd64` or `arm64` | Runtime-only APT package |
 | Contributor workstation, development branch, or another Linux distribution | [Source installer](#source-and-development-installs) |
-| Windows 11 PC (GGUF inference via `llama-server`, or management node) | [Source checkout](windows-nodes.md), development branch only |
+| Windows 11 PC (`x86_64`) | Signed per-user [Skulk for Windows (.msi)](#windows) notification-area app, or [source checkout](windows-nodes.md) |
 
 ## macOS
 
@@ -158,6 +158,39 @@ for the service account:
 sudo loginctl enable-linger "$USER"
 ```
 
+## Windows
+
+Download the signed per-user **Skulk for Windows** `.msi` installer from the
+[Skulk download page](https://foxlight.ai/skulk#install) (or follow
+[Windows nodes](windows-nodes.md) for a source checkout). Every executable and
+native library inside the bundle is Authenticode-signed by FoxlightAI Inc., and
+the MSI installs under `%LOCALAPPDATA%\Programs\Skulk` without requiring
+administrator privileges. On a clean Windows installation without the
+**[Microsoft Visual C++ 2015–2022 Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)**,
+install it once so managed `llama-server.exe` and `audiocpp_server.exe` sidecars
+can load `MSVCP140.dll` and `VCOMP140.DLL`.
+
+### First run on Windows
+
+1. Run the downloaded `Skulk-*-windows-x64.msi` installer.
+2. Open **Skulk** from the Start menu. It places a Skulk icon in the Windows
+   notification area near the clock.
+3. Click the notification-area icon and choose **Start Skulk**. If Windows
+   Firewall prompts for network access, allow **Private networks** so peers on
+   your LAN can discover this node.
+4. Wait for the menu to report **Running**, then choose **Open Dashboard**.
+5. Optional: tick **Start Skulk When I Sign In** in the notification-area menu
+   if you want Skulk to launch automatically when you log in, or open **Cluster
+   Settings** to set a custom cluster namespace.
+
+To update later, choose **Check for Updates** in the notification-area menu and
+run the newer `.msi` installer; it stops any running node cleanly, upgrades in
+place, and resumes. Uninstalling **Skulk** in **Windows Settings → Apps →
+Installed apps** removes the application folder while leaving `%USERPROFILE%\.skulk`
+and any configured plugin service intact. See [Windows nodes](windows-nodes.md)
+for supported GPU engines (`llama-server`, `audio.cpp`, `stable-diffusion.cpp`),
+firewall rules, and plugin service details.
+
 ## Form a cluster
 
 1. Get one node to **Ready** and confirm it in the dashboard.
@@ -233,8 +266,8 @@ covers launch environments and service configuration.
 
 Capabilities such as Skulk Video Studio are separately installed plugins. They
 install from the dashboard on every kind of install: the Mac app, Homebrew, the
-Linux packages, and the source installer. Open the dashboard on the host that
-will run the plugin and choose **Plugins**:
+Windows app, the Linux packages, and the source installer. Open the dashboard
+on the host that will run the plugin and choose **Plugins**:
 
 1. The first time, Skulk sets up that host's plugin service for your user and
    shows its progress. It needs no terminal and no administrator password, and
@@ -263,10 +296,12 @@ private catalogs, updates, and removal. Plugins need Skulk 2.0.1 or later.
 | A gated model fails to download | Open **Settings → HuggingFace**, enter a token, and choose **Save changes**. Accept the model terms on the token's account, then retry the download. If it still fails, ask the administrator to check for a launch-time token override. |
 | `sudo` looks frozen while asking for a password | Type the Linux account password and press Enter; no typing feedback is shown. |
 
-The macOS app does not start Skulk automatically at login. On Linux desktop,
-choosing **Start Skulk** enables the user service, so it normally starts again
-at later logins. Linux headless operators can explicitly enable the user
-service as described above.
+Neither the macOS app nor the Windows app starts Skulk automatically at login
+by default; on Windows, tick **Start Skulk When I Sign In** in the
+notification-area menu to enable login startup. On Linux desktop, choosing
+**Start Skulk** enables the user service, so it normally starts again at later
+logins. Linux headless operators can explicitly enable the user service as
+described above.
 
 ## Source and development installs
 

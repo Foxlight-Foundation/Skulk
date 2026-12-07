@@ -251,6 +251,119 @@ def usable_vram_by_node(
     )
 
 
+def shared_unified_gpu_memory_by_node(
+    node_system: Mapping[NodeId, SystemPerformanceProfile],
+    node_memory: Mapping[NodeId, MemoryUsage],
+    *,
+    node_vram: Mapping[NodeId, Memory] | None = None,
+    current_instances: Mapping[InstanceId, Instance] | None = None,
+    node_resources: Mapping[NodeId, NodeResources] | None = None,
+    package_needs: Mapping[RunnerId, int] | None = None,
+) -> dict[NodeId, Memory]:
+    """Usable shared-memory GPU budget for confirmed carve-less UMA GPUs.
+
+    Windows DXGI integrated Intel/AMD GPUs report ``unified_memory=True`` with
+    no ``vram_total_bytes`` carve, bounded by their DXGI shared-memory budget
+    (``addressable_memory_bytes`` / ``gtt_total_bytes``) and reserved host RAM.
+    Discrete GPUs missing ``vram_total_bytes`` (``unified_memory`` is ``False``
+    or ``None``) remain absent so unmeasured discrete devices fail closed.
+    """
+    vram_map = node_vram or {}
+    instances = current_instances or {}
+    committed_gpu: dict[NodeId, int] = {}
+    invalid_nodes: set[NodeId] = set()
+    for instance in instances.values():
+        if isinstance(instance, LlamaRpcInstance):
+            # Unlike discrete VRAM, DXGI carve-less UMA GPUs expose only total
+            # shared-memory caps (no live free-GPU telemetry), and llama.cpp
+            # RPC splits weights/KV dynamically across driver and donor ranks.
+            # Conservatively block additional GPU admission on every RPC member
+            # node while still allowing non-GPU CPU fallback.
+            invalid_nodes.update(instance.shard_assignments.node_to_runner)
+            continue
+        assignments = instance.shard_assignments
+        for node_id, runner_id in assignments.node_to_runner.items():
+            if node_id in vram_map:
+                continue
+            shard = assignments.runner_to_shard[runner_id]
+            try:
+                native = _native_reservation_budget(instance, node_id, node_resources)
+            except ValueError:
+                invalid_nodes.add(node_id)
+                continue
+            if native is not None:
+                peak = max(native.device_peak_bytes or 0, native.host_peak_bytes)
+                if peak > 0:
+                    committed_gpu[node_id] = committed_gpu.get(node_id, 0) + peak
+                continue
+            if shard.resolved_backend is not None and not backend_offloads_to_vram(
+                shard.resolved_backend
+            ):
+                continue
+            fraction = shard_fraction_of_model(shard)
+            if fraction is None:
+                continue
+            footprint = estimate_shard_footprint(
+                shard.model_card,
+                fraction,
+                resolved_backend=shard.resolved_backend,
+                llama_server_settings=shard.llama_server_settings,
+                memory_settings=shard.memory_settings,
+                cache_layer_count=shard.end_layer - shard.start_layer,
+                context_budget=(
+                    instance.context_token_limit
+                    if instance.context_token_limit is not None
+                    else PLACEMENT_KV_CONTEXT_BUDGET_TOKENS
+                ),
+            )
+            committed_gpu[node_id] = committed_gpu.get(node_id, 0) + _charged_bytes(
+                footprint, runner_id, package_needs
+            )
+
+    shared: dict[NodeId, Memory] = {}
+    for node_id, profile in node_system.items():
+        if node_id in vram_map:
+            continue
+        accelerator = profile.accelerator
+        memory = node_memory.get(node_id)
+        if (
+            accelerator is None
+            or memory is None
+            or accelerator.vendor not in ("intel", "amd")
+            or accelerator.unified_memory is not True
+            or (
+                accelerator.vram_total_bytes is not None
+                and accelerator.vram_total_bytes > 0
+            )
+        ):
+            continue
+        if node_resources is not None:
+            resources = node_resources.get(node_id)
+            if resources is None or not _has_gpu_offload_backend(resources.backends):
+                continue
+        limits = [
+            value
+            for value in (
+                accelerator.addressable_memory_bytes,
+                accelerator.gtt_total_bytes,
+            )
+            if value is not None and value > 0
+        ]
+        if not limits:
+            continue
+        if node_id in invalid_nodes:
+            shared[node_id] = Memory()
+            continue
+        shared_budget = min(limits)
+        remaining_shared = max(0, shared_budget - committed_gpu.get(node_id, 0))
+        remaining_ram = min(
+            memory.ram_available,
+            gpu_working_set_ceiling(memory.ram_total),
+        ).in_bytes
+        shared[node_id] = Memory.from_bytes(min(remaining_shared, remaining_ram))
+    return shared
+
+
 def _charged_bytes(
     footprint: Memory,
     runner_id: RunnerId,
@@ -876,6 +989,7 @@ def filter_cycles_by_memory(
     llama_server_settings: Mapping[NodeId, LlamaServerSettings | None] | None = None,
     engine_memory_settings: Mapping[NodeId, Mapping[str, EngineMemorySettings]]
     | None = None,
+    shared_gpu_memory: Mapping[NodeId, Memory] | None = None,
 ) -> tuple[list[Cycle], CycleMemoryDiagnostics]:
     """Keep cycles whose every node can hold its shard with runtime headroom.
 
@@ -1069,15 +1183,27 @@ def filter_cycles_by_memory(
                 ) + fixed_memory_by_node.get(node_id, Memory())
             native_cpu = model_card.separation is not None and backend == "demucs-cpu"
             node_vram_usable = None if native_cpu else node_vram.get(node_id)
+            node_shared_gpu = (
+                (shared_gpu_memory or {}).get(node_id)
+                if not native_cpu
+                and node_vram_usable is None
+                and backend_offloads_to_vram(backend)
+                else None
+            )
+            effective_gpu_pool = (
+                node_vram_usable if node_vram_usable is not None else node_shared_gpu
+            )
             available = (
                 node_memory[node_id].ram_available
                 if native_cpu
-                else _node_usable_memory(node_memory[node_id], node_vram_usable)
+                else _node_usable_memory(node_memory[node_id], effective_gpu_pool)
             )
             if required_with_overhead > available:
                 pool = (
                     "usable GPU VRAM"
                     if node_vram_usable is not None
+                    else "usable shared GPU memory"
+                    if node_shared_gpu is not None
                     else "available system RAM"
                     if native_cpu
                     else f"min of available and {GPU_WORKING_SET_FRACTION:.0%} of RAM"

@@ -28,7 +28,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
-from typing import Final
+from typing import Final, cast
 
 import anyio
 import httpx
@@ -98,10 +98,14 @@ class PreservationForwarding:
         self._transport = transport
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        raw_path = cast("object", scope.get("path", ""))
+        path = raw_path if isinstance(raw_path, str) else ""
+        raw_method = cast("object", scope.get("method", "GET"))
+        method = raw_method if isinstance(raw_method, str) else "GET"
         if (
             scope["type"] != "http"
-            or not is_preservation_path(str(scope.get("path", "")))
-            or str(scope.get("method", "GET")).upper() == "OPTIONS"
+            or not is_preservation_path(path)
+            or method.upper() == "OPTIONS"
         ):
             await self._app(scope, receive, send)
             return
@@ -124,7 +128,7 @@ class PreservationForwarding:
         if base_url is None:
             await self._app(scope, receive, send)
             return
-        if not _plain_preservation_path(str(scope.get("path", ""))):
+        if not _plain_preservation_path(path):
             await _refuse(scope, receive, send, 400, "invalid_path")
             return
         body = bytearray()
@@ -190,7 +194,8 @@ class PreservationForwarding:
                 for name, value in upstream.headers.items()
                 if name.lower() in RESPONSE_HEADERS
             }
-            location = _local_location(upstream.headers.get("location"), base)
+            raw_location = cast("str | None", upstream.headers.get("location"))
+            location = _local_location(raw_location, base)
             if location is not None:
                 response_headers["location"] = location
             response = StreamingResponse(

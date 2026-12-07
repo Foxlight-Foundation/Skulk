@@ -102,6 +102,10 @@ AUDIO_CPP_CPU_WHEELS: Final[dict[tuple[str, str], AudioCppWheel]] = {
         filename="skulk_audio_cpp_cpu-0.8.2.post2-py3-none-manylinux_2_35_aarch64.whl",
         sha256="40aeb29bd4fb11e0d70203f5424d91a8cd348f567fe805be269fe61742acf9bf",
     ),
+    ("win32", "x86_64"): AudioCppWheel(
+        filename="skulk_audio_cpp_cpu-0.8.2.post3-py3-none-win_amd64.whl",
+        sha256="537f33cee3afe6f10817ef4ecbefb4185699cc73e5587890a723547bed49a036",
+    ),
 }
 
 # The Vulkan package is separate so preparing it cannot replace an in-use CPU
@@ -111,6 +115,10 @@ AUDIO_CPP_VULKAN_WHEELS: Final[dict[tuple[str, str], AudioCppWheel]] = {
     ("linux", "x86_64"): AudioCppWheel(
         filename="skulk_audio_cpp_vulkan-0.8.2.post4-py3-none-manylinux_2_35_x86_64.whl",
         sha256="a077d3627b96430a8359c707e608296955501bc8042c7b1efe49f3e407fa1071",
+    ),
+    ("win32", "x86_64"): AudioCppWheel(
+        filename="skulk_audio_cpp_vulkan-0.8.2.post5-py3-none-win_amd64.whl",
+        sha256="b27f3625030e9eec1310c712f0002f0fffa8e03a0c476117af7b8621e40a1341",
     ),
 }
 
@@ -126,6 +134,10 @@ AUDIO_CPP_CUDA_WHEELS: Final[dict[tuple[str, str], AudioCppWheel]] = {
     ("linux", "aarch64"): AudioCppWheel(
         filename="skulk_audio_cpp_cuda-0.8.2.post1-py3-none-manylinux_2_35_aarch64.whl",
         sha256="39d9f4e2f037ac808ba3588119e3d11a2437e3eb2d85e8bf5eecf63cc3c4c772",
+    ),
+    ("win32", "x86_64"): AudioCppWheel(
+        filename="skulk_audio_cpp_cuda-0.8.2.post2-py3-none-win_amd64.whl",
+        sha256="a990ce7d1307cd3924d6ea07df16734f6886c342b4e7c6cdefd68c2a4d4ac2bd",
     ),
 }
 

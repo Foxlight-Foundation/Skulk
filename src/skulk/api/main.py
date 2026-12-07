@@ -424,6 +424,7 @@ from skulk.master.placement import (
 from skulk.master.placement import place_instance as get_instance_placements
 from skulk.master.placement_utils import (
     reserve_system_ram_usage,
+    shared_unified_gpu_memory_by_node,
     unified_memory_gpu_node_ids,
     usable_vram_by_node,
 )
@@ -448,6 +449,7 @@ from skulk.shared.backends import (
     AUDIO_CPP_CUDA_TARGETS_BY_ARCHITECTURE,
     AUDIO_CPP_CUDA_TARGETS_BY_BUILD,
     ON_DEMAND_ENGINE_DOWNLOAD_BYTES,
+    WINDOWS_AUDIO_CPP_CUDA_TARGETS,
     audio_cpp_cuda_hardware_matches,
     engine_install_notice,
     engine_of,
@@ -4274,33 +4276,69 @@ class API:
                 status_code=400,
                 detail=f"Music instance requested an invalid audio.cpp backend: {requested_backend}",
             )
-        node_vram = usable_vram_by_node(
-            self._telemetry_view.node_system,
-            node_memory=self._telemetry_view.node_memory,
-            current_instances=self.state.instances,
-            node_resources=self._telemetry_view.node_resources,
-            package_needs=self.state.engine_package_needs,
-        )
-        node_ram = reserve_system_ram_usage(
-            self._telemetry_view.node_memory,
-            self.state.instances,
-            node_vram,
-            unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
+        def pools_for_resources(
+            resources_map: dict[NodeId, NodeResources],
+        ) -> tuple[
+            dict[NodeId, Memory],
+            dict[NodeId, MemoryUsage],
+            dict[NodeId, Memory],
+        ]:
+            vram_by_node = usable_vram_by_node(
                 self._telemetry_view.node_system,
-                self._telemetry_view.node_resources,
                 node_memory=self._telemetry_view.node_memory,
-            ),
-            node_resources=self._telemetry_view.node_resources,
-            package_needs=self.state.engine_package_needs,
+                current_instances=self.state.instances,
+                node_resources=resources_map,
+                package_needs=self.state.engine_package_needs,
+            )
+            ram_by_node = reserve_system_ram_usage(
+                self._telemetry_view.node_memory,
+                self.state.instances,
+                vram_by_node,
+                unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
+                    self._telemetry_view.node_system,
+                    resources_map,
+                    node_memory=self._telemetry_view.node_memory,
+                ),
+                node_resources=resources_map,
+                package_needs=self.state.engine_package_needs,
+            )
+            shared_gpu_by_node = shared_unified_gpu_memory_by_node(
+                self._telemetry_view.node_system,
+                ram_by_node,
+                node_vram=vram_by_node,
+                current_instances=self.state.instances,
+                node_resources=resources_map,
+                package_needs=self.state.engine_package_needs,
+            )
+            return vram_by_node, ram_by_node, shared_gpu_by_node
+
+        node_vram, node_ram, node_shared_gpu = pools_for_resources(
+            self._telemetry_view.node_resources
         )
 
-        def supports_with_capacity(node_id: NodeId, backends: frozenset[str]) -> bool:
+        def supports_with_capacity(
+            node_id: NodeId,
+            backends: frozenset[str],
+            *,
+            fresh_resources: NodeResources | None = None,
+        ) -> bool:
             """Check compatible lanes against the pool their runner actually allocates."""
-            memory = node_ram[node_id]
-            vram = node_vram.get(node_id)
+            if fresh_resources is None:
+                vram_map, ram_map, shared_gpu_map = (
+                    node_vram,
+                    node_ram,
+                    node_shared_gpu,
+                )
+            else:
+                vram_map, ram_map, shared_gpu_map = pools_for_resources(
+                    {**self._telemetry_view.node_resources, node_id: fresh_resources}
+                )
+            memory = ram_map[node_id]
+            vram = vram_map.get(node_id)
+            shared_gpu = shared_gpu_map.get(node_id)
             for backend in backends:
                 pool = (
-                    vram
+                    (vram if vram is not None else shared_gpu)
                     if backend_offloads_to_vram(backend)
                     else min(
                         memory.ram_available,
@@ -4329,9 +4367,20 @@ class API:
 
         def cuda_wheel_matches(architecture: str, classes: frozenset[str]) -> bool:
             """Require the package's actual compiled SM, not a signed test result."""
-            required_class = AUDIO_CPP_CUDA_TARGETS_BY_ARCHITECTURE.get(architecture)
-            return required_class is not None and audio_cpp_cuda_hardware_matches(
-                required_class, classes
+            if "platform:win32" in classes:
+                required_targets: str | frozenset[str] | None = (
+                    WINDOWS_AUDIO_CPP_CUDA_TARGETS
+                    if architecture in {"x86_64", "amd64"}
+                    else None
+                )
+            elif "platform:linux" in classes:
+                required_targets = AUDIO_CPP_CUDA_TARGETS_BY_ARCHITECTURE.get(
+                    architecture
+                )
+            else:
+                required_targets = None
+            return required_targets is not None and audio_cpp_cuda_hardware_matches(
+                required_targets, classes
             )
 
         variant_lanes: dict[Literal["cpu", "vulkan", "cuda"], frozenset[str]] = {
@@ -4374,33 +4423,42 @@ class API:
             memory = node_ram.get(node_id)
             if resources is None or memory is None or resources.participation != "full":
                 continue
+            gpu_pool = (
+                vram
+                if (vram := node_vram.get(node_id)) is not None
+                else node_shared_gpu.get(node_id)
+            )
             available = max(
                 min(
                     memory.ram_available, gpu_working_set_ceiling(memory.ram_total)
                 ).in_bytes,
-                node_vram[node_id].in_bytes if node_id in node_vram else 0,
+                gpu_pool.in_bytes if gpu_pool is not None else 0,
             )
             if available < estimate_shard_footprint(card, 1.0).in_bytes:
                 continue
             architecture = (resources.architecture or "").lower()
             platform_classes = resources.hardware_classes
+            is_linux = "platform:linux" in platform_classes
+            is_windows = "platform:win32" in platform_classes
             supported_host = (
-                "platform:darwin" in platform_classes and architecture == "arm64"
-            ) or (
-                "platform:linux" in platform_classes
-                and architecture in {"x86_64", "amd64", "aarch64", "arm64"}
+                ("platform:darwin" in platform_classes and architecture == "arm64")
+                or (
+                    is_linux
+                    and architecture in {"x86_64", "amd64", "aarch64", "arm64"}
+                )
+                or (is_windows and architecture in {"x86_64", "amd64"})
             )
             if not supported_host:
                 continue
             variants: list[Literal["cpu", "vulkan", "cuda"]] = []
             if (
-                "platform:linux" in platform_classes
+                (is_linux or is_windows)
                 and "nvidia" in platform_classes
                 and cuda_wheel_matches(architecture, platform_classes)
             ):
                 variants.append("cuda")
             if (
-                "platform:linux" in platform_classes
+                (is_linux or is_windows)
                 and architecture in {"x86_64", "amd64"}
                 and runtime_matches("audio_cpp-vulkan", platform_classes)
             ):
@@ -4436,12 +4494,13 @@ class API:
             raise HTTPException(
                 status_code=503,
                 detail=(
-                    "No healthy Apple Silicon macOS or Linux amd64/arm64 node has enough available memory for this music model"
+                    "No healthy Apple Silicon macOS, Linux amd64/arm64, or Windows x86_64 node has enough available memory for this music model"
                     if required_nodes is None
                     else "The specified music node is unavailable, ineligible, or lacks enough available memory"
                 ),
             )
         errors: list[str] = []
+        disqualified_by_node: dict[NodeId, set[str]] = {}
         for _priority, ready, _memory, node_id, variant in candidates:
             resources = self._telemetry_view.node_resources.get(node_id)
             if resources is None:
@@ -4460,6 +4519,7 @@ class API:
                     )
                     continue
                 if not supports_with_capacity(node_id, supported):
+                    disqualified_by_node.setdefault(node_id, set()).update(supported)
                     errors.append(
                         f"{node_id}: supported music backend lacks available model memory"
                     )
@@ -4510,8 +4570,16 @@ class API:
                         f"{node_id}: no compatible implemented music runtime is ready after preparation"
                     )
                     continue
-                if supports_with_capacity(node_id, supported):
+                if supports_with_capacity(
+                    node_id, supported, fresh_resources=fresh
+                ):
+                    disqualified = disqualified_by_node.get(node_id)
+                    if disqualified and (fresh.backends & disqualified):
+                        fresh = fresh.model_copy(
+                            update={"backends": fresh.backends - disqualified}
+                        )
                     return node_id, fresh
+                disqualified_by_node.setdefault(node_id, set()).update(supported)
                 errors.append(
                     f"{node_id}: supported music backend lacks available model memory"
                 )
@@ -4522,6 +4590,32 @@ class API:
             status_code=503,
             detail="audio.cpp could not be prepared on an eligible node: "
             + "; ".join(errors),
+        )
+
+    def _shared_gpu_memory_for_placement(
+        self,
+        resources_map: dict[NodeId, NodeResources],
+        vram_map: dict[NodeId, Memory],
+    ) -> dict[NodeId, Memory]:
+        ram_map = reserve_system_ram_usage(
+            self._telemetry_view.node_memory,
+            self.state.instances,
+            vram_map,
+            unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
+                self._telemetry_view.node_system,
+                resources_map,
+                node_memory=self._telemetry_view.node_memory,
+            ),
+            node_resources=resources_map,
+            package_needs=self.state.engine_package_needs,
+        )
+        return shared_unified_gpu_memory_by_node(
+            self._telemetry_view.node_system,
+            ram_map,
+            node_vram=vram_map,
+            current_instances=self.state.instances,
+            node_resources=resources_map,
+            package_needs=self.state.engine_package_needs,
         )
 
     async def place_instance(
@@ -4575,6 +4669,13 @@ class API:
         deadline = time.monotonic() + _PLACEMENT_INFO_WAIT_SECONDS
         while True:
             try:
+                dry_run_vram = usable_vram_by_node(
+                    self._telemetry_view.node_system,
+                    placement_resources,
+                    node_memory=self._telemetry_view.node_memory,
+                    current_instances=self.state.instances,
+                    package_needs=self.state.engine_package_needs,
+                )
                 planned = get_instance_placements(
                     copy.deepcopy(command),
                     topology=self.state.topology,
@@ -4587,13 +4688,7 @@ class API:
                     ),
                     excluded_nodes=set(command.excluded_nodes),
                     node_resources=placement_resources,
-                    node_vram=usable_vram_by_node(
-                        self._telemetry_view.node_system,
-                        placement_resources,
-                        node_memory=self._telemetry_view.node_memory,
-                        current_instances=self.state.instances,
-                        package_needs=self.state.engine_package_needs,
-                    ),
+                    node_vram=dry_run_vram,
                     unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
                         self._telemetry_view.node_system,
                         placement_resources,
@@ -4601,6 +4696,9 @@ class API:
                     ),
                     approved_remote_code_identities=self._cluster_remote_code_approvals(),
                     model_engine_orders=self.state.model_engine_orders,
+                    shared_gpu_memory=self._shared_gpu_memory_for_placement(
+                        placement_resources, dry_run_vram
+                    ),
                 )
                 break
             except PlacementInfoPendingError as exc:
@@ -4835,6 +4933,13 @@ class API:
         model_card = await self._load_authorized_model_card(model_id)
 
         try:
+            get_placement_vram = usable_vram_by_node(
+                self._telemetry_view.node_system,
+                self._telemetry_view.node_resources,
+                node_memory=self._telemetry_view.node_memory,
+                current_instances=self.state.instances,
+                package_needs=self.state.engine_package_needs,
+            )
             placements = get_instance_placements(
                 PlaceInstance(
                     model_card=model_card,
@@ -4850,13 +4955,7 @@ class API:
                     self.state.downloads
                 ),
                 node_resources=self._telemetry_view.node_resources,
-                node_vram=usable_vram_by_node(
-                    self._telemetry_view.node_system,
-                    self._telemetry_view.node_resources,
-                    node_memory=self._telemetry_view.node_memory,
-                    current_instances=self.state.instances,
-                    package_needs=self.state.engine_package_needs,
-                ),
+                node_vram=get_placement_vram,
                 unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
                     self._telemetry_view.node_system,
                     self._telemetry_view.node_resources,
@@ -4864,6 +4963,9 @@ class API:
                 ),
                 approved_remote_code_identities=self._cluster_remote_code_approvals(),
                 model_engine_orders=self.state.model_engine_orders,
+                shared_gpu_memory=self._shared_gpu_memory_for_placement(
+                    self._telemetry_view.node_resources, get_placement_vram
+                ),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -5083,6 +5185,9 @@ class API:
                     unified_memory_gpu_nodes=placement_unified_memory_gpu_nodes,
                     approved_remote_code_identities=self._cluster_remote_code_approvals(),
                     model_engine_orders=self.state.model_engine_orders,
+                    shared_gpu_memory=self._shared_gpu_memory_for_placement(
+                        self._telemetry_view.node_resources, placement_node_vram
+                    ),
                 )
             except ValueError as exc:
                 if (model_card.model_id, sharding, instance_meta, 0) not in seen:
@@ -5245,6 +5350,10 @@ class API:
                             unified_memory_gpu_nodes=placement_unified_memory_gpu_nodes,
                             approved_remote_code_identities=self._cluster_remote_code_approvals(),
                             model_engine_orders=self.state.model_engine_orders,
+                            shared_gpu_memory=self._shared_gpu_memory_for_placement(
+                                self._telemetry_view.node_resources,
+                                placement_node_vram,
+                            ),
                         )
                     except ValueError:
                         continue

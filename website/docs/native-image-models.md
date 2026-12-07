@@ -46,7 +46,8 @@ Explicit operator binaries from the previously supported native source retain
 their probe protocol and must still match each placement's measured build identity.
 
 Native inference currently runs on one host and one GPU. Managed packages cover
-macOS ARM64 Metal, Linux ARM64/x86_64 CUDA, and Linux x86_64 Vulkan/ROCm.
+macOS ARM64 Metal, Linux ARM64/x86_64 CUDA, Linux x86_64 Vulkan/ROCm, and
+Windows x86_64 Vulkan/CUDA.
 Actual wheel ABI, CPU helper instructions, compiled GPU targets and runtime
 requirements determine package eligibility. Model-specific memory fit uses the
 selected artifact and runtime configuration. CPU-only native serving and

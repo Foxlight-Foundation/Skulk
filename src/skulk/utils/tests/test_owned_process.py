@@ -620,6 +620,31 @@ def test_a_program_handed_over_to_gets_only_the_fixed_environment(root: Path) ->
     assert "PYTHONPATH" not in names and "HOME" not in names and "USERNAME" not in names
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows marker environment")
+def test_isolated_environment_derives_processor_architecture_from_interpreter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ordinary-user children evaluate PEP 508 platform_machine markers accurately."""
+    monkeypatch.setenv("PROCESSOR_ARCHITECTURE", "spoofed")
+    environment = isolated_environment()
+    assert environment["PROCESSOR_ARCHITECTURE"] in {"AMD64", "ARM64"}
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            "import json; from packaging.markers import default_environment; "
+            "print(json.dumps(default_environment()['platform_machine']))",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=environment,
+    )
+    assert json.loads(probe.stdout) == environment["PROCESSOR_ARCHITECTURE"]
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX replaces the process")
 def test_handing_over_on_posix_is_one_process_replacement(
     root: Path, monkeypatch: pytest.MonkeyPatch

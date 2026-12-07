@@ -249,6 +249,26 @@ def _comfy_placement_build(card: ModelCard, backend: str, resources: NodeResourc
     return installed.partition("/extension@sha256:")[0] if installed is not None else None
 
 
+def _effective_vram_for_resolved_backends(
+    node_vram: Mapping[NodeId, Memory] | None,
+    shared_gpu_memory: Mapping[NodeId, Memory] | None,
+    resolved_backends: Mapping[NodeId, str | None],
+) -> Mapping[NodeId, Memory] | None:
+    if not shared_gpu_memory:
+        return node_vram
+    merged: dict[NodeId, Memory] = dict(node_vram or {})
+    added = False
+    for node_id, backend in resolved_backends.items():
+        if (
+            node_id not in merged
+            and node_id in shared_gpu_memory
+            and backend_offloads_to_vram(backend)
+        ):
+            merged[node_id] = shared_gpu_memory[node_id]
+            added = True
+    return merged if added else node_vram
+
+
 def add_instance_to_placements(
     command: CreateInstance,
     topology: Topology,
@@ -261,6 +281,7 @@ def add_instance_to_placements(
     native_music_commitments: Mapping[InstanceId, Instance] | None = None,
     model_engine_orders: Mapping[ModelId, Sequence[str]] | None = None,
     package_needs: Mapping[RunnerId, int] | None = None,
+    shared_gpu_memory: Mapping[NodeId, Memory] | None = None,
 ) -> Mapping[InstanceId, Instance]:
     """Validate and add one caller-specified exact instance placement.
 
@@ -505,7 +526,14 @@ def add_instance_to_placements(
             for node_id in assignments.node_to_runner
             if node_id in node_memory
         },
-        node_vram=node_vram,
+        node_vram=_effective_vram_for_resolved_backends(
+            node_vram,
+            shared_gpu_memory,
+            {
+                node_id: assignments.runner_to_shard[runner_id].resolved_backend
+                for node_id, runner_id in assignments.node_to_runner.items()
+            },
+        ),
         unified_memory_gpu_nodes=unified_memory_gpu_nodes,
         fixed_memory_by_node=fixed_memory_by_node,
         node_ram_available={
@@ -554,7 +582,11 @@ def add_instance_to_placements(
             if not uses_vram and not music_instance and not separation_instance:
                 continue
             available = (
-                (node_vram or {}).get(node_id)
+                (
+                    vram
+                    if (vram := (node_vram or {}).get(node_id)) is not None
+                    else (shared_gpu_memory or {}).get(node_id)
+                )
                 if uses_vram
                 else (
                     (
@@ -1355,6 +1387,7 @@ def place_instance(
     native_music_commitments: Mapping[InstanceId, Instance] | None = None,
     model_engine_orders: Mapping[ModelId, Sequence[str]] | None = None,
     package_needs: Mapping[RunnerId, int] | None = None,
+    shared_gpu_memory: Mapping[NodeId, Memory] | None = None,
 ) -> dict[InstanceId, Instance]:
     # One order ranks this placement's engines everywhere below: an order given
     # for this launch, then the person's order for the model, then the card's
@@ -1725,6 +1758,9 @@ def place_instance(
         if _is_llama_rpc_cycle(cycle, command.model_card, resolved_node_resources)
     ]
     cycles_with_sufficient_memory: list[Cycle] = []
+    cycle_resource_overrides: dict[
+        tuple[NodeId, ...], Mapping[NodeId, NodeResources]
+    ] = {}
     native_assessments: dict[NodeId, NativeMusicPlacementAssessment] = {}
     native_pending_reasons: list[str] = []
     memory_diagnostics = CycleMemoryDiagnostics()
@@ -1755,6 +1791,15 @@ def place_instance(
             if len(standard_cycle) == 1 and projector_memory.in_bytes > 0
             else {}
         )
+        cycle_resolved_backends = {
+            node_id: resolve_node_backend(
+                _card_platform_backends(command.model_card, resources),
+                backend_preference,
+                resources.backends,
+            )
+            for node_id in standard_cycle.node_ids
+            if (resources := resolved_node_resources.get(node_id)) is not None
+        }
         standard_fit, standard_diagnostics = filter_cycles_by_memory(
             [standard_cycle],
             node_memory,
@@ -1762,16 +1807,9 @@ def place_instance(
             command.sharding,
             context_budget=command.requested_context_tokens or KV_CONTEXT_BUDGET_TOKENS,
             node_vram=node_vram,
+            shared_gpu_memory=shared_gpu_memory,
             fixed_memory_by_node=standard_fixed,
-            resolved_backends={
-                node_id: resolve_node_backend(
-                    _card_platform_backends(command.model_card, resources),
-                    backend_preference,
-                    resources.backends,
-                )
-                for node_id in standard_cycle.node_ids
-                if (resources := resolved_node_resources.get(node_id)) is not None
-            },
+            resolved_backends=cycle_resolved_backends,
             engine_memory_settings={
                 node_id: resources.engine_memory_settings
                 for node_id, resources in resolved_node_resources.items()
@@ -1782,6 +1820,70 @@ def place_instance(
                 if (resources := resolved_node_resources.get(node_id)) is not None
             },
         )
+        if not standard_fit and shared_gpu_memory:
+            cpu_fallback_resources: dict[NodeId, NodeResources] = {}
+            for node_id in standard_cycle.node_ids:
+                resources = resolved_node_resources.get(node_id)
+                chosen = cycle_resolved_backends.get(node_id)
+                if (
+                    resources is not None
+                    and chosen is not None
+                    and backend_offloads_to_vram(chosen)
+                    and node_id not in (node_vram or {})
+                    and node_id in shared_gpu_memory
+                ):
+                    non_gpu_backends = frozenset(
+                        tag
+                        for tag in resources.backends
+                        if not backend_offloads_to_vram(tag)
+                    )
+                    if _card_platform_backends(
+                        command.model_card,
+                        resources.model_copy(update={"backends": non_gpu_backends}),
+                    ) & non_gpu_backends:
+                        cpu_fallback_resources[node_id] = resources.model_copy(
+                            update={"backends": non_gpu_backends}
+                        )
+            if cpu_fallback_resources:
+                merged_resources = {
+                    **resolved_node_resources,
+                    **cpu_fallback_resources,
+                }
+                fallback_fit, _ = filter_cycles_by_memory(
+                    [standard_cycle],
+                    node_memory,
+                    command.model_card,
+                    command.sharding,
+                    context_budget=(
+                        command.requested_context_tokens or KV_CONTEXT_BUDGET_TOKENS
+                    ),
+                    node_vram=node_vram,
+                    shared_gpu_memory=shared_gpu_memory,
+                    fixed_memory_by_node=standard_fixed,
+                    resolved_backends={
+                        node_id: resolve_node_backend(
+                            _card_platform_backends(command.model_card, resources),
+                            backend_preference,
+                            resources.backends,
+                        )
+                        for node_id in standard_cycle.node_ids
+                        if (resources := merged_resources.get(node_id)) is not None
+                    },
+                    engine_memory_settings={
+                        node_id: resources.engine_memory_settings
+                        for node_id, resources in merged_resources.items()
+                    },
+                    llama_server_settings={
+                        node_id: resources.llama_server_settings
+                        for node_id in standard_cycle.node_ids
+                        if (resources := merged_resources.get(node_id)) is not None
+                    },
+                )
+                if fallback_fit:
+                    cycle_resource_overrides[tuple(standard_cycle.node_ids)] = (
+                        merged_resources
+                    )
+                    standard_fit = fallback_fit
         cycles_with_sufficient_memory.extend(standard_fit)
         memory_diagnostics.pending_info_node_ids.extend(
             node_id
@@ -1794,7 +1896,10 @@ def place_instance(
     rpc_driver_by_cycle: dict[tuple[NodeId, ...], NodeId] = {}
     resolved_download_status = download_status or {}
     if rpc_candidates:
-        rpc_vram_map: Mapping[NodeId, Memory] = node_vram or {}
+        rpc_vram_map: Mapping[NodeId, Memory] = {
+            **(shared_gpu_memory or {}),
+            **(node_vram or {}),
+        }
         # A cycle node missing from the usable-GPU map (telemetry warm-up:
         # NodeResources arrived, node_system's accelerator reading not yet)
         # must surface as info-pending, NOT fall back to system RAM inside
@@ -1953,17 +2058,28 @@ def place_instance(
         candidate_cycles,
         key=lambda cycle: (
             _cycle_backend_preference_score(
-                cycle, resolved_node_resources, backend_preference
+                cycle,
+                cycle_resource_overrides.get(
+                    tuple(cycle.node_ids), resolved_node_resources
+                ),
+                backend_preference,
             ),
             _cycle_built_in_engine_score(
-                cycle, command.model_card, resolved_node_resources, backend_preference
+                cycle,
+                command.model_card,
+                cycle_resource_overrides.get(
+                    tuple(cycle.node_ids), resolved_node_resources
+                ),
+                backend_preference,
             ),
             _cycle_download_score(
                 cycle, command.model_card.model_id, resolved_download_status
             ),
             _cycle_engine_ready_score(
                 cycle,
-                resolved_node_resources,
+                cycle_resource_overrides.get(
+                    tuple(cycle.node_ids), resolved_node_resources
+                ),
                 command.model_card.placement.compatible_backends,
             ),
             sum(
@@ -1972,6 +2088,10 @@ def place_instance(
             ),
         ),
     )
+    if (
+        selected_override := cycle_resource_overrides.get(tuple(selected_cycle.node_ids))
+    ) is not None:
+        resolved_node_resources = dict(selected_override)
 
     # Single-node: force Pipeline/Ring (Tensor and Jaccl require multi-node)
     if len(selected_cycle) == 1:
@@ -2043,24 +2163,27 @@ def place_instance(
             command.model_card, selected_cycle.node_ids[0]
         )
     else:
+        selected_resolved_backends = {
+            node_id: resolve_node_backend(
+                _card_platform_backends(command.model_card, resources),
+                backend_preference,
+                resources.backends,
+            )
+            for node_id in selected_cycle.node_ids
+            if (resources := resolved_node_resources.get(node_id)) is not None
+        }
         shard_assignments = get_shard_assignments(
             command.model_card,
             selected_cycle,
             command.sharding,
             node_memory,
-            node_vram,
+            _effective_vram_for_resolved_backends(
+                node_vram, shared_gpu_memory, selected_resolved_backends
+            ),
             # The lane each node will be stamped with below, resolved the same
             # way the cycle filter resolved it, so both memory checks count
             # the same resident weights.
-            resolved_backends={
-                node_id: resolve_node_backend(
-                    _card_platform_backends(command.model_card, resources),
-                    backend_preference,
-                    resources.backends,
-                )
-                for node_id in selected_cycle.node_ids
-                if (resources := resolved_node_resources.get(node_id)) is not None
-            },
+            resolved_backends=selected_resolved_backends,
         )
 
     # Persist the per-node resolved backend tag on each shard (#330). The worker
@@ -2171,7 +2294,14 @@ def place_instance(
             node_id: node_memory[node_id].ram_total
             for node_id in selected_cycle.node_ids
         },
-        node_vram=node_vram,
+        node_vram=_effective_vram_for_resolved_backends(
+            node_vram,
+            shared_gpu_memory,
+            {
+                node_id: shard_assignments.runner_to_shard[runner_id].resolved_backend
+                for node_id, runner_id in shard_assignments.node_to_runner.items()
+            },
+        ),
         unified_memory_gpu_nodes=unified_memory_gpu_nodes,
         node_ram_available={
             node_id: node_memory[node_id].ram_available

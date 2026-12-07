@@ -1,3 +1,6 @@
-# Native cohort receipts are SHA-256 measured at runtime; preserve exact LF bytes
-# across Windows checkouts where core.autocrlf defaults to true.
+# Native cohort receipts and pinned engine model specs are SHA-256 measured at
+# runtime; preserve exact LF bytes across Windows checkouts where core.autocrlf
+# defaults to true.
 src/skulk/extensions/native-*.json text eol=lf
+src/skulk/extensions/capability_store_root.json text eol=lf
+packaging/skulk-audio-cpp-cpu/src/skulk_audio_cpp_cpu/model_specs/*.json text eol=lf

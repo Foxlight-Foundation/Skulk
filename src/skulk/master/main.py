@@ -33,6 +33,7 @@ from skulk.master.placement_utils import (
     carve_first_gpu_node_ids,
     reserve_instance_vram,
     reserve_system_ram_usage,
+    shared_unified_gpu_memory_by_node,
     unified_memory_gpu_node_ids,
     usable_vram_by_node,
 )
@@ -1878,6 +1879,72 @@ class Master:
             raise ValueError("Prepared engine resources contain no ready build")
         return {**self._telemetry_view.node_resources, node_id: resources}
 
+    def _shared_gpu_memory_for_placement(
+        self,
+        node_memory: Mapping[NodeId, MemoryUsage],
+        node_vram: Mapping[NodeId, Memory],
+        current_instances: Mapping[InstanceId, Instance],
+        node_resources: Mapping[NodeId, NodeResources],
+        *,
+        include_reservations: bool = True,
+    ) -> dict[NodeId, Memory]:
+        placements = (
+            self._placement_reservations(current_instances)
+            if include_reservations
+            else current_instances
+        )
+        return shared_unified_gpu_memory_by_node(
+            self._telemetry_view.node_system,
+            node_memory,
+            node_vram=node_vram,
+            current_instances=placements,
+            node_resources=node_resources,
+            package_needs=self.state.engine_package_needs,
+        )
+
+    def _place_refused_instance_replacement(
+        self,
+        candidate_command: PlaceInstance,
+        refused: Instance,
+        after_delete: Mapping[InstanceId, Instance],
+        lineage_failed: frozenset[NodeId],
+    ) -> dict[InstanceId, Instance]:
+        repair_memory, repair_vram = self._reserved_placement_inputs(
+            self._telemetry_view.node_memory,
+            self._placement_reservations(after_delete),
+        )
+        return place_instance(
+            candidate_command,
+            self.state.topology,
+            after_delete,
+            repair_memory,
+            self.state.node_network,
+            download_status=self._effective_downloads(),
+            excluded_nodes=set(candidate_command.excluded_nodes) | lineage_failed,
+            stamped_exclusions=set(refused.excluded_nodes),
+            node_install_ids=self._node_install_ids(),
+            node_resources=self._telemetry_view.node_resources,
+            node_vram=repair_vram,
+            unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
+                self._telemetry_view.node_system,
+                self._telemetry_view.node_resources,
+                node_memory=repair_memory,
+            ),
+            approved_remote_code_identities=self._model_trust_approvals,
+            model_engine_orders=self._model_engine_orders,
+            served_context_default=self._served_context_default(),
+            native_music_commitments=self._native_music_placement_commitments(
+                candidate_command, after_delete
+            ),
+            package_needs=self.state.engine_package_needs,
+            shared_gpu_memory=self._shared_gpu_memory_for_placement(
+                repair_memory,
+                repair_vram,
+                after_delete,
+                self._telemetry_view.node_resources,
+            ),
+        )
+
     def _place_requested_instance(
         self, command: PlaceInstance,
     ) -> dict[InstanceId, Instance]:
@@ -1914,6 +1981,12 @@ class Master:
             served_context_default=self._served_context_default(),
             native_music_commitments=self._native_music_placement_commitments(command, self.state.instances),
             package_needs=self.state.engine_package_needs,
+            shared_gpu_memory=self._shared_gpu_memory_for_placement(
+                credited_memory,
+                credited_vram,
+                self.state.instances,
+                resources,
+            ),
         )
 
     def _create_requested_instance(
@@ -1943,6 +2016,12 @@ class Master:
                 node_resources=resources,
                 native_music_commitments=self._native_music_placement_commitments(command, self.state.instances),
                 package_needs=self.state.engine_package_needs,
+                shared_gpu_memory=self._shared_gpu_memory_for_placement(
+                    credited_memory,
+                    credited_vram,
+                    self.state.instances,
+                    resources,
+                ),
             )
         )
         # The caller built this instance; which machine each node is comes
@@ -2298,8 +2377,13 @@ class Master:
         self, instances: Mapping[InstanceId, Instance]
     ) -> dict[InstanceId, Instance]:
         """Overlay local committed creations on a real or hypothetical placement set."""
-        reservations = dict(self._pending_instance_reservations)
-        for reservation in self._steward_reserved_placements.values():
+        reservations: dict[InstanceId, Instance] = dict(
+            getattr(self, "_pending_instance_reservations", {})
+        )
+        steward_reserved: Mapping[str, Mapping[InstanceId, Instance]] = getattr(
+            self, "_steward_reserved_placements", {}
+        )
+        for reservation in steward_reserved.values():
             reservations.update(reservation)
         reservations.update(instances)
         return reservations
@@ -2527,6 +2611,12 @@ class Master:
             served_context_default=self._served_context_default(),
             native_music_commitments=self._native_music_placement_commitments(command, current_instances),
             package_needs=self.state.engine_package_needs,
+            shared_gpu_memory=self._shared_gpu_memory_for_placement(
+                credited_memory,
+                credited_vram,
+                current_instances,
+                self._telemetry_view.node_resources,
+            ),
         )
 
     async def _execute_approved_steward_action(
@@ -4786,37 +4876,13 @@ class Master:
                                     command.instance_id, frozenset()
                                 )
                                 try:
-                                    repair_memory, repair_vram = (
-                                        self._reserved_placement_inputs(
-                                            self._telemetry_view.node_memory,
-                                            self._placement_reservations(after_delete),
+                                    final_placement = (
+                                        self._place_refused_instance_replacement(
+                                            replace_command,
+                                            refused,
+                                            after_delete,
+                                            lineage_failed,
                                         )
-                                    )
-                                    final_placement = place_instance(
-                                        replace_command,
-                                        self.state.topology,
-                                        after_delete,
-                                        repair_memory,
-                                        self.state.node_network,
-                                        download_status=self._effective_downloads(),
-                                        excluded_nodes=set(
-                                            replace_command.excluded_nodes
-                                        )
-                                        | lineage_failed,
-                                        stamped_exclusions=set(refused.excluded_nodes),
-                                        node_install_ids=self._node_install_ids(),
-                                        node_resources=self._telemetry_view.node_resources,
-                                        node_vram=repair_vram,
-                                        unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
-                                            self._telemetry_view.node_system,
-                                            self._telemetry_view.node_resources,
-                                            node_memory=repair_memory,
-                                        ),
-                                        approved_remote_code_identities=self._model_trust_approvals,
-                                        model_engine_orders=self._model_engine_orders,
-                                        served_context_default=self._served_context_default(),
-                                        native_music_commitments=self._native_music_placement_commitments(replace_command, after_delete),
-                                        package_needs=self.state.engine_package_needs,
                                     )
                                     logger.warning(
                                         "Re-placing "
@@ -4853,39 +4919,13 @@ class Master:
                                         refused, command.node_id
                                     )
                                     try:
-                                        repair_memory, repair_vram = (
-                                            self._reserved_placement_inputs(
-                                                self._telemetry_view.node_memory,
-                                                self._placement_reservations(
-                                                    after_delete
-                                                ),
+                                        final_placement = (
+                                            self._place_refused_instance_replacement(
+                                                fallback,
+                                                refused,
+                                                after_delete,
+                                                lineage_failed,
                                             )
-                                        )
-                                        final_placement = place_instance(
-                                            fallback,
-                                            self.state.topology,
-                                            after_delete,
-                                            repair_memory,
-                                            self.state.node_network,
-                                            download_status=self._effective_downloads(),
-                                            excluded_nodes=set(fallback.excluded_nodes)
-                                            | lineage_failed,
-                                            stamped_exclusions=set(
-                                                refused.excluded_nodes
-                                            ),
-                                            node_install_ids=self._node_install_ids(),
-                                            node_resources=self._telemetry_view.node_resources,
-                                            node_vram=repair_vram,
-                                            unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
-                                                self._telemetry_view.node_system,
-                                                self._telemetry_view.node_resources,
-                                                node_memory=repair_memory,
-                                            ),
-                                            approved_remote_code_identities=self._model_trust_approvals,
-                                            model_engine_orders=self._model_engine_orders,
-                                            served_context_default=self._served_context_default(),
-                                            native_music_commitments=self._native_music_placement_commitments(fallback, after_delete),
-                                            package_needs=self.state.engine_package_needs,
                                         )
                                         for new_id in final_placement:
                                             if new_id not in after_delete:
@@ -5391,6 +5431,12 @@ class Master:
                             replace_command, after_delete
                         ),
                         package_needs=self.state.engine_package_needs,
+                        shared_gpu_memory=self._shared_gpu_memory_for_placement(
+                            repair_memory,
+                            repair_vram,
+                            after_delete,
+                            offered,
+                        ),
                     )
                 except (PlacementError, PlacementInfoPendingError) as err:
                     outcome = str(err)
@@ -5518,6 +5564,12 @@ class Master:
                     served_context_default=self._served_context_default(),
                     native_music_commitments=self._native_music_placement_commitments(replace_command, after_delete),
                     package_needs=self.state.engine_package_needs,
+                    shared_gpu_memory=self._shared_gpu_memory_for_placement(
+                        repair_memory,
+                        repair_vram,
+                        after_delete,
+                        self._telemetry_view.node_resources,
+                    ),
                 )
                 self._download_failure_lineage[
                     InstanceId(str(replace_command.command_id))
@@ -5750,6 +5802,13 @@ class Master:
             served_context_default=self._served_context_default(),
             native_music_commitments=self._native_music_placement_commitments(command, current_instances),
             package_needs=self.state.engine_package_needs,
+            shared_gpu_memory=self._shared_gpu_memory_for_placement(
+                placement_memory,
+                placement_vram,
+                current_instances,
+                self._telemetry_view.node_resources,
+                include_reservations=node_vram is None,
+            ),
         )
 
     def _steward_replacement_memory_inputs(

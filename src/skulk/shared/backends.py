@@ -413,16 +413,30 @@ L40S_AUDIO_CPP_CUDA_BUILD: Final = (
     "audio.cpp@sha256:05f719a638a5152944c00fc724db802ffcc9c99d90a9e772e850a6c92f82ba80"
 )
 """Exact amd64 SM 8.9 package build; model support remains signed registry truth."""
+WINDOWS_AUDIO_CPP_CUDA_BUILD: Final = (
+    "audio.cpp@sha256:c037493fb630a4933e7527a94c8958acfe7b3249de4585dca7c37268589dd0d3"
+)
+"""Exact Windows x86_64 SM 7.5/8.0/8.6/8.9 package build."""
+WINDOWS_AUDIO_CPP_CUDA_TARGETS: Final[frozenset[str]] = frozenset(
+    {
+        "nvidia:sm-7.5",
+        "nvidia:sm-8.0",
+        "nvidia:sm-8.6",
+        "nvidia:sm-8.9",
+    }
+)
+"""Actual CUDA targets compiled into the managed Windows audio.cpp wheel."""
 AUDIO_CPP_CUDA_TARGETS_BY_ARCHITECTURE: Final[dict[str, str]] = {
     "x86_64": "nvidia:sm-8.9",
     "amd64": "nvidia:sm-8.9",
     "aarch64": "nvidia:sm-12.1",
     "arm64": "nvidia:sm-12.1",
 }
-"""Actual CUDA targets compiled into the managed audio packages."""
-AUDIO_CPP_CUDA_TARGETS_BY_BUILD: Final[dict[str, str]] = {
+"""Actual CUDA targets compiled into the managed Linux audio packages."""
+AUDIO_CPP_CUDA_TARGETS_BY_BUILD: Final[dict[str, str | frozenset[str]]] = {
     GB10_AUDIO_CPP_CUDA_BUILD: "nvidia:sm-12.1",
     L40S_AUDIO_CPP_CUDA_BUILD: "nvidia:sm-8.9",
+    WINDOWS_AUDIO_CPP_CUDA_BUILD: WINDOWS_AUDIO_CPP_CUDA_TARGETS,
 }
 """Exact native builds whose compiled target cannot be widened by broad claims."""
 AUDIO_CPP_CUDA_BUILDS_BY_ARCHITECTURE: Final[dict[str, str]] = {
@@ -431,11 +445,11 @@ AUDIO_CPP_CUDA_BUILDS_BY_ARCHITECTURE: Final[dict[str, str]] = {
     "aarch64": GB10_AUDIO_CPP_CUDA_BUILD,
     "arm64": GB10_AUDIO_CPP_CUDA_BUILD,
 }
-"""Managed executable selected by each architecture's immutable CUDA wheel."""
+"""Managed executable selected by each Linux architecture's immutable CUDA wheel."""
 
 
 def audio_cpp_cuda_hardware_matches(
-    required_class: str, hardware_classes: AbstractSet[str]
+    required_class: str | AbstractSet[str], hardware_classes: AbstractSet[str]
 ) -> bool:
     """Check one observed NVIDIA device against a managed wheel's compute class.
 
@@ -443,14 +457,24 @@ def audio_cpp_cuda_hardware_matches(
     including other vendors, or unknown SM classes cannot bind its execution and
     memory pool to a device. Linux telemetry may prefer an AMD pool on a mixed
     host, so the presence of one matching NVIDIA device is insufficient.
-    ``required_class`` names the wheel's compiled target; ``hardware_classes``
+    ``required_class`` names the wheel's compiled target(s); ``hardware_classes``
     contains live inventory evidence. Return whether that evidence is sufficient.
     """
-    return not (hardware_classes & {"amd", "apple", "nvidia:multiple-devices"}) and {
+    allowed = (
+        {required_class}
+        if isinstance(required_class, str)
+        else set(required_class)
+    )
+    observed = {
         hardware_class
         for hardware_class in hardware_classes
         if hardware_class.startswith("nvidia:sm-")
-    } == {required_class}
+    }
+    return (
+        not (hardware_classes & {"amd", "apple", "nvidia:multiple-devices"})
+        and len(observed) == 1
+        and observed <= allowed
+    )
 
 
 # ComfyUI compute backends Skulk advertises: NVIDIA CUDA and AMD ROCm.
