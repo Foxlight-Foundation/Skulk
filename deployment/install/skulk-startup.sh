@@ -222,7 +222,16 @@ run_prep() {
     # source once if it is missing or CPU-only. Non-fatal and single-shot: the
     # node still serves (just without the in-process GGUF engine) if the
     # rebuild fails, and the common case (wheel present) skips the rebuild.
-    if [ -n "$SYNC_FLAGS" ]; then
+    #
+    # macOS is left out. The rebuild compiles with CUDA or Vulkan, and a Mac
+    # has neither, so there it failed on every start; a stalled download
+    # inside it once held a node's startup for 17 minutes. A Mac reaches this
+    # point only because it keeps other extras (plugins, SKULK_PRESERVE_VENV_EXTRAS),
+    # and it does not use this binding's GPU lanes: MLX serves chat there and
+    # GGUF embeddings use the managed llama-server Metal build.
+    if [ -n "$SYNC_FLAGS" ] && [ "$(uname -s)" = "Darwin" ]; then
+        log "macOS: skipping the GPU llama.cpp wheel check (its CUDA/Vulkan rebuild does not apply here)"
+    elif [ -n "$SYNC_FLAGS" ]; then
         WHEEL_PROBE='import sys; import llama_cpp; sys.exit(0 if llama_cpp.llama_supports_gpu_offload() else 3)'
         if uv run --no-sync python -c "$WHEEL_PROBE" >/dev/null 2>&1; then
             log "GPU llama.cpp wheel: present with GPU offload"

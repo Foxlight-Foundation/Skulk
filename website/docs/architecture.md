@@ -6,6 +6,12 @@ sidebar_position: 5
 
 <!-- Copyright 2025 Foxlight Foundation -->
 
+:::note
+
+This page is being split into one page per part of the system, starting from the [system map](architecture/overview.md). Where a part's page has been written, that page is the current description and takes precedence over this one.
+
+:::
+
 This is the long-form mental model for how Skulk is put together end to end. Read it once if you're picking the codebase up cold; come back to specific sections when you need to debug or extend a particular subsystem. For dense per-symbol lookups, see [Architecture Reference](architecture-reference).
 
 ## What Skulk is
@@ -182,62 +188,17 @@ before resuming workloads.
 
 ## The shape of a cluster
 
-```mermaid
-flowchart LR
-  subgraph C["Cluster"]
-    direction LR
-    N1["Node A<br/>(master)"]
-    N2["Node B<br/>(worker)"]
-    N3["Node C<br/>(worker)"]
-    N1 <-->|libp2p<br/>gossipsub| N2
-    N2 <-->|libp2p<br/>gossipsub| N3
-    N1 <-->|libp2p<br/>gossipsub| N3
-  end
-
-  Client["HTTP client<br/><sub>OpenAI SDK,<br/>browser, curl</sub>"]
-  Client -->|"any node's<br/>:52415"| N2
-```
-
-Clusters form via libp2p mDNS or via explicit `--bootstrap-peers` multiaddrs. New nodes broadcast their identity, observe the current master, and snapshot-bootstrap from the master's published `State` snapshot before applying the retained event tail. Replay requests are coalesced and served asynchronously in paced 32-event bursts (a 250 ms interval between bursts), preserving live command/event scheduling and bounding the burst presented to slower followers. Once bootstrapped, nodes become first-class members. Discovery initially tries every advertised address so a direct Thunderbolt path can be established, but a link-local address that failed while the peer connected elsewhere is retried only once per minute instead of every five seconds. Connection health uses a five-second ping budget and requires three consecutive failures on the same socket before closing it. API reachability discovery continues probing advertised addresses independently so a working direct path can still become a placement and ring-transport candidate.
-
-Any node's API can serve any request: the API forwards work to the placed runners through the master/worker plumbing. Operators usually pick one node as the public entry point (commonly the most stable / best-connected one) but the cluster doesn't require a specific entry point.
+How nodes find each other, elect a master, join, stay alive and leave is described on
+[Cluster membership and election](architecture/cluster.md). How messages move between
+them (the typed topics, libp2p, peer discovery and the Zenoh data plane) is on
+[Networking and routing](architecture/networking.md).
 
 ### Deployment & versioning
 
-**All nodes in a cluster must run the same Skulk version and source build. Mixed-build clusters are unsupported for workloads: this is a degraded deployment window, not an interoperability mode.** Skulk's correctness-bearing wire types remain strict (`extra="forbid"`), so an older node can reject events, commands, or snapshots that carry a newer node's fields; serving or mutating cluster state while builds differ can produce state divergence, dropped placements, and election churn. Complete deployment across the fleet before starting new inference work. There is no cross-version snapshot-hydration concession: a node never reloads its own State across restart (node identity is ephemeral and State is rebuilt from the event log / state-sync, not persisted-and-rehydrated), so a snapshot carrying a previous version's removed fields is rejected by `extra="forbid"`. (An earlier before-validator that stripped removed keys was removed: it forced the whole model into strict Python-mode validation, where ISO datetime strings such as `lastSeen` were rejected, silently breaking state-sync.) Cross-version *interoperation* remains deliberately out of scope.
-
-Operational diagnostics are the narrow exception required to observe and finish a staggered deployment safely. Peer diagnostic responses ignore unknown additive fields recursively, additive counters use compatibility defaults, and the collector compares each peer's reported package version and source commit. `GET /v1/diagnostics/cluster` returns aggregate and per-node `versionStatus`; `GET /state` adds a warning-level `version_mismatch` health reason while known live builds disagree. This tolerance does not extend to events, commands, state snapshots, model traffic, or inference compatibility.
-
-The wire itself enforces build compatibility one level deeper. The
-networking layer derives its private-network key from a wire version
-constant (`NETWORK_VERSION`), so two builds whose network protocols differ
-refuse to connect at all (loudly) rather than half-working. Any change to
-wire behavior in the networking crate bumps that constant in the same
-commit (CI enforces the pairing against a wire-compatibility log), because
-the half-working alternative is the worst failure this system knows: a
-node that connects, syncs the event log, participates in election, and yet
-never appears in membership because one protocol silently reaches nobody.
-The service startup script complements this by rebuilding the Rust
-bindings whenever a pulled commit touches the Rust tree, so a fleet cannot
-silently run stale wire code while its source tree reports current.
-
-One more note on the graph the dashboard draws and placement searches: it
-is built from two sources. Workers probe each other's advertised addresses
-and record the paths that verify, and every node also records its live,
-authenticated fabric connections as edges in their own right. The second
-source is what keeps a member behind NAT or a proxy visible and placeable:
-such a node's advertised addresses may all be unreachable from its peers
-while the connection that carries its traffic works perfectly, and before
-the session edge existed it rendered as a floating, edgeless node in
-exactly that healthy state. Addresses that repeatedly fail their probes
-are retried on a slower cadence rather than every sweep, so a remote
-membership does not flood logs probing paths that can never work. An edge
-can also be the first the cluster hears of a peer, minting its graph node
-before the peer has published any node information; if that peer
-disconnects without ever becoming a member, deleting its last edge also
-removes the node, so a crash-looping box cannot litter the graph with
-phantom entries that the membership timeout, which only tracks nodes it
-has heard from, could never reap.
+Every node in a cluster must run the same Skulk version and source build before serving
+workloads; a mixed-build fleet is a degraded deployment window, not a supported mode. The
+full rule and how a mismatch is reported are in
+[Deployment and versioning](architecture/cluster.md#deployment-and-versioning).
 
 ## Lifecycle of a request
 
@@ -2456,6 +2417,9 @@ separately installed `skulk.extensions` plugin (they live outside the locked
 resolution, like the source-built GPU llama.cpp wheel the wrapper already
 preserves); setting `SKULK_PRESERVE_VENV_EXTRAS=1` in the node's environment
 switches that sync to `uv sync --inexact` so such plugins survive restarts.
+On a GPU Linux node the wrapper also checks that the llama.cpp Python binding
+still offloads to the GPU and rebuilds it from source once if it does not. It
+skips that check on macOS, where the CUDA or Vulkan rebuild cannot succeed.
 
 ## The inference engine
 

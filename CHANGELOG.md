@@ -19,6 +19,11 @@ This project records release notes here and mirrors public-facing notes in
   when it made room. Such a node now evicts nothing there; a download that
   needs the space fails before writing instead.
 
+- A Mac run as a service no longer tries to rebuild the llama.cpp Python
+  binding at every start. The rebuild compiles with CUDA or Vulkan, so it
+  failed on a Mac each time, and a stalled download inside it could hold the
+  node's startup for many minutes. Linux nodes keep the check.
+
 - The chat header shows the context window the loaded model serves. It used to
   show the model card's maximum, which for Qwen 4 read "1024K ctx" while the
   loaded instance served 32K.
