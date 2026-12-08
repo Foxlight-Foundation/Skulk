@@ -534,10 +534,12 @@ class Runner(SpeechRunnerShell):
             )
         self._kind = "tts" if audio.kind == AudioCardKind.TextToSpeech else "stt"
         self._streaming = bool(audio.supports_streaming or audio.supports_realtime)
-        if self._kind == "tts" and not audio.sample_rates:
+        if self._kind == "tts" and self._streaming and not audio.sample_rates:
             # The server's streamed audio is bare PCM with no rate attached,
             # and families differ (24 kHz, 44.1 kHz). A guess would play the
-            # speech at the wrong speed without any error.
+            # speech at the wrong speed without any error. A model that only
+            # returns complete responses needs no declaration: each response
+            # is a WAV that states its own rate.
             raise RuntimeError(
                 f"{card.model_id} does not declare its output sample rate "
                 "(audio.sample_rates); the audio.cpp speech engine cannot "

@@ -880,10 +880,11 @@ def test_whole_file_upload_is_converted_at_the_models_rate_only_if_needed(
     assert seen == [(None, 16000)]
 
 
-def test_synthesis_card_without_a_sample_rate_is_refused_at_load(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("streams", [True, False])
+def test_only_a_streaming_synthesis_card_must_declare_its_sample_rate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, streams: bool
 ) -> None:
-    """Streamed audio carries no rate, so a guess would change playback speed."""
+    """Streamed audio carries no rate; a complete response is a WAV that does."""
     import skulk.download.download_utils as download_utils
     import skulk.provisioning.audio_cpp_speech as provisioning
     from skulk.shared.models.model_cards import AudioCardKind
@@ -931,15 +932,46 @@ def test_synthesis_card_without_a_sample_rate_is_refused_at_load(
                 audio=SimpleNamespace(
                     kind=AudioCardKind.TextToSpeech,
                     sample_rates=[],
-                    supports_streaming=True,
+                    supports_streaming=streams,
                     supports_realtime=False,
                 ),
             ),
         ),
     )
 
-    with pytest.raises(RuntimeError, match="does not declare its output sample rate"):
-        runner._load_model(LoadModel(instance_id=_INSTANCE))
+    if streams:
+        with pytest.raises(
+            RuntimeError, match="does not declare its output sample rate"
+        ):
+            runner._load_model(LoadModel(instance_id=_INSTANCE))
+        return
+
+    started: list[dict[str, object]] = []
+
+    class _Server:
+        base_url = "http://127.0.0.1:1"
+        port = 1
+
+        def __init__(self, **settings: object) -> None:
+            started.append(settings)
+
+        def start(self) -> None:
+            return None
+
+    def option_names(_specs: Path, _family: str) -> frozenset[str]:
+        return frozenset()
+
+    def client(_base_url: str, _port: int) -> object:
+        return SimpleNamespace()
+
+    monkeypatch.setattr(speech_runner, "AudioCppSpeechServer", _Server)
+    monkeypatch.setattr(speech_runner, "request_option_names", option_names)
+    monkeypatch.setattr(speech_runner, "AudioCppSpeechClient", client)
+
+    runner._load_model(LoadModel(instance_id=_INSTANCE))
+
+    assert [(s["kind"], s["streaming"]) for s in started] == [("tts", False)]
+    assert isinstance(runner.current_status, RunnerReady)
 
 
 def test_inference_without_a_running_server_ends_the_runner(tmp_path: Path) -> None:

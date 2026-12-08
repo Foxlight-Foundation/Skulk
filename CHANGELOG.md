@@ -14,9 +14,11 @@ This project records release notes here and mirrors public-facing notes in
   engine is a separate package from the audio.cpp music engine and leaves it
   untouched. A node downloads the engine (8 to 30 MB) with the first speech
   model placed on it: for the CPU on x86_64 and ARM64, for AMD and Intel GPUs
-  through Vulkan on x86_64, and for NVIDIA GB10 through CUDA on ARM64. An
-  x86_64 NVIDIA node serves speech on its CPU for now; its CUDA package is
-  built and not yet offered. An operator can also point
+  through Vulkan on x86_64, and for NVIDIA GPUs through CUDA: GB10 on ARM64,
+  and on x86_64 the RTX 20, 30, 40 and 50 series and their workstation and
+  data-center relatives (compute capability 7.5, 8.0, 8.6, 8.9 or 12.0). An
+  NVIDIA GPU of another generation serves speech on the CPU. An operator can
+  also point
   `SKULK_AUDIO_CPP_SPEECH_BIN` (or the `_VULKAN_BIN` / `_CUDA_BIN` form) at a
   server built from audio.cpp v0.9.7. Translation is not available on this
   engine.

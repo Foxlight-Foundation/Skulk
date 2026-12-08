@@ -1087,9 +1087,10 @@ A model card's `placement.compatible_backends` selects which engine serves it
   `AUDIO_CPP_SPEECH_WHEELS` lists published wheels by variant and platform
   with each wheel's executable digest; a wheel is listed only after its exact
   bytes ran the models on its hardware. Listed: Linux CPU (x86_64, aarch64),
-  Vulkan (x86_64) and CUDA aarch64 (GB10, `nvidia:sm-12.1`); the x86_64 CUDA
-  wheel is built and unlisted until it has run on such a machine, so an
-  x86_64 NVIDIA node serves speech on the CPU lane or an operator's server.
+  Vulkan (x86_64), CUDA aarch64 (GB10, `nvidia:sm-12.1`) and CUDA x86_64
+  (compiled for compute capabilities 7.5, 8.0, 8.6, 8.9 and 12.0; an NVIDIA
+  GPU of another generation serves speech on the CPU lane or an operator's
+  server).
   A wheel is offered only to a host whose platform tags include the wheel's
   (glibc 2.35 or newer; never musl), the check pip would make. The CUDA
   server finds NVIDIA's runtime libraries in Skulk's Python environment or,
