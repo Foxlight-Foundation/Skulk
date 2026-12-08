@@ -102,8 +102,8 @@ def test_gpu_pool_reserves_against_total_less_os_headroom() -> None:
     assert usable > int(TOTAL * GPU_WORKING_SET_FRACTION) - footprint
 
 
-def test_system_ram_reservation_leaves_the_headroom_to_the_gpu_pool() -> None:
-    """On a GB10 the host reservation caps at the whole pool, not the Apple 75%."""
+def test_system_ram_reservation_keeps_the_headroom_for_admission() -> None:
+    """On a GB10 admission keeps the headroom; the pool input leaves it out."""
     node = NodeId()
     instance, shard = _placed(node)
     memory = {node: create_node_memory(Memory.from_gb(110).in_bytes, ram_total=TOTAL)}
@@ -133,7 +133,17 @@ def test_system_ram_reservation_leaves_the_headroom_to_the_gpu_pool() -> None:
         unified_memory_gpu_nodes=frozenset({node}),
     )[node].ram_available.in_bytes
 
-    assert reserved == TOTAL - footprint
+    pool_input = reserve_system_ram_usage(
+        memory,
+        instances,
+        {node: Memory.from_gb(100)},
+        unified_memory_gpu_nodes=frozenset({node}),
+        gb10_nodes=gb10,
+        gb10_pool_input=True,
+    )[node].ram_available.in_bytes
+
+    assert reserved == TOTAL - UMA_GPU_OS_HEADROOM.in_bytes - footprint
+    assert pool_input == TOTAL - footprint
     assert apple_fraction == int(TOTAL * GPU_WORKING_SET_FRACTION) - footprint
 
 
@@ -167,6 +177,7 @@ def test_master_inputs_charge_the_os_headroom_once() -> None:
         usable_vram_by_node(systems, resources, node_memory=memory),
         unified_memory_gpu_nodes=frozenset({node}),
         gb10_nodes=gb10_node_ids(systems, memory),
+        gb10_pool_input=True,
         package_needs=needs,
     )
     pool = usable_vram_by_node(
@@ -181,3 +192,30 @@ def test_master_inputs_charge_the_os_headroom_once() -> None:
     assert pool == min(
         Memory.from_gb(56).in_bytes - headroom, TOTAL - headroom - committed
     )
+
+
+def test_cpu_admission_keeps_the_ceiling_when_gpu_work_is_committed() -> None:
+    """A CPU lane cannot push a GB10's commitments past total less 16 GB.
+
+    128 GB total, 70 GB free, 100 GB committed to GPU work: the admission
+    budget is 12 GB (112 less 100), so a 20 GB CPU workload is refused.
+    """
+    node = NodeId()
+    instance, _shard = _placed(node, storage_gb=8)
+    instances = {instance.instance_id: instance}
+    systems = {node: _gb10()}
+    memory = {node: create_node_memory(Memory.from_gb(70).in_bytes, ram_total=TOTAL)}
+    committed = Memory.from_gb(100).in_bytes
+    needs = {runner: committed for runner in instance.shard_assignments.runner_to_shard}
+
+    budget = reserve_system_ram_usage(
+        memory,
+        instances,
+        {node: Memory.from_gb(100)},
+        unified_memory_gpu_nodes=frozenset({node}),
+        gb10_nodes=gb10_node_ids(systems, memory),
+        package_needs=needs,
+    )[node].ram_available.in_bytes
+
+    assert budget == TOTAL - UMA_GPU_OS_HEADROOM.in_bytes - committed
+    assert budget < Memory.from_gb(20).in_bytes

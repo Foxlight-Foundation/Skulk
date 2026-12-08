@@ -605,6 +605,7 @@ def reserve_instance_system_ram(
     node_resources: Mapping[NodeId, NodeResources] | None = None,
     package_needs: Mapping[RunnerId, int] | None = None,
     gb10_nodes: AbstractSet[NodeId] = frozenset(),
+    gb10_pool_input: bool = False,
 ) -> dict[NodeId, Memory]:
     """Live system RAM per node, net of placements telemetry may not show yet.
 
@@ -651,10 +652,12 @@ def reserve_instance_system_ram(
         package_needs: What an engine package said a placed load takes, by
             runner; a larger figure replaces that shard's estimate.
         gb10_nodes: GB10 nodes (see ``gb10_node_ids``), whose committed
-            host ceiling is the whole pool rather than the Apple working-set
-            fraction. Their GPU pool, derived from this figure, keeps
-            ``UMA_GPU_OS_HEADROOM`` once and caps committed placements at
-            ``gb10_working_set_ceiling``.
+            ceiling is ``gb10_working_set_ceiling`` rather than the Apple
+            working-set fraction.
+        gb10_pool_input: Build the figure a GB10's GPU pool is derived from:
+            capped at the whole pool, since ``gb10_unified_memory_pool``
+            charges ``UMA_GPU_OS_HEADROOM`` itself. Admission (CPU lanes
+            included) uses the default figure, which keeps the headroom.
 
     Returns:
         Usable live system RAM keyed by node, for every node in ``node_memory``.
@@ -732,15 +735,19 @@ def reserve_instance_system_ram(
         if charged <= 0:
             usable[node_id] = usage.ram_available
             continue
-        # A GB10's GPU pool is derived from this figure and charges the OS
-        # headroom itself (``gb10_unified_memory_pool``), so the host
-        # reservation caps at the whole pool; capping it at total less the
-        # headroom as well would charge that headroom twice.
-        ceiling = (
-            usage.ram_total
-            if node_id in gb10_nodes
-            else gpu_working_set_ceiling(usage.ram_total)
-        ).in_bytes
+        # A GB10's admission budget (CPU lanes read it directly) keeps the
+        # OS headroom: total less it, less what is committed. Its GPU pool is
+        # derived from a separate ``gb10_pool_input`` figure capped at the
+        # whole pool, because ``gb10_unified_memory_pool`` charges the
+        # headroom itself and would otherwise charge it twice.
+        if node_id in gb10_nodes:
+            ceiling = (
+                usage.ram_total
+                if gb10_pool_input
+                else gb10_working_set_ceiling(usage.ram_total)
+            ).in_bytes
+        else:
+            ceiling = gpu_working_set_ceiling(usage.ram_total).in_bytes
         observed = usage.ram_available.in_bytes - pending.get(node_id, 0)
         usable[node_id] = Memory.from_bytes(max(0, min(observed, ceiling - charged)))
     return usable
@@ -757,6 +764,7 @@ def reserve_system_ram_usage(
     node_resources: Mapping[NodeId, NodeResources] | None = None,
     package_needs: Mapping[RunnerId, int] | None = None,
     gb10_nodes: AbstractSet[NodeId] = frozenset(),
+    gb10_pool_input: bool = False,
 ) -> dict[NodeId, MemoryUsage]:
     """``node_memory`` with each ``ram_available`` net of committed placements.
 
@@ -774,6 +782,7 @@ def reserve_system_ram_usage(
         node_resources=node_resources,
         package_needs=package_needs,
         gb10_nodes=gb10_nodes,
+        gb10_pool_input=gb10_pool_input,
     )
     return {
         node_id: (

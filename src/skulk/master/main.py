@@ -2557,25 +2557,36 @@ class Master:
             resources,
             node_memory=node_memory,
         )
-        memory = reserve_system_ram_usage(
-            node_memory,
-            placements,
-            vram_membership,
-            unified_memory_gpu_nodes=unified_nodes,
-            carve_first_nodes=carve_first_gpu_node_ids(
-                self._telemetry_view.node_system,
-                resources,
-                node_memory=node_memory,
-            ),
-            unreflected=self._unreflected_placements(placements),
-            gb10_nodes=gb10_node_ids(self._telemetry_view.node_system, node_memory),
-            node_resources=resources,
-            package_needs=self.state.engine_package_needs,
+        gb10_nodes = gb10_node_ids(self._telemetry_view.node_system, node_memory)
+        carve_first_nodes = carve_first_gpu_node_ids(
+            self._telemetry_view.node_system,
+            resources,
+            node_memory=node_memory,
         )
+        unreflected = self._unreflected_placements(placements)
+
+        def reserved(*, gb10_pool_input: bool) -> dict[NodeId, MemoryUsage]:
+            return reserve_system_ram_usage(
+                node_memory,
+                placements,
+                vram_membership,
+                unified_memory_gpu_nodes=unified_nodes,
+                carve_first_nodes=carve_first_nodes,
+                unreflected=unreflected,
+                gb10_nodes=gb10_nodes,
+                gb10_pool_input=gb10_pool_input,
+                node_resources=resources,
+                package_needs=self.state.engine_package_needs,
+            )
+
+        memory = reserved(gb10_pool_input=False)
+        # A GB10's pool charges the OS headroom itself, so it is derived from
+        # the figure that leaves the headroom out (see gb10_pool_input).
+        pool_memory = reserved(gb10_pool_input=True) if gb10_nodes else memory
         vram = usable_vram_by_node(
             self._telemetry_view.node_system,
             resources,
-            node_memory=memory,
+            node_memory=pool_memory,
             current_instances=placements,
             package_needs=self.state.engine_package_needs,
         )
@@ -5939,30 +5950,41 @@ class Master:
         }
         # The other placements' system RAM is spoken for in this snapshot
         # too; reserve it before the GPU pool is derived from the memory.
-        memory = reserve_system_ram_usage(
-            memory,
-            remaining,
-            usable_vram_by_node(
-                self._telemetry_view.node_system,
-                self._telemetry_view.node_resources,
-                node_memory=memory,
-            ),
-            unified_memory_gpu_nodes=unified_nodes,
-            carve_first_nodes=carve_first_gpu_node_ids(
-                self._telemetry_view.node_system,
-                self._telemetry_view.node_resources,
-                node_memory=memory,
-            ),
-            unreflected=self._unreflected_placements(remaining),
-            gb10_nodes=gb10_node_ids(self._telemetry_view.node_system, memory),
-            node_resources=self._telemetry_view.node_resources,
-            package_needs=self.state.engine_package_needs,
+        observed = memory
+        gb10_nodes = gb10_node_ids(self._telemetry_view.node_system, observed)
+        membership = usable_vram_by_node(
+            self._telemetry_view.node_system,
+            self._telemetry_view.node_resources,
+            node_memory=observed,
         )
+        carve_first_nodes = carve_first_gpu_node_ids(
+            self._telemetry_view.node_system,
+            self._telemetry_view.node_resources,
+            node_memory=observed,
+        )
+        unreflected = self._unreflected_placements(remaining)
+
+        def reserved(*, gb10_pool_input: bool) -> dict[NodeId, MemoryUsage]:
+            return reserve_system_ram_usage(
+                observed,
+                remaining,
+                membership,
+                unified_memory_gpu_nodes=unified_nodes,
+                carve_first_nodes=carve_first_nodes,
+                unreflected=unreflected,
+                gb10_nodes=gb10_nodes,
+                gb10_pool_input=gb10_pool_input,
+                node_resources=self._telemetry_view.node_resources,
+                package_needs=self.state.engine_package_needs,
+            )
+
+        memory = reserved(gb10_pool_input=False)
+        pool_memory = reserved(gb10_pool_input=True) if gb10_nodes else memory
         vram = dict(
             usable_vram_by_node(
                 self._telemetry_view.node_system,
                 self._telemetry_view.node_resources,
-                node_memory=memory,
+                node_memory=pool_memory,
             )
         )
         for node_id, reclaimed_bytes in credit.items():
