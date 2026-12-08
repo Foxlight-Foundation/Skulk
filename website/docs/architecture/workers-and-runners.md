@@ -112,9 +112,10 @@ It owns one task per model being fetched, gives each attempt a fresh
 
 A completed download is announced only after installation (hashing and the
 installed card record) has finished, never when the bytes arrive. A failed
-download stays failed: the planner does not retry it on its own, and only an
-explicit retry (`RetryDownload`, sent by `POST /download/start`) clears the
-failure and starts a new attempt. Whether the bytes come from the model store or
+download stays failed for the placement that met it: the planner does not
+retry it on its own. A retry (`RetryDownload`) clears the failure and starts a
+new attempt; a worker sends one with the first download request of each new
+placement, and `POST /download/start` sends one. Whether the bytes come from the model store or
 straight from Hugging Face is decided by the downloader the coordinator was built
 with; see [Model store](./model-store.md) for staging, store reachability,
 eviction and reconciliation.

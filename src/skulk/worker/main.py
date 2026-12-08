@@ -131,6 +131,7 @@ from skulk.shared.types.commands import (
     ForwarderCommand,
     ForwarderDownloadCommand,
     RefuseInstancePlacement,
+    RetryDownload,
     StartDownload,
     TaskCancelled,
 )
@@ -364,6 +365,34 @@ trips because the process is alive. Generous enough to cover slow Python imports
 and weight mmaps, far under an indefinite hang."""
 
 _INSTANCE_FAILURE_MESSAGE_LIMIT = 2048
+
+
+def download_start_command(
+    node_id: NodeId, shard: ShardMetadata, *, first_for_instance: bool
+) -> StartDownload:
+    """Build the download request a worker sends its own node for a placement.
+
+    A node remembers a failed download and replays it for ordinary starts, so
+    the planner's repeats cannot turn one failure into a download loop. That
+    memory outlived its cause: a model whose download failed once (disk full,
+    no token, network down) failed again at once on every later launch until
+    the node restarted. So the first request a placement makes is a retry: it
+    consumes a failure remembered for the same artifact and downloads again.
+    Every later request for the same placement is an ordinary start, because
+    the planner can ask again before a fresh failure has reached cluster state.
+
+    Args:
+        node_id: This node.
+        shard: The shard the placement needs on disk.
+        first_for_instance: Whether this placement has not asked before.
+
+    Returns:
+        ``RetryDownload`` for a placement's first request, else
+        ``StartDownload``. Both leave an active or completed download as it is.
+    """
+    if first_for_instance:
+        return RetryDownload(target_node_id=node_id, shard_metadata=shard)
+    return StartDownload(target_node_id=node_id, shard_metadata=shard)
 
 
 def already_present_download_events(
@@ -1695,6 +1724,9 @@ class Worker:
         self.image_cache: dict[str, str] = {}
 
         self._download_backoff: KeyedBackoff[ModelId] = KeyedBackoff(base=0.5, cap=10.0)
+        # Placements that have already asked this node for their download; see
+        # download_start_command. Entries leave with their placement.
+        self._download_requested_instances: set[InstanceId] = set()
         # Crash circuit breaker: stop relaunching an instance whose runner keeps
         # failing (e.g. OOM on load). Each abnormal Metal termination can leak
         # wired GPU memory reclaimable only by reboot, so an unbounded relaunch
@@ -4515,6 +4547,27 @@ class Worker:
                     # staged here, so this is safe to broadcast to every node.
                     await self._evict_staged_model(event.model_id)
 
+    def _download_request_for(self, task: DownloadModel) -> StartDownload:
+        """Return the request to send this node's coordinator for ``task``.
+
+        The first request of each placement is a retry, every later one an
+        ordinary start; see :func:`download_start_command`. Placements that
+        have left both cluster state and this worker's runners are forgotten,
+        so the record stays as small as what the node is placing.
+        """
+        self._download_requested_instances.intersection_update(
+            set(self.state.instances)
+            | {
+                supervisor.bound_instance.instance.instance_id
+                for supervisor in self.runners.values()
+            }
+        )
+        first_request = task.instance_id not in self._download_requested_instances
+        self._download_requested_instances.add(task.instance_id)
+        return download_start_command(
+            self.node_id, task.shard_metadata, first_for_instance=first_request
+        )
+
     async def plan_step(self):
         while True:
             await anyio.sleep(0.1)
@@ -4724,10 +4777,7 @@ class Worker:
                         await self.download_command_sender.send(
                             ForwarderDownloadCommand(
                                 origin=self._system_id,
-                                command=StartDownload(
-                                    target_node_id=self.node_id,
-                                    shard_metadata=shard,
-                                ),
+                                command=self._download_request_for(task),
                             )
                         )
                         await self.event_sender.send(

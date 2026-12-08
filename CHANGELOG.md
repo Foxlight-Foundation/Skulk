@@ -7,6 +7,13 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- Launching a model again after its download failed now tries the download
+  again. Before, a node kept the failure in memory and replayed it at once on
+  every later launch of that model, so the launch kept failing with "A node
+  could not stage the model" after the cause was gone (a full disk that had
+  been freed, a missing Hugging Face token that had been added, a network
+  outage that had ended), until the node was restarted. Each new launch now
+  makes one fresh attempt.
 - A Linux PC with an AMD processor's integrated graphics and an NVIDIA card
   can run GPU models without any setting. Before, the node reported the
   integrated chip (about half a gigabyte) as its GPU, so every GPU model was

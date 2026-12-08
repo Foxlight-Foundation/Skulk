@@ -456,10 +456,13 @@ class StartDownload(BaseCommand):
 
 @final
 class RetryDownload(StartDownload):
-    """Operator-requested start that may consume a terminal same-artifact failure.
+    """A start that may consume a terminal same-artifact failure.
 
-    Active and completed downloads remain idempotent. Keeping explicit retry as
-    a distinct command preserves ordinary planner starts and their wire shape.
+    Sent for an operator's explicit download and for the first download
+    request of each new placement, so a launch tries again after an earlier
+    failure. Active and completed downloads remain idempotent. Keeping retry
+    as a distinct command preserves the planner's repeated ordinary starts,
+    which replay a remembered failure, and their wire shape.
     """
 
 

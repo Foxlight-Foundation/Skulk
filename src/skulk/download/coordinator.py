@@ -743,7 +743,7 @@ class DownloadCoordinator:
     async def _start_download(
         self, shard: ShardMetadata, *, retry_failed: bool = False
     ) -> None:
-        """Admit one shard attempt, consuming failures only on explicit retry."""
+        """Admit one shard attempt, consuming a remembered failure only on retry."""
         model_id = shard.model_card.model_id
         status = self.download_status.get(model_id)
         artifact_changed = (
@@ -805,8 +805,10 @@ class DownloadCoordinator:
             return
 
         if retrying_failed:
-            # Only an explicit operator start consumes this terminal outcome.
-            # Periodic planner commands must not create a repeated-failure loop.
+            # Only a retry consumes this terminal outcome: an operator's
+            # explicit start, or the first request of a new placement (see
+            # worker.main.download_start_command). The planner's repeated
+            # ordinary starts must not create a repeated-failure loop.
             self._reset_progress_throttle(model_id)
             del self.download_status[model_id]
             status = None
