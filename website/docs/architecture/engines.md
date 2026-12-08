@@ -170,7 +170,9 @@ Under the `mlx` tag sit several runners: the text and vision runner
 (`worker/runner/image_models/`, mflux, which can split across nodes), and the
 embedding runner (`worker/runner/embeddings/`, which uses Transformers and
 torch because BERT-style encoders do not load in mlx-lm). The speech runner
-(`worker/runner/speech/`) serves `mlx_audio`. Generation, batching,
+(`worker/runner/speech/`) serves `mlx_audio`: its `runner.py` is the
+`mlx_audio` half of a runner whose lifecycle and output contract live in an
+engine-neutral shell, `shell.py`. Generation, batching,
 speculative decoding and tool parsing are on
 [Text inference](./text-inference.md); multi-node pipeline and tensor
 parallelism, Metal wired and cache limits, and `MLX_METAL_FAST_SYNCH` are on

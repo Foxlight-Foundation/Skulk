@@ -15,7 +15,11 @@ on:
       - "scripts/verify_audio_cpp_speech_promotion.py"
       - ".github/workflows/audio-cpp-speech-engine-wheel.yml"
   push:
-    branches: [dev]
+    # A wheel that will be published is built by a push or a manual run, never
+    # by a pull request: publication checks the wheel's attestation against
+    # the commit its run was started from, and a pull request run attests a
+    # temporary merge commit instead.
+    branches: ["initiative/**", dev]
     paths:
       - "packaging/skulk-audio-cpp-speech/**"
       - "scripts/verify_audio_cpp_speech_promotion.py"
@@ -350,6 +354,7 @@ jobs:
           run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID")
           test "$(jq -r '.conclusion' <<< "$run")" = success
           test "$(jq -r '.path' <<< "$run")" = .github/workflows/audio-cpp-speech-engine-wheel.yml
+          jq -r '.head_sha' <<< "$run" > source-head.txt
       - uses: actions/download-artifact@v4
         with:
           pattern: audio-cpp-speech-*
@@ -364,8 +369,12 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/verify_audio_cpp_speech_promotion.py dist "$EXPECTED_SHA256" > verified-wheels.txt
+          # The attestation must come from this workflow, on a hosted runner,
+          # at the commit the source run was started from.
           while IFS= read -r wheel; do
-            gh attestation verify "$wheel" --repo "$GITHUB_REPOSITORY" > /dev/null
+            gh attestation verify "$wheel" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/audio-cpp-speech-engine-wheel.yml" \
+              --source-digest "$(cat source-head.txt)" --deny-self-hosted-runners > /dev/null
           done < verified-wheels.txt
       - uses: astral-sh/setup-uv@v6
       - name: Publish exact wheels to the Foxlight index

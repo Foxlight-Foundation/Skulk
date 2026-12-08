@@ -36,7 +36,8 @@ digests.
 ## Building
 
 The [`audio-cpp-speech-engine-wheel`](../../.github/workflows/audio-cpp-speech-engine-wheel.yml)
-workflow builds every wheel on a pull request that touches this directory. It
+workflow builds every wheel on a pull request that touches this directory, on a
+push to `dev` or an `initiative/` branch that does, and on a manual run. It
 checks out the pinned commit, builds `audiocpp_server` with only the listed
 families, runs `--version` and `--list-devices`, and then calls
 [`assemble.py`](assemble.py), which fills the files under `template/` for the
@@ -50,9 +51,16 @@ does not install it.
 Publication never rebuilds. A manual run of the workflow with `publish=true`,
 the `publish_run_id` of an earlier successful run, and `publish_sha256` (a JSON
 object mapping each wheel filename to its SHA-256) checks the named files with
-`scripts/verify_audio_cpp_speech_promotion.py`, verifies their build
-attestations, and uploads those exact bytes to the Foxlight wheel index. Only
-the named wheels are published.
+`scripts/verify_audio_cpp_speech_promotion.py`, verifies that each was attested
+by this workflow at the commit the source run started from, and uploads those
+exact bytes to the Foxlight wheel index. Only the named wheels are published.
+The source run must be a push or a manual run: a pull request run attests a
+temporary merge commit, so its wheels are for trying out, not for publishing.
+
+The CUDA wheel links the CUDA 12 runtime, cuBLAS, NCCL and the NVIDIA driver
+library and does not carry them, like the music engine's CUDA wheel. Skulk
+finds them on the host's loader path or in the NVIDIA packages of its own
+Python environment, and reports a missing one before it offers the lane.
 
 Publish a wheel after it has loaded and run the speech models on the hardware
 it is built for, then record its filename and digest in Skulk's provisioning
