@@ -314,12 +314,11 @@ async def test_a_launch_reads_the_store_before_it_resolves_the_card(
 
     # The store takes the newer card while this node's read is still fresh
     # enough for a model listing.
-    store_client.entries = [
-        {
-            "model_id": str(newer.model_id),
-            "installed_card": newer_record.model_dump(mode="json"),
-        }
-    ]
+    newer_entry: dict[str, object] = {
+        "model_id": str(newer.model_id),
+        "installed_card": newer_record.model_dump(mode="json"),
+    }
+    store_client.entries = [newer_entry]
     catalog_reads_at_card_load: list[int] = []
 
     async def catalog_card(_model_id: ModelId) -> ModelCard:
