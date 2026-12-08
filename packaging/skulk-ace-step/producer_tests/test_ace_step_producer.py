@@ -621,6 +621,7 @@ class NativeProducerTests(unittest.TestCase):
                 self.assertEqual(str(version), item.version)
                 self.assertIn(item.sha256, hashes)
                 self.assertLessEqual(item.size_bytes, limits.object_bytes)
+                self.assertLessEqual(item.size_bytes, limits.expanded_member_bytes)
             self.assertEqual(
                 sum(item.source_build is not None for item in inventory.objects),
                 1 if variant == "rocm" else 0,

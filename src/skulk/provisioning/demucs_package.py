@@ -70,7 +70,7 @@ CPU_PACKAGE_LIMITS = NativePackageLimits(
     "cpu", MAX_PACKAGE_BYTES, 768 * 1024**2, MAX_INSTALLED_BYTES, MAX_INSTALLED_BYTES
 )
 CUDA_PACKAGE_LIMITS = NativePackageLimits(
-    "cuda", 4 * 1024**3, 2 * 1024**3, 8 * 1024**3, 1024**3
+    "cuda", 4 * 1024**3, 2 * 1024**3, 8 * 1024**3, 2 * 1024**3
 )
 ROCM_PACKAGE_LIMITS = NativePackageLimits(
     "rocm", 3 * 1024**3, 768 * 1024**2, 10 * 1024**3, 1024**3
