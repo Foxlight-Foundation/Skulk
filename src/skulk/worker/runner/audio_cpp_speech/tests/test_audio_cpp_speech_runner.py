@@ -261,9 +261,11 @@ def _transcription(
     )
 
 
-def _unchanged(data: bytes, *, sample_rate: int | None = None) -> bytes:
+def _unchanged(
+    data: bytes, *, sample_rate: int | None = None, converted_rate: int | None = None
+) -> bytes:
     """Stand in for the WAV conversion when the test's bytes are already WAV."""
-    _ = sample_rate
+    _ = sample_rate, converted_rate
     return data
 
 
@@ -490,8 +492,13 @@ def test_bundled_voice_is_converted_once_and_request_audio_is_removed(
     source.write_bytes(b"mp3 bytes")
     conversions: list[bytes] = []
 
-    def convert(data: bytes, *, sample_rate: int | None = None) -> bytes:
-        _ = sample_rate
+    def convert(
+        data: bytes,
+        *,
+        sample_rate: int | None = None,
+        converted_rate: int | None = None,
+    ) -> bytes:
+        _ = sample_rate, converted_rate
         conversions.append(data)
         return pcm16_to_wav(b"\x00\x00" * 8, 24000)
 
@@ -599,7 +606,13 @@ def test_streamed_transcription_pads_the_recording_and_emits_deltas(
     recording = pcm16_to_wav(b"\x05\x00" * 1600, 16000)
     rates: list[int | None] = []
 
-    def convert(data: bytes, *, sample_rate: int | None = None) -> bytes:
+    def convert(
+        data: bytes,
+        *,
+        sample_rate: int | None = None,
+        converted_rate: int | None = None,
+    ) -> bytes:
+        _ = converted_rate
         rates.append(sample_rate)
         return data
 
@@ -811,6 +824,93 @@ def test_slow_caller_slows_the_read_from_the_server(
     # One taken, two held, and at most one more waiting to be handed over.
     assert len(produced) <= 4
     assert list(stream) == list(range(1, 50))
+
+
+def test_whole_file_upload_is_converted_at_the_models_rate_only_if_needed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A WAV keeps its rate; anything converted goes straight to the model's."""
+    seen: list[tuple[int | None, int | None]] = []
+
+    def convert(
+        data: bytes,
+        *,
+        sample_rate: int | None = None,
+        converted_rate: int | None = None,
+    ) -> bytes:
+        seen.append((sample_rate, converted_rate))
+        return data
+
+    monkeypatch.setattr(speech_runner, "to_wav", convert)
+    runner, _sender, _client, _server = _runner(
+        tmp_path, kind="stt", tasks=[_transcription()]
+    )
+
+    runner.main()
+
+    assert seen == [(None, 16000)]
+
+
+def test_synthesis_card_without_a_sample_rate_is_refused_at_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Streamed audio carries no rate, so a guess would change playback speed."""
+    import skulk.download.download_utils as download_utils
+    import skulk.provisioning.audio_cpp_speech as provisioning
+    from skulk.shared.models.model_cards import AudioCardKind
+    from skulk.shared.types.tasks import LoadModel
+
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"GGUF")
+
+    def binary(_compute: str, _build: str | None) -> Path:
+        return tmp_path / "audiocpp_server"
+
+    def specs(_binary: Path) -> Path:
+        return tmp_path
+
+    def model_path(*_args: object) -> Path:
+        return tmp_path
+
+    def artifact(*_args: object) -> Path:
+        return model
+
+    def compute(_backend: str | None) -> str:
+        return "vulkan"
+
+    def family(_path: Path) -> str:
+        return "fish_audio"
+
+    monkeypatch.setattr(speech_runner, "speech_compute", compute)
+    monkeypatch.setattr(speech_runner, "speech_binary_for_lane", binary)
+    monkeypatch.setattr(speech_runner, "read_audio_cpp_family", family)
+    monkeypatch.setattr(provisioning, "audio_cpp_speech_model_specs", specs)
+    monkeypatch.setattr(download_utils, "build_model_path", model_path)
+    monkeypatch.setattr(download_utils, "resolve_artifact_file", artifact)
+    runner, _sender, _client, _server = _runner(tmp_path)
+    runner.shard_metadata = cast(  # pyright: ignore[reportAttributeAccessIssue]
+        "object",
+        SimpleNamespace(
+            resolved_backend="audio_cpp_speech-vulkan",
+            resolved_engine_build=None,
+            model_card=SimpleNamespace(
+                model_id=_MODEL,
+                family="fish_qwen3_omni",
+                gguf_file="model.gguf",
+                source_revision="a" * 40,
+                artifact_bundle=None,
+                audio=SimpleNamespace(
+                    kind=AudioCardKind.TextToSpeech,
+                    sample_rates=[],
+                    supports_streaming=True,
+                    supports_realtime=False,
+                ),
+            ),
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="does not declare its output sample rate"):
+        runner._load_model(LoadModel(instance_id=_INSTANCE))
 
 
 def test_inference_without_a_running_server_ends_the_runner(tmp_path: Path) -> None:

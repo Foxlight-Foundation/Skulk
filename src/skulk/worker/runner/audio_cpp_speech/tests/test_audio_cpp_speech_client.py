@@ -6,6 +6,7 @@ import threading
 import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import ClassVar, cast
 
 import numpy as np
@@ -450,3 +451,37 @@ def test_complete_wav_passes_through_and_an_incomplete_one_is_converted(
     assert to_wav(_streamed_wav(pcm, 16000)) == complete
     assert to_wav(complete, sample_rate=8000) == complete
     assert len(converted) == 2
+
+
+def _fake_ffmpeg(tmp_path: Path, body: str) -> Path:
+    script = tmp_path / "ffmpeg"
+    script.write_text("#!/bin/sh\n" + body)
+    script.chmod(0o755)
+    return script
+
+
+def test_conversion_that_decodes_to_too_much_audio_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A small upload that expands without end is stopped at the limit."""
+    endless = _fake_ffmpeg(tmp_path, "cat > /dev/null &\nexec yes\n")
+    monkeypatch.setattr(codec, "ffmpeg_executable", lambda: endless)
+    monkeypatch.setattr(codec, "MAX_CONVERTED_BYTES", 2 * 1024 * 1024)
+    started = time.monotonic()
+
+    with pytest.raises(ValueError, match="too long for this speech engine"):
+        to_wav(b"compressed recording")
+    assert time.monotonic() - started < 20
+
+
+def test_conversion_failure_carries_the_converters_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A recording ffmpeg cannot read fails with what ffmpeg said."""
+    failing = _fake_ffmpeg(
+        tmp_path, "cat > /dev/null\necho 'Invalid data found' >&2\nexit 1\n"
+    )
+    monkeypatch.setattr(codec, "ffmpeg_executable", lambda: failing)
+
+    with pytest.raises(ValueError, match="Invalid data found"):
+        to_wav(b"not audio")

@@ -9,10 +9,12 @@ an ``ffmpeg`` executable.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import os
 import shutil
 import subprocess
+import threading
 import wave
 from pathlib import Path
 from typing import Final, cast
@@ -22,6 +24,14 @@ import numpy as np
 from skulk.shared.models.model_cards import AudioResponseFormat
 
 _FFMPEG_SECONDS: Final = 120.0
+_MAX_DIAGNOSTIC_BYTES: Final = 64 * 1024
+MAX_CONVERTED_BYTES: Final = 240 * 1024 * 1024
+"""Most audio one conversion may produce.
+
+Kept under the size the speech server accepts in one request, so a recording
+that passes here is not then refused there. At 16 kHz mono 16-bit it is a
+little over two hours.
+"""
 _FFMPEG_CODEC_ARGUMENTS: Final[dict[AudioResponseFormat, tuple[str, ...]]] = {
     AudioResponseFormat.Mp3: ("-f", "mp3"),
     AudioResponseFormat.Flac: ("-f", "flac"),
@@ -59,7 +69,18 @@ def ffmpeg_executable() -> Path:
 
 
 def _run_ffmpeg(arguments: list[str], data: bytes) -> bytes:
-    """Pipe ``data`` through ffmpeg and return what it writes to standard output."""
+    """Pipe ``data`` through ffmpeg and return what it writes to standard output.
+
+    The output is read as it is produced and counted against
+    ``MAX_CONVERTED_BYTES``, so a small compressed upload that decodes to
+    hours of audio is refused when it crosses the limit instead of being
+    held in memory whole.
+
+    Raises:
+        ValueError: The audio could not be converted, or decodes to more
+            than the limit.
+        RuntimeError: ffmpeg is unavailable or did not finish in time.
+    """
     command = [
         str(ffmpeg_executable()),
         "-hide_banner",
@@ -68,20 +89,80 @@ def _run_ffmpeg(arguments: list[str], data: bytes) -> bytes:
         "-nostdin",
         *arguments,
     ]
+    process = subprocess.Popen(  # noqa: S603 - resolved ffmpeg, fixed arguments
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert process.stdin is not None
+    assert process.stdout is not None
+    assert process.stderr is not None
+    standard_input, standard_output, standard_error = (
+        process.stdin,
+        process.stdout,
+        process.stderr,
+    )
+    diagnostics = bytearray()
+    timed_out = threading.Event()
+
+    def feed() -> None:
+        # ffmpeg may stop reading early (bad input, or killed at the limit).
+        with contextlib.suppress(OSError, ValueError):
+            standard_input.write(data)
+        with contextlib.suppress(OSError, ValueError):
+            standard_input.close()
+
+    def collect_diagnostics() -> None:
+        with contextlib.suppress(OSError, ValueError):
+            while block := standard_error.read(4096):
+                if len(diagnostics) < _MAX_DIAGNOSTIC_BYTES:
+                    diagnostics.extend(block)
+
+    def expire() -> None:
+        timed_out.set()
+        with contextlib.suppress(OSError):
+            process.kill()
+
+    helpers = [
+        threading.Thread(target=feed, daemon=True),
+        threading.Thread(target=collect_diagnostics, daemon=True),
+    ]
+    for helper in helpers:
+        helper.start()
+    timer = threading.Timer(_FFMPEG_SECONDS, expire)
+    timer.daemon = True
+    timer.start()
+    output = bytearray()
+    too_long = False
     try:
-        completed = subprocess.run(  # noqa: S603 - resolved ffmpeg, fixed arguments
-            command,
-            input=data,
-            capture_output=True,
-            timeout=_FFMPEG_SECONDS,
-            check=False,
+        while block := standard_output.read(1024 * 1024):
+            output.extend(block)
+            if len(output) > MAX_CONVERTED_BYTES:
+                too_long = True
+                break
+    finally:
+        timer.cancel()
+        if too_long or process.poll() is None:
+            with contextlib.suppress(OSError):
+                process.kill()
+        process.wait()
+        for helper in helpers:
+            helper.join(timeout=5)
+        for stream in (standard_output, standard_error):
+            with contextlib.suppress(OSError, ValueError):
+                stream.close()
+    if too_long:
+        raise ValueError(
+            "the audio is too long for this speech engine: it decodes to more "
+            f"than {MAX_CONVERTED_BYTES // (1024 * 1024)} MiB"
         )
-    except subprocess.TimeoutExpired as error:
-        raise RuntimeError("ffmpeg did not finish converting the audio in time") from error
-    if completed.returncode != 0 or not completed.stdout:
-        detail = completed.stderr.decode("utf-8", errors="replace").strip()[-300:]
+    if timed_out.is_set():
+        raise RuntimeError("ffmpeg did not finish converting the audio in time")
+    if process.returncode != 0 or not output:
+        detail = bytes(diagnostics).decode("utf-8", errors="replace").strip()[-300:]
         raise ValueError(f"audio could not be converted: {detail or 'no output'}")
-    return completed.stdout
+    return bytes(output)
 
 
 def is_wav(data: bytes) -> bool:
@@ -137,7 +218,12 @@ def _streamed_wav_to_wav(data: bytes) -> bytes:
     raise ValueError("audio conversion produced a WAV with no samples")
 
 
-def to_wav(data: bytes, *, sample_rate: int | None = None) -> bytes:
+def to_wav(
+    data: bytes,
+    *,
+    sample_rate: int | None = None,
+    converted_rate: int | None = None,
+) -> bytes:
     """Return the audio as a 16-bit WAV the audio.cpp server can read.
 
     A complete 16-bit WAV is returned unchanged when no rate is asked for.
@@ -146,13 +232,21 @@ def to_wav(data: bytes, *, sample_rate: int | None = None) -> bytes:
 
     Args:
         data: Encoded audio in any container ffmpeg reads.
-        sample_rate: Resample to this rate. ``None`` keeps the source rate.
+        sample_rate: Always resample to this rate, WAV or not.
+        converted_rate: Rate to use only when the audio has to be converted
+            anyway; a complete WAV still passes through at its own rate.
+            ``None`` keeps the source rate.
+
+    Raises:
+        ValueError: The audio cannot be converted, or decodes to more than
+            ``MAX_CONVERTED_BYTES``.
     """
     if sample_rate is None and _is_plain_pcm16_wav(data):
         return data
     arguments = ["-i", "pipe:0", "-ac", "1", "-c:a", "pcm_s16le"]
-    if sample_rate is not None:
-        arguments += ["-ar", str(sample_rate)]
+    rate = sample_rate if sample_rate is not None else converted_rate
+    if rate is not None:
+        arguments += ["-ar", str(rate)]
     return _streamed_wav_to_wav(_run_ffmpeg([*arguments, "-f", "wav", "pipe:1"], data))
 
 

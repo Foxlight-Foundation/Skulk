@@ -78,7 +78,6 @@ from skulk.worker.runner.speech.shell import (
     emit_streaming_terminal_audio_chunk,
 )
 
-_DEFAULT_TTS_SAMPLE_RATE: Final = 24000
 _DEFAULT_STT_SAMPLE_RATE: Final = 16000
 _STREAM_SEGMENT_SECONDS: Final = 0.5
 """Shortest audio an encoded stream segment holds. Raw PCM is passed on as it
@@ -390,7 +389,7 @@ class Runner(SpeechRunnerShell):
         self.client: AudioCppSpeechClient | None = None
         self._kind: SpeechServerKind = "tts"
         self._streaming = False
-        self._sample_rate = _DEFAULT_TTS_SAMPLE_RATE
+        self._sample_rate = _DEFAULT_STT_SAMPLE_RATE
         self._option_names: frozenset[str] = frozenset()
         self._live: LiveTranscription | None = None
         self._bundled_voices: dict[str, Path] = {}
@@ -486,12 +485,17 @@ class Runner(SpeechRunnerShell):
             )
         self._kind = "tts" if audio.kind == AudioCardKind.TextToSpeech else "stt"
         self._streaming = bool(audio.supports_streaming or audio.supports_realtime)
+        if self._kind == "tts" and not audio.sample_rates:
+            # The server's streamed audio is bare PCM with no rate attached,
+            # and families differ (24 kHz, 44.1 kHz). A guess would play the
+            # speech at the wrong speed without any error.
+            raise RuntimeError(
+                f"{card.model_id} does not declare its output sample rate "
+                "(audio.sample_rates); the audio.cpp speech engine cannot "
+                "label streamed audio without it"
+            )
         self._sample_rate = (
-            audio.sample_rates[0]
-            if audio.sample_rates
-            else _DEFAULT_TTS_SAMPLE_RATE
-            if self._kind == "tts"
-            else _DEFAULT_STT_SAMPLE_RATE
+            audio.sample_rates[0] if audio.sample_rates else _DEFAULT_STT_SAMPLE_RATE
         )
         self._option_names = request_option_names(model_specs, family)
         self.server = AudioCppSpeechServer(
@@ -781,8 +785,11 @@ class Runner(SpeechRunnerShell):
 
         Args:
             params: The transcription request.
-            sample_rate: Resample to this rate and one channel. ``None`` keeps
-                the recording's own rate, which a whole-file entry accepts.
+            sample_rate: Resample to this rate and one channel. ``None`` lets
+                a complete WAV through at its own rate, which a whole-file
+                entry accepts; a recording that has to be converted anyway is
+                converted straight to the model's rate, which keeps a long
+                compressed recording as small as the model needs.
         """
         if params.audio_data is None:
             raise ValueError("No audio payload received")
@@ -792,7 +799,7 @@ class Runner(SpeechRunnerShell):
             raise ValueError("Invalid base64 audio payload") from error
         if hashlib.sha256(audio).hexdigest() != params.audio_sha256:
             raise ValueError("Audio payload checksum mismatch")
-        return to_wav(audio, sample_rate=sample_rate)
+        return to_wav(audio, sample_rate=sample_rate, converted_rate=self._sample_rate)
 
     @staticmethod
     def _recognition_context(params: AudioTranscriptionTaskParams) -> str | None:
