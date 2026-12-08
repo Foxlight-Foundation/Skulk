@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -28,15 +29,17 @@ from skulk.shared.types.audio_separation import (
 )
 from skulk.shared.types.common import CommandId
 from skulk.shared.types.native_music import NativeMusicWav
-from skulk.utils.runtime_files import RuntimeLock, private_directory
+from skulk.utils.runtime_files import (
+    RuntimeLock,
+    examine,
+    open_private,
+    private_directory,
+    sync_directory,
+)
 
 
 def _sync_directory(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+    sync_directory(path)
 
 
 @final
@@ -80,7 +83,11 @@ class MusicEditMediaStore:
         self._known: set[CommandId] = set()
         try:
             private_directory(root / "wav")
-            self._store = VideoStore(root / "wav", max_total_bytes=max_total_bytes)
+            self._store = VideoStore(
+                root / "wav",
+                max_total_bytes=max_total_bytes,
+                private_custody=True,
+            )
             _sync_directory(root / "wav")
             _sync_directory(root)
             for directory in missing:
@@ -144,7 +151,9 @@ class MusicEditMediaStore:
             directory = self.root / "wav" / str(identifier)
             # A leftover is not a blank destination. Startup must reconcile it
             # against durable completed metadata before a new write can use it.
-            directory.mkdir(mode=0o700)
+            if directory.exists() or directory.is_symlink():
+                raise FileExistsError(directory)
+            private_directory(directory)
             self._known.add(identifier)
             self._opened[identifier] = (total_bytes, total_chunks)
             try:
@@ -160,7 +169,8 @@ class MusicEditMediaStore:
                     raise RuntimeError(
                         "Protected music edit content was unexpectedly evicted"
                     )
-                (directory / "output.wav.part").chmod(0o600)
+                if sys.platform != "win32":
+                    (directory / "output.wav.part").chmod(0o600)
             except BaseException:
                 self.delete(identifier)
                 raise
@@ -181,16 +191,29 @@ class MusicEditMediaStore:
 
     @staticmethod
     def _measure(path: Path, expected: NativeMusicWav) -> None:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(descriptor, "rb") as source:
+        descriptor = (
+            open_private(path, os.O_RDWR)
+            if sys.platform == "win32"
+            else os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        )
+        mode = "r+b" if sys.platform == "win32" else "rb"
+        with os.fdopen(descriptor, mode) as source:
             info = os.fstat(source.fileno())
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.getuid()
-                or info.st_mode & 0o077
-                or info.st_nlink != 1
-                or info.st_size > MAX_SEPARATION_SOURCE_BYTES
-            ):
+            if sys.platform == "win32":
+                valid = (
+                    stat.S_ISREG(info.st_mode)
+                    and info.st_nlink == 1
+                    and info.st_size <= MAX_SEPARATION_SOURCE_BYTES
+                )
+            else:
+                valid = (
+                    stat.S_ISREG(info.st_mode)
+                    and info.st_uid == os.getuid()
+                    and not (info.st_mode & 0o077)
+                    and info.st_nlink == 1
+                    and info.st_size <= MAX_SEPARATION_SOURCE_BYTES
+                )
+            if not valid:
                 raise ValueError("Music edit result is not a bounded private WAV")
             facts, peak = pcm24_from_wav(source.read(MAX_SEPARATION_SOURCE_BYTES + 1))
             if (
@@ -303,6 +326,20 @@ class MusicEditMediaStore:
                 or time.time() >= min(actual.expires_at, job.expires_at)
             ):
                 return None
+            if sys.platform == "win32":
+                try:
+                    custody = examine(actual.file_path)
+                except FileNotFoundError:
+                    return None
+                if (
+                    custody.kind != "file"
+                    or not custody.owned
+                    or not custody.exclusive
+                    or custody.info.st_size != actual.facts.size_bytes
+                    or custody.info.st_nlink != 1
+                ):
+                    return None
+                return actual
             try:
                 info = actual.file_path.lstat()
             except FileNotFoundError:

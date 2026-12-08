@@ -217,13 +217,14 @@ def owner_death(arguments: Arguments, root: Path) -> None:
                 native.resume()
             else:
                 native.send_signal(signal.SIGCONT)
+            def _still_running(proc: psutil.Process) -> bool:
+                try:
+                    return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+                except psutil.NoSuchProcess:
+                    return False
+
             deadline = time.monotonic() + 10
-            while (
-                native.is_running() and native.status() != psutil.STATUS_ZOMBIE
-            ) or (
-                native_launcher.is_running()
-                and native_launcher.status() != psutil.STATUS_ZOMBIE
-            ):
+            while _still_running(native) or _still_running(native_launcher):
                 if time.monotonic() >= deadline:
                     raise AssertionError(
                         "native watchdog did not stop after owner death"
