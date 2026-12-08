@@ -1022,7 +1022,12 @@ not switch until the replacement generation has transferred, verified, and
 published atomically. In a cluster with a model store, that commit happens at
 the store, which is the cluster's installed truth. Each node reads the store's
 registry on every inventory pass, and whenever its API lists models, and
-remembers the card of the generation the store holds per alias. That card is
+remembers the card of the generation the store holds per alias. A launch reads
+it as well: the API node reads the store before it resolves the model's card,
+and the master reads it once more before it refuses a placement whose card
+differs from its own. A model launched seconds after the store takes a newer
+card is therefore placed with that card, and not with the one a node read a
+minute earlier, which the store would refuse to serve. That card is
 the card every node places the alias with. A node's own staged copy of another
 generation, left from before an update or fetched ahead of one, is a cache and
 does not keep its card active. A node with no copy at all uses the store's card
