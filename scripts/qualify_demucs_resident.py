@@ -33,7 +33,13 @@ from skulk.shared.types.audio_separation import (
     SeparationSource,
     source_from_wav,
 )
-from skulk.utils.runtime_files import RuntimeLock, private_directory, write_private
+from skulk.utils.process_groups import resolve_windows_venv_child_pid
+from skulk.utils.runtime_files import (
+    RuntimeLock,
+    private_directory,
+    read_private,
+    write_private,
+)
 from skulk.worker.runner.demucs.resident import ResidentSeparator, spawn_resident
 
 _WEIGHTS = "d9fa14133cfcc034a6758923bb3a8ca9f8dfd0b582134643bbf83f72c17576dd"
@@ -75,6 +81,10 @@ class Processes:
         if process.pid != pid:
             raise AssertionError("qualification observed a foreign process")
         resident = process.memory_info().rss
+        if sys.platform == "win32":
+            for child in process.children(recursive=True):
+                with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                    resident += child.memory_info().rss
         self.peak_rss_bytes = max(self.peak_rss_bytes, resident)
         return "qualification RSS budget exceeded" if resident > 3 * 1024**3 else None
 
@@ -121,6 +131,8 @@ def owner_death(arguments: Arguments, root: Path) -> None:
     release only when the resumed native watchdog has stopped the process.
     """
     native: psutil.Process | None = None
+    native_launcher: psutil.Process | None = None
+    real_owner: psutil.Process | None = None
     with (root / "owner-probe.log").open("wb") as log:
         owner = subprocess.Popen(
             [
@@ -154,17 +166,46 @@ def owner_death(arguments: Arguments, root: Path) -> None:
                 if owner.poll() is not None or time.monotonic() >= deadline:
                     raise AssertionError("resident owner probe failed to load")
                 time.sleep(0.1)
-            native = psutil.Process(int(receipt.read_text()))
-            if native.ppid() != owner.pid or (
-                sys.platform != "win32" and os.getpgid(native.pid) != native.pid
-            ):
-                raise AssertionError("owner probe returned a foreign native process")
+            parts = read_private(receipt, 1024).decode().strip().split(",")
+            if len(parts) != 2:
+                raise AssertionError("owner probe receipt lacks PIDs")
+            probe_owner_pid, probe_launcher_pid = int(parts[0]), int(parts[1])
+            real_owner = psutil.Process(probe_owner_pid)
+            native_launcher = psutil.Process(probe_launcher_pid)
+            if sys.platform == "win32":
+                if real_owner.pid != owner.pid and real_owner.ppid() != owner.pid:
+                    raise AssertionError("owner probe reported a foreign owner")
+                if native_launcher.ppid() != real_owner.pid:
+                    raise AssertionError(
+                        "owner probe returned a foreign native launcher"
+                    )
+                resolved_child = resolve_windows_venv_child_pid(
+                    native_launcher.pid, arguments.interpreter.absolute()
+                )
+                if resolved_child is None:
+                    raise AssertionError(
+                        "owner probe did not resolve its verified native interpreter"
+                    )
+                native = psutil.Process(resolved_child)
+            else:
+                if (
+                    real_owner.pid != owner.pid
+                    or native_launcher.ppid() != owner.pid
+                    or os.getpgid(native_launcher.pid) != native_launcher.pid
+                ):
+                    raise AssertionError(
+                        "owner probe returned a foreign native process"
+                    )
+                native = native_launcher
             if sys.platform == "win32":
                 native.suspend()
+                if real_owner.pid != owner.pid and real_owner.is_running():
+                    real_owner.kill()
+                    _ = real_owner.wait(timeout=10)
             else:
                 native.send_signal(signal.SIGSTOP)
             owner.terminate()
-            owner.wait(timeout=10)
+            _ = owner.wait(timeout=10)
             try:
                 acquired = RuntimeLock(receipt.parent / "model", name="service.lock")
             except BlockingIOError:
@@ -177,7 +218,12 @@ def owner_death(arguments: Arguments, root: Path) -> None:
             else:
                 native.send_signal(signal.SIGCONT)
             deadline = time.monotonic() + 10
-            while native.is_running() and native.status() != psutil.STATUS_ZOMBIE:
+            while (
+                native.is_running() and native.status() != psutil.STATUS_ZOMBIE
+            ) or (
+                native_launcher.is_running()
+                and native_launcher.status() != psutil.STATUS_ZOMBIE
+            ):
                 if time.monotonic() >= deadline:
                     raise AssertionError(
                         "native watchdog did not stop after owner death"
@@ -199,9 +245,10 @@ def owner_death(arguments: Arguments, root: Path) -> None:
                     released.close()
                     break
         finally:
-            if native is not None and native.is_running():
-                with suppress(psutil.NoSuchProcess):
-                    native.kill()
+            for proc in (native, native_launcher, real_owner):
+                if proc is not None and proc.is_running():
+                    with suppress(psutil.NoSuchProcess):
+                        proc.kill()
             if owner.poll() is None:
                 owner.kill()
             owner.wait(timeout=10)
@@ -233,7 +280,8 @@ def main() -> None:
     if arguments.owner_probe:
         try:
             write_private(
-                root / "native.pid", str(processes.processes[-1].pid).encode()
+                root / "native.pid",
+                f"{os.getpid()},{processes.processes[-1].pid}".encode(),
             )
             _ = sys.stdin.buffer.read(1)
         finally:

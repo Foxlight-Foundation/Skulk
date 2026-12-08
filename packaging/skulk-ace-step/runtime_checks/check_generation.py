@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib
 import io
 import json
+import tempfile
 import unittest
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -65,7 +66,9 @@ class NativeGenerationTests(unittest.TestCase):
             "prompt": "Acoustic folk, warm cello — a quiet return home.",
             "seed": 4294967295,
             "target_frames": 2 * 48000,
-            "output_directory": "/private/native/take-1",
+            "output_directory": str(
+                Path(tempfile.gettempdir()).resolve() / "private-native-take-1"
+            ),
             "output_directory_identity": {"device": 1, "inode": 2},
         }
         stream = io.BytesIO()

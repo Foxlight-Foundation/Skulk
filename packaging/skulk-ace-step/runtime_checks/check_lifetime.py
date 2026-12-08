@@ -8,7 +8,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from contextlib import suppress
@@ -117,16 +116,52 @@ class NativeLifetimeTests(unittest.TestCase):
             config = Path(root) / "invalid.json"
             config.write_text("{}")
             read, write = os.pipe()
+            write_open = True
             try:
                 if sys.platform == "win32":
-                    def fill_pipe() -> None:
-                        with suppress(OSError):
-                            while True:
-                                os.write(write, b"x" * 4096)
+                    import ctypes
+                    import ctypes.wintypes as wt
+                    import msvcrt
 
-                    filler = threading.Thread(target=fill_pipe, daemon=True)
-                    filler.start()
-                    filler.join(timeout=0.3)
+                    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                    kernel32.SetNamedPipeHandleState.argtypes = (
+                        wt.HANDLE,
+                        ctypes.POINTER(wt.DWORD),
+                        ctypes.c_void_p,
+                        ctypes.c_void_p,
+                    )
+                    kernel32.SetNamedPipeHandleState.restype = wt.BOOL
+                    kernel32.WriteFile.argtypes = (
+                        wt.HANDLE,
+                        ctypes.c_void_p,
+                        wt.DWORD,
+                        ctypes.POINTER(wt.DWORD),
+                        ctypes.c_void_p,
+                    )
+                    kernel32.WriteFile.restype = wt.BOOL
+                    win_write = int(msvcrt.get_osfhandle(write))
+                    nowait = wt.DWORD(0x00000001)  # PIPE_NOWAIT
+                    self.assertTrue(
+                        kernel32.SetNamedPipeHandleState(
+                            win_write, ctypes.byref(nowait), None, None
+                        )
+                    )
+                    block = ctypes.create_string_buffer(b"x" * 1024, 1024)
+                    try:
+                        for _ in range(1024):
+                            written = wt.DWORD(0)
+                            ok = kernel32.WriteFile(
+                                win_write, block, 1024, ctypes.byref(written), None
+                            )
+                            if not ok or written.value == 0:
+                                break
+                    finally:
+                        wait_mode = wt.DWORD(0x00000000)  # PIPE_WAIT
+                        self.assertTrue(
+                            kernel32.SetNamedPipeHandleState(
+                                win_write, ctypes.byref(wait_mode), None, None
+                            )
+                        )
                 else:
                     os.set_blocking(write, False)
                     while True:
@@ -145,6 +180,8 @@ class NativeLifetimeTests(unittest.TestCase):
                     stdout=write,
                     stderr=subprocess.PIPE,
                 )
+                os.close(write)
+                write_open = False
                 try:
                     _, diagnostic = child.communicate(timeout=15)
                     self.assertEqual(child.returncode, EXPECTED_KILL_CODE)
@@ -155,7 +192,8 @@ class NativeLifetimeTests(unittest.TestCase):
                         child.communicate()
             finally:
                 os.close(read)
-                os.close(write)
+                if write_open:
+                    os.close(write)
 
     def test_actual_parent_death_retires_its_native_session(self) -> None:
         """The guardian is armed before its real supervising parent exits."""

@@ -33,6 +33,7 @@ from skulk.shared.types.audio_separation import (
     NativeSeparationServeRequest,
 )
 from skulk.utils.process_groups import (
+    WINDOWS_CREATE_SUSPENDED,
     attach_windows_process_job,
     observe_process_exit,
     terminate_process_group,
@@ -111,9 +112,11 @@ def spawn_resident(
             env=environment,
             startupinfo=startup,
             close_fds=True,
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+            creationflags=(
+                subprocess.CREATE_NEW_PROCESS_GROUP | WINDOWS_CREATE_SUSPENDED
+            ),
         )
-        attach_windows_process_job(process, kill_on_close=False)
+        attach_windows_process_job(process, kill_on_close=False, resume=True)
         return process
     return subprocess.Popen(
         command,

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import threading
 from pathlib import Path
 from typing import final
@@ -22,7 +23,11 @@ from skulk.shared.types.audio_separation import (
 )
 from skulk.shared.types.common import CommandId
 from skulk.shared.types.tasks import AudioSeparation, TaskStatus
-from skulk.utils.runtime_files import RuntimeLock, read_private
+from skulk.utils.runtime_files import (
+    RuntimeLock,
+    private_directory,
+    read_private,
+)
 from skulk.worker.audio_source_types import AudioSourceTask
 from skulk.worker.separation_custody import (
     SOURCE_OWNERSHIP_FILE,
@@ -63,7 +68,9 @@ class SeparationSourceStore[SourceTask: AudioSourceTask = AudioSeparation]:
             # bounded scan at overflow rather than retaining an arbitrary list.
             self._unresolved_count = self._count_unresolved()
             self._store = VideoStore(
-                root, max_total_bytes=4 * MAX_SEPARATION_SOURCE_BYTES
+                root,
+                max_total_bytes=4 * MAX_SEPARATION_SOURCE_BYTES,
+                private_custody=True,
             )
         except BaseException:
             self._ownership.close()
@@ -181,7 +188,7 @@ class SeparationSourceStore[SourceTask: AudioSourceTask = AudioSeparation]:
             if self._custody is not None:
                 self._custody.claim(task)
             try:
-                directory.mkdir(mode=0o700)
+                private_directory(directory)
             except BaseException:
                 if self._custody is not None:
                     self._custody.forget(task.command_id)
@@ -199,9 +206,8 @@ class SeparationSourceStore[SourceTask: AudioSourceTask = AudioSeparation]:
                     total_chunks=task.task_params.total_input_chunks,
                     keep=tuple(self._tasks),
                 )
-                # The directory is private throughout, including the short interval
-                # in which the shared assembler creates its default-mode staging file.
-                (directory / "output.wav.part").chmod(0o600)
+                if sys.platform != "win32":
+                    (directory / "output.wav.part").chmod(0o600)
             except BaseException:
                 self.delete(task.command_id)
                 raise

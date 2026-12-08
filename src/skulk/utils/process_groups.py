@@ -8,10 +8,13 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol
 from weakref import WeakKeyDictionary
 
 import psutil
+
+WINDOWS_CREATE_SUSPENDED: int = 0x00000004 if sys.platform == "win32" else 0
 
 if sys.platform == "win32":
     import ctypes
@@ -120,6 +123,11 @@ if sys.platform == "win32":
     _kernel32.CloseHandle.restype = wt.BOOL
     _close_handle: Callable[[int], int] = _kernel32.CloseHandle
 
+    _ntdll = ctypes.WinDLL("ntdll")
+    _ntdll.NtResumeProcess.argtypes = (wt.HANDLE,)
+    _ntdll.NtResumeProcess.restype = ctypes.c_long
+    _nt_resume_process: Callable[[int], int] = _ntdll.NtResumeProcess
+
     _ATTACHED_JOBS: WeakKeyDictionary[subprocess.Popen[Any], int] = WeakKeyDictionary()
 
     def _process_handle[Output: (str, bytes)](
@@ -131,14 +139,24 @@ if sys.platform == "win32":
         return raw_handle
 
     def attach_windows_process_job[Output: (str, bytes)](
-        process: subprocess.Popen[Output], *, kill_on_close: bool = False
+        process: subprocess.Popen[Output],
+        *,
+        kill_on_close: bool = False,
+        resume: bool = False,
     ) -> None:
         """Bind ``process`` and its descendants to an owned Win32 Job Object."""
         if process in _ATTACHED_JOBS:
+            if resume:
+                process_handle = _process_handle(process)
+                if _nt_resume_process(process_handle) < 0:
+                    raise OSError("NtResumeProcess failed for Windows job child")
             return
         job = _create_job(None, None)
         if not job:
+            if resume:
+                _ = _terminate_process(_process_handle(process), 1)
             raise ctypes.WinError(ctypes.get_last_error(), "CreateJobObject")
+        process_handle = _process_handle(process)
         try:
             if kill_on_close:
                 limits = _JobExtendedLimits()
@@ -154,7 +172,6 @@ if sys.platform == "win32":
                     raise ctypes.WinError(
                         ctypes.get_last_error(), "SetInformationJobObject"
                     )
-            process_handle = _process_handle(process)
             if (
                 not _assign_job(job, process_handle)
                 and _wait_single(process_handle, 0) != _WAIT_OBJECT_0
@@ -162,10 +179,50 @@ if sys.platform == "win32":
                 raise ctypes.WinError(
                     ctypes.get_last_error(), "AssignProcessToJobObject"
                 )
+            if resume and _nt_resume_process(process_handle) < 0:
+                raise OSError("NtResumeProcess failed after job enrollment")
         except BaseException:
-            _close_handle(job)
+            if resume:
+                _ = _terminate_process(process_handle, 1)
+            _ = _close_handle(job)
             raise
         _ATTACHED_JOBS[process] = int(job)
+
+    def release_windows_process_job[Output: (str, bytes)](
+        process: subprocess.Popen[Output], *, terminate: bool = False
+    ) -> None:
+        """Drain optional surviving job members and close the owned Job Object handle."""
+        job = _ATTACHED_JOBS.pop(process, None)
+        if job is None:
+            return
+        member_handles: list[int] = []
+        try:
+            if terminate:
+                freeze = _JobBasicLimits()
+                freeze.LimitFlags = _JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+                freeze.ActiveProcessLimit = 1
+                _ = _set_job_info(
+                    job,
+                    _JOB_OBJECT_BASIC_LIMIT_INFORMATION,
+                    ctypes.byref(freeze),
+                    ctypes.sizeof(freeze),
+                )
+                member_handles = _job_member_handles(job)
+                _ = _terminate_job(job, 1)
+                deadline = time.monotonic() + 3
+                remaining: list[int] = list(member_handles)
+                while remaining and time.monotonic() < deadline:
+                    remaining = [
+                        handle
+                        for handle in remaining
+                        if _wait_single(handle, 0) != _WAIT_OBJECT_0
+                    ]
+                    if remaining:
+                        time.sleep(0.025)
+        finally:
+            for handle in member_handles:
+                _ = _close_handle(handle)
+            _ = _close_handle(job)
 
     def _job_member_handles(job: int) -> list[int]:
         count = 64
@@ -200,10 +257,49 @@ if sys.platform == "win32":
 else:
 
     def attach_windows_process_job[Output: (str, bytes)](
-        process: subprocess.Popen[Output], *, kill_on_close: bool = False
+        process: subprocess.Popen[Output],
+        *,
+        kill_on_close: bool = False,
+        resume: bool = False,
     ) -> None:
         """No-op on POSIX where ``start_new_session=True`` isolates the group."""
-        del process, kill_on_close
+        del process, kill_on_close, resume
+
+    def release_windows_process_job[Output: (str, bytes)](
+        process: subprocess.Popen[Output], *, terminate: bool = False
+    ) -> None:
+        """No-op on POSIX."""
+        del process, terminate
+
+
+def resolve_windows_venv_child_pid(
+    launcher_pid: int, interpreter: Path | None = None
+) -> int | None:
+    """Resolve the single base interpreter child spawned by a Windows venv launcher."""
+    if sys.platform != "win32":
+        return None
+    expected_base: Path | None = None
+    if interpreter is not None and len(interpreter.parents) >= 3:
+        candidate = interpreter.parents[2] / "interpreter" / "python" / "python.exe"
+        if candidate.is_file():
+            expected_base = candidate.resolve()
+    try:
+        launcher = psutil.Process(launcher_pid)
+        launcher_created = launcher.create_time()
+        matches: list[int] = []
+        for child in launcher.children(recursive=False):
+            if child.create_time() + 1.0 < launcher_created:
+                continue
+            exe_path = Path(child.exe()).resolve()
+            if expected_base is not None:
+                if exe_path != expected_base:
+                    continue
+            elif exe_path.name.lower() != "python.exe":
+                continue
+            matches.append(child.pid)
+        return matches[0] if len(matches) == 1 else None
+    except (OSError, psutil.Error):
+        return None
 
 
 class ProcessExitObservation(Protocol):

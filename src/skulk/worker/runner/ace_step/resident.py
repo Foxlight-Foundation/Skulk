@@ -35,8 +35,10 @@ from skulk.shared.types.native_music import (
     native_music_live_memory_error,
 )
 from skulk.utils.process_groups import (
+    WINDOWS_CREATE_SUSPENDED,
     attach_windows_process_job,
     observe_process_exit,
+    resolve_windows_venv_child_pid,
     terminate_process_group,
 )
 from skulk.utils.runtime_files import write_private
@@ -96,9 +98,11 @@ class MusicResidentProcess(subprocess.Popen[bytes]):
                     env=environment,
                     startupinfo=startup,
                     close_fds=True,
-                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+                    creationflags=(
+                        subprocess.CREATE_NEW_PROCESS_GROUP | WINDOWS_CREATE_SUSPENDED
+                    ),
                 )
-                attach_windows_process_job(self, kill_on_close=False)
+                attach_windows_process_job(self, kill_on_close=False, resume=True)
             else:
                 super().__init__(
                     [*command, "--drain-fd", str(write)],
@@ -290,6 +294,22 @@ class ResidentMusic:
         self._memory_frame: tuple[NativeMusicMemoryFrame, float] | None = None
         self._memory_sequence = 0
         self._memory_started_at = 0.0
+        self._verified_native_pid: int | None = None
+
+    def _owns_observed_pid(
+        self, process: MusicResidentProcess, observed_pid: int
+    ) -> bool:
+        if self._verified_native_pid is not None:
+            return observed_pid == self._verified_native_pid
+        if observed_pid == process.pid:
+            self._verified_native_pid = observed_pid
+            return True
+        if sys.platform == "win32":
+            resolved = resolve_windows_venv_child_pid(process.pid, self.interpreter)
+            if resolved is not None and resolved == observed_pid:
+                self._verified_native_pid = observed_pid
+                return True
+        return False
 
     @property
     def diagnostic_tail(self) -> str:
@@ -321,7 +341,9 @@ class ResidentMusic:
                         observed = frame.observation
                         if (
                             process is None
-                            or observed.process_id != process.pid
+                            or not self._owns_observed_pid(
+                                process, observed.process_id
+                            )
                             or observed.payload_sha256 != self.payload_sha256
                             or observed.device != self.configuration.device
                             or frame.sequence != self._memory_sequence + 1
@@ -634,6 +656,7 @@ class ResidentMusic:
     def _stop(self) -> None:
         self._stop_requested.set()
         self.ready = None
+        self._verified_native_pid = None
         if self._process is not None:
             if self._process.returncode is None:
                 terminate_process_group(

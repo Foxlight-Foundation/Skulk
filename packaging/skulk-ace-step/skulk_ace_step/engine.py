@@ -175,7 +175,7 @@ class ResidentMusic:
             progress(
                 NativeMusicProgress(request_id=request.request_id, stage="generating")
             )
-            started = time.monotonic()
+            started = time.perf_counter()
             with torch.inference_mode():
                 result = self._api.generate(
                     self._handler,
@@ -184,7 +184,7 @@ class ResidentMusic:
                     call.configuration,
                     save_dir=None,
                 )
-            elapsed = time.monotonic() - started
+            elapsed = max(time.perf_counter() - started, 1e-9)
             rendered = result_samples(result, request)
             if observation.calls != (0 if request.operation == "generate" else 1):
                 raise ValueError(

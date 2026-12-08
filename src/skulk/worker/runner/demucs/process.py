@@ -23,6 +23,7 @@ from skulk.shared.types.audio_separation import (
     stem_from_wav,
 )
 from skulk.utils.process_groups import (
+    WINDOWS_CREATE_SUSPENDED,
     attach_windows_process_job,
     observe_process_exit,
     terminate_process_group,
@@ -142,25 +143,38 @@ def run_native_separation(
 
     try:
         request.write_text(job.model_dump_json())
-        process = subprocess.Popen(
-            [
-                str(interpreter),
-                "-I",
-                "-B",
-                "-m",
-                "skulk_demucs",
-                "--job",
-                str(request),
-                "--parent-pid",
-                str(os.getpid()),
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=separation_environment(job.threads),
-            start_new_session=True,
-        )
-        attach_windows_process_job(process)
+        command = [
+            str(interpreter),
+            "-I",
+            "-B",
+            "-m",
+            "skulk_demucs",
+            "--job",
+            str(request),
+            "--parent-pid",
+            str(os.getpid()),
+        ]
+        if sys.platform == "win32":
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=separation_environment(job.threads),
+                creationflags=(
+                    subprocess.CREATE_NEW_PROCESS_GROUP | WINDOWS_CREATE_SUSPENDED
+                ),
+            )
+            attach_windows_process_job(process, resume=True)
+        else:
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=separation_environment(job.threads),
+                start_new_session=True,
+            )
         assert process.stdout is not None and process.stderr is not None
         readers = [
             threading.Thread(

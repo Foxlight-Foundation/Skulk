@@ -13,6 +13,7 @@ archive.
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import time
 from collections.abc import Collection
@@ -23,6 +24,7 @@ from typing import IO, Literal, Protocol
 from pydantic import BaseModel, ConfigDict
 
 from skulk.shared.types.common import CommandId
+from skulk.utils.runtime_files import create_file, private_directory
 
 VideoArtifactPurpose = Literal["video", "thumbnail", "music"]
 
@@ -108,13 +110,18 @@ class VideoStore:
         default_expiry_seconds: int = 24 * 3600,
         *,
         max_total_bytes: int = DEFAULT_MAX_STORE_BYTES,
+        private_custody: bool = False,
     ) -> None:
         self._storage_dir = storage_dir
         self._default_expiry_seconds = default_expiry_seconds
         self._max_total_bytes = max_total_bytes
+        self._private_custody = private_custody
         self._artifacts: dict[tuple[CommandId, VideoArtifactPurpose], StoredVideoArtifact] = {}
         self._assemblies: dict[tuple[CommandId, VideoArtifactPurpose], _Assembly] = {}
-        self._storage_dir.mkdir(parents=True, exist_ok=True)
+        if private_custody:
+            private_directory(self._storage_dir)
+        else:
+            self._storage_dir.mkdir(parents=True, exist_ok=True)
 
     @property
     def storage_dir(self) -> Path:
@@ -242,15 +249,21 @@ class VideoStore:
         self.abort_assembly(command_id, purpose)
         evicted = self._make_room(command_id, total_bytes, keep)
         directory = self._storage_dir / str(command_id)
-        directory.mkdir(parents=True, exist_ok=True)
         staging_path = directory / f"{_ARTIFACT_FILENAMES[purpose]}.part"
+        if self._private_custody:
+            private_directory(directory)
+            staging_path.unlink(missing_ok=True)
+            handle: IO[bytes] = os.fdopen(create_file(staging_path, 0o600), "wb")
+        else:
+            directory.mkdir(parents=True, exist_ok=True)
+            handle = staging_path.open("wb")
         self._assemblies[(command_id, purpose)] = _Assembly(
             purpose=purpose,
             content_type=content_type,
             total_bytes=total_bytes,
             total_chunks=total_chunks,
             staging_path=staging_path,
-            handle=staging_path.open("wb"),
+            handle=handle,
         )
         return evicted
 
