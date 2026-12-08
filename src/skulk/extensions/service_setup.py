@@ -913,100 +913,104 @@ async def remove_service(
     lifecycle_fences = _acquire_lifecycle_fences(configuration, layout)
     held_root_locks: list[RuntimeLock] = []
     try:
-        try:
-            if not is_private_directory(layout.root):
-                raise ValueError("existing service state ownership differs")
-            root_exists = True
-        except FileNotFoundError:
-            root_exists = False
-        had_unit = await asyncio.to_thread(has_registered_service, layout)
-        if not root_exists:
-            if had_unit or layout.scope == "user":
+
+        async def remove() -> dict[str, str | bool]:
+            try:
+                if not is_private_directory(layout.root):
+                    raise ValueError("existing service state ownership differs")
+                current_root_exists = True
+            except FileNotFoundError:
+                current_root_exists = False
+            current_had_unit = await asyncio.to_thread(has_registered_service, layout)
+            if not current_root_exists:
+                if current_had_unit or layout.scope == "user":
+                    await finish_runtime_work(
+                        asyncio.create_task(_register(layout, "uninstall"))
+                    )
+                removed_connection = await asyncio.to_thread(
+                    _remove_connection_record, configuration
+                )
+                return {
+                    "removed": bool(current_had_unit or removed_connection),
+                    "scope": resolved_scope,
+                }
+            held_root_locks.append(RuntimeLock(layout.root, "setup.lock"))
+            try:
+                operation = SetupOperation.model_validate_json(
+                    read_private(layout.root / "setup.json")
+                )
+            except FileNotFoundError:
+                operation = None
+            if (
+                operation is not None
+                and operation.configuration_directory != str(configuration)
+            ):
+                raise ServiceRemovalRefusedError(
+                    "this service is already bound to another Skulk configuration"
+                )
+            try:
+                settings = HostSettings.model_validate_json(
+                    read_private(layout.root / "host.json")
+                )
+            except FileNotFoundError:
+                settings = None
+            if (
+                operation is not None
+                and settings is not None
+                and settings.profile_id is not None
+                and operation.profile_id != settings.profile_id
+            ):
+                raise ValueError("setup profile differs from service identity")
+            profile_id = (
+                operation.profile_id
+                if operation is not None
+                else settings.profile_id
+                if settings is not None
+                else None
+            )
+            if (
+                previous is not None
+                and profile_id is not None
+                and previous.profile_id != profile_id
+            ):
+                raise ServiceRemovalRefusedError(
+                    "Skulk already has a different local service profile"
+                )
+            try:
+                held_root_locks.append(RuntimeLock(layout.root, "attachment.lock"))
+            except BlockingIOError:
+                raise ServiceRemovalRefusedError(
+                    "stop Skulk before removing the plugin service"
+                ) from None
+            report("Stopping and unregistering the plugin service...")
+            if current_had_unit or layout.scope == "user":
                 await finish_runtime_work(
                     asyncio.create_task(_register(layout, "uninstall"))
                 )
+            quiesced = await asyncio.to_thread(
+                _acquire_quiesced_service_locks, layout.root, _REMOVE_QUIESCE_SECONDS
+            )
+            if quiesced is None:
+                raise ServiceRemovalRefusedError(
+                    "a plugin process is still stopping; wait a moment and rerun remove"
+                )
+            held_root_locks.extend(quiesced)
+            report("Removing local plugin service state...")
             removed_connection = await asyncio.to_thread(
                 _remove_connection_record, configuration
             )
+            removed_tree = await asyncio.to_thread(
+                _retire_and_remove_service_tree,
+                layout.root,
+                scope=resolved_scope,
+                held_root_locks=held_root_locks,
+            )
             return {
-                "removed": bool(had_unit or removed_connection),
+                "removed": bool(current_had_unit or removed_connection or removed_tree),
                 "scope": resolved_scope,
             }
-        held_root_locks.append(RuntimeLock(layout.root, "setup.lock"))
-        try:
-            operation = SetupOperation.model_validate_json(
-                read_private(layout.root / "setup.json")
-            )
-        except FileNotFoundError:
-            operation = None
-        if (
-            operation is not None
-            and operation.configuration_directory != str(configuration)
-        ):
-            raise ServiceRemovalRefusedError(
-                "this service is already bound to another Skulk configuration"
-            )
-        try:
-            settings = HostSettings.model_validate_json(
-                read_private(layout.root / "host.json")
-            )
-        except FileNotFoundError:
-            settings = None
-        if (
-            operation is not None
-            and settings is not None
-            and settings.profile_id is not None
-            and operation.profile_id != settings.profile_id
-        ):
-            raise ValueError("setup profile differs from service identity")
-        profile_id = (
-            operation.profile_id
-            if operation is not None
-            else settings.profile_id
-            if settings is not None
-            else None
-        )
-        if (
-            previous is not None
-            and profile_id is not None
-            and previous.profile_id != profile_id
-        ):
-            raise ServiceRemovalRefusedError(
-                "Skulk already has a different local service profile"
-            )
-        try:
-            held_root_locks.append(RuntimeLock(layout.root, "attachment.lock"))
-        except BlockingIOError:
-            raise ServiceRemovalRefusedError(
-                "stop Skulk before removing the plugin service"
-            ) from None
-        report("Stopping and unregistering the plugin service...")
-        if had_unit or layout.scope == "user":
-            await finish_runtime_work(
-                asyncio.create_task(_register(layout, "uninstall"))
-            )
-        quiesced = await asyncio.to_thread(
-            _acquire_quiesced_service_locks, layout.root, _REMOVE_QUIESCE_SECONDS
-        )
-        if quiesced is None:
-            raise ServiceRemovalRefusedError(
-                "a plugin process is still stopping; wait a moment and rerun remove"
-            )
-        held_root_locks.extend(quiesced)
-        report("Removing local plugin service state...")
-        removed_connection = await asyncio.to_thread(
-            _remove_connection_record, configuration
-        )
-        removed_tree = await asyncio.to_thread(
-            _retire_and_remove_service_tree,
-            layout.root,
-            scope=resolved_scope,
-            held_root_locks=held_root_locks,
-        )
-        return {
-            "removed": bool(had_unit or removed_connection or removed_tree),
-            "scope": resolved_scope,
-        }
+
+        return await finish_runtime_work(asyncio.create_task(remove()))
     finally:
         _close_locks(held_root_locks)
         _close_locks(lifecycle_fences)
