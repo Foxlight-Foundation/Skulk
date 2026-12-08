@@ -354,6 +354,17 @@ def test_transcription_result_converts_word_samples_to_seconds() -> None:
         {"id": 0, "text": "hello", "start": 0.0, "end": 0.5, "confidence": 0.9},
         {"id": 1, "text": "world", "start": 0.5, "end": 1.0},
     ]
+    # A model that produced its own segments keeps them, in place of words.
+    _text, _language, phrases = transcription_result(
+        {
+            "text": "hello world",
+            "segments": [{"text": "hello world", "start_sample": 0, "end_sample": 16000}],
+            "words": [{"word": "hello", "start_sample": 0, "end_sample": 8000}],
+            "sample_rate": 16000,
+        },
+        None,
+    )
+    assert phrases == [{"id": 0, "text": "hello world", "start": 0.0, "end": 1.0}]
 
 
 def test_server_config_gives_each_kind_the_entries_it_needs(tmp_path: Path) -> None:
@@ -501,6 +512,9 @@ def test_bundled_voice_is_converted_once_and_request_audio_is_removed(
     assert conversions == [b"mp3 bytes", b"upload"]
     first, second, third = (Path(str(body["voice_ref"])) for body in client.bodies)
     assert first == second and first.is_file()
+    # Staged recordings are readable by this account only.
+    assert first.stat().st_mode & 0o777 == 0o600
+    assert first.parent.stat().st_mode & 0o777 == 0o700
     assert client.bodies[0]["reference_text"] == "Bundled words."
     assert client.bodies[2]["reference_text"] == "Uploaded words."
     assert not third.exists()
@@ -527,7 +541,7 @@ def test_transcription_uploads_once_and_trims_the_text(
             "wav": b"RIFF0000WAVEdata",
             "language": "en",
             "prompt": "Skulk",
-            "details": False,
+            "details": True,
         }
     ]
 

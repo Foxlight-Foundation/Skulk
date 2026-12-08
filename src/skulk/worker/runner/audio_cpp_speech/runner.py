@@ -273,15 +273,15 @@ def transcription_result(
 ) -> TranscriptionResult:
     """Convert the server's transcript JSON into Skulk's result shape.
 
-    Word timings, where the model produced them, become one segment per word;
-    otherwise model segments are used. Offsets arrive as sample counts and are
+    The model's own segments are used when it produced any; otherwise each
+    timed word becomes a segment. Offsets arrive as sample counts and are
     converted to seconds with the rate the server states beside them.
     """
     text = payload.get("text")
     language = payload.get("language")
     rate = _number(payload.get("sample_rate"))
     segments: list[TranscriptionSegment] = []
-    for key, text_key in (("words", "word"), ("segments", "text")):
+    for key, text_key in (("segments", "text"), ("words", "word")):
         items = payload.get(key)
         if not isinstance(items, list) or not items or rate is None or rate <= 0:
             continue
@@ -542,14 +542,14 @@ class Runner(SpeechRunnerShell):
         to this request alone and must be removed afterwards. A bundled voice
         is converted once and kept for the life of the runner.
         """
-        voices = self.work_dir / "voices"
         if params.reference_voice_profile is not None:
             profile = bundled_reference_voice_profile(params.reference_voice_profile)
             staged = self._bundled_voices.get(profile.id)
             if staged is None or not staged.is_file():
-                voices.mkdir(parents=True, exist_ok=True)
-                staged = voices / f"bundled-{profile.sha256[:32]}.wav"
-                staged.write_bytes(to_wav(profile.audio_path.read_bytes()))
+                staged = self._stage_voice(
+                    f"bundled-{profile.sha256[:32]}.wav",
+                    to_wav(profile.audio_path.read_bytes()),
+                )
                 self._bundled_voices[profile.id] = staged
             return staged, profile.transcript, False
         data = params.reference_audio_data
@@ -557,11 +557,28 @@ class Runner(SpeechRunnerShell):
             data = Path(params.reference_audio).read_bytes()
         if data is None:
             return None, None, False
-        voices.mkdir(parents=True, exist_ok=True)
         wav = to_wav(data)
-        staged = voices / f"request-{hashlib.sha256(wav).hexdigest()[:32]}-{os.getpid()}.wav"
-        staged.write_bytes(wav)
+        staged = self._stage_voice(
+            f"request-{hashlib.sha256(wav).hexdigest()[:32]}-{os.getpid()}.wav", wav
+        )
         return staged, params.reference_text, True
+
+    def _stage_voice(self, name: str, wav: bytes) -> Path:
+        """Write a reference recording where only this account can read it.
+
+        A caller's uploaded voice is personal. The directory admits its owner
+        only, and the file is created with owner-only permissions whatever
+        the process's umask is.
+        """
+        voices = self.work_dir / "voices"
+        voices.mkdir(mode=0o700, parents=True, exist_ok=True)
+        voices.chmod(0o700)
+        staged = voices / name
+        descriptor = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(wav)
+        staged.chmod(0o600)
+        return staged
 
     def _run_tts(self, task: SpeechSynthesis) -> tuple[bytes, int]:
         """Synthesize the whole response and encode it once."""
@@ -712,7 +729,9 @@ class Runner(SpeechRunnerShell):
             )
         client = self._client()
         wav = self._uploaded_wav(params)
-        details = params.word_timestamps or bool(params.timestamp_granularities)
+        # Always the detailed route: it returns the same text plus the
+        # language and timings the model produced, which the API needs for
+        # subtitle and verbose formats whether or not the caller set a flag.
         payload = self._cancellable(
             task.task_id,
             lambda: client.transcribe(
@@ -720,7 +739,7 @@ class Runner(SpeechRunnerShell):
                 wav=wav,
                 language=params.language,
                 prompt=self._recognition_context(params),
-                details=details,
+                details=True,
             ),
         )
         if payload is None:

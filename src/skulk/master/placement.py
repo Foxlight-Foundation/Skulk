@@ -235,6 +235,15 @@ def _vllm_placement_build(backend: str, resources: NodeResources) -> str | None:
     return build
 
 
+def _speech_placement_build(backend: str, resources: NodeResources) -> str | None:
+    """Return the audio.cpp speech build a lane runs, or would install."""
+    return resources.engine_builds.get(backend) or (
+        resources.installable_engine_builds.get(backend)
+        if backend in resources.on_demand_backends
+        else None
+    )
+
+
 def _comfy_placement_build(card: ModelCard, backend: str, resources: NodeResources) -> str | None:
     """Bind new LTX instances to an issued overlay while retaining ordinary base use."""
     from skulk.provisioning.comfy_extension import extension_for_build
@@ -466,6 +475,25 @@ def add_instance_to_placements(
                         resolved_shards[runner_id] = shard.model_copy(
                             update={"resolved_engine_build": build}
                         )
+                elif (
+                    engine_of(shard.resolved_backend) == "audio_cpp_speech"
+                    and shard.resolved_engine_build is None
+                ):
+                    # The runner starts only the build its shard names, and an
+                    # on-demand install needs it to pick the wheel.
+                    build = (
+                        _speech_placement_build(shard.resolved_backend, resources)
+                        if resources is not None
+                        else None
+                    )
+                    if build is None:
+                        raise PlacementError(
+                            "Exact speech placement lacks a verified engine build "
+                            "for the requested lane"
+                        )
+                    resolved_shards[runner_id] = shard.model_copy(
+                        update={"resolved_engine_build": build}
+                    )
                 elif engine_of(shard.resolved_backend) == "comfy" and shard.resolved_engine_build is None:
                     if resources is None:
                         raise PlacementError("Backend telemetry is required for exact Comfy placement")
@@ -511,6 +539,16 @@ def add_instance_to_placements(
                 build = _vllm_placement_build(backend, resources)
                 if build is not None:
                     updates["resolved_engine_build"] = build
+            if (
+                engine_of(backend) == "audio_cpp_speech"
+                and shard.resolved_engine_build is None
+            ):
+                build = _speech_placement_build(backend, resources)
+                if build is None:
+                    raise PlacementError(
+                        "Exact speech placement lacks a verified engine build"
+                    )
+                updates["resolved_engine_build"] = build
             if engine_of(backend) == "comfy" and shard.resolved_engine_build is None:
                 build = _comfy_placement_build(shard.model_card, backend, resources)
                 if build is not None:
