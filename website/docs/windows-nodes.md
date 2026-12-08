@@ -210,27 +210,33 @@ To stop the service and keep it stopped: open **Task Scheduler**, select
 that order. Disabled first, the task is not started again by the next minute.
 Enable it again to bring the service back.
 
-Skulk has no command that removes the service on Windows yet. It can be
-removed by hand, and it has three parts. Remove all three, with Skulk stopped:
+To remove the plugin service completely (with Skulk stopped first), run one
+command in an ordinary PowerShell window:
 
-1. Stop the node (**Ctrl+Break** in its window).
+```powershell
+# Packaged Windows app:
+& "$env:LOCALAPPDATA\Programs\Skulk\python\Scripts\skulk-plugin-service.exe" remove
+
+# Source checkout:
+uv run skulk-plugin-service remove
+```
+
+`skulk-plugin-service remove` verifies that the task and service folder belong
+to this account and Skulk configuration, stops the manager and any running
+plugin owners, deletes the Task Scheduler task, removes the local connection
+record (`%USERPROFILE%\.skulk\managed-service\connection.json`), and deletes
+`%LOCALAPPDATA%\Skulk\plugins`. After that the node reads as never set up, and
+opening **Plugins** sets the service up again from nothing.
+
+If you ever need to remove the three parts by hand instead (with Skulk stopped):
+
+1. Stop the node (**Stop Skulk** in the notification-area menu, or
+   **Ctrl+Break** in its window).
 2. In Task Scheduler, **Disable**, **End** and then **Delete** the task.
-3. Delete the folder `%LOCALAPPDATA%\Skulk\plugins`. If Windows says a file
-   is in use, the service is still ending: wait a few seconds and try again.
-4. Delete the folder `managed-service` inside the node's settings folder
-   (`%USERPROFILE%\.skulk`). It holds the node's own record of its
-   connection to the service.
-
-After that the node reads as never set up, and opening Plugins sets the
-service up again from nothing. On the test machine that was done with the
-task's three steps given as commands, not by clicking, and with no plugin
-installed.
-
-**Do not skip step 4.** With the task and the folder gone and that record
-still there, the node tries to set the service up again by itself and fails
-with "Skulk already has a different local service profile", and **Try again**
-fails the same way. The way out of that state was not tested as such, but it
-is the same list again: stop the node, and remove the folder and the record.
+3. Delete `%USERPROFILE%\.skulk\managed-service` (the node's connection record)
+   and `%LOCALAPPDATA%\Skulk\plugins` (if Windows says a file is in use, wait a
+   few seconds for the service to finish exiting and try again). Always delete
+   `managed-service` too so a later setup does not see a stale profile record.
 
 ### If setup says a path is too long
 

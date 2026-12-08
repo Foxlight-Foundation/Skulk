@@ -659,3 +659,103 @@ def test_the_catalog_command_reads_either_reply_shape(
         service_setup.main()
         assert json.loads(capsys.readouterr().out) == review
     assert sent == [CatalogRequest(action="read_catalog")] * 2
+
+
+@posix_only
+@pytest.mark.parametrize("target", ["macos-arm64", "ubuntu-24.04-x86_64"])
+def test_system_uninstall_stops_disables_and_unlinks_verified_unit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target: Literal["macos-arm64", "ubuntu-24.04-x86_64"],
+) -> None:
+    unit = tmp_path / (
+        "foundation.foxlight.skulk.plugins.u1001.plist"
+        if target == "macos-arm64"
+        else "foundation.foxlight.skulk.plugins.u1001.service"
+    )
+    layout = ServiceLayout(target, 1001, 1001, "owner", "owners")
+    unit.write_bytes(layout.definition(Path("/opt/python/bin/python")))
+    unit.chmod(0o644)
+
+    def service_unit(_self: ServiceLayout) -> Path:
+        return unit
+
+    def open_parent(path: Path) -> int:
+        return os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+
+    commands: list[tuple[str, ...]] = []
+
+    def run(
+        arguments: tuple[str, ...], **_options: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        commands.append(tuple(arguments))
+        output = b"ActiveState=inactive\nMainPID=0\n" if "show" in arguments else b""
+        return subprocess.CompletedProcess(arguments, 0, output, b"")
+
+    def existing(_layout: ServiceLayout) -> bytes | None:
+        if not unit.exists():
+            return None
+        content = unit.read_bytes()
+        layout.verify_existing(content)
+        return content
+
+    monkeypatch.setattr(ServiceLayout, "unit", property(service_unit))
+    monkeypatch.setattr(service_registration.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(service_registration, "_directory", open_parent)
+    monkeypatch.setattr(service_registration, "_existing", existing)
+    monkeypatch.setattr(service_registration.subprocess, "run", run)
+
+    service_registration.register(layout, "uninstall")
+    assert not unit.exists()
+    if target == "macos-arm64":
+        assert commands == [
+            ("/bin/launchctl", "bootout", f"system/{layout.label}"),
+            ("/bin/launchctl", "disable", f"system/{layout.label}"),
+        ]
+    else:
+        assert commands[0] == ("/usr/bin/systemctl", "stop", unit.name)
+        assert commands[1][:2] == ("/usr/bin/systemctl", "show")
+        assert commands[2:] == [
+            ("/usr/bin/systemctl", "disable", unit.name),
+            ("/usr/bin/systemctl", "daemon-reload"),
+        ]
+
+    commands.clear()
+    service_registration.register(layout, "uninstall")
+    assert commands == []
+
+
+def test_main_remove_prints_json_and_actionable_refusal(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    scopes: list[str | None] = []
+
+    async def succeed(
+        scope: Literal["system", "user"] | None = None,
+    ) -> dict[str, str | bool]:
+        scopes.append(scope)
+        return {"removed": True, "scope": scope or "user"}
+
+    monkeypatch.setattr(service_setup, "remove_service", succeed)
+    monkeypatch.setattr(sys, "argv", ["skulk-plugin-service", "remove"])
+    service_setup.main()
+    assert json.loads(capsys.readouterr().out) == {"removed": True, "scope": "user"}
+
+    monkeypatch.setattr(sys, "argv", ["skulk-plugin-service", "remove", "--system"])
+    service_setup.main()
+    assert json.loads(capsys.readouterr().out) == {"removed": True, "scope": "system"}
+    assert scopes == [None, "system"]
+
+    async def refuse(
+        _scope: Literal["system", "user"] | None = None,
+    ) -> dict[str, str | bool]:
+        raise service_setup.ServiceRemovalRefusedError(
+            "stop Skulk before removing the plugin service"
+        )
+
+    monkeypatch.setattr(service_setup, "remove_service", refuse)
+    monkeypatch.setattr(sys, "argv", ["skulk-plugin-service", "remove"])
+    with pytest.raises(SystemExit) as exited:
+        service_setup.main()
+    assert exited.value.code == 1
+    assert "stop Skulk before removing the plugin service" in capsys.readouterr().err
