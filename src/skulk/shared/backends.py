@@ -598,7 +598,7 @@ _ENGINE_HARDWARE: Final[dict[EngineType, tuple[str, frozenset[str]]]] = {
         frozenset({"platform:darwin"}),
     ),
     "comfy": (
-        "a Linux machine with an NVIDIA GPU or an AMD Strix Halo GPU",
+        "a Linux or Windows machine with an NVIDIA GPU, or a Linux machine with an AMD Strix Halo GPU",
         frozenset({"nvidia", "amd:pci-1002-1586"}),
     ),
 }

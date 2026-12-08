@@ -68,6 +68,9 @@ def find_orphaned_comfy_pids(proc_root: Path = Path("/proc"), marker_dir: Path |
 
 def sweep_orphaned_comfy_servers() -> int:
     """Kill orphaned Skulk-launched ComfyUI servers; return how many died."""
+    if os.name == "nt":
+        # Windows binds ComfyUI to a kill-on-close Win32 Job Object.
+        return 0
     killed = 0
     proc_root = Path("/proc")
     marker = str(launch_marker_dir().resolve()) + os.sep

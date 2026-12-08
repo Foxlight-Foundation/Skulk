@@ -5,25 +5,263 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import sys
 import time
+from dataclasses import dataclass
+from typing import Any, Protocol
+from weakref import WeakKeyDictionary
 
 import psutil
+
+if sys.platform == "win32":
+    import ctypes
+    import ctypes.wintypes as wt
+    from collections.abc import Callable, Sequence
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _WAIT_OBJECT_0 = 0
+    _SYNCHRONIZE = 0x00100000
+    _JOB_OBJECT_BASIC_LIMIT_INFORMATION = 2
+    _JOB_OBJECT_BASIC_PROCESS_ID_LIST = 3
+    _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+    _JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+
+    class _JobBasicLimits(ctypes.Structure):
+        LimitFlags: int
+        ActiveProcessLimit: int
+        _fields_ = (
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wt.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wt.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wt.DWORD),
+            ("SchedulingClass", wt.DWORD),
+        )
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = (
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        )
+
+    class _JobExtendedLimits(ctypes.Structure):
+        BasicLimitInformation: _JobBasicLimits
+        _fields_ = (
+            ("BasicLimitInformation", _JobBasicLimits),
+            ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        )
+
+    _kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wt.LPCWSTR)
+    _kernel32.CreateJobObjectW.restype = wt.HANDLE
+    _create_job: Callable[[object, str | None], int | None] = (
+        _kernel32.CreateJobObjectW
+    )
+
+    _kernel32.SetInformationJobObject.argtypes = (
+        wt.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wt.DWORD,
+    )
+    _kernel32.SetInformationJobObject.restype = wt.BOOL
+    _set_job_info: Callable[[int, int, object, int], int] = (
+        _kernel32.SetInformationJobObject
+    )
+
+    _kernel32.QueryInformationJobObject.argtypes = (
+        wt.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wt.DWORD,
+        ctypes.POINTER(wt.DWORD),
+    )
+    _kernel32.QueryInformationJobObject.restype = wt.BOOL
+    _query_job_info: Callable[[int, int, object, int, object], int] = (
+        _kernel32.QueryInformationJobObject
+    )
+
+    _kernel32.AssignProcessToJobObject.argtypes = (wt.HANDLE, wt.HANDLE)
+    _kernel32.AssignProcessToJobObject.restype = wt.BOOL
+    _assign_job: Callable[[int, int], int] = _kernel32.AssignProcessToJobObject
+
+    _kernel32.TerminateJobObject.argtypes = (wt.HANDLE, wt.UINT)
+    _kernel32.TerminateJobObject.restype = wt.BOOL
+    _terminate_job: Callable[[int, int], int] = _kernel32.TerminateJobObject
+
+    _kernel32.TerminateProcess.argtypes = (wt.HANDLE, wt.UINT)
+    _kernel32.TerminateProcess.restype = wt.BOOL
+    _terminate_process: Callable[[int, int], int] = _kernel32.TerminateProcess
+
+    _kernel32.WaitForSingleObject.argtypes = (wt.HANDLE, wt.DWORD)
+    _kernel32.WaitForSingleObject.restype = wt.DWORD
+    _wait_single: Callable[[int, int], int] = _kernel32.WaitForSingleObject
+
+    _kernel32.GetExitCodeProcess.argtypes = (wt.HANDLE, ctypes.POINTER(wt.DWORD))
+    _kernel32.GetExitCodeProcess.restype = wt.BOOL
+    _get_exit_code: Callable[[int, object], int] = _kernel32.GetExitCodeProcess
+
+    _kernel32.OpenProcess.argtypes = (wt.DWORD, wt.BOOL, wt.DWORD)
+    _kernel32.OpenProcess.restype = wt.HANDLE
+    _open_process: Callable[[int, bool, int], int | None] = _kernel32.OpenProcess
+
+    _kernel32.CloseHandle.argtypes = (wt.HANDLE,)
+    _kernel32.CloseHandle.restype = wt.BOOL
+    _close_handle: Callable[[int], int] = _kernel32.CloseHandle
+
+    _ATTACHED_JOBS: WeakKeyDictionary[subprocess.Popen[Any], int] = WeakKeyDictionary()
+
+    def _process_handle[Output: (str, bytes)](
+        process: subprocess.Popen[Output],
+    ) -> int:
+        raw_handle: object = getattr(process, "_handle", None)
+        if not isinstance(raw_handle, int):
+            raise RuntimeError("Windows subprocess lacks a Win32 process handle")
+        return raw_handle
+
+    def attach_windows_process_job[Output: (str, bytes)](
+        process: subprocess.Popen[Output], *, kill_on_close: bool = False
+    ) -> None:
+        """Bind ``process`` and its descendants to an owned Win32 Job Object."""
+        if process in _ATTACHED_JOBS:
+            return
+        job = _create_job(None, None)
+        if not job:
+            raise ctypes.WinError(ctypes.get_last_error(), "CreateJobObject")
+        try:
+            if kill_on_close:
+                limits = _JobExtendedLimits()
+                limits.BasicLimitInformation.LimitFlags = (
+                    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                )
+                if not _set_job_info(
+                    job,
+                    _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    ctypes.byref(limits),
+                    ctypes.sizeof(limits),
+                ):
+                    raise ctypes.WinError(
+                        ctypes.get_last_error(), "SetInformationJobObject"
+                    )
+            process_handle = _process_handle(process)
+            if (
+                not _assign_job(job, process_handle)
+                and _wait_single(process_handle, 0) != _WAIT_OBJECT_0
+            ):
+                raise ctypes.WinError(
+                    ctypes.get_last_error(), "AssignProcessToJobObject"
+                )
+        except BaseException:
+            _close_handle(job)
+            raise
+        _ATTACHED_JOBS[process] = int(job)
+
+    def _job_member_handles(job: int) -> list[int]:
+        count = 64
+        while True:
+            class _PidList(ctypes.Structure):
+                NumberOfProcessIdsInList: int
+                ProcessIdList: Sequence[int]
+                _fields_ = (
+                    ("NumberOfAssignedProcesses", wt.DWORD),
+                    ("NumberOfProcessIdsInList", wt.DWORD),
+                    ("ProcessIdList", ctypes.c_size_t * count),
+                )
+
+            info = _PidList()
+            if _query_job_info(
+                job,
+                _JOB_OBJECT_BASIC_PROCESS_ID_LIST,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+                None,
+            ):
+                handles: list[int] = []
+                for idx in range(info.NumberOfProcessIdsInList):
+                    pid = int(info.ProcessIdList[idx])
+                    handle = _open_process(_SYNCHRONIZE, False, pid)
+                    if handle:
+                        handles.append(int(handle))
+                return handles
+            if ctypes.get_last_error() != 234:  # ERROR_MORE_DATA
+                return []
+            count *= 2
+else:
+
+    def attach_windows_process_job[Output: (str, bytes)](
+        process: subprocess.Popen[Output], *, kill_on_close: bool = False
+    ) -> None:
+        """No-op on POSIX where ``start_new_session=True`` isolates the group."""
+        del process, kill_on_close
+
+
+class ProcessExitObservation(Protocol):
+    """Platform-neutral shape matching ``os.waitid_result`` fields."""
+
+    @property
+    def si_pid(self) -> int: ...
+    @property
+    def si_uid(self) -> int: ...
+    @property
+    def si_signo(self) -> int: ...
+    @property
+    def si_status(self) -> int: ...
+    @property
+    def si_code(self) -> int: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _WindowsProcessExit:
+    si_pid: int
+    si_uid: int
+    si_signo: int
+    si_status: int
+    si_code: int
 
 
 def observe_process_exit[Output: (str, bytes)](
     process: subprocess.Popen[Output],
-) -> os.waitid_result | None:
+) -> ProcessExitObservation | None:
     """Observe an owned child's exit without reaping it or releasing its PID.
 
     Return None while running, otherwise its exit status. Callers must not
     poll or wait for the child before terminating its owned process group.
     """
+    if sys.platform == "win32":
+        process_handle = _process_handle(process)
+        if _wait_single(process_handle, 0) != _WAIT_OBJECT_0:
+            return None
+        code = wt.DWORD()
+        status = (
+            int(code.value)
+            if _get_exit_code(process_handle, ctypes.byref(code))
+            else 1
+        )
+        return _WindowsProcessExit(
+            si_pid=process.pid,
+            si_uid=0,
+            si_signo=0,
+            si_status=status,
+            si_code=1,
+        )
     return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
 
 
 def _signal_group[Output: (str, bytes)](
     process: subprocess.Popen[Output], sent: signal.Signals
 ) -> None:
+    assert sys.platform != "win32"
     try:
         os.killpg(process.pid, sent)
     except ProcessLookupError:
@@ -45,6 +283,7 @@ def _signal_group[Output: (str, bytes)](
 
 def _group_is_running(identity: int) -> bool:
     """Observe actual group members without reaping or releasing its leader."""
+    assert sys.platform != "win32"
     for identifier in psutil.pids():
         try:
             if (
@@ -65,16 +304,58 @@ def terminate_process_group[Output: (str, bytes)](
 ) -> None:
     """Terminate an owned session and reap its leader after signalling descendants.
 
-    The child must have been started with start_new_session=True and remain
-    unreaped. Send TERM, allow the leader its grace interval, then send KILL
-    before waiting. Real permission failures propagate to the supervisor.
-    With confirm_members, retain the unreaped leader until every actual member
-    is absent or a zombie. A timeout preserves ownership for an explicit retry.
+    The child must have been started with start_new_session=True (or attached to
+    an owned Win32 Job Object on Windows) and remain unreaped. Send TERM, allow
+    the leader its grace interval, then send KILL before waiting. Real permission
+    failures propagate to the supervisor. With confirm_members, retain the
+    unreaped leader until every actual member is absent or a zombie. A timeout
+    preserves ownership for an explicit retry.
     """
     # A caller that already reaped the leader no longer owns this numeric
     # group identity. Refuse before signalling a potentially reused PID.
     if process.returncode is not None:
         raise ValueError("cannot stop a process group after its leader was reaped")
+    if sys.platform == "win32":
+        del grace_seconds
+        job = _ATTACHED_JOBS.get(process)
+        member_handles: list[int] = []
+        try:
+            if job is not None:
+                freeze = _JobBasicLimits()
+                freeze.LimitFlags = _JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+                freeze.ActiveProcessLimit = 1
+                _ = _set_job_info(
+                    job,
+                    _JOB_OBJECT_BASIC_LIMIT_INFORMATION,
+                    ctypes.byref(freeze),
+                    ctypes.sizeof(freeze),
+                )
+                member_handles = _job_member_handles(job)
+                _ = _terminate_job(job, 1)
+            process_handle = _process_handle(process)
+            _ = _terminate_process(process_handle, 1)
+            if confirm_members and member_handles:
+                deadline = time.monotonic() + 3
+                remaining: list[int] = list(member_handles)
+                while remaining:
+                    remaining = [
+                        handle
+                        for handle in remaining
+                        if _wait_single(handle, 0) != _WAIT_OBJECT_0
+                    ]
+                    if not remaining:
+                        break
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(process.args, 3)
+                    time.sleep(0.025)
+        finally:
+            for handle in member_handles:
+                _close_handle(handle)
+        _ = process.wait(timeout=3)
+        popped = _ATTACHED_JOBS.pop(process, None)
+        if popped is not None:
+            _close_handle(popped)
+        return
     observe_process_exit(process)
     _signal_group(process, signal.SIGTERM)
     deadline = time.monotonic() + grace_seconds
@@ -88,4 +369,4 @@ def terminate_process_group[Output: (str, bytes)](
                 # Do not reap/release the group identity on an incomplete drain.
                 raise subprocess.TimeoutExpired(process.args, 3)
             time.sleep(0.025)
-    process.wait(timeout=3)
+    _ = process.wait(timeout=3)

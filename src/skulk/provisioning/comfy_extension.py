@@ -14,6 +14,7 @@ import os
 import platform
 import re
 import shutil
+import stat
 import tempfile
 import threading
 import zipfile
@@ -21,9 +22,14 @@ from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Annotated, Final, Literal, final
 
+from filelock import FileLock, Timeout
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from skulk.provisioning.manifest import COMFY_PIN, COMFY_TORCH_WHEELS
+from skulk.provisioning.manifest import (
+    COMFY_PIN,
+    comfy_torch_wheels_for_platform,
+    normalize_comfy_machine,
+)
 from skulk.shared.constants import SKULK_ENGINES_DIR
 
 if TYPE_CHECKING:
@@ -317,6 +323,29 @@ Probe = Callable[[Path, Path, str, str, threading.Event], None]
 """Verify the package protocol and actual selected GPU before advertising readiness."""
 
 
+def _rmtree_readonly(path: Path, *, ignore_errors: bool = False) -> None:
+    """Remove a directory tree, clearing read-only bits on 0o444 extracted files."""
+
+    def on_exc(
+        func: Callable[..., object], failed_path: str, exc: BaseException
+    ) -> None:
+        if isinstance(exc, PermissionError):
+            try:
+                os.chmod(failed_path, stat.S_IWRITE | stat.S_IREAD)
+                _ = func(failed_path)
+                return
+            except OSError:
+                if ignore_errors:
+                    return
+                raise
+        if not ignore_errors:
+            raise exc
+
+    if not path.exists() and not path.is_symlink():
+        return
+    shutil.rmtree(path, onexc=on_exc)
+
+
 def install_extension_payload(
     wheel: ComfyExtensionWheel,
     base_build: str,
@@ -339,50 +368,48 @@ def install_extension_payload(
     root.parent.mkdir(parents=True, exist_ok=True)
     # Base Comfy uses its own install lock; this lock isolates an immutable
     # overlay and remains interruptible while another instance installs it.
-    import fcntl
-
-    with root.with_suffix(".lock").open("a+b") as lock:
-        while True:
+    lock = FileLock(str(root.with_suffix(".lock")))
+    while True:
+        if stop.is_set():
+            raise InterruptedError("Comfy extension installation cancelled")
+        try:
+            lock.acquire(timeout=0.1)
+            break
+        except Timeout:
+            continue
+    try:
+        existing = verify_extension_root(root, wheel, base_build, interpreter)
+        if existing is not None:
+            probe(interpreter, existing, base_build, backend, stop)
+            return existing
+        stage = Path(tempfile.mkdtemp(prefix=f".{root.name}-", dir=root.parent))
+        try:
+            archive = stage / wheel.filename
+            download(wheel.url, archive, wheel.size_bytes, stop)
             if stop.is_set():
                 raise InterruptedError("Comfy extension installation cancelled")
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                _ = stop.wait(0.1)
-        try:
-            existing = verify_extension_root(root, wheel, base_build, interpreter)
-            if existing is not None:
-                probe(interpreter, existing, base_build, backend, stop)
-                return existing
-            stage = Path(tempfile.mkdtemp(prefix=f".{root.name}-", dir=root.parent))
-            try:
-                archive = stage / wheel.filename
-                download(wheel.url, archive, wheel.size_bytes, stop)
-                if stop.is_set():
-                    raise InterruptedError("Comfy extension installation cancelled")
-                if archive.stat().st_size != wheel.size_bytes or _sha256(archive) != wheel.sha256:
-                    raise ValueError("downloaded Comfy extension differs from its published digest or size")
-                _extract_package(archive, stage, wheel)
-                record = {"base_build": base_build, "interpreter": _interpreter_identity(interpreter), "payload_sha256": wheel.payload_sha256}
-                _ = (stage / "installed.json").write_text(json.dumps(record, sort_keys=True) + "\n")
-                package = verify_extension_root(stage, wheel, base_build, interpreter)
-                if package is None:
-                    raise ValueError("staged Comfy extension failed archive-backed integrity")
-                probe(interpreter, package, base_build, backend, stop)
-                if stop.is_set():
-                    raise InterruptedError("Comfy extension installation cancelled")
-                if root.exists():
-                    shutil.rmtree(root)
-                os.replace(stage, root)
-                installed = verify_extension_root(root, wheel, base_build, interpreter)
-                if installed is None:
-                    raise ValueError("installed Comfy extension lost its verified payload")
-                return installed
-            finally:
-                shutil.rmtree(stage, ignore_errors=True)
+            if archive.stat().st_size != wheel.size_bytes or _sha256(archive) != wheel.sha256:
+                raise ValueError("downloaded Comfy extension differs from its published digest or size")
+            _extract_package(archive, stage, wheel)
+            record = {"base_build": base_build, "interpreter": _interpreter_identity(interpreter), "payload_sha256": wheel.payload_sha256}
+            _ = (stage / "installed.json").write_text(json.dumps(record, sort_keys=True) + "\n")
+            package = verify_extension_root(stage, wheel, base_build, interpreter)
+            if package is None:
+                raise ValueError("staged Comfy extension failed archive-backed integrity")
+            probe(interpreter, package, base_build, backend, stop)
+            if stop.is_set():
+                raise InterruptedError("Comfy extension installation cancelled")
+            if root.exists():
+                _rmtree_readonly(root)
+            os.replace(stage, root)
+            installed = verify_extension_root(root, wheel, base_build, interpreter)
+            if installed is None:
+                raise ValueError("installed Comfy extension lost its verified payload")
+            return installed
         finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+            _rmtree_readonly(stage, ignore_errors=True)
+    finally:
+        lock.release()
 
 
 def _download(url: str, destination: Path, expected_size: int, stop: threading.Event) -> None:
@@ -488,7 +515,7 @@ def comfy_extension_inventory(
     and never replaced with a managed base to make an overlay fit.
     """
     published = published_extensions()
-    if not published or facts.platform != "linux":
+    if not published or facts.platform not in ("linux", "win32"):
         return {}, {}
     from skulk.facts.derive import derive_node_backends
     from skulk.facts.inventory import comfy_base_build
@@ -507,8 +534,10 @@ def comfy_extension_inventory(
             interpreter = Path(facts.comfy_binary.configured_path)
             bases = {backend: base for backend in derive_node_backends(facts).installed_backends if backend in ("comfy-cuda", "comfy-rocm")}
     else:
+        wheel_table = comfy_torch_wheels_for_platform(facts.platform)
+        machine = normalize_comfy_machine(platform.machine())
         for variant in comfy_on_demand_variants(facts, environ=env):
-            wheels = COMFY_TORCH_WHEELS.get((platform.machine(), variant), ())
+            wheels = wheel_table.get((machine, variant), ())
             torch_wheel = next((wheel for wheel in wheels if wheel.name == "torch"), None)
             if torch_wheel is not None:
                 bases[f"comfy-{variant}"] = f"comfy@{COMFY_PIN}/torch@{torch_wheel.version}"

@@ -20,6 +20,7 @@ disk.
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import os
@@ -28,31 +29,42 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Final, cast
+from weakref import WeakKeyDictionary
 
+import httpx
 from loguru import logger
 
 from skulk.provisioning.llama_server import AUTOPROVISION_OPT_OUT_ENV
 from skulk.provisioning.manifest import (
+    COMFY_ARCHIVE_SHA256,
+    COMFY_ARCHIVE_URL,
     COMFY_INSTALL_FREE_BYTES,
     COMFY_PIN,
     COMFY_PYTHON,
     COMFY_REPOSITORY,
     COMFY_ROCM_PCI_DEVICE_IDS,
-    COMFY_TORCH_WHEELS,
     EngineVariant,
     PinnedWheel,
+    comfy_torch_wheels_for_platform,
+    normalize_comfy_machine,
     wheel_set_digest,
 )
-from skulk.shared.backends import COMFY_BIN_ENV, COMFY_ROOT_ENV
+from skulk.shared.backends import (
+    COMFY_BIN_ENV,
+    COMFY_ROOT_ENV,
+    _is_executable_file,  # pyright: ignore[reportPrivateUsage]
+)
 from skulk.shared.constants import SKULK_ENABLE_VIDEO_MODELS, SKULK_ENGINES_DIR
 from skulk.shared.types.node_facts import NodeFacts
+from skulk.utils.process_groups import attach_windows_process_job
 
 _CLONE_TIMEOUT_SECONDS: Final = 600.0
 _VENV_TIMEOUT_SECONDS: Final = 300.0
@@ -108,24 +120,30 @@ def select_comfy_variant_chain(facts: NodeFacts) -> tuple[EngineVariant, ...]:
     node returns nothing until the ROCm wheel set is recorded, rather than
     provisioning an environment that cannot drive its GPU.
     """
-    if facts.platform != "linux":
+    if facts.platform not in ("linux", "win32"):
         return ()
-    machine = platform_module.machine()
+    machine = normalize_comfy_machine(platform_module.machine())
+    wheel_table = comfy_torch_wheels_for_platform(facts.platform)
     wanted: tuple[EngineVariant, ...]
     if facts.gpus_of("nvidia"):
         wanted = ("cuda",)
-    elif any(
+    elif facts.platform == "linux" and any(
         gpu.pci_device_id in COMFY_ROCM_PCI_DEVICE_IDS for gpu in facts.gpus_of("amd")
     ):
-        # The ROCm wheel set is built for one GPU architecture; another AMD
-        # GPU would install gigabytes it cannot use.
+        # The ROCm wheel set is built for one GPU architecture on Linux;
+        # another AMD GPU would install gigabytes it cannot use.
         wanted = ("rocm",)
     else:
         return ()
-    return tuple(variant for variant in wanted if (machine, variant) in COMFY_TORCH_WHEELS)
+    return tuple(variant for variant in wanted if (machine, variant) in wheel_table)
 
 
-def managed_comfy_root(variant: EngineVariant, machine: str | None = None) -> Path:
+def managed_comfy_root(
+    variant: EngineVariant,
+    machine: str | None = None,
+    *,
+    platform_name: str | None = None,
+) -> Path:
     """Directory holding one managed install (checkout plus environment).
 
     Keyed by the ComfyUI pin, the variant, and the wheel set's digest, so an
@@ -134,13 +152,21 @@ def managed_comfy_root(variant: EngineVariant, machine: str | None = None) -> Pa
     machine and variant pair keys under the variant alone, where nothing is
     ever provisioned.
     """
-    wheels = COMFY_TORCH_WHEELS.get((machine or platform_module.machine(), variant))
-    key = variant if wheels is None else f"{variant}-{wheel_set_digest(wheels)[:_DIGEST_KEY_LENGTH]}"
+    normalized = normalize_comfy_machine(machine or platform_module.machine())
+    wheel_table = comfy_torch_wheels_for_platform(platform_name or sys.platform)
+    wheels = wheel_table.get((normalized, variant))
+    key = (
+        variant
+        if wheels is None
+        else f"{variant}-{wheel_set_digest(wheels)[:_DIGEST_KEY_LENGTH]}"
+    )
     return SKULK_ENGINES_DIR / "comfy" / COMFY_PIN / key
 
 
-def comfy_interpreter(root: Path) -> Path:
+def comfy_interpreter(root: Path, *, platform_name: str | None = None) -> Path:
     """The managed environment's interpreter under ``root``."""
+    if (platform_name or sys.platform) == "win32":
+        return root / VENV_DIRNAME / "Scripts" / "python.exe"
     return root / VENV_DIRNAME / "bin" / "python"
 
 
@@ -149,13 +175,12 @@ def comfy_checkout(root: Path) -> Path:
     return root / CHECKOUT_DIRNAME
 
 
-def _install_complete(root: Path) -> bool:
-    interpreter = comfy_interpreter(root)
+def _install_complete(root: Path, *, platform_name: str | None = None) -> bool:
+    interpreter = comfy_interpreter(root, platform_name=platform_name)
     return (
         (root / RECORD_FILENAME).is_file()
         and (comfy_checkout(root) / "main.py").is_file()
-        and interpreter.is_file()
-        and os.access(interpreter, os.X_OK)
+        and _is_executable_file(str(interpreter))
     )
 
 
@@ -183,26 +208,42 @@ def _record_matches(root: Path, wheels: Sequence[PinnedWheel]) -> bool:
     return hashes == {wheel.sha256 for wheel in wheels}
 
 
-def _existing_install(variant: EngineVariant, machine: str) -> Path | None:
+def _existing_install(
+    variant: EngineVariant,
+    machine: str,
+    *,
+    platform_name: str | None = None,
+) -> Path | None:
     """A complete install for this wheel set: the digest-keyed root, or a legacy
     root whose record proves it was built on exactly these wheels. An install
     made before roots carried the digest is reused rather than rebuilt, so an
     upgraded node keeps the engine it already has without downloading it."""
-    root = managed_comfy_root(variant, machine)
-    if _install_complete(root):
+    effective_platform = platform_name or sys.platform
+    normalized = normalize_comfy_machine(machine)
+    root = managed_comfy_root(variant, normalized, platform_name=effective_platform)
+    if _install_complete(root, platform_name=effective_platform):
         return root
-    wheels = COMFY_TORCH_WHEELS.get((machine, variant))
+    wheels = comfy_torch_wheels_for_platform(effective_platform).get(
+        (normalized, variant)
+    )
     legacy = _legacy_comfy_root(variant)
-    if wheels is not None and legacy != root and _install_complete(legacy) and _record_matches(legacy, wheels):
+    if (
+        wheels is not None
+        and legacy != root
+        and _install_complete(legacy, platform_name=effective_platform)
+        and _record_matches(legacy, wheels)
+    ):
         return legacy
     return None
 
 
 def managed_comfy_install(facts: NodeFacts) -> Path | None:
     """The complete managed install this node would use, if one is on disk."""
-    machine = platform_module.machine()
+    machine = normalize_comfy_machine(platform_module.machine())
     for variant in select_comfy_variant_chain(facts):
-        existing = _existing_install(variant, machine)
+        existing = _existing_install(
+            variant, machine, platform_name=facts.platform
+        )
         if existing is not None:
             return existing
     return None
@@ -223,10 +264,12 @@ def _uv_executable() -> str | None:
         located = find_uv_bin()
     except (ImportError, AttributeError, FileNotFoundError):
         located = None
-    if located is not None and os.access(located, os.X_OK):
+    if located is not None and _is_executable_file(located):
         return located
-    sibling = Path(sys.executable).parent / "uv"
-    return str(sibling) if sibling.is_file() and os.access(sibling, os.X_OK) else None
+    sibling = Path(sys.executable).parent / (
+        "uv.exe" if os.name == "nt" else "uv"
+    )
+    return str(sibling) if _is_executable_file(str(sibling)) else None
 
 
 def _tool_path(name: str) -> str | None:
@@ -289,7 +332,69 @@ def _write_requirements(root: Path, wheels: Sequence[PinnedWheel]) -> tuple[Path
     return requirements, constraints
 
 
-def provision_comfy(variant: EngineVariant, *, run: Runner = subprocess.run) -> Path:
+_MAX_COMFY_ARCHIVE_BYTES: Final = 64 * 1024**2
+
+
+def _stage_comfy_archive(
+    checkout: Path, *, stop: threading.Event | None = None
+) -> None:
+    """Download, verify by SHA-256, and extract the pinned ComfyUI source archive.
+
+    Used when ``git`` is absent (such as a clean Windows MSI installation).
+    Stamps ``.git/HEAD`` with :data:`COMFY_PIN` so :func:`read_checkout_head`
+    reports the exact commit without requiring a ``git`` executable.
+    """
+    archive_path = checkout.parent / f"comfy-{COMFY_PIN[:12]}.tar.gz"
+    digest = hashlib.sha256()
+    total = 0
+    with (
+        httpx.Client(timeout=httpx.Timeout(60.0, read=60.0)) as client,
+        client.stream("GET", COMFY_ARCHIVE_URL, follow_redirects=True) as response,
+        archive_path.open("wb") as output,
+    ):
+        response.raise_for_status()
+        for chunk in response.iter_bytes(65536):
+            if stop is not None and stop.is_set():
+                raise ComfyInstallCancelledError(
+                    "the worker that asked for the install is shutting down"
+                )
+            total += len(chunk)
+            if total > _MAX_COMFY_ARCHIVE_BYTES:
+                raise RuntimeError("ComfyUI archive download exceeded its 64 MiB bound")
+            digest.update(chunk)
+            _ = output.write(chunk)
+    if digest.hexdigest() != COMFY_ARCHIVE_SHA256:
+        raise RuntimeError(
+            "ComfyUI archive SHA-256 differs from the pinned source digest; refusing to install"
+        )
+    prefix = f"ComfyUI-{COMFY_PIN}"
+    extract_root = checkout.parent / "_archive_extract"
+    extract_root.mkdir()
+    with tarfile.open(archive_path, "r:gz") as archive:
+        for member in archive:
+            if stop is not None and stop.is_set():
+                raise ComfyInstallCancelledError(
+                    "the worker that asked for the install is shutting down"
+                )
+            rel = PurePosixPath(member.name)
+            if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel.parts[0] != prefix:
+                raise RuntimeError("ComfyUI archive contains an unexpected member path")
+            archive.extract(member, extract_root, filter="data")
+    extracted = extract_root / prefix
+    git_dir = extracted / ".git"
+    git_dir.mkdir(exist_ok=True)
+    _ = (git_dir / "HEAD").write_text(f"{COMFY_PIN}\n")
+    extracted.rename(checkout)
+    archive_path.unlink(missing_ok=True)
+    shutil.rmtree(extract_root, ignore_errors=True)
+
+
+def provision_comfy(
+    variant: EngineVariant,
+    *,
+    run: Runner = subprocess.run,
+    platform_name: str | None = None,
+) -> Path:
     """Provision the pinned ComfyUI install for ``variant``; returns its root.
 
     Idempotent: a complete install returns immediately. Otherwise the checkout,
@@ -297,40 +402,47 @@ def provision_comfy(variant: EngineVariant, *, run: Runner = subprocess.run) -> 
     staging directory beside the target and renamed into place, with the
     record file written last. Any failure leaves the target absent.
     """
-    machine = platform_module.machine()
-    wheels = COMFY_TORCH_WHEELS.get((machine, variant))
+    effective_platform = platform_name or sys.platform
+    machine = normalize_comfy_machine(platform_module.machine())
+    wheels = comfy_torch_wheels_for_platform(effective_platform).get(
+        (machine, variant)
+    )
     if wheels is None:
         raise RuntimeError(f"no ComfyUI torch wheel set is recorded for {machine}/{variant}")
     # The resolver pass for ComfyUI's requirements sees the channel the wheel
     # set came from, so its constraints resolve there.
     torch_index = wheels[0].channel or wheels[0].index
-    existing = _existing_install(variant, machine)
+    existing = _existing_install(variant, machine, platform_name=effective_platform)
     if existing is not None:
         return existing
-    target = managed_comfy_root(variant, machine)
-    git = _require_tool("git")
+    target = managed_comfy_root(variant, machine, platform_name=effective_platform)
+    git = _tool_path("git")
     uv = _require_tool("uv")
+    stop_event = _RUNNER_STOPS.get(run)
     target.parent.mkdir(parents=True, exist_ok=True)
     env = sanitized_index_environment()
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=f".{target.name}-") as staging:
         root = Path(staging) / target.name
         root.mkdir()
         checkout = comfy_checkout(root)
-        _run(
-            run,
-            [git, "clone", "--quiet", "--no-checkout", "--filter=blob:none", COMFY_REPOSITORY, str(checkout)],
-            timeout=_CLONE_TIMEOUT_SECONDS,
-            what="ComfyUI clone",
-        )
-        _run(
-            run,
-            [git, "-C", str(checkout), "checkout", "--quiet", "--detach", COMFY_PIN],
-            timeout=_CLONE_TIMEOUT_SECONDS,
-            what="ComfyUI checkout at the pinned commit",
-        )
-        head = _run(run, [git, "-C", str(checkout), "rev-parse", "HEAD"], timeout=60, what="ComfyUI HEAD check").strip()
-        if head != COMFY_PIN:
-            raise RuntimeError(f"ComfyUI checkout is at {head}, not the pinned {COMFY_PIN}; refusing to install")
+        if git is not None:
+            _run(
+                run,
+                [git, "clone", "--quiet", "--no-checkout", "--filter=blob:none", COMFY_REPOSITORY, str(checkout)],
+                timeout=_CLONE_TIMEOUT_SECONDS,
+                what="ComfyUI clone",
+            )
+            _run(
+                run,
+                [git, "-C", str(checkout), "checkout", "--quiet", "--detach", COMFY_PIN],
+                timeout=_CLONE_TIMEOUT_SECONDS,
+                what="ComfyUI checkout at the pinned commit",
+            )
+            head = _run(run, [git, "-C", str(checkout), "rev-parse", "HEAD"], timeout=60, what="ComfyUI HEAD check").strip()
+            if head != COMFY_PIN:
+                raise RuntimeError(f"ComfyUI checkout is at {head}, not the pinned {COMFY_PIN}; refusing to install")
+        else:
+            _stage_comfy_archive(checkout, stop=stop_event)
         if not (checkout / "main.py").is_file():
             raise RuntimeError("ComfyUI checkout has no main.py; refusing to install")
         venv = root / VENV_DIRNAME
@@ -341,7 +453,7 @@ def provision_comfy(variant: EngineVariant, *, run: Runner = subprocess.run) -> 
             what="ComfyUI virtual environment",
             env=env,
         )
-        interpreter = comfy_interpreter(root)
+        interpreter = comfy_interpreter(root, platform_name=effective_platform)
         requirements, constraints = _write_requirements(root, wheels)
         # The torch wheel set goes in first, by exact URL and hash, with no
         # resolution: this is the supply-chain pin. Its own dependencies
@@ -421,8 +533,10 @@ def dormant_comfy(facts: NodeFacts) -> Path | None:
     return managed_comfy_install(facts)
 
 
-def _export(root: Path) -> Path:
-    os.environ[COMFY_BIN_ENV] = str(comfy_interpreter(root))
+def _export(root: Path, *, platform_name: str | None = None) -> Path:
+    os.environ[COMFY_BIN_ENV] = str(
+        comfy_interpreter(root, platform_name=platform_name)
+    )
     os.environ[COMFY_ROOT_ENV] = str(comfy_checkout(root))
     return root
 
@@ -433,13 +547,17 @@ def ensure_comfy(facts: NodeFacts) -> Path | None:
     Exports ``SKULK_COMFY_BIN`` and ``SKULK_COMFY_ROOT`` for this process
     when a complete managed install exists. Returns its root, or ``None``
     when nothing applies (override present, opted out, video models
-    disabled, non-Linux or no wheel set for this hardware, or nothing on
+    disabled, unsupported OS or no wheel set for this hardware, or nothing on
     disk). Never downloads: the engine is installed by
     ``install_comfy_on_demand`` when a video model is placed on the node or
     when ``skulk doctor --fix`` runs.
     """
     existing = dormant_comfy(facts)
-    return None if existing is None else _export(existing)
+    return (
+        None
+        if existing is None
+        else _export(existing, platform_name=facts.platform)
+    )
 
 
 def comfy_on_demand_variants(
@@ -468,7 +586,9 @@ def comfy_on_demand_variants(
         return ()
     if not _gates_pass(facts, environ=env):
         return ()
-    if _tool_path("git") is None or _tool_path("uv") is None:
+    if _tool_path("uv") is None:
+        return ()
+    if facts.platform != "win32" and _tool_path("git") is None:
         return ()
     return select_comfy_variant_chain(facts)
 
@@ -492,12 +612,22 @@ class ComfyInstallCancelledError(Exception):
 
 
 _INSTALL_LOCK: Final = threading.Lock()
+_RUNNER_STOPS: Final[WeakKeyDictionary[Runner, threading.Event]] = (
+    WeakKeyDictionary()
+)
 _STOP_POLL_SECONDS: Final = 0.5
 _STOP_GRACE_SECONDS: Final = 5.0
 
 
 def _end_process_group(process: subprocess.Popen[bytes]) -> None:
     """Terminate a command's whole process group, then kill what remains."""
+    if sys.platform == "win32":
+        from skulk.utils.process_groups import terminate_process_group
+
+        if process.returncode is None:
+            with suppress(OSError, ValueError, subprocess.SubprocessError):
+                terminate_process_group(process, confirm_members=True)
+        return
     with suppress(ProcessLookupError, PermissionError):
         os.killpg(process.pid, signal.SIGTERM)
     with suppress(subprocess.TimeoutExpired):
@@ -543,13 +673,23 @@ def stoppable_runner(stop: threading.Event) -> Runner:
         command = list(args)
         deadline = None if timeout is None else time.monotonic() + timeout
         with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
-            process = subprocess.Popen(
-                command,
-                stdout=stdout_file if capture_output else None,
-                stderr=stderr_file if capture_output else None,
-                env=None if env is None else dict(env),
-                start_new_session=True,
-            )
+            if sys.platform == "win32":
+                process = subprocess.Popen(
+                    command,
+                    stdout=stdout_file if capture_output else None,
+                    stderr=stderr_file if capture_output else None,
+                    env=None if env is None else dict(env),
+                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+                )
+                attach_windows_process_job(process, kill_on_close=True)
+            else:
+                process = subprocess.Popen(
+                    command,
+                    stdout=stdout_file if capture_output else None,
+                    stderr=stderr_file if capture_output else None,
+                    env=None if env is None else dict(env),
+                    start_new_session=True,
+                )
             while True:
                 try:
                     returncode = process.wait(timeout=_STOP_POLL_SECONDS)
@@ -573,20 +713,25 @@ def stoppable_runner(stop: threading.Event) -> Runner:
             completed.check_returncode()
         return completed
 
+    _RUNNER_STOPS[run] = stop
     return run
 
 
-def _remove_abandoned_staging(variants: Sequence[EngineVariant]) -> None:
+def _remove_abandoned_staging(
+    variants: Sequence[EngineVariant], *, platform_name: str | None = None
+) -> None:
     """Delete staging trees an interrupted install left beside its target.
 
     A node restarted mid-install leaves a staging tree of several gigabytes.
     Only trees older than any live install could be are removed, so a
     concurrent install in another process (``skulk doctor --fix``) keeps its own.
     """
-    machine = platform_module.machine()
+    machine = normalize_comfy_machine(platform_module.machine())
     cutoff = time.time() - _ABANDONED_STAGING_SECONDS
     for variant in variants:
-        target = managed_comfy_root(variant, machine)
+        target = managed_comfy_root(
+            variant, machine, platform_name=platform_name
+        )
         if not target.parent.is_dir():
             continue
         for staging in target.parent.glob(f".{target.name}-*"):
@@ -599,12 +744,14 @@ def _remove_abandoned_staging(variants: Sequence[EngineVariant]) -> None:
                 shutil.rmtree(staging, ignore_errors=True)
 
 
-def _verify_gpu(root: Path, run: Runner) -> None:
+def _verify_gpu(
+    root: Path, run: Runner, *, platform_name: str | None = None
+) -> None:
     """Fail an install whose torch cannot see this node's GPU (an old driver)."""
     probe = "import sys, torch; sys.exit(0 if torch.cuda.is_available() else 3)"
     _run(
         run,
-        [str(comfy_interpreter(root)), "-c", probe],
+        [str(comfy_interpreter(root, platform_name=platform_name)), "-c", probe],
         timeout=_GPU_CHECK_TIMEOUT_SECONDS,
         what="ComfyUI GPU check",
     )
@@ -639,14 +786,14 @@ def install_comfy_on_demand(
     with _INSTALL_LOCK:
         existing = managed_comfy_install(facts)
         if existing is not None:
-            return _export(existing)
+            return _export(existing, platform_name=facts.platform)
         variants = comfy_on_demand_variants(facts)
         if not variants:
             raise ComfyInstallError(
                 "the eligibility check", "this node cannot install the video engine"
             )
         SKULK_ENGINES_DIR.mkdir(parents=True, exist_ok=True)
-        _remove_abandoned_staging(variants)
+        _remove_abandoned_staging(variants, platform_name=facts.platform)
         free = shutil.disk_usage(SKULK_ENGINES_DIR).free
         if free < COMFY_INSTALL_FREE_BYTES:
             raise ComfyInstallError(
@@ -661,7 +808,9 @@ def install_comfy_on_demand(
                 "because a video model was placed on this node"
             )
             try:
-                root = provision_comfy(variant, run=run)
+                root = provision_comfy(
+                    variant, run=run, platform_name=facts.platform
+                )
             except ComfyInstallCancelledError:
                 raise
             except Exception as error:  # noqa: BLE001 - try the next variant
@@ -669,7 +818,7 @@ def install_comfy_on_demand(
                 last_error = error
                 continue
             try:
-                _verify_gpu(root, run)
+                _verify_gpu(root, run, platform_name=facts.platform)
             except ComfyInstallCancelledError:
                 # An unchecked install must not stay: startup would wire it.
                 shutil.rmtree(root, ignore_errors=True)
@@ -683,7 +832,7 @@ def install_comfy_on_demand(
                     "the installed engine cannot use this node's GPU",
                 ) from error
             logger.info(f"Video engine installed at {root}")
-            return _export(root)
+            return _export(root, platform_name=facts.platform)
         raise ComfyInstallError(
             "the engine download and install",
             str(last_error) if last_error is not None else "no variant installed",
@@ -704,7 +853,7 @@ def installed_managed_comfy(resolved_backend: str | None) -> tuple[Path, Path] |
     Returns:
         ``(interpreter, checkout)`` of a complete install, or ``None``.
     """
-    machine = platform_module.machine()
+    machine = normalize_comfy_machine(platform_module.machine())
     variants: tuple[EngineVariant, ...]
     if resolved_backend == "comfy-cuda":
         variants = ("cuda",)

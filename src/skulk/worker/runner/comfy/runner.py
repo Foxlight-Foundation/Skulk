@@ -30,6 +30,7 @@ from skulk.shared.backends import (
     COMFY_BIN_ENV,
     COMFY_ROOT_ENV,
     ENGINE_UNAVAILABLE_FAILURE_MARKER,
+    _is_executable_file,  # pyright: ignore[reportPrivateUsage]
 )
 from skulk.shared.constants import (
     SKULK_CACHE_HOME,
@@ -257,7 +258,7 @@ def _configured_install(resolved_backend: str | None = None) -> tuple[Path, Path
         )
     interpreter_path = Path(interpreter)
     root_path = Path(root)
-    if not (interpreter_path.is_file() and os.access(interpreter_path, os.X_OK)):
+    if not _is_executable_file(str(interpreter_path)):
         raise RuntimeError(f"{COMFY_BIN_ENV}={interpreter!r} is not an executable interpreter")
     if not (root_path / "main.py").is_file():
         raise RuntimeError(f"{COMFY_ROOT_ENV}={root!r} holds no ComfyUI main.py")
