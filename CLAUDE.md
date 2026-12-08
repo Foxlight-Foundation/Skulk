@@ -734,8 +734,11 @@ Vulkan audio.cpp lanes admit against GPU memory in API preflight and placement;
 Metal and CPU use system RAM.
 On GB10, NVML may not report memory even when CUDA is available. The NVIDIA
 collector then reads CUDA free and total bytes; placement bounds that shared
-CPU/GPU pool by live host RAM, 16 GB of OS headroom, and the 75% working-set
-ceiling. A failed CUDA query leaves GPU capacity unmeasured.
+CPU/GPU pool by live host RAM, 16 GB of OS headroom, and a committed ceiling of
+total RAM less the same 16 GB (`gb10_working_set_ceiling`, passed to
+`reserve_system_ram_usage` as `gb10_nodes`), not the Apple 75% fraction.
+Comfy placements honor a card's `runtime.video_memory_budget_bytes` like
+`mlx_video-metal` does. A failed CUDA query leaves GPU capacity unmeasured.
 Metal and CPU use system RAM. Preparation and exact music placement check the
 full estimated footprint against the corresponding memory pool and reject RPC shaped and
 multi-runner instances. The exact API route skips its generic RAM-only

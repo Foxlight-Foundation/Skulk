@@ -31,6 +31,7 @@ from skulk.master.placement import (
 )
 from skulk.master.placement_utils import (
     carve_first_gpu_node_ids,
+    gb10_node_ids,
     reserve_instance_vram,
     reserve_system_ram_usage,
     shared_unified_gpu_memory_by_node,
@@ -2567,6 +2568,7 @@ class Master:
                 node_memory=node_memory,
             ),
             unreflected=self._unreflected_placements(placements),
+            gb10_nodes=gb10_node_ids(self._telemetry_view.node_system, node_memory),
             node_resources=resources,
             package_needs=self.state.engine_package_needs,
         )
@@ -5952,6 +5954,7 @@ class Master:
                 node_memory=memory,
             ),
             unreflected=self._unreflected_placements(remaining),
+            gb10_nodes=gb10_node_ids(self._telemetry_view.node_system, memory),
             node_resources=self._telemetry_view.node_resources,
             package_needs=self.state.engine_package_needs,
         )

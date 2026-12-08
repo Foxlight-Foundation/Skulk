@@ -21,6 +21,7 @@ from skulk.shared.models.memory_estimate import (
     estimate_recurrent_cache_bytes,
     estimate_shard_footprint,
     gb10_unified_memory_pool,
+    gb10_working_set_ceiling,
     gpu_working_set_ceiling,
     is_gb10_accelerator,
     lazy_weight_bytes,
@@ -563,14 +564,17 @@ def reserve_instance_vram(
             or (node_id in unified_memory_gpu_nodes and accelerator.vendor == "amd")
         ):
             continue
-        ceiling = int(
-            total
-            * (
-                GPU_WORKING_SET_FRACTION
-                if node_id in unified_memory_gpu_nodes
-                else GPU_VRAM_WORKING_SET_FRACTION
+        if is_gb10_accelerator(accelerator):
+            ceiling = gb10_working_set_ceiling(Memory.from_bytes(total)).in_bytes
+        else:
+            ceiling = int(
+                total
+                * (
+                    GPU_WORKING_SET_FRACTION
+                    if node_id in unified_memory_gpu_nodes
+                    else GPU_VRAM_WORKING_SET_FRACTION
+                )
             )
-        )
         # Observed usage includes loaded instances already. Bound against the
         # remaining static budget instead of subtracting from observed free
         # memory, which would count those allocations twice. After deletion,
@@ -599,6 +603,7 @@ def reserve_instance_system_ram(
     unreflected: AbstractSet[InstanceId] = frozenset(),
     node_resources: Mapping[NodeId, NodeResources] | None = None,
     package_needs: Mapping[RunnerId, int] | None = None,
+    gb10_nodes: AbstractSet[NodeId] = frozenset(),
 ) -> dict[NodeId, Memory]:
     """Live system RAM per node, net of placements telemetry may not show yet.
 
@@ -644,6 +649,9 @@ def reserve_instance_system_ram(
             conservatively. Native work reserves its full future phase budget.
         package_needs: What an engine package said a placed load takes, by
             runner; a larger figure replaces that shard's estimate.
+        gb10_nodes: GB10 nodes (see ``gb10_node_ids``), whose committed
+            ceiling is ``gb10_working_set_ceiling`` rather than the Apple
+            working-set fraction.
 
     Returns:
         Usable live system RAM keyed by node, for every node in ``node_memory``.
@@ -721,7 +729,11 @@ def reserve_instance_system_ram(
         if charged <= 0:
             usable[node_id] = usage.ram_available
             continue
-        ceiling = gpu_working_set_ceiling(usage.ram_total).in_bytes
+        ceiling = (
+            gb10_working_set_ceiling(usage.ram_total)
+            if node_id in gb10_nodes
+            else gpu_working_set_ceiling(usage.ram_total)
+        ).in_bytes
         observed = usage.ram_available.in_bytes - pending.get(node_id, 0)
         usable[node_id] = Memory.from_bytes(max(0, min(observed, ceiling - charged)))
     return usable
@@ -737,6 +749,7 @@ def reserve_system_ram_usage(
     unreflected: AbstractSet[InstanceId] = frozenset(),
     node_resources: Mapping[NodeId, NodeResources] | None = None,
     package_needs: Mapping[RunnerId, int] | None = None,
+    gb10_nodes: AbstractSet[NodeId] = frozenset(),
 ) -> dict[NodeId, MemoryUsage]:
     """``node_memory`` with each ``ram_available`` net of committed placements.
 
@@ -753,6 +766,7 @@ def reserve_system_ram_usage(
         unreflected=unreflected,
         node_resources=node_resources,
         package_needs=package_needs,
+        gb10_nodes=gb10_nodes,
     )
     return {
         node_id: (
@@ -762,6 +776,33 @@ def reserve_system_ram_usage(
         )
         for node_id, usage in node_memory.items()
     }
+
+
+def gb10_node_ids(
+    node_system: Mapping[NodeId, SystemPerformanceProfile],
+    node_memory: Mapping[NodeId, MemoryUsage] | None = None,
+) -> frozenset[NodeId]:
+    """Return the nodes whose accelerator is a measured GB10 shared pool.
+
+    These nodes use ``gb10_working_set_ceiling`` for committed capacity. The
+    test is ``gb10_unified_memory_pool``, the same one that sizes their GPU
+    pool, so a GB10 whose host memory is unknown is not counted here either.
+
+    Args:
+        node_system: Per-node accelerator telemetry.
+        node_memory: Per-node system-memory telemetry.
+
+    Returns:
+        Immutable IDs of GB10 nodes with a measured shared pool.
+    """
+    node_memory = node_memory or {}
+    return frozenset(
+        node_id
+        for node_id, profile in node_system.items()
+        if profile.accelerator is not None
+        and gb10_unified_memory_pool(profile.accelerator, node_memory.get(node_id))
+        is not None
+    )
 
 
 def unified_memory_gpu_node_ids(

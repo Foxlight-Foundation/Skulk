@@ -12,6 +12,7 @@ from skulk.master.placement import (
 )
 from skulk.master.placement_utils import (
     carve_first_gpu_node_ids,
+    gb10_node_ids,
     reserve_system_ram_usage,
     unified_memory_gpu_node_ids,
     usable_vram_by_node,
@@ -498,6 +499,7 @@ def assess_inference(
             telemetry.node_memory,
         ),
         unreflected=unreflected,
+        gb10_nodes=gb10_node_ids(telemetry.node_system, telemetry.node_memory),
         node_resources=telemetry.node_resources,
         package_needs=package_needs,
     )

@@ -67,6 +67,37 @@ async def test_explicit_budget_can_raise_but_never_reduce_memory_admission() -> 
         assert actual.in_bytes == max(original.in_bytes, budget)
 
 
+@pytest.mark.parametrize("backend", ["comfy", "comfy-cuda", "comfy-rocm"])
+async def test_comfy_honors_the_video_budget_for_its_largest_render(backend: str) -> None:
+    """A Comfy render reserves the card's video working set, not weights alone."""
+    card = await load_fixture_card(ModelId("dgrauet/LTX-2.5-distilled-mlx-q4"))
+    assert card is not None
+    original = estimate_shard_footprint(card, 1.0, resolved_backend=backend)
+    budget = 64 * 1024**3
+    configured = card.model_copy(
+        update={"runtime": RuntimeCapabilityCardConfig(video_memory_budget_bytes=budget)}
+    )
+    actual = estimate_shard_footprint(configured, 1.0, resolved_backend=backend)
+    assert actual.in_bytes == max(original.in_bytes, budget)
+
+
+@pytest.mark.parametrize("backend", [None, "llama_server-cuda", "mlx-metal"])
+async def test_engines_that_render_no_video_ignore_the_video_budget(
+    backend: str | None,
+) -> None:
+    """The budget is a video working set; other engines keep their own estimate."""
+    card = await load_fixture_card(ModelId("dgrauet/LTX-2.5-distilled-mlx-q4"))
+    assert card is not None
+    configured = card.model_copy(
+        update={
+            "runtime": RuntimeCapabilityCardConfig(video_memory_budget_bytes=2**50)
+        }
+    )
+    assert estimate_shard_footprint(
+        configured, 1.0, resolved_backend=backend
+    ) == estimate_shard_footprint(card, 1.0, resolved_backend=backend)
+
+
 def test_absent_budget_preserves_existing_runtime_authorization_projection() -> None:
     """An unused additive setting must not change already-authorized card bytes."""
     runtime = RuntimeCapabilityCardConfig(metal_fast_synch=False)
