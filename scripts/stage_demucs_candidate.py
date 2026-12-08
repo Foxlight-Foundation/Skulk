@@ -10,7 +10,7 @@ import argparse
 import time
 from pathlib import Path
 
-from skulk.provisioning.demucs_package import install_fresh_runtime
+from skulk.provisioning.demucs_package import inspect_candidate, install_fresh_runtime
 from skulk.provisioning.native_install_process import NativeInstallCommandRunner
 
 
@@ -42,16 +42,16 @@ def main() -> None:
         if time.monotonic() >= deadline:
             raise TimeoutError("native candidate bootstrap exceeded its total deadline")
 
+    wheel = arguments.wheel.resolve()
+    manifest = inspect_candidate(wheel, arguments.sha256, checkpoint=checkpoint)
     runner = NativeInstallCommandRunner(
         output.parent / "installer-diagnostics",
         checkpoint=checkpoint,
-        # PythonArchivePin's closed executable path is shared by all three
-        # targets. It is established by extraction before any command runs.
-        guardian_interpreter=output / "interpreter/python/bin/python3.12",
+        guardian_interpreter=output / "interpreter" / manifest.python_archive.executable,
     )
     try:
         native = install_fresh_runtime(
-            arguments.wheel.resolve(),
+            wheel,
             output,
             arguments.sha256,
             run=runner,

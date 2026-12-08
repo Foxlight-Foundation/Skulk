@@ -10,7 +10,9 @@ from __future__ import annotations
 import os
 import platform
 import subprocess
+import sys
 import time
+from contextlib import suppress
 from typing import final
 
 import psutil
@@ -98,7 +100,12 @@ class NativeMusicHostGuard(FrozenModel):
                 if self.unified
                 else self.budget.host_peak_bytes
             )
-            if int(process.memory_info().rss) > ceiling:
+            rss_bytes = int(process.memory_info().rss)
+            if sys.platform == "win32":
+                for child in process.children(recursive=True):
+                    with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                        rss_bytes += int(child.memory_info().rss)
+            if rss_bytes > ceiling:
                 return "Native music process exceeded its admitted host or shared memory ceiling"
         except (OSError, psutil.Error, ValueError):
             return "Native music live host/process sensing is unavailable; inspect runner diagnostics"

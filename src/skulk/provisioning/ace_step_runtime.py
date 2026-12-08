@@ -41,6 +41,7 @@ AceStepPlatform = Literal[
     "manylinux_2_28_x86_64",
     "manylinux_2_28_aarch64",
     "linux_x86_64",
+    "win_amd64",
 ]
 _SOURCE_REVISION = "ca1e85fe9430179831e6bc6be790c332190a3866"
 _FEATURES = frozenset(
@@ -104,7 +105,10 @@ class AceStepWheel(FrozenModel):
             or self.variant == "cpu"
             and self.platform_tag == "linux_x86_64"
             or self.variant == "cuda"
-            and not self.platform_tag.startswith("manylinux_")
+            and not (
+                self.platform_tag.startswith("manylinux_")
+                or self.platform_tag == "win_amd64"
+            )
             or self.variant == "rocm"
             and self.platform_tag != "linux_x86_64"
         ):
@@ -247,7 +251,19 @@ class _AceStepPreparationPolicy:
         environment = {
             name: value
             for name, value in os.environ.items()
-            if name in {"PATH", "HOME", "SYSTEMROOT", "TMPDIR", "TMP", "TEMP", "LANG"}
+            if name
+            in {
+                "PATH",
+                "HOME",
+                "USERPROFILE",
+                "SYSTEMROOT",
+                "COMSPEC",
+                "PROCESSOR_ARCHITECTURE",
+                "TMPDIR",
+                "TMP",
+                "TEMP",
+                "LANG",
+            }
         } | {
             "HF_HUB_OFFLINE": "1",
             "TRANSFORMERS_OFFLINE": "1",

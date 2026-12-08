@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +28,7 @@ from skulk.shared.types.native_music import (
     NativeMusicFile,
     NativeMusicWeights,
 )
+from skulk.utils.runtime_files import examine, open_unfollowed
 
 
 @final
@@ -41,6 +43,16 @@ class ObservedMusicArtifacts:
 def _open_selected(directory: Path, path: str) -> int:
     # Opening every relative ancestor rejects a redirected nested loader root,
     # not just a symlink at the final tensor. Store hard links remain valid.
+    if sys.platform == "win32":
+        if examine(directory).kind != "directory":
+            raise ValueError("native music data root is missing or redirected")
+        parts = Path(path).parts
+        current = directory
+        for part in parts[:-1]:
+            current = current / part
+            if examine(current).kind != "directory":
+                raise ValueError("native music data ancestor is missing or redirected")
+        return open_unfollowed(current / parts[-1])
     descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         parts = Path(path).parts

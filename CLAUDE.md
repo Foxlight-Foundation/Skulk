@@ -925,8 +925,12 @@ seals a complete platform hash lock plus the `python.json`-pinned standalone
 3.12.13 interpreter into deterministic wheels. `verify_package.py` performs fresh
 offline installation and checks expanded import bytes against original wheels.
 Build-tool typing uses `pyrightconfig.build.json` under Core's 3.13 interpreter;
-native typing uses the separate `pyrightconfig.json`. The three-platform workflow
-executes installed CPU candidates, not development import paths. This does not
+native typing uses the separate `pyrightconfig.json`. The four-platform workflow
+(`macos-arm64`, `linux-amd64`, `linux-arm64`, `windows-amd64`) executes installed
+CPU candidates, not development import paths. On Windows (`win32`), native workers
+use `venv --copies`, enroll the suspended launcher in an owned Win32 Job Object
+before instruction zero so its `interpreter/python/python.exe` child is born inside
+the job, and hold `<lock>.children` fences for directory custody. This does not
 register the production cache/provisioner, ready backend or accelerator support.
 `provisioning/demucs_package.py` is now the canonical dependency-light package
 contract, expanded Python/venv/import validator and fresh bootstrap; standalone
@@ -3663,7 +3667,10 @@ weights/configuration and returns `NativeMusicLibraryProbe`, separately from
 loaded-model readiness. CUDA precision follows native compute capability
 (SM8+ BF16, earlier FP16) rather than Torch BF16 emulation; MPS probes its separate
 FP16 autoencoder policy. Both CLI modes require the actual parent/dedicated group.
-Its Python 3.12 interpreter and exact three-platform CPU archive catalogs stay
+Its Python 3.12 interpreter and exact four-platform archive catalogs (including
+`windows-amd64` CPU and CUDA 13.0 profiles, where the detached Job Object guardian
+inherits `<lock>.children` fences and `ResidentMusic` binds the verified base
+interpreter child PID spawned by the Windows venv launcher) stay
 separate from Core/Studio and all model weights. `build_ace_step.py` seals only
 selected pinned source, the explicit inference namespace override, closed owned
 adapter modules and runtime-owned model-code identities. Inputs stream with a

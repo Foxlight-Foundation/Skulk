@@ -53,7 +53,7 @@ def main() -> None:
     runner = NativeInstallCommandRunner(
         output.parent / "installer-diagnostics",
         checkpoint=checkpoint,
-        guardian_interpreter=output / "interpreter/python/bin/python3.12",
+        guardian_interpreter=output / "interpreter" / manifest.python_archive.executable,
     )
     try:
         print(

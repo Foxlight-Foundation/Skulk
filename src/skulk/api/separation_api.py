@@ -65,6 +65,7 @@ from skulk.shared.types.tasks import AudioSeparation
 from skulk.shared.types.worker.instances import InstanceId
 from skulk.shared.types.worker.shards import PipelineShardMetadata
 from skulk.utils.channels import Receiver
+from skulk.utils.runtime_files import open_unfollowed
 from skulk.utils.task_group import TaskGroup
 from skulk.worker.separation_custody import SeparationSourceCustody
 from skulk.worker.separation_input import separation_file_effect
@@ -150,9 +151,7 @@ class _ContentResponse(StreamingResponse):
                         raise HTTPException(
                             404, "separation content is absent or expired"
                         )
-                    return os.open(
-                        stored.file_path, os.O_RDONLY | os.O_NOFOLLOW
-                    ), stored
+                    return open_unfollowed(stored.file_path), stored
 
                 # Store the descriptor in the owner inside the joined effect so
                 # cancellation at return cannot orphan a newly opened handle.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -49,6 +50,8 @@ Progress = Callable[[NativeMusicProgress], None]
 
 
 def _sync_directory(path: Path) -> None:
+    if sys.platform == "win32":
+        return
     descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(descriptor)
@@ -172,7 +175,7 @@ class ResidentMusic:
             progress(
                 NativeMusicProgress(request_id=request.request_id, stage="generating")
             )
-            started = time.monotonic()
+            started = time.perf_counter()
             with torch.inference_mode():
                 result = self._api.generate(
                     self._handler,
@@ -181,7 +184,7 @@ class ResidentMusic:
                     call.configuration,
                     save_dir=None,
                 )
-            elapsed = time.monotonic() - started
+            elapsed = max(time.perf_counter() - started, 1e-9)
             rendered = result_samples(result, request)
             if observation.calls != (0 if request.operation == "generate" else 1):
                 raise ValueError(
@@ -198,7 +201,7 @@ class ResidentMusic:
             output = directory / "result.wav"
             verify_request_directory(self.configuration, request, empty=False)
             facts = export_result(output, rendered.samples, request)
-            with output.open("rb") as stream:
+            with output.open("r+b") as stream:
                 os.fsync(stream.fileno())
             completed = NativeMusicResult(
                 request_id=request.request_id,

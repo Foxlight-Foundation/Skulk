@@ -11,7 +11,7 @@ import hashlib
 import math
 import os
 import re
-import stat
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -33,6 +33,7 @@ from skulk.shared.types.audio_separation import (
 from skulk.shared.types.common import CommandId
 from skulk.shared.types.tasks import AudioSeparation
 from skulk.shared.types.worker.instances import BoundInstance
+from skulk.utils.runtime_files import examine, open_unfollowed
 from skulk.worker.runner.demucs.resident import ResidentSeparator
 
 
@@ -191,12 +192,15 @@ class SeparationModel:
             raise ValueError("separation task does not belong to this mounted model")
         directory = separation_result_directory(self.root, task.command_id)
         source = self.source_root / str(task.command_id) / "original.wav"
-        descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+        descriptor = open_unfollowed(source)
         with os.fdopen(descriptor, "rb") as original:
-            info = os.fstat(original.fileno())
+            custody = examine(original.fileno())
             if (
-                not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_mode & 0o077 or info.st_size > MAX_SEPARATION_SOURCE_BYTES
+                custody.kind != "file"
+                or not custody.owned
+                or not custody.exclusive
+                or (sys.platform != "win32" and custody.info.st_mode & 0o077)
+                or custody.info.st_size > MAX_SEPARATION_SOURCE_BYTES
             ):
                 raise ValueError("native source is not a bounded private original")
             measured = source_from_wav(original.read(MAX_SEPARATION_SOURCE_BYTES + 1))

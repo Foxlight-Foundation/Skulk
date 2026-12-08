@@ -13,6 +13,7 @@ from skulk.shared.types.native_music import NativeMusicDevice
 
 ACE_STEP_ADAPTER_REVISION: Final = "1c4c3efbf9a6b0711c9814023c9cb9a802293352"
 ACE_STEP_ROCM_ADAPTER_REVISION: Final = "12a8335c271d2476e79b388a09e45a0629bb3fb4"
+ACE_STEP_WINDOWS_ADAPTER_REVISION: Final = "12a8335c271d2476e79b388a09e45a0629bb3fb4"
 ACE_STEP_PACKAGES: Final[tuple[AceStepWheel, ...]] = (
     AceStepWheel(
         variant="cpu",
@@ -77,6 +78,8 @@ def ace_step_package_revision(package: AceStepWheel) -> str:
         raise ValueError(
             "native ACE producer requires an exact fixed inventory package"
         )
+    if package.platform_tag == "win_amd64":
+        return ACE_STEP_WINDOWS_ADAPTER_REVISION
     return (
         ACE_STEP_ROCM_ADAPTER_REVISION
         if package.variant == "rocm"

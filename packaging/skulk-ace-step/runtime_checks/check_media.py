@@ -4,6 +4,7 @@ import hashlib
 import math
 import os
 import struct
+import sys
 import tempfile
 import unittest
 import wave
@@ -207,10 +208,16 @@ class NativeMediaTests(unittest.TestCase):
         link.symlink_to(original)
         with self.assertRaises(OSError):
             read_original(link, request.source)
-        fifo = self.root / "fifo.wav"
-        os.mkfifo(fifo)
-        with self.assertRaises(ValueError):
-            read_original(fifo, request.source)
+        if sys.platform == "win32":
+            folder = self.root / "folder.wav"
+            folder.mkdir()
+            with self.assertRaises(OSError):
+                read_original(folder, request.source)
+        else:
+            fifo = self.root / "fifo.wav"
+            os.mkfifo(fifo)
+            with self.assertRaises(ValueError):
+                read_original(fifo, request.source)
 
     def test_result_lineage_retains_original_and_actual_conditioning(self) -> None:
         """The native result keeps transformed model input distinct from the original."""

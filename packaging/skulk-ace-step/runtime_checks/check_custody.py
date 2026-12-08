@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -79,6 +80,7 @@ class NativeCustodyTests(unittest.TestCase):
         self.assertTrue(directory.is_symlink())
         self.assertTrue(retained.is_dir())
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX mode-bit check")
     def test_private_modes_are_required_again_at_request_admission(self) -> None:
         """A permissive request directory is refused before any native output."""
         request = check_support.request(self.config)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import BinaryIO, Protocol
@@ -25,7 +26,11 @@ from .contracts import (
     NativeMusicServeConfig,
     NativeMusicServeRequest,
 )
-from .custody import verify_lifetime, verify_request_directory
+from .custody import (
+    open_regular_unfollowed,
+    verify_lifetime,
+    verify_request_directory,
+)
 from .resources import MusicMemoryMonitor, observe_music_memory
 
 Progress = Callable[[NativeMusicProgress], None]
@@ -83,15 +88,13 @@ def _retained_result(
     configuration: NativeMusicServeConfig,
 ) -> None:
     directory = verify_request_directory(configuration, request, empty=False)
-    descriptor = os.open(
-        directory / "result.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    )
+    descriptor = open_regular_unfollowed(directory / "result.json")
     with os.fdopen(descriptor, "rb") as stream:
         facts = os.fstat(stream.fileno())
         if (
             not stat.S_ISREG(facts.st_mode)
             or facts.st_size > 16 * 1024
-            or stat.S_IMODE(facts.st_mode) != 0o600
+            or (sys.platform != "win32" and stat.S_IMODE(facts.st_mode) != 0o600)
         ):
             raise ValueError(
                 "native music retained result is not bounded private metadata"

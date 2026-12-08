@@ -207,7 +207,7 @@ def test_exact_offline_reuse_checks_tree_and_reprobes_device(
     assert (controlled.downloads, controlled.installs, controlled.probes) == (1, 1, 2)
     assert (
         first.interpreter.resolve()
-        == first.generation / "interpreter/python/bin/python3.12"
+        == (first.generation / "interpreter/python/bin/python3.12").resolve()
     )
     cache.close()
 

@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from skulk.routing.vision_media import AudioSourcePayload, VisionMediaPacket
 from skulk.shared.constants import SKULK_MAX_CHUNK_SIZE
 from skulk.shared.models.model_cards import ModelId
 from skulk.shared.types.common import NodeId
+from skulk.utils.runtime_files import open_unfollowed
 from skulk.worker.audio_source_types import AudioSourceTask
 from skulk.worker.separation_input import separation_file_effect
 
@@ -59,8 +61,17 @@ async def send_original_wav(
             size = min(SKULK_MAX_CHUNK_SIZE, source.size_bytes - offset)
 
             def read_frame(offset: int = offset, size: int = size) -> bytes:
-                descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                descriptor = open_unfollowed(path)
                 try:
+                    if sys.platform == "win32":
+                        _ = os.lseek(descriptor, offset, os.SEEK_SET)
+                        buf = bytearray()
+                        while len(buf) < size:
+                            piece = os.read(descriptor, size - len(buf))
+                            if not piece:
+                                break
+                            buf.extend(piece)
+                        return bytes(buf)
                     return os.pread(descriptor, size, offset)
                 finally:
                     os.close(descriptor)

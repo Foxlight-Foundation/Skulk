@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import math
 import os
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -19,6 +20,13 @@ from pathlib import Path
 from typing import Protocol, final
 
 from skulk.utils.runtime_files import RuntimeLock
+
+if sys.platform == "win32":
+    import msvcrt
+
+    from skulk.utils._runtime_files_windows import hold_children_fence
+
+    _GENERIC_READ = 0x80000000
 
 
 class TransferredDescriptor(Protocol):
@@ -31,7 +39,10 @@ class TransferredDescriptor(Protocol):
 
 def _restore_source_fence(descriptor: TransferredDescriptor) -> SourceReadFence:
     """Adopt a local spawn transfer without opening another independent lock."""
-    return SourceReadFence(descriptor.detach(), adopt=True)
+    raw = descriptor.detach()
+    if sys.platform == "win32":
+        return SourceReadFence(msvcrt.open_osfhandle(raw, os.O_RDONLY), adopt=True)
+    return SourceReadFence(raw, adopt=True)
 
 
 @final
@@ -56,6 +67,9 @@ class SourceReadFence:
         """Transfer the fence through multiprocessing without serializing its number."""
         if self.descriptor < 0:
             raise RuntimeError("source reader fence is closed")
+        if sys.platform == "win32":
+            handle = int(msvcrt.get_osfhandle(self.descriptor))
+            return _restore_source_fence, (reduction.DupHandle(handle, _GENERIC_READ),)
         return _restore_source_fence, (reduction.DupFd(self.descriptor),)
 
     def close(self) -> None:
@@ -116,6 +130,8 @@ async def acquire_source_read_fence(
             await asyncio.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
             continue
         try:
+            if sys.platform == "win32":
+                return SourceReadFence(hold_children_fence(owner.path), adopt=True)
             return SourceReadFence(owner.descriptor)
         finally:
             owner.close()

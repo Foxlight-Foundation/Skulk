@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import os
 import stat
+import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,7 +34,12 @@ from skulk.shared.types.native_music import (
     NATIVE_MUSIC_SAMPLE_RATE,
 )
 from skulk.shared.types.tasks import MusicEditing, MusicGeneration
-from skulk.utils.runtime_files import read_private
+from skulk.utils.runtime_files import (
+    examine,
+    is_private_directory,
+    open_unfollowed,
+    read_private,
+)
 from skulk.worker.runner.ace_step.result_custody import (
     music_result_directory,
     reclaim_result_directory,
@@ -160,14 +166,35 @@ class NativeMusicOutputProducer:
         path, manifest = entry.directory / "result.wav", entry.manifest
 
         def verify() -> tuple[int, int, int]:
-            directory = entry.directory.lstat()
-            if (
-                not stat.S_ISDIR(directory.st_mode)
-                or directory.st_uid != os.getuid()
-                or stat.S_IMODE(directory.st_mode) != 0o700
-            ):
-                raise ValueError("native music result directory is not private")
-            facts, _ = pcm24_from_wav(read_private(path, MAX_SEPARATION_SOURCE_BYTES))
+            if sys.platform == "win32":
+                if not is_private_directory(entry.directory):
+                    raise ValueError("native music result directory is not private")
+                descriptor = open_unfollowed(path)
+                with os.fdopen(descriptor, "rb") as handle:
+                    custody = examine(handle.fileno())
+                    if (
+                        custody.kind != "file"
+                        or not custody.owned
+                        or not custody.exclusive
+                        or custody.info.st_nlink != 1
+                        or custody.info.st_size > MAX_SEPARATION_SOURCE_BYTES
+                    ):
+                        raise ValueError("native music result is not exclusively owned")
+                    raw = handle.read(MAX_SEPARATION_SOURCE_BYTES + 1)
+                    info = custody.info
+            else:
+                directory = entry.directory.lstat()
+                if (
+                    not stat.S_ISDIR(directory.st_mode)
+                    or directory.st_uid != os.getuid()
+                    or stat.S_IMODE(directory.st_mode) != 0o700
+                ):
+                    raise ValueError("native music result directory is not private")
+                raw = read_private(path, MAX_SEPARATION_SOURCE_BYTES)
+                info = path.lstat()
+                if info.st_nlink != 1:
+                    raise ValueError("native music result is not exclusively owned")
+            facts, _ = pcm24_from_wav(raw)
             if (
                 facts.size_bytes != manifest.size_bytes
                 or facts.sha256 != manifest.sha256
@@ -182,9 +209,6 @@ class NativeMusicOutputProducer:
                 raise ValueError(
                     "native music WAV differs from its measured completion"
                 )
-            info = path.lstat()
-            if info.st_nlink != 1:
-                raise ValueError("native music result is not exclusively owned")
             return info.st_dev, info.st_ino, info.st_mtime_ns
 
         identity = await separation_file_effect(verify)
@@ -215,6 +239,34 @@ class NativeMusicOutputProducer:
             length = min(SKULK_MAX_CHUNK_SIZE, manifest.size_bytes - offset)
 
             def read_frame(offset: int = offset, length: int = length) -> bytes:
+                if sys.platform == "win32":
+                    descriptor = open_unfollowed(path)
+                    try:
+                        custody = examine(descriptor)
+                        info = custody.info
+                        if (
+                            (info.st_dev, info.st_ino, info.st_mtime_ns) != identity
+                            or info.st_size != manifest.size_bytes
+                            or custody.kind != "file"
+                            or not custody.owned
+                            or not custody.exclusive
+                            or info.st_nlink != 1
+                        ):
+                            raise ValueError(
+                                "native music result changed while streaming"
+                            )
+                        _ = os.lseek(descriptor, offset, os.SEEK_SET)
+                        buf = bytearray()
+                        while len(buf) < length:
+                            piece = os.read(descriptor, length - len(buf))
+                            if not piece:
+                                break
+                            buf.extend(piece)
+                        if len(buf) != length:
+                            raise ValueError("native music result is incomplete")
+                        return bytes(buf)
+                    finally:
+                        os.close(descriptor)
                 descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                 try:
                     info = os.fstat(descriptor)

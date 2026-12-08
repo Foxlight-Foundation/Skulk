@@ -85,7 +85,7 @@ def fixture(root: Path) -> Fixture:
     contract.write_text('"""Canonical fixture contract."""\n')
     for filename in ADAPTER_MODULES:
         if filename == "contracts.py":
-            (wrapper / filename).symlink_to("../../../src/contract.py")
+            (wrapper / filename).symlink_to(Path("..", "..", "..", "src", "contract.py"))
         else:
             (wrapper / filename).write_text('"""Test adapter module."""\n')
     (wrapper.parent / "source.json").write_text(
@@ -251,7 +251,7 @@ class ProducerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "identity does not match"):
             self.build()
 
-    def test_interpreter_catalog_must_cover_three_distinct_targets(self) -> None:
+    def test_interpreter_catalog_must_cover_four_distinct_targets(self) -> None:
         """A duplicated profile cannot hide a missing supported architecture."""
         path = self.inputs.wrapper.parent / "python.json"
         catalog = read_python_catalog(path.parent)
@@ -262,12 +262,13 @@ class ProducerTests(unittest.TestCase):
                         catalog.archives[0],
                         catalog.archives[0],
                         catalog.archives[2],
+                        catalog.archives[3],
                     )
                 }
             ).model_dump_json()
         )
         commit_fixture(self.inputs.repository)
-        with self.assertRaisesRegex(ValueError, "all three targets"):
+        with self.assertRaisesRegex(ValueError, "all four targets"):
             self.build()
 
     def test_foreign_adapter_root_is_refused(self) -> None:

@@ -58,8 +58,11 @@ def _eligible_host(
     architecture = (resources.architecture or "").lower()
     classes = resources.hardware_classes
     mac = package.platform_tag.startswith("macosx_")
+    win = package.platform_tag == "win_amd64"
     if mac:
         host = "platform:darwin" in classes and architecture in {"arm64", "aarch64"}
+    elif win:
+        host = "platform:win32" in classes and architecture in {"x86_64", "amd64"}
     else:
         arm = package.platform_tag.endswith("aarch64")
         host = "platform:linux" in classes and architecture in (
