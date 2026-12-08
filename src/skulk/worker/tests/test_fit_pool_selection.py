@@ -1,5 +1,7 @@
 """The pre-load guard checks a shard against the pool its stamped backend uses."""
 
+from pathlib import Path
+
 import pytest
 
 import skulk.shared.backends as backends
@@ -9,7 +11,12 @@ from skulk.shared.types.common import NodeId
 from skulk.shared.types.memory import Memory
 from skulk.shared.types.profiling import AcceleratorMetrics, MemoryUsage
 from skulk.shared.types.worker.shards import PipelineShardMetadata
-from skulk.utils.info_gatherer import linux_gpu, nvidia_gpu, windows_gpu
+from skulk.utils.info_gatherer import (
+    linux_accelerator,
+    linux_gpu,
+    nvidia_gpu,
+    windows_gpu,
+)
 from skulk.utils.info_gatherer.windows_gpu import DxgiAdapterReading
 from skulk.worker.main import Worker
 
@@ -32,7 +39,7 @@ def test_nvidia_vram_probe_uses_the_placement_offload_classes(
 
     monkeypatch.setattr(worker_main.sys, "platform", "linux")
     monkeypatch.setattr(linux_gpu, "find_amd_gpu_device", lambda: None)
-    monkeypatch.setattr(nvidia_gpu, "prefer_nvidia_telemetry", lambda: True)
+    monkeypatch.delenv(nvidia_gpu.GPU_TELEMETRY_VENDOR_ENV, raising=False)
     monkeypatch.setattr(backends, "probe_node_backends", lambda: advertised)
     monkeypatch.setattr(nvidia_gpu, "load_nvml", lambda: object())
 
@@ -57,6 +64,50 @@ def test_nvidia_vram_probe_uses_the_placement_offload_classes(
     assert (usable is not None) is uses_vram
 
 
+def test_integrated_amd_beside_an_nvidia_card_fits_against_the_card(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Ryzen PC with a GeForce card sizes GPU loads by the card, with no setting."""
+    monkeypatch.setattr(worker_main.sys, "platform", "linux")
+    monkeypatch.delenv(nvidia_gpu.GPU_TELEMETRY_VENDOR_ENV, raising=False)
+    monkeypatch.setattr(linux_accelerator, "_decided", {})
+    monkeypatch.setattr(backends, "probe_node_backends", lambda: frozenset({"llama_server-cuda"}))
+    monkeypatch.setattr(linux_gpu, "find_amd_gpu_device", lambda: Path("/fake/card3/device"))
+    monkeypatch.setattr(nvidia_gpu, "load_nvml", lambda: object())
+
+    def integrated(_device: Path, **_kwargs: object) -> AcceleratorMetrics:
+        # What the integrated chip of the machine that showed this reported.
+        return AcceleratorMetrics(
+            vendor="amd",
+            name="AMD GPU",
+            vram_total_bytes=536_870_912,
+            vram_used_bytes=16_445_440,
+            gtt_total_bytes=67_061_903_360,
+        )
+
+    def has_nvidia_gpu(_nvml: object) -> bool:
+        return True
+
+    def card(_nvml: object) -> AcceleratorMetrics:
+        return AcceleratorMetrics(
+            vendor="nvidia",
+            name="NVIDIA GeForce RTX 4090",
+            vram_total_bytes=25_757_220_864,
+            vram_used_bytes=0,
+        )
+
+    monkeypatch.setattr(linux_gpu, "read_accelerator_metrics", integrated)
+    monkeypatch.setattr(nvidia_gpu, "has_nvidia_gpu", has_nvidia_gpu)
+    monkeypatch.setattr(nvidia_gpu, "read_accelerator_metrics", card)
+
+    usable = worker_main._local_usable_vram()  # pyright: ignore[reportPrivateUsage]
+
+    assert usable is not None
+    assert usable.in_bytes > Memory.from_gb(16).in_bytes
+    assert not worker_main._local_carve_first_gpu()  # pyright: ignore[reportPrivateUsage]
+    assert not worker_main._local_unified_memory_gpu()  # pyright: ignore[reportPrivateUsage]
+
+
 def test_gb10_local_fit_uses_shared_cuda_and_host_pool(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -64,7 +115,7 @@ def test_gb10_local_fit_uses_shared_cuda_and_host_pool(
     total = Memory.from_gb(128).in_bytes
     monkeypatch.setattr(worker_main.sys, "platform", "linux")
     monkeypatch.setattr(linux_gpu, "find_amd_gpu_device", lambda: None)
-    monkeypatch.setattr(nvidia_gpu, "prefer_nvidia_telemetry", lambda: True)
+    monkeypatch.delenv(nvidia_gpu.GPU_TELEMETRY_VENDOR_ENV, raising=False)
     monkeypatch.setattr(backends, "probe_node_backends", lambda: frozenset({"audio_cpp-cuda"}))
     monkeypatch.setattr(nvidia_gpu, "load_nvml", lambda: object())
     def has_nvidia_gpu(_nvml: object) -> bool:
@@ -314,7 +365,9 @@ def test_local_carve_first_gpu_needs_an_amd_apu_with_a_carve_reading(
     monkeypatch: pytest.MonkeyPatch, vram_used: int | None, gtt_gb: int, expected: bool
 ) -> None:
     monkeypatch.setattr(worker_main.sys, "platform", "linux")
-    monkeypatch.setattr(nvidia_gpu, "prefer_nvidia_telemetry", lambda: False)
+    monkeypatch.delenv(nvidia_gpu.GPU_TELEMETRY_VENDOR_ENV, raising=False)
+    monkeypatch.setattr(linux_accelerator, "_decided", {})
+    monkeypatch.setattr(nvidia_gpu, "load_nvml", lambda: None)
     monkeypatch.setattr(linux_gpu, "find_amd_gpu_device", lambda: object())
 
     def amd_metrics(_device: object) -> AcceleratorMetrics:
@@ -345,13 +398,14 @@ def test_recommended_carve_apu_local_fit_matches_the_master(
 ) -> None:
     """kite5's exact facts: the local guard uses the same kernel verdict as
     placement, so it cannot refuse a shard the master admitted."""
-    from pathlib import Path
 
     ram_total = 65_430_781_952
     ram_available = 62_244_913_152
     ttm = 64_424_509_440
     monkeypatch.setattr(worker_main.sys, "platform", "linux")
-    monkeypatch.setattr(nvidia_gpu, "prefer_nvidia_telemetry", lambda: False)
+    monkeypatch.delenv(nvidia_gpu.GPU_TELEMETRY_VENDOR_ENV, raising=False)
+    monkeypatch.setattr(linux_accelerator, "_decided", {})
+    monkeypatch.setattr(nvidia_gpu, "load_nvml", lambda: None)
     monkeypatch.setattr(linux_gpu, "find_amd_gpu_device", lambda: Path("/fake/card1/device"))
 
     def kite5_metrics(_device: Path, **_kwargs: object) -> AcceleratorMetrics:
