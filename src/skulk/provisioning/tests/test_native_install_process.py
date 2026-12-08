@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import os
 import shlex
 import signal
@@ -12,6 +11,9 @@ import time
 from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
+
+if sys.platform != "win32":
+    import fcntl
 
 import psutil
 import pytest
@@ -89,17 +91,21 @@ def test_capture_and_diagnostics_survive_serial_commands(tmp_path: Path) -> None
     """Opaque child stdout is returned only when requested; logs stay private."""
     logs = tmp_path / "logs"
     runner = NativeInstallCommandRunner(logs, checkpoint=_checkpoint)
+    expected_line = f"native facts{os.linesep}"
     for capture in (True, False):
         assert runner(
             [sys.executable, "-I", "-B", "-c", "print('native facts')"],
             environment=_environment(),
             timeout_seconds=10,
             capture=capture,
-        ) == ("native facts\n" if capture else "")
+        ) == (expected_line if capture else "")
     records = tuple(logs.rglob("*.log"))
     assert len(records) == 4
-    assert sum(path.read_bytes() == b"native facts\n" for path in records) == 2
-    assert all(path.stat().st_mode & 0o077 == 0 for path in records)
+    assert (
+        sum(path.read_bytes() == expected_line.encode() for path in records) == 2
+    )
+    if sys.platform != "win32":
+        assert all(path.stat().st_mode & 0o077 == 0 for path in records)
 
 
 def test_plain_python_descendant_cannot_rewrite_the_verified_tree(
@@ -129,7 +135,7 @@ def test_plain_python_descendant_cannot_rewrite_the_verified_tree(
             timeout_seconds=10,
             capture=True,
         )
-        == "42\n"
+        == f"42{os.linesep}"
     )
     assert not (tmp_path / "__pycache__").exists()
 
@@ -160,7 +166,7 @@ def test_frozen_controller_never_reexecutes_its_app_launcher(
             timeout_seconds=10,
             capture=True,
         )
-        == "native\n"
+        == f"native{os.linesep}"
     )
     assert not marker.exists()
 
@@ -278,7 +284,7 @@ def test_completed_command_still_drains_its_live_descendants(tmp_path: Path) -> 
             timeout_seconds=10,
             capture=True,
         )
-        == "complete\n"
+        == f"complete{os.linesep}"
     )
     _assert_stopped(int(marker.read_text()))
 
@@ -325,26 +331,53 @@ def test_closed_completion_pipe_cannot_leave_native_descendants(tmp_path: Path) 
     marker = tmp_path / "child.pid"
     completion_read, completion_write = os.pipe()
     os.close(completion_read)
-    process = subprocess.Popen(
-        [
-            sys.executable,
-            "-I",
-            "-B",
-            str(
-                Path(native_install_process.__file__).with_name(
-                    "_native_install_guard.py"
-                )
-            ),
-            str(os.getpid()),
-            str(completion_write),
-            "-1",
-            *_tree_command(marker, exit_parent=True),
-        ],
-        pass_fds=(completion_write,),
-        start_new_session=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+    guard = str(
+        Path(native_install_process.__file__).with_name("_native_install_guard.py")
     )
+    if sys.platform == "win32":
+        import msvcrt
+
+        from skulk.utils.process_groups import attach_windows_process_job
+
+        os.set_inheritable(completion_write, True)
+        win_completion = int(msvcrt.get_osfhandle(completion_write))
+        startup = subprocess.STARTUPINFO()
+        startup.lpAttributeList = {"handle_list": [win_completion]}
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                guard,
+                str(os.getpid()),
+                str(win_completion),
+                "-1",
+                *_tree_command(marker, exit_parent=True),
+            ],
+            startupinfo=startup,
+            close_fds=True,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        attach_windows_process_job(process)
+    else:
+        process = subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                guard,
+                str(os.getpid()),
+                str(completion_write),
+                "-1",
+                *_tree_command(marker, exit_parent=True),
+            ],
+            pass_fds=(completion_write,),
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
     os.close(completion_write)
     try:
         deadline = time.monotonic() + 5
@@ -356,6 +389,7 @@ def test_closed_completion_pipe_cannot_leave_native_descendants(tmp_path: Path) 
         native_install_process.terminate_process_group(process, confirm_members=True)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX flock descriptor test")
 def test_guardian_retains_build_lock_until_descendant_drain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -423,7 +457,10 @@ def test_controller_death_stops_guardian_and_native_children(tmp_path: Path) -> 
             assert process.poll() is None, "controller failed before its native command"
             assert time.monotonic() < deadline
             time.sleep(0.025)
-        os.kill(process.pid, signal.SIGKILL)
+        if sys.platform == "win32":
+            process.kill()
+        else:
+            os.kill(process.pid, signal.SIGKILL)
         process.wait(timeout=3)
         _assert_stopped(int(marker.read_text()))
         _assert_stopped(int(guardian_marker.read_text()))
@@ -433,6 +470,7 @@ def test_controller_death_stops_guardian_and_native_children(tmp_path: Path) -> 
         process.wait(timeout=3)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGTERM/flock drain test")
 def test_controller_loss_during_term_drain_keeps_guardian_and_lock(
     tmp_path: Path,
 ) -> None:

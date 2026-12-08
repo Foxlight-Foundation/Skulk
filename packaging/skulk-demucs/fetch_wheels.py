@@ -279,7 +279,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
-        "profile", choices=("macos-arm64", "linux-amd64", "linux-arm64")
+        "profile", choices=tuple(PROFILE_TARGETS)
     )
     parsed = Arguments()
     parser.parse_args(namespace=parsed)

@@ -237,6 +237,17 @@ or Vulkan package or workflow changes. The separate audio.cpp wheel workflow
 runs on music-package changes in PRs and on `dev`; both workflows refresh Linux
 APT metadata and retry once when a security mirror retires a package revision.
 Wheel publication in either workflow remains an explicit manual dispatch.
+The audio.cpp speech engine is a separate package and pin from the music
+engine: `packaging/skulk-audio-cpp-speech/` (`pin.json` holds the source
+revision, v0.9.7, the compiled speech families, the model spec digests and the
+license list; `assemble.py` fills one template per variant and refuses a
+checkout or spec that differs from the pin). The
+`audio-cpp-speech-engine-wheel` workflow builds Linux CPU (amd64, arm64),
+Vulkan (amd64) and CUDA 12.9 (amd64, arm64) candidates on pull requests that
+touch the package, and a manual dispatch with `publish=true`,
+`publish_run_id` and `publish_sha256` promotes the named wheels of an earlier
+run without rebuilding (`scripts/verify_audio_cpp_speech_promotion.py`). The
+music packages and their v0.8.2 pin are untouched by it.
 The audio.cpp Vulkan build applies a SHA-pinned MiniMax-only F32 matmul policy
 after the released sampler correction. It preserves the upstream F16 KV cache
 and other families/backends; a native graph-policy check runs before packaging.
@@ -734,8 +745,13 @@ Vulkan audio.cpp lanes admit against GPU memory in API preflight and placement;
 Metal and CPU use system RAM.
 On GB10, NVML may not report memory even when CUDA is available. The NVIDIA
 collector then reads CUDA free and total bytes; placement bounds that shared
-CPU/GPU pool by live host RAM, 16 GB of OS headroom, and the 75% working-set
-ceiling. A failed CUDA query leaves GPU capacity unmeasured.
+CPU/GPU pool by live host RAM, 16 GB of OS headroom, and a committed ceiling of
+total RAM less the same 16 GB (`gb10_working_set_ceiling`), not the Apple 75%
+fraction. `reserve_system_ram_usage(gb10_nodes=...)` keeps that ceiling for admission (CPU
+lanes read it directly); the GPU pool is derived from a second call with
+`gb10_pool_input=True`, so the pool charges the headroom only once.
+Comfy placements honor a card's `runtime.video_memory_budget_bytes` like
+`mlx_video-metal` does. A failed CUDA query leaves GPU capacity unmeasured.
 Metal and CPU use system RAM. Preparation and exact music placement check the
 full estimated footprint against the corresponding memory pool and reject RPC shaped and
 multi-runner instances. The exact API route skips its generic RAM-only
@@ -909,8 +925,12 @@ seals a complete platform hash lock plus the `python.json`-pinned standalone
 3.12.13 interpreter into deterministic wheels. `verify_package.py` performs fresh
 offline installation and checks expanded import bytes against original wheels.
 Build-tool typing uses `pyrightconfig.build.json` under Core's 3.13 interpreter;
-native typing uses the separate `pyrightconfig.json`. The three-platform workflow
-executes installed CPU candidates, not development import paths. This does not
+native typing uses the separate `pyrightconfig.json`. The four-platform workflow
+(`macos-arm64`, `linux-amd64`, `linux-arm64`, `windows-amd64`) executes installed
+CPU candidates, not development import paths. On Windows (`win32`), native workers
+use `venv --copies`, enroll the suspended launcher in an owned Win32 Job Object
+before instruction zero so its `interpreter/python/python.exe` child is born inside
+the job, and hold `<lock>.children` fences for directory custody. This does not
 register the production cache/provisioner, ready backend or accelerator support.
 `provisioning/demucs_package.py` is now the canonical dependency-light package
 contract, expanded Python/venv/import validator and fresh bootstrap; standalone
@@ -992,7 +1012,13 @@ A model card's `placement.compatible_backends` selects which engine serves it
   beside a 7.7 GB model on a 24 GB Mac.
 - **`mlx_audio`**: single-node speech backend vocabulary for upstream
   `mlx-audio` TTS/STT models. Skulk probes and advertises `mlx_audio` /
-  `mlx_audio-metal` when `mlx_audio` imports on macOS. Mounted TTS models serve
+  `mlx_audio-metal` when `mlx_audio` imports on macOS. The speech runner is
+  two halves: `worker/runner/speech/shell.py` (`SpeechRunnerShell`) owns the
+  task loop, cancellation, tracing, error chunks, realtime frame sequencing
+  and the audio/transcript chunk shapes for every speech engine, and
+  `speech/runner.py` is the `mlx_audio` subclass that loads the model and
+  calls it. A second speech engine subclasses the shell; it never copies the
+  lifecycle. Mounted TTS models serve
   `/v1/audio/speech` through the speech runner; stable MP3/raw-PCM `stream=true` requires
   card-level streaming support. Mounted STT models serve batch transcription;
   cards with proven streaming support additionally expose typed SSE or
@@ -1042,6 +1068,60 @@ A model card's `placement.compatible_backends` selects which engine serves it
   node-addressed `SPEECH_MEDIA` Zenoh data path, never State or the event log;
   the worker assembles them in bounded process-local memory and the runner
   removes its request-scoped temporary file after generation.
+- **`audio_cpp_speech`** (`worker/runner/audio_cpp_speech/`,
+  `provisioning/audio_cpp_speech.py`): served speech engine for nodes without
+  `mlx_audio` (Linux AMD, NVIDIA and CPU). The worker starts an
+  `audiocpp_server` built from the pinned audio.cpp speech revision (v0.9.7,
+  families `qwen3_tts`, `fish_audio`, `parakeet_tdt`, `canary_asr`,
+  `voxtral_realtime`) and drives its `/v1/audio/speech`,
+  `/v1/audio/transcriptions` and `/v1/audio/transcriptions/live` routes. It is
+  a DIFFERENT engine, package and pin from `audio_cpp`, the music engine: the
+  music build stays on v0.8.2 and neither replaces the other. Lanes are
+  `audio_cpp_speech-cpu`, `-vulkan` and `-cuda`; a speech card naming the bare
+  engine accepts every lane, placement always picks a lane, and no card that
+  is not a speech card may place there. `SKULK_AUDIO_CPP_SPEECH_BIN` names the
+  primary executable (it serves every lane its own probe lists),
+  `SKULK_AUDIO_CPP_SPEECH_VULKAN_BIN` and `_CUDA_BIN` name one lane each, and
+  `SKULK_AUDIO_CPP_SPEECH_SPECS_DIR` overrides the model specs directory. A
+  server is advertised only after it reports the pinned revision (the CLI
+  prints an abbreviated commit, accepted as a prefix of the pin), enumerates
+  the lane's device, and has the five pinned model specs beside it. Each
+  lane's build identity is `audio.cpp-speech@sha256:<executable digest>`;
+  placement stamps it on the shard and the runner refuses another build.
+  `AUDIO_CPP_SPEECH_WHEELS` lists published wheels by variant and platform
+  with each wheel's executable digest; a wheel is listed only after its exact
+  bytes ran the models on its hardware. Listed: Linux CPU (x86_64, aarch64),
+  Vulkan (x86_64) and CUDA aarch64 (GB10, `nvidia:sm-12.1`); the x86_64 CUDA
+  wheel is built and unlisted until it has run on such a machine, so an
+  x86_64 NVIDIA node serves speech on the CPU lane or an operator's server.
+  A wheel is offered only to a host whose platform tags include the wheel's
+  (glibc 2.35 or newer; never musl), the check pip would make. The CUDA
+  server finds NVIDIA's runtime libraries in Skulk's Python environment or,
+  on a read-only install, in the user's copy of the CUDA llama.cpp engine
+  (`user_cuda_runtime_library_dirs`). With a wheel listed, an eligible node (Linux, auto-provisioning
+  on, full participation; Vulkan needs an AMD or Intel GPU; CUDA needs exactly
+  one NVIDIA GPU of a generation the wheel was compiled for) offers the lane
+  in `on_demand_backends`, and the worker's `InstallEngine` task installs it
+  beside the model download. The runner subclasses the shared speech shell.
+  One model is resident (`max_loaded_models: 1`): a synthesis model has one
+  server entry, in streaming mode when the card streams, serving both
+  streamed and complete responses; a transcription model has a whole-file
+  entry and, when the card streams, a second streaming entry for
+  `stream=true` and realtime, loaded on first use in place of the idle one.
+  Streaming transcription input is followed by two seconds of silence
+  (`STREAM_FLUSH_SILENCE_SECONDS`): measured, Voxtral Realtime otherwise loses
+  its last one or two words. The server reads and writes WAV and PCM only, so
+  `audio_cpp_speech/codec.py` converts uploads, bundled MP3 reference voices
+  and MP3/FLAC/Ogg/Opus responses through `ffmpeg` (system, else the
+  `imageio-ffmpeg` hard dependency, now also on Linux). A reference voice is
+  staged as a WAV and named by path. The server family comes from the GGUF
+  header (`audiocpp.model_spec.family`, `audio_cpp_speech/gguf.py`), never
+  from the card's `family`, which is Skulk's own vocabulary. Request options
+  are sent only when the family's pinned spec declares them. Translation is refused. A request the
+  server is still computing cannot be cancelled over HTTP, so cancelling a
+  blocking request restarts the server. Memory admission counts weights at
+  the llama.cpp overhead factor plus a 2 GiB working reserve
+  (`estimate_speech_workspace`), against VRAM on GPU lanes.
 - **`llama_cpp`** (`worker/runner/llama_cpp/`): in-process `llama-cpp-python` for
   GGUF on GPU/Linux nodes (Vulkan/ROCm/CUDA). Single-node. Dispatches through
   `ServedConcurrentDispatch` at width 1 (#692): generations stay strictly
@@ -3593,7 +3673,10 @@ weights/configuration and returns `NativeMusicLibraryProbe`, separately from
 loaded-model readiness. CUDA precision follows native compute capability
 (SM8+ BF16, earlier FP16) rather than Torch BF16 emulation; MPS probes its separate
 FP16 autoencoder policy. Both CLI modes require the actual parent/dedicated group.
-Its Python 3.12 interpreter and exact three-platform CPU archive catalogs stay
+Its Python 3.12 interpreter and exact four-platform archive catalogs (including
+`windows-amd64` CPU and CUDA 13.0 profiles, where the detached Job Object guardian
+inherits `<lock>.children` fences and `ResidentMusic` binds the verified base
+interpreter child PID spawned by the Windows venv launcher) stay
 separate from Core/Studio and all model weights. `build_ace_step.py` seals only
 selected pinned source, the explicit inference namespace override, closed owned
 adapter modules and runtime-owned model-code identities. Inputs stream with a

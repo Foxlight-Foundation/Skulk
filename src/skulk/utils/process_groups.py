@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol
 from weakref import WeakKeyDictionary
 
@@ -290,6 +291,34 @@ else:
         del process, terminate
 
 
+def resolve_windows_venv_child_pid(
+    launcher_pid: int, interpreter: Path | None = None
+) -> int | None:
+    """Resolve the single base interpreter child spawned by a Windows venv launcher."""
+    if sys.platform != "win32":
+        return None
+    expected_base: Path | None = None
+    if interpreter is not None and len(interpreter.parents) >= 3:
+        candidate = interpreter.parents[2] / "interpreter" / "python" / "python.exe"
+        if candidate.is_file():
+            expected_base = candidate.resolve()
+    try:
+        launcher = psutil.Process(launcher_pid)
+        launcher_created = launcher.create_time()
+        matches: list[int] = []
+        for child in launcher.children(recursive=False):
+            if child.create_time() + 1.0 < launcher_created:
+                continue
+            exe_path = Path(child.exe()).resolve()
+            if expected_base is not None:
+                if exe_path != expected_base:
+                    continue
+            elif exe_path.name.lower() != "python.exe":
+                continue
+            matches.append(child.pid)
+        return matches[0] if len(matches) == 1 else None
+    except (OSError, psutil.Error):
+        return None
 class ProcessExitObservation(Protocol):
     """Platform-neutral shape matching ``os.waitid_result`` fields."""
 

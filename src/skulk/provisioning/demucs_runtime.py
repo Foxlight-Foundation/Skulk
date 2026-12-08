@@ -40,13 +40,18 @@ from skulk.provisioning.native_install_process import NativeInstallCommandRunner
 from skulk.utils.pydantic_ext import FrozenModel
 from skulk.utils.runtime_files import (
     RuntimeLock,
+    create_file,
     private_directory,
     read_private,
+    sync_directory,
     write_private,
 )
 
 DemucsPlatform = Literal[
-    "macosx_14_0_arm64", "manylinux_2_28_x86_64", "manylinux_2_28_aarch64"
+    "macosx_14_0_arm64",
+    "manylinux_2_28_x86_64",
+    "manylinux_2_28_aarch64",
+    "win_amd64",
 ]
 DemucsDevice = Literal["cpu", "mps"]
 PreparationPhase = Literal[
@@ -209,9 +214,7 @@ def download_demucs_package(
             raise ValueError("engine package response size differs from its pin")
         size = 0
         hasher = hashlib.sha256()
-        descriptor = os.open(
-            destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
-        )
+        descriptor = create_file(destination, 0o600)
         with os.fdopen(descriptor, "wb") as target:
             # A large iterator chunk can buffer a slow continuous response for
             # minutes without tripping its per-read timeout. Check the owner on
@@ -222,7 +225,7 @@ def download_demucs_package(
                 if size > wheel.size_bytes:
                     raise ValueError("engine package download exceeds its pinned size")
                 hasher.update(block)
-                target.write(block)
+                _ = target.write(block)
             if size != wheel.size_bytes:
                 raise ValueError("engine package download is incomplete")
             if hasher.hexdigest() != wheel.sha256:
@@ -380,7 +383,19 @@ def _probe(
     environment = {
         name: value
         for name, value in os.environ.items()
-        if name in {"PATH", "HOME", "SYSTEMROOT", "TMPDIR", "TMP", "TEMP", "LANG"}
+        if name
+        in {
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "SYSTEMROOT",
+            "COMSPEC",
+            "PROCESSOR_ARCHITECTURE",
+            "TMPDIR",
+            "TMP",
+            "TEMP",
+            "LANG",
+        }
     } | {
         "HF_HUB_OFFLINE": "1",
         "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1",
@@ -639,11 +654,7 @@ class SealedRuntimeCache[
                         manifest = self._policy.inspect(temporary, wheel, checkpoint)
                         checkpoint()
                         os.replace(temporary, package)
-                        descriptor = os.open(objects, os.O_RDONLY | os.O_DIRECTORY)
-                        try:
-                            os.fsync(descriptor)
-                        finally:
-                            os.close(descriptor)
+                        sync_directory(objects)
                     finally:
                         temporary.unlink(missing_ok=True)
 
@@ -682,6 +693,7 @@ class SealedRuntimeCache[
                         build / "diagnostics",
                         checkpoint=checkpoint,
                         lock_descriptor=reservation.descriptor,
+                        lock_path=reservation.path,
                         guardian_interpreter=generation
                         / "interpreter"
                         / manifest.python_archive.executable,
@@ -731,6 +743,7 @@ class SealedRuntimeCache[
                     build / "diagnostics",
                     checkpoint=checkpoint,
                     lock_descriptor=reservation.descriptor,
+                    lock_path=reservation.path,
                     guardian_interpreter=generation
                     / "interpreter"
                     / manifest.python_archive.executable,

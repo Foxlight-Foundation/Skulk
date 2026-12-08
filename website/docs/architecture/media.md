@@ -398,16 +398,28 @@ audio without appending another guide. The stage-by-stage settings are in the
 
 ### Speech
 
-Speech models are ordinary cards with an `[audio]` section, served on Apple
-Silicon by the `mlx_audio` engine, one node per model (see
-[Built-in engines](./engines.md#mlx-and-mlx-audio)). The platform table keeps
-speech cards off the text engines, so a speech card lands only on a node whose
-`mlx_audio` package imports. The card declares what the model truly supports:
+Speech models are ordinary cards with an `[audio]` section, one node per
+model. Two engines serve them: `mlx_audio` on Apple Silicon (see
+[Built-in engines](./engines.md#mlx-and-mlx-audio)) and `audio_cpp_speech`,
+a local audio.cpp server, on Linux AMD, NVIDIA and CPU nodes (see
+[audio.cpp speech](./engines.md#audiocpp-speech-audio_cpp_speech)). A card's
+files are for one of them, so the Apple build and the GGUF build of a model
+are two cards. The platform table keeps speech cards off the text engines,
+so a speech card lands only on a node that advertises its speech engine.
+Every route below behaves the same on both. The card declares what the model truly supports:
 `supports_streaming`, `supports_realtime`, `supports_reference_audio`,
 `supports_translation`, fixed `voices` with an ordered `voice_catalog`
 (display and preferred-language metadata) and a validated `default_voice`.
 Every surface below gates on these declarations rather than on the model
 family.
+
+The speech runner (`worker/runner/speech/`) is two halves. `shell.py` holds
+what does not depend on the engine: the task loop, status and cancellation,
+tracing, error reporting, the order of realtime frames, and the shape of
+every audio and transcript chunk. `runner.py` is the `mlx_audio` half: it
+loads the model and calls it. A second speech engine subclasses the shell
+and supplies its own load, synthesis, transcription and realtime session, so
+what a caller sees on the wire is decided in one place for every engine.
 
 **Text to speech.** `POST /v1/audio/speech` sends a `SpeechSynthesis` command;
 the runner (`worker/runner/speech/`) emits `AudioChunk` frames on `DATA`. A
@@ -545,7 +557,7 @@ Paths are under `src/skulk/` unless they say otherwise.
 | `worker/runner/comfy/` | H3 graph (`graph.py`), LTX graphs (`ltx*.py`), inpainting preflight |
 | `worker/runner/mlx_video/` | Native video plan, memory admission, process |
 | `worker/runner/stable_diffusion_cpp/`, `image_models/` | Native and MLX image runners |
-| `worker/runner/speech/` | mlx-audio speech runner |
+| `worker/runner/speech/` | Speech runner: the engine-neutral shell (`shell.py`) and the mlx-audio half (`runner.py`) |
 | `packaging/skulk-comfy-ltx/` (repository root) | Source of the issued Comfy extension nodes |
 | `dashboard-react/src/audio/` (repository root) | Dashboard speech playback, realtime capture and voice selection |
 
@@ -654,7 +666,10 @@ and directories no job can serve are deleted.
   `worker/runner/mlx_video/memory.py` reads bounded tensor headers and checks
   the request's geometry, joint sampling, source buffers and decoder workspace
   against that reservation. A card's `runtime.video_memory_budget_bytes` can
-  raise the reservation for larger workloads but never lower it. The process
+  raise the reservation for larger workloads but never lower it; Comfy
+  placements honor the same budget, because a Comfy render's working set
+  exceeds its weights (an LTX int8 render at 20 seconds and 1080p measured
+  about 60 GiB beside 48 GiB of weights and overhead). The process
   gets only its checked decode budget, with inherited upstream tuning
   stripped, refuses a decode whose smallest tile cannot fit, and is reaped on
   live memory pressure or excess RSS. Streaming the transformer and staged

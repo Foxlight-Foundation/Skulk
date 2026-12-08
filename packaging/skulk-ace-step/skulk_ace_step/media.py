@@ -24,11 +24,12 @@ from .contracts import (
     NativeMusicWav,
     native_music_conditioning_frames,
 )
+from .custody import open_regular_unfollowed
 
 
 def read_original(path: Path, expected: SeparationSource) -> npt.NDArray[np.float32]:
     """Read one regular bounded original and verify every admitted WAV fact."""
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    descriptor = open_regular_unfollowed(path)
     with os.fdopen(descriptor, "rb") as stream:
         facts = os.fstat(stream.fileno())
         if not stat.S_ISREG(facts.st_mode) or facts.st_size != expected.size_bytes:

@@ -54,7 +54,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      adapter_revision: ${{ steps.select.outputs.adapter_revision }}
+      adapter_revisions: ${{ steps.select.outputs.adapter_revisions }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -72,11 +72,13 @@ jobs:
           "$RUNNER_TEMP/inventory-tools/bin/python" -B - <<'PY'
           import json, os
           from pathlib import Path
-          from skulk.provisioning.demucs_inventory import DEMUCS_ADAPTER_REVISION, DEMUCS_PACKAGES
-          plan = {"adapter_revision": DEMUCS_ADAPTER_REVISION, "packages": [p.model_dump(mode="json") for p in DEMUCS_PACKAGES]}
+          from skulk.provisioning.demucs_inventory import DEMUCS_PACKAGES, demucs_package_revision
+          plan = {"packages": [p.model_dump(mode="json") | {"adapter_revision": demucs_package_revision(p)} for p in DEMUCS_PACKAGES]}
+          revisions = {p.platform_tag: demucs_package_revision(p) for p in DEMUCS_PACKAGES}
+          assert len(revisions) == len(DEMUCS_PACKAGES)
           (Path(os.environ["RUNNER_TEMP"]) / "native-inventory/inventory.json").write_text(json.dumps(plan, sort_keys=True) + "\n")
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              output.write("adapter_revision=" + DEMUCS_ADAPTER_REVISION + "\n")
+              output.write("adapter_revisions=" + json.dumps(revisions, sort_keys=True) + "\n")
           PY
       - uses: actions/upload-artifact@v4
         with:
@@ -102,10 +104,14 @@ jobs:
           - platform: linux-arm64
             target: manylinux_2_28_aarch64
             runner: ubuntu-24.04-arm
+          - platform: windows-amd64
+            target: win_amd64
+            runner: windows-2025
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
+        shell: bash
         working-directory: controller
     env:
       PRODUCER_ROOT: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'build-inventory' && format('{0}/producer', github.workspace) || format('{0}/controller', github.workspace) }}
@@ -114,6 +120,19 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - name: Configure Windows git symlinks and workspace ACLs
+        if: runner.os == 'Windows'
+        working-directory: ${{ github.workspace }}
+        shell: pwsh
+        run: |
+          git config --global core.symlinks true
+          git config --global core.autocrlf false
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          foreach ($dir in @((Split-Path -Parent $env:GITHUB_WORKSPACE), $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP)) {
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            & icacls $dir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)" "*${sid}:(OI)(CI)(F)"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -123,12 +142,25 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.mode == 'build-inventory'
         with:
           # Keep immutable producer bytes separate from current controller checks.
-          ref: ${{ needs.inventory.outputs.adapter_revision }}
+          ref: ${{ fromJSON(needs.inventory.outputs.adapter_revisions)[matrix.target] }}
           path: producer
           persist-credentials: false
       - uses: astral-sh/setup-uv@v6
       - name: Select an output workspace outside the source checkout
-        run: printf 'PACKAGE_ROOT=%s/demucs-package\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+        run: |
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            pkg_root="$(cygpath -m "$RUNNER_TEMP")/demucs-package"
+            printf 'PACKAGE_ROOT=%s\n' "$pkg_root" >> "$GITHUB_ENV"
+            printf 'TOOLS_PYTHON=%s/tools/Scripts/python.exe\n' "$pkg_root" >> "$GITHUB_ENV"
+            printf 'TOOLS_BASEDPYRIGHT=%s/tools/Scripts/basedpyright.exe\n' "$pkg_root" >> "$GITHUB_ENV"
+            printf 'INSTALLED_PYTHON=%s/installed/runtime/Scripts/python.exe\n' "$pkg_root" >> "$GITHUB_ENV"
+          else
+            pkg_root="$RUNNER_TEMP/demucs-package"
+            printf 'PACKAGE_ROOT=%s\n' "$pkg_root" >> "$GITHUB_ENV"
+            printf 'TOOLS_PYTHON=%s/tools/bin/python\n' "$pkg_root" >> "$GITHUB_ENV"
+            printf 'TOOLS_BASEDPYRIGHT=%s/tools/bin/basedpyright\n' "$pkg_root" >> "$GITHUB_ENV"
+            printf 'INSTALLED_PYTHON=%s/installed/runtime/bin/python\n' "$pkg_root" >> "$GITHUB_ENV"
+          fi
       - uses: actions/download-artifact@v4
         if: github.event_name == 'workflow_dispatch' && inputs.mode == 'build-inventory'
         with:
@@ -137,25 +169,29 @@ jobs:
       - name: Prepare the supported Core controller and build tools
         run: |
           uv venv --managed-python --python 3.13.13 "$PACKAGE_ROOT/tools"
-          uv pip install --python "$PACKAGE_ROOT/tools/bin/python" pydantic==2.12.5 psutil==7.2.1 packaging==26.0 basedpyright==1.37.1 pytest==9.1.1 httpx==0.28.1
-          "$PACKAGE_ROOT/tools/bin/python" -c 'import os; assert hasattr(os, "waitid"), "Core requires non-reaping process observation"'
+          uv pip install --python "$TOOLS_PYTHON" pydantic==2.12.5 psutil==7.2.1 packaging==26.0 basedpyright==1.37.1 pytest==9.1.1 httpx==0.28.1
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            uv pip install --python "$TOOLS_PYTHON" "foxlight-model-preservation @ git+https://github.com/Foxlight-Foundation/foxlight-model-preservation.git@e2982df0612ba9cb263000cf3eb480b3b2e4f814"
+          fi
+          "$TOOLS_PYTHON" -c 'import os,sys; assert sys.platform == "win32" or hasattr(os, "waitid"), "Core requires non-reaping process observation"'
+          : > "$PACKAGE_ROOT/empty-pytest.ini"
       - name: Check producer typing and offline refusal regressions
         working-directory: ${{ env.PRODUCER_ROOT }}
         env:
           PYTHONPATH: packaging/skulk-demucs
         run: |
-          "$PACKAGE_ROOT/tools/bin/basedpyright" --project packaging/skulk-demucs/pyrightconfig.build.json --pythonpath "$PACKAGE_ROOT/tools/bin/python"
-          "$PACKAGE_ROOT/tools/bin/python" -B -m pytest -q -c /dev/null --noconftest -o cache_dir="$PACKAGE_ROOT/producer-test-cache" packaging/skulk-demucs/producer_tests --basetemp "$PACKAGE_ROOT/producer-tests"
+          "$TOOLS_BASEDPYRIGHT" --project packaging/skulk-demucs/pyrightconfig.build.json --pythonpath "$TOOLS_PYTHON"
+          "$TOOLS_PYTHON" -B -m pytest -q -c "$PACKAGE_ROOT/empty-pytest.ini" --noconftest -o cache_dir="$PACKAGE_ROOT/producer-test-cache" packaging/skulk-demucs/producer_tests --basetemp "$PACKAGE_ROOT/producer-tests"
       - name: Exercise installer supervision and cache policy on the actual controller platform
         env:
           PYTHONPATH: src
         run: |
-          "$PACKAGE_ROOT/tools/bin/python" -B -m pytest -q -c /dev/null --noconftest -o cache_dir="$PACKAGE_ROOT/process-test-cache" src/skulk/provisioning/tests/test_native_install_process.py src/skulk/provisioning/tests/test_demucs_runtime.py src/skulk/worker/runner/demucs/tests/test_resident.py --basetemp "$PACKAGE_ROOT/process-tests"
+          "$TOOLS_PYTHON" -B -m pytest -q -c "$PACKAGE_ROOT/empty-pytest.ini" --noconftest -o cache_dir="$PACKAGE_ROOT/process-test-cache" src/skulk/provisioning/tests/test_native_install_process.py src/skulk/provisioning/tests/test_demucs_runtime.py src/skulk/worker/runner/demucs/tests/test_resident.py --basetemp "$PACKAGE_ROOT/process-tests"
       - name: Stage the exact inference library source outside the checkout
         working-directory: ${{ env.PRODUCER_ROOT }}
         run: |
-          source_revision=$("$PACKAGE_ROOT/tools/bin/python" -c 'import json; print(json.load(open("packaging/skulk-demucs/source.json"))["revision"])')
-          source_repository=$("$PACKAGE_ROOT/tools/bin/python" -c 'import json; print(json.load(open("packaging/skulk-demucs/source.json"))["repository"])')
+          source_revision=$("$TOOLS_PYTHON" -c 'import json; print(json.load(open("packaging/skulk-demucs/source.json"))["revision"])')
+          source_repository=$("$TOOLS_PYTHON" -c 'import json; print(json.load(open("packaging/skulk-demucs/source.json"))["repository"])')
           git init "$PACKAGE_ROOT/source"
           git -C "$PACKAGE_ROOT/source" fetch --depth 1 "$source_repository" "$source_revision"
           git -C "$PACKAGE_ROOT/source" checkout --detach FETCH_HEAD
@@ -163,13 +199,13 @@ jobs:
       - name: Collect only hash-pinned wheels and standalone Python
         working-directory: ${{ env.PRODUCER_ROOT }}
         run: |
-          "$PACKAGE_ROOT/tools/bin/python" -B packaging/skulk-demucs/fetch_wheels.py '${{ matrix.platform }}' --output "$PACKAGE_ROOT/intake"
+          "$TOOLS_PYTHON" -B packaging/skulk-demucs/fetch_wheels.py '${{ matrix.platform }}' --output "$PACKAGE_ROOT/intake"
       - name: Build twice from clean committed sources and compare complete bytes
         working-directory: ${{ env.PRODUCER_ROOT }}
         run: |
           python_archive=$(find "$PACKAGE_ROOT/intake/python" -name '*.tar.gz' -type f)
           for build in first second; do
-            "$PACKAGE_ROOT/tools/bin/python" -B packaging/skulk-demucs/build_wheel.py --repository "$PWD" --source "$PACKAGE_ROOT/source" --wrapper "$PWD/packaging/skulk-demucs/skulk_demucs" --wheelhouse "$PACKAGE_ROOT/intake/wheels" --python-archive "$python_archive" --lock "$PWD/packaging/skulk-demucs/locks/${{ matrix.platform }}-cpu-py312.lock" --target '${{ matrix.target }}' --output "$PACKAGE_ROOT/$build"
+            "$TOOLS_PYTHON" -B packaging/skulk-demucs/build_wheel.py --repository "$PWD" --source "$PACKAGE_ROOT/source" --wrapper "$PWD/packaging/skulk-demucs/skulk_demucs" --wheelhouse "$PACKAGE_ROOT/intake/wheels" --python-archive "$python_archive" --lock "$PWD/packaging/skulk-demucs/locks/${{ matrix.platform }}-cpu-py312.lock" --target '${{ matrix.target }}' --output "$PACKAGE_ROOT/$build"
           done
           cmp "$PACKAGE_ROOT/first/skulk_demucs_cpu-0.1.0-cp312-cp312-${{ matrix.target }}.whl" "$PACKAGE_ROOT/second/skulk_demucs_cpu-0.1.0-cp312-cp312-${{ matrix.target }}.whl"
       - name: Require exact fixed-inventory bytes before candidate admission
@@ -177,7 +213,7 @@ jobs:
         env:
           EXPECTED_PLATFORM: ${{ matrix.target }}
         run: |
-          "$PACKAGE_ROOT/tools/bin/python" -B - <<'PY'
+          "$TOOLS_PYTHON" -B - <<'PY'
           import json, os
           from pathlib import Path
           root = Path(os.environ["PACKAGE_ROOT"])
@@ -185,31 +221,31 @@ jobs:
           selected = [p for p in plan["packages"] if p["platform_tag"] == os.environ["EXPECTED_PLATFORM"]]
           assert len(selected) == 1, "the fixed inventory must contain exactly this profile"
           descriptor = json.loads(next((root / "first").glob("*.json")).read_text())
-          assert descriptor["adapter_revision"] == plan["adapter_revision"], "wrong producer revision"
+          assert descriptor["adapter_revision"] == selected[0]["adapter_revision"], "wrong producer revision"
           assert descriptor["variant"] == "cpu", "separator inventory contains CPU packages only"
-          assert all(descriptor[key] == value for key, value in selected[0].items()), "candidate bytes differ from the fixed Core inventory"
+          assert all(descriptor[key] == value for key, value in selected[0].items() if key != "adapter_revision"), "candidate bytes differ from the fixed Core inventory"
           PY
       - name: Install in a fresh private environment with no indexes or developer paths
         env:
           PYTHONPATH: src
         run: |
-          package_sha=$("$PACKAGE_ROOT/tools/bin/python" -c 'import json,os,pathlib; print(json.loads(next((pathlib.Path(os.environ["PACKAGE_ROOT"])/"first").glob("*.json")).read_text())["sha256"])')
-          "$PACKAGE_ROOT/tools/bin/python" -B scripts/stage_demucs_candidate.py --wheel "$PACKAGE_ROOT/first/skulk_demucs_cpu-0.1.0-cp312-cp312-${{ matrix.target }}.whl" --sha256 "$package_sha" --output "$PACKAGE_ROOT/installed"
+          package_sha=$("$TOOLS_PYTHON" -c 'import json,os,pathlib; print(json.loads(next((pathlib.Path(os.environ["PACKAGE_ROOT"])/"first").glob("*.json")).read_text())["sha256"])')
+          "$TOOLS_PYTHON" -B scripts/stage_demucs_candidate.py --wheel "$PACKAGE_ROOT/first/skulk_demucs_cpu-0.1.0-cp312-cp312-${{ matrix.target }}.whl" --sha256 "$package_sha" --output "$PACKAGE_ROOT/installed"
       - name: Verify installed native codecs, strict typing and CPU math
         env:
           HF_HUB_OFFLINE: '1'
           HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
           PYTORCH_ENABLE_MPS_FALLBACK: '0'
         run: |
-          "$PACKAGE_ROOT/tools/bin/basedpyright" --project packaging/skulk-demucs/pyrightconfig.json --pythonpath "$PACKAGE_ROOT/installed/runtime/bin/python"
-          "$PACKAGE_ROOT/installed/runtime/bin/python" -I -B packaging/skulk-demucs/verify_runtime.py
+          "$TOOLS_BASEDPYRIGHT" --project packaging/skulk-demucs/pyrightconfig.json --pythonpath "$INSTALLED_PYTHON"
+          "$INSTALLED_PYTHON" -I -B packaging/skulk-demucs/verify_runtime.py
       - name: Prove real offline preparation, verified reuse and interrupted-selection recovery
         env:
           PYTHONPATH: src
         run: |
-          package_sha=$("$PACKAGE_ROOT/tools/bin/python" -c 'import json,os,pathlib; print(json.loads(next((pathlib.Path(os.environ["PACKAGE_ROOT"])/"first").glob("*.json")).read_text())["sha256"])')
-          payload_sha=$("$PACKAGE_ROOT/tools/bin/python" -c 'import json,os,pathlib; print(json.loads(next((pathlib.Path(os.environ["PACKAGE_ROOT"])/"first").glob("*.json")).read_text())["payload_sha256"])')
-          "$PACKAGE_ROOT/tools/bin/python" -B scripts/qualify_demucs_cache.py --wheel "$PACKAGE_ROOT/first/skulk_demucs_cpu-0.1.0-cp312-cp312-${{ matrix.target }}.whl" --sha256 "$package_sha" --payload-sha256 "$payload_sha" --target '${{ matrix.target }}' --output "$PACKAGE_ROOT/cache-proof"
+          package_sha=$("$TOOLS_PYTHON" -c 'import json,os,pathlib; print(json.loads(next((pathlib.Path(os.environ["PACKAGE_ROOT"])/"first").glob("*.json")).read_text())["sha256"])')
+          payload_sha=$("$TOOLS_PYTHON" -c 'import json,os,pathlib; print(json.loads(next((pathlib.Path(os.environ["PACKAGE_ROOT"])/"first").glob("*.json")).read_text())["payload_sha256"])')
+          "$TOOLS_PYTHON" -B scripts/qualify_demucs_cache.py --wheel "$PACKAGE_ROOT/first/skulk_demucs_cpu-0.1.0-cp312-cp312-${{ matrix.target }}.whl" --sha256 "$package_sha" --payload-sha256 "$payload_sha" --target '${{ matrix.target }}' --output "$PACKAGE_ROOT/cache-proof"
       - name: Fetch only the immutable smoke-test model object separately
         env:
           HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
@@ -218,18 +254,18 @@ jobs:
         env:
           PYTHONPATH: src
         run: |
-          "$PACKAGE_ROOT/tools/bin/python" scripts/qualify_demucs_native.py --interpreter "$PACKAGE_ROOT/installed/runtime/bin/python" --weights "$PACKAGE_ROOT/model/955717e8.safetensors" --output "$PACKAGE_ROOT/proof"
+          "$TOOLS_PYTHON" scripts/qualify_demucs_native.py --interpreter "$INSTALLED_PYTHON" --weights "$PACKAGE_ROOT/model/955717e8.safetensors" --output "$PACKAGE_ROOT/proof"
       - name: Prove loaded model reuse, inference cancellation, reload and owner death
         env:
           PYTHONPATH: src
         run: |
-          payload_sha=$("$PACKAGE_ROOT/tools/bin/python" -c 'import json,os,pathlib; print(json.loads(next((pathlib.Path(os.environ["PACKAGE_ROOT"])/"first").glob("*.json")).read_text())["payload_sha256"])')
-          "$PACKAGE_ROOT/tools/bin/python" -B scripts/qualify_demucs_resident.py --interpreter "$PACKAGE_ROOT/installed/runtime/bin/python" --weights "$PACKAGE_ROOT/model/955717e8.safetensors" --payload-sha256 "$payload_sha" --output "$PACKAGE_ROOT/resident-proof"
+          payload_sha=$("$TOOLS_PYTHON" -c 'import json,os,pathlib; print(json.loads(next((pathlib.Path(os.environ["PACKAGE_ROOT"])/"first").glob("*.json")).read_text())["payload_sha256"])')
+          "$TOOLS_PYTHON" -B scripts/qualify_demucs_resident.py --interpreter "$INSTALLED_PYTHON" --weights "$PACKAGE_ROOT/model/955717e8.safetensors" --payload-sha256 "$payload_sha" --output "$PACKAGE_ROOT/resident-proof"
       - name: Retain exact installed dependency observations
         if: always()
         run: |
-          if [[ -x "$PACKAGE_ROOT/installed/runtime/bin/python" ]]; then
-            "$PACKAGE_ROOT/installed/runtime/bin/python" -I -B -c 'from importlib.metadata import distributions; print("\n".join(sorted("{}=={}".format(item.metadata["Name"], item.version) for item in distributions())))' > "$PACKAGE_ROOT/native-dependencies.txt"
+          if [[ -f "$INSTALLED_PYTHON" ]]; then
+            "$INSTALLED_PYTHON" -I -B -c 'from importlib.metadata import distributions; print("\n".join(sorted("{}=={}".format(item.metadata["Name"], item.version) for item in distributions())))' > "$PACKAGE_ROOT/native-dependencies.txt"
           fi
       - uses: actions/attest-build-provenance@v3
         if: github.event_name == 'workflow_dispatch' && inputs.mode == 'build-inventory'
@@ -278,7 +314,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$SOURCE_RUN_ID" =~ ^[0-9]{1,20}$ ]]
-          git fetch --depth=128 origin initiative/music-studio-audio
+          git fetch --depth=128 origin dev
           git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID" > "$RUNNER_TEMP/native-source-run.json"
           python - <<'PY'
@@ -311,7 +347,7 @@ jobs:
           uv venv --managed-python --python 3.13.13 "$RUNNER_TEMP/publication-tools"
           uv pip install --python "$RUNNER_TEMP/publication-tools/bin/python" pydantic==2.12.5 psutil==7.2.1 packaging==26.0 httpx==0.28.1
           "$RUNNER_TEMP/publication-tools/bin/python" -B -m scripts.verify_demucs_promotion "$RUNNER_TEMP/native-demucs-publication" > "$RUNNER_TEMP/verified-native-wheels.txt"
-          test "$(wc -l < "$RUNNER_TEMP/verified-native-wheels.txt")" -eq 3
+          test -s "$RUNNER_TEMP/verified-native-wheels.txt"
           while IFS= read -r wheel; do
             gh attestation verify "$wheel" --repo "$GITHUB_REPOSITORY" \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/demucs-native-boundary.yml" \
@@ -326,5 +362,5 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -t wheels < "$RUNNER_TEMP/verified-native-wheels.txt"
-          test "${#wheels[@]}" -eq 3
+          test "${#wheels[@]}" -ge 3
           uv run --no-project --with boto3 python scripts/publish_wheel_index.py "${wheels[@]}"

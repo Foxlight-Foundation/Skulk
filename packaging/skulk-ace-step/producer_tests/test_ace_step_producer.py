@@ -135,7 +135,7 @@ def fixture(root: Path) -> Fixture:
     canonical.write_text('"""Canonical source contract fixture."""\n')
     for name in ADAPTER_MODULES:
         if name in ("contracts.py", "audio_separation.py"):
-            (wrapper / name).symlink_to("../../../src/contract.py")
+            (wrapper / name).symlink_to(Path("..", "..", "..", "src", "contract.py"))
         else:
             (wrapper / name).write_bytes(
                 b"" if name == "py.typed" else b'"""Adapter fixture."""\n'
@@ -507,10 +507,16 @@ class NativeProducerTests(unittest.TestCase):
         for path in (root / "archives").glob("*-cpu-py312.json"):
             inventory = ArchiveInventory.model_validate_json(path.read_bytes())
             targets.add(inventory.target)
-            self.assertEqual(len(inventory.objects), 53)
+            expected_count = 55 if inventory.target == "win_amd64" else 53
+            self.assertEqual(len(inventory.objects), expected_count)
         self.assertEqual(
             targets,
-            {"macosx_14_0_arm64", "manylinux_2_28_x86_64", "manylinux_2_28_aarch64"},
+            {
+                "macosx_14_0_arm64",
+                "manylinux_2_28_x86_64",
+                "manylinux_2_28_aarch64",
+                "win_amd64",
+            },
         )
 
     def test_gpu_profiles_seal_and_verify_actual_candidate_bytes(self) -> None:
@@ -518,6 +524,7 @@ class NativeProducerTests(unittest.TestCase):
         profiles: tuple[tuple[NativePackageVariant, str], ...] = (
             ("cuda", "manylinux_2_28_x86_64"),
             ("cuda", "manylinux_2_28_aarch64"),
+            ("cuda", "win_amd64"),
             ("rocm", "linux_x86_64"),
         )
         for variant, target in profiles:
@@ -592,6 +599,7 @@ class NativeProducerTests(unittest.TestCase):
         profiles: tuple[tuple[str, NativePackageVariant, str, int], ...] = (
             ("linux-amd64", "cuda", "manylinux_2_28_x86_64", 71),
             ("linux-arm64", "cuda", "manylinux_2_28_aarch64", 71),
+            ("windows-amd64", "cuda", "win_amd64", 55),
             ("linux-amd64", "rocm", "linux_x86_64", 57),
         )
         for profile, variant, target, count in profiles:
@@ -613,6 +621,7 @@ class NativeProducerTests(unittest.TestCase):
                 self.assertEqual(str(version), item.version)
                 self.assertIn(item.sha256, hashes)
                 self.assertLessEqual(item.size_bytes, limits.object_bytes)
+                self.assertLessEqual(item.size_bytes, limits.expanded_member_bytes)
             self.assertEqual(
                 sum(item.source_build is not None for item in inventory.objects),
                 1 if variant == "rocm" else 0,

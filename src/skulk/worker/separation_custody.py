@@ -11,6 +11,7 @@ import hashlib
 import os
 import re
 import stat
+import sys
 from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Literal, final
@@ -23,7 +24,14 @@ from skulk.shared.types.tasks import AudioSeparation
 from skulk.shared.types.worker.instances import InstanceId
 from skulk.shared.types.worker.runners import RunnerId
 from skulk.utils.pydantic_ext import FrozenModel
-from skulk.utils.runtime_files import RuntimeLock, read_private, write_private
+from skulk.utils.runtime_files import (
+    RuntimeLock,
+    examine,
+    is_private_directory,
+    read_private,
+    sync_directory,
+    write_private,
+)
 from skulk.worker.audio_source_types import AudioSourceTask
 from skulk.worker.runner.demucs.model import separation_result_directory
 from skulk.worker.runner.demucs.result_custody import reclaim_result_directory
@@ -129,7 +137,8 @@ class SeparationSourceCustody[SourceTask: AudioSourceTask = AudioSeparation]:
 
     def remember_directory(self, command: CommandId) -> None:
         """Persist the created directory's identity before its first input bytes."""
-        info = (self.root / str(command)).lstat()
+        directory = self.root / str(command)
+        info = examine(directory).info if sys.platform == "win32" else directory.lstat()
         self._records[command] = self._records[command].model_copy(
             update={"filesystem_device": info.st_dev, "inode": info.st_ino}
         )
@@ -181,34 +190,64 @@ class SeparationSourceCustody[SourceTask: AudioSourceTask = AudioSeparation]:
                     # result inode and every remaining file can be reclaimed.
                     continue
                 directory = self.root / str(command)
-                try:
-                    info = directory.lstat()
-                except FileNotFoundError:
-                    self.forget(command)
-                    recovered += 1
-                    continue
-                if (
-                    not stat.S_ISDIR(info.st_mode)
-                    or info.st_uid != os.getuid()
-                    or info.st_mode & 0o077
-                    or record.inode is not None
-                    and (info.st_dev, info.st_ino)
-                    != (record.filesystem_device, record.inode)
-                ):
-                    continue
+                if sys.platform == "win32":
+                    try:
+                        if not is_private_directory(directory):
+                            continue
+                        info = examine(directory).info
+                    except FileNotFoundError:
+                        self.forget(command)
+                        recovered += 1
+                        continue
+                    except OSError:
+                        continue
+                    if record.inode is not None and (
+                        info.st_dev,
+                        info.st_ino,
+                    ) != (record.filesystem_device, record.inode):
+                        continue
+                else:
+                    try:
+                        info = directory.lstat()
+                    except FileNotFoundError:
+                        self.forget(command)
+                        recovered += 1
+                        continue
+                    if (
+                        not stat.S_ISDIR(info.st_mode)
+                        or info.st_uid != os.getuid()
+                        or info.st_mode & 0o077
+                        or record.inode is not None
+                        and (info.st_dev, info.st_ino)
+                        != (record.filesystem_device, record.inode)
+                    ):
+                        continue
                 owned: list[Path] = []
                 with os.scandir(directory) as children:
                     for entry in children:
-                        details = entry.stat(follow_symlinks=False)
-                        if (
-                            entry.name
-                            not in {"original.wav", "output.wav", "output.wav.part"}
-                            or not stat.S_ISREG(details.st_mode)
-                            or details.st_uid != os.getuid()
-                            or details.st_nlink != 1
-                            or details.st_size > MAX_SEPARATION_SOURCE_BYTES
-                        ):
-                            break
+                        if sys.platform == "win32":
+                            custody = examine(directory / entry.name)
+                            if (
+                                entry.name
+                                not in {"original.wav", "output.wav", "output.wav.part"}
+                                or custody.kind != "file"
+                                or not custody.owned
+                                or not custody.exclusive
+                                or custody.info.st_nlink != 1
+                                or custody.info.st_size > MAX_SEPARATION_SOURCE_BYTES
+                            ):
+                                break
+                        else:
+                            details = entry.stat(follow_symlinks=False)
+                            if (
+                                entry.name
+                                not in {"original.wav", "output.wav", "output.wav.part"}
+                                or not stat.S_ISREG(details.st_mode)
+                                or details.st_uid != os.getuid()
+                                or details.st_nlink != 1
+                                or details.st_size > MAX_SEPARATION_SOURCE_BYTES
+                            ):
+                                break
                         if record.inode is None:
                             # An intent without a directory receipt can precede
                             # mkdir, but never precedes legitimate input bytes.
@@ -219,13 +258,7 @@ class SeparationSourceCustody[SourceTask: AudioSourceTask = AudioSeparation]:
                         for path in owned:
                             path.unlink()
                         directory.rmdir()
-                        descriptor = os.open(
-                            self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-                        )
-                        try:
-                            os.fsync(descriptor)
-                        finally:
-                            os.close(descriptor)
+                        sync_directory(self.root)
                         self.forget(command)
                         recovered += 1
             finally:

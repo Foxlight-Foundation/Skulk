@@ -57,7 +57,8 @@ runner limitations. A model family name alone cannot establish support. See
 | `llama_cpp` | In-process GGUF text on a single node with a compatible CPU/GPU backend. |
 | `llama_server` | Managed external llama-server for GGUF text, including supported native speculative decoding and driver/donor RPC placements. |
 | `vllm` | External GPU text serving with continuous batching and paged attention on supported CUDA/ROCm nodes. |
-| `mlx_audio` | Single-node MLX Audio TTS and STT. |
+| `mlx_audio` | Single-node MLX Audio TTS and STT on Apple Silicon. |
+| `audio_cpp_speech` | Separately installed, single-node audio.cpp server for TTS and STT on Linux AMD, NVIDIA and CPU nodes. |
 | `comfy` | Managed headless ComfyUI for card-defined video and audio-video generation. |
 | `audio_cpp` | Separately installed, single-node audio.cpp server for card-defined music generation. |
 
@@ -209,6 +210,36 @@ Speech uses the same placement and model-store lifecycle as text, with distinct
 cards and runners. Voice catalogs, bundled reference profiles, uploaded reference
 audio, streaming and realtime support are model-specific. Start with
 [Speech providers and realtime transcription](speech-fabric-realtime.md).
+
+Two engines serve speech, and the API is the same on both. Macs run the MLX
+build of a model through `mlx_audio`. Linux nodes with an AMD or NVIDIA GPU, or
+with only a CPU, run the audio.cpp GGUF build of a model through
+`audio_cpp_speech`: the node starts a local audio.cpp server for the model and
+sends each request to it. A model card names which engine its files are for,
+so the Apple build and the GGUF build of one model are two cards.
+
+The speech server is a separate package from the audio.cpp music engine, built
+from a later audio.cpp release with the speech model families (Qwen3-TTS, Fish
+Audio, Parakeet TDT, Canary and Voxtral Realtime). Installing it never changes
+the music engine. A node installs the package the first time a speech model is
+placed on it, once a package is published for its platform and GPU. To use a
+server you built yourself, set `SKULK_AUDIO_CPP_SPEECH_BIN` to its path, or
+`SKULK_AUDIO_CPP_SPEECH_VULKAN_BIN` or `SKULK_AUDIO_CPP_SPEECH_CUDA_BIN` for
+one GPU lane; it must be built from the same audio.cpp release and have that
+release's `model_specs` directory beside its `bin` directory (or named by
+`SKULK_AUDIO_CPP_SPEECH_SPECS_DIR`).
+
+What differs on this engine:
+
+- It holds one copy of the model. A transcription model that also streams
+  switches between its whole-file and streaming modes on demand, and the first
+  request after a switch waits for a reload.
+- Translation is not available.
+- Uploads that are not WAV, the bundled reference voices, and MP3, FLAC, Ogg
+  or Opus responses are converted with ffmpeg. Skulk installs one; a system
+  `ffmpeg` on the `PATH` is used first.
+- Cancelling a request that is not streaming restarts the model's server,
+  because the server cannot stop a computation it has started.
 
 Applications can use the HTTP APIs directly. Extensions can call typed Fabric
 providers, including `tts`, `stt`, `stt.realtime` and `vad`, with admission,

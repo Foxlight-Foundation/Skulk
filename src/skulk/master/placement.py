@@ -8,6 +8,7 @@ from typing import ClassVar, Final, Literal, Sequence, TypeAlias
 from uuid import UUID
 
 from skulk.master.placement_utils import (
+    SPEECH_CPU_LANE,
     Cycle,
     CycleMemoryDiagnostics,
     filter_cycles_by_memory,
@@ -117,6 +118,7 @@ from skulk.shared.types.worker.runners import RunnerId, ShardAssignments
 from skulk.shared.types.worker.shards import (
     RpcDonorShardMetadata,
     Sharding,
+    ShardMetadata,
     TensorShardMetadata,
 )
 
@@ -234,6 +236,58 @@ def _vllm_placement_build(backend: str, resources: NodeResources) -> str | None:
     return build
 
 
+def _speech_placement_build(backend: str, resources: NodeResources) -> str | None:
+    """Return the audio.cpp speech build a lane runs, or would install."""
+    return resources.engine_builds.get(backend) or (
+        resources.installable_engine_builds.get(backend)
+        if backend in resources.on_demand_backends
+        else None
+    )
+
+
+def _resolve_bare_speech_shard(
+    shard: ShardMetadata,
+    resources: NodeResources | None,
+    engine_order: tuple[str, ...],
+) -> ShardMetadata:
+    """Give an exact speech shard that names only the engine a lane and build.
+
+    The bare engine names no compute lane, so nothing could bind a build to
+    it or admit its memory, while the runner would start the best lane the
+    node has. It is resolved here the way an unstamped shard is, among the
+    speech lanes only, so the later footprint check sees the lane that runs.
+
+    Raises:
+        PlacementError: The node has no speech lane for the card, or the
+            shard names a build other than that lane's.
+    """
+    lane = (
+        None
+        if resources is None
+        else resolve_node_backend(
+            frozenset(
+                tag
+                for tag in _card_platform_backends(shard.model_card, resources)
+                if engine_of(tag) == "audio_cpp_speech"
+            ),
+            engine_order,
+            resources.backends,
+        )
+    )
+    if resources is None or lane is None or lane == "audio_cpp_speech":
+        raise PlacementError(
+            "Exact speech placement names no compute lane this node has"
+        )
+    build = _speech_placement_build(lane, resources)
+    if build is None or shard.resolved_engine_build not in (None, build):
+        raise PlacementError(
+            "Exact speech placement lacks a verified engine build for its lane"
+        )
+    return shard.model_copy(
+        update={"resolved_backend": lane, "resolved_engine_build": build}
+    )
+
+
 def _comfy_placement_build(card: ModelCard, backend: str, resources: NodeResources) -> str | None:
     """Bind new LTX instances to an issued overlay while retaining ordinary base use."""
     from skulk.provisioning.comfy_extension import extension_for_build
@@ -254,6 +308,20 @@ def _effective_vram_for_resolved_backends(
     shared_gpu_memory: Mapping[NodeId, Memory] | None,
     resolved_backends: Mapping[NodeId, str | None],
 ) -> Mapping[NodeId, Memory] | None:
+    # A node placed on the speech engine's CPU lane loads into system RAM,
+    # whatever GPU its other engines use, so it leaves the VRAM map here as
+    # it does in the cycle filter.
+    host_lanes = {
+        node_id
+        for node_id, backend in resolved_backends.items()
+        if backend == SPEECH_CPU_LANE
+    }
+    if host_lanes and node_vram:
+        node_vram = {
+            node_id: memory
+            for node_id, memory in node_vram.items()
+            if node_id not in host_lanes
+        }
     if not shared_gpu_memory:
         return node_vram
     merged: dict[NodeId, Memory] = dict(node_vram or {})
@@ -425,6 +493,13 @@ def add_instance_to_placements(
                     raise PlacementError(
                         "Exact music placement requires a ready audio.cpp build for the requested lane"
                     )
+            if shard.resolved_backend == "audio_cpp_speech":
+                resolved_shards[runner_id] = _resolve_bare_speech_shard(
+                    shard,
+                    resources,
+                    _engine_order(shard.model_card, model_engine_orders, launch_order),
+                )
+                continue
             if shard.resolved_backend is not None:
                 if shard.model_card.music is not None:
                     assert resources is not None
@@ -451,6 +526,25 @@ def add_instance_to_placements(
                         resolved_shards[runner_id] = shard.model_copy(
                             update={"resolved_engine_build": build}
                         )
+                elif (
+                    engine_of(shard.resolved_backend) == "audio_cpp_speech"
+                    and shard.resolved_engine_build is None
+                ):
+                    # The runner starts only the build its shard names, and an
+                    # on-demand install needs it to pick the wheel.
+                    build = (
+                        _speech_placement_build(shard.resolved_backend, resources)
+                        if resources is not None
+                        else None
+                    )
+                    if build is None:
+                        raise PlacementError(
+                            "Exact speech placement lacks a verified engine build "
+                            "for the requested lane"
+                        )
+                    resolved_shards[runner_id] = shard.model_copy(
+                        update={"resolved_engine_build": build}
+                    )
                 elif engine_of(shard.resolved_backend) == "comfy" and shard.resolved_engine_build is None:
                     if resources is None:
                         raise PlacementError("Backend telemetry is required for exact Comfy placement")
@@ -496,6 +590,16 @@ def add_instance_to_placements(
                 build = _vllm_placement_build(backend, resources)
                 if build is not None:
                     updates["resolved_engine_build"] = build
+            if (
+                engine_of(backend) == "audio_cpp_speech"
+                and shard.resolved_engine_build is None
+            ):
+                build = _speech_placement_build(backend, resources)
+                if build is None:
+                    raise PlacementError(
+                        "Exact speech placement lacks a verified engine build"
+                    )
+                updates["resolved_engine_build"] = build
             if engine_of(backend) == "comfy" and shard.resolved_engine_build is None:
                 build = _comfy_placement_build(shard.model_card, backend, resources)
                 if build is not None:
@@ -579,7 +683,16 @@ def add_instance_to_placements(
                 continue
             fraction = shard_fraction_of_model(shard)
             uses_vram = backend_offloads_to_vram(shard.resolved_backend)
-            if not uses_vram and not music_instance and not separation_instance:
+            # A served speech model on its CPU lane carries a working reserve
+            # beyond its weights, like a music model, so it is checked against
+            # system memory here too.
+            speech_host_lane = shard.resolved_backend == SPEECH_CPU_LANE
+            if (
+                not uses_vram
+                and not music_instance
+                and not separation_instance
+                and not speech_host_lane
+            ):
                 continue
             available = (
                 (
@@ -2229,7 +2342,8 @@ def place_instance(
             if (
                 command.model_card.music is not None
                 or command.model_card.separation is not None
-                or engine_of(resolved_backend) in {"stable_diffusion_cpp", "mlx_video"}
+                or engine_of(resolved_backend)
+                in {"stable_diffusion_cpp", "mlx_video", "audio_cpp_speech"}
             ):
                 assert resources is not None
                 build = resources.engine_builds.get(resolved_backend) or (

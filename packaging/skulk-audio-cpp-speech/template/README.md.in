@@ -1,0 +1,14 @@
+# skulk-audio-cpp-speech-@VARIANT@
+
+The audio.cpp server at source revision `@SOURCE_REVISION@` (@SOURCE_RELEASE@),
+built for the `@VARIANT@` compute backend with the speech model families Skulk
+serves: @FAMILY_LIST@.
+
+Skulk installs this package on demand, when a speech model is placed on a node
+that can run it. It contains the server executable, the model specs for those
+families, and license texts. It contains no model weights; those are separate
+downloads described by Skulk model cards and keep their own licenses.
+
+This is a separate package from `skulk-audio-cpp-@VARIANT@`, the music engine,
+which is built from an earlier audio.cpp revision. Installing one never
+replaces the other.

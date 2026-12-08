@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib
 import io
 import json
+import tempfile
 import unittest
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -59,13 +60,14 @@ class NativeGenerationTests(unittest.TestCase):
         )
         self.handler = factory()
         self.constructors = native_constructors()
+        self.private_root = Path(tempfile.gettempdir()).resolve() / "private-native"
         self.base: dict[str, JsonValue] = {
             "request_id": "take-1",
             "operation": "generate",
             "prompt": "Acoustic folk, warm cello — a quiet return home.",
             "seed": 4294967295,
             "target_frames": 2 * 48000,
-            "output_directory": "/private/native/take-1",
+            "output_directory": str(self.private_root / "take-1"),
             "output_directory_identity": {"device": 1, "inode": 2},
         }
         stream = io.BytesIO()
@@ -125,14 +127,14 @@ class NativeGenerationTests(unittest.TestCase):
         self,
     ) -> None:
         """LEGO selects its part; Continue repaints only the newly appended tail."""
-        context = Path("/private/native/canonical.wav")
+        context = self.private_root / "canonical.wav"
         for operation in ("add_part", "repaint", "continue"):
             with self.subTest(operation=operation):
                 continuation = operation == "continue"
                 request = self.request(
                     operation=operation,
                     source=self.source.model_dump(mode="json"),
-                    source_path="/private/native/original.wav",
+                    source_path=str(self.private_root / "original.wav"),
                     target_frames=96000 if continuation else 48000,
                     region_start_frame=48000 if continuation else 12000,
                     region_end_frame=96000 if continuation else 36000,
@@ -170,12 +172,12 @@ class NativeGenerationTests(unittest.TestCase):
                 self.request(),
                 self.handler,
                 self.constructors,
-                Path("/private/context.wav"),
+                self.private_root / "context.wav",
             )
         edit = self.request(
             operation="repaint",
             source=self.source.model_dump(mode="json"),
-            source_path="/private/source.wav",
+            source_path=str(self.private_root / "source.wav"),
             target_frames=48000,
             region_end_frame=48000,
         )
@@ -222,7 +224,7 @@ class NativeGenerationTests(unittest.TestCase):
         edit = self.request(
             operation="repaint",
             source=self.source.model_dump(mode="json"),
-            source_path="/private/source.wav",
+            source_path=str(self.private_root / "source.wav"),
             target_frames=48000,
             region_end_frame=48000,
         )
@@ -248,7 +250,7 @@ class NativeGenerationTests(unittest.TestCase):
         edit = self.request(
             operation="repaint",
             source=self.source.model_dump(mode="json"),
-            source_path="/private/source.wav",
+            source_path=str(self.private_root / "source.wav"),
             target_frames=48000,
             region_end_frame=48000,
         )
@@ -289,7 +291,7 @@ class NativeGenerationTests(unittest.TestCase):
         edit = self.request(
             operation="continue",
             source=self.source.model_dump(mode="json"),
-            source_path="/private/source.wav",
+            source_path=str(self.private_root / "source.wav"),
             target_frames=288001,
             region_start_frame=48000,
             region_end_frame=288001,

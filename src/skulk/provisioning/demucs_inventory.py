@@ -13,6 +13,7 @@ from skulk.provisioning.demucs_runtime import DemucsWheel
 from skulk.shared.types.audio_separation import SeparationDevice
 
 DEMUCS_ADAPTER_REVISION: Final = "78c9fd8e808e71f504b6d05f747673033fbf8211"
+DEMUCS_WINDOWS_ADAPTER_REVISION: Final = "78c9fd8e808e71f504b6d05f747673033fbf8211"
 DEMUCS_PACKAGES: Final[tuple[DemucsWheel, ...]] = (
     DemucsWheel(
         platform_tag="macosx_14_0_arm64",
@@ -36,6 +37,19 @@ DEMUCS_PACKAGES: Final[tuple[DemucsWheel, ...]] = (
         payload_sha256="f96f752d8b8011613bd6c7852ceae2003fbd80ae3addac591fadbc0501859494",
     ),
 )
+
+
+def demucs_package_revision(package: DemucsWheel) -> str:
+    """Return the fixed producer revision for one exact built-in package."""
+    if package not in DEMUCS_PACKAGES:
+        raise ValueError(
+            "native separation producer requires an exact fixed inventory package"
+        )
+    return (
+        DEMUCS_WINDOWS_ADAPTER_REVISION
+        if package.platform_tag == "win_amd64"
+        else DEMUCS_ADAPTER_REVISION
+    )
 
 
 def select_demucs_package(

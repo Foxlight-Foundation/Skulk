@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import os
 import stat
+import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -31,7 +32,12 @@ from skulk.shared.types.audio_separation import (
 )
 from skulk.shared.types.common import CommandId, NodeId
 from skulk.shared.types.tasks import AudioSeparation
-from skulk.utils.runtime_files import read_private
+from skulk.utils.runtime_files import (
+    examine,
+    is_private_directory,
+    open_unfollowed,
+    read_private,
+)
 from skulk.worker.runner.demucs.model import separation_result_directory
 from skulk.worker.runner.demucs.result_custody import reclaim_result_directory
 from skulk.worker.separation_input import separation_file_effect
@@ -53,6 +59,10 @@ def separation_purpose(stem: str) -> OutputMediaPurpose:
 
 
 def _owned_directory(directory: Path) -> None:
+    if sys.platform == "win32":
+        if not is_private_directory(directory):
+            raise ValueError("separation result directory is not private")
+        return
     info = directory.lstat()
     if (
         not stat.S_ISDIR(info.st_mode)
@@ -180,12 +190,27 @@ class SeparationOutputProducer:
 
         def verify() -> tuple[int, int, int]:
             _owned_directory(entry.directory)
-            data = read_private(path, MAX_SEPARATION_STEM_BYTES)
+            if sys.platform == "win32":
+                descriptor = open_unfollowed(path)
+                with os.fdopen(descriptor, "rb") as handle:
+                    custody = examine(handle.fileno())
+                    if (
+                        custody.kind != "file"
+                        or not custody.owned
+                        or not custody.exclusive
+                        or custody.info.st_nlink != 1
+                        or custody.info.st_size > MAX_SEPARATION_STEM_BYTES
+                    ):
+                        raise ValueError("separation output is not exclusively owned")
+                    data = handle.read(MAX_SEPARATION_STEM_BYTES + 1)
+                    info = custody.info
+            else:
+                data = read_private(path, MAX_SEPARATION_STEM_BYTES)
+                info = path.lstat()
+                if info.st_nlink != 1:
+                    raise ValueError("separation output is not exclusively owned")
             if stem_from_wav(stem.name, data) != stem:
                 raise ValueError("separation output differs from native manifest")
-            info = path.lstat()
-            if info.st_nlink != 1:
-                raise ValueError("separation output is not exclusively owned")
             return info.st_dev, info.st_ino, info.st_mtime_ns
 
         identity = await separation_file_effect(verify)
@@ -214,6 +239,34 @@ class SeparationOutputProducer:
             def read_frame(
                 offset: int = offset, expected_bytes: int = expected_bytes
             ) -> bytes:
+                if sys.platform == "win32":
+                    descriptor = open_unfollowed(path)
+                    try:
+                        custody = examine(descriptor)
+                        info = custody.info
+                        if (
+                            (info.st_dev, info.st_ino, info.st_mtime_ns) != identity
+                            or info.st_size != stem.size_bytes
+                            or custody.kind != "file"
+                            or not custody.owned
+                            or not custody.exclusive
+                            or info.st_nlink != 1
+                        ):
+                            raise ValueError(
+                                "separation output changed while streaming"
+                            )
+                        _ = os.lseek(descriptor, offset, os.SEEK_SET)
+                        buf = bytearray()
+                        while len(buf) < expected_bytes:
+                            piece = os.read(descriptor, expected_bytes - len(buf))
+                            if not piece:
+                                break
+                            buf.extend(piece)
+                        if len(buf) != expected_bytes:
+                            raise ValueError("separation output is incomplete")
+                        return bytes(buf)
+                    finally:
+                        os.close(descriptor)
                 descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
                 try:
                     info = os.fstat(descriptor)

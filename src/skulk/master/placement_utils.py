@@ -20,8 +20,11 @@ from skulk.shared.models.memory_estimate import (
     estimate_music_workspace,
     estimate_recurrent_cache_bytes,
     estimate_shard_footprint,
+    estimate_speech_workspace,
     gb10_unified_memory_pool,
+    gb10_working_set_ceiling,
     gpu_working_set_ceiling,
+    honors_video_memory_budget,
     is_gb10_accelerator,
     lazy_weight_bytes,
     memory_overhead_factor,
@@ -109,7 +112,11 @@ _GPU_OFFLOAD_ENGINE_PREFIXES: Final = (
     "vllm-",
     "comfy-",
     "stable_diffusion_cpp-",
+    "audio_cpp_speech-",
 )
+SPEECH_CPU_LANE: Final = "audio_cpp_speech-cpu"
+"""The served speech engine's CPU lane. Its server computes on the host, so it
+is admitted against system RAM even on a node whose other engines use a GPU."""
 _AUDIO_CPP_DISCRETE_LANES: Final = frozenset(
     {"audio_cpp-cuda", "audio_cpp-rocm", "audio_cpp-vulkan"}
 )
@@ -563,14 +570,17 @@ def reserve_instance_vram(
             or (node_id in unified_memory_gpu_nodes and accelerator.vendor == "amd")
         ):
             continue
-        ceiling = int(
-            total
-            * (
-                GPU_WORKING_SET_FRACTION
-                if node_id in unified_memory_gpu_nodes
-                else GPU_VRAM_WORKING_SET_FRACTION
+        if is_gb10_accelerator(accelerator):
+            ceiling = gb10_working_set_ceiling(Memory.from_bytes(total)).in_bytes
+        else:
+            ceiling = int(
+                total
+                * (
+                    GPU_WORKING_SET_FRACTION
+                    if node_id in unified_memory_gpu_nodes
+                    else GPU_VRAM_WORKING_SET_FRACTION
+                )
             )
-        )
         # Observed usage includes loaded instances already. Bound against the
         # remaining static budget instead of subtracting from observed free
         # memory, which would count those allocations twice. After deletion,
@@ -599,6 +609,8 @@ def reserve_instance_system_ram(
     unreflected: AbstractSet[InstanceId] = frozenset(),
     node_resources: Mapping[NodeId, NodeResources] | None = None,
     package_needs: Mapping[RunnerId, int] | None = None,
+    gb10_nodes: AbstractSet[NodeId] = frozenset(),
+    gb10_pool_input: bool = False,
 ) -> dict[NodeId, Memory]:
     """Live system RAM per node, net of placements telemetry may not show yet.
 
@@ -644,6 +656,13 @@ def reserve_instance_system_ram(
             conservatively. Native work reserves its full future phase budget.
         package_needs: What an engine package said a placed load takes, by
             runner; a larger figure replaces that shard's estimate.
+        gb10_nodes: GB10 nodes (see ``gb10_node_ids``), whose committed
+            ceiling is ``gb10_working_set_ceiling`` rather than the Apple
+            working-set fraction.
+        gb10_pool_input: Build the figure a GB10's GPU pool is derived from:
+            capped at the whole pool, since ``gb10_unified_memory_pool``
+            charges ``UMA_GPU_OS_HEADROOM`` itself. Admission (CPU lanes
+            included) uses the default figure, which keeps the headroom.
 
     Returns:
         Usable live system RAM keyed by node, for every node in ``node_memory``.
@@ -721,7 +740,19 @@ def reserve_instance_system_ram(
         if charged <= 0:
             usable[node_id] = usage.ram_available
             continue
-        ceiling = gpu_working_set_ceiling(usage.ram_total).in_bytes
+        # A GB10's admission budget (CPU lanes read it directly) keeps the
+        # OS headroom: total less it, less what is committed. Its GPU pool is
+        # derived from a separate ``gb10_pool_input`` figure capped at the
+        # whole pool, because ``gb10_unified_memory_pool`` charges the
+        # headroom itself and would otherwise charge it twice.
+        if node_id in gb10_nodes:
+            ceiling = (
+                usage.ram_total
+                if gb10_pool_input
+                else gb10_working_set_ceiling(usage.ram_total)
+            ).in_bytes
+        else:
+            ceiling = gpu_working_set_ceiling(usage.ram_total).in_bytes
         observed = usage.ram_available.in_bytes - pending.get(node_id, 0)
         usable[node_id] = Memory.from_bytes(max(0, min(observed, ceiling - charged)))
     return usable
@@ -737,6 +768,8 @@ def reserve_system_ram_usage(
     unreflected: AbstractSet[InstanceId] = frozenset(),
     node_resources: Mapping[NodeId, NodeResources] | None = None,
     package_needs: Mapping[RunnerId, int] | None = None,
+    gb10_nodes: AbstractSet[NodeId] = frozenset(),
+    gb10_pool_input: bool = False,
 ) -> dict[NodeId, MemoryUsage]:
     """``node_memory`` with each ``ram_available`` net of committed placements.
 
@@ -753,6 +786,8 @@ def reserve_system_ram_usage(
         unreflected=unreflected,
         node_resources=node_resources,
         package_needs=package_needs,
+        gb10_nodes=gb10_nodes,
+        gb10_pool_input=gb10_pool_input,
     )
     return {
         node_id: (
@@ -762,6 +797,33 @@ def reserve_system_ram_usage(
         )
         for node_id, usage in node_memory.items()
     }
+
+
+def gb10_node_ids(
+    node_system: Mapping[NodeId, SystemPerformanceProfile],
+    node_memory: Mapping[NodeId, MemoryUsage] | None = None,
+) -> frozenset[NodeId]:
+    """Return the nodes whose accelerator is a measured GB10 shared pool.
+
+    These nodes use ``gb10_working_set_ceiling`` for committed capacity. The
+    test is ``gb10_unified_memory_pool``, the same one that sizes their GPU
+    pool, so a GB10 whose host memory is unknown is not counted here either.
+
+    Args:
+        node_system: Per-node accelerator telemetry.
+        node_memory: Per-node system-memory telemetry.
+
+    Returns:
+        Immutable IDs of GB10 nodes with a measured shared pool.
+    """
+    node_memory = node_memory or {}
+    return frozenset(
+        node_id
+        for node_id, profile in node_system.items()
+        if profile.accelerator is not None
+        and gb10_unified_memory_pool(profile.accelerator, node_memory.get(node_id))
+        is not None
+    )
 
 
 def unified_memory_gpu_node_ids(
@@ -1167,22 +1229,29 @@ def filter_cycles_by_memory(
                 + kv_share
                 + recurrent_share
                 + estimate_music_workspace(model_card, resolved_backend=backend)
+                + estimate_speech_workspace(model_card, resolved_backend=backend)
                 + fixed_memory_by_node.get(node_id, Memory())
             )
             native_single_host = len(cycle.node_ids) == 1 and (
-                backend == "mlx_video-metal" or model_card.separation is not None
+                honors_video_memory_budget(backend)
+                or model_card.separation is not None
             )
             if native_single_host:
-                # Native video and separation workloads are not proportional
-                # layer shards. Admission must use the same complete workload
-                # reservation as the worker, rather than the small weight file.
+                # Video and separation workloads are not proportional layer
+                # shards. Admission must use the same complete workload
+                # reservation as the worker, rather than the weight file, so
+                # a card's video memory budget is honored here too.
                 required_with_overhead = estimate_shard_footprint(
                     model_card, 1.0, context_budget,
                     resolved_backend=backend,
                     memory_settings=policy,
                 ) + fixed_memory_by_node.get(node_id, Memory())
             native_cpu = model_card.separation is not None and backend == "demucs-cpu"
-            node_vram_usable = None if native_cpu else node_vram.get(node_id)
+            node_vram_usable = (
+                None
+                if native_cpu or backend == SPEECH_CPU_LANE
+                else node_vram.get(node_id)
+            )
             node_shared_gpu = (
                 (shared_gpu_memory or {}).get(node_id)
                 if not native_cpu

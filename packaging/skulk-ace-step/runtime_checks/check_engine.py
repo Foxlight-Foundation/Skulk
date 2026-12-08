@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -251,8 +252,9 @@ class NativeEngineTests(unittest.TestCase):
             (actual.sha256, actual.frames, actual.bit_depth),
             (result.output.sha256, 48000, 24),
         )
-        for name in ("result.json", "result.wav", "conditioning.wav"):
-            self.assertEqual(os.stat(directory / name).st_mode & 0o777, 0o600)
+        if sys.platform != "win32":
+            for name in ("result.json", "result.wav", "conditioning.wav"):
+                self.assertEqual(os.stat(directory / name).st_mode & 0o777, 0o600)
         self.assertEqual(Path(request.source_path or "").read_bytes(), original)
 
     def test_continue_consumes_exact_padded_tail_and_keeps_duration(self) -> None:

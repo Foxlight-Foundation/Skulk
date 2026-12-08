@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Literal, Self, final
@@ -12,6 +13,7 @@ from typing import Literal, Self, final
 from pydantic import ConfigDict, Field, model_validator
 
 from .contracts import NativeMusicComponent, NativeMusicContract, NativeMusicWeights
+from .custody import open_regular_unfollowed
 
 
 class _BaseConfiguration(NativeMusicContract):
@@ -84,7 +86,7 @@ def _copy_verified(
 ) -> None:
     """Copy verified bytes once into a fresh private inode, without a hash/copy race."""
     checkpoint()
-    descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    descriptor = open_regular_unfollowed(source)
     with os.fdopen(descriptor, "rb") as incoming:
         facts = os.fstat(incoming.fileno())
         if not stat.S_ISREG(facts.st_mode) or facts.st_size != size:
@@ -120,10 +122,21 @@ def _copy_verified(
     checkpoint()
 
 
+def _mkdir_private(path: Path) -> None:
+    # On Windows, CPython's mode=0o700 synthesizes an explicit DACL that grants
+    # Administrators access, breaking Core's account+SYSTEM-only custody check.
+    # Default mkdir() passes NULL security attributes and inherits the verified
+    # private loader root's account+SYSTEM DACL.
+    if sys.platform == "win32":
+        path.mkdir()
+    else:
+        path.mkdir(mode=0o700)
+
+
 def _copy_component(
     component: NativeMusicComponent, target: Path, checkpoint: Callable[[], None]
 ) -> None:
-    target.mkdir(mode=0o700)
+    _mkdir_private(target)
     prefix = component.root + "/" if component.root is not None else ""
     for item in component.files:
         name = item.path.removeprefix(prefix)
@@ -168,7 +181,7 @@ def prepare_weights(
         raise ValueError(
             "native music requires exactly its three reviewed implementation modules"
         )
-    target.mkdir(mode=0o700)
+    _mkdir_private(target)
     _copy_component(weights.base, target / "acestep-v15-base", checkpoint)
     _copy_component(weights.text_encoder, target / "Qwen3-Embedding-0.6B", checkpoint)
     _copy_component(weights.autoencoder, target / "vae", checkpoint)

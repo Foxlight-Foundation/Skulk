@@ -84,7 +84,8 @@ mode=Path(cfg['weights']['base']['directory']).name
 def emit(record):print(json.dumps(record),flush=True)
 def loading_copy():
     path=Path(cfg['directory'])/'loader/checkpoints/acestep-v15-base'
-    path.mkdir(parents=True,mode=0o700);(path/'config.json').write_bytes(b'partial')
+    path.mkdir(parents=True) if sys.platform=='win32' else path.mkdir(parents=True,mode=0o700)
+    (path/'config.json').write_bytes(b'partial')
 loading_copy()
 if mode=='stderr-load-exit':
     sys.stderr.write('earlier diagnostic\\n'*5000+'private-model-root=/native/private/checkpoints\\tNative music live resource guard stopped: device allocation ceiling')

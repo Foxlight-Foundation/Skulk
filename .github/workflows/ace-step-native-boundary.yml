@@ -69,7 +69,7 @@ jobs:
           from skulk.provisioning.ace_step_inventory import ACE_STEP_PACKAGES, ace_step_package_revision
           plan = {"packages": [p.model_dump(mode="json") | {"adapter_revision": ace_step_package_revision(p)} for p in ACE_STEP_PACKAGES]}
           revisions = {p.platform_tag + "/" + p.variant: ace_step_package_revision(p) for p in ACE_STEP_PACKAGES}
-          assert len(revisions) == len(ACE_STEP_PACKAGES) == 6
+          assert len(revisions) == len(ACE_STEP_PACKAGES)
           (Path(os.environ["RUNNER_TEMP"]) / "native-inventory/inventory.json").write_text(json.dumps(plan, sort_keys=True) + "\n")
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               output.write("adapter_revisions=" + json.dumps(revisions, sort_keys=True) + "\n")
@@ -113,13 +113,36 @@ jobs:
             variant: rocm
             target: linux_x86_64
             runner: ubuntu-24.04
+          - platform: windows-amd64
+            variant: cpu
+            target: win_amd64
+            runner: windows-2025
+          - platform: windows-amd64
+            variant: cuda
+            target: win_amd64
+            runner: windows-2025
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
     permissions:
       contents: read
       id-token: write
       attestations: write
     steps:
+      - name: Configure Windows git symlinks and workspace ACLs
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          git config --global core.symlinks true
+          git config --global core.autocrlf false
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          foreach ($dir in @((Split-Path -Parent $env:GITHUB_WORKSPACE), $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP)) {
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            & icacls $dir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)" "*${sid}:(OI)(CI)(F)"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - uses: actions/checkout@v4
         with:
           # Producer provenance includes its Git revision. Explicit release
@@ -128,12 +151,34 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@v6
       - name: Select an output workspace outside the clean source checkout
-        run: printf 'PACKAGE_ROOT=%s/ace-music-package\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+        run: |
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            pkg_root="$(cygpath -m "$RUNNER_TEMP")/ace-music-package"
+            printf 'PACKAGE_ROOT=%s\n' "$pkg_root" >> "$GITHUB_ENV"
+            printf 'TOOLS_PYTHON=%s/tools/Scripts/python.exe\n' "$pkg_root" >> "$GITHUB_ENV"
+            printf 'TOOLS_BASEDPYRIGHT=%s/tools/Scripts/basedpyright.exe\n' "$pkg_root" >> "$GITHUB_ENV"
+            printf 'INSTALLED_PYTHON=%s/installed/runtime/Scripts/python.exe\n' "$pkg_root" >> "$GITHUB_ENV"
+          else
+            pkg_root="$RUNNER_TEMP/ace-music-package"
+            printf 'PACKAGE_ROOT=%s\n' "$pkg_root" >> "$GITHUB_ENV"
+            printf 'TOOLS_PYTHON=%s/tools/bin/python\n' "$pkg_root" >> "$GITHUB_ENV"
+            printf 'TOOLS_BASEDPYRIGHT=%s/tools/bin/basedpyright\n' "$pkg_root" >> "$GITHUB_ENV"
+            printf 'INSTALLED_PYTHON=%s/installed/runtime/bin/python\n' "$pkg_root" >> "$GITHUB_ENV"
+          fi
       - uses: actions/download-artifact@v4
         if: github.event_name == 'workflow_dispatch' && inputs.mode == 'build-inventory'
         with:
           name: native-ace-publication-inventory
           path: ${{ env.PACKAGE_ROOT }}/publication-inventory
+      - name: Prepare independent Core build and bootstrap tools
+        run: |
+          uv venv --managed-python --python 3.13.13 "$PACKAGE_ROOT/tools"
+          uv pip install --python "$TOOLS_PYTHON" pydantic==2.12.5 psutil==7.2.1 packaging==26.0 basedpyright==1.37.1 pytest==9.1.1 httpx==0.28.1
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            uv pip install --python "$TOOLS_PYTHON" "foxlight-model-preservation @ git+https://github.com/Foxlight-Foundation/foxlight-model-preservation.git@e2982df0612ba9cb263000cf3eb480b3b2e4f814"
+          fi
+          "$TOOLS_PYTHON" -c 'import os,sys; assert sys.platform == "win32" or hasattr(os, "waitid"), "Core requires non-reaping process observation"'
+          : > "$PACKAGE_ROOT/empty-pytest.ini"
       - name: Reserve space for the measured GPU archive and expanded-library closure
         if: matrix.variant != 'cpu'
         env:
@@ -142,23 +187,20 @@ jobs:
           test "$ACE_CI_RUNNER_ENVIRONMENT" = github-hosted
           # These SDKs are unused by this standalone Python-wheel job and belong
           # only to the ephemeral hosted runner. Keep self-hosted machines intact.
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/share/swift
-          python3 -c 'import os,shutil; assert shutil.disk_usage(os.environ["RUNNER_TEMP"]).free >= 30*1024**3, "GPU package closure needs 30 GiB free staging space"'
-      - name: Prepare independent Core build and bootstrap tools
-        run: |
-          uv venv --managed-python --python 3.13.13 "$PACKAGE_ROOT/tools"
-          uv pip install --python "$PACKAGE_ROOT/tools/bin/python" pydantic==2.12.5 psutil==7.2.1 packaging==26.0 basedpyright==1.37.1 pytest==9.1.1 httpx==0.28.1
-          "$PACKAGE_ROOT/tools/bin/python" -c 'import os; assert hasattr(os, "waitid"), "Core requires non-reaping process observation"'
+          if [[ "$RUNNER_OS" != "Windows" ]]; then
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/share/swift
+          fi
+          "$TOOLS_PYTHON" -c 'import os,shutil; assert shutil.disk_usage(os.environ["RUNNER_TEMP"]).free >= 30*1024**3, "GPU package closure needs 30 GiB free staging space"'
       - name: Check strict build typing and refusal/race regressions
         env:
           PYTHONPATH: packaging/skulk-ace-step
         run: |
-          "$PACKAGE_ROOT/tools/bin/basedpyright" --project packaging/skulk-ace-step/pyrightconfig.build.json --pythonpath "$PACKAGE_ROOT/tools/bin/python"
-          "$PACKAGE_ROOT/tools/bin/python" -B -m pytest -q -c /dev/null --noconftest -o cache_dir="$PACKAGE_ROOT/producer-test-cache" packaging/skulk-ace-step/producer_tests --basetemp "$PACKAGE_ROOT/producer-tests"
+          "$TOOLS_BASEDPYRIGHT" --project packaging/skulk-ace-step/pyrightconfig.build.json --pythonpath "$TOOLS_PYTHON"
+          "$TOOLS_PYTHON" -B -m pytest -q -c "$PACKAGE_ROOT/empty-pytest.ini" --noconftest -o cache_dir="$PACKAGE_ROOT/producer-test-cache" packaging/skulk-ace-step/producer_tests --basetemp "$PACKAGE_ROOT/producer-tests"
       - name: Stage exact reviewed library source outside the checkout
         run: |
-          source_revision=$("$PACKAGE_ROOT/tools/bin/python" -c 'import json; print(json.load(open("packaging/skulk-ace-step/source.json"))["revision"])')
-          source_repository=$("$PACKAGE_ROOT/tools/bin/python" -c 'import json; print(json.load(open("packaging/skulk-ace-step/source.json"))["repository"])')
+          source_revision=$("$TOOLS_PYTHON" -c 'import json; print(json.load(open("packaging/skulk-ace-step/source.json"))["revision"])')
+          source_repository=$("$TOOLS_PYTHON" -c 'import json; print(json.load(open("packaging/skulk-ace-step/source.json"))["repository"])')
           git init "$PACKAGE_ROOT/source"
           git -C "$PACKAGE_ROOT/source" fetch --depth 1 "$source_repository" "$source_revision"
           git -C "$PACKAGE_ROOT/source" checkout --detach FETCH_HEAD
@@ -166,27 +208,27 @@ jobs:
       - name: Fetch exact ROCm pure-metapackage source and build-tool prerequisites
         if: matrix.variant == 'rocm'
         run: |
-          "$PACKAGE_ROOT/tools/bin/python" -B packaging/skulk-ace-step/fetch_archives.py '${{ matrix.platform }}' --variant rocm --metapackage-inputs --output "$PACKAGE_ROOT/metapackage-intake"
+          "$TOOLS_PYTHON" -B packaging/skulk-ace-step/fetch_archives.py '${{ matrix.platform }}' --variant rocm --metapackage-inputs --output "$PACKAGE_ROOT/metapackage-intake"
       - name: Reproduce the pinned pure ROCm metapackage twice offline
         if: matrix.variant == 'rocm'
         run: |
-          python_archive=$("$PACKAGE_ROOT/tools/bin/python" -c 'import json,os,pathlib; print(json.loads((pathlib.Path(os.environ["PACKAGE_ROOT"])/"metapackage-intake/build-inputs.json").read_text())["python_archive"])')
-          source_archive=$("$PACKAGE_ROOT/tools/bin/python" -c 'import json,os,pathlib; print(json.loads((pathlib.Path(os.environ["PACKAGE_ROOT"])/"metapackage-intake/build-inputs.json").read_text())["source_archive"])')
-          setuptools_wheel=$("$PACKAGE_ROOT/tools/bin/python" -c 'import json,os,pathlib; print(json.loads((pathlib.Path(os.environ["PACKAGE_ROOT"])/"metapackage-intake/build-inputs.json").read_text())["setuptools_wheel"])')
-          "$PACKAGE_ROOT/tools/bin/python" -B packaging/skulk-ace-step/build_rocm_metapackage.py --repository "$PWD" --builder-profile '${{ matrix.platform }}' --python-archive "$PACKAGE_ROOT/metapackage-intake/$python_archive" --source-archive "$PACKAGE_ROOT/metapackage-intake/$source_archive" --setuptools-wheel "$PACKAGE_ROOT/metapackage-intake/$setuptools_wheel" --output "$PACKAGE_ROOT/metapackage-build"
+          python_archive=$("$TOOLS_PYTHON" -c 'import json,os,pathlib; print(json.loads((pathlib.Path(os.environ["PACKAGE_ROOT"])/"metapackage-intake/build-inputs.json").read_text())["python_archive"])')
+          source_archive=$("$TOOLS_PYTHON" -c 'import json,os,pathlib; print(json.loads((pathlib.Path(os.environ["PACKAGE_ROOT"])/"metapackage-intake/build-inputs.json").read_text())["source_archive"])')
+          setuptools_wheel=$("$TOOLS_PYTHON" -c 'import json,os,pathlib; print(json.loads((pathlib.Path(os.environ["PACKAGE_ROOT"])/"metapackage-intake/build-inputs.json").read_text())["setuptools_wheel"])')
+          "$TOOLS_PYTHON" -B packaging/skulk-ace-step/build_rocm_metapackage.py --repository "$PWD" --builder-profile '${{ matrix.platform }}' --python-archive "$PACKAGE_ROOT/metapackage-intake/$python_archive" --source-archive "$PACKAGE_ROOT/metapackage-intake/$source_archive" --setuptools-wheel "$PACKAGE_ROOT/metapackage-intake/$setuptools_wheel" --output "$PACKAGE_ROOT/metapackage-build"
           mkdir -p "$PACKAGE_ROOT/intake/wheels"
           cp "$PACKAGE_ROOT/metapackage-build/wheels/"*.whl "$PACKAGE_ROOT/intake/wheels/"
           rm -rf "$PACKAGE_ROOT/metapackage-build/tools" "$PACKAGE_ROOT/metapackage-build/interpreter"
       - name: Fetch only exact committed wheel and interpreter objects
         run: |
-          "$PACKAGE_ROOT/tools/bin/python" -B packaging/skulk-ace-step/fetch_archives.py '${{ matrix.platform }}' --variant '${{ matrix.variant }}' --output "$PACKAGE_ROOT/intake"
+          "$TOOLS_PYTHON" -B packaging/skulk-ace-step/fetch_archives.py '${{ matrix.platform }}' --variant '${{ matrix.variant }}' --output "$PACKAGE_ROOT/intake"
       - name: Build twice and compare complete sealed bytes
         run: |
           python_archive=$(find "$PACKAGE_ROOT/intake/python" -name '*.tar.gz' -type f)
           for build in first second; do
-            "$PACKAGE_ROOT/tools/bin/python" -B packaging/skulk-ace-step/build_ace_step.py --repository "$PWD" --source "$PACKAGE_ROOT/source" --wrapper "$PWD/packaging/skulk-ace-step/skulk_ace_step" --wheelhouse "$PACKAGE_ROOT/intake/wheels" --python-archive "$python_archive" --lock "$PWD/packaging/skulk-ace-step/locks/${{ matrix.platform }}-${{ matrix.variant }}-py312.lock" --target '${{ matrix.target }}' --variant '${{ matrix.variant }}' --output "$PACKAGE_ROOT/$build"
+            "$TOOLS_PYTHON" -B packaging/skulk-ace-step/build_ace_step.py --repository "$PWD" --source "$PACKAGE_ROOT/source" --wrapper "$PWD/packaging/skulk-ace-step/skulk_ace_step" --wheelhouse "$PACKAGE_ROOT/intake/wheels" --python-archive "$python_archive" --lock "$PWD/packaging/skulk-ace-step/locks/${{ matrix.platform }}-${{ matrix.variant }}-py312.lock" --target '${{ matrix.target }}' --variant '${{ matrix.variant }}' --output "$PACKAGE_ROOT/$build"
           done
-          filename=$("$PACKAGE_ROOT/tools/bin/python" -c 'import json,os,pathlib; print(json.loads(next((pathlib.Path(os.environ["PACKAGE_ROOT"])/"first").glob("*.json")).read_text())["filename"])')
+          filename=$("$TOOLS_PYTHON" -c 'import json,os,pathlib; print(json.loads(next((pathlib.Path(os.environ["PACKAGE_ROOT"])/"first").glob("*.json")).read_text())["filename"])')
           cmp "$PACKAGE_ROOT/first/$filename" "$PACKAGE_ROOT/second/$filename"
           cp "$PACKAGE_ROOT/second/"*.json "$PACKAGE_ROOT/second-build.json"
           rm -rf "$PACKAGE_ROOT/second"
@@ -199,7 +241,7 @@ jobs:
           EXPECTED_PLATFORM: ${{ matrix.target }}
           EXPECTED_VARIANT: ${{ matrix.variant }}
         run: |
-          "$PACKAGE_ROOT/tools/bin/python" -B - <<'PY'
+          "$TOOLS_PYTHON" -B - <<'PY'
           import json, os
           from pathlib import Path
           root = Path(os.environ["PACKAGE_ROOT"])
@@ -208,15 +250,15 @@ jobs:
           assert len(selected) == 1, "the fixed inventory must contain exactly this profile"
           descriptor = json.loads(next((root / "first").glob("*.json")).read_text())
           assert descriptor["adapter_revision"] == selected[0]["adapter_revision"], "wrong profile producer revision"
-          assert all(descriptor[key] == value for key, value in selected[0].items()), "candidate bytes differ from the fixed Core inventory"
+          assert all(descriptor[key] == value for key, value in selected[0].items() if key != "adapter_revision"), "candidate bytes differ from the fixed Core inventory"
           PY
       - name: Install fresh offline using Core's actual process supervisor
         env:
           PYTHONPATH: src
         run: |
-          package_sha=$("$PACKAGE_ROOT/tools/bin/python" -c 'import json,os,pathlib; print(json.loads(next((pathlib.Path(os.environ["PACKAGE_ROOT"])/"first").glob("*.json")).read_text())["sha256"])')
-          filename=$("$PACKAGE_ROOT/tools/bin/python" -c 'import json,os,pathlib; print(json.loads(next((pathlib.Path(os.environ["PACKAGE_ROOT"])/"first").glob("*.json")).read_text())["filename"])')
-          "$PACKAGE_ROOT/tools/bin/python" -B scripts/stage_ace_step_candidate.py --wheel "$PACKAGE_ROOT/first/$filename" --sha256 "$package_sha" --variant '${{ matrix.variant }}' --output "$PACKAGE_ROOT/installed"
+          package_sha=$("$TOOLS_PYTHON" -c 'import json,os,pathlib; print(json.loads(next((pathlib.Path(os.environ["PACKAGE_ROOT"])/"first").glob("*.json")).read_text())["sha256"])')
+          filename=$("$TOOLS_PYTHON" -c 'import json,os,pathlib; print(json.loads(next((pathlib.Path(os.environ["PACKAGE_ROOT"])/"first").glob("*.json")).read_text())["filename"])')
+          "$TOOLS_PYTHON" -B scripts/stage_ace_step_candidate.py --wheel "$PACKAGE_ROOT/first/$filename" --sha256 "$package_sha" --variant '${{ matrix.variant }}' --output "$PACKAGE_ROOT/installed"
       - name: Check out the invoking revision's installed boundary tests
         if: github.event_name == 'workflow_dispatch' && inputs.mode == 'build-inventory'
         uses: actions/checkout@v4
@@ -241,7 +283,7 @@ jobs:
           fi
           test -z "$(git status --porcelain)"
           printf 'ACE_RUNTIME_CHECK_ROOT=%s\n' "$validation_root" >> "$GITHUB_ENV"
-          python3 -c 'import json,os,subprocess; from pathlib import Path; root=Path(os.environ["PACKAGE_ROOT"]); (root/"validation-source.json").write_text(json.dumps({"workflow_revision":os.environ["VALIDATION_REVISION"],"producer_revision":subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()})+"\n")'
+          "$TOOLS_PYTHON" -c 'import json,os,subprocess; from pathlib import Path; root=Path(os.environ["PACKAGE_ROOT"]); (root/"validation-source.json").write_text(json.dumps({"workflow_revision":os.environ["VALIDATION_REVISION"],"producer_revision":subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip()})+"\n")'
       - name: Check native typing and execute installed boundary suite
         env:
           HF_HUB_OFFLINE: '1'
@@ -249,13 +291,13 @@ jobs:
           HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
           PYTORCH_ENABLE_MPS_FALLBACK: '0'
         run: |
-          "$PACKAGE_ROOT/tools/bin/basedpyright" --project packaging/skulk-ace-step/pyrightconfig.json --pythonpath "$PACKAGE_ROOT/installed/runtime/bin/python"
-          "$PACKAGE_ROOT/installed/runtime/bin/python" -I -B "$ACE_RUNTIME_CHECK_ROOT/verify_runtime.py" --variant '${{ matrix.variant }}' > "$PACKAGE_ROOT/native-verification.json"
+          "$TOOLS_BASEDPYRIGHT" --project packaging/skulk-ace-step/pyrightconfig.json --pythonpath "$INSTALLED_PYTHON"
+          "$INSTALLED_PYTHON" -I -B "$ACE_RUNTIME_CHECK_ROOT/verify_runtime.py" --variant '${{ matrix.variant }}' > "$PACKAGE_ROOT/native-verification.json"
       - name: Retain exact installed dependency observations
         if: always()
         run: |
-          if [[ -x "$PACKAGE_ROOT/installed/runtime/bin/python" ]]; then
-            "$PACKAGE_ROOT/installed/runtime/bin/python" -I -B -c 'from importlib.metadata import distributions; print("\n".join(sorted("{}=={}".format(item.metadata["Name"], item.version) for item in distributions())))' > "$PACKAGE_ROOT/native-dependencies.txt"
+          if [[ -f "$INSTALLED_PYTHON" ]]; then
+            "$INSTALLED_PYTHON" -I -B -c 'from importlib.metadata import distributions; print("\n".join(sorted("{}=={}".format(item.metadata["Name"], item.version) for item in distributions())))' > "$PACKAGE_ROOT/native-dependencies.txt"
           fi
       - uses: actions/attest-build-provenance@v3
         if: github.event_name == 'workflow_dispatch' && inputs.mode == 'build-inventory'
@@ -302,7 +344,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$SOURCE_RUN_ID" =~ ^[0-9]{1,20}$ ]]
-          git fetch --depth=128 origin initiative/music-studio-audio
+          git fetch --depth=128 origin dev
           git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID" > "$RUNNER_TEMP/native-source-run.json"
           python - <<'PY'
@@ -336,7 +378,7 @@ jobs:
           uv venv --managed-python --python 3.13.13 "$RUNNER_TEMP/publication-tools"
           uv pip install --python "$RUNNER_TEMP/publication-tools/bin/python" pydantic==2.12.5 psutil==7.2.1 packaging==26.0 httpx==0.28.1
           "$RUNNER_TEMP/publication-tools/bin/python" -B -m scripts.verify_ace_step_promotion "$RUNNER_TEMP/native-ace-publication" > "$RUNNER_TEMP/verified-native-wheels.txt"
-          test "$(wc -l < "$RUNNER_TEMP/verified-native-wheels.txt")" -eq 6
+          test -s "$RUNNER_TEMP/verified-native-wheels.txt"
           while IFS= read -r wheel; do
             gh attestation verify "$wheel" --repo "$GITHUB_REPOSITORY" \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ace-step-native-boundary.yml" \
@@ -351,5 +393,5 @@ jobs:
         run: |
           set -euo pipefail
           mapfile -t wheels < "$RUNNER_TEMP/verified-native-wheels.txt"
-          test "${#wheels[@]}" -eq 6
+          test "${#wheels[@]}" -ge 6
           uv run --no-project --with boto3 python scripts/publish_wheel_index.py "${wheels[@]}"

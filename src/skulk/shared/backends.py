@@ -61,6 +61,7 @@ EngineType = Literal[
     "test_video",
     "comfy",
     "audio_cpp",
+    "audio_cpp_speech",
     "ace_step",
     "demucs",
     "stable_diffusion_cpp",
@@ -105,6 +106,14 @@ GPU-only (``cuda`` today, ``rocm`` once the Strix lane is qualified). The
 node provisions the pinned checkout and torch wheel set on demand when
 video models are enabled, or an operator points ``SKULK_COMFY_BIN`` and
 ``SKULK_COMFY_ROOT`` at an existing install.
+
+``audio_cpp_speech`` is the served speech engine for nodes without
+``mlx_audio``: the worker launches an ``audiocpp_server`` built from a pinned
+audio.cpp revision with Skulk's speech model families and proxies its speech
+and transcription HTTP API. It is a different engine from ``audio_cpp``, the
+music engine, the way ``mlx_audio`` is a different engine from ``mlx``: the
+two are separate pinned builds with separate packages, so advancing one never
+changes the bytes the other runs.
 """
 
 ComputeBackend = Literal["metal", "vulkan", "rocm", "cuda", "cpu"]
@@ -121,6 +130,7 @@ _ENGINES: Final[tuple[EngineType, ...]] = (
     "test_video",
     "comfy",
     "audio_cpp",
+    "audio_cpp_speech",
     "ace_step",
     "demucs",
     "stable_diffusion_cpp",
@@ -197,6 +207,9 @@ ON_DEMAND_ENGINE_DOWNLOAD_BYTES: Final[dict[EngineType, int]] = {
     "comfy": 7 * 1024**3,
     "vllm": 8 * 1024**3,
     "mlx_video": 128 * 1024**2,
+    # Candidate wheels measured 8 MB (CPU), 25 MB (Vulkan) and 30 MB (CUDA,
+    # one GPU generation); the figure quoted is the largest, rounded up.
+    "audio_cpp_speech": 32 * 1024**2,
 }
 """Approximate download a node makes to install an on-demand engine, quoted to
 operators before a placement that triggers it (binary gigabytes, matching the
@@ -218,6 +231,8 @@ def engine_install_notice(engine: str, size_bytes: int) -> str:
         if engine == "comfy"
         else "Apple video engine"
         if engine == "mlx_video"
+        else "speech engine"
+        if engine == "audio_cpp_speech"
         else f"{engine} engine"
     )
     size = (
@@ -409,6 +424,16 @@ AUDIO_CPP_VULKAN_BIN_ENV: Final = "SKULK_AUDIO_CPP_VULKAN_BIN"
 AUDIO_CPP_CUDA_BIN_ENV: Final = "SKULK_AUDIO_CPP_CUDA_BIN"
 AUDIO_CPP_SPECS_DIR_ENV: Final = "SKULK_AUDIO_CPP_SPECS_DIR"
 AUDIO_CPP_BACKENDS_ENV: Final = "SKULK_AUDIO_CPP_BACKENDS"
+
+# The audio.cpp speech server is a separate pinned build from the music server
+# above. One executable serves one compute lane; the primary variable names the
+# CPU-capable build, and it also serves any GPU lane its own probe reports.
+AUDIO_CPP_SPEECH_BIN_ENV: Final = "SKULK_AUDIO_CPP_SPEECH_BIN"
+AUDIO_CPP_SPEECH_VULKAN_BIN_ENV: Final = "SKULK_AUDIO_CPP_SPEECH_VULKAN_BIN"
+AUDIO_CPP_SPEECH_CUDA_BIN_ENV: Final = "SKULK_AUDIO_CPP_SPEECH_CUDA_BIN"
+AUDIO_CPP_SPEECH_SPECS_DIR_ENV: Final = "SKULK_AUDIO_CPP_SPEECH_SPECS_DIR"
+AUDIO_CPP_SPEECH_BUILD_LABEL: Final = "audio.cpp-speech"
+"""Prefix of a speech server's build identity, ``<label>@sha256:<executable>``."""
 GB10_AUDIO_CPP_CUDA_BUILD: Final = (
     "audio.cpp@sha256:21db727c1f2ec030b93cabffbd09e3c522ceb77fa2ae1092cd96a0f4b0120c9c"
 )
@@ -686,7 +711,13 @@ def engine_supports_multi_node(engine: EngineType) -> bool:
 # rather than deleting model capability from cards preserves model/platform
 # truth and makes newly compiled cards light up without a broad card sweep.
 _VISION_SERVING_ENGINES: Final[frozenset[EngineType]] = frozenset({"mlx", "llama_cpp"})
-_SPEECH_SERVING_ENGINES: Final[frozenset[EngineType]] = frozenset({"mlx_audio"})
+# Engines with a speech runner: ``mlx_audio`` in process on Apple Silicon, and
+# the served ``audio_cpp_speech`` build elsewhere. Which of a card's speech
+# features an engine serves is a separate, finer question answered by the
+# resolved capability profile; this set only says a speech runner exists.
+_SPEECH_SERVING_ENGINES: Final[frozenset[EngineType]] = frozenset(
+    {"mlx_audio", "audio_cpp_speech"}
+)
 _MUSIC_SERVING_ENGINES: Final[frozenset[EngineType]] = frozenset({"audio_cpp"})
 _SEPARATION_SERVING_ENGINES: Final[frozenset[EngineType]] = frozenset({"demucs"})
 # Engines with an embedding runner: the transformers runner serves ``mlx``
@@ -711,6 +742,14 @@ AUDIO_CPP_COMPUTE_BACKENDS: Final[frozenset[str]] = frozenset(
         "audio_cpp-rocm",
     }
 )
+AUDIO_CPP_SPEECH_COMPUTE_BACKENDS: Final[frozenset[str]] = frozenset(
+    {
+        "audio_cpp_speech-cpu",
+        "audio_cpp_speech-vulkan",
+        "audio_cpp_speech-cuda",
+    }
+)
+"""Compute lanes the packaged audio.cpp speech server is built for."""
 ACE_STEP_COMPUTE_BACKENDS: Final[frozenset[str]] = frozenset(
     {"ace_step-cpu", "ace_step-metal", "ace_step-cuda", "ace_step-rocm"}
 )
@@ -830,6 +869,23 @@ def platform_compatible_backends(
             tag
             for tag in filtered
             if (engine := engine_of(tag)) is None or engine in _SPEECH_SERVING_ENGINES
+        )
+        # The served speech engine is placed by compute lane, never by its
+        # bare name: the lane decides which executable runs and which memory
+        # pool the model is admitted against. A card naming the bare engine
+        # accepts every lane; a card naming lanes keeps exactly those.
+        served = frozenset(
+            tag for tag in filtered if engine_of(tag) == "audio_cpp_speech"
+        )
+        if served:
+            filtered = (filtered - served) | (
+                expand_engine_backends(served) & AUDIO_CPP_SPEECH_COMPUTE_BACKENDS
+            )
+    else:
+        # The speech server holds speech families only; a text, music or
+        # embedding card that names its engine cannot be loaded by it.
+        filtered = frozenset(
+            tag for tag in filtered if engine_of(tag) != "audio_cpp_speech"
         )
     if card_serves_music:
         filtered = frozenset(

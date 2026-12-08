@@ -35,15 +35,21 @@ from skulk.worker.runner.demucs.resident import (
 def interpreter(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Create a bounded synthetic private CLI, independent of all inference libraries."""
     root = tmp_path_factory.mktemp("resident-native")
-    venv.EnvBuilder(with_pip=False, system_site_packages=True, symlinks=True).create(
-        root
-    )
+    venv.EnvBuilder(
+        with_pip=False,
+        system_site_packages=True,
+        symlinks=sys.platform != "win32",
+    ).create(root)
     package = (
-        root
-        / "lib"
-        / f"python{sys.version_info.major}.{sys.version_info.minor}"
-        / "site-packages"
-        / "skulk_demucs"
+        root / "Lib" / "site-packages" / "skulk_demucs"
+        if sys.platform == "win32"
+        else (
+            root
+            / "lib"
+            / f"python{sys.version_info.major}.{sys.version_info.minor}"
+            / "site-packages"
+            / "skulk_demucs"
+        )
     )
     package.mkdir()
     (package / "__init__.py").touch()
@@ -55,6 +61,14 @@ parser.add_argument('--serve',type=Path)
 parser.add_argument('--parent-pid')
 args=parser.parse_args()
 def watch_parent():
+    if sys.platform=='win32':
+        import ctypes,ctypes.wintypes as wt
+        k=ctypes.WinDLL('kernel32',use_last_error=True)
+        k.OpenProcess.argtypes=(wt.DWORD,wt.BOOL,wt.DWORD);k.OpenProcess.restype=wt.HANDLE
+        k.WaitForSingleObject.argtypes=(wt.HANDLE,wt.DWORD);k.WaitForSingleObject.restype=wt.DWORD
+        h=k.OpenProcess(0x00100000,False,int(args.parent_pid))
+        if h: k.WaitForSingleObject(h,0xFFFFFFFF)
+        os._exit(9)
     while os.getppid()==int(args.parent_pid): time.sleep(.1)
     os.killpg(os.getpgrp(),signal.SIGKILL)
 threading.Thread(target=watch_parent,daemon=True).start()
@@ -105,7 +119,11 @@ for line in sys.stdin.buffer:
     (directory/'result.json').write_text(json.dumps(result))
     emit(dict(kind='completed',request_id='f'*32 if mode=='foreign' else rid,result=result))
 """)
-    return root / "bin" / "python"
+    return (
+        root / "Scripts" / "python.exe"
+        if sys.platform == "win32"
+        else root / "bin" / "python"
+    )
 
 
 def owner(interpreter: Path, root: Path, mode: str) -> ResidentSeparator:
@@ -295,18 +313,38 @@ def test_blocked_control_write_observes_total_deadline(
     control.start(is_cancelled=lambda: False, timeout_seconds=10)
     calls: list[int] = []
 
-    def blocked(_: int, data: memoryview[bytes]) -> int:
-        calls.append(len(data))
-        raise BlockingIOError("injected full native control pipe")
+    if sys.platform == "win32":
+        assert control._process is not None and control._process.stdin is not None
+        original_stdin = control._process.stdin
 
-    monkeypatch.setattr(
-        resident_module,
-        "os",
-        SimpleNamespace(
-            set_blocking=os.set_blocking,
-            write=blocked,
-        ),
-    )
+        def blocked_win(data: bytes) -> int:
+            calls.append(len(data))
+            time.sleep(0.5)
+            return len(data)
+
+        monkeypatch.setattr(
+            control._process,
+            "stdin",
+            SimpleNamespace(
+                write=blocked_win,
+                flush=lambda: None,
+                close=original_stdin.close,
+            ),
+        )
+    else:
+
+        def blocked(_: int, data: memoryview[bytes]) -> int:
+            calls.append(len(data))
+            raise BlockingIOError("injected full native control pipe")
+
+        monkeypatch.setattr(
+            resident_module,
+            "os",
+            SimpleNamespace(
+                set_blocking=os.set_blocking,
+                write=blocked,
+            ),
+        )
     request = job(control)
     with pytest.raises(TimeoutError):
         control.run(

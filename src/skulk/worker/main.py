@@ -95,6 +95,7 @@ from skulk.shared.models.memory_estimate import (
     backend_offloads_to_vram,
     estimate_shard_footprint,
     gb10_unified_memory_pool,
+    gb10_working_set_ceiling,
     gpu_working_set_ceiling,
     is_gb10_accelerator,
     shard_admission_context_tokens,
@@ -450,6 +451,12 @@ def _engine_install_failure_message(step: str | None, engine: str = "comfy") -> 
             f"Could not install the vLLM runtime on this node: {step or 'the install'} failed. "
             "Check GPU driver/runtime prerequisites, internet access and free disk space, "
             "then place the model again."
+        )
+    if engine == "audio_cpp_speech":
+        return _instance_failure_message(
+            f"Could not install the speech engine on this node: {step or 'the install'} failed. "
+            "Check the node's internet connection and free disk space, then place the model again. "
+            "The reason is in the node's log."
         )
     if engine == "mlx_video":
         return _instance_failure_message(
@@ -1127,6 +1134,34 @@ def _local_unified_memory_gpu() -> bool:
     accelerator = read_accelerator_metrics(device)
     return (
         amd_unified_memory_limit(accelerator, MemoryUsage.from_local_gpu_wireable())
+        is not None
+    )
+
+
+def _local_gb10_shared_pool() -> bool:
+    """Whether this node is an NVIDIA GB10 with a measured shared pool.
+
+    The same test the master's ``gb10_node_ids`` applies, so the worker's
+    fixed-window host check uses the ceiling placement admitted against.
+    """
+    if sys.platform != "linux":
+        return False
+    from skulk.utils.info_gatherer.nvidia_gpu import (
+        has_nvidia_gpu,
+        load_nvml,
+    )
+    from skulk.utils.info_gatherer.nvidia_gpu import (
+        read_accelerator_metrics as read_nvidia_accelerator_metrics,
+    )
+
+    nvml = load_nvml()
+    if nvml is None or not has_nvidia_gpu(nvml):
+        return False
+    return (
+        gb10_unified_memory_pool(
+            read_nvidia_accelerator_metrics(nvml),
+            MemoryUsage.from_local_gpu_wireable(),
+        )
         is not None
     )
 
@@ -2280,9 +2315,15 @@ class Worker:
                 and not carve_resident
             ):
                 local = MemoryUsage.from_local_gpu_wireable()
-                host = min(
-                    local.ram_available, gpu_working_set_ceiling(local.ram_total)
+                # A GB10 has no Metal-style working-set limit; the master
+                # admitted this window against total less the OS headroom
+                # (``gb10_working_set_ceiling``), so the guard uses it too.
+                ceiling = (
+                    gb10_working_set_ceiling(local.ram_total)
+                    if _local_gb10_shared_pool()
+                    else gpu_working_set_ceiling(local.ram_total)
                 )
+                host = min(local.ram_available, ceiling)
                 if footprint_exceeds_usable(footprint, host, _LOAD_FIT_TOLERANCE):
                     return (
                         f"Refusing to load a shard of {shard.model_card.model_id} on "
@@ -5113,7 +5154,7 @@ class Worker:
         await self.event_sender.send(
             TaskStatusUpdated(task_id=task.task_id, task_status=TaskStatus.Running)
         )
-        key = (task.engine, task.resolved_backend, task.expected_build) if task.engine in {"stable_diffusion_cpp", "mlx_video", "vllm"} or (task.engine == "comfy" and task.expected_build is not None) or package_engine_of(task.engine) == task.engine else task.engine
+        key = (task.engine, task.resolved_backend, task.expected_build) if task.engine in {"stable_diffusion_cpp", "mlx_video", "vllm", "audio_cpp_speech"} or (task.engine == "comfy" and task.expected_build is not None) or package_engine_of(task.engine) == task.engine else task.engine
         job = self._engine_install_jobs.get(key)
         if job is not None and job.finished and job.succeeded:
             await self.event_sender.send(
@@ -5140,6 +5181,11 @@ class Worker:
             hardware_class_inventory,
             refresh_node_facts,
         )
+        from skulk.facts.inventory import engine_build_inventory
+        from skulk.provisioning.audio_cpp_speech import (
+            AudioCppSpeechInstallError,
+            install_audio_cpp_speech_on_demand,
+        )
         from skulk.provisioning.comfy import (
             ComfyInstallError,
             install_comfy_on_demand,
@@ -5165,7 +5211,13 @@ class Worker:
         failure_step: str | None = None
         stop = threading.Event()
         try:
-            if job.engine not in {"comfy", "stable_diffusion_cpp", "mlx_video", "vllm"}:
+            if job.engine not in {
+                "comfy",
+                "stable_diffusion_cpp",
+                "mlx_video",
+                "vllm",
+                "audio_cpp_speech",
+            }:
                 raise ComfyInstallError(
                     "the engine check", f"no on-demand installer for {job.engine}"
                 )
@@ -5179,6 +5231,13 @@ class Worker:
                 if job.engine == "vllm":
                     await to_thread.run_sync(
                         lambda: install_vllm_on_demand(facts, stop=stop, run=stoppable_runner(stop), expected_build=job.expected_build),
+                        abandon_on_cancel=True,
+                    )
+                elif job.engine == "audio_cpp_speech":
+                    await to_thread.run_sync(
+                        lambda: install_audio_cpp_speech_on_demand(
+                            job.resolved_backend, job.expected_build
+                        ),
                         abandon_on_cancel=True,
                     )
                 elif job.engine == "mlx_video":
@@ -5224,7 +5283,23 @@ class Worker:
             # Native preparation has already verified this instance's exact
             # build and GPU. A retained build can be ready while the newer
             # process-wide default remains on demand.
-            if job.engine != "stable_diffusion_cpp" and (still_on_demand or not installed):
+            if job.engine == "audio_cpp_speech":
+                # Lanes install one at a time, so another lane of this engine
+                # may still be on offer. What must hold is that the placed
+                # lane now runs the placed build.
+                if (
+                    job.resolved_backend not in derivation.installed_backends
+                    or engine_build_inventory(
+                        derivation.installed_backends, refreshed_facts
+                    ).get(job.resolved_backend or "")
+                    != job.expected_build
+                ):
+                    raise AudioCppSpeechInstallError(
+                        "the engine check",
+                        "the installed speech engine does not report the placed "
+                        "lane and build on this node",
+                    )
+            elif job.engine != "stable_diffusion_cpp" and (still_on_demand or not installed):
                 raise ComfyInstallError(
                     "the engine check",
                     "the installed engine does not report as usable on this node",
@@ -5234,7 +5309,13 @@ class Worker:
             self._on_demand_backends = derivation.on_demand_backends
             await self._publish_fresh_node_resources()
             job.succeeded = True
-        except (ComfyInstallError, ImageEngineInstallError, MlxVideoInstallError, VllmInstallError) as error:
+        except (
+            AudioCppSpeechInstallError,
+            ComfyInstallError,
+            ImageEngineInstallError,
+            MlxVideoInstallError,
+            VllmInstallError,
+        ) as error:
             failure_step = error.step
             logger.error(f"Engine {job.engine} install failed at {error.step}: {error.detail}")
         except Exception as error:  # noqa: BLE001 - each waiter gets one explained failure

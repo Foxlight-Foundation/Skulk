@@ -52,6 +52,7 @@ def main() -> None:
             "macosx_14_0_arm64",
             "manylinux_2_28_x86_64",
             "manylinux_2_28_aarch64",
+            "win_amd64",
         ),
         required=True,
     )

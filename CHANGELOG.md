@@ -7,6 +7,29 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- Speech models can run on Linux nodes with an AMD or NVIDIA GPU, or with only
+  a CPU, through a new engine, `audio_cpp_speech`. Before, text to speech and
+  transcription ran only on Macs. The node starts a local audio.cpp server for
+  the model; the speech, transcription and realtime APIs are unchanged. The
+  engine is a separate package from the audio.cpp music engine and leaves it
+  untouched. A node downloads the engine (8 to 30 MB) with the first speech
+  model placed on it: for the CPU on x86_64 and ARM64, for AMD and Intel GPUs
+  through Vulkan on x86_64, and for NVIDIA GB10 through CUDA on ARM64. An
+  x86_64 NVIDIA node serves speech on its CPU for now; its CUDA package is
+  built and not yet offered. An operator can also point
+  `SKULK_AUDIO_CPP_SPEECH_BIN` (or the `_VULKAN_BIN` / `_CUDA_BIN` form) at a
+  server built from audio.cpp v0.9.7. Translation is not available on this
+  engine.
+- Linux installs now include `imageio-ffmpeg`, which the new speech engine
+  uses to convert audio when the node has no `ffmpeg` of its own.
+- On an NVIDIA GB10, placement now lets models use the machine's memory less
+  16 GB for the system, instead of 75% of it. The 75% rule comes from Apple's
+  GPU limit and held back about 30 GiB on a 128 GB GB10, where the system and
+  Skulk use about 8 GiB. Comfy video placements now reserve a card's
+  `runtime.video_memory_budget_bytes` the way MLX video already did: a Comfy
+  LTX render at 20 seconds and 1080p measured about 60 GiB, more than its
+  weights alone.
+
 - A model can be launched as soon as the model store has finished updating
   it. Before, a launch in the seconds after the store took a newer signed
   card for a model still named the older card: every node that tried to

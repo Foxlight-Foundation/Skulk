@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -32,16 +33,17 @@ from skulk.shared.types.audio_separation import (
     stem_from_wav,
 )
 from skulk.shared.types.common import CommandId
-from skulk.utils.runtime_files import RuntimeLock, private_directory
+from skulk.utils.runtime_files import (
+    RuntimeLock,
+    open_private,
+    private_directory,
+    sync_directory,
+)
 
 
 def _sync_directory(path: Path) -> None:
     """Persist directory entries before any corresponding durable job receipt."""
-    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
+    sync_directory(path)
 
 
 @final
@@ -106,7 +108,9 @@ class SeparationMediaStore:
                     created_roles.append(directory)
                 private_directory(directory)
                 self._stores[name] = VideoStore(
-                    directory, max_total_bytes=max_total_bytes
+                    directory,
+                    max_total_bytes=max_total_bytes,
+                    private_custody=True,
                 )
                 _sync_directory(directory)
             _sync_directory(root)
@@ -225,8 +229,13 @@ class SeparationMediaStore:
 
     @staticmethod
     def _measure(name: SeparationStemName, path: Path) -> SeparatedStem:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(descriptor, "rb") as source:
+        descriptor = (
+            open_private(path, os.O_RDWR)
+            if sys.platform == "win32"
+            else os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        )
+        mode = "r+b" if sys.platform == "win32" else "rb"
+        with os.fdopen(descriptor, mode) as source:
             info = os.fstat(source.fileno())
             if (
                 not stat.S_ISREG(info.st_mode)

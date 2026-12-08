@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import stat
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -21,6 +22,11 @@ from skulk.shared.types.native_music import (
     NativeMusicResult,
     NativeMusicServeConfig,
     native_music_conditioning_frames,
+)
+from skulk.utils.runtime_files import (
+    examine,
+    is_private_directory,
+    open_unfollowed,
 )
 
 
@@ -47,13 +53,25 @@ def expected_music_execution(
 
 def _read_private(path: Path, limit: int, checkpoint: Callable[[], None]) -> bytes:
     checkpoint()
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    if sys.platform == "win32":
+        descriptor = open_unfollowed(path)
+    else:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, "rb") as source:
         before = os.fstat(source.fileno())
+        if sys.platform == "win32":
+            custody = examine(source.fileno())
+            private_regular = (
+                custody.kind == "file" and custody.owned and custody.exclusive
+            )
+        else:
+            private_regular = (
+                stat.S_ISREG(before.st_mode)
+                and before.st_uid == os.getuid()
+                and not before.st_mode & 0o077
+            )
         if (
-            not stat.S_ISREG(before.st_mode)
-            or before.st_uid != os.getuid()
-            or before.st_mode & 0o077
+            not private_regular
             or before.st_nlink != 1
             or before.st_size > limit
         ):
@@ -121,9 +139,23 @@ def verify_music_result(
     """
     if directory != Path(request.output_directory):
         raise ValueError("native music result does not use its admitted output path")
-    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    descriptor = (
+        -1
+        if sys.platform == "win32"
+        else os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    )
 
     def verify_directory() -> None:
+        if sys.platform == "win32":
+            if not is_private_directory(directory):
+                raise ValueError("native music result directory changed its owned inode")
+            custody = examine(directory)
+            observed = NativeMusicDirectoryIdentity(
+                device=custody.info.st_dev, inode=custody.info.st_ino
+            )
+            if custody.kind != "directory" or observed != request.output_directory_identity:
+                raise ValueError("native music result directory changed its owned inode")
+            return
         info = os.fstat(descriptor)
         observed = NativeMusicDirectoryIdentity(device=info.st_dev, inode=info.st_ino)
         if (
@@ -140,7 +172,12 @@ def verify_music_result(
         expected = {"result.json", "result.wav"}
         if request.source is not None:
             expected.add("conditioning.wav")
-        if set(os.listdir(descriptor)) != expected:
+        entries = (
+            set(os.listdir(directory))
+            if sys.platform == "win32"
+            else set(os.listdir(descriptor))
+        )
+        if entries != expected:
             raise ValueError(
                 "native music result directory has an incomplete or foreign inventory"
             )
@@ -238,4 +275,5 @@ def verify_music_result(
         verify_directory()
         return result
     finally:
-        os.close(descriptor)
+        if descriptor >= 0:
+            os.close(descriptor)

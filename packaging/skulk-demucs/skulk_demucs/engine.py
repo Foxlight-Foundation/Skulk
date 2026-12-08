@@ -6,7 +6,6 @@ import hashlib
 import importlib
 import os
 import random
-import resource
 import sys
 import time
 from collections.abc import Callable, Mapping
@@ -79,6 +78,56 @@ class ModelApplication(Protocol):
     ) -> torch.Tensor:
         """Separate one batch, keeping long-lived input/output tensors on CPU."""
         ...
+
+
+def _process_peak_rss_bytes() -> int:
+    if sys.platform == "win32":
+        import ctypes
+        import ctypes.wintypes as wt
+
+        class _ProcessMemoryCounters(ctypes.Structure):
+            cb: int
+            PeakWorkingSetSize: int
+            _fields_ = (
+                ("cb", wt.DWORD),
+                ("PageFaultCount", wt.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            )
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        kernel32.GetCurrentProcess.argtypes = ()
+        kernel32.GetCurrentProcess.restype = wt.HANDLE
+        current_process: Callable[[], int] = kernel32.GetCurrentProcess
+        psapi.GetProcessMemoryInfo.argtypes = (
+            wt.HANDLE,
+            ctypes.POINTER(_ProcessMemoryCounters),
+            wt.DWORD,
+        )
+        psapi.GetProcessMemoryInfo.restype = wt.BOOL
+        get_memory_info: Callable[[int, object, int], int] = psapi.GetProcessMemoryInfo
+        counters = _ProcessMemoryCounters()
+        counters.cb = ctypes.sizeof(counters)
+        if not get_memory_info(
+            current_process(),
+            ctypes.byref(counters),
+            ctypes.sizeof(counters),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error(), "GetProcessMemoryInfo")
+        return counters.PeakWorkingSetSize
+    else:
+        import resource
+
+        return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * (
+            1 if sys.platform == "darwin" else 1024
+        )
 
 
 def verify_weights(path: Path) -> None:
@@ -301,8 +350,7 @@ def _separate_loaded(
         load_seconds=0.0,
         separation_seconds=inference_seconds,
         total_seconds=time.monotonic() - started,
-        process_peak_rss_bytes=int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
-        * (1 if sys.platform == "darwin" else 1024),
+        process_peak_rss_bytes=_process_peak_rss_bytes(),
         device_peak_allocated_bytes=torch.cuda.max_memory_allocated()
         if native == "cuda"
         else None,
