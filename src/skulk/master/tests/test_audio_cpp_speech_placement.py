@@ -222,3 +222,45 @@ def test_exact_placement_binds_the_lane_build(on_demand: bool, names_lane: bool)
     )
     assert shard.resolved_backend == lane
     assert shard.resolved_engine_build == _BUILD
+
+
+def test_exact_cpu_lane_placement_is_checked_against_system_memory() -> None:
+    """An exact CPU placement cannot skip the weights and working reserve."""
+    lane = "audio_cpp_speech-cpu"
+    resources = NodeResources(
+        backends=frozenset({"audio_cpp_speech", lane}),
+        engine_builds={lane: _BUILD},
+    )
+    topology = Topology()
+    topology.add_node(_NODE)
+    roomy = {_NODE: create_node_memory(Memory.from_gb(64).in_bytes)}
+    placed = next(
+        iter(
+            place_instance(
+                place_instance_command(_card(lane)),
+                topology,
+                {},
+                roomy,
+                {_NODE: create_node_network()},
+                node_resources={_NODE: resources},
+            ).values()
+        )
+    )
+
+    # The same exact instance on a node with 3 GB free: 2 GB of weights plus
+    # the 2 GiB reserve do not fit.
+    with pytest.raises(PlacementError, match="Insufficient system memory"):
+        add_instance_to_placements(
+            CreateInstance(instance=placed),
+            topology,
+            {},
+            {_NODE: create_node_memory(Memory.from_gb(3).in_bytes)},
+            node_resources={_NODE: resources},
+        )
+    assert add_instance_to_placements(
+        CreateInstance(instance=placed),
+        topology,
+        {},
+        roomy,
+        node_resources={_NODE: resources},
+    )

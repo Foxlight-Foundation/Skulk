@@ -632,7 +632,16 @@ def add_instance_to_placements(
                 continue
             fraction = shard_fraction_of_model(shard)
             uses_vram = backend_offloads_to_vram(shard.resolved_backend)
-            if not uses_vram and not music_instance and not separation_instance:
+            # A served speech model on its CPU lane carries a working reserve
+            # beyond its weights, like a music model, so it is checked against
+            # system memory here too.
+            speech_host_lane = shard.resolved_backend == SPEECH_CPU_LANE
+            if (
+                not uses_vram
+                and not music_instance
+                and not separation_instance
+                and not speech_host_lane
+            ):
                 continue
             available = (
                 (
