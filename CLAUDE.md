@@ -1098,8 +1098,10 @@ A model card's `placement.compatible_backends` selects which engine serves it
   `audio_cpp_speech/codec.py` converts uploads, bundled MP3 reference voices
   and MP3/FLAC/Ogg/Opus responses through `ffmpeg` (system, else the
   `imageio-ffmpeg` hard dependency, now also on Linux). A reference voice is
-  staged as a WAV and named by path. Request options are sent only when the
-  family's pinned spec declares them. Translation is refused. A request the
+  staged as a WAV and named by path. The server family comes from the GGUF
+  header (`audiocpp.model_spec.family`, `audio_cpp_speech/gguf.py`), never
+  from the card's `family`, which is Skulk's own vocabulary. Request options
+  are sent only when the family's pinned spec declares them. Translation is refused. A request the
   server is still computing cannot be cancelled over HTTP, so cancelling a
   blocking request restarts the server. Memory admission counts weights at
   the llama.cpp overhead factor plus a 2 GiB working reserve

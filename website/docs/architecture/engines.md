@@ -788,6 +788,10 @@ speech runner uses. What is particular to this engine:
   connection. A blocking request cannot be stopped inside the server, so
   cancelling one restarts the server.
 - **No translation.** A translation request is refused with its reason.
+- **The file names its family.** The server must be told which audio.cpp
+  model family a file is. The runner reads that from the GGUF header
+  (`audiocpp.model_spec.family`); a card's `family` is Skulk's own word for
+  a model line and is not used for this.
 
 ### Native ACE-Step and Demucs (`ace_step`, `demucs`)
 
