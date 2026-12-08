@@ -566,7 +566,8 @@ The bare `audio_cpp` tag reports engine availability, but signed music support a
   - `src/skulk/worker/runner/llama_cpp/runner.py`: in-process GGUF text
   - `src/skulk/worker/runner/llama_server/runner.py`: served GGUF text
   - `src/skulk/worker/runner/vllm/runner.py`: served GPU text
-  - `src/skulk/worker/runner/speech/runner.py`: MLX Audio speech
+  - `src/skulk/worker/runner/speech/shell.py`: engine-neutral speech runner shell (`SpeechRunnerShell`: task loop, status, cancellation, tracing, error chunks, realtime frame sequencing, audio and transcript chunk shapes)
+  - `src/skulk/worker/runner/speech/runner.py`: MLX Audio speech, the `mlx_audio` subclass of the shell (load, synthesis, transcription, upstream compatibility shims)
   - `src/skulk/worker/runner/comfy/runner.py`: served video generation
   - `src/skulk/worker/runner/test_video/runner.py`: deterministic test video
 - **Communicates via:** `mp.Queue` from worker (incoming tasks); `mp.Queue` to worker (outgoing events); `mlx.distributed` collectives with peer runners
