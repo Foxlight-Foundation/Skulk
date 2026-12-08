@@ -93,6 +93,9 @@ def _with_install_eligibility(facts: NodeFacts) -> NodeFacts:
         engine_package_offers,
         offered_engine_package_reports,
     )
+    from skulk.provisioning.audio_cpp_speech import (
+        installable_audio_cpp_speech_builds,
+    )
     from skulk.provisioning.comfy import comfy_on_demand_variants
     from skulk.provisioning.comfy_extension import comfy_extension_inventory
     from skulk.provisioning.mlx_video import installable_video_builds
@@ -152,6 +155,9 @@ def _with_install_eligibility(facts: NodeFacts) -> NodeFacts:
         ),
         "stable_diffusion_cpp_installable_builds": image_builds,
         "mlx_video_installable_builds": installable_video_builds(facts),
+        "audio_cpp_speech_installable_builds": installable_audio_cpp_speech_builds(
+            facts, classes
+        ),
     })
 
 

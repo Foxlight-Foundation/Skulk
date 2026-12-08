@@ -1,0 +1,211 @@
+# pyright: reportPrivateUsage=false
+"""The audio.cpp speech server installs only from pinned, verified bytes."""
+
+import hashlib
+import json
+import os
+import zipfile
+from pathlib import Path
+from typing import cast
+
+import pytest
+
+from skulk.provisioning import audio_cpp_speech
+from skulk.provisioning.audio_cpp_speech import AudioCppSpeechWheel
+
+_PIN = (
+    Path(__file__).resolve().parents[4]
+    / "packaging"
+    / "skulk-audio-cpp-speech"
+    / "pin.json"
+)
+_NAME = "skulk_audio_cpp_speech_vulkan-0.9.7.post1-py3-none-manylinux_2_35_x86_64.whl"
+_BINARY = b"#!/bin/sh\n# speech server\n"
+
+
+def test_provisioning_pin_equals_the_package_pin() -> None:
+    """The wheel build and the installer agree on source, families and specs."""
+    pin = cast("dict[str, object]", json.loads(_PIN.read_text(encoding="utf-8")))
+
+    assert pin["source_revision"] == audio_cpp_speech.AUDIO_CPP_SPEECH_SOURCE_REVISION
+    assert pin["source_release"] == audio_cpp_speech.AUDIO_CPP_SPEECH_SOURCE_RELEASE
+    assert pin["families"] == list(audio_cpp_speech.AUDIO_CPP_SPEECH_FAMILIES)
+    assert pin["model_spec_sha256"] == audio_cpp_speech.AUDIO_CPP_SPEECH_MODEL_SPEC_SHA256
+    assert str(pin["package_version"]).startswith("0.9.7.post")
+
+
+def test_no_wheel_is_listed_before_it_is_published() -> None:
+    """Every listed wheel names its own variant and platform in its key."""
+    for (variant, system, machine), wheel in audio_cpp_speech.AUDIO_CPP_SPEECH_WHEELS.items():
+        assert wheel.variant == variant
+        assert system == "linux"
+        assert wheel.filename.endswith(f"manylinux_2_35_{machine}.whl")
+        assert bool(wheel.cuda_targets) == (variant == "cuda")
+
+
+@pytest.fixture
+def staged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[AudioCppSpeechWheel, Path, list[str]]:
+    """Publish one fake Vulkan wheel for this host and count downloads of it."""
+    monkeypatch.setattr(
+        audio_cpp_speech,
+        "AUDIO_CPP_SPEECH_MODEL_SPEC_SHA256",
+        {
+            f"{family}.json": hashlib.sha256(family.encode()).hexdigest()
+            for family in audio_cpp_speech.AUDIO_CPP_SPEECH_FAMILIES
+        },
+    )
+    source = tmp_path / "source" / _NAME
+    source.parent.mkdir()
+    provisional = AudioCppSpeechWheel(
+        filename=_NAME, sha256="0" * 64, binary_sha256="0" * 64
+    )
+    with zipfile.ZipFile(source, "w") as archive:
+        for member in sorted(audio_cpp_speech.required_members(provisional)):
+            if member.endswith("audiocpp_server"):
+                archive.writestr(member, _BINARY)
+            elif "/model_specs/" in member:
+                archive.writestr(member, Path(member).stem.encode())
+            else:
+                archive.writestr(member, b"license\n")
+        archive.writestr("skulk_audio_cpp_speech_vulkan/__init__.py", b"")
+        archive.writestr("unrelated/evil.py", b"raise SystemExit\n")
+    wheel = AudioCppSpeechWheel(
+        filename=_NAME,
+        sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+        binary_sha256=hashlib.sha256(_BINARY).hexdigest(),
+    )
+    monkeypatch.setattr(
+        audio_cpp_speech,
+        "AUDIO_CPP_SPEECH_WHEELS",
+        {("vulkan", "linux", "x86_64"): wheel},
+    )
+    monkeypatch.setattr(audio_cpp_speech.sys, "platform", "linux")
+    monkeypatch.setattr(audio_cpp_speech.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(audio_cpp_speech, "SKULK_ENGINES_DIR", tmp_path / "engines")
+    downloads: list[str] = []
+
+    def download(requested: AudioCppSpeechWheel, destination: Path) -> None:
+        downloads.append(requested.filename)
+        destination.write_bytes(source.read_bytes())
+
+    monkeypatch.setattr(audio_cpp_speech, "_download_wheel", download)
+    monkeypatch.delenv("SKULK_AUDIO_CPP_SPEECH_VULKAN_BIN", raising=False)
+    return wheel, source, downloads
+
+
+def test_installs_the_pinned_wheel_then_reuses_the_verified_cache(
+    staged: tuple[AudioCppSpeechWheel, Path, list[str]],
+) -> None:
+    """One download; a second preparation and a restart need no network."""
+    wheel, _source, downloads = staged
+
+    binary = audio_cpp_speech.prepare_audio_cpp_speech(variant="vulkan", environ={})
+
+    assert binary.read_bytes() == _BINARY
+    assert os.access(binary, os.X_OK)
+    assert os.environ["SKULK_AUDIO_CPP_SPEECH_VULKAN_BIN"] == str(binary)
+    assert audio_cpp_speech.audio_cpp_speech_model_specs(binary, environ={}).is_dir()
+    assert not (binary.parents[2] / "unrelated").exists()
+    assert audio_cpp_speech.verified_cached_audio_cpp_speech_binary(binary)
+    assert (
+        hashlib.sha256(binary.read_bytes()).hexdigest() == wheel.binary_sha256
+    )
+
+    assert audio_cpp_speech.prepare_audio_cpp_speech(variant="vulkan", environ={}) == binary
+    os.environ.pop("SKULK_AUDIO_CPP_SPEECH_VULKAN_BIN")
+    assert audio_cpp_speech.rehydrate_cached_audio_cpp_speech(environ={}) == binary
+    assert os.environ["SKULK_AUDIO_CPP_SPEECH_VULKAN_BIN"] == str(binary)
+    assert downloads == [_NAME]
+    os.environ.pop("SKULK_AUDIO_CPP_SPEECH_VULKAN_BIN")
+
+
+def test_changed_cached_file_is_not_trusted(
+    staged: tuple[AudioCppSpeechWheel, Path, list[str]],
+) -> None:
+    """A cached executable that differs from the wheel is reinstalled, not run."""
+    _wheel, _source, downloads = staged
+    binary = audio_cpp_speech.prepare_audio_cpp_speech(variant="vulkan", environ={})
+    binary.write_bytes(b"#!/bin/sh\n# tampered\n")
+
+    assert not audio_cpp_speech.verified_cached_audio_cpp_speech_binary(binary)
+    assert audio_cpp_speech.rehydrate_cached_audio_cpp_speech(environ={}) is None
+    restored = audio_cpp_speech.prepare_audio_cpp_speech(variant="vulkan", environ={})
+
+    assert restored.read_bytes() == _BINARY
+    assert downloads == [_NAME, _NAME]
+    os.environ.pop("SKULK_AUDIO_CPP_SPEECH_VULKAN_BIN", None)
+
+
+def test_opt_out_prevents_a_download_but_not_cache_reuse(
+    staged: tuple[AudioCppSpeechWheel, Path, list[str]],
+) -> None:
+    """With auto-provisioning off, only an already verified cache is used."""
+    _wheel, _source, downloads = staged
+    opted_out = {"SKULK_NO_ENGINE_AUTOPROVISION": "1"}
+
+    with pytest.raises(RuntimeError, match="auto-provisioning is disabled"):
+        audio_cpp_speech.prepare_audio_cpp_speech(variant="vulkan", environ=opted_out)
+    assert downloads == []
+
+    binary = audio_cpp_speech.prepare_audio_cpp_speech(variant="vulkan", environ={})
+    assert (
+        audio_cpp_speech.prepare_audio_cpp_speech(variant="vulkan", environ=opted_out)
+        == binary
+    )
+    os.environ.pop("SKULK_AUDIO_CPP_SPEECH_VULKAN_BIN", None)
+
+
+def test_wheel_with_other_bytes_is_refused(
+    staged: tuple[AudioCppSpeechWheel, Path, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A download that is not the pinned wheel leaves nothing installed."""
+    wheel, _source, _downloads = staged
+
+    def wrong(_requested: AudioCppSpeechWheel, destination: Path) -> None:
+        with zipfile.ZipFile(destination, "w") as archive:
+            archive.writestr("skulk_audio_cpp_speech_vulkan/bin/audiocpp_server", b"x")
+
+    monkeypatch.setattr(audio_cpp_speech, "_download_wheel", wrong)
+
+    with pytest.raises(RuntimeError, match="lacks required runtime files"):
+        audio_cpp_speech.prepare_audio_cpp_speech(variant="vulkan", environ={})
+    assert not audio_cpp_speech._cache_root(wheel).exists()
+
+
+def test_lane_without_a_published_wheel_names_the_override(
+    staged: tuple[AudioCppSpeechWheel, Path, list[str]],
+) -> None:
+    """A host with no wheel for a lane is told how to supply a server."""
+    with pytest.raises(RuntimeError, match="SKULK_AUDIO_CPP_SPEECH_CUDA_BIN"):
+        audio_cpp_speech.prepare_audio_cpp_speech(variant="cuda", environ={})
+
+
+def test_explicit_server_is_checked_for_its_model_specs(
+    staged: tuple[AudioCppSpeechWheel, Path, list[str]], tmp_path: Path
+) -> None:
+    """An operator's server is used as named, once its specs match the pin."""
+    binary = tmp_path / "custom" / "bin" / "audiocpp_server"
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(_BINARY)
+    binary.chmod(0o755)
+    env = {"SKULK_AUDIO_CPP_SPEECH_VULKAN_BIN": str(binary)}
+
+    with pytest.raises(RuntimeError, match="model spec .* is missing or differs"):
+        audio_cpp_speech.prepare_audio_cpp_speech(variant="vulkan", environ=env)
+
+    specs = tmp_path / "custom" / "model_specs"
+    specs.mkdir()
+    for family in audio_cpp_speech.AUDIO_CPP_SPEECH_FAMILIES:
+        (specs / f"{family}.json").write_bytes(family.encode())
+    assert (
+        audio_cpp_speech.prepare_audio_cpp_speech(variant="vulkan", environ=env)
+        == binary
+    )
+    with pytest.raises(RuntimeError, match="names no executable"):
+        audio_cpp_speech.prepare_audio_cpp_speech(
+            variant="vulkan",
+            environ={"SKULK_AUDIO_CPP_SPEECH_VULKAN_BIN": str(tmp_path / "absent")},
+        )

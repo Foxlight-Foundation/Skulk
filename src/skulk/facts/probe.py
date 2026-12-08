@@ -13,7 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal, cast, final
 
@@ -21,6 +21,7 @@ from loguru import logger
 
 from skulk.shared.types.node_facts import (
     AudioCppProbe,
+    AudioCppSpeechLane,
     EngineBinaryFact,
     EngineBinaryState,
     GpuDeviceFact,
@@ -97,6 +98,59 @@ def probe_audio_cpp(binary: str) -> AudioCppProbe:
     A compiled backend is advertised only when its device actually enumerates.
     A loader error, bad source revision, or timeout leaves the engine absent.
     """
+    from skulk.provisioning.audio_cpp import (
+        AUDIO_CPP_SOURCE_REVISION,
+        verified_cached_audio_cpp_binary,
+    )
+
+    # Upstream's v0.8.2 CLI prints a short git revision. Trust that abbreviated
+    # output only for a binary reverified against our immutable wheel pin.
+    return _probe_audio_cpp_server(
+        binary,
+        revision_matches=lambda printed: printed == AUDIO_CPP_SOURCE_REVISION
+        or (
+            AUDIO_CPP_SOURCE_REVISION.startswith(printed)
+            and verified_cached_audio_cpp_binary(Path(binary))
+        ),
+        revision_mismatch_detail=(
+            "audio.cpp source revision differs from the pinned v0.8.2 build"
+        ),
+    )
+
+
+def probe_audio_cpp_speech(binary: str) -> AudioCppProbe:
+    """Verify an audio.cpp speech server answers version and device probes.
+
+    The speech server is a separate pinned build from the music server. Its
+    CLI prints an abbreviated commit, so a printed revision of at least seven
+    characters that prefixes the pin is accepted. That is a check against a
+    server of another release, not an integrity check: a managed install is
+    bound to its wheel's digest, and an executable an operator names is the
+    operator's to vouch for.
+    """
+    from skulk.provisioning.audio_cpp_speech import (
+        AUDIO_CPP_SPEECH_SOURCE_RELEASE,
+        AUDIO_CPP_SPEECH_SOURCE_REVISION,
+    )
+
+    return _probe_audio_cpp_server(
+        binary,
+        revision_matches=lambda printed: len(printed) >= 7
+        and AUDIO_CPP_SPEECH_SOURCE_REVISION.startswith(printed),
+        revision_mismatch_detail=(
+            "audio.cpp source revision differs from the pinned "
+            f"{AUDIO_CPP_SPEECH_SOURCE_RELEASE} speech build"
+        ),
+    )
+
+
+def _probe_audio_cpp_server(
+    binary: str,
+    *,
+    revision_matches: Callable[[str], bool],
+    revision_mismatch_detail: str,
+) -> AudioCppProbe:
+    """Run one audio.cpp server's version and device probes against a pin."""
     env = dict(os.environ)
     if sys.platform == "win32":
         lib_dir = Path(binary).parent.parent / "lib"
@@ -129,25 +183,9 @@ def probe_audio_cpp(binary: str) -> AudioCppProbe:
                 "cuBLAS, and NCCL libraries: " + detail
             )
         return AudioCppProbe(outcome="failed", detail=detail[:400])
-    from skulk.provisioning.audio_cpp import (
-        AUDIO_CPP_SOURCE_REVISION,
-        verified_cached_audio_cpp_binary,
-    )
-
     revision = re.search(r"(?m)^git: ([0-9a-f]+)(?:\s|$)", version.stdout)
-    # Upstream's v0.8.2 CLI prints a short git revision. Trust that abbreviated
-    # output only for a binary reverified against our immutable wheel pin.
-    if revision is None or (
-        revision.group(1) != AUDIO_CPP_SOURCE_REVISION
-        and not (
-            AUDIO_CPP_SOURCE_REVISION.startswith(revision.group(1))
-            and verified_cached_audio_cpp_binary(Path(binary))
-        )
-    ):
-        return AudioCppProbe(
-            outcome="failed",
-            detail="audio.cpp source revision differs from the pinned v0.8.2 build",
-        )
+    if revision is None or not revision_matches(revision.group(1)):
+        return AudioCppProbe(outcome="failed", detail=revision_mismatch_detail)
     compiled = {
         token.strip().lower()
         for line in version.stdout.splitlines()
@@ -171,6 +209,34 @@ def probe_audio_cpp(binary: str) -> AudioCppProbe:
             outcome="failed", detail="audio.cpp reported no usable compute device"
         )
     return AudioCppProbe(outcome="ready", computes=computes)
+
+
+def _audio_cpp_speech_lanes(env: Mapping[str, str]) -> tuple[AudioCppSpeechLane, ...]:
+    """Probe each configured audio.cpp speech server; none configured, none listed."""
+    from skulk.provisioning.audio_cpp_speech import (
+        AUDIO_CPP_SPEECH_VARIANTS,
+        audio_cpp_speech_model_specs,
+        bin_env_var_for_variant,
+    )
+
+    lanes: list[AudioCppSpeechLane] = []
+    for variant in AUDIO_CPP_SPEECH_VARIANTS:
+        binary = _binary_fact(bin_env_var_for_variant(variant), env)
+        if binary.state == "not_configured":
+            continue
+        probe = AudioCppProbe()
+        if binary.state == "ok":
+            assert binary.configured_path is not None
+            probe = probe_audio_cpp_speech(binary.configured_path)
+            if probe.outcome == "ready":
+                try:
+                    audio_cpp_speech_model_specs(
+                        Path(binary.configured_path), environ=env
+                    )
+                except (OSError, RuntimeError) as error:
+                    probe = AudioCppProbe(outcome="failed", detail=str(error)[:400])
+        lanes.append(AudioCppSpeechLane(variant=variant, binary=binary, probe=probe))
+    return tuple(lanes)
 
 
 def _nvidia_gpu_facts(nvml: NvmlLike | None) -> tuple[GpuDeviceFact, ...]:
@@ -685,6 +751,7 @@ def gather_node_facts(
                 audio_cpp_cuda_probe = AudioCppProbe(
                     outcome="failed", detail=str(error)[:400]
                 )
+    audio_cpp_speech_lanes = _audio_cpp_speech_lanes(env)
     test_video_engine = env.get(TEST_VIDEO_ENGINE_ENV, "").strip().lower() in (
         "1",
         "true",
@@ -733,4 +800,5 @@ def gather_node_facts(
         audio_cpp_cuda_binary=audio_cpp_cuda_binary,
         audio_cpp_cuda_probe=audio_cpp_cuda_probe,
         declared_audio_cpp_backends=env.get(AUDIO_CPP_BACKENDS_ENV),
+        audio_cpp_speech_lanes=audio_cpp_speech_lanes,
     )
