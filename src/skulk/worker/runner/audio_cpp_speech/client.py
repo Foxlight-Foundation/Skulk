@@ -105,6 +105,25 @@ def _event(line: str) -> dict[str, object] | None:
     return event
 
 
+class _TranscriptStart:
+    """Drops the whitespace a model puts before the first word of a transcript.
+
+    Voxtral Realtime begins its first streamed piece with a space. A whole-file
+    transcript is trimmed, so the streamed one starts at the first word too.
+    """
+
+    def __init__(self) -> None:
+        self._started = False
+
+    def take(self, delta: str) -> str:
+        """Return a piece of transcript, without leading space while none has begun."""
+        if self._started:
+            return delta
+        delta = delta.lstrip()
+        self._started = bool(delta)
+        return delta
+
+
 @final
 class LiveTranscription:
     """One incremental transcription: audio goes in while text comes out.
@@ -283,6 +302,7 @@ class LiveTranscription:
                 if status != 200:
                     raise SpeechServerError(_error_text(status, stream.read(4096)))
                 pending = b""
+                transcript_start = _TranscriptStart()
                 while True:
                     if chunked:
                         size_line = stream.readline()
@@ -305,8 +325,10 @@ class LiveTranscription:
                             continue
                         if event.get("type") == "transcript.text.delta":
                             delta = event.get("delta")
-                            if isinstance(delta, str) and delta:
-                                self._deltas.put(delta)
+                            if isinstance(delta, str) and (
+                                piece := transcript_start.take(delta)
+                            ):
+                                self._deltas.put(piece)
                         elif event.get("type") == "transcript.text.done":
                             return
                 # The response ended, and the server never said the transcript
@@ -470,14 +492,17 @@ class AudioCppSpeechClient:
                 raise SpeechServerError(
                     _error_text(response.status_code, response.read())
                 )
+            transcript_start = _TranscriptStart()
             for line in response.iter_lines():
                 event = _event(line)
                 if event is None:
                     continue
                 if event.get("type") == "transcript.text.delta":
                     delta = event.get("delta")
-                    if isinstance(delta, str) and delta:
-                        yield delta
+                    if isinstance(delta, str) and (
+                        piece := transcript_start.take(delta)
+                    ):
+                        yield piece
                 elif event.get("type") == "transcript.text.done":
                     return
         raise SpeechServerError(
