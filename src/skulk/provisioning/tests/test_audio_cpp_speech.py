@@ -36,11 +36,14 @@ def test_provisioning_pin_equals_the_package_pin() -> None:
 
 def test_listed_wheels_name_their_own_variant_platform_and_package_version() -> None:
     """Every listed wheel matches its key and the package version of the pin."""
-    pin = json.loads(
-        (
-            Path(__file__).resolve().parents[4]
-            / "packaging/skulk-audio-cpp-speech/pin.json"
-        ).read_text()
+    pin = cast(
+        "dict[str, object]",
+        json.loads(
+            (
+                Path(__file__).resolve().parents[4]
+                / "packaging/skulk-audio-cpp-speech/pin.json"
+            ).read_text()
+        ),
     )
     wheels = audio_cpp_speech.AUDIO_CPP_SPEECH_WHEELS
     for (variant, system, machine), wheel in wheels.items():
