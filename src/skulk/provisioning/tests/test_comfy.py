@@ -626,3 +626,29 @@ def test_windows_manifest_and_gitless_archive_provisioning(
     assert read_checkout_head(root / "ComfyUI") == COMFY_PIN
 
 
+def test_packaged_windows_and_linux_bundle_uv_dependency() -> None:
+    import tomllib
+    from typing import cast
+
+    from packaging.requirements import Requirement
+
+    repo_root = Path(__file__).resolve().parents[4]
+    with (repo_root / "pyproject.toml").open("rb") as stream:
+        dependencies = cast(
+            list[str],
+            cast(dict[str, dict[str, object]], tomllib.load(stream))["project"][
+                "dependencies"
+            ],
+        )
+    uv_reqs = [
+        Requirement(item) for item in dependencies if Requirement(item).name == "uv"
+    ]
+    assert len(uv_reqs) == 1
+    marker = uv_reqs[0].marker
+    assert marker is not None
+    assert marker.evaluate({"sys_platform": "linux"})
+    assert marker.evaluate({"sys_platform": "win32"})
+    assert not marker.evaluate({"sys_platform": "darwin"})
+
+
+
