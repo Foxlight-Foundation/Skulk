@@ -138,6 +138,26 @@ def test_changed_cached_file_is_not_trusted(
     os.environ.pop("SKULK_AUDIO_CPP_SPEECH_VULKAN_BIN", None)
 
 
+def test_changed_bundled_file_is_caught_even_when_the_variable_names_the_cache(
+    staged: tuple[AudioCppSpeechWheel, Path, list[str]],
+) -> None:
+    """A set variable that points into the cache does not skip verification."""
+    _wheel, _source, downloads = staged
+    binary = audio_cpp_speech.prepare_audio_cpp_speech(variant="vulkan", environ={})
+    env = {"SKULK_AUDIO_CPP_SPEECH_VULKAN_BIN": str(binary)}
+    assert audio_cpp_speech.is_managed_audio_cpp_speech_path(binary)
+    license_file = binary.parents[1] / "licenses" / "AUDIO_CPP_LICENSE.txt"
+    license_file.write_bytes(b"changed after install\n")
+
+    assert not audio_cpp_speech.verified_cached_audio_cpp_speech_binary(binary)
+    restored = audio_cpp_speech.prepare_audio_cpp_speech(variant="vulkan", environ=env)
+
+    assert restored == binary
+    assert license_file.read_bytes() == b"license\n"
+    assert downloads == [_NAME, _NAME]
+    os.environ.pop("SKULK_AUDIO_CPP_SPEECH_VULKAN_BIN", None)
+
+
 def test_opt_out_prevents_a_download_but_not_cache_reuse(
     staged: tuple[AudioCppSpeechWheel, Path, list[str]],
 ) -> None:

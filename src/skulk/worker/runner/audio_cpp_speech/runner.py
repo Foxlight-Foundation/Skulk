@@ -163,7 +163,9 @@ def speech_binary_for_lane(compute: str, expected_build: str | None) -> Path:
     from skulk.facts.probe import probe_audio_cpp_speech
     from skulk.provisioning.audio_cpp_speech import (
         bin_env_var_for_variant,
+        is_managed_audio_cpp_speech_path,
         rehydrate_cached_audio_cpp_speech,
+        verified_cached_audio_cpp_speech_binary,
     )
 
     rehydrate_cached_audio_cpp_speech()
@@ -183,6 +185,13 @@ def speech_binary_for_lane(compute: str, expected_build: str | None) -> Path:
         if not configured:
             continue
         binary = Path(configured)
+        # A server from Skulk's own cache runs only if every cached file,
+        # bundled libraries included, still matches the pinned wheel.
+        if is_managed_audio_cpp_speech_path(
+            binary
+        ) and not verified_cached_audio_cpp_speech_binary(binary):
+            problems.append(f"{variable}: the cached package failed verification")
+            continue
         probe = probe_audio_cpp_speech(str(binary))
         if probe.outcome != "ready" or compute not in probe.computes:
             problems.append(f"{variable}: {probe.detail or f'no {compute} device'}")

@@ -1,3 +1,4 @@
+# pyright: reportPrivateUsage=false
 """The speech client speaks the audio.cpp server's routes over real HTTP."""
 
 import base64
@@ -485,3 +486,17 @@ def test_conversion_failure_carries_the_converters_reason(
 
     with pytest.raises(ValueError, match="Invalid data found"):
         to_wav(b"not audio")
+
+
+def test_finished_conversion_is_not_killed_between_output_and_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A converter that lingers after closing its output still succeeds."""
+    lingering = _fake_ffmpeg(
+        tmp_path,
+        "cat > /dev/null\nprintf 'converted'\nexec 1>&-\nsleep 0.3\nexit 0\n",
+    )
+    monkeypatch.setattr(codec, "ffmpeg_executable", lambda: lingering)
+
+    for _ in range(5):
+        assert codec._run_ffmpeg(["-f", "wav"], b"recording") == b"converted"

@@ -330,6 +330,20 @@ def _cached_binary(root: Path, wheel: AudioCppSpeechWheel) -> Path | None:
     return binary
 
 
+def is_managed_audio_cpp_speech_path(binary: Path) -> bool:
+    """Whether a path lies in Skulk's own cache of speech engine packages.
+
+    Such a path was put there by an install and is trusted only after its
+    whole payload has been checked against the pinned wheel. Any other path
+    is an operator's own server, which the operator vouches for.
+    """
+    cache = SKULK_ENGINES_DIR / "audio_cpp_speech"
+    try:
+        return binary.resolve().is_relative_to(cache.resolve())
+    except OSError:
+        return False
+
+
 def verified_cached_audio_cpp_speech_binary(binary: Path) -> bool:
     """Return whether this executable is this host's verified cached package."""
     for variant in AUDIO_CPP_SPEECH_VARIANTS:
@@ -487,7 +501,10 @@ def prepare_audio_cpp_speech(
     env = os.environ if environ is None else environ
     variable = bin_env_var_for_variant(variant)
     explicit = env.get(variable, "").strip()
-    if explicit:
+    # After an install or a restart the variable names Skulk's own cache. That
+    # is not an operator's server: it goes through full verification below,
+    # which reinstalls it if any cached file has changed.
+    if explicit and not is_managed_audio_cpp_speech_path(Path(explicit)):
         path = Path(explicit)
         if not path.is_file() or not os.access(path, os.X_OK):
             raise RuntimeError(

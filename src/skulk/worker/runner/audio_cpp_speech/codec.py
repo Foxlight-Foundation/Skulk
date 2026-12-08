@@ -135,18 +135,26 @@ def _run_ffmpeg(arguments: list[str], data: bytes) -> bytes:
     timer.start()
     output = bytearray()
     too_long = False
+    finished = False
     try:
         while block := standard_output.read(1024 * 1024):
             output.extend(block)
             if len(output) > MAX_CONVERTED_BYTES:
                 too_long = True
                 break
+        if not too_long:
+            # End of output is not yet the end of the process: ffmpeg closes
+            # its output a moment before it exits. Wait for the exit, with
+            # the timer still armed, so a finished conversion is never killed
+            # and reported as a failure.
+            process.wait()
+            finished = True
     finally:
         timer.cancel()
-        if too_long or process.poll() is None:
+        if not finished:
             with contextlib.suppress(OSError):
                 process.kill()
-        process.wait()
+            process.wait()
         for helper in helpers:
             helper.join(timeout=5)
         for stream in (standard_output, standard_error):
