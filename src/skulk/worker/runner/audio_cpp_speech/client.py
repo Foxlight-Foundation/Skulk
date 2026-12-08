@@ -114,6 +114,7 @@ class LiveTranscription:
         self._finished = threading.Event()
         self._error: Exception | None = None
         self._input_closed = False
+        self._aborted = False
         self._lock = threading.Lock()
         query: dict[str, str | int] = {
             "model": model,
@@ -148,8 +149,15 @@ class LiveTranscription:
 
     @property
     def done(self) -> bool:
-        """Whether the server finished and every delta was handed out."""
-        return self._finished.is_set() and self._deltas.empty()
+        """Whether the transcript completed and every delta was handed out.
+
+        A session that ended in an error is never done: the next ``step``
+        raises the error, so a caller polling until done cannot take text
+        received before a failure for a finished transcript.
+        """
+        return (
+            self._finished.is_set() and self._deltas.empty() and self._error is None
+        )
 
     def _send(self, pcm: bytes) -> None:
         """Write PCM as HTTP chunks, bounded so one frame is never oversized."""
@@ -209,6 +217,9 @@ class LiveTranscription:
         """Drop the connection; the server ends the session as an error."""
         with self._lock:
             self._input_closed = True
+            # Set before the socket closes: the reader then knows the read
+            # error that follows is this deliberate drop, not a failure.
+            self._aborted = True
         with contextlib.suppress(OSError):
             self._socket.shutdown(socket.SHUT_RDWR)
         with contextlib.suppress(OSError):
@@ -266,7 +277,7 @@ class LiveTranscription:
                     "completion event"
                 )
         except Exception as error:  # noqa: BLE001 - reported to the caller in step()
-            if not self._finished.is_set():
+            if not self._aborted:
                 self._error = (
                     error
                     if isinstance(error, SpeechServerError)

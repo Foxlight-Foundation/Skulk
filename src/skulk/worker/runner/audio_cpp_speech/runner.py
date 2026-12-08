@@ -13,9 +13,10 @@ import contextlib
 import hashlib
 import json
 import os
+import queue
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator, Iterator
 from pathlib import Path
 from typing import Final, TypeVar, cast, final
 
@@ -95,7 +96,18 @@ _SYNTHESIS_OPTIONS: Final[tuple[tuple[str, str], ...]] = (
 """Skulk synthesis parameter, and the audio.cpp request option it becomes when
 the model family's spec declares that option."""
 
+_STREAM_POLL_SECONDS: Final = 0.1
+_STREAM_CANCEL_GRACE_SECONDS: Final = 1.0
+"""How long an abandoned stream may stay silent before its server is restarted.
+
+A stream that is delivering is cancelled by dropping its connection at its
+next piece. One that sends nothing for this long after it was abandoned is
+stuck inside the server, which cannot be interrupted over HTTP, so the server
+is replaced.
+"""
+
 _Result = TypeVar("_Result")
+_Item = TypeVar("_Item")
 
 
 def speech_compute(resolved_backend: str | None) -> str:
@@ -470,6 +482,55 @@ class Runner(SpeechRunnerShell):
             raise errors[0]
         return results[0]
 
+    def _stream_items(
+        self, task_id: TaskId, stream: Generator[_Item, None, None]
+    ) -> Iterator[_Item]:
+        """Yield a server stream's items while watching for cancellation.
+
+        Reading a stream blocks until the server sends something, so the
+        stream is read on its own thread and the task's cancellation is
+        polled here. The iterator ends as soon as the task is cancelled. The
+        reader then drops the connection at its next item; if the server
+        stays silent past the grace period, the request is stuck inside the
+        server, which cannot be interrupted over HTTP, and the server is
+        restarted. Errors from the stream are raised to the caller.
+        """
+        items: queue.SimpleQueue[tuple[str, object]] = queue.SimpleQueue()
+        stop = threading.Event()
+
+        def pump() -> None:
+            try:
+                with contextlib.closing(stream):
+                    for item in stream:
+                        if stop.is_set():
+                            return
+                        items.put(("item", item))
+                items.put(("end", None))
+            except BaseException as error:  # noqa: BLE001 - raised on the caller's thread
+                items.put(("error", error))
+
+        reader = threading.Thread(
+            target=pump, name="audio-cpp-speech-stream", daemon=True
+        )
+        reader.start()
+        try:
+            while not self._is_cancelled(task_id):
+                try:
+                    kind, value = items.get(timeout=_STREAM_POLL_SECONDS)
+                except queue.Empty:
+                    continue
+                if kind == "item":
+                    yield cast("_Item", value)
+                elif kind == "end":
+                    return
+                else:
+                    raise cast("BaseException", value)
+        finally:
+            stop.set()
+            reader.join(timeout=_STREAM_CANCEL_GRACE_SECONDS)
+            if reader.is_alive():
+                self._restart_server()
+
     # Synthesis
 
     def _reference(
@@ -516,13 +577,11 @@ class Runner(SpeechRunnerShell):
             )
             sample_rate = self._sample_rate
             if self._streaming:
-                pieces: list[bytes] = []
-                stream = client.synthesize_stream(body)
-                with contextlib.closing(stream):
-                    for piece in stream:
-                        if self._is_cancelled(task.task_id):
-                            return b"", sample_rate
-                        pieces.append(piece)
+                pieces = list(
+                    self._stream_items(task.task_id, client.synthesize_stream(body))
+                )
+                if self._is_cancelled(task.task_id):
+                    return b"", sample_rate
                 pcm = b"".join(pieces)
             else:
                 result = self._cancellable(
@@ -580,14 +639,14 @@ class Runner(SpeechRunnerShell):
                 reference_text=reference_text,
             )
             if self._streaming:
-                stream = client.synthesize_stream(body)
-                with contextlib.closing(stream):
-                    for piece in stream:
-                        if self._is_cancelled(task.task_id):
-                            return
-                        pending.extend(piece)
-                        if len(pending) >= threshold:
-                            flush()
+                for piece in self._stream_items(
+                    task.task_id, client.synthesize_stream(body)
+                ):
+                    pending.extend(piece)
+                    if len(pending) >= threshold:
+                        flush()
+                if self._is_cancelled(task.task_id):
+                    return
             else:
                 result = self._cancellable(
                     task.task_id, lambda: client.synthesize(body)
@@ -687,16 +746,13 @@ class Runner(SpeechRunnerShell):
             language=params.language,
             prompt=self._recognition_context(params),
         )
-        with contextlib.closing(stream):
-            for delta in stream:
-                if self._is_cancelled(task.task_id):
-                    return
-                emit_partial_transcription_chunk(
-                    event_sender=self.event_sender,
-                    command_id=task.command_id,
-                    model_id=self.shard_metadata.model_card.model_id,
-                    text=delta,
-                )
+        for delta in self._stream_items(task.task_id, stream):
+            emit_partial_transcription_chunk(
+                event_sender=self.event_sender,
+                command_id=task.command_id,
+                model_id=self.shard_metadata.model_card.model_id,
+                text=delta,
+            )
 
     def _abort_live(self) -> None:
         live, self._live = self._live, None

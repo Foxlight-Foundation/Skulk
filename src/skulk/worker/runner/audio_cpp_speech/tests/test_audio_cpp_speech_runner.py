@@ -4,6 +4,7 @@
 import base64
 import hashlib
 import json
+import time
 from collections.abc import Generator
 from pathlib import Path
 from types import SimpleNamespace
@@ -155,10 +156,11 @@ class _Client:
         self.live = _Live()
         self.live_requests: list[tuple[str, int]] = []
         self.block_seconds = 0.0
+        self.stream_gap_seconds = 0.0
+        self.stall_seconds = 0.0
+        self.streams_closed = 0
 
     def synthesize(self, body: dict[str, object]) -> tuple[bytes, int]:
-        import time
-
         self.bodies.append(body)
         time.sleep(self.block_seconds)
         return b"".join(_PIECES), 22050
@@ -167,7 +169,14 @@ class _Client:
         self, body: dict[str, object]
     ) -> Generator[bytes, None, None]:
         self.bodies.append(body)
-        yield from _PIECES
+        try:
+            for piece in _PIECES:
+                yield piece
+                time.sleep(self.stream_gap_seconds)
+            # A server that has stalled sends nothing more.
+            time.sleep(self.stall_seconds)
+        finally:
+            self.streams_closed += 1
 
     def transcribe(self, **request: object) -> dict[str, object]:
         self.transcriptions.append(request)
@@ -666,6 +675,56 @@ def test_cancelling_a_blocking_request_restarts_the_server(tmp_path: Path) -> No
     assert (server.teardowns, server.starts) == (1, 1)
     assert _chunks(sender, AudioChunk) == []
     assert _chunks(sender, ErrorChunk) == []
+
+
+def test_cancelling_a_stalled_stream_restarts_the_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancelled stream the server has gone quiet on does not hold the runner."""
+    monkeypatch.setattr(speech_runner, "_STREAM_CANCEL_GRACE_SECONDS", 0.2)
+    task = _synthesis(stream=True, response_format=AudioResponseFormat.Pcm)
+    runner, sender, client, server = _runner(tmp_path, tasks=[task])
+    client.stall_seconds = 30.0
+    cancel = cast(_Cancellations, cast(object, runner.cancel_receiver))
+    original = client.synthesize_stream
+
+    def stream_then_cancel(body: dict[str, object]) -> Generator[bytes, None, None]:
+        for index, piece in enumerate(original(body)):
+            yield piece
+            if index == len(_PIECES) - 1:
+                # The caller cancels once the audio so far has gone out; the
+                # server then sends nothing more.
+                cancel.cancelled.append(task.task_id)
+
+    monkeypatch.setattr(client, "synthesize_stream", stream_then_cancel)
+    started = time.monotonic()
+
+    runner.main()
+
+    assert time.monotonic() - started < 10
+    assert (server.teardowns, server.starts) == (1, 1)
+    audio = cast("list[AudioChunk]", _chunks(sender, AudioChunk))
+    # Nothing after the cancellation, and no terminal marker.
+    assert len(audio) <= len(_PIECES)
+    assert all(chunk.is_partial for chunk in audio)
+    assert _chunks(sender, ErrorChunk) == []
+
+
+def test_cancelling_a_delivering_stream_drops_the_connection_only(
+    tmp_path: Path,
+) -> None:
+    """A stream that is still sending is ended by closing it; no restart."""
+    task = _synthesis(stream=True, response_format=AudioResponseFormat.Pcm)
+    runner, sender, client, server = _runner(
+        tmp_path, tasks=[task], cancelled=[task.task_id]
+    )
+    client.stream_gap_seconds = 0.05
+
+    runner.main()
+
+    assert (server.teardowns, server.starts) == (0, 0)
+    assert _chunks(sender, AudioChunk) == []
+    assert client.streams_closed == 1
 
 
 def test_inference_without_a_running_server_ends_the_runner(tmp_path: Path) -> None:
