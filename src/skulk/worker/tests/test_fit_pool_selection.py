@@ -181,6 +181,46 @@ def test_guard_pool_follows_the_stamped_backend(
     assert (error is not None) is refused
 
 
+@pytest.mark.parametrize(("gb10", "refused"), [(True, False), (False, True)])
+def test_gb10_fixed_window_guard_uses_the_placement_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+    gb10: bool,
+    refused: bool,
+) -> None:
+    """A GB10 checks a fixed window against total less 16 GB, as placement does.
+
+    The 110 GB load fits 128 GB less 16 GB (with the fit tolerance) but not the
+    Apple 75% working set, which other unified-memory nodes keep.
+    """
+    monkeypatch.setattr(worker_main, "_local_usable_vram", lambda: Memory.from_gb(200))
+    monkeypatch.setattr(worker_main, "_local_unified_memory_gpu", lambda: True)
+    monkeypatch.setattr(worker_main, "_local_carve_first_gpu", lambda: False)
+    monkeypatch.setattr(worker_main, "_local_gb10_shared_pool", lambda: gb10)
+
+    def footprint(*_args: object, **_kwargs: object) -> Memory:
+        return Memory.from_gb(110)
+
+    monkeypatch.setattr(worker_main, "estimate_shard_footprint", footprint)
+
+    def wireable(_cls: type[MemoryUsage]) -> MemoryUsage:
+        return MemoryUsage.from_bytes(
+            ram_total=Memory.from_gb(128).in_bytes,
+            ram_available=Memory.from_gb(120).in_bytes,
+            swap_total=0,
+            swap_available=0,
+        )
+
+    monkeypatch.setattr(MemoryUsage, "from_local_gpu_wireable", classmethod(wireable))
+    worker = object.__new__(Worker)
+    worker.node_id = NodeId("worker-under-test")
+
+    error = worker._local_shard_fit_error(  # pyright: ignore[reportPrivateUsage]
+        _shard("llama_server-cuda"), context_token_limit=8192
+    )
+
+    assert (error is not None) is refused
+
+
 @pytest.mark.parametrize(
     ("unified", "host_available_gb", "refused"),
     [

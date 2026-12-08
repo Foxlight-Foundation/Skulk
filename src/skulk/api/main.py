@@ -423,6 +423,7 @@ from skulk.master.placement import (
 )
 from skulk.master.placement import place_instance as get_instance_placements
 from skulk.master.placement_utils import (
+    gb10_node_ids,
     reserve_system_ram_usage,
     shared_unified_gpu_memory_by_node,
     unified_memory_gpu_node_ids,
@@ -4334,6 +4335,7 @@ class API:
                     resources_map,
                     node_memory=self._telemetry_view.node_memory,
                 ),
+                gb10_nodes=gb10_node_ids(self._telemetry_view.node_system, self._telemetry_view.node_memory),
                 node_resources=resources_map,
                 package_needs=self.state.engine_package_needs,
             )
@@ -4641,6 +4643,7 @@ class API:
                 resources_map,
                 node_memory=self._telemetry_view.node_memory,
             ),
+            gb10_nodes=gb10_node_ids(self._telemetry_view.node_system, self._telemetry_view.node_memory),
             node_resources=resources_map,
             package_needs=self.state.engine_package_needs,
         )

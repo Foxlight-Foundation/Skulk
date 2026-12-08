@@ -654,7 +654,10 @@ and directories no job can serve are deleted.
   `worker/runner/mlx_video/memory.py` reads bounded tensor headers and checks
   the request's geometry, joint sampling, source buffers and decoder workspace
   against that reservation. A card's `runtime.video_memory_budget_bytes` can
-  raise the reservation for larger workloads but never lower it. The process
+  raise the reservation for larger workloads but never lower it; Comfy
+  placements honor the same budget, because a Comfy render's working set
+  exceeds its weights (an LTX int8 render at 20 seconds and 1080p measured
+  about 60 GiB beside 48 GiB of weights and overhead). The process
   gets only its checked decode budget, with inherited upstream tuning
   stripped, refuses a decode whose smallest tile cannot fit, and is reaped on
   live memory pressure or excess RSS. Streaming the transformer and staged

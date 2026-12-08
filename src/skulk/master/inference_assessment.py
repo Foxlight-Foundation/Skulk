@@ -12,6 +12,7 @@ from skulk.master.placement import (
 )
 from skulk.master.placement_utils import (
     carve_first_gpu_node_ids,
+    gb10_node_ids,
     reserve_system_ram_usage,
     unified_memory_gpu_node_ids,
     usable_vram_by_node,
@@ -487,24 +488,34 @@ def assess_inference(
     )
     # Match master admission ordering: shared GPU pools include host RAM, so
     # derive their capacity only after pending/system-RAM reservations apply.
-    memory = reserve_system_ram_usage(
+    gb10_nodes = gb10_node_ids(telemetry.node_system, telemetry.node_memory)
+    carve_first_nodes = carve_first_gpu_node_ids(
+        telemetry.node_system,
+        telemetry.node_resources,
         telemetry.node_memory,
-        instances,
-        vram_membership,
-        unified_memory_gpu_nodes=unified,
-        carve_first_nodes=carve_first_gpu_node_ids(
-            telemetry.node_system,
-            telemetry.node_resources,
-            telemetry.node_memory,
-        ),
-        unreflected=unreflected,
-        node_resources=telemetry.node_resources,
-        package_needs=package_needs,
     )
+
+    def reserved(*, gb10_pool_input: bool) -> dict[NodeId, MemoryUsage]:
+        return reserve_system_ram_usage(
+            telemetry.node_memory,
+            instances,
+            vram_membership,
+            unified_memory_gpu_nodes=unified,
+            carve_first_nodes=carve_first_nodes,
+            unreflected=unreflected,
+            gb10_nodes=gb10_nodes,
+            gb10_pool_input=gb10_pool_input,
+            node_resources=telemetry.node_resources,
+            package_needs=package_needs,
+        )
+
+    memory = reserved(gb10_pool_input=False)
+    # A GB10's pool charges the OS headroom itself (see gb10_pool_input).
+    pool_memory = reserved(gb10_pool_input=True) if gb10_nodes else memory
     vram = usable_vram_by_node(
         telemetry.node_system,
         telemetry.node_resources,
-        memory,
+        pool_memory,
         instances,
         package_needs=package_needs,
     )

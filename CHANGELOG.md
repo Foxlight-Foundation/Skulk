@@ -7,6 +7,14 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- On an NVIDIA GB10, placement now lets models use the machine's memory less
+  16 GB for the system, instead of 75% of it. The 75% rule comes from Apple's
+  GPU limit and held back about 30 GiB on a 128 GB GB10, where the system and
+  Skulk use about 8 GiB. Comfy video placements now reserve a card's
+  `runtime.video_memory_budget_bytes` the way MLX video already did: a Comfy
+  LTX render at 20 seconds and 1080p measured about 60 GiB, more than its
+  weights alone.
+
 - A model can be launched as soon as the model store has finished updating
   it. Before, a launch in the seconds after the store took a newer signed
   card for a model still named the older card: every node that tried to
