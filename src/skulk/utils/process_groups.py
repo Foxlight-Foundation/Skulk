@@ -187,14 +187,22 @@ if sys.platform == "win32":
             raise
         _ATTACHED_JOBS[process] = int(job)
 
+    def resume_windows_process[Output: (str, bytes)](
+        process: subprocess.Popen[Output],
+    ) -> None:
+        """Resume a ``WINDOWS_CREATE_SUSPENDED`` process after job enrollment."""
+        if _nt_resume_process(_process_handle(process)) < 0:
+            raise OSError("NtResumeProcess failed for Windows job child")
+
     def release_windows_process_job[Output: (str, bytes)](
         process: subprocess.Popen[Output], *, terminate: bool = False
     ) -> None:
         """Drain optional surviving job members and close the owned Job Object handle."""
-        job = _ATTACHED_JOBS.pop(process, None)
+        job = _ATTACHED_JOBS.get(process)
         if job is None:
             return
         member_handles: list[int] = []
+        drained = True
         try:
             if terminate:
                 freeze = _JobBasicLimits()
@@ -218,10 +226,15 @@ if sys.platform == "win32":
                     ]
                     if remaining:
                         time.sleep(0.025)
+                if remaining:
+                    drained = False
+                    raise subprocess.TimeoutExpired(process.args, 3)
         finally:
             for handle in member_handles:
                 _ = _close_handle(handle)
-            _ = _close_handle(job)
+            if drained:
+                _ = _ATTACHED_JOBS.pop(process, None)
+                _ = _close_handle(job)
 
     def _job_member_handles(job: int) -> list[int]:
         count = 64
@@ -263,6 +276,12 @@ else:
     ) -> None:
         """No-op on POSIX where ``start_new_session=True`` isolates the group."""
         del process, kill_on_close, resume
+
+    def resume_windows_process[Output: (str, bytes)](
+        process: subprocess.Popen[Output],
+    ) -> None:
+        """No-op on POSIX."""
+        del process
 
     def release_windows_process_job[Output: (str, bytes)](
         process: subprocess.Popen[Output], *, terminate: bool = False

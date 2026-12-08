@@ -255,6 +255,10 @@ class ComfyServer:
         env = server_environment(self.interpreter)
         logger.info(f"spawning ComfyUI: {' '.join(args)} (log={self.log_path})")
         if sys.platform == "win32":
+            from skulk.utils.process_groups import (
+                WINDOWS_CREATE_SUSPENDED,
+                resume_windows_process,
+            )
             from skulk.worker.runner._windows_job import attach_kill_on_close_job
 
             self.process = subprocess.Popen(
@@ -263,7 +267,9 @@ class ComfyServer:
                 stdout=self._log,
                 stderr=subprocess.STDOUT,
                 env=env,
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+                creationflags=(
+                    subprocess.CREATE_NEW_PROCESS_GROUP | WINDOWS_CREATE_SUSPENDED
+                ),
             )
             self._windows_job = attach_kill_on_close_job(self.process)
             if self._windows_job is None:
@@ -271,6 +277,11 @@ class ComfyServer:
                 raise RuntimeError(
                     "failed to attach ComfyUI server to a Windows kill-on-close Job Object"
                 )
+            try:
+                resume_windows_process(self.process)
+            except BaseException:
+                self.teardown()
+                raise
         else:
             self.process = subprocess.Popen(
                 args,
