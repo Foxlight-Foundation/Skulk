@@ -38,8 +38,8 @@ compatible engines against these tags (see
 | `mlx_video` | Video (LTX-2.5) | Apple Silicon macOS, Metal | Single | One isolated native process per render | Foxlight wheel installed on first use |
 | `stable_diffusion_cpp` | Images (native profiles) | macOS Metal; Linux CUDA, Vulkan, ROCm; Windows CUDA, Vulkan; exactly one GPU, never CPU | Single | Resident authenticated loopback server | Foxlight wheel installed on first use, or operator binary |
 | `audio_cpp` | Music (GGUF) | CPU and Metal on macOS; CPU, Vulkan, CUDA on Linux and Windows; ROCm with an operator binary | Single | Managed audio.cpp server subprocess | Foxlight wheel prepared when a music model mounts, or operator binary |
-| `ace_step` | Music generation and editing (native ACE-Step) | CPU and Metal on macOS; CPU, CUDA on Linux x86_64 and aarch64; ROCm on Linux x86_64 | Single | Isolated native process on a sealed Python | Fixed Foxlight package prepared when a model mounts |
-| `demucs` | Source separation | CPU on macOS and Linux; Metal on macOS | Single | Isolated native process on a sealed Python | Fixed Foxlight package prepared when a model mounts |
+| `ace_step` | Music generation and editing (native ACE-Step) | CPU and Metal on macOS; CPU, CUDA on Linux x86_64/aarch64 and Windows x86_64; ROCm on Linux x86_64 | Single | Isolated native process on a sealed Python | Fixed Foxlight package prepared when a model mounts |
+| `demucs` | Source separation | CPU on macOS, Linux and Windows; Metal on macOS | Single | Isolated native process on a sealed Python | Fixed Foxlight package prepared when a model mounts |
 | `test_video` | Synthetic test video | Any node, CPU | Single | In-process | Built in; advertised only with `SKULK_TEST_VIDEO_ENGINE` |
 
 Only `mlx` and `llama_server` can serve one model across several nodes

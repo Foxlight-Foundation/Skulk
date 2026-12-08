@@ -13,7 +13,7 @@ from skulk.shared.types.native_music import NativeMusicDevice
 
 ACE_STEP_ADAPTER_REVISION: Final = "1c4c3efbf9a6b0711c9814023c9cb9a802293352"
 ACE_STEP_ROCM_ADAPTER_REVISION: Final = "12a8335c271d2476e79b388a09e45a0629bb3fb4"
-ACE_STEP_WINDOWS_ADAPTER_REVISION: Final = "12a8335c271d2476e79b388a09e45a0629bb3fb4"
+ACE_STEP_WINDOWS_ADAPTER_REVISION: Final = "c8919d4e8dcae39b45498128143c3bee4f8d6780"
 ACE_STEP_PACKAGES: Final[tuple[AceStepWheel, ...]] = (
     AceStepWheel(
         variant="cpu",
@@ -62,6 +62,22 @@ ACE_STEP_PACKAGES: Final[tuple[AceStepWheel, ...]] = (
         size_bytes=2206561827,
         sha256="17ef6097626fd350e96b848ce79e9793fbe0bd7a7e4f2a627f6fa2d3988dd1b7",
         payload_sha256="25d72ddfc85964a3f042fc144baab1aacdbce49ce4844a712f0a6e91b086542d",
+    ),
+    AceStepWheel(
+        variant="cpu",
+        platform_tag="win_amd64",
+        filename="skulk_ace_step_cpu-0.1.0-5-cp312-cp312-win_amd64.whl",
+        size_bytes=239850377,
+        sha256="26a555bf5f9735291845ef46e02ed3d49061e264086f5fc90008a6a321b47c05",
+        payload_sha256="a3b00f8e05194c3afb1bff2f40bbe70950acc16980b2bae309d6afad949b5884",
+    ),
+    AceStepWheel(
+        variant="cuda",
+        platform_tag="win_amd64",
+        filename="skulk_ace_step_cuda-0.1.0-5-cp312-cp312-win_amd64.whl",
+        size_bytes=1995119366,
+        sha256="f4c527c4c761f22b438c2eae968bd4f686ba35dde88a1cfc3ef3bad4323ba8d2",
+        payload_sha256="0fe03525e13289c8b555daba866ee6d3766296a766ac90aae45c50416803ca66",
     ),
 )
 

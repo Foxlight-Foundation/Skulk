@@ -38,10 +38,10 @@ def test_all_six_fixed_profiles_are_verified_before_selection(tmp_path: Path) ->
     assert tuple(path.name for path in result) == tuple(
         sorted(p.filename for p in packages)
     )
-    assert len(result) == 6
+    assert len(result) == 8
 
 
-@pytest.mark.parametrize("index", range(6))
+@pytest.mark.parametrize("index", range(8))
 def test_each_missing_architecture_or_lane_refuses_the_whole_publish(
     tmp_path: Path, index: int
 ) -> None:

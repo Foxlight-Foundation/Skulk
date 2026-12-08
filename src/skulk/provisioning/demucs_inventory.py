@@ -13,7 +13,7 @@ from skulk.provisioning.demucs_runtime import DemucsWheel
 from skulk.shared.types.audio_separation import SeparationDevice
 
 DEMUCS_ADAPTER_REVISION: Final = "78c9fd8e808e71f504b6d05f747673033fbf8211"
-DEMUCS_WINDOWS_ADAPTER_REVISION: Final = "78c9fd8e808e71f504b6d05f747673033fbf8211"
+DEMUCS_WINDOWS_ADAPTER_REVISION: Final = "c8919d4e8dcae39b45498128143c3bee4f8d6780"
 DEMUCS_PACKAGES: Final[tuple[DemucsWheel, ...]] = (
     DemucsWheel(
         platform_tag="macosx_14_0_arm64",
@@ -35,6 +35,13 @@ DEMUCS_PACKAGES: Final[tuple[DemucsWheel, ...]] = (
         size_bytes=194196337,
         sha256="ead9721c4a63bb28a121d80353bf096c02cf98bd77c5c984a99b87682f879f03",
         payload_sha256="f96f752d8b8011613bd6c7852ceae2003fbd80ae3addac591fadbc0501859494",
+    ),
+    DemucsWheel(
+        platform_tag="win_amd64",
+        filename="skulk_demucs_cpu-0.1.0-cp312-cp312-win_amd64.whl",
+        size_bytes=705645371,
+        sha256="b68fd7c00fdc83de03313000c25d82c44612bd525681ca16689dc823ce8682a9",
+        payload_sha256="5c7f6a4587db2042fd93fe5ff04d4f956d75d864b161ab9c6fcb6cd68eea76ba",
     ),
 )
 
