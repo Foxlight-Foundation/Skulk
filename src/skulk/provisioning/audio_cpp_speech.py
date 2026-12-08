@@ -30,9 +30,13 @@ from pathlib import Path
 from typing import Final, Literal, cast, final
 
 import httpx
+from packaging.tags import platform_tags
 from pydantic import BaseModel, ConfigDict, Field
 
-from skulk.provisioning.llama_server import AUTOPROVISION_OPT_OUT_ENV
+from skulk.provisioning.llama_server import (
+    AUTOPROVISION_OPT_OUT_ENV,
+    user_cuda_runtime_library_dirs,
+)
 from skulk.shared.backends import (
     AUDIO_CPP_SPEECH_BIN_ENV,
     AUDIO_CPP_SPEECH_BUILD_LABEL,
@@ -126,6 +130,11 @@ class AudioCppSpeechWheel(BaseModel):
         """Return the wheel's package directory, with a trailing slash."""
         return f"skulk_audio_cpp_speech_{self.variant}/"
 
+    @property
+    def platform_tag(self) -> str:
+        """Return the wheel's platform tag, such as ``manylinux_2_35_x86_64``."""
+        return self.filename.rsplit("-", 1)[1].removesuffix(".whl")
+
 
 # Published wheels by (variant, system, machine). A wheel is listed here only
 # after its exact bytes loaded and ran the speech models on the hardware it is
@@ -194,9 +203,18 @@ def audio_cpp_speech_wheel_for_host(
     system: str | None = None,
     machine: str | None = None,
 ) -> AudioCppSpeechWheel | None:
-    """Return the published wheel for one compute lane on this host, if any."""
+    """Return the published wheel for one compute lane on this host, if any.
+
+    A wheel is returned only when this host's loader can run it. Skulk
+    unpacks the wheel itself, so an installer's platform check never runs;
+    the same standard platform tags are consulted here, and a host with an
+    older glibc, or with musl, is offered nothing.
+    """
     target_system, target_machine = _host_target(system, machine)
-    return AUDIO_CPP_SPEECH_WHEELS.get((variant, target_system, target_machine))
+    wheel = AUDIO_CPP_SPEECH_WHEELS.get((variant, target_system, target_machine))
+    if wheel is None or wheel.platform_tag not in frozenset(platform_tags()):
+        return None
+    return wheel
 
 
 def installable_audio_cpp_speech_builds(
@@ -273,11 +291,12 @@ def speech_server_environment(
     The CUDA build links the CUDA runtime, cuBLAS and NCCL, which are toolkit
     libraries, not part of the NVIDIA driver. A host that has the toolkit
     finds them on its own loader path. A driver-only host usually still has
-    them inside Skulk's Python environment, where NVIDIA's own packages
-    (installed with Skulk's CUDA llama.cpp engine) put them under
-    ``nvidia/<package>/lib``. Those directories are appended to
-    ``LD_LIBRARY_PATH``, after anything the operator set, so a library the
-    operator chose still wins.
+    them from Skulk's CUDA llama.cpp engine, whose NVIDIA packages put them
+    under ``nvidia/<package>/lib``: inside Skulk's Python environment, or,
+    when that environment is read-only, in the copy of that engine installed
+    for the user. Those directories are appended to ``LD_LIBRARY_PATH``,
+    after anything the operator set, so a library the operator chose still
+    wins.
     """
     env = dict(os.environ if environ is None else environ)
     if sys.platform != "linux":
@@ -292,6 +311,7 @@ def speech_server_environment(
             for library in sorted(packages.glob("*/lib"))
             if library.is_dir()
         ]
+    directories += [str(library) for library in user_cuda_runtime_library_dirs()]
     if directories:
         existing = env.get("LD_LIBRARY_PATH", "")
         env["LD_LIBRARY_PATH"] = os.pathsep.join(

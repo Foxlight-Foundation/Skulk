@@ -1085,7 +1085,11 @@ A model card's `placement.compatible_backends` selects which engine serves it
   Vulkan (x86_64) and CUDA aarch64 (GB10, `nvidia:sm-12.1`); the x86_64 CUDA
   wheel is built and unlisted until it has run on such a machine, so an
   x86_64 NVIDIA node serves speech on the CPU lane or an operator's server.
-  With a wheel listed, an eligible node (Linux, auto-provisioning
+  A wheel is offered only to a host whose platform tags include the wheel's
+  (glibc 2.35 or newer; never musl), the check pip would make. The CUDA
+  server finds NVIDIA's runtime libraries in Skulk's Python environment or,
+  on a read-only install, in the user's copy of the CUDA llama.cpp engine
+  (`user_cuda_runtime_library_dirs`). With a wheel listed, an eligible node (Linux, auto-provisioning
   on, full participation; Vulkan needs an AMD or Intel GPU; CUDA needs exactly
   one NVIDIA GPU of a generation the wheel was compiled for) offers the lane
   in `on_demand_backends`, and the worker's `InstallEngine` task installs it

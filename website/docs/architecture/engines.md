@@ -762,6 +762,15 @@ name a server with `SKULK_AUDIO_CPP_SPEECH_BIN`, or
 `SKULK_AUDIO_CPP_SPEECH_VULKAN_BIN` or `SKULK_AUDIO_CPP_SPEECH_CUDA_BIN` for
 one lane.
 
+A wheel is offered only to a host that can run it: its platform tag
+(`manylinux_2_35`, so glibc 2.35 or newer, and never musl) must be among the
+tags the host's Python reports, the same check an installer makes. Skulk
+unpacks the wheel itself, so it makes that check before offering the lane.
+The CUDA server needs NVIDIA's CUDA runtime, cuBLAS and NCCL libraries. A
+host without the CUDA toolkit gets them from Skulk's CUDA llama.cpp engine:
+from Skulk's Python environment, or, on a read-only install, from the copy of
+that engine installed for the user.
+
 A server is advertised when it reports the pinned revision, enumerates the
 lane's device, and has the five pinned model specs beside it. Its build
 identity is `audio.cpp-speech@sha256:` followed by the executable's digest;
