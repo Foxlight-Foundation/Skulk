@@ -602,6 +602,7 @@ class NodeResources(CamelCaseModel):
                 **facts.stable_diffusion_cpp_installable_builds,
                 **facts.vllm_installable_builds,
                 **facts.mlx_video_installable_builds,
+                **facts.audio_cpp_speech_installable_builds,
                 **facts.engine_package_installable_builds,
             },
             llama_server_settings=(

@@ -13,7 +13,11 @@ from functools import lru_cache
 from pathlib import Path
 from typing import cast
 
-from skulk.shared.backends import EngineType, engine_of
+from skulk.shared.backends import (
+    AUDIO_CPP_SPEECH_BUILD_LABEL,
+    EngineType,
+    engine_of,
+)
 from skulk.shared.types.node_facts import EngineBinaryFact, NodeFacts
 from skulk.utils.git_checkout import read_checkout_head
 
@@ -239,7 +243,7 @@ def engine_build_inventory(
             build = _vllm_build(facts.vllm_binary) or next(iter(facts.vllm_installable_builds.values()), None)
         elif engine == "comfy":
             build = _comfy_build(facts)
-        elif engine == "audio_cpp":
+        elif engine in ("audio_cpp", "audio_cpp_speech"):
             continue  # each audio.cpp lane may have a different executable digest
         if build is not None:
             discovered[engine] = build
@@ -278,6 +282,8 @@ def engine_build_inventory(
             ):
                 binary = facts.audio_cpp_cuda_binary
             build = _binary_build("audio.cpp", binary, fresh=True)
+        elif engine == "audio_cpp_speech":
+            build = _audio_cpp_speech_build(facts, backend)
         elif engine == "vllm" and "/recipe@sha256:" in discovered.get(engine, ""):
             # A managed recipe is measured runtime truth, not a declaration.
             build = discovered[engine]
@@ -296,6 +302,43 @@ def engine_build_inventory(
         if primary is not None:
             inventory["audio_cpp"] = primary
     return dict(sorted(inventory.items()))
+
+
+def _audio_cpp_speech_build(facts: NodeFacts, backend: str) -> str | None:
+    """Return the measured build of the speech server that serves one tag.
+
+    A lane's own executable wins over the primary one, which serves every
+    lane its probe lists. The bare engine tag reports the primary executable,
+    or else the first usable lane's.
+    """
+    usable = [
+        lane
+        for lane in facts.audio_cpp_speech_lanes
+        if lane.binary.state == "ok" and lane.probe.outcome == "ready"
+    ]
+    compute = backend.removeprefix("audio_cpp_speech").removeprefix("-")
+    chosen = next(
+        (
+            lane
+            for lane in usable
+            if compute
+            and lane.variant == compute
+            and compute in lane.probe.computes
+        ),
+        None,
+    ) or next(
+        (
+            lane
+            for lane in usable
+            if lane.variant == "cpu" and (not compute or compute in lane.probe.computes)
+        ),
+        None,
+    )
+    if chosen is None and not compute and usable:
+        chosen = usable[0]
+    if chosen is None:
+        return None
+    return _binary_build(AUDIO_CPP_SPEECH_BUILD_LABEL, chosen.binary, fresh=True)
 
 
 def hardware_class_inventory(facts: NodeFacts) -> frozenset[str]:

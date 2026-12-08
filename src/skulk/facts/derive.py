@@ -28,7 +28,7 @@ Precedence per engine, most to least authoritative:
 
 from __future__ import annotations
 
-from typing import final
+from typing import Final, final
 
 from pydantic import ConfigDict
 
@@ -688,6 +688,62 @@ def _derive_audio_cpp(
     return {"audio_cpp"} | {f"audio_cpp-{compute}" for compute in selected}, conflicts, []
 
 
+_AUDIO_CPP_SPEECH_COMPUTES: Final = ("cpu", "vulkan", "cuda")
+
+
+def _derive_audio_cpp_speech(
+    facts: NodeFacts,
+) -> tuple[set[str], list[CapabilityConflict], list[str]]:
+    """Advertise the audio.cpp speech lanes each configured server verified.
+
+    The primary (``cpu`` variant) executable serves every lane its probe
+    lists; a ``vulkan`` or ``cuda`` executable serves only its own. A node
+    with no speech server configured advertises nothing and reports nothing.
+    """
+    verified: set[str] = set()
+    conflicts: list[CapabilityConflict] = []
+    for lane in facts.audio_cpp_speech_lanes:
+        required = None if lane.variant == "cpu" else lane.variant
+        label = "audio.cpp speech" + ("" if required is None else f" ({required})")
+        if lane.binary.state != "ok" or lane.probe.outcome != "ready":
+            detail = (
+                lane.binary.state.replace("_", " ")
+                if lane.binary.state != "ok"
+                else lane.probe.detail
+            )
+        elif required is not None and required not in lane.probe.computes:
+            detail = f"the build has no usable {required} device"
+        else:
+            verified.update(
+                compute
+                for compute in (
+                    lane.probe.computes if required is None else (required,)
+                )
+                if compute in _AUDIO_CPP_SPEECH_COMPUTES
+            )
+            continue
+        conflicts.append(
+            CapabilityConflict(
+                code="invalid_engine_binary",
+                message=f"{label} is unavailable: {detail}",
+                remediation=(
+                    f"Point {lane.binary.env_var} at an audio.cpp server built "
+                    "from the pinned speech revision, with its model specs, "
+                    "shared libraries and device driver in place, or unset it "
+                    "so the node installs the published package. Then refresh "
+                    "node resources."
+                ),
+            )
+        )
+    if not verified:
+        return set(), conflicts, []
+    return (
+        {"audio_cpp_speech"} | {f"audio_cpp_speech-{compute}" for compute in verified},
+        conflicts,
+        [],
+    )
+
+
 def _derive_engine_packages(
     facts: NodeFacts,
 ) -> tuple[set[str], list[CapabilityConflict], list[str]]:
@@ -773,6 +829,7 @@ def derive_node_backends(facts: NodeFacts) -> BackendDerivation:
         _derive_comfy,
         _derive_test_video,
         _derive_audio_cpp,
+        _derive_audio_cpp_speech,
         _derive_engine_packages,
     ):
         engine_tags, engine_conflicts, engine_notes = derive(facts)
@@ -834,6 +891,16 @@ def derive_node_backends(facts: NodeFacts) -> BackendDerivation:
     if facts.stable_diffusion_cpp_binary.state == "not_configured":
         on_demand.update(facts.stable_diffusion_cpp_installable_builds)
         tags.update(facts.stable_diffusion_cpp_installable_builds)
+
+    # A speech lane this node could install is offered unless a configured
+    # server already serves it. The bare engine tag joins the offer only when
+    # no lane is installed, so it never reads as on demand beside a real one.
+    speech_offers = set(facts.audio_cpp_speech_installable_builds) - tags
+    if speech_offers:
+        if "audio_cpp_speech" not in tags:
+            speech_offers.add("audio_cpp_speech")
+        on_demand.update(speech_offers)
+        tags.update(speech_offers)
 
     # An engine package this node could install is offered the same way. A
     # tag the node already holds a package for was derived above and is never

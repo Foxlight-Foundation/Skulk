@@ -916,11 +916,25 @@ def entrypoint(
             runner.main()
         elif card_serves_speech(bound_instance.bound_shard.model_card):
             resolved_text_engine = _resolve_text_engine(bound_instance)
+            if resolved_text_engine == "audio_cpp_speech":
+                from skulk.worker.runner.audio_cpp_speech.runner import (
+                    Runner as AudioCppSpeechRunner,
+                )
+
+                AudioCppSpeechRunner(
+                    bound_instance,
+                    event_sender,
+                    task_receiver,
+                    cancel_receiver,
+                    realtime_audio_receiver,
+                ).main()
+                return
             if resolved_text_engine != "mlx_audio":
                 raise RuntimeError(
-                    "Speech model cards require an mlx_audio-capable serving "
-                    "node, but this node did not resolve the mlx_audio backend "
-                    f"for {bound_instance.bound_shard.model_card.model_id}."
+                    "Speech model cards require a node with a speech engine "
+                    "(mlx_audio on Apple Silicon, or the audio.cpp speech "
+                    "engine), but this node resolved neither for "
+                    f"{bound_instance.bound_shard.model_card.model_id}."
                 )
             from skulk.worker.runner.speech.runner import Runner as SpeechRunner
 

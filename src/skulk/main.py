@@ -2339,9 +2339,13 @@ def main():
             ensure_llama_server,
             rehydrate_cached_audio_cpp,
         )
+        from skulk.provisioning.audio_cpp_speech import (
+            rehydrate_cached_audio_cpp_speech,
+        )
 
         # Reuse only a verified cache entry; fresh installations remain engine-free.
         rehydrate_cached_audio_cpp()
+        rehydrate_cached_audio_cpp_speech()
         facts = current_node_facts()
         wired = ensure_llama_server(facts) is not None
         # ComfyUI is never downloaded at startup: its torch wheel set is

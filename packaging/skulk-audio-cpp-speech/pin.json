@@ -1,0 +1,33 @@
+{
+  "source_repository": "https://github.com/0xShug0/audio.cpp",
+  "source_revision": "b913f2e4cfc731eb97712af5545d80f3dbd68cad",
+  "source_release": "v0.9.7",
+  "package_version": "0.9.7.post1",
+  "families": [
+    "qwen3_tts",
+    "fish_audio",
+    "parakeet_tdt",
+    "canary_asr",
+    "voxtral_realtime"
+  ],
+  "model_spec_sha256": {
+    "qwen3_tts.json": "c3911736c67b2358bfef2bbf83de336b6790c36e06c679ae70625b872912fb75",
+    "fish_audio.json": "4008dae241bf789553be1991df325138c86f387a5bd1c12ed91b626c37cab3d7",
+    "parakeet_tdt.json": "a243264105cabd03a99ddc44b29e474a596d81e2735741ffd15a7f0ff0a3c6d1",
+    "canary_asr.json": "c91fdc69297e8b7611115f03455558fbdad862c4ff16ba2fa452efbe68883a46",
+    "voxtral_realtime.json": "f358da53937263c7e6aa2005b5f32577b314a2f05b5c636eaf15f8cfc81ef6e2"
+  },
+  "licenses": {
+    "AUDIO_CPP_LICENSE.txt": "LICENSE",
+    "ABSL_LICENSE.txt": "external/sentencepiece/third_party/absl/LICENSE",
+    "CJSON_LICENSE.txt": "external/cJSON/LICENSE",
+    "CPP_HTTPLIB_LICENSE.txt": "external/cpp-httplib/LICENSE",
+    "DARTS_CLONE_LICENSE.txt": "external/sentencepiece/third_party/darts_clone/LICENSE",
+    "ESAXX_LICENSE.txt": "external/sentencepiece/third_party/esaxx/LICENSE",
+    "GGML_LICENSE.txt": "external/ggml/LICENSE",
+    "LIBYAML_LICENSE.txt": "external/libyaml/License",
+    "PROTOBUF_LITE_LICENSE.txt": "external/sentencepiece/third_party/protobuf-lite/LICENSE",
+    "SENTENCEPIECE_LICENSE.txt": "external/sentencepiece/LICENSE",
+    "UTF8PROC_LICENSE.md": "external/utf8proc/LICENSE.md"
+  }
+}

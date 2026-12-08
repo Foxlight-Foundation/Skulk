@@ -25,7 +25,11 @@ from skulk.shared.models.llama_server_settings import (
     LLAMA_SERVER_DEFAULT_DRAFT_DEPTH,
     LlamaServerSettings,
 )
-from skulk.shared.models.model_cards import ModelCard, MusicModelFamily
+from skulk.shared.models.model_cards import (
+    ModelCard,
+    MusicModelFamily,
+    card_serves_speech,
+)
 from skulk.shared.models.separation_runtime import estimate_demucs_peak
 from skulk.shared.models.video_memory import staged_video_weights
 from skulk.shared.types.common import NodeId
@@ -273,6 +277,13 @@ _MINIMAX_GPU_WORKSPACE: Final = Memory.from_bytes(2 * 1024**3)
 """Reserve above weights covering CUDA/Vulkan peaks of 9.15/8.35 GiB."""
 _MINIMAX_METAL_WORKSPACE: Final = Memory.from_bytes(5 * 1024**3)
 """Reserve above weights covering the qualified 11.83 GiB Metal process peak."""
+_AUDIO_CPP_SPEECH_WORKSPACE: Final = Memory.from_bytes(2 * 1024**3)
+"""Reserve above weights for one resident audio.cpp speech session.
+
+Measured GPU peaks on short English requests, Q8 weights, Vulkan then CUDA:
+Qwen3-TTS 0.6B (2.0 GB file) 3.9 and 3.0 GB; Parakeet TDT 0.6B (0.9 GB) 1.9
+and 1.8 GB; Voxtral Mini 4B Realtime (5.1 GB) 6.3 and 5.5 GB. The largest
+excess over the file is 1.9 GB. Long inputs were not measured."""
 
 
 def memory_overhead_factor(
@@ -364,6 +375,25 @@ def estimate_kv_cache_bytes(
         // model_card.n_layers
     )
     return Memory.from_bytes(kv_bytes)
+
+
+def estimate_speech_workspace(
+    model_card: ModelCard, *, resolved_backend: str | None
+) -> Memory:
+    """Return working memory charged for a speech model on the audio.cpp engine.
+
+    The audio.cpp speech server holds graph arenas and codec buffers beside
+    the weights. Every other speech lane, and every model that is not a
+    speech model, gets no extra reserve here. Placement, API admission and
+    the worker's load guard share this one estimate.
+    """
+    if (
+        resolved_backend is None
+        or not resolved_backend.startswith("audio_cpp_speech-")
+        or not card_serves_speech(model_card)
+    ):
+        return Memory()
+    return _AUDIO_CPP_SPEECH_WORKSPACE
 
 
 def estimate_music_workspace(
@@ -546,6 +576,7 @@ def estimate_shard_footprint(
         )
         * shard_fraction
         + estimate_music_workspace(model_card, resolved_backend=resolved_backend)
+        + estimate_speech_workspace(model_card, resolved_backend=resolved_backend)
     )
     # A video card may name its working set for the largest request it
     # accepts. Both video engines honor it: a Comfy LTX render at the card's
@@ -711,7 +742,14 @@ def backend_offloads_to_vram(resolved_backend: str | None) -> bool:
         # into VRAM, a CPU lane or a bare engine name into system RAM.
         return resolved_backend.endswith(("-cuda", "-rocm", "-vulkan"))
     return resolved_backend.startswith(
-        ("llama_cpp-", "llama_server-", "vllm-", "comfy-", "audio_cpp-")
+        (
+            "llama_cpp-",
+            "llama_server-",
+            "vllm-",
+            "comfy-",
+            "audio_cpp-",
+            "audio_cpp_speech-",
+        )
     ) and not resolved_backend.endswith("-cpu")
 
 
