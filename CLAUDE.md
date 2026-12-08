@@ -4132,9 +4132,20 @@ with targeted start, cancel and delete commands, so a second request cannot
 create a competing owner. Unscoped cancellation also withdraws a queued retry;
 an old attempt-scoped cancellation cannot withdraw that new intent.
 Active/completed starts remain idempotent. Deploy compatible target
-readers before using the new command. This does not reset coordinator state for
-master-generated `DownloadPending` placement recovery; that cross-component
-recovery remains a separate contract and test obligation.
+readers before using the new command.
+
+A worker also sends `RetryDownload`, for the first download request of each
+placement (`download_start_command` in `worker/main.py`, tracked per instance
+in `_download_requested_instances`); every later request of that placement is
+a plain `StartDownload`. The master's recovery resets its own failed record to
+`DownloadPending` after tearing a placement down, and the node's coordinator
+keeps the failure in memory: without the retry, every later launch of the
+model on that node replayed the old failure at once until the node restarted
+(seen with a full disk that had since been freed). Keep the retry to the first
+request: the planner can ask again before a fresh failure reaches cluster
+state, and those repeats must stay plain starts so they cannot loop. An
+automatic placement loop is paced by its own owner (the steward invariant
+tries once a minute).
 
 ### Protected installed native read host
 

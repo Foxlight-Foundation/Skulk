@@ -156,8 +156,8 @@ target.
 
 | Command | Sent by | Effect |
 |---|---|---|
-| `StartDownload` | The worker's planner | Start, or re-report what is already known |
-| `RetryDownload` | `POST /download/start` | Like `StartDownload`, but may clear a failure |
+| `StartDownload` | The worker's planner, for every request of a placement after its first | Start, or re-report what is already known |
+| `RetryDownload` | The worker's planner, for the first request of each placement; `POST /download/start` | Like `StartDownload`, but may clear a failure |
 | `CancelDownload` | The master: for a download no instance needs any more, and for an approved steward cancel (naming the attempt) | Cancel the task and report pending |
 | `DeleteDownload` | `DELETE /download/{node_id}/{model_id}` | Cancel, delete the node's copy, report pending |
 | `PurgeStagingCache` | `POST /store/purge-staging`, to every node | Delete staged and downloaded copies (see [Limits](#limits)) |
@@ -178,14 +178,19 @@ outcome. Progress is split by how much it matters
   (`TelemetryView.effective_downloads`, see
   [State and events](./state-and-events.md)).
 
-**A failure stays failed.** A plain `StartDownload` for a model whose last
-attempt failed just reports the failure again, so a planner that keeps asking
-cannot start a download loop. Only `RetryDownload` consumes the failure, and
-only for the same artifact. `POST /download/start` first checks that the card
-in the request is exactly the catalog's card, then sends `RetryDownload`. The
-retry clears the old attempt's progress throttle and runs through the normal
-path: local check, then capacity check. Active and completed
-downloads stay idempotent under a retry.
+**A failure stays failed for the placement that met it.** A plain
+`StartDownload` for a model whose last attempt failed just reports the failure
+again, so a planner that keeps asking cannot start a download loop. Only
+`RetryDownload` consumes the failure, and only for the same artifact. Two
+things send it. A worker sends it for the first download request of each
+placement (`download_start_command` in `worker/main.py`), so launching the
+model again tries the download again once the cause is gone (disk freed, token
+added, network back); every later request of the same placement is a plain
+`StartDownload`. And `POST /download/start` first checks that the card in the
+request is exactly the catalog's card, then sends `RetryDownload`. The retry
+clears the old attempt's progress throttle and runs through the normal path:
+local check, then capacity check. Active and completed downloads stay
+idempotent under a retry.
 
 **Handoffs are ordered.** A cancelled or failing task can still be cleaning up
 when the next command arrives. The coordinator then holds the new start
@@ -530,8 +535,9 @@ Related parts:
 - **A pinned artifact is its identity.** Bytes from another revision, source or
   bundle are never reused for it, and a replacement lands only after it has
   fully arrived.
-- **A failure needs an explicit retry.** The planner cannot loop on a failing
-  download; only `RetryDownload` for the same artifact clears it.
+- **A failure is retried once per placement.** The planner cannot loop on a
+  failing download: only `RetryDownload` for the same artifact clears it, and a
+  placement sends it once, with its first request.
 - **One owner per model download.** Starts, cancels, deletes and purges pass
   one admission lock, and a new start waits for the old task's cleanup.
 - **The canonical store is never cleared or evicted.** Store downloads fail
@@ -584,8 +590,14 @@ Related parts:
   file-list cache on every node, keeping only what belongs to a model store.
 - **Resetting a record in `State` does not clear the coordinator's memory of a
   failure.** A pending event written by the worker, for example after an
-  eviction, changes the cluster's view but not the coordinator's own status;
-  only `RetryDownload` clears a remembered failure.
+  eviction, or by the master after it tore a placement down, changes the
+  cluster's view but not the coordinator's own status; only `RetryDownload`
+  clears a remembered failure, which the next placement of the model sends.
+- **A failed record still in `State` costs the next launch one attempt.** When
+  a download failed with no placement left for the master to tear down (an
+  explicit `POST /download/start`, or a placement deleted within seconds of
+  the failure), the record stays. The next launch is torn down by it once,
+  which resets the record; the launch after that downloads.
 - **Store download status is in memory.** Failed store downloads stay listed
   until a retry replaces them or the store host restarts.
 - **Inventory telemetry is bounded.** A node reports at most 2,048 copies; more
