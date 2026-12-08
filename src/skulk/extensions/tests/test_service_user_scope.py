@@ -234,6 +234,27 @@ def test_install_and_stop_use_the_owners_service_manager(
         assert commands[0] == ("/usr/bin/systemctl", "--user", "stop", layout.unit.name)
         assert commands[1][:3] == ("/usr/bin/systemctl", "--user", "show")
 
+    commands.clear()
+    register_user(layout, "uninstall")
+    assert not layout.unit.exists()
+    if platform.startswith("macos"):
+        assert commands == [
+            ("/bin/launchctl", "bootout", f"gui/{uid}/{layout.label}"),
+            ("/bin/launchctl", "disable", f"gui/{uid}/{layout.label}"),
+        ]
+    else:
+        assert commands[0] == ("/usr/bin/systemctl", "--user", "stop", layout.unit.name)
+        assert commands[1][:3] == ("/usr/bin/systemctl", "--user", "show")
+        assert commands[2:] == [
+            ("/usr/bin/systemctl", "--user", "disable", layout.unit.name),
+            ("/usr/bin/systemctl", "--user", "daemon-reload"),
+        ]
+
+    # Uninstalling again when no unit exists is a no-op.
+    commands.clear()
+    register_user(layout, "uninstall")
+    assert commands == []
+
 
 @posix_only
 def test_stop_without_a_definition_does_nothing(
@@ -1238,3 +1259,117 @@ async def test_a_first_setup_keeps_its_step_by_step_progress(
     )
     release.set()
     await _settle(runner)
+
+
+@pytest.mark.parametrize("authority", ["root", "borrowed"])
+async def test_remove_refuses_an_account_that_is_not_the_plain_owner(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, authority: str
+) -> None:
+    _connect(monkeypatch, tmp_path, None)
+    monkeypatch.setattr(
+        service_setup, "has_root_authority", lambda: authority == "root"
+    )
+    monkeypatch.setattr(
+        service_setup, "has_borrowed_identity", lambda: authority == "borrowed"
+    )
+    with pytest.raises(
+        service_setup.ServiceRemovalRefusedError, match="existing Skulk owner"
+    ):
+        await service_setup.remove_service("user")
+
+
+async def test_remove_service_refuses_attached_node_foreign_config_and_active_owner(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from skulk.extensions.runtime_attachment import HostSettings
+    from skulk.extensions.runtime_files import RuntimeLock
+
+    layouts = _layouts(monkeypatch, tmp_path)
+    root = layouts["user"].root
+    private_directory(root)
+    config = (tmp_path / "config").resolve()
+    config.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(service_setup, "SKULK_CONFIG_HOME", config)
+    monkeypatch.setattr(service_autosetup, "SKULK_CONFIG_HOME", config)
+    registered: list[str] = []
+
+    async def record_register(_layout: object, action: str) -> None:
+        registered.append(action)
+
+    monkeypatch.setattr(service_setup, "_register", record_register)
+
+    # 1. Refuses when bound to another Skulk configuration.
+    foreign = SetupOperation(
+        operation_id="b" * 32,
+        profile_id="a" * 32,
+        skulk_build_sha256="c" * 64,
+        source_sha256="d" * 64,
+        configuration_directory=str((tmp_path / "other-config").resolve()),
+        phase="preparing",
+    )
+    write_private(root / "setup.json", foreign.model_dump_json().encode())
+    with pytest.raises(
+        service_setup.ServiceRemovalRefusedError,
+        match="bound to another Skulk configuration",
+    ):
+        await service_setup.remove_service(report=lambda _m: None)
+    assert registered == []
+    assert root.exists()
+
+    # Bind to our configuration and write connection.json + host.json.
+    ours = foreign.model_copy(update={"configuration_directory": str(config)})
+    write_private(root / "setup.json", ours.model_dump_json().encode())
+    write_private(
+        root / "host.json",
+        HostSettings(transport_node_id="node.1", profile_id="a" * 32)
+        .model_dump_json()
+        .encode(),
+    )
+    write_private(
+        config / "managed-service" / "connection.json",
+        ServiceConnection(manager_root=str(root), profile_id="a" * 32)
+        .model_dump_json()
+        .encode(),
+    )
+
+    # 2. Refuses while a live Skulk node holds attachment.lock.
+    attachment = RuntimeLock(root, "attachment.lock")
+    try:
+        with pytest.raises(
+            service_setup.ServiceRemovalRefusedError,
+            match="stop Skulk before removing",
+        ):
+            await service_setup.remove_service(report=lambda _m: None)
+    finally:
+        attachment.close()
+    assert registered == []
+    assert (config / "managed-service" / "connection.json").exists()
+
+    # 3. Refuses if a plugin supervisor lock remains held past quiescence window.
+    install_dir = root / "installations" / "managed.demo"
+    private_directory(install_dir)
+    supervisor = RuntimeLock(install_dir, "supervisor.lock")
+    monkeypatch.setattr(service_setup, "_REMOVE_QUIESCE_SECONDS", 0.3)
+    try:
+        with pytest.raises(
+            service_setup.ServiceRemovalRefusedError,
+            match="plugin process is still stopping",
+        ):
+            await service_setup.remove_service(report=lambda _m: None)
+    finally:
+        supervisor.close()
+    assert registered == ["uninstall"]
+    assert root.exists()
+
+    # 4. Once locks are free, remove_service removes connection.json and root cleanly,
+    #    leaves ServiceSetupRunner reporting absent, and is idempotent on rerun.
+    registered.clear()
+    removed = await service_setup.remove_service(report=lambda _m: None)
+    assert removed == {"removed": True, "scope": "user"}
+    assert registered == ["uninstall"]
+    assert not root.exists()
+    assert not (config / "managed-service").exists()
+    assert (await ServiceSetupRunner().status()).state == "absent"
+
+    again = await service_setup.remove_service(report=lambda _m: None)
+    assert again == {"removed": False, "scope": "user"}

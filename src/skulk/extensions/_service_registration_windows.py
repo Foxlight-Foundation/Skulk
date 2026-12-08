@@ -156,6 +156,11 @@ def owner_layout(scope: ServiceScope) -> WindowsServiceLayout:
     return WindowsServiceLayout(this_account(), Path(local_data_directory()))
 
 
+def has_registered_service(layout: WindowsServiceLayout) -> bool:
+    """Whether Task Scheduler currently reports a task under ``layout.label``."""
+    return _definition(layout.label) is not None
+
+
 def registered_for(layout: WindowsServiceLayout, base: Path) -> bool:
     """Whether the registered task is exactly the one that starts ``base``.
 
@@ -201,7 +206,7 @@ def _stopped_within(root: Path, seconds: float) -> bool:
     return True
 
 
-def _stop(layout: WindowsServiceLayout) -> None:
+def _stop(layout: WindowsServiceLayout) -> str | None:
     registered = _existing(layout)
     if registered is not None:
         # First, so that the minute does not start it again behind the stop.
@@ -210,7 +215,7 @@ def _stop(layout: WindowsServiceLayout) -> None:
         if not is_private_directory(layout.root):
             raise ValueError("existing service state ownership differs")
     except FileNotFoundError:
-        return
+        return registered
     # The request is never taken back here: it stays until the service is
     # installed again. A task that could not be read was not switched off
     # either, and its minute must start nothing after this returns.
@@ -220,6 +225,13 @@ def _stop(layout: WindowsServiceLayout) -> None:
             _schedule("/End", "/TN", layout.label)
         if not _stopped_within(layout.root, _END_WAIT_SECONDS):
             raise ValueError("plugin service has not stopped")
+    return registered
+
+
+def _uninstall(layout: WindowsServiceLayout) -> None:
+    registered = _stop(layout)
+    if registered is not None:
+        _schedule("/Delete", "/TN", layout.label, "/F")
 
 
 def _install(layout: WindowsServiceLayout) -> None:
@@ -255,7 +267,8 @@ def _install(layout: WindowsServiceLayout) -> None:
 
 
 def register_user(
-    layout: WindowsServiceLayout, action: Literal["prepare", "stop", "install"]
+    layout: WindowsServiceLayout,
+    action: Literal["prepare", "stop", "install", "uninstall"],
 ) -> None:
     """Perform one fixed setup action as the account, with no elevation.
 
@@ -271,6 +284,8 @@ def register_user(
     if action == "prepare":
         private_directory(layout.root)
     elif action == "stop":
-        _stop(layout)
+        _ = _stop(layout)
+    elif action == "uninstall":
+        _uninstall(layout)
     else:
         _install(layout)

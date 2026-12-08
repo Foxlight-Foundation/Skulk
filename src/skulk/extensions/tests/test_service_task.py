@@ -267,6 +267,11 @@ class _Scheduler:
             if self.ends:
                 for program in self.started:
                     program.kill()
+        elif action == "/Delete":
+            if "/F" not in arguments:
+                return self._answer(arguments, 1)
+            del self.tasks[name]
+            self.disabled.discard(name)
         else:
             raise AssertionError(action)
         return self._answer(arguments, 0)
@@ -572,7 +577,7 @@ def test_another_task_under_the_name_is_left_alone(
         .replace("skulk-plugin-service-v1", "someone-elses")
     )
     scheduler.tasks[layout.label] = foreign
-    for action in ("stop", "install"):
+    for action in ("stop", "install", "uninstall"):
         with pytest.raises(ValueError, match="not managed by local setup"):
             service_registration.register_user(layout, action)
     assert scheduler.calls == []
@@ -1033,3 +1038,48 @@ def test_the_real_task_scheduler_ends_a_service_that_will_not_stop(
         RuntimeLock(layout.root, "manager.lock").close()
     finally:
         _put_away(layout)
+
+
+@windows_only
+async def test_remove_service_stops_deletes_the_task_and_clears_state(
+    tmp_path: Path, scheduler: _Scheduler, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Single-command removal tears down task, service folder, and connection record."""
+    assert sys.platform == "win32"
+    from skulk.extensions import _service_registration_windows as windows
+    from skulk.extensions import service_autosetup, service_setup
+
+    monkeypatch.setattr(windows, "local_data_directory", lambda: str(tmp_path))
+    configuration = tmp_path / "config"
+    configuration.mkdir()
+    monkeypatch.setattr(service_setup, "SKULK_CONFIG_HOME", configuration)
+    monkeypatch.setattr(service_autosetup, "SKULK_CONFIG_HOME", configuration)
+    layout = service_registration.owner_layout("user")
+    base = service_bootstrap.current_base()
+    _prepared(layout, _SERVES)
+    service_registration.register_user(layout, "install")
+    (service,) = scheduler.started
+    _appears(layout.root / "ready", service)
+    assert service_registration.registered_for(layout, base)
+    from skulk.extensions.runtime_files import write_private
+
+    write_private(
+        configuration / "managed-service" / "connection.json",
+        service_setup.ServiceConnection(
+            manager_root=str(layout.root), profile_id="a" * 32
+        )
+        .model_dump_json()
+        .encode(),
+    )
+
+    outcome = await service_setup.remove_service(report=lambda _m: None)
+    assert outcome == {"removed": True, "scope": "user"}
+    assert service.wait(30) == 5
+    assert layout.label not in scheduler.tasks
+    assert not layout.root.exists()
+    assert not (configuration / "managed-service").exists()
+    assert (await service_autosetup.ServiceSetupRunner().status()).state == "absent"
+    assert await service_setup.remove_service(report=lambda _m: None) == {
+        "removed": False,
+        "scope": "user",
+    }

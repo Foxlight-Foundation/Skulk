@@ -126,18 +126,21 @@ To uninstall the app and runtime:
 sudo apt remove skulk skulk-desktop skulk-runtime
 ```
 
-If you set up plugins, also remove the plugin service. It runs under your own
-account rather than as part of the packages, so removing them leaves it
-running until you log out:
+If you set up plugins, remove the plugin service **before** uninstalling the
+runtime packages (or clean it up by hand afterward). It runs under your own
+account rather than as part of the packages, so removing the packages alone
+leaves it running until you log out:
 
 ```bash
+# Before removing skulk-runtime (with Skulk stopped):
+skulk-plugin-service remove
+
+# Or by hand after removing skulk-runtime:
 systemctl --user disable --now foundation.foxlight.skulk.plugins.service
 rm -f ~/.config/systemd/user/foundation.foxlight.skulk.plugins.service
 systemctl --user daemon-reload
+rm -rf ~/.skulk/managed-service ~/.local/state/skulk/plugin-service
 ```
-
-Its runtime and installed plugins stay in `~/.local/state/skulk/plugin-service`;
-delete that folder to remove them too.
 
 ### Headless Ubuntu or Debian
 
@@ -185,11 +188,15 @@ can load `MSVCP140.dll` and `VCOMP140.DLL`.
 
 To update later, choose **Check for Updates** in the notification-area menu and
 run the newer `.msi` installer; it stops any running node cleanly, upgrades in
-place, and resumes. Uninstalling **Skulk** in **Windows Settings → Apps →
-Installed apps** removes the application folder while leaving `%USERPROFILE%\.skulk`
-and any configured plugin service intact. See [Windows nodes](windows-nodes.md)
-for supported GPU engines (`llama-server`, `audio.cpp`, `stable-diffusion.cpp`),
-firewall rules, and plugin service details.
+place, and resumes. If you want to tear down a configured plugin service before
+uninstalling, stop Skulk and run
+`& "$env:LOCALAPPDATA\Programs\Skulk\python\Scripts\skulk-plugin-service.exe" remove`
+in an ordinary PowerShell window. Uninstalling **Skulk** in **Windows Settings →
+Apps → Installed apps** removes the application folder while leaving
+`%USERPROFILE%\.skulk` and any remaining plugin service intact. See
+[Windows nodes](windows-nodes.md) for supported GPU engines (`llama-server`,
+`audio.cpp`, `stable-diffusion.cpp`), firewall rules, and plugin service
+details.
 
 ## Form a cluster
 
