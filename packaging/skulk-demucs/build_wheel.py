@@ -34,7 +34,7 @@ from packaging.version import Version
 from pydantic import BaseModel, ConfigDict, Field
 
 VERSION = "0.1.0"
-MAX_WHEEL_BYTES = 512 * 1024 * 1024
+MAX_WHEEL_BYTES = 768 * 1024 * 1024
 UPSTREAM_MODULES = (
     "__init__.py",
     "apply.py",
@@ -89,7 +89,9 @@ def target_tags(target: str) -> list[Tag]:
     """Order compatible platform and interpreter tags as an installer would."""
     if target not in TARGETS:
         raise ValueError("unknown native separation package target")
-    if target.startswith("macosx_"):
+    if target == "win_amd64":
+        platforms = ["win_amd64"]
+    elif target.startswith("macosx_"):
         platforms = list(mac_platforms(version=(14, 0), arch="arm64"))
     else:
         architecture = target.removeprefix("manylinux_2_28_")
@@ -164,20 +166,31 @@ def validate_dependency_closure(
             required[name][0], prereleases=True
         ):
             raise ValueError("native dependency lock does not satisfy adapter source")
+    is_windows = target == "win_amd64"
     environment: dict[str, str] = {
         "implementation_name": "cpython",
         "implementation_version": PYTHON_VERSION,
-        "os_name": "posix",
-        "platform_machine": "arm64"
+        "os_name": "nt" if is_windows else "posix",
+        "platform_machine": "AMD64"
+        if is_windows
+        else "arm64"
         if target.startswith("macosx_")
         else target.removeprefix("manylinux_2_28_"),
         "platform_release": "",
-        "platform_system": "Darwin" if target.startswith("macosx_") else "Linux",
+        "platform_system": "Windows"
+        if is_windows
+        else "Darwin"
+        if target.startswith("macosx_")
+        else "Linux",
         "platform_version": "",
         "python_full_version": PYTHON_VERSION,
         "platform_python_implementation": "CPython",
         "python_version": "3.12",
-        "sys_platform": "darwin" if target.startswith("macosx_") else "linux",
+        "sys_platform": "win32"
+        if is_windows
+        else "darwin"
+        if target.startswith("macosx_")
+        else "linux",
         "extra": "",
     }
     metadata_by_distribution: dict[str, Metadata] = {}
@@ -241,7 +254,13 @@ def validate_dependency_closure(
                 )
             metadata_by_distribution[distribution] = metadata
             if distribution == "soundfile":
-                suffix = ".dylib" if target.startswith("macosx_") else ".so"
+                suffix = (
+                    ".dll"
+                    if target == "win_amd64"
+                    else ".dylib"
+                    if target.startswith("macosx_")
+                    else ".so"
+                )
                 if not any(
                     name.startswith("_soundfile_data/libsndfile")
                     and name.endswith(suffix)

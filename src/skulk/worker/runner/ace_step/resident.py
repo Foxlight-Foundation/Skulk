@@ -7,6 +7,7 @@ import os
 import queue
 import re
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -33,8 +34,17 @@ from skulk.shared.types.native_music import (
     NativeMusicServeRequest,
     native_music_live_memory_error,
 )
-from skulk.utils.process_groups import observe_process_exit, terminate_process_group
+from skulk.utils.process_groups import (
+    attach_windows_process_job,
+    observe_process_exit,
+    terminate_process_group,
+)
 from skulk.utils.runtime_files import write_private
+
+if sys.platform == "win32":
+    import msvcrt
+
+    from skulk.utils._runtime_files_windows import hold_children_fence
 from skulk.worker.runner.ace_step.process import (
     expected_music_execution,
     verify_music_result,
@@ -70,16 +80,36 @@ class MusicResidentProcess(subprocess.Popen[bytes]):
             (descriptor,) if source_fence is None else (descriptor, source_fence)
         )
         try:
-            super().__init__(
-                [*command, "--drain-fd", str(write)],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=environment,
-                start_new_session=True,
-                umask=0o077,
-                pass_fds=(*inherited, write),
-            )
+            if sys.platform == "win32":
+                handles: list[int] = []
+                for item in (*inherited, write):
+                    os.set_inheritable(item, True)
+                    handles.append(int(msvcrt.get_osfhandle(item)))
+                win_write = int(msvcrt.get_osfhandle(write))
+                startup = subprocess.STARTUPINFO()
+                startup.lpAttributeList = {"handle_list": handles}
+                super().__init__(
+                    [*command, "--drain-handle", str(win_write)],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=environment,
+                    startupinfo=startup,
+                    close_fds=True,
+                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+                )
+                attach_windows_process_job(self, kill_on_close=False)
+            else:
+                super().__init__(
+                    [*command, "--drain-fd", str(write)],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=environment,
+                    start_new_session=True,
+                    umask=0o077,
+                    pass_fds=(*inherited, write),
+                )
         except BaseException:
             os.close(read)
             self._custody_descriptor = None
@@ -96,6 +126,30 @@ class MusicResidentProcess(subprocess.Popen[bytes]):
         """
         descriptor = self._custody_descriptor
         if descriptor is None:
+            return
+        if sys.platform == "win32":
+            outcome: list[bytes | BaseException] = []
+
+            def read_custody() -> None:
+                try:
+                    outcome.append(os.read(descriptor, 1))
+                except BaseException as error:
+                    outcome.append(error)
+
+            reader = threading.Thread(target=read_custody, daemon=True)
+            reader.start()
+            reader.join(timeout=5.0)
+            if reader.is_alive():
+                raise TimeoutError("native music guardian custody remains pending")
+            result = outcome[0] if outcome else b""
+            if isinstance(result, BaseException):
+                raise result
+            if result:
+                raise ValueError(
+                    "native music guardian emitted unexpected custody data"
+                )
+            os.close(descriptor)
+            self._custody_descriptor = None
             return
         os.set_blocking(descriptor, False)
         deadline = time.monotonic() + 5
@@ -443,6 +497,26 @@ class ResidentMusic:
     ) -> None:
         process = self._process
         assert process is not None and process.stdin is not None
+        if sys.platform == "win32":
+            stdin = process.stdin
+            payload = bytes(data)
+            failure: list[BaseException] = []
+
+            def write_payload() -> None:
+                try:
+                    _ = stdin.write(payload)
+                    stdin.flush()
+                except BaseException as error:
+                    failure.append(error)
+
+            writer = threading.Thread(target=write_payload, daemon=True)
+            writer.start()
+            while writer.is_alive():
+                self._checkpoint(deadline, is_cancelled)
+                writer.join(timeout=0.02)
+            if failure:
+                raise failure[0]
+            return
         descriptor = process.stdin.fileno()
         os.set_blocking(descriptor, False)
         remaining = memoryview(data)
@@ -486,12 +560,24 @@ class ResidentMusic:
                     "native music model configuration exceeds its control bound"
                 )
             write_private(configuration, data)
-            self._process = self.spawn(
-                self.interpreter,
-                configuration,
-                self.workspace.descriptor,
-                separation_environment(self.configuration.threads),
-            )
+            if sys.platform == "win32":
+                fence_fd = hold_children_fence(self.workspace.lock_path)
+                try:
+                    self._process = self.spawn(
+                        self.interpreter,
+                        configuration,
+                        fence_fd,
+                        separation_environment(self.configuration.threads),
+                    )
+                finally:
+                    os.close(fence_fd)
+            else:
+                self._process = self.spawn(
+                    self.interpreter,
+                    configuration,
+                    self.workspace.descriptor,
+                    separation_environment(self.configuration.threads),
+                )
             self._memory_started_at = time.monotonic()
             process = self._process
             assert process.stdout is not None and process.stderr is not None

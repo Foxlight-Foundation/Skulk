@@ -8,6 +8,7 @@ import queue
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -31,8 +32,22 @@ from skulk.shared.types.audio_separation import (
     NativeSeparationServeConfig,
     NativeSeparationServeRequest,
 )
-from skulk.utils.process_groups import observe_process_exit, terminate_process_group
-from skulk.utils.runtime_files import RuntimeLock, private_directory, write_private
+from skulk.utils.process_groups import (
+    attach_windows_process_job,
+    observe_process_exit,
+    terminate_process_group,
+)
+from skulk.utils.runtime_files import (
+    RuntimeLock,
+    examine,
+    private_directory,
+    write_private,
+)
+
+if sys.platform == "win32":
+    import msvcrt
+
+    from skulk.utils._runtime_files_windows import hold_children_fence
 from skulk.worker.runner.demucs.process import (
     separation_environment,
     verify_native_result,
@@ -69,18 +84,39 @@ def spawn_resident(
     source_fence: int | None = None,
 ) -> subprocess.Popen[bytes]:
     """Launch the fixed CLI, retaining lifetime and optional source-reader fences."""
+    command = [
+        str(interpreter),
+        "-I",
+        "-B",
+        "-m",
+        "skulk_demucs",
+        "--serve",
+        str(configuration),
+        "--parent-pid",
+        str(os.getpid()),
+    ]
+    if sys.platform == "win32":
+        descriptors = (descriptor,) if source_fence is None else (descriptor, source_fence)
+        handles: list[int] = []
+        for item in descriptors:
+            os.set_inheritable(item, True)
+            handles.append(int(msvcrt.get_osfhandle(item)))
+        startup = subprocess.STARTUPINFO()
+        startup.lpAttributeList = {"handle_list": handles}
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=environment,
+            startupinfo=startup,
+            close_fds=True,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+        attach_windows_process_job(process, kill_on_close=False)
+        return process
     return subprocess.Popen(
-        [
-            str(interpreter),
-            "-I",
-            "-B",
-            "-m",
-            "skulk_demucs",
-            "--serve",
-            str(configuration),
-            "--parent-pid",
-            str(os.getpid()),
-        ],
+        command,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -264,6 +300,26 @@ class ResidentSeparator:
     ) -> None:
         process = self._process
         assert process is not None and process.stdin is not None
+        if sys.platform == "win32":
+            stdin = process.stdin
+            payload = bytes(data)
+            failure: list[BaseException] = []
+
+            def write_payload() -> None:
+                try:
+                    _ = stdin.write(payload)
+                    stdin.flush()
+                except BaseException as error:
+                    failure.append(error)
+
+            writer = threading.Thread(target=write_payload, daemon=True)
+            writer.start()
+            while writer.is_alive():
+                self._checkpoint(deadline, is_cancelled)
+                writer.join(timeout=0.02)
+            if failure:
+                raise failure[0]
+            return
         descriptor = process.stdin.fileno()
         os.set_blocking(descriptor, False)
         remaining = memoryview(data)
@@ -297,12 +353,24 @@ class ResidentSeparator:
             private_directory(self.jobs)
             configuration = self.root / "model.json"
             write_private(configuration, self.configuration.model_dump_json().encode())
-            self._process = self.spawn(
-                self.interpreter,
-                configuration,
-                self._ownership.descriptor,
-                separation_environment(self.configuration.threads),
-            )
+            if sys.platform == "win32":
+                fence_fd = hold_children_fence(self._ownership.path)
+                try:
+                    self._process = self.spawn(
+                        self.interpreter,
+                        configuration,
+                        fence_fd,
+                        separation_environment(self.configuration.threads),
+                    )
+                finally:
+                    os.close(fence_fd)
+            else:
+                self._process = self.spawn(
+                    self.interpreter,
+                    configuration,
+                    self._ownership.descriptor,
+                    separation_environment(self.configuration.threads),
+                )
             process = self._process
             assert process.stdout is not None and process.stderr is not None
             self._threads = [
@@ -433,7 +501,16 @@ class ResidentSeparator:
             ):
                 raise ValueError("native request differs from the loaded policy")
             self._checkpoint(deadline, is_cancelled)
-            requested.mkdir(mode=0o700, exist_ok=False)
+            if sys.platform == "win32":
+                try:
+                    _ = examine(requested)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise FileExistsError(requested)
+                private_directory(requested)
+            else:
+                requested.mkdir(mode=0o700, exist_ok=False)
             directory = requested
             self._pending_output = directory
             remember_result_directory(directory)

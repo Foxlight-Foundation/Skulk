@@ -37,7 +37,7 @@ VERSION = "0.1.0"
 # Existing objects are immutable. Per-window ROCm cache reclamation needs
 # build5 names while retaining the same distribution and control protocol.
 BUILD_TAG = "5"
-MAX_OBJECT_BYTES = 768 * 1024**2
+MAX_OBJECT_BYTES = 2 * 1024**3
 ADAPTER_MODULES = frozenset(
     {
         "__init__.py",
@@ -347,7 +347,9 @@ def _interpreter_target(target: str) -> str:
 def _profile_target_matches(variant: NativePackageVariant, target: str) -> bool:
     if variant == "rocm":
         return target == "linux_x86_64"
-    return target in TARGETS and (variant == "cpu" or target.startswith("manylinux_"))
+    return target in TARGETS and (
+        variant == "cpu" or target.startswith("manylinux_") or target == "win_amd64"
+    )
 
 
 def _dependency_matches(filename: str, target: str) -> bool:

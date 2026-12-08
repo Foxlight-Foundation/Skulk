@@ -6,6 +6,7 @@ import os
 import queue
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -21,7 +22,11 @@ from skulk.shared.types.audio_separation import (
     NativeSeparationResult,
     stem_from_wav,
 )
-from skulk.utils.process_groups import observe_process_exit, terminate_process_group
+from skulk.utils.process_groups import (
+    attach_windows_process_job,
+    observe_process_exit,
+    terminate_process_group,
+)
 
 
 def separation_environment(threads: int) -> dict[str, str]:
@@ -34,6 +39,9 @@ def separation_environment(threads: int) -> dict[str, str]:
         "PATH",
         "HOME",
         "USER",
+        "USERPROFILE",
+        "COMSPEC",
+        "PROCESSOR_ARCHITECTURE",
         "TMPDIR",
         "TMP",
         "TEMP",
@@ -152,6 +160,7 @@ def run_native_separation(
             env=separation_environment(job.threads),
             start_new_session=True,
         )
+        attach_windows_process_job(process)
         assert process.stdout is not None and process.stderr is not None
         readers = [
             threading.Thread(
@@ -190,7 +199,12 @@ def run_native_separation(
                 continue
             progress(NativeSeparationProgress.model_validate_json(message))
         assert exit_status is not None
-        if exit_status.si_code != os.CLD_EXITED or exit_status.si_status != 0:
+        exited_cleanly = (
+            exit_status.si_status == 0
+            if sys.platform == "win32"
+            else exit_status.si_code == os.CLD_EXITED and exit_status.si_status == 0
+        )
+        if not exited_cleanly:
             raise ValueError("native separation failed: " + "".join(errors)[-4096:])
         # Drain every descendant before trusting result files. Keep the leader
         # unreaped until group cleanup so its PID cannot be reused underneath us.

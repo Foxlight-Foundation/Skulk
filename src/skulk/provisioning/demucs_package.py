@@ -33,12 +33,14 @@ PROFILE_TARGETS = {
     "macos-arm64": "macosx_14_0_arm64",
     "linux-amd64": "manylinux_2_28_x86_64",
     "linux-arm64": "manylinux_2_28_aarch64",
+    "windows-amd64": "win_amd64",
 }
 
 PROFILE_TRIPLES = {
     "macos-arm64": "aarch64-apple-darwin",
     "linux-amd64": "x86_64-unknown-linux-gnu",
     "linux-arm64": "aarch64-unknown-linux-gnu",
+    "windows-amd64": "x86_64-pc-windows-msvc",
 }
 
 TARGETS = tuple(PROFILE_TARGETS.values())
@@ -65,10 +67,10 @@ class NativePackageLimits:
 
 
 CPU_PACKAGE_LIMITS = NativePackageLimits(
-    "cpu", MAX_PACKAGE_BYTES, 512 * 1024**2, MAX_INSTALLED_BYTES, MAX_INSTALLED_BYTES
+    "cpu", MAX_PACKAGE_BYTES, 768 * 1024**2, MAX_INSTALLED_BYTES, MAX_INSTALLED_BYTES
 )
 CUDA_PACKAGE_LIMITS = NativePackageLimits(
-    "cuda", 4 * 1024**3, 768 * 1024**2, 8 * 1024**3, 1024**3
+    "cuda", 4 * 1024**3, 2 * 1024**3, 8 * 1024**3, 1024**3
 )
 ROCM_PACKAGE_LIMITS = NativePackageLimits(
     "rocm", 3 * 1024**3, 768 * 1024**2, 10 * 1024**3, 1024**3
@@ -101,14 +103,14 @@ class PythonArchivePin(BaseModel):
     """One exact interpreter object, independently checked before packaging."""
 
     model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
-    profile: Literal["macos-arm64", "linux-amd64", "linux-arm64"]
+    profile: Literal["macos-arm64", "linux-amd64", "linux-arm64", "windows-amd64"]
     platform_tag: str = Field(description="Engine package's OS and CPU ABI tag.")
     filename: str = Field(description="Immutable release object basename.")
     url: str = Field(description="Pinned upstream release object, intake only.")
     sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     size_bytes: int = Field(gt=0, le=MAX_PYTHON_ARCHIVE_BYTES)
     version: Literal["3.12.13"]
-    executable: Literal["python/bin/python3.12"]
+    executable: Literal["python/bin/python3.12", "python/python.exe"]
 
     @model_validator(mode="after")
     def consistent_identity(self) -> PythonArchivePin:
@@ -117,10 +119,16 @@ class PythonArchivePin(BaseModel):
             f"cpython-{PYTHON_VERSION}+20260807-{PROFILE_TRIPLES[self.profile]}"
             "-install_only_stripped.tar.gz"
         )
+        expected_executable = (
+            "python/python.exe"
+            if self.profile == "windows-amd64"
+            else "python/bin/python3.12"
+        )
         url = urlsplit(self.url)
         if (
             self.platform_tag != PROFILE_TARGETS[self.profile]
             or self.filename != filename
+            or self.executable != expected_executable
             or url.scheme != "https"
             or url.netloc != "github.com"
             or unquote(url.path)
@@ -134,19 +142,19 @@ class PythonArchivePin(BaseModel):
 
 
 class PythonArchiveCatalog(BaseModel):
-    """Closed three-platform pins, attributed to immutable upstream metadata."""
+    """Closed four-platform pins, attributed to immutable upstream metadata."""
 
     model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
     source_repository: Literal["https://github.com/astral-sh/uv"]
     source_revision: str = Field(pattern=r"^[a-f0-9]{40}$")
     source_path: Literal["crates/uv-python/download-metadata.json"]
-    archives: tuple[PythonArchivePin, ...] = Field(min_length=3, max_length=3)
+    archives: tuple[PythonArchivePin, ...] = Field(min_length=4, max_length=4)
 
     @model_validator(mode="after")
     def complete_targets(self) -> PythonArchiveCatalog:
         """Require one and only one reviewed interpreter per supported platform."""
         if {entry.profile for entry in self.archives} != PROFILE_TARGETS.keys():
-            raise ValueError("standalone Python catalog must cover all three targets")
+            raise ValueError("standalone Python catalog must cover all four targets")
         return self
 
     def for_target(self, target: str) -> PythonArchivePin:
@@ -426,6 +434,11 @@ def unpack_candidate(
         return manifest
 
 
+def _is_redirected(path: Path) -> bool:
+    """Detect symbolic links and Windows NTFS directory junctions/reparse points."""
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
 def verify_site_packages(
     site: Path,
     wheels: tuple[Path, ...],
@@ -493,7 +506,7 @@ def verify_site_packages(
     actual: set[str] = set()
     for path in site.rglob("*"):
         _checkpoint(checkpoint)
-        if path.is_symlink():
+        if _is_redirected(path):
             raise ValueError("installed native tree contains an unexpected symlink")
         if path.is_dir():
             continue
@@ -528,7 +541,7 @@ def verify_python_tree(
     every relative link, and refuses injected files throughout the base tree.
     """
     verify_python_archive(archive_path, pin, checkpoint=checkpoint)
-    if destination.is_symlink() or not destination.is_dir():
+    if _is_redirected(destination) or not destination.is_dir():
         raise ValueError("cached standalone Python root is missing or redirected")
     root = destination.resolve()
     expected: set[str] = set()
@@ -562,13 +575,13 @@ def verify_python_tree(
                         "cached standalone Python link differs from its archive"
                     )
             elif entry.isdir():
-                if path.is_symlink() or not path.is_dir():
+                if _is_redirected(path) or not path.is_dir():
                     raise ValueError(
                         "cached standalone Python directory is missing or redirected"
                     )
             elif entry.isfile():
                 if (
-                    path.is_symlink()
+                    _is_redirected(path)
                     or not path.is_file()
                     or path.stat().st_size != entry.size
                 ):
@@ -637,7 +650,7 @@ def verify_cached_payload(
         != expected_sha256
     ):
         raise ValueError("candidate package differs from its expected digest")
-    if destination.is_symlink() or not destination.is_dir():
+    if _is_redirected(destination) or not destination.is_dir():
         raise ValueError("cached package payload is missing or redirected")
     root = destination.resolve()
     expected: set[str] = set()
@@ -655,7 +668,7 @@ def verify_cached_payload(
             )
             path = destination.joinpath(*relative.parts)
             if (
-                path.is_symlink()
+                _is_redirected(path)
                 or not path.is_file()
                 or not path.resolve().is_relative_to(root)
             ):
@@ -690,6 +703,10 @@ def verify_cached_payload(
                         "cached package payload contains an injected member"
                     )
                 if entry.is_dir(follow_symlinks=False):
+                    if _is_redirected(path):
+                        raise ValueError(
+                            "cached package payload contains a redirected member"
+                        )
                     pending.append(path)
                 elif entry.is_symlink():
                     raise ValueError(
@@ -713,7 +730,7 @@ def verify_cached_runtime(
     authorities. Local completion receipts are not trusted. This proves library
     custody only; selected-device probing and model readiness remain separate.
     """
-    if root.is_symlink() or not root.is_dir():
+    if _is_redirected(root) or not root.is_dir():
         raise ValueError("cached native runtime generation is missing or redirected")
     payload = root / "payload"
     manifest = verify_cached_payload(
@@ -729,7 +746,11 @@ def verify_cached_runtime(
     )
     runtime = root / "runtime"
     configuration_path = runtime / "pyvenv.cfg"
-    if runtime.is_symlink() or not runtime.is_dir() or configuration_path.is_symlink():
+    if (
+        _is_redirected(runtime)
+        or not runtime.is_dir()
+        or _is_redirected(configuration_path)
+    ):
         raise ValueError("cached native virtual environment is missing or redirected")
     with configuration_path.open("rb") as stream:
         raw = stream.read(16385)
@@ -772,8 +793,9 @@ def verify_cached_runtime(
         raise ValueError(
             "cached native virtual environment selected a foreign interpreter"
         )
-    binary_root = runtime / "bin"
-    if binary_root.is_symlink() or not binary_root.is_dir():
+    is_windows = manifest.platform_tag == "win_amd64"
+    binary_root = runtime / ("Scripts" if is_windows else "bin")
+    if _is_redirected(binary_root) or not binary_root.is_dir():
         raise ValueError("cached native executable directory is missing or redirected")
     for count, entry in enumerate(binary_root.iterdir(), start=1):
         _checkpoint(checkpoint)
@@ -787,9 +809,35 @@ def verify_cached_runtime(
             raise ValueError(
                 "cached native executable has an untrusted startup override"
             )
-    native = binary_root / "python"
-    site = runtime / "lib/python3.12/site-packages"
-    if (
+    native = binary_root / ("python.exe" if is_windows else "python")
+    site = runtime / (
+        "Lib/site-packages" if is_windows else "lib/python3.12/site-packages"
+    )
+    if is_windows:
+        launcher_template = (
+            root / "interpreter/python/Lib/venv/scripts/nt/python.exe"
+        )
+        if (
+            _is_redirected(native)
+            or not native.is_file()
+            or _is_redirected(launcher_template)
+            or not launcher_template.is_file()
+            or native.stat().st_size != launcher_template.stat().st_size
+            or file_digest(
+                native,
+                limit=launcher_template.stat().st_size,
+                checkpoint=checkpoint,
+            )
+            != file_digest(
+                launcher_template,
+                limit=launcher_template.stat().st_size,
+                checkpoint=checkpoint,
+            )
+        ):
+            raise ValueError(
+                "cached native executable does not select its verified interpreter"
+            )
+    elif (
         not native.is_file()
         or native.resolve() != base.resolve()
         or not os.access(native, os.X_OK)
@@ -798,7 +846,7 @@ def verify_cached_runtime(
             "cached native executable does not select its verified interpreter"
         )
     if (
-        site.is_symlink()
+        _is_redirected(site)
         or not site.is_dir()
         or not site.resolve().is_relative_to(runtime.resolve())
     ):
@@ -869,10 +917,23 @@ def install_fresh_runtime(
         manifest.python_archive,
         checkpoint=checkpoint,
     )
+    is_windows = manifest.platform_tag == "win_amd64"
     environment = {
         name: value
         for name, value in os.environ.items()
-        if name in {"PATH", "HOME", "SYSTEMROOT", "TMPDIR", "TMP", "TEMP", "LANG"}
+        if name
+        in {
+            "PATH",
+            "HOME",
+            "USERPROFILE",
+            "SYSTEMROOT",
+            "COMSPEC",
+            "PROCESSOR_ARCHITECTURE",
+            "TMPDIR",
+            "TMP",
+            "TEMP",
+            "LANG",
+        }
     } | {
         "PIP_CONFIG_FILE": os.devnull,
         "PIP_NO_INDEX": "1",
@@ -883,13 +944,27 @@ def install_fresh_runtime(
         "PYTHONDONTWRITEBYTECODE": "1",
     }
     runtime = output / "runtime"
+    venv_options = ["--copies"] if is_windows else []
     _ = run(
-        [str(interpreter), "-I", "-B", "-m", "venv", "--without-pip", str(runtime)],
+        [
+            str(interpreter),
+            "-I",
+            "-B",
+            "-m",
+            "venv",
+            *venv_options,
+            "--without-pip",
+            str(runtime),
+        ],
         environment=environment,
         timeout_seconds=120,
         capture=False,
     )
-    native = runtime / "bin" / "python"
+    native = (
+        runtime / "Scripts" / "python.exe"
+        if is_windows
+        else runtime / "bin" / "python"
+    )
     facts_code = (
         "import json,platform,sys,sysconfig; "
         "print(json.dumps(dict(version=platform.python_version(),platform=sys.platform,"
@@ -913,17 +988,18 @@ def install_fresh_runtime(
     offline = payload / _package_module(manifest)
     lock = (offline / "requirements.lock").read_bytes()
     locked_dependencies(lock)
-    pip_wheels = tuple(
-        (
-            output
-            / "interpreter"
-            / "python"
-            / "lib"
-            / "python3.12"
-            / "ensurepip"
-            / "_bundled"
-        ).glob("*.whl")
+    bundled_dir = (
+        output / "interpreter" / "python" / "Lib" / "ensurepip" / "_bundled"
+        if is_windows
+        else output
+        / "interpreter"
+        / "python"
+        / "lib"
+        / "python3.12"
+        / "ensurepip"
+        / "_bundled"
     )
+    pip_wheels = tuple(bundled_dir.glob("*.whl"))
     if len(pip_wheels) != 1:
         raise ValueError("bundled interpreter has an unexpected bootstrap inventory")
     # ensurepip's installation compiles bytecode independently of -B and strips

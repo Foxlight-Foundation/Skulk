@@ -32,6 +32,16 @@
       "size_bytes": 29226537,
       "version": "3.12.13",
       "executable": "python/bin/python3.12"
+    },
+    {
+      "profile": "windows-amd64",
+      "platform_tag": "win_amd64",
+      "filename": "cpython-3.12.13+20260807-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
+      "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20260807/cpython-3.12.13%2B20260807-x86_64-pc-windows-msvc-install_only_stripped.tar.gz",
+      "sha256": "18bcc65b17921806b72cdc88bcf000bf67a2c99a8fc381fe1629f2b9ba56858d",
+      "size_bytes": 21962247,
+      "version": "3.12.13",
+      "executable": "python/python.exe"
     }
   ]
 }

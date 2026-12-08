@@ -142,7 +142,10 @@ def owner_death(arguments: Arguments, root: Path) -> None:
             stdin=subprocess.PIPE,
             stdout=log,
             stderr=log,
-            start_new_session=True,
+            start_new_session=sys.platform != "win32",
+            creationflags=(
+                subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
+            ),
         )
         try:
             receipt = root / "owner-probe" / "native.pid"
@@ -152,9 +155,14 @@ def owner_death(arguments: Arguments, root: Path) -> None:
                     raise AssertionError("resident owner probe failed to load")
                 time.sleep(0.1)
             native = psutil.Process(int(receipt.read_text()))
-            if native.ppid() != owner.pid or os.getpgid(native.pid) != native.pid:
+            if native.ppid() != owner.pid or (
+                sys.platform != "win32" and os.getpgid(native.pid) != native.pid
+            ):
                 raise AssertionError("owner probe returned a foreign native process")
-            native.send_signal(signal.SIGSTOP)
+            if sys.platform == "win32":
+                native.suspend()
+            else:
+                native.send_signal(signal.SIGSTOP)
             owner.terminate()
             owner.wait(timeout=10)
             try:
@@ -164,7 +172,10 @@ def owner_death(arguments: Arguments, root: Path) -> None:
             else:
                 acquired.close()
                 raise AssertionError("native lifetime lost its inherited owner fence")
-            native.send_signal(signal.SIGCONT)
+            if sys.platform == "win32":
+                native.resume()
+            else:
+                native.send_signal(signal.SIGCONT)
             deadline = time.monotonic() + 10
             while native.is_running() and native.status() != psutil.STATUS_ZOMBIE:
                 if time.monotonic() >= deadline:

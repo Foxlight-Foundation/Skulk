@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, final
@@ -22,7 +23,15 @@ from skulk.shared.types.native_music import (
     NativeMusicContract,
     NativeMusicDirectoryIdentity,
 )
-from skulk.utils.runtime_files import remove_private, write_private
+from skulk.utils.runtime_files import (
+    examine,
+    is_private_directory,
+    open_unfollowed,
+    private_directory,
+    remove_private,
+    sync_directory,
+    write_private,
+)
 
 _REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}")
 _RESULT_FILES = {
@@ -69,6 +78,17 @@ def _receipt(directory: Path) -> Path:
     return directory.with_name("." + directory.name + ".owner.json")
 
 
+def _windows_private_directory(path: Path) -> NativeMusicDirectoryIdentity:
+    if not is_private_directory(path):
+        raise ValueError("native music result directory must be owner-only")
+    custody = examine(path)
+    if custody.kind != "directory":
+        raise ValueError("native music result directory must be owner-only")
+    return NativeMusicDirectoryIdentity(
+        device=custody.info.st_dev, inode=custody.info.st_ino
+    )
+
+
 def _private_directory(info: os.stat_result) -> NativeMusicDirectoryIdentity:
     if (
         not stat.S_ISDIR(info.st_mode)
@@ -81,6 +101,29 @@ def _private_directory(info: os.stat_result) -> NativeMusicDirectoryIdentity:
 
 def _read_receipt(directory: Path) -> _ResultOwnership | None:
     path = _receipt(directory)
+    if sys.platform == "win32":
+        try:
+            descriptor = open_unfollowed(path)
+        except FileNotFoundError:
+            return None
+        try:
+            custody = examine(descriptor)
+            if (
+                custody.kind != "file"
+                or not custody.owned
+                or not custody.exclusive
+                or custody.info.st_nlink != 1
+                or custody.info.st_size > 2048
+            ):
+                raise ValueError(
+                    "native music ownership receipt is not private metadata"
+                )
+            record = _ResultOwnership.model_validate_json(os.read(descriptor, 2049))
+            if record.directory != directory.name:
+                raise ValueError("native music receipt belongs to another request")
+            return record
+        finally:
+            os.close(descriptor)
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
@@ -140,6 +183,38 @@ def prepare_result_directory(
     If any filesystem operation fails, no native request may be sent.
     """
     receipt = _receipt(directory)
+    if sys.platform == "win32":
+        if _windows_private_directory(directory.parent) != parent_identity:
+            raise ValueError("native music requests parent changed its identity")
+        try:
+            _ = examine(receipt)
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError("native music result has an unresolved ownership receipt")
+        identity: NativeMusicDirectoryIdentity | None = None
+        created = False
+        try:
+            try:
+                _ = examine(directory)
+            except FileNotFoundError:
+                pass
+            else:
+                raise FileExistsError(directory)
+            private_directory(directory)
+            created = True
+            identity = _windows_private_directory(directory)
+            sync_directory(directory.parent)
+            record = _ResultOwnership(directory=directory.name, identity=identity)
+            write_private(receipt, record.model_dump_json().encode())
+            return identity
+        except BaseException as error:
+            if isinstance(error, FileExistsError) and not created:
+                raise
+            pending = PendingMusicResult(directory, parent_identity, identity)
+            if reclaim_unsubmitted_result(pending):
+                raise
+            raise MusicResultPreparationError(pending) from error
     parent = os.open(directory.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         if _private_directory(os.fstat(parent)) != parent_identity:
@@ -189,6 +264,12 @@ def verify_prepared_result_directory(
     record = _read_receipt(directory)
     if record is None or record.identity != identity:
         raise ValueError("native music result lacks its pre-write ownership receipt")
+    if sys.platform == "win32":
+        if _windows_private_directory(directory.parent) != parent_identity:
+            raise ValueError("native music requests parent changed its identity")
+        if _windows_private_directory(directory) != identity or os.listdir(directory):
+            raise ValueError("native music result is not its empty prepared inode")
+        return
     parent = os.open(directory.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         if _private_directory(os.fstat(parent)) != parent_identity:
@@ -223,6 +304,66 @@ def _reclaim_result_directory(
         and record.identity != expected_identity
     ):
         return False
+    if sys.platform == "win32":
+        try:
+            parent_id = _windows_private_directory(directory.parent)
+        except FileNotFoundError:
+            return record is None and expected_parent is None
+        if expected_parent is not None and parent_id != expected_parent:
+            return False
+        try:
+            identity = _windows_private_directory(directory)
+        except FileNotFoundError:
+            if record is not None:
+                remove_private(_receipt(directory))
+            return True
+        if expected_identity is not None and identity != expected_identity:
+            return False
+        if record is not None and record.identity != identity:
+            return False
+        owned_win: list[tuple[str, os.stat_result]] = []
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if unsubmitted:
+                    return False
+                custody = examine(directory / entry.name)
+                if (
+                    record is None
+                    or entry.name not in _RESULT_FILES
+                    or custody.kind != "file"
+                    or not custody.owned
+                    or not custody.exclusive
+                    or custody.info.st_nlink != 1
+                    or custody.info.st_size > _RESULT_FILES[entry.name]
+                ):
+                    return False
+                owned_win.append((entry.name, custody.info))
+        for name, observed in owned_win:
+            current = examine(directory / name)
+            if (
+                current.kind != "file"
+                or (
+                    current.info.st_dev,
+                    current.info.st_ino,
+                    current.info.st_size,
+                    current.info.st_mtime_ns,
+                )
+                != (
+                    observed.st_dev,
+                    observed.st_ino,
+                    observed.st_size,
+                    observed.st_mtime_ns,
+                )
+            ):
+                return False
+            (directory / name).unlink()
+        if _windows_private_directory(directory) != identity:
+            return False
+        directory.rmdir()
+        sync_directory(directory.parent)
+        if record is not None:
+            remove_private(_receipt(directory))
+        return True
     try:
         parent = os.open(directory.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except FileNotFoundError:

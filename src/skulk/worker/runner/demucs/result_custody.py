@@ -8,6 +8,7 @@ proves reader exit; path spelling or parent-process death alone is insufficient.
 import os
 import re
 import stat
+import sys
 from pathlib import Path
 from typing import Literal, final
 
@@ -18,7 +19,14 @@ from skulk.shared.types.audio_separation import (
     SEPARATION_STEMS,
 )
 from skulk.utils.pydantic_ext import FrozenModel
-from skulk.utils.runtime_files import read_private, remove_private, write_private
+from skulk.utils.runtime_files import (
+    examine,
+    is_private_directory,
+    read_private,
+    remove_private,
+    sync_directory,
+    write_private,
+)
 
 
 @final
@@ -41,6 +49,10 @@ def _receipt(directory: Path) -> Path:
 
 
 def _private_directory(directory: Path) -> os.stat_result:
+    if sys.platform == "win32":
+        if not is_private_directory(directory):
+            raise ValueError("native result directory must be private")
+        return examine(directory).info
     info = directory.lstat()
     if (
         not stat.S_ISDIR(info.st_mode)
@@ -120,6 +132,20 @@ def reclaim_result_directory(directory: Path) -> bool:
     owned: list[Path] = []
     with os.scandir(directory) as children:
         for entry in children:
+            if sys.platform == "win32":
+                custody = examine(directory / entry.name)
+                if (
+                    record is None
+                    or entry.name not in bounds
+                    or custody.kind != "file"
+                    or not custody.owned
+                    or not custody.exclusive
+                    or custody.info.st_nlink != 1
+                    or custody.info.st_size > bounds[entry.name]
+                ):
+                    return False
+                owned.append(directory / entry.name)
+                continue
             observed = entry.stat(follow_symlinks=False)
             if (
                 record is None
@@ -135,10 +161,6 @@ def reclaim_result_directory(directory: Path) -> bool:
     for path in owned:
         path.unlink()
     directory.rmdir()
-    parent = os.open(directory.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(parent)
-    finally:
-        os.close(parent)
+    sync_directory(directory.parent)
     discard_result_receipt(directory)
     return True

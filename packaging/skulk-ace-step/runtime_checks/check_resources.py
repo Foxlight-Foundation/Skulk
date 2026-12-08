@@ -203,11 +203,11 @@ class NativeResourceTests(unittest.TestCase):
         """The default guard effect retires a real isolated group without Core help."""
         configuration = self.root / "configuration.json"
         configuration.write_text(self.configuration.model_dump_json())
-        child_code = """import json,os,signal,subprocess,sys,time
+        child_code = """import json,os,psutil,signal,subprocess,sys,time
 from pathlib import Path
 sys.path.insert(0,sys.argv[1])
 from skulk_ace_step.lifetime import start_parent_guardian
-start_parent_guardian(os.getppid())
+start_parent_guardian(psutil.Process().ppid())
 from skulk_ace_step.contracts import NativeMusicServeConfig,NativeMusicMemoryObservation,NativeMusicMemoryCapacity
 from skulk_ace_step.resources import NativeMusicMemoryObserver
 config=NativeMusicServeConfig.model_validate_json(Path(sys.argv[2]).read_bytes())
@@ -227,13 +227,17 @@ while True:time.sleep(.01)
         package = str(Path(skulk_ace_step.__file__).resolve().parent.parent)
         child = subprocess.Popen(
             [sys.executable, "-I", "-B", "-c", child_code, package, str(configuration)],
-            start_new_session=True,
+            start_new_session=sys.platform != "win32",
+            creationflags=(
+                subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
+            ),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
+        expected_code = 9 if sys.platform == "win32" else -signal.SIGKILL
         try:
             _, diagnostic = child.communicate(timeout=15)
-            self.assertEqual(child.returncode, -signal.SIGKILL, diagnostic.decode())
+            self.assertEqual(child.returncode, expected_code, diagnostic.decode())
             descendant = int((self.root / "child.pid").read_text())
             deadline = time.monotonic() + 3
             while True:
@@ -247,5 +251,8 @@ while True:time.sleep(.01)
                 time.sleep(0.025)
         finally:
             if child.poll() is None:
-                os.killpg(child.pid, signal.SIGKILL)
+                if sys.platform == "win32":
+                    child.kill()
+                else:
+                    os.killpg(child.pid, signal.SIGKILL)
                 child.communicate()

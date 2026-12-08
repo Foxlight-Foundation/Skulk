@@ -12,6 +12,7 @@ from typing import Literal, Self, final
 from pydantic import ConfigDict, Field, model_validator
 
 from .contracts import NativeMusicComponent, NativeMusicContract, NativeMusicWeights
+from .custody import open_regular_unfollowed
 
 
 class _BaseConfiguration(NativeMusicContract):
@@ -84,7 +85,7 @@ def _copy_verified(
 ) -> None:
     """Copy verified bytes once into a fresh private inode, without a hash/copy race."""
     checkpoint()
-    descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    descriptor = open_regular_unfollowed(source)
     with os.fdopen(descriptor, "rb") as incoming:
         facts = os.fstat(incoming.fileno())
         if not stat.S_ISREG(facts.st_mode) or facts.st_size != size:
