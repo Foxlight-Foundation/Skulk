@@ -1003,7 +1003,13 @@ A model card's `placement.compatible_backends` selects which engine serves it
   beside a 7.7 GB model on a 24 GB Mac.
 - **`mlx_audio`**: single-node speech backend vocabulary for upstream
   `mlx-audio` TTS/STT models. Skulk probes and advertises `mlx_audio` /
-  `mlx_audio-metal` when `mlx_audio` imports on macOS. Mounted TTS models serve
+  `mlx_audio-metal` when `mlx_audio` imports on macOS. The speech runner is
+  two halves: `worker/runner/speech/shell.py` (`SpeechRunnerShell`) owns the
+  task loop, cancellation, tracing, error chunks, realtime frame sequencing
+  and the audio/transcript chunk shapes for every speech engine, and
+  `speech/runner.py` is the `mlx_audio` subclass that loads the model and
+  calls it. A second speech engine subclasses the shell; it never copies the
+  lifecycle. Mounted TTS models serve
   `/v1/audio/speech` through the speech runner; stable MP3/raw-PCM `stream=true` requires
   card-level streaming support. Mounted STT models serve batch transcription;
   cards with proven streaming support additionally expose typed SSE or
