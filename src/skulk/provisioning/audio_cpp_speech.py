@@ -357,8 +357,8 @@ def speech_server_environment(
     directories += [str(library) for library in user_cuda_runtime_library_dirs()]
     if directories:
         existing = env.get("LD_LIBRARY_PATH", "")
-        env["LD_LIBRARY_PATH"] = ":".join(
-            [*filter(None, existing.split(":")), *dict.fromkeys(directories)]
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(
+            [*filter(None, existing.split(os.pathsep)), *dict.fromkeys(directories)]
         )
     return env
 

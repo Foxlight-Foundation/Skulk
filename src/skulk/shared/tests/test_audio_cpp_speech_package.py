@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import sys
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -139,7 +140,9 @@ def test_assembles_a_complete_project_for_each_variant(
     assert "@" not in project
     initializer = (package / "__init__.py").read_text(encoding="utf-8")
     assert f'SOURCE_REVISION = "{_REVISION}"' in initializer
-    assert (package / "bin" / "audiocpp_server").stat().st_mode & 0o111
+    assert os.name == "nt" or (
+        (package / "bin" / "audiocpp_server").stat().st_mode & 0o111
+    )
     produced = {
         path.relative_to(out / "src").as_posix()
         for path in package.rglob("*")

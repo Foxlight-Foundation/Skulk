@@ -315,7 +315,7 @@ def test_server_environment_adds_nvidia_package_libraries_after_the_operators(
 
     env = audio_cpp_speech.speech_server_environment({"LD_LIBRARY_PATH": "/opt/mine"})
 
-    assert env["LD_LIBRARY_PATH"].split(":") == [
+    assert env["LD_LIBRARY_PATH"].split(os.pathsep) == [
         "/opt/mine",
         str(tmp_path / "site" / "nvidia" / "cublas" / "lib"),
         str(tmp_path / "site" / "nvidia" / "cuda_runtime" / "lib"),

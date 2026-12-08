@@ -359,7 +359,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          uv run --no-project --python 3.13 python -c "import json, os; pin = json.load(open('packaging/skulk-audio-cpp-speech/pin.json', encoding='utf-8')); open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8').write(f'AUDIO_CPP_REF={pin[\"source_revision\"]}\nAUDIO_CPP_MODELS={\",\".join(pin[\"families\"])}\n')"
+          $pin = Get-Content -Raw -Encoding utf8 'packaging/skulk-audio-cpp-speech/pin.json' | ConvertFrom-Json
+          Add-Content -Encoding utf8 -Path $env:GITHUB_ENV -Value "AUDIO_CPP_REF=$($pin.source_revision)"
+          Add-Content -Encoding utf8 -Path $env:GITHUB_ENV -Value "AUDIO_CPP_MODELS=$($pin.families -join ',')"
       - name: Fetch pinned audio.cpp source
         shell: pwsh
         run: |
