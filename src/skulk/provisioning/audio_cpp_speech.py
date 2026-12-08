@@ -30,9 +30,13 @@ from pathlib import Path
 from typing import Final, Literal, cast, final
 
 import httpx
+from packaging.tags import platform_tags
 from pydantic import BaseModel, ConfigDict, Field
 
-from skulk.provisioning.llama_server import AUTOPROVISION_OPT_OUT_ENV
+from skulk.provisioning.llama_server import (
+    AUTOPROVISION_OPT_OUT_ENV,
+    user_cuda_runtime_library_dirs,
+)
 from skulk.shared.backends import (
     AUDIO_CPP_SPEECH_BIN_ENV,
     AUDIO_CPP_SPEECH_BUILD_LABEL,
@@ -126,14 +130,62 @@ class AudioCppSpeechWheel(BaseModel):
         """Return the wheel's package directory, with a trailing slash."""
         return f"skulk_audio_cpp_speech_{self.variant}/"
 
+    @property
+    def platform_tag(self) -> str:
+        """Return the wheel's platform tag, such as ``manylinux_2_35_x86_64``."""
+        return self.filename.rsplit("-", 1)[1].removesuffix(".whl")
+
 
 # Published wheels by (variant, system, machine). A wheel is listed here only
 # after its exact bytes loaded and ran the speech models on the hardware it is
 # built for. A platform with no entry installs nothing on demand; an operator
 # can still name an executable with the environment variables above.
+#
+# The x86_64 CUDA wheel is built and deliberately absent: its bytes have not
+# run on an NVIDIA machine of that architecture. Such a node still serves
+# speech on the CPU lane, or on a server its operator names.
 AUDIO_CPP_SPEECH_WHEELS: Final[
     dict[tuple[AudioCppSpeechVariant, str, str], AudioCppSpeechWheel]
-] = {}
+] = {
+    ("cpu", "linux", "x86_64"): AudioCppSpeechWheel(
+        filename=(
+            "skulk_audio_cpp_speech_cpu-0.9.7.post1-py3-none-manylinux_2_35_x86_64.whl"
+        ),
+        sha256="9aa1b1ecda22a1081e971fce840551b2f05e48ce5dde174b8746676a9e6316e5",
+        binary_sha256=(
+            "a90f131156f2223060fc2913b7d2e8c285d854640ebb1caedef93620bc6e3fa8"
+        ),
+    ),
+    ("cpu", "linux", "aarch64"): AudioCppSpeechWheel(
+        filename=(
+            "skulk_audio_cpp_speech_cpu-0.9.7.post1-py3-none-manylinux_2_35_aarch64.whl"
+        ),
+        sha256="7346477e3134c48ef24ccf18f0f12f3b1b3b81a8d2e864273649ce50bf21a674",
+        binary_sha256=(
+            "928096c6d57fbfd21d9738a87b5c675cdd793d3597fffef31c44cdf691dae5f1"
+        ),
+    ),
+    ("vulkan", "linux", "x86_64"): AudioCppSpeechWheel(
+        filename=(
+            "skulk_audio_cpp_speech_vulkan-0.9.7.post1-py3-none-manylinux_2_35_x86_64.whl"
+        ),
+        sha256="ac7b05d3d1088b913d923ca10ee470686ab262a0f50b91d8fe19b34153d1a399",
+        binary_sha256=(
+            "36efb8ddf8f676c611808753437f5dfc721544cc833257606dc1ddf1ac396e72"
+        ),
+    ),
+    # Compiled for compute capability 12.1 only (Grace Blackwell, GB10).
+    ("cuda", "linux", "aarch64"): AudioCppSpeechWheel(
+        filename=(
+            "skulk_audio_cpp_speech_cuda-0.9.7.post1-py3-none-manylinux_2_35_aarch64.whl"
+        ),
+        sha256="27f93c5499925dd260210df756687aab29fc1f42c08921f02818454ecc876808",
+        binary_sha256=(
+            "41deea3dfe4e10fe485144b6528594af0023e84d2d577f4259ea94ea568cb590"
+        ),
+        cuda_targets=frozenset({"nvidia:sm-12.1"}),
+    ),
+}
 
 
 def _host_target(system: str | None, machine: str | None) -> tuple[str, str]:
@@ -151,9 +203,18 @@ def audio_cpp_speech_wheel_for_host(
     system: str | None = None,
     machine: str | None = None,
 ) -> AudioCppSpeechWheel | None:
-    """Return the published wheel for one compute lane on this host, if any."""
+    """Return the published wheel for one compute lane on this host, if any.
+
+    A wheel is returned only when this host's loader can run it. Skulk
+    unpacks the wheel itself, so an installer's platform check never runs;
+    the same standard platform tags are consulted here, and a host with an
+    older glibc, or with musl, is offered nothing.
+    """
     target_system, target_machine = _host_target(system, machine)
-    return AUDIO_CPP_SPEECH_WHEELS.get((variant, target_system, target_machine))
+    wheel = AUDIO_CPP_SPEECH_WHEELS.get((variant, target_system, target_machine))
+    if wheel is None or wheel.platform_tag not in frozenset(platform_tags()):
+        return None
+    return wheel
 
 
 def installable_audio_cpp_speech_builds(
@@ -230,11 +291,12 @@ def speech_server_environment(
     The CUDA build links the CUDA runtime, cuBLAS and NCCL, which are toolkit
     libraries, not part of the NVIDIA driver. A host that has the toolkit
     finds them on its own loader path. A driver-only host usually still has
-    them inside Skulk's Python environment, where NVIDIA's own packages
-    (installed with Skulk's CUDA llama.cpp engine) put them under
-    ``nvidia/<package>/lib``. Those directories are appended to
-    ``LD_LIBRARY_PATH``, after anything the operator set, so a library the
-    operator chose still wins.
+    them from Skulk's CUDA llama.cpp engine, whose NVIDIA packages put them
+    under ``nvidia/<package>/lib``: inside Skulk's Python environment, or,
+    when that environment is read-only, in the copy of that engine installed
+    for the user. Those directories are appended to ``LD_LIBRARY_PATH``,
+    after anything the operator set, so a library the operator chose still
+    wins.
     """
     env = dict(os.environ if environ is None else environ)
     if sys.platform != "linux":
@@ -249,6 +311,7 @@ def speech_server_environment(
             for library in sorted(packages.glob("*/lib"))
             if library.is_dir()
         ]
+    directories += [str(library) for library in user_cuda_runtime_library_dirs()]
     if directories:
         existing = env.get("LD_LIBRARY_PATH", "")
         env["LD_LIBRARY_PATH"] = os.pathsep.join(

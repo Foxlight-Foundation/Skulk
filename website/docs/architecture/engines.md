@@ -753,10 +753,23 @@ earlier bytes. `provisioning/audio_cpp_speech.py` lists a wheel, with its
 executable's digest, only after those bytes have run the models on the
 hardware they are built for. A node with a listed wheel for a lane it can
 drive offers that lane on demand, and the worker installs it with the model
-(`InstallEngine`), the way the video and vLLM engines install. Until a wheel
-is listed, a node serves speech this way only when an operator names a
-server with `SKULK_AUDIO_CPP_SPEECH_BIN`, or `SKULK_AUDIO_CPP_SPEECH_VULKAN_BIN`
-or `SKULK_AUDIO_CPP_SPEECH_CUDA_BIN` for one lane.
+(`InstallEngine`), the way the video and vLLM engines install. Listed today:
+the CPU wheels for x86_64 and aarch64, the Vulkan wheel for x86_64, and the
+CUDA wheel for aarch64 (GB10). The x86_64 CUDA wheel is built and not listed,
+because its bytes have not run on such a machine; an x86_64 NVIDIA node
+serves speech on the CPU lane until it is. On any platform an operator can
+name a server with `SKULK_AUDIO_CPP_SPEECH_BIN`, or
+`SKULK_AUDIO_CPP_SPEECH_VULKAN_BIN` or `SKULK_AUDIO_CPP_SPEECH_CUDA_BIN` for
+one lane.
+
+A wheel is offered only to a host that can run it: its platform tag
+(`manylinux_2_35`, so glibc 2.35 or newer, and never musl) must be among the
+tags the host's Python reports, the same check an installer makes. Skulk
+unpacks the wheel itself, so it makes that check before offering the lane.
+The CUDA server needs NVIDIA's CUDA runtime, cuBLAS and NCCL libraries. A
+host without the CUDA toolkit gets them from Skulk's CUDA llama.cpp engine:
+from Skulk's Python environment, or, on a read-only install, from the copy of
+that engine installed for the user.
 
 A server is advertised when it reports the pinned revision, enumerates the
 lane's device, and has the five pinned model specs beside it. Its build

@@ -332,6 +332,23 @@ def _user_cuda_engine_dir() -> Path:
     return SKULK_ENGINES_DIR / "wheels" / _CUDA_DISTRIBUTION / LLAMA_SERVER_PIN
 
 
+def user_cuda_runtime_library_dirs() -> tuple[Path, ...]:
+    """NVIDIA's runtime library folders in this user's CUDA engine install.
+
+    Empty when the CUDA engine is not installed for the user. Other engines
+    that link the same CUDA runtime, cuBLAS and NCCL (the speech server) put
+    these on their loader path: on a read-only Skulk install they are the
+    only copy of those libraries Skulk has.
+    """
+    return tuple(
+        sorted(
+            library
+            for library in _user_cuda_engine_dir().glob("nvidia/*/lib")
+            if library.is_dir()
+        )
+    )
+
+
 def _installed_version_in(directory: Path, distribution: str) -> str | None:
     """The version of ``distribution`` installed under ``directory``, if any.
 

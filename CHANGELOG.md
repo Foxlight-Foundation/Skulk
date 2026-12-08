@@ -12,8 +12,11 @@ This project records release notes here and mirrors public-facing notes in
   transcription ran only on Macs. The node starts a local audio.cpp server for
   the model; the speech, transcription and realtime APIs are unchanged. The
   engine is a separate package from the audio.cpp music engine and leaves it
-  untouched. No engine package is published yet, so for now a node serves
-  speech this way only when an operator points
+  untouched. A node downloads the engine (8 to 30 MB) with the first speech
+  model placed on it: for the CPU on x86_64 and ARM64, for AMD and Intel GPUs
+  through Vulkan on x86_64, and for NVIDIA GB10 through CUDA on ARM64. An
+  x86_64 NVIDIA node serves speech on its CPU for now; its CUDA package is
+  built and not yet offered. An operator can also point
   `SKULK_AUDIO_CPP_SPEECH_BIN` (or the `_VULKAN_BIN` / `_CUDA_BIN` form) at a
   server built from audio.cpp v0.9.7. Translation is not available on this
   engine.

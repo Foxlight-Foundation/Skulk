@@ -1080,9 +1080,16 @@ A model card's `placement.compatible_backends` selects which engine serves it
   lane's build identity is `audio.cpp-speech@sha256:<executable digest>`;
   placement stamps it on the shard and the runner refuses another build.
   `AUDIO_CPP_SPEECH_WHEELS` lists published wheels by variant and platform
-  with each wheel's executable digest; it is EMPTY until a wheel has run the
-  models on its hardware, so until then only an operator override advertises
-  the engine. With a wheel listed, an eligible node (Linux, auto-provisioning
+  with each wheel's executable digest; a wheel is listed only after its exact
+  bytes ran the models on its hardware. Listed: Linux CPU (x86_64, aarch64),
+  Vulkan (x86_64) and CUDA aarch64 (GB10, `nvidia:sm-12.1`); the x86_64 CUDA
+  wheel is built and unlisted until it has run on such a machine, so an
+  x86_64 NVIDIA node serves speech on the CPU lane or an operator's server.
+  A wheel is offered only to a host whose platform tags include the wheel's
+  (glibc 2.35 or newer; never musl), the check pip would make. The CUDA
+  server finds NVIDIA's runtime libraries in Skulk's Python environment or,
+  on a read-only install, in the user's copy of the CUDA llama.cpp engine
+  (`user_cuda_runtime_library_dirs`). With a wheel listed, an eligible node (Linux, auto-provisioning
   on, full participation; Vulkan needs an AMD or Intel GPU; CUDA needs exactly
   one NVIDIA GPU of a generation the wheel was compiled for) offers the lane
   in `on_demand_backends`, and the worker's `InstallEngine` task installs it
