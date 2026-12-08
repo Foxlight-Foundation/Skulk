@@ -258,6 +258,9 @@ def test_eligibility_follows_published_wheels_hardware_and_policy(
         },
     )
     monkeypatch.setattr(audio_cpp_speech.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(
+        audio_cpp_speech, "platform_tags", lambda: iter(("manylinux_2_35_x86_64",))
+    )
     facts = _facts(tmp_path, {})
 
     def offers(classes: set[str], env: dict[str, str]) -> set[str]:

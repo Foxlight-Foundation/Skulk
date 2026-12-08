@@ -10,7 +10,7 @@ from typing import cast
 
 import pytest
 
-from skulk.provisioning import audio_cpp_speech
+from skulk.provisioning import audio_cpp_speech, llama_server
 from skulk.provisioning.audio_cpp_speech import AudioCppSpeechWheel
 
 _PIN = (
@@ -55,6 +55,29 @@ def test_listed_wheels_name_their_own_variant_platform_and_package_version() -> 
     # One build per file: no two entries share a wheel or a server.
     assert len({wheel.sha256 for wheel in wheels.values()}) == len(wheels)
     assert len({wheel.binary_sha256 for wheel in wheels.values()}) == len(wheels)
+
+
+@pytest.mark.parametrize(
+    ("host_tags", "offered"),
+    [
+        (("manylinux_2_39_x86_64", "manylinux_2_35_x86_64", "linux_x86_64"), True),
+        # Ubuntu 20.04: glibc 2.31 cannot load a manylinux_2_35 executable.
+        (("manylinux_2_31_x86_64", "manylinux_2_17_x86_64", "linux_x86_64"), False),
+        # Alpine: musl is a different C library altogether.
+        (("musllinux_1_2_x86_64", "linux_x86_64"), False),
+    ],
+)
+def test_wheel_is_offered_only_to_a_host_whose_loader_can_run_it(
+    monkeypatch: pytest.MonkeyPatch, host_tags: tuple[str, ...], offered: bool
+) -> None:
+    """Skulk unpacks the wheel itself, so it makes the platform check pip would."""
+    monkeypatch.setattr(audio_cpp_speech, "platform_tags", lambda: iter(host_tags))
+
+    for variant in ("cpu", "vulkan"):
+        wheel = audio_cpp_speech.audio_cpp_speech_wheel_for_host(
+            variant, system="linux", machine="x86_64"
+        )
+        assert (wheel is not None) is offered
 
 
 def test_the_published_wheels_are_the_ones_that_ran_on_hardware() -> None:
@@ -118,6 +141,11 @@ def staged(
     )
     monkeypatch.setattr(audio_cpp_speech.sys, "platform", "linux")
     monkeypatch.setattr(audio_cpp_speech.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(
+        audio_cpp_speech,
+        "platform_tags",
+        lambda: iter(("manylinux_2_39_x86_64", "manylinux_2_35_x86_64")),
+    )
     monkeypatch.setattr(audio_cpp_speech, "SKULK_ENGINES_DIR", tmp_path / "engines")
     downloads: list[str] = []
 
@@ -276,12 +304,19 @@ def test_server_environment_adds_nvidia_package_libraries_after_the_operators(
     monkeypatch.setattr(audio_cpp_speech.sys, "platform", "linux")
     monkeypatch.setattr(audio_cpp_speech.sys, "path", [str(tmp_path / "site"), ""])
 
+    # A read-only install keeps NVIDIA's libraries in the user's own copy of
+    # the CUDA engine, outside the Python environment.
+    user_tree = tmp_path / "engines" / "wheels" / "cuda-engine" / "pin"
+    (user_tree / "nvidia" / "nccl" / "lib").mkdir(parents=True)
+    monkeypatch.setattr(llama_server, "_user_cuda_engine_dir", lambda: user_tree)
+
     env = audio_cpp_speech.speech_server_environment({"LD_LIBRARY_PATH": "/opt/mine"})
 
     assert env["LD_LIBRARY_PATH"].split(":") == [
         "/opt/mine",
         str(tmp_path / "site" / "nvidia" / "cublas" / "lib"),
         str(tmp_path / "site" / "nvidia" / "cuda_runtime" / "lib"),
+        str(user_tree / "nvidia" / "nccl" / "lib"),
     ]
     monkeypatch.setattr(audio_cpp_speech.sys, "platform", "darwin")
     assert audio_cpp_speech.speech_server_environment({"A": "b"}) == {"A": "b"}
