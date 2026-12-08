@@ -184,7 +184,7 @@ depends on where its engine actually allocates:
 | Apple unified memory, or any shard that lives in system RAM (a `-cpu` lane, MLX) | `min(free RAM, 75% of total RAM)`, the Metal GPU working-set ceiling | `_node_usable_memory`, `gpu_working_set_ceiling` |
 | Discrete NVIDIA, AMD or Intel GPU with a GPU-offload backend | `min(VRAM total minus used, 90% of VRAM total)` | `usable_vram_by_node` |
 | AMD unified-memory APU (Strix Halo class) | the VRAM figure above, plus free host RAM minus 16 GB of OS headroom, capped at what the GPU can address | `amd_unified_memory_limit` |
-| NVIDIA GB10 | `min(GPU free, free RAM minus 16 GB, 75% of total RAM)`, one shared pool | `gb10_unified_memory_pool` |
+| NVIDIA GB10 | `min(GPU free, free RAM minus 16 GB, total RAM minus 16 GB)`, one shared pool; committed placements are capped at total RAM minus 16 GB too | `gb10_unified_memory_pool`, `gb10_working_set_ceiling` |
 
 A GPU node appears in the VRAM map only if it advertises a backend that really
 offloads to the GPU. A node with a GPU that advertises only a CPU lane is

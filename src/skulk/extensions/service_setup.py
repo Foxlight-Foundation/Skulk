@@ -2,8 +2,11 @@
 
 import argparse
 import asyncio
+import contextlib
 import getpass
 import json
+import os
+import shutil
 import sqlite3
 import sys
 import time
@@ -39,6 +42,7 @@ from skulk.extensions.runtime_files import (
     RuntimeLock,
     no_other_account_can_change,
     read_private,
+    remove_private,
     write_private,
 )
 from skulk.extensions.runtime_install import finish_runtime_work
@@ -56,6 +60,7 @@ from skulk.extensions.service_registration import (
     OwnerLayout,
     ServiceLayout,
     ServiceScope,
+    has_registered_service,
     owner_layout,
     registered_for,
     registrable_scopes,
@@ -74,6 +79,7 @@ from skulk.utils.runtime_files import (
     has_borrowed_identity,
     has_root_authority,
     is_private_directory,
+    sync_directory,
 )
 
 # The service's bootstrap verifies the seal of its whole copied runtime (every
@@ -86,6 +92,10 @@ _STARTING_MESSAGE = (
 )
 # How long a manager that answered nothing gets to show the selection it made.
 _RELOAD_SETTLE_SECONDS = 10.0
+# How long stopped plugin owners and installer children get to release locks.
+_REMOVE_QUIESCE_SECONDS = 35.0
+# Brief retry window for Windows file-handle release during directory removal.
+_REMOVE_DELETE_SECONDS = 5.0
 
 
 class SetupOperation(BaseModel):
@@ -211,8 +221,14 @@ def _not_translocated(path: Path) -> None:
         )
 
 
+@final
+class ServiceRemovalRefusedError(ValueError):
+    """Actionable fixed refusal message when plugin-service removal cannot proceed."""
+
+
 async def _elevate(
-    layout: ServiceLayout, action: Literal["prepare", "stop", "install"]
+    layout: ServiceLayout,
+    action: Literal["prepare", "stop", "install", "uninstall"],
 ) -> None:
     # The only elevated Python entry is a fixed standard-library-only file.
     # Provider code, dependency preparation and all state activation remain here,
@@ -233,7 +249,8 @@ async def _elevate(
 
 
 async def _register(
-    layout: OwnerLayout, action: Literal["prepare", "stop", "install"]
+    layout: OwnerLayout,
+    action: Literal["prepare", "stop", "install", "uninstall"],
 ) -> None:
     """Perform one registration action in this layout's scope.
 
@@ -386,21 +403,23 @@ async def setup_service(
     _not_translocated(base)
     _outside_checkout(base)
     _outside_checkout(configuration)
-    host = await asyncio.to_thread(measure_host)
-    source_identity = await asyncio.to_thread(service_source_identity)
-    # First installation needs a root-owned parent before the owner can lock its
-    # state. Existing healthy registrations can be verified without another sudo
-    # prompt; all repair paths still validate that parent through the fixed helper.
+    lifecycle_fences = _acquire_lifecycle_fences(configuration, layout)
+    lock: RuntimeLock | None = None
     try:
-        # Interrupted initial preparation may leave an empty root-owned leaf.
-        # The privileged helper must adopt or reject it before owner-side locking.
-        prepared = not is_private_directory(layout.root)
-    except FileNotFoundError:
-        prepared = True
-    if prepared:
-        await finish_runtime_work(asyncio.create_task(_register(layout, "prepare")))
-    lock = RuntimeLock(layout.root, "setup.lock")
-    try:
+        host = await asyncio.to_thread(measure_host)
+        source_identity = await asyncio.to_thread(service_source_identity)
+        # First installation needs a root-owned parent before the owner can lock its
+        # state. Existing healthy registrations can be verified without another sudo
+        # prompt; all repair paths still validate that parent through the fixed helper.
+        try:
+            # Interrupted initial preparation may leave an empty root-owned leaf.
+            # The privileged helper must adopt or reject it before owner-side locking.
+            prepared = not is_private_directory(layout.root)
+        except FileNotFoundError:
+            prepared = True
+        if prepared:
+            await finish_runtime_work(asyncio.create_task(_register(layout, "prepare")))
+        lock = RuntimeLock(layout.root, "setup.lock")
 
         async def install() -> SetupOperation:
             refresh = False
@@ -642,7 +661,9 @@ async def setup_service(
 
         return await finish_runtime_work(asyncio.create_task(install()))
     finally:
-        lock.close()
+        if lock is not None:
+            lock.close()
+        _close_locks(lifecycle_fences)
 
 
 async def service_status() -> dict[str, str | bool]:
@@ -671,6 +692,328 @@ async def service_status() -> dict[str, str | bool]:
             else "none"
         ),
     }
+
+
+def _close_locks(locks: list[RuntimeLock]) -> None:
+    for held in reversed(locks):
+        held.close()
+    locks.clear()
+
+
+def _acquire_lifecycle_fences(
+    configuration: Path, layout: OwnerLayout
+) -> list[RuntimeLock]:
+    """Serialize service setup and removal outside the deletable service root."""
+    fences: list[RuntimeLock] = []
+    try:
+        fences.append(RuntimeLock(configuration / ".service-lifecycle", "setup.lock"))
+        if layout.scope == "user":
+            fences.append(
+                RuntimeLock(
+                    layout.root.parent / f".{layout.root.name}-lifecycle",
+                    "setup.lock",
+                )
+            )
+    except BaseException:
+        _close_locks(fences)
+        raise
+    return fences
+
+
+def _owned_child_directory(path: Path) -> bool:
+    try:
+        custody = examine(path)
+    except FileNotFoundError:
+        return False
+    if custody.kind != "directory" or not custody.owned:
+        raise ValueError("existing service state ownership differs")
+    return True
+
+
+def _try_acquire_all_service_locks(root: Path) -> list[RuntimeLock] | None:
+    """Acquire and hold every service and installation lock under ``root``."""
+    acquired: list[RuntimeLock] = []
+    try:
+        for name in (
+            service_bootstrap.LIFETIME_LOCK,
+            "manager.lock",
+            "installer.lock",
+        ):
+            acquired.append(RuntimeLock(root, name))
+        installations_dir = root / "installations"
+        if not _owned_child_directory(installations_dir):
+            return acquired
+        for installation in sorted(installations_dir.iterdir()):
+            try:
+                custody = examine(installation)
+            except FileNotFoundError:
+                continue
+            if custody.kind == "file":
+                continue
+            if custody.kind != "directory" or not custody.owned:
+                raise ValueError("existing service state ownership differs")
+            for name in ("manager.lock", "service.lock", "supervisor.lock"):
+                acquired.append(RuntimeLock(installation, name))
+            installer_dir = installation / "installer"
+            if _owned_child_directory(installer_dir):
+                acquired.append(RuntimeLock(installer_dir, "installer.lock"))
+        return acquired
+    except BlockingIOError:
+        _close_locks(acquired)
+        return None
+    except BaseException:
+        _close_locks(acquired)
+        raise
+
+
+def _acquire_quiesced_service_locks(
+    root: Path, seconds: float
+) -> list[RuntimeLock] | None:
+    deadline = time.monotonic() + seconds
+    while True:
+        acquired = _try_acquire_all_service_locks(root)
+        if acquired is not None:
+            return acquired
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.25)
+
+
+def _remove_connection_record(configuration: Path) -> bool:
+    managed_dir = configuration / "managed-service"
+    if not _owned_child_directory(managed_dir):
+        return False
+    connection_path = managed_dir / "connection.json"
+    existed = connection_path.exists()
+    remove_private(connection_path)
+    with contextlib.suppress(OSError):
+        managed_dir.rmdir()
+    return existed
+
+
+def _retire_and_remove_service_tree(
+    root: Path,
+    *,
+    scope: ServiceScope,
+    held_root_locks: list[RuntimeLock],
+) -> bool:
+    """Retire and delete ``root`` without exposing an unlocked live tree."""
+    try:
+        if not is_private_directory(root):
+            raise ValueError("existing service state ownership differs")
+    except FileNotFoundError:
+        _close_locks(held_root_locks)
+        return False
+    if scope == "system":
+        lock_names = {lock.path.name for lock in held_root_locks if lock.path.parent == root}
+        entries = list(root.iterdir())
+        for child in entries:
+            if child.name in lock_names:
+                continue
+            if examine(child).kind == "directory":
+                shutil.rmtree(child)
+            else:
+                child.unlink(missing_ok=True)
+        for held in reversed(held_root_locks):
+            if held.path.parent == root:
+                held.path.unlink(missing_ok=True)
+            held.close()
+        held_root_locks.clear()
+        with contextlib.suppress(OSError):
+            root.rmdir()
+        return bool(entries) or not root.exists()
+    retired = root.parent / f".{root.name}.removing-{uuid4().hex[:8]}"
+    if sys.platform != "win32":
+        # POSIX permits atomic directory rename while lock descriptors inside
+        # ``root`` remain open, so no unlocked path ever exists at ``root``.
+        os.replace(root, retired)
+        with contextlib.suppress(OSError):
+            sync_directory(root.parent)
+        _close_locks(held_root_locks)
+    else:
+        # Windows requires handles inside ``root`` to close before rename; the
+        # outer lifecycle fences remain held until ``retired`` is removed.
+        _close_locks(held_root_locks)
+        deadline = time.monotonic() + _REMOVE_DELETE_SECONDS
+        while True:
+            try:
+                if not is_private_directory(root):
+                    raise ValueError("existing service state ownership differs")
+                os.replace(root, retired)
+                break
+            except FileNotFoundError:
+                return True
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.25)
+    deadline = time.monotonic() + _REMOVE_DELETE_SECONDS
+    while True:
+        try:
+            shutil.rmtree(retired)
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.25)
+
+
+async def remove_service(
+    scope: ServiceScope | None = None,
+    report: Callable[[str], None] = _print_progress,
+) -> dict[str, str | bool]:
+    """Stop, unregister, and remove this account's local plugin service cleanly.
+
+    Refuses root or borrowed authority, an attached live Skulk node, or a
+    service bound to another Skulk configuration. Removes the OS unit or
+    scheduled task, the local connection record, and the service state tree in
+    an order that never leaves a stale connection profile behind.
+    """
+    if has_root_authority() or has_borrowed_identity():
+        raise ServiceRemovalRefusedError(
+            "run remove as the existing Skulk owner, not under sudo"
+        )
+    connected = connected_scope()
+    if scope is not None and connected is not None and scope != connected:
+        raise ServiceRemovalRefusedError(
+            f"Skulk is connected to the {connected} plugin service"
+        )
+    resolved_scope: ServiceScope = scope or connected or "user"
+    layout = owner_layout(resolved_scope)
+    configuration = SKULK_CONFIG_HOME.resolve()
+    connection_path = configuration / "managed-service" / "connection.json"
+    try:
+        previous = ServiceConnection.model_validate_json(read_private(connection_path))
+    except FileNotFoundError:
+        previous = None
+    if previous is not None and Path(previous.manager_root) != layout.root:
+        raise ServiceRemovalRefusedError(
+            "Skulk already has a different local service profile"
+        )
+    try:
+        if not is_private_directory(layout.root):
+            raise ValueError("existing service state ownership differs")
+        root_exists = True
+    except FileNotFoundError:
+        root_exists = False
+    had_unit = await asyncio.to_thread(has_registered_service, layout)
+    if not root_exists and previous is None and not had_unit:
+        if sys.platform == "win32":
+            # Task Scheduler queries cannot distinguish an absent task from an
+            # unreadable one; verify authoritative absence before reporting clean.
+            await finish_runtime_work(
+                asyncio.create_task(_register(layout, "uninstall"))
+            )
+        return {
+            "removed": False,
+            "scope": resolved_scope,
+        }
+    lifecycle_fences = _acquire_lifecycle_fences(configuration, layout)
+    held_root_locks: list[RuntimeLock] = []
+    try:
+
+        async def remove() -> dict[str, str | bool]:
+            try:
+                if not is_private_directory(layout.root):
+                    raise ValueError("existing service state ownership differs")
+                current_root_exists = True
+            except FileNotFoundError:
+                current_root_exists = False
+            current_had_unit = await asyncio.to_thread(has_registered_service, layout)
+            if not current_root_exists:
+                if current_had_unit or layout.scope == "user":
+                    await finish_runtime_work(
+                        asyncio.create_task(_register(layout, "uninstall"))
+                    )
+                removed_connection = await asyncio.to_thread(
+                    _remove_connection_record, configuration
+                )
+                return {
+                    "removed": bool(current_had_unit or removed_connection),
+                    "scope": resolved_scope,
+                }
+            held_root_locks.append(RuntimeLock(layout.root, "setup.lock"))
+            try:
+                operation = SetupOperation.model_validate_json(
+                    read_private(layout.root / "setup.json")
+                )
+            except FileNotFoundError:
+                operation = None
+            if (
+                operation is not None
+                and operation.configuration_directory != str(configuration)
+            ):
+                raise ServiceRemovalRefusedError(
+                    "this service is already bound to another Skulk configuration"
+                )
+            try:
+                settings = HostSettings.model_validate_json(
+                    read_private(layout.root / "host.json")
+                )
+            except FileNotFoundError:
+                settings = None
+            if (
+                operation is not None
+                and settings is not None
+                and settings.profile_id is not None
+                and operation.profile_id != settings.profile_id
+            ):
+                raise ValueError("setup profile differs from service identity")
+            profile_id = (
+                operation.profile_id
+                if operation is not None
+                else settings.profile_id
+                if settings is not None
+                else None
+            )
+            if (
+                previous is not None
+                and profile_id is not None
+                and previous.profile_id != profile_id
+            ):
+                raise ServiceRemovalRefusedError(
+                    "Skulk already has a different local service profile"
+                )
+            try:
+                held_root_locks.append(RuntimeLock(layout.root, "attachment.lock"))
+            except BlockingIOError:
+                raise ServiceRemovalRefusedError(
+                    "stop Skulk before removing the plugin service"
+                ) from None
+            report("Stopping and unregistering the plugin service...")
+            if current_had_unit or layout.scope == "user":
+                await finish_runtime_work(
+                    asyncio.create_task(_register(layout, "uninstall"))
+                )
+            quiesced = await asyncio.to_thread(
+                _acquire_quiesced_service_locks, layout.root, _REMOVE_QUIESCE_SECONDS
+            )
+            if quiesced is None:
+                raise ServiceRemovalRefusedError(
+                    "a plugin process is still stopping; wait a moment and rerun remove"
+                )
+            held_root_locks.extend(quiesced)
+            report("Removing local plugin service state...")
+            removed_connection = await asyncio.to_thread(
+                _remove_connection_record, configuration
+            )
+            removed_tree = await asyncio.to_thread(
+                _retire_and_remove_service_tree,
+                layout.root,
+                scope=resolved_scope,
+                held_root_locks=held_root_locks,
+            )
+            return {
+                "removed": bool(current_had_unit or removed_connection or removed_tree),
+                "scope": resolved_scope,
+            }
+
+        return await finish_runtime_work(asyncio.create_task(remove()))
+    finally:
+        _close_locks(held_root_locks)
+        _close_locks(lifecycle_fences)
 
 
 class _ServiceArguments(argparse.Namespace):
@@ -738,6 +1081,7 @@ def main() -> None:
         "action",
         choices=(
             "setup",
+            "remove",
             "status",
             "manage",
             "setup-plugin",
@@ -843,6 +1187,9 @@ def main() -> None:
                 )
             )
             return
+        if action == "remove" and remaining == ["--system"]:
+            print(json.dumps(asyncio.run(remove_service("system"))))
+            return
         if remaining:
             raise ValueError("this service action accepts no additional arguments")
         if action == "setup":
@@ -852,6 +1199,8 @@ def main() -> None:
                     {"operation_id": operation.operation_id, "phase": operation.phase}
                 )
             )
+        elif action == "remove":
+            print(json.dumps(asyncio.run(remove_service())))
         elif action == "catalog":
             if has_root_authority():
                 raise ValueError("plugin management requires the nonroot service owner")
@@ -952,6 +1301,9 @@ def main() -> None:
             "this operation without restarting the service or requesting sudo.",
             file=sys.stderr,
         )
+        raise SystemExit(1) from None
+    except ServiceRemovalRefusedError as error:
+        print(f"Plugin service removal refused: {error}.", file=sys.stderr)
         raise SystemExit(1) from None
     except (EOFError, KeyboardInterrupt):
         print(
