@@ -201,7 +201,7 @@ class ResidentMusic:
             output = directory / "result.wav"
             verify_request_directory(self.configuration, request, empty=False)
             facts = export_result(output, rendered.samples, request)
-            with output.open("rb") as stream:
+            with output.open("r+b") as stream:
                 os.fsync(stream.fileno())
             completed = NativeMusicResult(
                 request_id=request.request_id,

@@ -123,6 +123,7 @@ class NativeInstallCommandRunner:
         errors = bytearray()
         overflow = threading.Event()
         readers: list[threading.Thread] = []
+        completion_reader: threading.Thread | None = None
         process: subprocess.Popen[bytes] | None = None
         completed = bytearray()
         completion_lock = threading.Lock()
@@ -261,11 +262,12 @@ class NativeInstallCommandRunner:
             for reader in readers:
                 reader.start()
             if os.name == "nt":
-                threading.Thread(
+                completion_reader = threading.Thread(
                     target=consume_windows_completion,
                     args=(completion_read,),
                     daemon=True,
-                ).start()
+                )
+                completion_reader.start()
             while True:
                 self._checkpoint()
                 if overflow.is_set():
@@ -327,13 +329,20 @@ class NativeInstallCommandRunner:
                 os.close(windows_fence_fd)
             if completion_write >= 0:
                 os.close(completion_write)
-            os.close(completion_read)
-            if not self.quiescent:
-                # A failed drain propagates and preserves owned installation
-                # files. Cleanup must never race an installer still writing.
-                self.drain()
-            for reader in readers:
-                reader.join(timeout=2)
+            try:
+                if not self.quiescent:
+                    # A failed drain propagates and preserves owned installation
+                    # files. Cleanup must never race an installer still writing.
+                    # Drain before closing completion_read: on Windows UCRT,
+                    # os.close(fd) waits on the fd lock held by an active os.read().
+                    self.drain()
+            finally:
+                for reader in readers:
+                    reader.join(timeout=2)
+                if completion_reader is not None:
+                    completion_reader.join(timeout=2)
+                if completion_reader is None or not completion_reader.is_alive():
+                    os.close(completion_read)
             for label, contents in (("stdout", output), ("stderr", errors)):
                 destination = (
                     self._diagnostics / f"command-{self._sequence:04d}-{label}.log"

@@ -9,11 +9,82 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from contextlib import suppress
 
 import psutil
 
-_WIN_OWNED_JOB: int | None = None
+_win_owned_jobs: list[int] = []
+
+if sys.platform == "win32":
+    import ctypes
+    import ctypes.wintypes as wt
+    import msvcrt
+
+    class _JobBasicLimits(ctypes.Structure):
+        LimitFlags: int
+        _fields_ = (
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wt.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wt.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wt.DWORD),
+            ("SchedulingClass", wt.DWORD),
+        )
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = (
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        )
+
+    class _JobExtendedLimits(ctypes.Structure):
+        BasicLimitInformation: _JobBasicLimits
+        _fields_ = (
+            ("BasicLimitInformation", _JobBasicLimits),
+            ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        )
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wt.LPCWSTR)
+    _kernel32.CreateJobObjectW.restype = wt.HANDLE
+    _create_job: Callable[[object, str | None], int | None] = _kernel32.CreateJobObjectW
+    _kernel32.SetInformationJobObject.argtypes = (
+        wt.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wt.DWORD,
+    )
+    _kernel32.SetInformationJobObject.restype = wt.BOOL
+    _set_job_info: Callable[[int, int, object, int], int] = (
+        _kernel32.SetInformationJobObject
+    )
+    _kernel32.AssignProcessToJobObject.argtypes = (wt.HANDLE, wt.HANDLE)
+    _kernel32.AssignProcessToJobObject.restype = wt.BOOL
+    _assign_job: Callable[[int, int], int] = _kernel32.AssignProcessToJobObject
+    _kernel32.TerminateJobObject.argtypes = (wt.HANDLE, wt.UINT)
+    _kernel32.TerminateJobObject.restype = wt.BOOL
+    _terminate_job: Callable[[int, int], int] = _kernel32.TerminateJobObject
+    _kernel32.GetCurrentProcess.argtypes = ()
+    _kernel32.GetCurrentProcess.restype = wt.HANDLE
+    _current_process: Callable[[], int] = _kernel32.GetCurrentProcess
+    _kernel32.SetHandleInformation.argtypes = (wt.HANDLE, wt.DWORD, wt.DWORD)
+    _kernel32.SetHandleInformation.restype = wt.BOOL
+    _set_handle_info: Callable[[int, int, int], int] = _kernel32.SetHandleInformation
+    _kernel32.CloseHandle.argtypes = (wt.HANDLE,)
+    _kernel32.CloseHandle.restype = wt.BOOL
+    _close_handle: Callable[[int], int] = _kernel32.CloseHandle
 
 _WINDOWS_GUARD_CODE = """
 import ctypes, ctypes.wintypes as wt, os, sys, time
@@ -97,15 +168,9 @@ os._exit(0)
 def terminate_owned_group() -> None:
     """Kill only this dedicated session, including lingering native threads/children."""
     if sys.platform == "win32":
-        import ctypes
-        import ctypes.wintypes as wt
-
-        if _WIN_OWNED_JOB is None:
+        if not _win_owned_jobs:
             raise RuntimeError("native music cannot terminate an unarmed job")
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.TerminateJobObject.argtypes = (wt.HANDLE, wt.UINT)
-        kernel32.TerminateJobObject.restype = wt.BOOL
-        kernel32.TerminateJobObject(_WIN_OWNED_JOB, 9)
+        _ = _terminate_job(_win_owned_jobs[-1], 9)
         os._exit(9)
     if os.getpid() != os.getpgrp():
         raise RuntimeError("native music cannot terminate a foreign process group")
@@ -184,12 +249,7 @@ def _anchor(armed: int, drain: int | None) -> None:
 
 
 def _start_windows_guardian(parent_pid: int, drain_handle: int | None) -> None:
-    global _WIN_OWNED_JOB
     assert sys.platform == "win32"
-    import ctypes
-    import ctypes.wintypes as wt
-    import msvcrt
-
     if parent_pid <= 1:
         raise ValueError(
             "native music requires its actual supervisor and a private process session"
@@ -209,74 +269,22 @@ def _start_windows_guardian(parent_pid: int, drain_handle: int | None) -> None:
     leader = os.getpid()
     leader_created = psutil.Process().create_time()
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wt.LPCWSTR)
-    kernel32.CreateJobObjectW.restype = wt.HANDLE
-    kernel32.SetInformationJobObject.argtypes = (
-        wt.HANDLE,
-        ctypes.c_int,
-        ctypes.c_void_p,
-        wt.DWORD,
-    )
-    kernel32.SetInformationJobObject.restype = wt.BOOL
-    kernel32.AssignProcessToJobObject.argtypes = (wt.HANDLE, wt.HANDLE)
-    kernel32.AssignProcessToJobObject.restype = wt.BOOL
-    kernel32.GetCurrentProcess.argtypes = ()
-    kernel32.GetCurrentProcess.restype = wt.HANDLE
-    kernel32.SetHandleInformation.argtypes = (wt.HANDLE, wt.DWORD, wt.DWORD)
-    kernel32.SetHandleInformation.restype = wt.BOOL
-    kernel32.CloseHandle.argtypes = (wt.HANDLE,)
-    kernel32.CloseHandle.restype = wt.BOOL
-
-    class _JobBasicLimits(ctypes.Structure):
-        _fields_ = (
-            ("PerProcessUserTimeLimit", ctypes.c_int64),
-            ("PerJobUserTimeLimit", ctypes.c_int64),
-            ("LimitFlags", wt.DWORD),
-            ("MinimumWorkingSetSize", ctypes.c_size_t),
-            ("MaximumWorkingSetSize", ctypes.c_size_t),
-            ("ActiveProcessLimit", wt.DWORD),
-            ("Affinity", ctypes.c_size_t),
-            ("PriorityClass", wt.DWORD),
-            ("SchedulingClass", wt.DWORD),
-        )
-
-    class _IoCounters(ctypes.Structure):
-        _fields_ = (
-            ("ReadOperationCount", ctypes.c_uint64),
-            ("WriteOperationCount", ctypes.c_uint64),
-            ("OtherOperationCount", ctypes.c_uint64),
-            ("ReadTransferCount", ctypes.c_uint64),
-            ("WriteTransferCount", ctypes.c_uint64),
-            ("OtherTransferCount", ctypes.c_uint64),
-        )
-
-    class _JobExtendedLimits(ctypes.Structure):
-        _fields_ = (
-            ("BasicLimitInformation", _JobBasicLimits),
-            ("IoInfo", _IoCounters),
-            ("ProcessMemoryLimit", ctypes.c_size_t),
-            ("JobMemoryLimit", ctypes.c_size_t),
-            ("PeakProcessMemoryUsed", ctypes.c_size_t),
-            ("PeakJobMemoryUsed", ctypes.c_size_t),
-        )
-
-    job = kernel32.CreateJobObjectW(None, None)
+    job = _create_job(None, None)
     if not job:
         raise ctypes.WinError(ctypes.get_last_error(), "CreateJobObject")
     limits = _JobExtendedLimits()
     # Allow ONLY the explicit detached guardian to break away from this job;
     # all ordinary descendants stay inside the job even with close_fds=True.
     limits.BasicLimitInformation.LimitFlags = 0x00000800  # JOB_OBJECT_LIMIT_BREAKAWAY_OK
-    if not kernel32.SetInformationJobObject(
+    if not _set_job_info(
         job, 9, ctypes.byref(limits), ctypes.sizeof(limits)
-    ) or not kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess()):
-        kernel32.CloseHandle(job)
+    ) or not _assign_job(job, _current_process()):
+        _ = _close_handle(job)
         raise ctypes.WinError(ctypes.get_last_error(), "AssignProcessToJobObject")
-    if not kernel32.SetHandleInformation(job, 0x00000001, 0x00000001):
-        kernel32.CloseHandle(job)
+    if not _set_handle_info(job, 0x00000001, 0x00000001):
+        _ = _close_handle(job)
         raise ctypes.WinError(ctypes.get_last_error(), "SetHandleInformation")
-    _WIN_OWNED_JOB = int(job)
+    _win_owned_jobs.append(job)
 
     read_fd, write_fd = os.pipe()
     os.set_inheritable(write_fd, True)
@@ -297,7 +305,7 @@ def _start_windows_guardian(parent_pid: int, drain_handle: int | None) -> None:
                 repr(parent_created),
                 str(leader),
                 repr(leader_created),
-                str(int(job)),
+                str(job),
                 str(win_write),
             ],
             stdin=subprocess.DEVNULL,
@@ -313,7 +321,7 @@ def _start_windows_guardian(parent_pid: int, drain_handle: int | None) -> None:
     finally:
         os.close(write_fd)
         # Prevent non-guardian children from inheriting the job handle itself.
-        _ = kernel32.SetHandleInformation(job, 0x00000001, 0)
+        _ = _set_handle_info(job, 0x00000001, 0)
 
     armed: list[bytes] = []
 
@@ -331,7 +339,7 @@ def _start_windows_guardian(parent_pid: int, drain_handle: int | None) -> None:
         with suppress(OSError):
             os.close(read_fd)
         if drain_handle is not None:
-            _ = kernel32.CloseHandle(drain_handle)
+            _ = _close_handle(drain_handle)
 
 
 def start_parent_guardian(

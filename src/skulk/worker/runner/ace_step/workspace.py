@@ -194,7 +194,13 @@ def _clear_loader_windows(
                 target = directory / child.name
                 custody = examine(target)
                 if custody.kind == "directory":
-                    identity = _windows_directory_identity(target)
+                    if not custody.owned or not custody.exclusive:
+                        raise ValueError(
+                            "native music workspace directory must be owner-only"
+                        )
+                    identity = NativeMusicDirectoryIdentity(
+                        device=custody.info.st_dev, inode=custody.info.st_ino
+                    )
                     if (
                         rel not in _CHECKPOINT_DIRECTORIES
                         and rel not in _PROGRESS_CACHE_DIRECTORIES

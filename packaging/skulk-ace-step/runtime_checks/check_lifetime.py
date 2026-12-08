@@ -164,7 +164,7 @@ class NativeLifetimeTests(unittest.TestCase):
             'import os,subprocess,sys;'
             'kw={"creationflags":subprocess.CREATE_NEW_PROCESS_GROUP} if sys.platform=="win32" else {"start_new_session":True};'
             'child=subprocess.Popen([sys.executable,"-I","-B","-c",sys.argv[1],sys.argv[2],str(os.getpid())],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,**kw);'
-            'assert child.stdout.readline()==b"ARMED\\n";print(child.pid,flush=True);os._exit(0)'
+            'assert child.stdout.readline().rstrip(b"\\r\\n")==b"ARMED";print(child.pid,flush=True);os._exit(0)'
         )
         owner = subprocess.run(
             [sys.executable, "-I", "-B", "-c", owner_code, child_code, str(PACKAGE)],

@@ -6,6 +6,7 @@ import errno
 import os
 import stat
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from .contracts import (
@@ -13,6 +14,14 @@ from .contracts import (
     NativeMusicRequest,
     NativeMusicServeConfig,
 )
+
+_GENERIC_READ = 0x80000000
+_READ_CONTROL = 0x00020000
+_FILE_READ_ATTRIBUTES = 0x00000080
+_FILE_SHARE_ALL = 0x00000007
+_OPEN_EXISTING = 3
+_FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+_FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
 
 if sys.platform == "win32":
     import ctypes
@@ -30,42 +39,49 @@ if sys.platform == "win32":
         wt.HANDLE,
     )
     _kernel32.CreateFileW.restype = wt.HANDLE
+    _create_file: Callable[
+        [str, int, int, object, int, int, object], int | None
+    ] = _kernel32.CreateFileW
     _kernel32.CloseHandle.argtypes = (wt.HANDLE,)
     _kernel32.CloseHandle.restype = wt.BOOL
+    _close_handle: Callable[[int], int] = _kernel32.CloseHandle
     _INVALID_HANDLE = ctypes.c_void_p(-1).value
-    _GENERIC_READ = 0x80000000
-    _READ_CONTROL = 0x00020000
-    _FILE_READ_ATTRIBUTES = 0x00000080
-    _FILE_SHARE_ALL = 0x00000007
-    _OPEN_EXISTING = 3
-    _FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
-    _FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+
+    def _open_windows_handle_unfollowed(
+        path: Path, *, desired_access: int, flags: int
+    ) -> int:
+        handle = _create_file(
+            str(path),
+            desired_access,
+            _FILE_SHARE_ALL,
+            None,
+            _OPEN_EXISTING,
+            flags,
+            None,
+        )
+        if not handle or handle == _INVALID_HANDLE:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return msvcrt.open_osfhandle(handle, os.O_RDONLY)
+        except BaseException:
+            _ = _close_handle(handle)
+            raise
 
 
 def open_regular_unfollowed(path: Path) -> int:
     """Open a regular file for reading without following a final symlink or junction."""
     if sys.platform == "win32":
-        handle = _kernel32.CreateFileW(
-            str(path),
-            _GENERIC_READ,
-            _FILE_SHARE_ALL,
-            None,
-            _OPEN_EXISTING,
-            _FILE_FLAG_OPEN_REPARSE_POINT,
-            None,
+        descriptor = _open_windows_handle_unfollowed(
+            path,
+            desired_access=_GENERIC_READ,
+            flags=_FILE_FLAG_OPEN_REPARSE_POINT,
         )
-        if not handle or handle == _INVALID_HANDLE:
-            err = ctypes.get_last_error()
-            raise ctypes.WinError(err)
-        try:
-            descriptor = msvcrt.open_osfhandle(int(handle), os.O_RDONLY)
-        except BaseException:
-            _kernel32.CloseHandle(handle)
-            raise
         try:
             facts = os.fstat(descriptor)
             if facts.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                raise OSError(errno.ELOOP, "Too many levels of symbolic links", str(path))
+                raise OSError(
+                    errno.ELOOP, "Too many levels of symbolic links", str(path)
+                )
             if not stat.S_ISREG(facts.st_mode):
                 raise OSError(errno.EINVAL, "Not a regular file", str(path))
             return descriptor
@@ -86,33 +102,26 @@ def verify_directory(
     directory aliases, is valid when it still resolves to the admitted inode.
     """
     if sys.platform == "win32":
-        handle = _kernel32.CreateFileW(
-            str(path),
-            _READ_CONTROL | _FILE_READ_ATTRIBUTES,
-            _FILE_SHARE_ALL,
-            None,
-            _OPEN_EXISTING,
-            _FILE_FLAG_OPEN_REPARSE_POINT | _FILE_FLAG_BACKUP_SEMANTICS,
-            None,
+        descriptor = _open_windows_handle_unfollowed(
+            path,
+            desired_access=_READ_CONTROL | _FILE_READ_ATTRIBUTES,
+            flags=_FILE_FLAG_OPEN_REPARSE_POINT | _FILE_FLAG_BACKUP_SEMANTICS,
         )
-        if not handle or handle == _INVALID_HANDLE:
-            raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            descriptor = msvcrt.open_osfhandle(int(handle), os.O_RDONLY)
-        except BaseException:
-            _kernel32.CloseHandle(handle)
-            raise
         try:
             facts = os.fstat(descriptor)
             if facts.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                raise OSError(errno.ELOOP, "Too many levels of symbolic links", str(path))
+                raise OSError(
+                    errno.ELOOP, "Too many levels of symbolic links", str(path)
+                )
             if (
                 not stat.S_ISDIR(facts.st_mode)
                 or (facts.st_dev, facts.st_ino) != (identity.device, identity.inode)
                 or empty
                 and os.listdir(path)
             ):
-                raise ValueError("native music directory differs from Core-owned custody")
+                raise ValueError(
+                    "native music directory differs from Core-owned custody"
+                )
         finally:
             os.close(descriptor)
         return

@@ -13,9 +13,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Literal, Protocol, Self, cast, final
 
-if sys.platform != "win32":
-    import resource
-
 import torch
 from torch.version import hip
 
@@ -89,6 +86,8 @@ def _process_peak_rss_bytes() -> int:
         import ctypes.wintypes as wt
 
         class _ProcessMemoryCounters(ctypes.Structure):
+            cb: int
+            PeakWorkingSetSize: int
             _fields_ = (
                 ("cb", wt.DWORD),
                 ("PageFaultCount", wt.DWORD),
@@ -106,24 +105,29 @@ def _process_peak_rss_bytes() -> int:
         psapi = ctypes.WinDLL("psapi", use_last_error=True)
         kernel32.GetCurrentProcess.argtypes = ()
         kernel32.GetCurrentProcess.restype = wt.HANDLE
+        current_process: Callable[[], int] = kernel32.GetCurrentProcess
         psapi.GetProcessMemoryInfo.argtypes = (
             wt.HANDLE,
             ctypes.POINTER(_ProcessMemoryCounters),
             wt.DWORD,
         )
         psapi.GetProcessMemoryInfo.restype = wt.BOOL
+        get_memory_info: Callable[[int, object, int], int] = psapi.GetProcessMemoryInfo
         counters = _ProcessMemoryCounters()
         counters.cb = ctypes.sizeof(counters)
-        if not psapi.GetProcessMemoryInfo(
-            kernel32.GetCurrentProcess(),
+        if not get_memory_info(
+            current_process(),
             ctypes.byref(counters),
             ctypes.sizeof(counters),
         ):
             raise ctypes.WinError(ctypes.get_last_error(), "GetProcessMemoryInfo")
-        return int(counters.PeakWorkingSetSize)
-    return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * (
-        1 if sys.platform == "darwin" else 1024
-    )
+        return counters.PeakWorkingSetSize
+    else:
+        import resource
+
+        return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * (
+            1 if sys.platform == "darwin" else 1024
+        )
 
 
 def verify_weights(path: Path) -> None:

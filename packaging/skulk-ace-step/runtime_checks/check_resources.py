@@ -213,7 +213,7 @@ from skulk_ace_step.resources import NativeMusicMemoryObserver
 config=NativeMusicServeConfig.model_validate_json(Path(sys.argv[2]).read_bytes())
 root=Path(sys.argv[2]).parent
 child=subprocess.Popen([sys.executable,'-c',"import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);print('ready',flush=True);time.sleep(120)"],stdout=subprocess.PIPE)
-assert child.stdout.readline()==b'ready\\n'
+assert child.stdout.readline().rstrip(b'\\r\\n')==b'ready'
 (root/'child.pid').write_text(str(child.pid))
 calls=0
 def sample(_config,payload):
