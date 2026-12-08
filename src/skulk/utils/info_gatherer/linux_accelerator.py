@@ -39,7 +39,10 @@ def choose_reported_vendor(
       with more dedicated memory than the NVIDIA one. An AMD device known to
       share host memory (integrated graphics), or one whose kind the kernel
       does not state, never outranks an NVIDIA card on its mapped host memory,
-      because that figure says nothing about what it can serve.
+      because that figure says nothing about what it can serve;
+    * an NVIDIA device with no measured memory (NVML lists it and cannot read
+      it) never displaces an AMD device: nothing can be sized against it, and
+      the AMD GPU may be the one that serves.
 
     Args:
         amd: Metrics of the amdgpu device, or ``None`` when there is none.
@@ -64,28 +67,45 @@ def choose_reported_vendor(
         return "nvidia"
     amd_dedicated = amd.vram_total_bytes or 0
     nvidia_dedicated = nvidia.vram_total_bytes or 0
+    if nvidia_dedicated <= 0:
+        return "amd"
     if amd.unified_memory is not True and amd_dedicated > nvidia_dedicated:
         return "amd"
     return "nvidia"
 
 
-_logged_choice: tuple[str, str, str] | None = None
+_decided: dict[str, ReportedVendor] = {}
+"""The choice made for each amdgpu device, kept for the life of the process.
+
+Telemetry resolves its device once at startup while the worker's memory
+guards ask again before every load. Deciding once keeps them on the same
+device when a later reading differs (an NVML query that starts failing, a
+card whose memory briefly reads as unmeasured): a worker that re-chose would
+check a shard against a different GPU than the one placement sized it for.
+"""
 
 
-def _log_choice_once(
-    amd: AcceleratorMetrics, nvidia: AcceleratorMetrics, chosen: ReportedVendor
-) -> None:
-    """Say once per process which of two GPUs the node reports, and why it matters."""
-    global _logged_choice
-    key = (amd.name or "AMD GPU", nvidia.name or "NVIDIA GPU", chosen)
-    if _logged_choice == key:
-        return
-    _logged_choice = key
-    reported = key[1] if chosen == "nvidia" else key[0]
+def _decide(device: Path, pinned: str | None) -> ReportedVendor:
+    """Choose between this amdgpu device and NVML device 0, reading both once."""
+    nvml = nvidia_gpu.load_nvml()
+    if nvml is None or not nvidia_gpu.has_nvidia_gpu(nvml):
+        return "amd"
+    try:
+        amd = linux_gpu.read_accelerator_metrics(device)
+        # The NVML reader never raises: a device it cannot open comes back as
+        # a profile with no measured memory, which the rule treats as absent.
+        nvidia = nvidia_gpu.read_accelerator_metrics(nvml)
+    except Exception as error:  # noqa: BLE001 - keep the AMD device on any read fault
+        logger.debug(f"could not compare this node's GPUs ({error}); reporting AMD")
+        return "amd"
+    chosen = choose_reported_vendor(amd, nvidia, pinned) or "amd"
+    amd_name, nvidia_name = amd.name or "AMD GPU", nvidia.name or "NVIDIA GPU"
     logger.info(
-        f"this node has two GPUs ({key[0]} and {key[1]}); it reports {reported} "
-        "as its accelerator and admits GPU models against that device's memory"
+        f"this node has two GPUs ({amd_name} and {nvidia_name}); it reports "
+        f"{nvidia_name if chosen == 'nvidia' else amd_name} as its accelerator "
+        "and admits GPU models against that device's memory"
     )
+    return chosen
 
 
 def reported_amd_gpu_device() -> Path | None:
@@ -93,8 +113,8 @@ def reported_amd_gpu_device() -> Path | None:
 
     ``None`` means the caller uses NVML device 0 when one exists, exactly the
     fallthrough every caller already has for a node without an AMD device.
-    A failing NVML read counts as "no NVIDIA card", so a node never loses its
-    AMD accelerator to a driver problem on a second GPU.
+    The choice for a device is made once per process (see ``_decided``); only
+    an operator's pin, read on every call, overrides it.
     """
     pinned = nvidia_gpu.preferred_telemetry_vendor()
     if pinned == "nvidia":
@@ -103,16 +123,8 @@ def reported_amd_gpu_device() -> Path | None:
     device = linux_gpu.find_amd_gpu_device()
     if device is None or pinned == "amd":
         return device
-    nvml = nvidia_gpu.load_nvml()
-    if nvml is None or not nvidia_gpu.has_nvidia_gpu(nvml):
-        return device
-    try:
-        amd = linux_gpu.read_accelerator_metrics(device)
-        nvidia = nvidia_gpu.read_accelerator_metrics(nvml)
-    except Exception as error:  # noqa: BLE001 - keep the AMD device on any read fault
-        logger.debug(f"could not compare this node's GPUs ({error}); reporting AMD")
-        return device
-    chosen = choose_reported_vendor(amd, nvidia, pinned)
-    if chosen is not None:
-        _log_choice_once(amd, nvidia, chosen)
+    key = str(device)
+    chosen = _decided.get(key)
+    if chosen is None:
+        chosen = _decided[key] = _decide(device, pinned)
     return device if chosen == "amd" else None

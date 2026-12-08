@@ -11,7 +11,12 @@ from skulk.shared.types.common import NodeId
 from skulk.shared.types.memory import Memory
 from skulk.shared.types.profiling import AcceleratorMetrics, MemoryUsage
 from skulk.shared.types.worker.shards import PipelineShardMetadata
-from skulk.utils.info_gatherer import linux_gpu, nvidia_gpu, windows_gpu
+from skulk.utils.info_gatherer import (
+    linux_accelerator,
+    linux_gpu,
+    nvidia_gpu,
+    windows_gpu,
+)
 from skulk.utils.info_gatherer.windows_gpu import DxgiAdapterReading
 from skulk.worker.main import Worker
 
@@ -65,6 +70,7 @@ def test_integrated_amd_beside_an_nvidia_card_fits_against_the_card(
     """A Ryzen PC with a GeForce card sizes GPU loads by the card, with no setting."""
     monkeypatch.setattr(worker_main.sys, "platform", "linux")
     monkeypatch.delenv(nvidia_gpu.GPU_TELEMETRY_VENDOR_ENV, raising=False)
+    monkeypatch.setattr(linux_accelerator, "_decided", {})
     monkeypatch.setattr(backends, "probe_node_backends", lambda: frozenset({"llama_server-cuda"}))
     monkeypatch.setattr(linux_gpu, "find_amd_gpu_device", lambda: Path("/fake/card3/device"))
     monkeypatch.setattr(nvidia_gpu, "load_nvml", lambda: object())
@@ -360,6 +366,7 @@ def test_local_carve_first_gpu_needs_an_amd_apu_with_a_carve_reading(
 ) -> None:
     monkeypatch.setattr(worker_main.sys, "platform", "linux")
     monkeypatch.delenv(nvidia_gpu.GPU_TELEMETRY_VENDOR_ENV, raising=False)
+    monkeypatch.setattr(linux_accelerator, "_decided", {})
     monkeypatch.setattr(nvidia_gpu, "load_nvml", lambda: None)
     monkeypatch.setattr(linux_gpu, "find_amd_gpu_device", lambda: object())
 
@@ -397,6 +404,7 @@ def test_recommended_carve_apu_local_fit_matches_the_master(
     ttm = 64_424_509_440
     monkeypatch.setattr(worker_main.sys, "platform", "linux")
     monkeypatch.delenv(nvidia_gpu.GPU_TELEMETRY_VENDOR_ENV, raising=False)
+    monkeypatch.setattr(linux_accelerator, "_decided", {})
     monkeypatch.setattr(nvidia_gpu, "load_nvml", lambda: None)
     monkeypatch.setattr(linux_gpu, "find_amd_gpu_device", lambda: Path("/fake/card1/device"))
 

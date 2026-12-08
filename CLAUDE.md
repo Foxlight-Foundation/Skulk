@@ -1460,7 +1460,11 @@ telemetry (`_monitor_gpu_linux`) and the worker's memory guards
 (`_local_usable_vram`, `_local_unified_memory_gpu`, `_local_carve_first_gpu`)
 all call it. One vendor present: that vendor. AMD and NVIDIA both present: the
 NVIDIA card, unless the AMD device is a discrete card with more dedicated
-memory. So a PC with a Ryzen's integrated graphics and a GeForce card reports
+memory, or NVML lists the card and cannot read its memory. The choice for a
+device is made once per process (`_decided`), because telemetry resolves its
+device at startup while the guards ask before every load: re-choosing on a
+changed reading would check a shard against a different GPU than placement
+sized it for. So a PC with a Ryzen's integrated graphics and a GeForce card reports
 the card with no setting; before, it reported the integrated chip and could
 place no GPU model. `SKULK_GPU_TELEMETRY_VENDOR` (`nvidia` or `amd`) remains
 as a pin and must never be the only way a common machine works: the desktop
