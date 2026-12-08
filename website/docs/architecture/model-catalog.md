@@ -583,8 +583,8 @@ only if its event is still in the retained tail the node replays.
   list.
 - **[Text inference](./text-inference.md)** uses the resolved capability
   profile for reasoning, tools, prompt rendering and parsing.
-- **[Media](./media.md)** reads the `image`, `audio`, `music`, `separation`
-  and `video` sections.
+- **[Media](./media.md)** reads the `image`, `audio` and `video` sections,
+  and **[Music and source separation](./music-and-separation.md)** the `music` and `separation` sections.
 - **[Dashboard](./dashboard.md)** shows the model list, updates and
   advisories, and adds models.
 - **[Model preservation](./preservation.md)** keeps original signed cards with
