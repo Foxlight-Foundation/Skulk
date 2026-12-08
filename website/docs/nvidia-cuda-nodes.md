@@ -92,6 +92,10 @@ GGUF and vLLM-carded models land on the NVIDIA node while MLX models land on
 the Macs, automatically. Run `uv run skulk doctor` to audit exactly what the
 node will advertise.
 
+A PC whose AMD processor has integrated graphics reports its NVIDIA card as
+the node's GPU, and models are sized against the card's memory. No setting is
+needed.
+
 ## The CUDA wheel's compute-capability floor
 
 The CUDA engine wheel is compiled for **compute capability 8.0 and newer**

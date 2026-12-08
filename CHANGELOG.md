@@ -7,6 +7,12 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- A Linux PC with an AMD processor's integrated graphics and an NVIDIA card
+  can run GPU models without any setting. Before, the node reported the
+  integrated chip (about half a gigabyte) as its GPU, so every GPU model was
+  refused for lack of GPU memory unless `SKULK_GPU_TELEMETRY_VENDOR=nvidia`
+  was set. The node now reports the NVIDIA card. Machines with only an AMD
+  GPU or only an NVIDIA GPU are unchanged.
 - Speech models can run on Linux nodes with an AMD or NVIDIA GPU, or with only
   a CPU, through a new engine, `audio_cpp_speech`. Before, text to speech and
   transcription ran only on Macs. The node starts a local audio.cpp server for

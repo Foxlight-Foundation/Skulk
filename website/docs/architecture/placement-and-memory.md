@@ -73,7 +73,11 @@ Placement reads, and never changes, these inputs:
   works these out is on the [node facts](./node-facts.md) page.
 - **Memory and accelerator readings** from telemetry: free and total system
   RAM, and for GPUs the VRAM total and use, unified-memory verdict and
-  addressable host memory.
+  addressable host memory. A node reports one GPU. A Linux PC with AMD
+  integrated graphics and an NVIDIA card reports the card; with two discrete
+  cards of different vendors it reports the one with more dedicated memory.
+  The worker's own memory guards make the same choice, so the two cannot
+  disagree.
 - **Download progress**, so a node that already holds the model's files wins a
   tie.
 - **Existing instances and reservations** (below), so memory already promised

@@ -49,9 +49,9 @@ from skulk.utils.git_checkout import find_checkout_root, read_checkout_head
 from skulk.utils.pydantic_ext import TaggedModel
 from skulk.utils.task_group import TaskGroup
 
+from .linux_accelerator import reported_amd_gpu_device
 from .linux_gpu import (
     LinuxGpuMetrics,
-    find_amd_gpu_device,
     read_system_profile,
 )
 from .mactop import MacmonMetrics, MactopMetrics
@@ -1163,20 +1163,19 @@ class InfoGatherer:
             await anyio.sleep(self.disk_poll_interval)
 
     async def _monitor_gpu_linux(self):
-        """Publish normalized Linux GPU telemetry (AMD sysfs, then NVIDIA NVML).
+        """Publish normalized Linux GPU telemetry (AMD sysfs or NVIDIA NVML).
 
-        Resolves the accelerator once: the amdgpu sysfs device when present,
-        otherwise NVML device 0 (rented CUDA nodes). If neither exists the
-        node simply reports no accelerator, which the dashboard renders as
-        "not reported". All reads are passive (sysfs files or NVML queries),
-        never a GPU-colliding poll (see ``linux_gpu.py`` and the macmon crash
-        mechanism it avoids).
+        Resolves the accelerator once, by the rule in ``linux_accelerator``:
+        the amdgpu sysfs device or NVML device 0, and on a node with both
+        (AMD integrated graphics beside an NVIDIA card) the NVIDIA card. If
+        neither exists the node simply reports no accelerator, which the
+        dashboard renders as "not reported". All reads are passive (sysfs
+        files or NVML queries), never a GPU-colliding poll (see
+        ``linux_gpu.py`` and the macmon crash mechanism it avoids).
         """
         if self.gpu_linux_poll_interval is None:
             return
-        # Mixed-GPU hosts: SKULK_GPU_TELEMETRY_VENDOR=nvidia skips the AMD
-        # sysfs adapter (e.g. an iGPU) so the NVIDIA dGPU reports instead.
-        device = None if prefer_nvidia_telemetry() else find_amd_gpu_device()
+        device = reported_amd_gpu_device()
         nvml = None
         if device is None:
             # No AMD sysfs device: try NVML for an NVIDIA accelerator (rented

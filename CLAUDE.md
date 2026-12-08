@@ -1451,6 +1451,22 @@ none offered must stay byte-for-byte unchanged, telemetry included
 (`NodeResources.engine_packages` is left off the wire when empty); keep the
 tests that hold that.
 
+### Which GPU a Linux node reports
+
+A node publishes one accelerator and admits GPU models against that device's
+memory. `utils/info_gatherer/linux_accelerator.py` (`reported_amd_gpu_device`,
+pure rule in `choose_reported_vendor`) is the one place Linux chooses it:
+telemetry (`_monitor_gpu_linux`) and the worker's memory guards
+(`_local_usable_vram`, `_local_unified_memory_gpu`, `_local_carve_first_gpu`)
+all call it. One vendor present: that vendor. AMD and NVIDIA both present: the
+NVIDIA card, unless the AMD device is a discrete card with more dedicated
+memory. So a PC with a Ryzen's integrated graphics and a GeForce card reports
+the card with no setting; before, it reported the integrated chip and could
+place no GPU model. `SKULK_GPU_TELEMETRY_VENDOR` (`nvidia` or `amd`) remains
+as a pin and must never be the only way a common machine works: the desktop
+apps have no place to set it. Engine lanes are still offered per vendor seen,
+and binding a model to one of several devices is not built.
+
 ### Intelligent fabric (steward)
 Read-only workload assessment uses `GET /models/assessment` and Steward's
 `assess_inference` tool. Shared contracts in `shared/models/inference_assessment.py`
