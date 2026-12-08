@@ -264,3 +264,75 @@ def test_exact_cpu_lane_placement_is_checked_against_system_memory() -> None:
         roomy,
         node_resources={_NODE: resources},
     )
+
+
+def _exact_bare(
+    resources: NodeResources, *, vram_gb: float, build: str | None = None
+) -> str | None:
+    """Create an exact instance whose shard names only the engine; return its lane."""
+    topology = Topology()
+    topology.add_node(_NODE)
+    memory = {_NODE: create_node_memory(Memory.from_gb(64).in_bytes)}
+    placed = next(
+        iter(
+            place_instance(
+                place_instance_command(_card("audio_cpp_speech")),
+                topology,
+                {},
+                memory,
+                {_NODE: create_node_network()},
+                node_resources={_NODE: resources},
+                node_vram={_NODE: Memory.from_gb(16)},
+            ).values()
+        )
+    )
+    assignments = placed.shard_assignments
+    bare = placed.model_copy(
+        update={
+            "shard_assignments": assignments.model_copy(
+                update={
+                    "runner_to_shard": {
+                        runner: shard.model_copy(
+                            update={
+                                "resolved_backend": "audio_cpp_speech",
+                                "resolved_engine_build": build,
+                            }
+                        )
+                        for runner, shard in assignments.runner_to_shard.items()
+                    }
+                }
+            )
+        }
+    )
+    placements = add_instance_to_placements(
+        CreateInstance(instance=bare),
+        topology,
+        {},
+        memory,
+        node_vram={_NODE: Memory.from_gb(vram_gb)},
+        node_resources={_NODE: resources},
+    )
+    shard = next(
+        iter(next(iter(placements.values())).shard_assignments.runner_to_shard.values())
+    )
+    assert shard.resolved_engine_build == _BUILD
+    return shard.resolved_backend
+
+
+def test_exact_placement_naming_only_the_engine_is_admitted_on_its_lane() -> None:
+    """The bare engine resolves to the lane that will run, and its memory is checked."""
+    lane = "audio_cpp_speech-vulkan"
+    resources = NodeResources(
+        backends=frozenset({"audio_cpp_speech", lane}),
+        engine_builds={lane: _BUILD, "audio_cpp_speech": _BUILD},
+    )
+
+    assert _exact_bare(resources, vram_gb=16) == lane
+    assert _exact_bare(resources, vram_gb=16, build=_BUILD) == lane
+    # 2 GB of weights plus the 2 GiB reserve do not fit in 3 GB of GPU memory.
+    with pytest.raises(PlacementError, match="Insufficient"):
+        _exact_bare(resources, vram_gb=3)
+    with pytest.raises(PlacementError, match="verified engine build"):
+        _exact_bare(
+            resources, vram_gb=16, build="audio.cpp-speech@sha256:" + "b" * 64
+        )

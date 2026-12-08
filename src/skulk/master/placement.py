@@ -118,6 +118,7 @@ from skulk.shared.types.worker.runners import RunnerId, ShardAssignments
 from skulk.shared.types.worker.shards import (
     RpcDonorShardMetadata,
     Sharding,
+    ShardMetadata,
     TensorShardMetadata,
 )
 
@@ -241,6 +242,49 @@ def _speech_placement_build(backend: str, resources: NodeResources) -> str | Non
         resources.installable_engine_builds.get(backend)
         if backend in resources.on_demand_backends
         else None
+    )
+
+
+def _resolve_bare_speech_shard(
+    shard: ShardMetadata,
+    resources: NodeResources | None,
+    engine_order: tuple[str, ...],
+) -> ShardMetadata:
+    """Give an exact speech shard that names only the engine a lane and build.
+
+    The bare engine names no compute lane, so nothing could bind a build to
+    it or admit its memory, while the runner would start the best lane the
+    node has. It is resolved here the way an unstamped shard is, among the
+    speech lanes only, so the later footprint check sees the lane that runs.
+
+    Raises:
+        PlacementError: The node has no speech lane for the card, or the
+            shard names a build other than that lane's.
+    """
+    lane = (
+        None
+        if resources is None
+        else resolve_node_backend(
+            frozenset(
+                tag
+                for tag in _card_platform_backends(shard.model_card, resources)
+                if engine_of(tag) == "audio_cpp_speech"
+            ),
+            engine_order,
+            resources.backends,
+        )
+    )
+    if resources is None or lane is None or lane == "audio_cpp_speech":
+        raise PlacementError(
+            "Exact speech placement names no compute lane this node has"
+        )
+    build = _speech_placement_build(lane, resources)
+    if build is None or shard.resolved_engine_build not in (None, build):
+        raise PlacementError(
+            "Exact speech placement lacks a verified engine build for its lane"
+        )
+    return shard.model_copy(
+        update={"resolved_backend": lane, "resolved_engine_build": build}
     )
 
 
@@ -449,6 +493,13 @@ def add_instance_to_placements(
                     raise PlacementError(
                         "Exact music placement requires a ready audio.cpp build for the requested lane"
                     )
+            if shard.resolved_backend == "audio_cpp_speech":
+                resolved_shards[runner_id] = _resolve_bare_speech_shard(
+                    shard,
+                    resources,
+                    _engine_order(shard.model_card, model_engine_orders, launch_order),
+                )
+                continue
             if shard.resolved_backend is not None:
                 if shard.model_card.music is not None:
                     assert resources is not None
