@@ -167,7 +167,10 @@ class AudioCppSpeechServer:
             RuntimeError: The process exited during load, did not become
                 ready before the deadline, or could not claim a port.
         """
-        self.work_dir.mkdir(parents=True, exist_ok=True)
+        # Owner-only: the directory holds this model's server log and the
+        # reference recordings callers upload.
+        self.work_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.work_dir.chmod(0o700)
         for _ in range(3):
             port = _free_loopback_port()
             config_path = self.work_dir / "server.json"

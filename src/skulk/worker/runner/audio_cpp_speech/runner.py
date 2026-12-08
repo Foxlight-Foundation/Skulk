@@ -98,6 +98,8 @@ _SYNTHESIS_OPTIONS: Final[tuple[tuple[str, str], ...]] = (
 the model family's spec declares that option."""
 
 _STREAM_POLL_SECONDS: Final = 0.1
+_STREAM_QUEUE_ITEMS: Final = 32
+"""Pieces of a server stream held for a caller that has not taken them yet."""
 _STREAM_CANCEL_GRACE_SECONDS: Final = 1.0
 """How long an abandoned stream may stay silent before its server is restarted.
 
@@ -562,19 +564,32 @@ class Runner(SpeechRunnerShell):
         server, which cannot be interrupted over HTTP, and the server is
         restarted. Errors from the stream are raised to the caller.
         """
-        items: queue.SimpleQueue[tuple[str, object]] = queue.SimpleQueue()
+        # Bounded, so a caller that is slow to encode or send also slows the
+        # read from the server instead of letting audio pile up in memory.
+        items: queue.Queue[tuple[str, object]] = queue.Queue(
+            maxsize=_STREAM_QUEUE_ITEMS
+        )
         stop = threading.Event()
+
+        def offer(entry: tuple[str, object]) -> bool:
+            """Hand one entry to the caller, giving up once it has left."""
+            while not stop.is_set():
+                try:
+                    items.put(entry, timeout=_STREAM_POLL_SECONDS)
+                except queue.Full:
+                    continue
+                return True
+            return False
 
         def pump() -> None:
             try:
                 with contextlib.closing(stream):
                     for item in stream:
-                        if stop.is_set():
+                        if not offer(("item", item)):
                             return
-                        items.put(("item", item))
-                items.put(("end", None))
+                offer(("end", None))
             except BaseException as error:  # noqa: BLE001 - raised on the caller's thread
-                items.put(("error", error))
+                offer(("error", error))
 
         reader = threading.Thread(
             target=pump, name="audio-cpp-speech-stream", daemon=True

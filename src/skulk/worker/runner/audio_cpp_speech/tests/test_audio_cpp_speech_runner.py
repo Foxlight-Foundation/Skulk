@@ -759,6 +759,27 @@ def test_cancelling_a_delivering_stream_drops_the_connection_only(
     assert client.streams_closed == 1
 
 
+def test_slow_caller_slows_the_read_from_the_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pieces the caller has not taken yet are held in a bounded number."""
+    monkeypatch.setattr(speech_runner, "_STREAM_QUEUE_ITEMS", 2)
+    runner, _sender, _client, _server = _runner(tmp_path)
+    produced: list[int] = []
+
+    def source() -> Generator[int, None, None]:
+        for index in range(50):
+            produced.append(index)
+            yield index
+
+    stream = runner._stream_items(TaskId("slow"), source())
+    assert next(stream) == 0
+    time.sleep(0.5)
+    # One taken, two held, and at most one more waiting to be handed over.
+    assert len(produced) <= 4
+    assert list(stream) == list(range(1, 50))
+
+
 def test_inference_without_a_running_server_ends_the_runner(tmp_path: Path) -> None:
     """A dead server is not papered over; the supervisor replaces the runner."""
     runner, _sender, _client, server = _runner(tmp_path, tasks=[_synthesis()])
