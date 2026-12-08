@@ -1083,3 +1083,41 @@ async def test_remove_service_stops_deletes_the_task_and_clears_state(
         "removed": False,
         "scope": "user",
     }
+
+
+@windows_only
+async def test_remove_service_refuses_destructive_cleanup_when_task_query_fails(
+    tmp_path: Path, scheduler: _Scheduler, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unreadable task stops via service-stop, but state is retained until task deletion succeeds."""
+    assert sys.platform == "win32"
+    from skulk.extensions import _service_registration_windows as windows
+    from skulk.extensions import service_setup
+    from skulk.extensions.runtime_files import write_private
+
+    monkeypatch.setattr(windows, "local_data_directory", lambda: str(tmp_path))
+    configuration = tmp_path / "config"
+    configuration.mkdir()
+    monkeypatch.setattr(service_setup, "SKULK_CONFIG_HOME", configuration)
+    layout = service_registration.owner_layout("user")
+    _prepared(layout, _SERVES)
+    service_registration.register_user(layout, "install")
+    (service,) = scheduler.started
+    _appears(layout.root / "ready", service)
+    write_private(
+        configuration / "managed-service" / "connection.json",
+        service_setup.ServiceConnection(
+            manager_root=str(layout.root), profile_id="a" * 32
+        )
+        .model_dump_json()
+        .encode(),
+    )
+
+    scheduler.readable = False
+    with pytest.raises(ValueError, match="Task Scheduler refused"):
+        await service_setup.remove_service(report=lambda _m: None)
+    assert service.wait(30) == 5
+    assert layout.label in scheduler.tasks
+    assert layout.root.exists()
+    assert (layout.root / service_bootstrap.STOP_REQUEST).exists()
+    assert (configuration / "managed-service" / "connection.json").exists()

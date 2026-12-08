@@ -29,14 +29,18 @@ import sys
 
 assert sys.platform == "win32"
 
+import contextlib
 import ctypes
 import ctypes.wintypes as wt
+import os
 import re
 import subprocess
+import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
+from uuid import uuid4
 
 from skulk.extensions import service_bootstrap
 from skulk.extensions.service_registration import (
@@ -228,10 +232,57 @@ def _stop(layout: WindowsServiceLayout) -> str | None:
     return registered
 
 
+def _disabled_probe_definition(layout: WindowsServiceLayout, base: Path) -> bytes:
+    rendered = layout.definition(base).decode("utf-16")
+    disabled = rendered.replace("<Settings>", "<Settings><Enabled>false</Enabled>", 1)
+    if disabled == rendered:
+        raise ValueError("invalid service definition")
+    return disabled.encode("utf-16")
+
+
+def _confirm_task_absent(layout: WindowsServiceLayout) -> None:
+    """Confirm Task Scheduler answers and holds no task under ``layout.label``.
+
+    ``_definition`` returns ``None`` both when no task exists and when Task
+    Scheduler failed, timed out, or refused to print an existing task. Creating
+    a switched-off probe without ``/F`` is refused whenever any task already
+    occupies the name or Task Scheduler is unavailable, and is deleted at once
+    when the name was genuinely free.
+    """
+    disabled_xml = _disabled_probe_definition(
+        layout, service_bootstrap.current_base()
+    )
+    probe_dir: Path | None = None
+    try:
+        root_usable = is_private_directory(layout.root)
+    except FileNotFoundError:
+        root_usable = False
+    if root_usable:
+        definition = layout.root / "service-task.xml"
+    else:
+        probe_dir = (
+            Path(tempfile.gettempdir())
+            / f"skulk-task-{os.getpid()}-{uuid4().hex[:8]}"
+        )
+        private_directory(probe_dir)
+        definition = probe_dir / "service-task.xml"
+    write_private(definition, disabled_xml)
+    try:
+        _schedule("/Create", "/TN", layout.label, "/XML", str(definition))
+        _schedule("/Delete", "/TN", layout.label, "/F")
+    finally:
+        remove_private(definition)
+        if probe_dir is not None:
+            with contextlib.suppress(OSError):
+                probe_dir.rmdir()
+
+
 def _uninstall(layout: WindowsServiceLayout) -> None:
     registered = _stop(layout)
     if registered is not None:
         _schedule("/Delete", "/TN", layout.label, "/F")
+        return
+    _confirm_task_absent(layout)
 
 
 def _install(layout: WindowsServiceLayout) -> None:

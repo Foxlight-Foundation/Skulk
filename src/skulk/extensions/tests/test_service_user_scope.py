@@ -1373,3 +1373,100 @@ async def test_remove_service_refuses_attached_node_foreign_config_and_active_ow
 
     again = await service_setup.remove_service(report=lambda _m: None)
     assert again == {"removed": False, "scope": "user"}
+
+
+async def test_remove_service_serializes_against_concurrent_setup_through_deletion(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Setup and attachment remain fenced until service tree deletion completes."""
+    import threading
+
+    from skulk.extensions.runtime_artifacts import QualifiedHost
+    from skulk.utils.runtime_files import RuntimeLock
+
+    layout = _user_layout(tmp_path, "macos-arm64")
+    config = (tmp_path / "config").resolve()
+    config.mkdir()
+    root = layout.root
+    private_directory(root)
+
+    def fixed_layout(_scope: str) -> ServiceLayout:
+        return layout
+
+    def ignore_path(_path: Path) -> None:
+        return None
+
+    monkeypatch.setattr(service_setup, "owner_layout", fixed_layout)
+    monkeypatch.setattr(service_setup, "SKULK_CONFIG_HOME", config)
+    monkeypatch.setattr(service_setup, "has_root_authority", lambda: False)
+    monkeypatch.setattr(service_setup, "has_borrowed_identity", lambda: False)
+    monkeypatch.setattr(
+        service_setup,
+        "measure_host",
+        lambda: QualifiedHost("macos-arm64", "3.13.13", "1.5.2", "b" * 64),
+    )
+    monkeypatch.setattr(service_setup, "service_source_identity", lambda: "c" * 64)
+    monkeypatch.setattr(service_setup, "_not_translocated", ignore_path)
+    monkeypatch.setattr(service_setup, "_outside_checkout", ignore_path)
+
+    write_private(
+        root / "setup.json",
+        SetupOperation(
+            operation_id="b" * 32,
+            profile_id="a" * 32,
+            skulk_build_sha256="c" * 64,
+            source_sha256="d" * 64,
+            configuration_directory=str(config),
+            phase="preparing",
+        )
+        .model_dump_json()
+        .encode(),
+    )
+    write_private(
+        config / "managed-service" / "connection.json",
+        ServiceConnection(manager_root=str(root), profile_id="a" * 32)
+        .model_dump_json()
+        .encode(),
+    )
+
+    entered_delete = threading.Event()
+    allow_delete = threading.Event()
+    real_retire = service_setup._retire_and_remove_service_tree  # pyright: ignore[reportPrivateUsage]
+
+    def gated_retire(
+        target_root: Path,
+        *,
+        scope: service_setup.ServiceScope,
+        held_root_locks: list[RuntimeLock],
+    ) -> bool:
+        entered_delete.set()
+        assert allow_delete.wait(timeout=5.0)
+        return real_retire(target_root, scope=scope, held_root_locks=held_root_locks)
+
+    async def fake_register(_actual: object, _action: str) -> None:
+        # While uninstall runs, attachment.lock must already be held so no node
+        # can attach mid-teardown.
+        with pytest.raises(BlockingIOError):
+            RuntimeLock(root, "attachment.lock")
+
+    monkeypatch.setattr(service_setup, "_register", fake_register)
+    monkeypatch.setattr(service_setup, "_retire_and_remove_service_tree", gated_retire)
+
+    removal = asyncio.create_task(service_setup.remove_service(report=lambda _m: None))
+    await asyncio.to_thread(entered_delete.wait, 5.0)
+    try:
+        # Both same-config and different-config setup_service calls are blocked
+        # while tree deletion is still in progress.
+        with pytest.raises(BlockingIOError):
+            await service_setup.setup_service("user", report=lambda _m: None)
+        other_config = (tmp_path / "other-config").resolve()
+        other_config.mkdir()
+        monkeypatch.setattr(service_setup, "SKULK_CONFIG_HOME", other_config)
+        with pytest.raises(BlockingIOError):
+            await service_setup.setup_service("user", report=lambda _m: None)
+    finally:
+        monkeypatch.setattr(service_setup, "SKULK_CONFIG_HOME", config)
+        allow_delete.set()
+    outcome = await removal
+    assert outcome == {"removed": True, "scope": "user"}
+    assert not root.exists()

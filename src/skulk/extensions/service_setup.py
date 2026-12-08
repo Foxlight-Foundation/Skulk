@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import getpass
 import json
+import os
 import shutil
 import sqlite3
 import sys
@@ -78,6 +79,7 @@ from skulk.utils.runtime_files import (
     has_borrowed_identity,
     has_root_authority,
     is_private_directory,
+    sync_directory,
 )
 
 # The service's bootstrap verifies the seal of its whole copied runtime (every
@@ -401,21 +403,23 @@ async def setup_service(
     _not_translocated(base)
     _outside_checkout(base)
     _outside_checkout(configuration)
-    host = await asyncio.to_thread(measure_host)
-    source_identity = await asyncio.to_thread(service_source_identity)
-    # First installation needs a root-owned parent before the owner can lock its
-    # state. Existing healthy registrations can be verified without another sudo
-    # prompt; all repair paths still validate that parent through the fixed helper.
+    lifecycle_fences = _acquire_lifecycle_fences(configuration, layout)
+    lock: RuntimeLock | None = None
     try:
-        # Interrupted initial preparation may leave an empty root-owned leaf.
-        # The privileged helper must adopt or reject it before owner-side locking.
-        prepared = not is_private_directory(layout.root)
-    except FileNotFoundError:
-        prepared = True
-    if prepared:
-        await finish_runtime_work(asyncio.create_task(_register(layout, "prepare")))
-    lock = RuntimeLock(layout.root, "setup.lock")
-    try:
+        host = await asyncio.to_thread(measure_host)
+        source_identity = await asyncio.to_thread(service_source_identity)
+        # First installation needs a root-owned parent before the owner can lock its
+        # state. Existing healthy registrations can be verified without another sudo
+        # prompt; all repair paths still validate that parent through the fixed helper.
+        try:
+            # Interrupted initial preparation may leave an empty root-owned leaf.
+            # The privileged helper must adopt or reject it before owner-side locking.
+            prepared = not is_private_directory(layout.root)
+        except FileNotFoundError:
+            prepared = True
+        if prepared:
+            await finish_runtime_work(asyncio.create_task(_register(layout, "prepare")))
+        lock = RuntimeLock(layout.root, "setup.lock")
 
         async def install() -> SetupOperation:
             refresh = False
@@ -657,7 +661,9 @@ async def setup_service(
 
         return await finish_runtime_work(asyncio.create_task(install()))
     finally:
-        lock.close()
+        if lock is not None:
+            lock.close()
+        _close_locks(lifecycle_fences)
 
 
 async def service_status() -> dict[str, str | bool]:
@@ -688,14 +694,30 @@ async def service_status() -> dict[str, str | bool]:
     }
 
 
-def _lock_free(directory: Path, name: str) -> bool:
-    if not (directory / name).exists():
-        return True
+def _close_locks(locks: list[RuntimeLock]) -> None:
+    for held in reversed(locks):
+        held.close()
+    locks.clear()
+
+
+def _acquire_lifecycle_fences(
+    configuration: Path, layout: OwnerLayout
+) -> list[RuntimeLock]:
+    """Serialize service setup and removal outside the deletable service root."""
+    fences: list[RuntimeLock] = []
     try:
-        RuntimeLock(directory, name).close()
-    except BlockingIOError:
-        return False
-    return True
+        fences.append(RuntimeLock(configuration / ".service-lifecycle", "setup.lock"))
+        if layout.scope == "user":
+            fences.append(
+                RuntimeLock(
+                    layout.root.parent / f".{layout.root.name}-lifecycle",
+                    "setup.lock",
+                )
+            )
+    except BaseException:
+        _close_locks(fences)
+        raise
+    return fences
 
 
 def _owned_child_directory(path: Path) -> bool:
@@ -708,40 +730,53 @@ def _owned_child_directory(path: Path) -> bool:
     return True
 
 
-def _all_service_locks_free(root: Path) -> bool:
-    for name in (service_bootstrap.LIFETIME_LOCK, "manager.lock", "installer.lock"):
-        if not _lock_free(root, name):
-            return False
-    installations_dir = root / "installations"
-    if not _owned_child_directory(installations_dir):
-        return True
-    for installation in installations_dir.iterdir():
-        try:
-            custody = examine(installation)
-        except FileNotFoundError:
-            continue
-        if custody.kind == "file":
-            continue
-        if custody.kind != "directory" or not custody.owned:
-            raise ValueError("existing service state ownership differs")
-        for name in ("manager.lock", "service.lock", "supervisor.lock"):
-            if not _lock_free(installation, name):
-                return False
-        installer_dir = installation / "installer"
-        if _owned_child_directory(installer_dir) and not _lock_free(
-            installer_dir, "installer.lock"
+def _try_acquire_all_service_locks(root: Path) -> list[RuntimeLock] | None:
+    """Acquire and hold every service and installation lock under ``root``."""
+    acquired: list[RuntimeLock] = []
+    try:
+        for name in (
+            service_bootstrap.LIFETIME_LOCK,
+            "manager.lock",
+            "installer.lock",
         ):
-            return False
-    return True
+            acquired.append(RuntimeLock(root, name))
+        installations_dir = root / "installations"
+        if not _owned_child_directory(installations_dir):
+            return acquired
+        for installation in sorted(installations_dir.iterdir()):
+            try:
+                custody = examine(installation)
+            except FileNotFoundError:
+                continue
+            if custody.kind == "file":
+                continue
+            if custody.kind != "directory" or not custody.owned:
+                raise ValueError("existing service state ownership differs")
+            for name in ("manager.lock", "service.lock", "supervisor.lock"):
+                acquired.append(RuntimeLock(installation, name))
+            installer_dir = installation / "installer"
+            if _owned_child_directory(installer_dir):
+                acquired.append(RuntimeLock(installer_dir, "installer.lock"))
+        return acquired
+    except BlockingIOError:
+        _close_locks(acquired)
+        return None
+    except BaseException:
+        _close_locks(acquired)
+        raise
 
 
-def _quiesce_service_locks(root: Path, seconds: float) -> bool:
+def _acquire_quiesced_service_locks(
+    root: Path, seconds: float
+) -> list[RuntimeLock] | None:
     deadline = time.monotonic() + seconds
-    while not _all_service_locks_free(root):
+    while True:
+        acquired = _try_acquire_all_service_locks(root)
+        if acquired is not None:
+            return acquired
         if time.monotonic() >= deadline:
-            return False
+            return None
         time.sleep(0.25)
-    return True
 
 
 def _remove_connection_record(configuration: Path) -> bool:
@@ -756,28 +791,66 @@ def _remove_connection_record(configuration: Path) -> bool:
     return existed
 
 
-def _remove_service_tree(root: Path, *, scope: ServiceScope) -> bool:
+def _retire_and_remove_service_tree(
+    root: Path,
+    *,
+    scope: ServiceScope,
+    held_root_locks: list[RuntimeLock],
+) -> bool:
+    """Retire and delete ``root`` without exposing an unlocked live tree."""
     try:
         if not is_private_directory(root):
             raise ValueError("existing service state ownership differs")
     except FileNotFoundError:
+        _close_locks(held_root_locks)
         return False
     if scope == "system":
+        lock_names = {lock.path.name for lock in held_root_locks if lock.path.parent == root}
         entries = list(root.iterdir())
         for child in entries:
+            if child.name in lock_names:
+                continue
             if examine(child).kind == "directory":
                 shutil.rmtree(child)
             else:
                 child.unlink(missing_ok=True)
+        for held in reversed(held_root_locks):
+            if held.path.parent == root:
+                held.path.unlink(missing_ok=True)
+            held.close()
+        held_root_locks.clear()
         with contextlib.suppress(OSError):
             root.rmdir()
         return bool(entries) or not root.exists()
+    retired = root.parent / f".{root.name}.removing-{uuid4().hex[:8]}"
+    if sys.platform != "win32":
+        # POSIX permits atomic directory rename while lock descriptors inside
+        # ``root`` remain open, so no unlocked path ever exists at ``root``.
+        os.replace(root, retired)
+        with contextlib.suppress(OSError):
+            sync_directory(root.parent)
+        _close_locks(held_root_locks)
+    else:
+        # Windows requires handles inside ``root`` to close before rename; the
+        # outer lifecycle fences remain held until ``retired`` is removed.
+        _close_locks(held_root_locks)
+        deadline = time.monotonic() + _REMOVE_DELETE_SECONDS
+        while True:
+            try:
+                if not is_private_directory(root):
+                    raise ValueError("existing service state ownership differs")
+                os.replace(root, retired)
+                break
+            except FileNotFoundError:
+                return True
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.25)
     deadline = time.monotonic() + _REMOVE_DELETE_SECONDS
     while True:
         try:
-            if not is_private_directory(root):
-                raise ValueError("existing service state ownership differs")
-            shutil.rmtree(root)
+            shutil.rmtree(retired)
             return True
         except FileNotFoundError:
             return True
@@ -826,21 +899,40 @@ async def remove_service(
     except FileNotFoundError:
         root_exists = False
     had_unit = await asyncio.to_thread(has_registered_service, layout)
-    if not root_exists:
-        if had_unit or layout.scope == "user":
+    if not root_exists and previous is None and not had_unit:
+        if sys.platform == "win32":
+            # Task Scheduler queries cannot distinguish an absent task from an
+            # unreadable one; verify authoritative absence before reporting clean.
             await finish_runtime_work(
                 asyncio.create_task(_register(layout, "uninstall"))
             )
-        removed_connection = await asyncio.to_thread(
-            _remove_connection_record, configuration
-        )
         return {
-            "removed": bool(had_unit or removed_connection),
+            "removed": False,
             "scope": resolved_scope,
         }
-    lock = RuntimeLock(layout.root, "setup.lock")
-    closed = False
+    lifecycle_fences = _acquire_lifecycle_fences(configuration, layout)
+    held_root_locks: list[RuntimeLock] = []
     try:
+        try:
+            if not is_private_directory(layout.root):
+                raise ValueError("existing service state ownership differs")
+            root_exists = True
+        except FileNotFoundError:
+            root_exists = False
+        had_unit = await asyncio.to_thread(has_registered_service, layout)
+        if not root_exists:
+            if had_unit or layout.scope == "user":
+                await finish_runtime_work(
+                    asyncio.create_task(_register(layout, "uninstall"))
+                )
+            removed_connection = await asyncio.to_thread(
+                _remove_connection_record, configuration
+            )
+            return {
+                "removed": bool(had_unit or removed_connection),
+                "scope": resolved_scope,
+            }
+        held_root_locks.append(RuntimeLock(layout.root, "setup.lock"))
         try:
             operation = SetupOperation.model_validate_json(
                 read_private(layout.root / "setup.json")
@@ -882,37 +974,42 @@ async def remove_service(
             raise ServiceRemovalRefusedError(
                 "Skulk already has a different local service profile"
             )
-        if not _lock_free(layout.root, "attachment.lock"):
+        try:
+            held_root_locks.append(RuntimeLock(layout.root, "attachment.lock"))
+        except BlockingIOError:
             raise ServiceRemovalRefusedError(
                 "stop Skulk before removing the plugin service"
-            )
+            ) from None
         report("Stopping and unregistering the plugin service...")
         if had_unit or layout.scope == "user":
             await finish_runtime_work(
                 asyncio.create_task(_register(layout, "uninstall"))
             )
-        if not await asyncio.to_thread(
-            _quiesce_service_locks, layout.root, _REMOVE_QUIESCE_SECONDS
-        ):
+        quiesced = await asyncio.to_thread(
+            _acquire_quiesced_service_locks, layout.root, _REMOVE_QUIESCE_SECONDS
+        )
+        if quiesced is None:
             raise ServiceRemovalRefusedError(
                 "a plugin process is still stopping; wait a moment and rerun remove"
             )
-        lock.close()
-        closed = True
+        held_root_locks.extend(quiesced)
         report("Removing local plugin service state...")
         removed_connection = await asyncio.to_thread(
             _remove_connection_record, configuration
         )
         removed_tree = await asyncio.to_thread(
-            _remove_service_tree, layout.root, scope=resolved_scope
+            _retire_and_remove_service_tree,
+            layout.root,
+            scope=resolved_scope,
+            held_root_locks=held_root_locks,
         )
         return {
             "removed": bool(had_unit or removed_connection or removed_tree),
             "scope": resolved_scope,
         }
     finally:
-        if not closed:
-            lock.close()
+        _close_locks(held_root_locks)
+        _close_locks(lifecycle_fences)
 
 
 class _ServiceArguments(argparse.Namespace):
