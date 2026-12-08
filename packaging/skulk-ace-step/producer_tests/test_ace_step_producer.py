@@ -135,7 +135,7 @@ def fixture(root: Path) -> Fixture:
     canonical.write_text('"""Canonical source contract fixture."""\n')
     for name in ADAPTER_MODULES:
         if name in ("contracts.py", "audio_separation.py"):
-            (wrapper / name).symlink_to("../../../src/contract.py")
+            (wrapper / name).symlink_to(Path("..", "..", "..", "src", "contract.py"))
         else:
             (wrapper / name).write_bytes(
                 b"" if name == "py.typed" else b'"""Adapter fixture."""\n'

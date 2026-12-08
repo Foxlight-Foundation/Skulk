@@ -126,6 +126,7 @@ jobs:
         shell: pwsh
         run: |
           git config --global core.symlinks true
+          git config --global core.autocrlf false
           $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
           foreach ($dir in @((Split-Path -Parent $env:GITHUB_WORKSPACE), $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP)) {
             New-Item -ItemType Directory -Force -Path $dir | Out-Null

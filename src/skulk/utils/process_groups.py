@@ -7,8 +7,8 @@ import signal
 import subprocess
 import sys
 import time
-from types import SimpleNamespace
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Protocol
 from weakref import WeakKeyDictionary
 
 import psutil
@@ -16,7 +16,7 @@ import psutil
 if sys.platform == "win32":
     import ctypes
     import ctypes.wintypes as wt
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _WAIT_OBJECT_0 = 0
@@ -28,6 +28,8 @@ if sys.platform == "win32":
     _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 
     class _JobBasicLimits(ctypes.Structure):
+        LimitFlags: int
+        ActiveProcessLimit: int
         _fields_ = (
             ("PerProcessUserTimeLimit", ctypes.c_int64),
             ("PerJobUserTimeLimit", ctypes.c_int64),
@@ -51,6 +53,7 @@ if sys.platform == "win32":
         )
 
     class _JobExtendedLimits(ctypes.Structure):
+        BasicLimitInformation: _JobBasicLimits
         _fields_ = (
             ("BasicLimitInformation", _JobBasicLimits),
             ("IoInfo", _IoCounters),
@@ -62,7 +65,9 @@ if sys.platform == "win32":
 
     _kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wt.LPCWSTR)
     _kernel32.CreateJobObjectW.restype = wt.HANDLE
-    _create_job: Callable[..., int | None] = _kernel32.CreateJobObjectW
+    _create_job: Callable[[object, str | None], int | None] = (
+        _kernel32.CreateJobObjectW
+    )
 
     _kernel32.SetInformationJobObject.argtypes = (
         wt.HANDLE,
@@ -71,7 +76,9 @@ if sys.platform == "win32":
         wt.DWORD,
     )
     _kernel32.SetInformationJobObject.restype = wt.BOOL
-    _set_job_info: Callable[..., int] = _kernel32.SetInformationJobObject
+    _set_job_info: Callable[[int, int, object, int], int] = (
+        _kernel32.SetInformationJobObject
+    )
 
     _kernel32.QueryInformationJobObject.argtypes = (
         wt.HANDLE,
@@ -81,42 +88,47 @@ if sys.platform == "win32":
         ctypes.POINTER(wt.DWORD),
     )
     _kernel32.QueryInformationJobObject.restype = wt.BOOL
-    _query_job_info: Callable[..., int] = _kernel32.QueryInformationJobObject
+    _query_job_info: Callable[[int, int, object, int, object], int] = (
+        _kernel32.QueryInformationJobObject
+    )
 
     _kernel32.AssignProcessToJobObject.argtypes = (wt.HANDLE, wt.HANDLE)
     _kernel32.AssignProcessToJobObject.restype = wt.BOOL
-    _assign_job: Callable[..., int] = _kernel32.AssignProcessToJobObject
+    _assign_job: Callable[[int, int], int] = _kernel32.AssignProcessToJobObject
 
     _kernel32.TerminateJobObject.argtypes = (wt.HANDLE, wt.UINT)
     _kernel32.TerminateJobObject.restype = wt.BOOL
-    _terminate_job: Callable[..., int] = _kernel32.TerminateJobObject
+    _terminate_job: Callable[[int, int], int] = _kernel32.TerminateJobObject
 
     _kernel32.TerminateProcess.argtypes = (wt.HANDLE, wt.UINT)
     _kernel32.TerminateProcess.restype = wt.BOOL
-    _terminate_process: Callable[..., int] = _kernel32.TerminateProcess
+    _terminate_process: Callable[[int, int], int] = _kernel32.TerminateProcess
 
     _kernel32.WaitForSingleObject.argtypes = (wt.HANDLE, wt.DWORD)
     _kernel32.WaitForSingleObject.restype = wt.DWORD
-    _wait_single: Callable[..., int] = _kernel32.WaitForSingleObject
+    _wait_single: Callable[[int, int], int] = _kernel32.WaitForSingleObject
 
     _kernel32.GetExitCodeProcess.argtypes = (wt.HANDLE, ctypes.POINTER(wt.DWORD))
     _kernel32.GetExitCodeProcess.restype = wt.BOOL
-    _get_exit_code: Callable[..., int] = _kernel32.GetExitCodeProcess
+    _get_exit_code: Callable[[int, object], int] = _kernel32.GetExitCodeProcess
 
     _kernel32.OpenProcess.argtypes = (wt.DWORD, wt.BOOL, wt.DWORD)
     _kernel32.OpenProcess.restype = wt.HANDLE
-    _open_process: Callable[..., int | None] = _kernel32.OpenProcess
+    _open_process: Callable[[int, bool, int], int | None] = _kernel32.OpenProcess
 
     _kernel32.CloseHandle.argtypes = (wt.HANDLE,)
     _kernel32.CloseHandle.restype = wt.BOOL
-    _close_handle: Callable[..., int] = _kernel32.CloseHandle
+    _close_handle: Callable[[int], int] = _kernel32.CloseHandle
 
     _ATTACHED_JOBS: WeakKeyDictionary[subprocess.Popen[Any], int] = WeakKeyDictionary()
 
     def _process_handle[Output: (str, bytes)](
         process: subprocess.Popen[Output],
     ) -> int:
-        return int(process._handle)  # pyright: ignore[reportPrivateUsage]
+        raw_handle: object = getattr(process, "_handle", None)
+        if not isinstance(raw_handle, int):
+            raise RuntimeError("Windows subprocess lacks a Win32 process handle")
+        return raw_handle
 
     def attach_windows_process_job[Output: (str, bytes)](
         process: subprocess.Popen[Output], *, kill_on_close: bool = False
@@ -159,6 +171,8 @@ if sys.platform == "win32":
         count = 64
         while True:
             class _PidList(ctypes.Structure):
+                NumberOfProcessIdsInList: int
+                ProcessIdList: Sequence[int]
                 _fields_ = (
                     ("NumberOfAssignedProcesses", wt.DWORD),
                     ("NumberOfProcessIdsInList", wt.DWORD),
@@ -192,9 +206,33 @@ else:
         del process, kill_on_close
 
 
+class ProcessExitObservation(Protocol):
+    """Platform-neutral shape matching ``os.waitid_result`` fields."""
+
+    @property
+    def si_pid(self) -> int: ...
+    @property
+    def si_uid(self) -> int: ...
+    @property
+    def si_signo(self) -> int: ...
+    @property
+    def si_status(self) -> int: ...
+    @property
+    def si_code(self) -> int: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _WindowsProcessExit:
+    si_pid: int
+    si_uid: int
+    si_signo: int
+    si_status: int
+    si_code: int
+
+
 def observe_process_exit[Output: (str, bytes)](
     process: subprocess.Popen[Output],
-) -> os.waitid_result | SimpleNamespace | None:
+) -> ProcessExitObservation | None:
     """Observe an owned child's exit without reaping it or releasing its PID.
 
     Return None while running, otherwise its exit status. Callers must not
@@ -205,8 +243,12 @@ def observe_process_exit[Output: (str, bytes)](
         if _wait_single(process_handle, 0) != _WAIT_OBJECT_0:
             return None
         code = wt.DWORD()
-        status = int(code.value) if _get_exit_code(process_handle, ctypes.byref(code)) else 1
-        return SimpleNamespace(
+        status = (
+            int(code.value)
+            if _get_exit_code(process_handle, ctypes.byref(code))
+            else 1
+        )
+        return _WindowsProcessExit(
             si_pid=process.pid,
             si_uid=0,
             si_signo=0,
@@ -294,7 +336,7 @@ def terminate_process_group[Output: (str, bytes)](
             _ = _terminate_process(process_handle, 1)
             if confirm_members and member_handles:
                 deadline = time.monotonic() + 3
-                remaining = list(member_handles)
+                remaining: list[int] = list(member_handles)
                 while remaining:
                     remaining = [
                         handle

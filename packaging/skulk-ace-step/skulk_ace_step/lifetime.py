@@ -86,6 +86,100 @@ if sys.platform == "win32":
     _kernel32.CloseHandle.restype = wt.BOOL
     _close_handle: Callable[[int], int] = _kernel32.CloseHandle
 
+    def _start_windows_guardian(parent_pid: int, drain_handle: int | None) -> None:
+        if parent_pid <= 1:
+            raise ValueError(
+                "native music requires its actual supervisor and a private process session"
+            )
+        try:
+            parent_proc = psutil.Process(parent_pid)
+            if not parent_proc.is_running():
+                raise ValueError(
+                    "native music requires its actual supervisor and a private process session"
+                )
+            parent_created = parent_proc.create_time()
+        except psutil.NoSuchProcess:
+            raise ValueError(
+                "native music requires its actual supervisor and a private process session"
+            ) from None
+
+        leader = os.getpid()
+        leader_created = psutil.Process().create_time()
+
+        job = _create_job(None, None)
+        if not job:
+            raise ctypes.WinError(ctypes.get_last_error(), "CreateJobObject")
+        limits = _JobExtendedLimits()
+        # Allow ONLY the explicit detached guardian to break away from this job;
+        # all ordinary descendants stay inside the job even with close_fds=True.
+        limits.BasicLimitInformation.LimitFlags = (
+            0x00000800  # JOB_OBJECT_LIMIT_BREAKAWAY_OK
+        )
+        if not _set_job_info(
+            job, 9, ctypes.byref(limits), ctypes.sizeof(limits)
+        ) or not _assign_job(job, _current_process()):
+            _ = _close_handle(job)
+            raise ctypes.WinError(ctypes.get_last_error(), "AssignProcessToJobObject")
+        if not _set_handle_info(job, 0x00000001, 0x00000001):
+            _ = _close_handle(job)
+            raise ctypes.WinError(ctypes.get_last_error(), "SetHandleInformation")
+        _win_owned_jobs.append(job)
+
+        read_fd, write_fd = os.pipe()
+        os.set_inheritable(write_fd, True)
+        win_write = int(msvcrt.get_osfhandle(write_fd))
+        try:
+            # close_fds=False lets the detached guardian inherit the service/source
+            # children-fence handles (plus drain_handle and job) just like fork().
+            # Keep stdin/stdout/stderr isolated via DEVNULL so the leader's control
+            # pipes are never held open by the guardian.
+            _ = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    "-c",
+                    _WINDOWS_GUARD_CODE,
+                    str(parent_pid),
+                    repr(parent_created),
+                    str(leader),
+                    repr(leader_created),
+                    str(job),
+                    str(win_write),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=False,
+                creationflags=(
+                    subprocess.CREATE_NEW_PROCESS_GROUP
+                    | 0x00000008  # DETACHED_PROCESS
+                    | 0x01000000  # CREATE_BREAKAWAY_FROM_JOB
+                ),
+            )
+        finally:
+            os.close(write_fd)
+            # Prevent non-guardian children from inheriting the job handle itself.
+            _ = _set_handle_info(job, 0x00000001, 0)
+
+        armed: list[bytes] = []
+
+        def read_arm() -> None:
+            with suppress(OSError):
+                armed.append(os.read(read_fd, 1))
+
+        try:
+            reader = threading.Thread(target=read_arm, daemon=True)
+            reader.start()
+            reader.join(timeout=5.0)
+            if reader.is_alive() or armed != [b"1"]:
+                raise RuntimeError("native music custody guardian did not arm")
+        finally:
+            with suppress(OSError):
+                os.close(read_fd)
+            if drain_handle is not None:
+                _ = _close_handle(drain_handle)
+
 _WINDOWS_GUARD_CODE = """
 import ctypes, ctypes.wintypes as wt, os, sys, time
 import psutil
@@ -246,100 +340,6 @@ def _anchor(armed: int, drain: int | None) -> None:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     while True:
         signal.pause()
-
-
-def _start_windows_guardian(parent_pid: int, drain_handle: int | None) -> None:
-    assert sys.platform == "win32"
-    if parent_pid <= 1:
-        raise ValueError(
-            "native music requires its actual supervisor and a private process session"
-        )
-    try:
-        parent_proc = psutil.Process(parent_pid)
-        if not parent_proc.is_running():
-            raise ValueError(
-                "native music requires its actual supervisor and a private process session"
-            )
-        parent_created = parent_proc.create_time()
-    except psutil.NoSuchProcess:
-        raise ValueError(
-            "native music requires its actual supervisor and a private process session"
-        ) from None
-
-    leader = os.getpid()
-    leader_created = psutil.Process().create_time()
-
-    job = _create_job(None, None)
-    if not job:
-        raise ctypes.WinError(ctypes.get_last_error(), "CreateJobObject")
-    limits = _JobExtendedLimits()
-    # Allow ONLY the explicit detached guardian to break away from this job;
-    # all ordinary descendants stay inside the job even with close_fds=True.
-    limits.BasicLimitInformation.LimitFlags = 0x00000800  # JOB_OBJECT_LIMIT_BREAKAWAY_OK
-    if not _set_job_info(
-        job, 9, ctypes.byref(limits), ctypes.sizeof(limits)
-    ) or not _assign_job(job, _current_process()):
-        _ = _close_handle(job)
-        raise ctypes.WinError(ctypes.get_last_error(), "AssignProcessToJobObject")
-    if not _set_handle_info(job, 0x00000001, 0x00000001):
-        _ = _close_handle(job)
-        raise ctypes.WinError(ctypes.get_last_error(), "SetHandleInformation")
-    _win_owned_jobs.append(job)
-
-    read_fd, write_fd = os.pipe()
-    os.set_inheritable(write_fd, True)
-    win_write = int(msvcrt.get_osfhandle(write_fd))
-    try:
-        # close_fds=False lets the detached guardian inherit the service/source
-        # children-fence handles (plus drain_handle and job) just like fork().
-        # Keep stdin/stdout/stderr isolated via DEVNULL so the leader's control
-        # pipes are never held open by the guardian.
-        _ = subprocess.Popen(
-            [
-                sys.executable,
-                "-I",
-                "-B",
-                "-c",
-                _WINDOWS_GUARD_CODE,
-                str(parent_pid),
-                repr(parent_created),
-                str(leader),
-                repr(leader_created),
-                str(job),
-                str(win_write),
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=False,
-            creationflags=(
-                subprocess.CREATE_NEW_PROCESS_GROUP
-                | 0x00000008  # DETACHED_PROCESS
-                | 0x01000000  # CREATE_BREAKAWAY_FROM_JOB
-            ),
-        )
-    finally:
-        os.close(write_fd)
-        # Prevent non-guardian children from inheriting the job handle itself.
-        _ = _set_handle_info(job, 0x00000001, 0)
-
-    armed: list[bytes] = []
-
-    def read_arm() -> None:
-        with suppress(OSError):
-            armed.append(os.read(read_fd, 1))
-
-    try:
-        reader = threading.Thread(target=read_arm, daemon=True)
-        reader.start()
-        reader.join(timeout=5.0)
-        if reader.is_alive() or armed != [b"1"]:
-            raise RuntimeError("native music custody guardian did not arm")
-    finally:
-        with suppress(OSError):
-            os.close(read_fd)
-        if drain_handle is not None:
-            _ = _close_handle(drain_handle)
 
 
 def start_parent_guardian(

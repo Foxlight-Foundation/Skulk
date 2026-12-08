@@ -85,7 +85,7 @@ def fixture(root: Path) -> Fixture:
     contract.write_text('"""Canonical fixture contract."""\n')
     for filename in ADAPTER_MODULES:
         if filename == "contracts.py":
-            (wrapper / filename).symlink_to("../../../src/contract.py")
+            (wrapper / filename).symlink_to(Path("..", "..", "..", "src", "contract.py"))
         else:
             (wrapper / filename).write_text('"""Test adapter module."""\n')
     (wrapper.parent / "source.json").write_text(

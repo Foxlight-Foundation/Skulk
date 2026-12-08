@@ -89,30 +89,12 @@ if sys.platform == "win32":
     _kernel32.GetCurrentProcess.restype = wt.HANDLE
     _current_process: Callable[[], int] = _kernel32.GetCurrentProcess
 
-
-class Arguments(argparse.Namespace):
-    """Typed private local CLI arguments, never an exposed HTTP surface."""
-
-    job: Path | None
-    serve: Path | None
-    parent_pid: int
-
-
-def main() -> None:
-    """Run a strict job or resident model; stop its group when the owner dies."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--job", type=Path)
-    mode.add_argument("--serve", type=Path)
-    parser.add_argument("--parent-pid", type=int, required=True)
-    arguments = Arguments()
-    parser.parse_args(namespace=arguments)
-    if sys.platform == "win32":
-        if arguments.parent_pid <= 1:
+    def _arm_windows_parent_job(parent_pid: int) -> None:
+        if parent_pid <= 1:
             raise ValueError(
                 "native separation requires a supervised private process session"
             )
-        parent_handle = _open_process(0x00100000, False, arguments.parent_pid)
+        parent_handle = _open_process(0x00100000, False, parent_pid)
         if not parent_handle or _wait_single(parent_handle, 0) != 0x00000102:
             raise ValueError(
                 "native separation requires a supervised private process session"
@@ -133,6 +115,27 @@ def main() -> None:
             os._exit(1)
 
         threading.Thread(target=reap, daemon=True).start()
+
+
+class Arguments(argparse.Namespace):
+    """Typed private local CLI arguments, never an exposed HTTP surface."""
+
+    job: Path | None
+    serve: Path | None
+    parent_pid: int
+
+
+def main() -> None:
+    """Run a strict job or resident model; stop its group when the owner dies."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--job", type=Path)
+    mode.add_argument("--serve", type=Path)
+    parser.add_argument("--parent-pid", type=int, required=True)
+    arguments = Arguments()
+    parser.parse_args(namespace=arguments)
+    if sys.platform == "win32":
+        _arm_windows_parent_job(arguments.parent_pid)
     else:
         if arguments.parent_pid <= 1 or os.getpid() != os.getpgrp():
             raise ValueError(
