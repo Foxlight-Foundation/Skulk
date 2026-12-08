@@ -13,6 +13,7 @@ from typing import ClassVar, cast
 import numpy as np
 import pytest
 
+from skulk.worker.runner.audio_cpp_speech import client as client_module
 from skulk.worker.runner.audio_cpp_speech import codec
 from skulk.worker.runner.audio_cpp_speech.client import (
     STREAM_FLUSH_SILENCE_SECONDS,
@@ -500,3 +501,15 @@ def test_finished_conversion_is_not_killed_between_output_and_exit(
 
     for _ in range(5):
         assert codec._run_ffmpeg(["-f", "wav"], b"recording") == b"converted"
+
+
+def test_streamed_transcript_starts_at_its_first_word() -> None:
+    """The space a model puts before its first word is dropped, and only that."""
+    start = client_module._TranscriptStart()
+
+    assert [start.take(piece) for piece in ("  ", " The", " quick", " ")] == [
+        "",
+        "The",
+        " quick",
+        " ",
+    ]

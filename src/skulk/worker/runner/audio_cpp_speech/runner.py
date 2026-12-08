@@ -308,25 +308,64 @@ def _timed_entries(
     return entries
 
 
+def _word_spans(transcript: str, words: list[str]) -> list[tuple[int, int]] | None:
+    """Locate each timed word in the transcript, whatever the spacing.
+
+    Returns each word's start and end offset in ``transcript``, or ``None``
+    when the words are not the transcript's own characters in order.
+    """
+    spans: list[tuple[int, int]] = []
+    position = 0
+    for word in words:
+        start: int | None = None
+        for letter in word:
+            if letter.isspace():
+                continue
+            while position < len(transcript) and transcript[position].isspace():
+                position += 1
+            if position >= len(transcript) or transcript[position] != letter:
+                return None
+            if start is None:
+                start = position
+            position += 1
+        spans.append((position, position) if start is None else (start, position))
+    return spans
+
+
 def _phrases_from_words(
     words: list[tuple[str, float | None, float | None]],
+    transcript: str = "",
 ) -> list[TranscriptionSegment]:
     """Group timed words into phrase-length segments.
 
     A model that times words but reports no segments would otherwise give a
     subtitle one cue per word. A phrase ends at sentence punctuation, or when
     it reaches fourteen words or seven seconds.
+
+    A phrase's text is cut from ``transcript`` when the words can be found in
+    it. On hardware, Parakeet's word list joined a number to the word before
+    it ("the14th", "March2026,") while its transcript had the spaces, so
+    joining the words would put the fault into every subtitle.
     """
     segments: list[TranscriptionSegment] = []
     current: list[tuple[str, float | None, float | None]] = []
+    spans = _word_spans(transcript, [word for word, _start, _end in words])
+    taken = 0
 
     def close() -> None:
+        nonlocal taken
         if not current:
             return
+        first, last = taken, taken + len(current) - 1
+        taken += len(current)
         segments.append(
             {
                 "id": len(segments),
-                "text": " ".join(word for word, _start, _end in current).strip(),
+                "text": (
+                    " ".join(word for word, _start, _end in current)
+                    if spans is None
+                    else transcript[spans[first][0] : spans[last][1]]
+                ).strip(),
                 "start": current[0][1],
                 "end": current[-1][2],
             }
@@ -369,7 +408,8 @@ def transcription_result(
             ]
         else:
             segments = _phrases_from_words(
-                _timed_entries(payload.get("words"), "word", rate)
+                _timed_entries(payload.get("words"), "word", rate),
+                text if isinstance(text, str) else "",
             )
     return (
         text.strip() if isinstance(text, str) else "",

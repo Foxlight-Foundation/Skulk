@@ -369,6 +369,35 @@ def test_transcription_result_groups_timed_words_into_phrases() -> None:
     assert transcription_result({"text": "x", "words": words}, None)[2] == []
 
 
+def test_phrase_text_comes_from_the_transcript_not_the_joined_words() -> None:
+    """A word list that glues numbers to their neighbours does not reach subtitles."""
+    glued = ["On", "the14th", "of", "March2026,", "the", "team", "measured37", "requests."]
+    words = [
+        {"word": word, "start_sample": index * 8000, "end_sample": (index + 1) * 8000}
+        for index, word in enumerate([*glued, "Dr.", "Alvarez", "asked."])
+    ]
+    transcript = (
+        "On the 14th of March 2026, the team measured 37 requests. Dr. Alvarez asked."
+    )
+
+    _text, _language, segments = transcription_result(
+        {"text": transcript, "words": words, "sample_rate": 16000}, None
+    )
+
+    assert [segment["text"] for segment in segments] == [
+        "On the 14th of March 2026, the team measured 37 requests.",
+        "Dr.",
+        "Alvarez asked.",
+    ]
+    assert (segments[0]["start"], segments[0]["end"]) == (0.0, 4.0)
+    # Words that are not the transcript's own characters are joined as before.
+    _text, _language, fallback = transcription_result(
+        {"text": "something else entirely", "words": words[:3], "sample_rate": 16000},
+        None,
+    )
+    assert [segment["text"] for segment in fallback] == ["On the14th of"]
+
+
 def test_long_unpunctuated_speech_is_cut_by_length() -> None:
     """A phrase never runs past fourteen words or seven seconds."""
     words = [
