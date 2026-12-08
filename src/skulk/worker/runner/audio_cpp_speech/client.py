@@ -180,9 +180,11 @@ class LiveTranscription:
     def step(self, *, max_decode_tokens: int) -> list[str]:
         """Return the text deltas received since the last call.
 
-        Waits briefly when nothing has arrived, so a caller that polls until
-        ``done`` does not spin. ``max_decode_tokens`` is not used: the server
-        decodes at its own pace.
+        While input is open this never waits: the caller feeds audio in
+        frames as short as 20 ms and must keep up with real time. Once the
+        input is closed it waits briefly when nothing has arrived, so a
+        caller that polls until ``done`` does not spin. ``max_decode_tokens``
+        is not used: the server decodes at its own pace.
 
         Raises:
             SpeechServerError: The server reported an error or dropped the
@@ -191,7 +193,7 @@ class LiveTranscription:
         _ = max_decode_tokens
         deltas: list[str] = []
         with contextlib.suppress(queue.Empty):
-            if not self._finished.is_set():
+            if self._input_closed and not self._finished.is_set():
                 deltas.append(self._deltas.get(timeout=0.05))
             while True:
                 deltas.append(self._deltas.get_nowait())

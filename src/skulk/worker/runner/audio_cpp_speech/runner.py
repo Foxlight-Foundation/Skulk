@@ -268,41 +268,98 @@ def _number(value: object) -> float | None:
     return float(value)
 
 
+_CUE_MAX_WORDS: Final = 14
+_CUE_MAX_SECONDS: Final = 7.0
+_SENTENCE_END: Final = (".", "?", "!")
+
+
+def _timed_entries(
+    items: object, text_key: str, rate: float
+) -> list[tuple[str, float | None, float | None]]:
+    """Read the server's timed entries as text with start and end seconds."""
+    entries: list[tuple[str, float | None, float | None]] = []
+    if not isinstance(items, list):
+        return entries
+    for item in cast("list[object]", items):
+        if not isinstance(item, dict):
+            continue
+        entry = cast("dict[str, object]", item)
+        text = entry.get(text_key)
+        start = _number(entry.get("start_sample"))
+        end = _number(entry.get("end_sample"))
+        entries.append(
+            (
+                text if isinstance(text, str) else "",
+                None if start is None else start / rate,
+                None if end is None else end / rate,
+            )
+        )
+    return entries
+
+
+def _phrases_from_words(
+    words: list[tuple[str, float | None, float | None]],
+) -> list[TranscriptionSegment]:
+    """Group timed words into phrase-length segments.
+
+    A model that times words but reports no segments would otherwise give a
+    subtitle one cue per word. A phrase ends at sentence punctuation, or when
+    it reaches fourteen words or seven seconds.
+    """
+    segments: list[TranscriptionSegment] = []
+    current: list[tuple[str, float | None, float | None]] = []
+
+    def close() -> None:
+        if not current:
+            return
+        segments.append(
+            {
+                "id": len(segments),
+                "text": " ".join(word for word, _start, _end in current).strip(),
+                "start": current[0][1],
+                "end": current[-1][2],
+            }
+        )
+        current.clear()
+
+    for word in words:
+        current.append(word)
+        start, end = current[0][1], word[2]
+        too_long = (
+            start is not None and end is not None and end - start >= _CUE_MAX_SECONDS
+        )
+        if word[0].endswith(_SENTENCE_END) or len(current) >= _CUE_MAX_WORDS or too_long:
+            close()
+    close()
+    return segments
+
+
 def transcription_result(
     payload: dict[str, object], requested_language: str | None
 ) -> TranscriptionResult:
     """Convert the server's transcript JSON into Skulk's result shape.
 
-    The model's own segments are used when it produced any; otherwise each
-    timed word becomes a segment. Offsets arrive as sample counts and are
-    converted to seconds with the rate the server states beside them.
+    The model's own segments are used when it produced any; otherwise its
+    timed words are grouped into phrases. Offsets arrive as sample counts and
+    are converted to seconds with the rate the server states beside them. The
+    server's per-word confidence is left out: the models run so far report
+    zero for every word, which is not a measurement.
     """
     text = payload.get("text")
     language = payload.get("language")
     rate = _number(payload.get("sample_rate"))
     segments: list[TranscriptionSegment] = []
-    for key, text_key in (("segments", "text"), ("words", "word")):
-        items = payload.get(key)
-        if not isinstance(items, list) or not items or rate is None or rate <= 0:
-            continue
-        for index, item in enumerate(cast("list[object]", items)):
-            if not isinstance(item, dict):
-                continue
-            entry = cast("dict[str, object]", item)
-            start = _number(entry.get("start_sample"))
-            end = _number(entry.get("end_sample"))
-            segment_text = entry.get(text_key)
-            segment: TranscriptionSegment = {
-                "id": index,
-                "text": segment_text if isinstance(segment_text, str) else "",
-                "start": None if start is None else start / rate,
-                "end": None if end is None else end / rate,
-            }
-            confidence = _number(entry.get("confidence"))
-            if confidence is not None:
-                segment["confidence"] = confidence
-            segments.append(segment)
-        break
+    if rate is not None and rate > 0:
+        own = _timed_entries(payload.get("segments"), "text", rate)
+        if own:
+            segments = [
+                {"id": index, "text": phrase, "start": start, "end": end}
+                for index, (phrase, start, end) in enumerate(own)
+            ]
+        else:
+            segments = _phrases_from_words(
+                _timed_entries(payload.get("words"), "word", rate)
+            )
     return (
         text.strip() if isinstance(text, str) else "",
         language if isinstance(language, str) else requested_language,

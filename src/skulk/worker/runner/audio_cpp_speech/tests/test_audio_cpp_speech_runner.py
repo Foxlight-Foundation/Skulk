@@ -335,36 +335,54 @@ def test_request_option_names_come_from_the_pinned_spec(tmp_path: Path) -> None:
     assert request_option_names(tmp_path, "absent") == frozenset()
 
 
-def test_transcription_result_converts_word_samples_to_seconds() -> None:
-    """Word offsets arrive as samples and leave as seconds."""
+def test_transcription_result_groups_timed_words_into_phrases() -> None:
+    """Word offsets arrive as samples and leave as phrases timed in seconds."""
+    words = [
+        {"word": word, "start_sample": index * 8000, "end_sample": (index + 1) * 8000, "confidence": 0.0}
+        for index, word in enumerate(["Hello", "world.", "Second", "sentence", "here"])
+    ]
+
     text, language, segments = transcription_result(
-        {
-            "text": " hello world ",
-            "words": [
-                {"word": "hello", "start_sample": 0, "end_sample": 8000, "confidence": 0.9},
-                {"word": "world", "start_sample": 8000, "end_sample": 16000},
-            ],
-            "sample_rate": 16000,
-        },
+        {"text": " Hello world. Second sentence here ", "words": words, "sample_rate": 16000},
         "en",
     )
 
-    assert (text, language) == ("hello world", "en")
+    assert (text, language) == ("Hello world. Second sentence here", "en")
     assert segments == [
-        {"id": 0, "text": "hello", "start": 0.0, "end": 0.5, "confidence": 0.9},
-        {"id": 1, "text": "world", "start": 0.5, "end": 1.0},
+        {"id": 0, "text": "Hello world.", "start": 0.0, "end": 1.0},
+        {"id": 1, "text": "Second sentence here", "start": 1.0, "end": 2.5},
     ]
     # A model that produced its own segments keeps them, in place of words.
     _text, _language, phrases = transcription_result(
         {
             "text": "hello world",
             "segments": [{"text": "hello world", "start_sample": 0, "end_sample": 16000}],
-            "words": [{"word": "hello", "start_sample": 0, "end_sample": 8000}],
+            "words": words,
             "sample_rate": 16000,
         },
         None,
     )
     assert phrases == [{"id": 0, "text": "hello world", "start": 0.0, "end": 1.0}]
+    # Without a sample rate the offsets cannot be converted, so none are given.
+    assert transcription_result({"text": "x", "words": words}, None)[2] == []
+
+
+def test_long_unpunctuated_speech_is_cut_by_length() -> None:
+    """A phrase never runs past fourteen words or seven seconds."""
+    words = [
+        {"word": f"w{index}", "start_sample": index * 16000, "end_sample": (index + 1) * 16000}
+        for index in range(20)
+    ]
+
+    _text, _language, segments = transcription_result(
+        {"text": "", "words": words, "sample_rate": 16000}, None
+    )
+
+    assert [(segment["start"], segment["end"]) for segment in segments] == [
+        (0.0, 7.0),
+        (7.0, 14.0),
+        (14.0, 20.0),
+    ]
 
 
 def test_server_config_gives_each_kind_the_entries_it_needs(tmp_path: Path) -> None:

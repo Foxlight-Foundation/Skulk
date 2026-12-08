@@ -3,6 +3,7 @@
 import base64
 import json
 import threading
+import time
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import ClassVar, cast
@@ -273,10 +274,10 @@ def test_live_transcription_reads_text_while_it_sends_audio(
 
     live.feed(np.asarray([0.0, 0.5, -0.5], dtype=np.float32))
     received: list[str] = []
-    for _ in range(100):
+    deadline = time.monotonic() + 5
+    while not received and time.monotonic() < deadline:
         received += live.step(max_decode_tokens=8)
-        if received:
-            break
+        time.sleep(0.01)
     assert received == ["w1 "]
     assert not live.done
 
@@ -297,6 +298,21 @@ def test_live_transcription_reads_text_while_it_sends_audio(
         STREAM_FLUSH_SILENCE_SECONDS * 16000
     )
     live.abort()
+
+
+def test_live_session_never_waits_for_text_while_audio_is_arriving(
+    client: AudioCppSpeechClient,
+) -> None:
+    """Polling between 20 ms frames must not cost real time."""
+    live = client.open_live(model=STREAMING_MODEL_ID, sample_rate=16000)
+    started = time.monotonic()
+    for _ in range(200):
+        live.step(max_decode_tokens=8)
+    elapsed = time.monotonic() - started
+    live.abort()
+
+    # Two hundred empty polls took ten seconds when each one waited 50 ms.
+    assert elapsed < 1.0
 
 
 def test_live_transcript_that_ends_without_completion_is_an_error(
