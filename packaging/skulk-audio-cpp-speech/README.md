@@ -1,9 +1,10 @@
 # audio.cpp speech engine packages
 
-Skulk serves speech models on Linux AMD and NVIDIA nodes through
-[audio.cpp](https://github.com/0xShug0/audio.cpp), started as a local server
-beside the worker. This directory builds that server into three wheels, one
-per compute backend:
+Skulk serves speech models on Linux and Windows AMD, Intel, NVIDIA, and CPU
+nodes through [audio.cpp](https://github.com/0xShug0/audio.cpp), started as a
+local server beside the worker. This directory builds that server into three
+wheels per host platform (`manylinux_2_35_x86_64`, `manylinux_2_35_aarch64`, and
+`win_amd64`), one per compute backend:
 
 | Distribution | Backend |
 |---|---|
@@ -57,15 +58,18 @@ exact bytes to the Foxlight wheel index. Only the named wheels are published.
 The source run must be a push or a manual run: a pull request run attests a
 temporary merge commit, so its wheels are for trying out, not for publishing.
 
-The CUDA wheel links the CUDA 12 runtime, cuBLAS, NCCL and the NVIDIA driver
-library and does not carry them, like the music engine's CUDA wheel. Skulk
-finds them on the host's loader path or in the NVIDIA packages of its own
-Python environment, and reports a missing one before it offers the lane.
+The Linux CUDA wheel links the CUDA 12 runtime, cuBLAS, NCCL and the NVIDIA
+driver library and does not carry them, like the music engine's Linux CUDA
+wheel; Skulk finds them on the host's loader path or in the NVIDIA packages of
+its own Python environment. The Windows CUDA wheel bundles the non-driver CUDA
+runtime and cuBLAS DLLs (`cudart64_12.dll`, `cublas64_12.dll`,
+`cublasLt64_12.dll`) under `lib/`, leaving only `nvcuda.dll` to the host
+NVIDIA display driver.
 
 Publish a wheel after it has loaded and run the speech models on the hardware
 it is built for, then record its filename and digest in Skulk's provisioning
 code.
 
-## Not built yet
+## Not built
 
-Windows and macOS. Macs serve speech through `mlx_audio`.
+macOS. Macs serve speech through `mlx_audio`.

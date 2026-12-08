@@ -1,6 +1,7 @@
 """A node advertises audio.cpp speech lanes only from a pinned, probed server."""
 
 import hashlib
+import sys
 from pathlib import Path
 
 import pytest
@@ -46,6 +47,21 @@ def _fake_server(
         directory.mkdir(parents=True, exist_ok=True)
         for family in audio_cpp_speech.AUDIO_CPP_SPEECH_FAMILIES:
             (directory / f"{family}.json").write_bytes(family.encode())
+    if sys.platform == "win32":
+        cmd = path.with_suffix(".cmd")
+        cmd.write_text(
+            "@echo off\n"
+            'if "%~1"=="--version" (\n'
+            "  echo audio.cpp dev\n"
+            f"  echo git: {revision} 2026-11-30\n"
+            f"  echo backends: {backends}\n"
+            ") else (\n"
+            '  if "%~1"=="--list-devices" (\n'
+            + "".join(f"    echo {line}\n" for line in devices.splitlines())
+            + "  )\n"
+            ")\n"
+        )
+        return cmd
     path.write_text(
         "#!/bin/sh\n"
         'if [ "$1" = "--version" ]; then\n'

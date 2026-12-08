@@ -20,23 +20,23 @@ This project records release notes here and mirrors public-facing notes in
   refused for lack of GPU memory unless `SKULK_GPU_TELEMETRY_VENDOR=nvidia`
   was set. The node now reports the NVIDIA card. Machines with only an AMD
   GPU or only an NVIDIA GPU are unchanged.
-- Speech models can run on Linux nodes with an AMD or NVIDIA GPU, or with only
-  a CPU, through a new engine, `audio_cpp_speech`. Before, text to speech and
-  transcription ran only on Macs. The node starts a local audio.cpp server for
-  the model; the speech, transcription and realtime APIs are unchanged. The
-  engine is a separate package from the audio.cpp music engine and leaves it
-  untouched. A node downloads the engine (8 to 30 MB) with the first speech
-  model placed on it: for the CPU on x86_64 and ARM64, for AMD and Intel GPUs
-  through Vulkan on x86_64, and for NVIDIA GPUs through CUDA: GB10 on ARM64,
-  and on x86_64 the RTX 20, 30, 40 and 50 series and their workstation and
-  data-center relatives (compute capability 7.5, 8.0, 8.6, 8.9 or 12.0). An
-  NVIDIA GPU of another generation serves speech on the CPU. An operator can
-  also point
-  `SKULK_AUDIO_CPP_SPEECH_BIN` (or the `_VULKAN_BIN` / `_CUDA_BIN` form) at a
-  server built from audio.cpp v0.9.7. Translation is not available on this
-  engine.
-- Linux installs now include `imageio-ffmpeg`, which the new speech engine
-  uses to convert audio when the node has no `ffmpeg` of its own.
+- Speech models can run on Linux and Windows nodes with an AMD, Intel or NVIDIA
+  GPU, or with only a CPU, through a new engine, `audio_cpp_speech`. Before,
+  text to speech and transcription ran only on Macs. The node starts a local
+  audio.cpp server for the model; the speech, transcription and realtime APIs
+  are unchanged. The engine is a separate package from the audio.cpp music
+  engine and leaves it untouched. A node downloads the engine with the first
+  speech model placed on it: for the CPU on Linux (`x86_64`, `ARM64`) and
+  Windows (`x86_64`), for AMD and Intel GPUs through Vulkan on Linux and
+  Windows (`x86_64`), and for NVIDIA GPUs through CUDA: GB10 on Linux `ARM64`,
+  and on Linux and Windows `x86_64` the RTX 20, 30, 40 and 50 series and their
+  workstation and data-center relatives (compute capability 7.5, 8.0, 8.6, 8.9
+  or 12.0). An NVIDIA GPU of another generation serves speech on the CPU. An
+  operator can also point `SKULK_AUDIO_CPP_SPEECH_BIN` (or the `_VULKAN_BIN` /
+  `_CUDA_BIN` form) at a server built from audio.cpp v0.9.7. Translation is not
+  available on this engine.
+- Linux and Windows installs now include `imageio-ffmpeg`, which the new speech
+  engine uses to convert audio when the node has no `ffmpeg` of its own.
 - On an NVIDIA GB10, placement now lets models use the machine's memory less
   16 GB for the system, instead of 75% of it. The 75% rule comes from Apple's
   GPU limit and held back about 30 GiB on a 128 GB GB10, where the system and

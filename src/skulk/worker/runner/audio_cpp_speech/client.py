@@ -17,7 +17,7 @@ import select
 import socket
 import threading
 import time
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from typing import Final, cast, final
 from urllib.parse import urlencode
 
@@ -38,12 +38,22 @@ _LIVE_WRITE_BYTES: Final = 1024
 """Size of one write to a live session. A socket reports room once it can
 take about this much, so a write of this size after that report does not
 wait."""
-_LIVE_SEND_SECONDS: Final = 5.0
+_LIVE_SOCKET_SEND_BUFFER: Final = 1024 * 1024
+"""Requested loopback send buffer for a live session.
+
+Linux autotunes loopback TCP buffers into the megabytes; Windows Winsock
+defaults ``SO_SNDBUF`` to 64 KiB (~2 s of 16 kHz PCM16). Raising it buffers
+early speech smoothly when the server swaps from its resident offline entry to
+its streaming entry on first live use.
+"""
+_LIVE_SEND_SECONDS: Final = 60.0
 """Longest a live session waits for the server to take audio it was sent.
 
-The server reads live audio as it arrives, so a write that cannot make
-progress for this long means the server has stopped. Failing the session then
-keeps the runner free to see a cancellation and serve the next task.
+Swapping a multi-gigabyte model such as Voxtral Mini 4B from its offline entry
+to ``skulk-speech-stream`` pauses socket reads for 9-25 s on CPU and
+integrated Vulkan hardware before ingest begins. Cancellation is still polled
+every 100 ms while waiting for socket room, so a cancelled task drops its
+connection immediately without holding the runner thread.
 """
 
 STREAM_FLUSH_SILENCE_SECONDS: Final = 2.0
@@ -140,8 +150,10 @@ class LiveTranscription:
         model: str,
         sample_rate: int,
         language: str | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> None:
         self._sample_rate = sample_rate
+        self._cancelled = cancelled
         self._deltas: queue.SimpleQueue[str] = queue.SimpleQueue()
         self._finished = threading.Event()
         self._error: Exception | None = None
@@ -160,6 +172,10 @@ class LiveTranscription:
             ("127.0.0.1", port), timeout=_LIVE_CONNECT_SECONDS
         )
         self._socket.settimeout(None)
+        with contextlib.suppress(OSError):
+            self._socket.setsockopt(
+                socket.SOL_SOCKET, socket.SO_SNDBUF, _LIVE_SOCKET_SEND_BUFFER
+            )
         head = (
             f"POST /v1/audio/transcriptions/live?{urlencode(query)} HTTP/1.1\r\n"
             f"Host: 127.0.0.1:{port}\r\n"
@@ -202,7 +218,9 @@ class LiveTranscription:
         view = memoryview(data)
         deadline = time.monotonic() + _LIVE_SEND_SECONDS
         while view:
-            if self._aborted:
+            if self._aborted or (self._cancelled is not None and self._cancelled()):
+                if not self._aborted:
+                    self.abort()
                 raise SpeechServerError("the live transcription was dropped")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -510,9 +528,18 @@ class AudioCppSpeechClient:
         )
 
     def open_live(
-        self, *, model: str, sample_rate: int, language: str | None = None
+        self,
+        *,
+        model: str,
+        sample_rate: int,
+        language: str | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> LiveTranscription:
         """Open an incremental transcription on a streaming model entry."""
         return LiveTranscription(
-            port=self.port, model=model, sample_rate=sample_rate, language=language
+            port=self.port,
+            model=model,
+            sample_rate=sample_rate,
+            language=language,
+            cancelled=cancelled,
         )

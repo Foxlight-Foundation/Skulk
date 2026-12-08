@@ -83,8 +83,28 @@ def test_wheel_is_offered_only_to_a_host_whose_loader_can_run_it(
         assert (wheel is not None) is offered
 
 
+@pytest.mark.parametrize(
+    ("host_tags", "offered"),
+    [
+        (("win_amd64",), True),
+        (("win_arm64",), False),
+    ],
+)
+def test_windows_wheel_is_offered_only_to_win_amd64_hosts(
+    monkeypatch: pytest.MonkeyPatch, host_tags: tuple[str, ...], offered: bool
+) -> None:
+    """Windows x86_64 wheels are offered only when host platform tags include win_amd64."""
+    monkeypatch.setattr(audio_cpp_speech, "platform_tags", lambda: iter(host_tags))
+
+    for variant in ("cpu", "vulkan", "cuda"):
+        wheel = audio_cpp_speech.audio_cpp_speech_wheel_for_host(
+            variant, system="win32", machine="AMD64"
+        )
+        assert (wheel is not None) is offered
+
+
 def test_the_published_wheels_are_the_ones_that_ran_on_hardware() -> None:
-    """The listing is exactly the five wheels whose bytes ran the models."""
+    """The listing is exactly the eight wheels whose bytes ran the models."""
     wheels = audio_cpp_speech.AUDIO_CPP_SPEECH_WHEELS
     assert set(wheels) == {
         ("cpu", "linux", "x86_64"),
@@ -92,20 +112,28 @@ def test_the_published_wheels_are_the_ones_that_ran_on_hardware() -> None:
         ("vulkan", "linux", "x86_64"),
         ("cuda", "linux", "x86_64"),
         ("cuda", "linux", "aarch64"),
+        ("cpu", "win32", "x86_64"),
+        ("vulkan", "win32", "x86_64"),
+        ("cuda", "win32", "x86_64"),
     }
     assert wheels[("cuda", "linux", "aarch64")].cuda_targets == {"nvidia:sm-12.1"}
-    # The x86_64 build carries code for these generations and no others: a
-    # 9.0 or 10.0 GPU, or the GB10's 12.1, is not offered it.
-    assert wheels[("cuda", "linux", "x86_64")].cuda_targets == {
+    # The x86_64 builds carry code for these generations and no others: a
+    # 9.0 or 10.0 GPU, or the GB10's 12.1, is not offered them.
+    expected_x86_cuda = {
         "nvidia:sm-7.5",
         "nvidia:sm-8.0",
         "nvidia:sm-8.6",
         "nvidia:sm-8.9",
         "nvidia:sm-12.0",
     }
-    assert audio_cpp_speech.audio_cpp_speech_wheel_for_host(
-        "vulkan", system="darwin", machine="arm64"
-    ) is None
+    assert wheels[("cuda", "linux", "x86_64")].cuda_targets == expected_x86_cuda
+    assert wheels[("cuda", "win32", "x86_64")].cuda_targets == expected_x86_cuda
+    assert (
+        audio_cpp_speech.audio_cpp_speech_wheel_for_host(
+            "vulkan", system="darwin", machine="arm64"
+        )
+        is None
+    )
 
 
 @pytest.fixture
@@ -410,3 +438,27 @@ def test_windows_wheel_installs_exe_and_dlls_and_wires_path(
         str(tmp_path / "site" / "nvidia" / "cublas" / "bin"),
         str(tmp_path / "user-cuda"),
     ]
+
+
+def test_windows_cached_paths_fit_under_default_max_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default Windows 11 (LongPathsEnabled=0) enforces a 259-char path limit."""
+    # Simulate a long real-world Windows profile root (~60 chars).
+    win_engines = Path(
+        "C:/Users/Christopher.Montgomery/AppData/Local/Skulk/engines"
+    )
+    monkeypatch.setattr(audio_cpp_speech, "SKULK_ENGINES_DIR", win_engines)
+    for (_variant, system, _machine), wheel in audio_cpp_speech.AUDIO_CPP_SPEECH_WHEELS.items():
+        if system != "win32":
+            continue
+        root = audio_cpp_speech._cache_root(wheel)
+        staging = root.parent / "audio-cpp-speech-12345678"
+        candidates = [
+            root / wheel.filename,
+            staging / wheel.filename,
+            *(root / member for member in audio_cpp_speech.required_members(wheel)),
+            *(staging / member for member in audio_cpp_speech.required_members(wheel)),
+        ]
+        for candidate in candidates:
+            assert len(str(candidate)) < 259, f"Exceeds Windows MAX_PATH: {candidate}"

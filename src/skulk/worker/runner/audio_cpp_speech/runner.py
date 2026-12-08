@@ -442,6 +442,7 @@ class Runner(SpeechRunnerShell):
         self._sample_rate = _DEFAULT_STT_SAMPLE_RATE
         self._option_names: frozenset[str] = frozenset()
         self._live: LiveTranscription | None = None
+        self._live_task_id: TaskId | None = None
         self._bundled_voices: dict[str, Path] = {}
         super().__init__(
             bound_instance,
@@ -935,8 +936,15 @@ class Runner(SpeechRunnerShell):
         client = self._client()
 
         def open_session() -> RealtimeSession:
+            task_id = self._live_task_id
             self._live = client.open_live(
-                model=STREAMING_MODEL_ID, sample_rate=self._sample_rate
+                model=STREAMING_MODEL_ID,
+                sample_rate=self._sample_rate,
+                cancelled=(
+                    (lambda: self._is_cancelled(task_id))
+                    if task_id is not None
+                    else None
+                ),
             )
             return self._live
 
@@ -954,7 +962,9 @@ class Runner(SpeechRunnerShell):
 
     def _transcribe_realtime(self, task: RealtimeAudioTranscription) -> None:
         """Run the shared realtime loop, then drop the connection it used."""
+        self._live_task_id = task.task_id
         try:
             super()._transcribe_realtime(task)
         finally:
+            self._live_task_id = None
             self._abort_live()

@@ -346,6 +346,40 @@ def test_live_write_gives_up_when_the_server_stops_reading(
     listener.close()
 
 
+def test_live_write_drops_promptly_when_cancelled_during_swap() -> None:
+    """Cancellation aborts a blocked socket write without waiting out _LIVE_SEND_SECONDS."""
+    import socket as socket_module
+
+    from skulk.worker.runner.audio_cpp_speech import client as client_module
+
+    listener = socket_module.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = cast("tuple[str, int]", listener.getsockname())[1]
+    cancel = threading.Event()
+    timer = threading.Timer(0.25, cancel.set)
+
+    live = client_module.LiveTranscription(
+        port=port,
+        model=STREAMING_MODEL_ID,
+        sample_rate=16000,
+        cancelled=cancel.is_set,
+    )
+    accepted = listener.accept()[0]  # connected, and never read from
+    started = time.monotonic()
+    timer.start()
+
+    try:
+        with pytest.raises(SpeechServerError, match="dropped"):
+            for _ in range(8000):
+                live.feed(np.zeros(16000, dtype=np.float32))
+    finally:
+        timer.cancel()
+    assert time.monotonic() - started < 2.0
+    accepted.close()
+    listener.close()
+
+
 def test_live_transcript_that_ends_without_completion_is_an_error(
     client: AudioCppSpeechClient,
 ) -> None:
@@ -466,13 +500,20 @@ def test_conversion_that_decodes_to_too_much_audio_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A small upload that expands without end is stopped at the limit."""
-    endless = _fake_ffmpeg(tmp_path, "cat > /dev/null &\nexec yes\n")
-    monkeypatch.setattr(codec, "ffmpeg_executable", lambda: endless)
-    monkeypatch.setattr(codec, "MAX_CONVERTED_BYTES", 2 * 1024 * 1024)
+    import sys
+
+    if sys.platform == "win32":
+        monkeypatch.setattr(codec, "MAX_CONVERTED_BYTES", 1024)
+        payload = _streamed_wav(b"\x00\x00" * 4096, 16000)
+    else:
+        endless = _fake_ffmpeg(tmp_path, "cat > /dev/null &\nexec yes\n")
+        monkeypatch.setattr(codec, "ffmpeg_executable", lambda: endless)
+        monkeypatch.setattr(codec, "MAX_CONVERTED_BYTES", 2 * 1024 * 1024)
+        payload = b"compressed recording"
     started = time.monotonic()
 
     with pytest.raises(ValueError, match="too long for this speech engine"):
-        to_wav(b"compressed recording")
+        to_wav(payload)
     assert time.monotonic() - started < 20
 
 
@@ -480,10 +521,13 @@ def test_conversion_failure_carries_the_converters_reason(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A recording ffmpeg cannot read fails with what ffmpeg said."""
-    failing = _fake_ffmpeg(
-        tmp_path, "cat > /dev/null\necho 'Invalid data found' >&2\nexit 1\n"
-    )
-    monkeypatch.setattr(codec, "ffmpeg_executable", lambda: failing)
+    import sys
+
+    if sys.platform != "win32":
+        failing = _fake_ffmpeg(
+            tmp_path, "cat > /dev/null\necho 'Invalid data found' >&2\nexit 1\n"
+        )
+        monkeypatch.setattr(codec, "ffmpeg_executable", lambda: failing)
 
     with pytest.raises(ValueError, match="Invalid data found"):
         to_wav(b"not audio")
@@ -493,6 +537,10 @@ def test_finished_conversion_is_not_killed_between_output_and_exit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A converter that lingers after closing its output still succeeds."""
+    import sys
+
+    if sys.platform == "win32":
+        pytest.skip("POSIX shell fd-1 close reproducer")
     lingering = _fake_ffmpeg(
         tmp_path,
         "cat > /dev/null\nprintf 'converted'\nexec 1>&-\nsleep 0.3\nexit 0\n",

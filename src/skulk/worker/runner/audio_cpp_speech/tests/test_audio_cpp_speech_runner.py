@@ -188,9 +188,14 @@ class _Client:
         yield from ("hello ", "world")
 
     def open_live(
-        self, *, model: str, sample_rate: int, language: str | None = None
+        self,
+        *,
+        model: str,
+        sample_rate: int,
+        language: str | None = None,
+        cancelled: object = None,
     ) -> _Live:
-        _ = language
+        _ = (language, cancelled)
         self.live_requests.append((model, sample_rate))
         return self.live
 
