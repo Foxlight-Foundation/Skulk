@@ -140,10 +140,6 @@ class AudioCppSpeechWheel(BaseModel):
 # after its exact bytes loaded and ran the speech models on the hardware it is
 # built for. A platform with no entry installs nothing on demand; an operator
 # can still name an executable with the environment variables above.
-#
-# The x86_64 CUDA wheel is built and deliberately absent: its bytes have not
-# run on an NVIDIA machine of that architecture. Such a node still serves
-# speech on the CPU lane, or on a server its operator names.
 AUDIO_CPP_SPEECH_WHEELS: Final[
     dict[tuple[AudioCppSpeechVariant, str, str], AudioCppSpeechWheel]
 ] = {
@@ -172,6 +168,26 @@ AUDIO_CPP_SPEECH_WHEELS: Final[
         sha256="ac7b05d3d1088b913d923ca10ee470686ab262a0f50b91d8fe19b34153d1a399",
         binary_sha256=(
             "36efb8ddf8f676c611808753437f5dfc721544cc833257606dc1ddf1ac396e72"
+        ),
+    ),
+    # Compiled for compute capabilities 7.5, 8.0, 8.6, 8.9 and 12.0. A GPU of
+    # another generation (9.0, 10.0) has no code in this wheel.
+    ("cuda", "linux", "x86_64"): AudioCppSpeechWheel(
+        filename=(
+            "skulk_audio_cpp_speech_cuda-0.9.7.post1-py3-none-manylinux_2_35_x86_64.whl"
+        ),
+        sha256="4236fb3541fc8c952c69430dce0da98d300924188c5480523f3726313efaadb1",
+        binary_sha256=(
+            "693176a3adec6584cbba7346fc8127c1fd8c97ba990a22b2013cb595b7988098"
+        ),
+        cuda_targets=frozenset(
+            {
+                "nvidia:sm-7.5",
+                "nvidia:sm-8.0",
+                "nvidia:sm-8.6",
+                "nvidia:sm-8.9",
+                "nvidia:sm-12.0",
+            }
         ),
     ),
     # Compiled for compute capability 12.1 only (Grace Blackwell, GB10).

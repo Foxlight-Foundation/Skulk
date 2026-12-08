@@ -81,21 +81,25 @@ def test_wheel_is_offered_only_to_a_host_whose_loader_can_run_it(
 
 
 def test_the_published_wheels_are_the_ones_that_ran_on_hardware() -> None:
-    """The listing is exactly the four wheels whose bytes ran the models."""
+    """The listing is exactly the five wheels whose bytes ran the models."""
     wheels = audio_cpp_speech.AUDIO_CPP_SPEECH_WHEELS
     assert set(wheels) == {
         ("cpu", "linux", "x86_64"),
         ("cpu", "linux", "aarch64"),
         ("vulkan", "linux", "x86_64"),
+        ("cuda", "linux", "x86_64"),
         ("cuda", "linux", "aarch64"),
     }
     assert wheels[("cuda", "linux", "aarch64")].cuda_targets == {"nvidia:sm-12.1"}
-    assert (
-        audio_cpp_speech.audio_cpp_speech_wheel_for_host(
-            "cuda", system="linux", machine="x86_64"
-        )
-        is None
-    )
+    # The x86_64 build carries code for these generations and no others: a
+    # 9.0 or 10.0 GPU, or the GB10's 12.1, is not offered it.
+    assert wheels[("cuda", "linux", "x86_64")].cuda_targets == {
+        "nvidia:sm-7.5",
+        "nvidia:sm-8.0",
+        "nvidia:sm-8.6",
+        "nvidia:sm-8.9",
+        "nvidia:sm-12.0",
+    }
     assert audio_cpp_speech.audio_cpp_speech_wheel_for_host(
         "vulkan", system="darwin", machine="arm64"
     ) is None

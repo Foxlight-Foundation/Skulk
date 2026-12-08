@@ -754,10 +754,10 @@ executable's digest, only after those bytes have run the models on the
 hardware they are built for. A node with a listed wheel for a lane it can
 drive offers that lane on demand, and the worker installs it with the model
 (`InstallEngine`), the way the video and vLLM engines install. Listed today:
-the CPU wheels for x86_64 and aarch64, the Vulkan wheel for x86_64, and the
-CUDA wheel for aarch64 (GB10). The x86_64 CUDA wheel is built and not listed,
-because its bytes have not run on such a machine; an x86_64 NVIDIA node
-serves speech on the CPU lane until it is. On any platform an operator can
+the CPU wheels for x86_64 and aarch64, the Vulkan wheel for x86_64, the
+CUDA wheel for aarch64 (GB10), and the CUDA wheel for x86_64, which carries
+code for compute capabilities 7.5, 8.0, 8.6, 8.9 and 12.0. An NVIDIA GPU of
+another generation serves speech on the CPU lane. On any platform an operator can
 name a server with `SKULK_AUDIO_CPP_SPEECH_BIN`, or
 `SKULK_AUDIO_CPP_SPEECH_VULKAN_BIN` or `SKULK_AUDIO_CPP_SPEECH_CUDA_BIN` for
 one lane.
