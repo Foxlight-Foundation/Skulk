@@ -95,6 +95,7 @@ from skulk.shared.models.memory_estimate import (
     backend_offloads_to_vram,
     estimate_shard_footprint,
     gb10_unified_memory_pool,
+    gb10_working_set_ceiling,
     gpu_working_set_ceiling,
     is_gb10_accelerator,
     shard_admission_context_tokens,
@@ -1133,6 +1134,34 @@ def _local_unified_memory_gpu() -> bool:
     accelerator = read_accelerator_metrics(device)
     return (
         amd_unified_memory_limit(accelerator, MemoryUsage.from_local_gpu_wireable())
+        is not None
+    )
+
+
+def _local_gb10_shared_pool() -> bool:
+    """Whether this node is an NVIDIA GB10 with a measured shared pool.
+
+    The same test the master's ``gb10_node_ids`` applies, so the worker's
+    fixed-window host check uses the ceiling placement admitted against.
+    """
+    if sys.platform != "linux":
+        return False
+    from skulk.utils.info_gatherer.nvidia_gpu import (
+        has_nvidia_gpu,
+        load_nvml,
+    )
+    from skulk.utils.info_gatherer.nvidia_gpu import (
+        read_accelerator_metrics as read_nvidia_accelerator_metrics,
+    )
+
+    nvml = load_nvml()
+    if nvml is None or not has_nvidia_gpu(nvml):
+        return False
+    return (
+        gb10_unified_memory_pool(
+            read_nvidia_accelerator_metrics(nvml),
+            MemoryUsage.from_local_gpu_wireable(),
+        )
         is not None
     )
 
@@ -2286,9 +2315,15 @@ class Worker:
                 and not carve_resident
             ):
                 local = MemoryUsage.from_local_gpu_wireable()
-                host = min(
-                    local.ram_available, gpu_working_set_ceiling(local.ram_total)
+                # A GB10 has no Metal-style working-set limit; the master
+                # admitted this window against total less the OS headroom
+                # (``gb10_working_set_ceiling``), so the guard uses it too.
+                ceiling = (
+                    gb10_working_set_ceiling(local.ram_total)
+                    if _local_gb10_shared_pool()
+                    else gpu_working_set_ceiling(local.ram_total)
                 )
+                host = min(local.ram_available, ceiling)
                 if footprint_exceeds_usable(footprint, host, _LOAD_FIT_TOLERANCE):
                     return (
                         f"Refusing to load a shard of {shard.model_card.model_id} on "

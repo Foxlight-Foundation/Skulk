@@ -17,6 +17,7 @@ from fastapi import HTTPException
 
 from skulk.master.placement import model_platform_backends
 from skulk.master.placement_utils import (
+    gb10_node_ids,
     reserve_system_ram_usage,
     unified_memory_gpu_node_ids,
     usable_vram_by_node,
@@ -115,6 +116,7 @@ class DemucsMountPreparer:
                 resources,
                 node_memory=self.telemetry.node_memory,
             ),
+            gb10_nodes=gb10_node_ids(self.telemetry.node_system, self.telemetry.node_memory),
             node_resources=resources,
             package_needs=snapshot.engine_package_needs,
         ).get(node)

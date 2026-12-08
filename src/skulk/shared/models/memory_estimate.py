@@ -128,8 +128,29 @@ def gb10_unified_memory_pool(
         min(
             max(0, total - used),
             max(0, memory.ram_available.in_bytes - UMA_GPU_OS_HEADROOM.in_bytes),
-            gpu_working_set_ceiling(memory.ram_total).in_bytes,
+            gb10_working_set_ceiling(memory.ram_total).in_bytes,
         )
+    )
+
+
+def gb10_working_set_ceiling(ram_total: Memory) -> Memory:
+    """Return the most a GB10's committed placements may take of its shared pool.
+
+    GB10 has one pool of memory for the CPU and the GPU and no Metal-style
+    recommended working set, so the Apple ``GPU_WORKING_SET_FRACTION`` does not
+    describe it. On a 128 GB GB10 that fraction held back about 30 GiB, while
+    the OS, Skulk and its services measured about 8 GiB with a Comfy LTX render
+    at its peak beside a resident steward. The ceiling therefore keeps the same
+    ``UMA_GPU_OS_HEADROOM`` the live-memory check already keeps.
+
+    Args:
+        ram_total: The node's total host memory.
+
+    Returns:
+        The committed-capacity ceiling for the node's GPU placements.
+    """
+    return Memory.from_bytes(
+        max(0, ram_total.in_bytes - UMA_GPU_OS_HEADROOM.in_bytes)
     )
 
 
@@ -557,8 +578,12 @@ def estimate_shard_footprint(
         + estimate_music_workspace(model_card, resolved_backend=resolved_backend)
         + estimate_speech_workspace(model_card, resolved_backend=resolved_backend)
     )
+    # A video card may name its working set for the largest request it
+    # accepts. Both video engines honor it: a Comfy LTX render at the card's
+    # longest clip and 1080p measured about 60 GiB beside 48 GiB of weights
+    # and overhead, so weights alone under-reserve a render.
     if (
-        resolved_backend == "mlx_video-metal"
+        honors_video_memory_budget(resolved_backend)
         and model_card.runtime is not None
         and model_card.runtime.video_memory_budget_bytes is not None
     ):
@@ -577,6 +602,20 @@ def estimate_shard_footprint(
     ):
         footprint += Memory.from_bytes(model_card.vision.projector_size)
     return footprint
+
+
+def honors_video_memory_budget(resolved_backend: str | None) -> bool:
+    """Whether a backend reserves a card's ``runtime.video_memory_budget_bytes``.
+
+    The one test the estimator and placement's memory filter share, so the
+    master admits a video placement against the same reservation the worker
+    checks. Both video engines render one request on one host.
+    """
+    return resolved_backend is not None and (
+        resolved_backend == "mlx_video-metal"
+        or resolved_backend == "comfy"
+        or resolved_backend.startswith("comfy-")
+    )
 
 
 def gpu_working_set_ceiling(ram_total: Memory) -> Memory:

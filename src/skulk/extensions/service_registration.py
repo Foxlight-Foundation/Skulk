@@ -668,6 +668,19 @@ def owner_layout(scope: ServiceScope) -> OwnerLayout:
     return local_layout(os.getuid(), scope)
 
 
+def has_registered_service(layout: OwnerLayout) -> bool:
+    """Whether an OS unit or task currently exists under ``layout``'s name."""
+    if isinstance(layout, WindowsServiceLayout):
+        if sys.platform != "win32":
+            return False
+        from skulk.extensions import _service_registration_windows as windows
+
+        return windows.has_registered_service(layout)
+    if sys.platform == "win32":
+        return False
+    return os.path.lexists(layout.unit)
+
+
 def registered_for(layout: OwnerLayout, base: Path, *, protected: bool = False) -> bool:
     """Whether the registered OS definition is exactly the one that starts ``base``.
 
@@ -835,7 +848,8 @@ def _stop_systemd(unit: str, scope: ServiceScope = "system") -> None:
 
 
 def register(
-    layout: ServiceLayout, action: Literal["prepare", "stop", "install"]
+    layout: ServiceLayout,
+    action: Literal["prepare", "stop", "install", "uninstall"],
 ) -> None:
     """Perform one fixed root setup action; runtime and provider work stay nonroot."""
     if os.geteuid() != 0:
@@ -868,15 +882,30 @@ def register(
             os.close(parent)
         return
     existing = _existing(layout)
-    if action == "stop":
-        if existing is None:
-            return
-        if _is_macos(layout.platform):
-            _execute(
-                ("/bin/launchctl", "bootout", "system/" + layout.label), (0, 3, 113)
-            )
-        else:
-            _stop_systemd(layout.unit.name)
+    if action in ("stop", "uninstall"):
+        if existing is not None:
+            if _is_macos(layout.platform):
+                _execute(
+                    ("/bin/launchctl", "bootout", "system/" + layout.label), (0, 3, 113)
+                )
+            else:
+                _stop_systemd(layout.unit.name)
+        if action == "uninstall" and existing is not None:
+            if _is_macos(layout.platform):
+                _execute(("/bin/launchctl", "disable", "system/" + layout.label))
+            else:
+                _execute(
+                    ("/usr/bin/systemctl", "disable", layout.unit.name), (0, 1)
+                )
+            parent = _directory(layout.unit.parent)
+            try:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(layout.unit.name, dir_fd=parent)
+                os.fsync(parent)
+            finally:
+                os.close(parent)
+            if not _is_macos(layout.platform):
+                _execute(("/usr/bin/systemctl", "daemon-reload"))
         return
     definition = layout.definition(Path(sys.executable).resolve(strict=True))
     parent = _directory(layout.unit.parent)
@@ -931,11 +960,12 @@ def _existing_user(layout: ServiceLayout) -> bytes | None:
 
 
 def register_user(
-    layout: OwnerLayout, action: Literal["prepare", "stop", "install"]
+    layout: OwnerLayout,
+    action: Literal["prepare", "stop", "install", "uninstall"],
 ) -> None:
     """Perform one fixed user-scope setup action as the owner, with no elevation.
 
-    The same three actions as :func:`register`, against the owner's own
+    The same actions as :func:`register`, against the owner's own
     directories and service manager: a launchd agent in the owner's GUI domain
     (the domain Skulk's own agent uses), a systemd user unit, or on Windows a
     Task Scheduler task.
@@ -965,17 +995,34 @@ def register_user(
         return
     existing = _existing_user(layout)
     domain = f"gui/{layout.user_id}"
-    if action == "stop":
-        if existing is None:
-            return
-        if _is_macos(layout.platform):
-            _execute(
-                ("/bin/launchctl", "bootout", f"{domain}/{layout.label}"),
-                (0, 3, 113),
-                "user",
-            )
-        else:
-            _stop_systemd(layout.unit.name, "user")
+    if action in ("stop", "uninstall"):
+        if existing is not None:
+            if _is_macos(layout.platform):
+                _execute(
+                    ("/bin/launchctl", "bootout", f"{domain}/{layout.label}"),
+                    (0, 3, 113),
+                    "user",
+                )
+            else:
+                _stop_systemd(layout.unit.name, "user")
+        if action == "uninstall" and existing is not None:
+            if _is_macos(layout.platform):
+                _execute(
+                    ("/bin/launchctl", "disable", f"{domain}/{layout.label}"),
+                    scope="user",
+                )
+            else:
+                _execute(
+                    ("/usr/bin/systemctl", "--user", "disable", layout.unit.name),
+                    (0, 1),
+                    "user",
+                )
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(layout.unit)
+            if not _is_macos(layout.platform):
+                _execute(
+                    ("/usr/bin/systemctl", "--user", "daemon-reload"), scope="user"
+                )
         return
     definition = layout.definition(Path(sys.executable).resolve(strict=True))
     layout.unit.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -1010,13 +1057,16 @@ def register_user(
 def main() -> None:
     """Register only the fixed nonroot service for an explicitly selected local UID."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("prepare", "stop", "install"))
+    parser.add_argument("action", choices=("prepare", "stop", "install", "uninstall"))
     parser.add_argument("--uid", type=int, required=True)
     arguments = parser.parse_args()
     try:
         register(
             local_layout(cast(int, arguments.uid)),
-            cast(Literal["prepare", "stop", "install"], arguments.action),
+            cast(
+                Literal["prepare", "stop", "install", "uninstall"],
+                arguments.action,
+            ),
         )
     except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
         print(
