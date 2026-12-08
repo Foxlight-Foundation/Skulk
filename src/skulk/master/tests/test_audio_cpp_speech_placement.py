@@ -3,6 +3,7 @@
 import pytest
 
 from skulk.master.placement import PlacementError, place_instance
+from skulk.master.placement_utils import usable_vram_by_node
 from skulk.master.tests.conftest import create_node_memory, create_node_network
 from skulk.master.tests.test_placement import place_instance_command
 from skulk.shared.models.model_cards import (
@@ -91,3 +92,65 @@ def test_speech_card_is_not_placed_on_the_music_engine() -> None:
             },
             node_vram={_NODE: Memory.from_gb(16)},
         )
+
+
+def _place_on_cpu_lane(ram_gb: float, vram_gb: float) -> None:
+    """Place the 2 GB card on the speech CPU lane of a node that also has a GPU."""
+    lane = "audio_cpp_speech-cpu"
+    topology = Topology()
+    topology.add_node(_NODE)
+    placements = place_instance(
+        place_instance_command(_card(lane)),
+        topology,
+        {},
+        {_NODE: create_node_memory(Memory.from_gb(ram_gb).in_bytes)},
+        {_NODE: create_node_network()},
+        node_resources={
+            _NODE: NodeResources(
+                backends=frozenset({"audio_cpp_speech", lane, "llama_server-cuda"}),
+                engine_builds={lane: _BUILD},
+            )
+        },
+        node_vram={_NODE: Memory.from_gb(vram_gb)},
+    )
+    shard = next(
+        iter(next(iter(placements.values())).shard_assignments.runner_to_shard.values())
+    )
+    assert shard.resolved_backend == lane
+
+
+def test_cpu_lane_is_admitted_against_system_ram_on_a_gpu_node() -> None:
+    """The CPU server loads into RAM, whatever the node's GPU has free."""
+    # Ample RAM and a nearly full GPU: the CPU lane still fits.
+    _place_on_cpu_lane(ram_gb=64, vram_gb=0.5)
+    # A large free GPU does not make up for RAM the CPU server would need.
+    with pytest.raises(PlacementError):
+        _place_on_cpu_lane(ram_gb=2, vram_gb=48)
+
+
+def test_node_whose_only_gpu_engine_is_speech_reports_usable_vram() -> None:
+    """A speech GPU lane makes the node's VRAM count; its CPU lane does not."""
+    from skulk.shared.types.profiling import (
+        AcceleratorMetrics,
+        SystemPerformanceProfile,
+    )
+
+    system = {
+        _NODE: SystemPerformanceProfile(
+            accelerator=AcceleratorMetrics(
+                vendor="nvidia",
+                name="GPU",
+                vram_total_bytes=24 * 1024**3,
+                vram_used_bytes=4 * 1024**3,
+            )
+        )
+    }
+
+    def usable(*tags: str) -> bool:
+        return _NODE in usable_vram_by_node(
+            system, {_NODE: NodeResources(backends=frozenset(tags))}
+        )
+
+    assert usable("audio_cpp_speech", "audio_cpp_speech-cuda")
+    assert usable("audio_cpp_speech", "audio_cpp_speech-vulkan")
+    assert not usable("audio_cpp_speech", "audio_cpp_speech-cpu")

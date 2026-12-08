@@ -252,8 +252,9 @@ def _transcription(
     )
 
 
-def _unchanged(data: bytes) -> bytes:
+def _unchanged(data: bytes, *, sample_rate: int | None = None) -> bytes:
     """Stand in for the WAV conversion when the test's bytes are already WAV."""
+    _ = sample_rate
     return data
 
 
@@ -451,7 +452,8 @@ def test_bundled_voice_is_converted_once_and_request_audio_is_removed(
     source.write_bytes(b"mp3 bytes")
     conversions: list[bytes] = []
 
-    def convert(data: bytes) -> bytes:
+    def convert(data: bytes, *, sample_rate: int | None = None) -> bytes:
+        _ = sample_rate
         conversions.append(data)
         return pcm16_to_wav(b"\x00\x00" * 8, 24000)
 
@@ -550,15 +552,25 @@ def test_translation_and_a_corrupt_upload_are_refused(
 
 
 def test_streamed_transcription_pads_the_recording_and_emits_deltas(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The streaming entry gets trailing silence so its last words arrive."""
+    """The streaming entry gets the model's rate and trailing silence."""
     recording = pcm16_to_wav(b"\x05\x00" * 1600, 16000)
+    rates: list[int | None] = []
+
+    def convert(data: bytes, *, sample_rate: int | None = None) -> bytes:
+        rates.append(sample_rate)
+        return data
+
+    monkeypatch.setattr(speech_runner, "to_wav", convert)
     runner, sender, client, _server = _runner(
         tmp_path, kind="stt", tasks=[_transcription(recording, stream=True)]
     )
 
     runner.main()
+
+    # A streaming entry refuses audio that is not at its own sample rate.
+    assert rates == [16000]
 
     transcripts = cast("list[TranscriptionChunk]", _chunks(sender, TranscriptionChunk))
     assert [(c.text, c.is_partial) for c in transcripts] == [

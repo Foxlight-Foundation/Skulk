@@ -8,6 +8,7 @@ from typing import ClassVar, Final, Literal, Sequence, TypeAlias
 from uuid import UUID
 
 from skulk.master.placement_utils import (
+    SPEECH_CPU_LANE,
     Cycle,
     CycleMemoryDiagnostics,
     filter_cycles_by_memory,
@@ -254,6 +255,20 @@ def _effective_vram_for_resolved_backends(
     shared_gpu_memory: Mapping[NodeId, Memory] | None,
     resolved_backends: Mapping[NodeId, str | None],
 ) -> Mapping[NodeId, Memory] | None:
+    # A node placed on the speech engine's CPU lane loads into system RAM,
+    # whatever GPU its other engines use, so it leaves the VRAM map here as
+    # it does in the cycle filter.
+    host_lanes = {
+        node_id
+        for node_id, backend in resolved_backends.items()
+        if backend == SPEECH_CPU_LANE
+    }
+    if host_lanes and node_vram:
+        node_vram = {
+            node_id: memory
+            for node_id, memory in node_vram.items()
+            if node_id not in host_lanes
+        }
     if not shared_gpu_memory:
         return node_vram
     merged: dict[NodeId, Memory] = dict(node_vram or {})

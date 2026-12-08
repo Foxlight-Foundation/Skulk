@@ -616,8 +616,16 @@ class Runner(SpeechRunnerShell):
 
     # Transcription
 
-    def _uploaded_wav(self, params: AudioTranscriptionTaskParams) -> bytes:
-        """Verify the uploaded recording and return it as WAV."""
+    def _uploaded_wav(
+        self, params: AudioTranscriptionTaskParams, *, sample_rate: int | None = None
+    ) -> bytes:
+        """Verify the uploaded recording and return it as WAV.
+
+        Args:
+            params: The transcription request.
+            sample_rate: Resample to this rate and one channel. ``None`` keeps
+                the recording's own rate, which a whole-file entry accepts.
+        """
         if params.audio_data is None:
             raise ValueError("No audio payload received")
         try:
@@ -626,7 +634,7 @@ class Runner(SpeechRunnerShell):
             raise ValueError("Invalid base64 audio payload") from error
         if hashlib.sha256(audio).hexdigest() != params.audio_sha256:
             raise ValueError("Audio payload checksum mismatch")
-        return to_wav(audio)
+        return to_wav(audio, sample_rate=sample_rate)
 
     @staticmethod
     def _recognition_context(params: AudioTranscriptionTaskParams) -> str | None:
@@ -666,7 +674,13 @@ class Runner(SpeechRunnerShell):
         if self._kind != "stt" or not self._streaming:
             raise RuntimeError(self.realtime_unavailable_message)
         client = self._client()
-        wav = append_silence(self._uploaded_wav(params), STREAM_FLUSH_SILENCE_SECONDS)
+        # A whole-file entry resamples what it is given. A streaming entry
+        # does not: on hardware, Parakeet's refused a 24 kHz recording with
+        # "buffered streaming requires mono 16 kHz audio".
+        wav = append_silence(
+            self._uploaded_wav(params, sample_rate=self._sample_rate),
+            STREAM_FLUSH_SILENCE_SECONDS,
+        )
         stream = client.transcribe_stream(
             model=STREAMING_MODEL_ID,
             wav=wav,

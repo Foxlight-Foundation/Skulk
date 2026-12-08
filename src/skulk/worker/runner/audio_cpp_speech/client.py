@@ -259,6 +259,12 @@ class LiveTranscription:
                                 self._deltas.put(delta)
                         elif event.get("type") == "transcript.text.done":
                             return
+                # The response ended, and the server never said the transcript
+                # was complete. A cut transcript must not pass for a whole one.
+                raise SpeechServerError(
+                    "the speech server ended the live transcript without a "
+                    "completion event"
+                )
         except Exception as error:  # noqa: BLE001 - reported to the caller in step()
             if not self._finished.is_set():
                 self._error = (

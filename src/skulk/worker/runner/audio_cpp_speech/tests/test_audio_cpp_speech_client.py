@@ -36,6 +36,7 @@ class _Handler(BaseHTTPRequestHandler):
     live_received: ClassVar[list[bytes]] = []
     fail_stream: ClassVar[bool] = False
     cut_stream: ClassVar[bool] = False
+    cut_live: ClassVar[bool] = False
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         """Keep test output quiet."""
@@ -158,7 +159,8 @@ class _Handler(BaseHTTPRequestHandler):
             self.rfile.readline()
             count += 1
             emit({"type": "transcript.text.delta", "delta": f"w{count} "})
-        emit({"type": "transcript.text.done", "text": "done"})
+        if not type(self).cut_live:
+            emit({"type": "transcript.text.done", "text": "done"})
         self.wfile.write(b"0\r\n\r\n")
         self.wfile.flush()
         self.close_connection = True
@@ -177,6 +179,7 @@ def client() -> Iterator[AudioCppSpeechClient]:
     _Handler.live_received = []
     _Handler.fail_stream = False
     _Handler.cut_stream = False
+    _Handler.cut_live = False
     server = _QuietServer(("127.0.0.1", 0), _Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -293,6 +296,23 @@ def test_live_transcription_reads_text_while_it_sends_audio(
     assert _Handler.live_received[1] == b"\x00\x00" * int(
         STREAM_FLUSH_SILENCE_SECONDS * 16000
     )
+    live.abort()
+
+
+def test_live_transcript_that_ends_without_completion_is_an_error(
+    client: AudioCppSpeechClient,
+) -> None:
+    """Text received before a cut is handed out; the cut is then an error."""
+    _Handler.cut_live = True
+    live = client.open_live(model=STREAMING_MODEL_ID, sample_rate=16000)
+    live.feed(np.zeros(8, dtype=np.float32))
+    live.close()
+
+    received: list[str] = []
+    with pytest.raises(SpeechServerError, match="without a completion event"):
+        for _ in range(400):
+            received += live.step(max_decode_tokens=16)
+    assert received == ["w1 ", "w2 "]
     live.abort()
 
 
