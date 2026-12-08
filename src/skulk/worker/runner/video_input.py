@@ -25,8 +25,46 @@ from typing import Final, Literal, Protocol, final, overload, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
-if sys.platform != "win32":
-    # POSIX-only; the guard keeps this module loadable on Windows.
+if sys.platform == "win32":
+    import ctypes
+    import ctypes.wintypes as wt
+    from collections.abc import Callable
+
+    class _ProcessMemoryCounters(ctypes.Structure):
+        cb: int
+        PeakWorkingSetSize: int
+        _fields_ = (
+            ("cb", wt.DWORD),
+            ("PageFaultCount", wt.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        )
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    _kernel32.GetCurrentProcess.argtypes = ()
+    _kernel32.GetCurrentProcess.restype = wt.HANDLE
+    _current_process: Callable[[], int] = _kernel32.GetCurrentProcess
+    _kernel32.OpenProcess.argtypes = (wt.DWORD, wt.BOOL, wt.DWORD)
+    _kernel32.OpenProcess.restype = wt.HANDLE
+    _open_process: Callable[[int, bool, int], int | None] = _kernel32.OpenProcess
+    _kernel32.WaitForSingleObject.argtypes = (wt.HANDLE, wt.DWORD)
+    _kernel32.WaitForSingleObject.restype = wt.DWORD
+    _wait_single: Callable[[int, int], int] = _kernel32.WaitForSingleObject
+    _psapi.GetProcessMemoryInfo.argtypes = (
+        wt.HANDLE,
+        ctypes.POINTER(_ProcessMemoryCounters),
+        wt.DWORD,
+    )
+    _psapi.GetProcessMemoryInfo.restype = wt.BOOL
+    _get_memory_info: Callable[[int, object, int], int] = _psapi.GetProcessMemoryInfo
+else:
     import resource
 
 
@@ -351,6 +389,16 @@ def serialize_media_input_result(request: MediaInputRequest, result: VerifiedMed
 
 def _resident_peak_bytes() -> int:
     """Read this process image's RSS peak without Linux's inherited runner peak."""
+    if sys.platform == "win32":
+        counters = _ProcessMemoryCounters()
+        counters.cb = ctypes.sizeof(counters)
+        if not _get_memory_info(
+            _current_process(),
+            ctypes.byref(counters),
+            ctypes.sizeof(counters),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error(), "GetProcessMemoryInfo")
+        return counters.PeakWorkingSetSize
     if sys.platform == "linux":
         # Linux carries the spawning runner's RSS peak through exec. The
         # decoder must be charged for its own pages, not model/worker memory
@@ -379,27 +427,58 @@ def main() -> None:
         raise ValueError("media preparation request exceeds its bounded protocol")
     request = MediaInputRequest.model_validate_json(arguments.request.read_bytes())
     # Darwin refuses lowering DATA/AS/RSS for these arm64 interpreters. Linux
-    # enforces DATA; on both platforms the watchdog bounds resident decoder
+    # enforces DATA; on all platforms the watchdog bounds resident decoder
     # memory independently of virtual address reservations and kills only this
-    # separately supervised process group. Neither path loads model weights.
-    if sys.platform != "darwin":
-        resource.setrlimit(resource.RLIMIT_DATA, (512 * 1024**2, 512 * 1024**2))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (64 * 1024**2, 64 * 1024**2))
+    # separately supervised process group/job. Neither path loads model weights.
+    if sys.platform == "win32":
+        parent_handle = (
+            _open_process(0x00100000, False, arguments.parent_pid)
+            if arguments.parent_pid > 1
+            else None
+        )
+        if not parent_handle or _wait_single(parent_handle, 0) != 0x00000102:
+            raise ValueError("source decoder requires a live parent process")
 
-    def reap() -> None:
-        while os.getppid() == arguments.parent_pid:
-            try:
-                resident_bytes = _resident_peak_bytes()
-            except (OSError, ValueError, IndexError):
-                print("ValueError: source decoder could not measure its resident memory", file=sys.stderr, flush=True)
-                break
-            if resident_bytes > 512 * 1024**2:
-                print("ValueError: source decoder exceeded its resident-memory budget", file=sys.stderr, flush=True)
-                break
-            time.sleep(0.05)
-        os.killpg(os.getpgrp(), signal.SIGKILL)
+        def reap() -> None:
+            while _wait_single(parent_handle, 50) == 0x00000102:
+                try:
+                    resident_bytes = _resident_peak_bytes()
+                except (OSError, ValueError, IndexError):
+                    print(
+                        "ValueError: source decoder could not measure its resident memory",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    break
+                if resident_bytes > 512 * 1024**2:
+                    print(
+                        "ValueError: source decoder exceeded its resident-memory budget",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    break
+            os._exit(1)
 
-    threading.Thread(target=reap, daemon=True).start()
+        threading.Thread(target=reap, daemon=True).start()
+    else:
+        if sys.platform != "darwin":
+            resource.setrlimit(resource.RLIMIT_DATA, (512 * 1024**2, 512 * 1024**2))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (64 * 1024**2, 64 * 1024**2))
+
+        def reap() -> None:
+            while os.getppid() == arguments.parent_pid:
+                try:
+                    resident_bytes = _resident_peak_bytes()
+                except (OSError, ValueError, IndexError):
+                    print("ValueError: source decoder could not measure its resident memory", file=sys.stderr, flush=True)
+                    break
+                if resident_bytes > 512 * 1024**2:
+                    print("ValueError: source decoder exceeded its resident-memory budget", file=sys.stderr, flush=True)
+                    break
+                time.sleep(0.05)
+            os.killpg(os.getpgrp(), signal.SIGKILL)
+
+        threading.Thread(target=reap, daemon=True).start()
     result = prepare_audio_input(request) if request.operation == "audio" else verify_image_input(request) if request.operation == "image" else verify_video_input(request)
     arguments.result.write_text(serialize_media_input_result(request, result))
 

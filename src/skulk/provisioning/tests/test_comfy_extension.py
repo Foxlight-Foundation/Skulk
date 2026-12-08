@@ -210,3 +210,27 @@ def test_issued_overlay_retains_its_own_source_pins_when_defaults_advance(tmp_pa
     assert extension.extension_for_build(wrong_base + "/extension@sha256:" + wheel.payload_sha256) is None
     with pytest.raises(ValueError, match="compatible"):
         wheel.build_identity(wrong_base)
+
+
+def test_windows_extension_inventory_offers_issued_overlays_for_windows_cuda(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from skulk.facts.testing import NVIDIA_A40, make_facts
+    from skulk.provisioning import comfy as comfy_module
+    from skulk.shared import constants
+
+    monkeypatch.setattr(constants, "SKULK_ENABLE_VIDEO_MODELS", True)
+    monkeypatch.setattr(comfy_module, "_video_models_enabled", lambda: True)
+    monkeypatch.setattr(comfy_module.platform_module, "machine", lambda: "AMD64")
+    monkeypatch.setattr(extension.platform, "machine", lambda: "AMD64")
+    def uv_only(name: str) -> str | None:
+        return "/fake/uv.exe" if name == "uv" else None
+
+    monkeypatch.setattr(comfy_module, "_tool_path", uv_only)
+
+    facts = make_facts(platform="win32", gpus=(NVIDIA_A40,))
+    offers, installed = extension.comfy_extension_inventory(facts, environ={})
+    newest = extension.published_extensions()[0]
+    assert offers == {"comfy-cuda": newest.build_identity(BASE_BUILD)}
+    assert installed == {}
+

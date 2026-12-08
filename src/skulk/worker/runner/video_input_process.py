@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -14,7 +15,11 @@ from typing import Final
 from loguru import logger
 
 from skulk.provisioning.mlx_video import runtime_environment
-from skulk.utils.process_groups import observe_process_exit, terminate_process_group
+from skulk.utils.process_groups import (
+    attach_windows_process_job,
+    observe_process_exit,
+    terminate_process_group,
+)
 from skulk.worker.runner import video_input
 from skulk.worker.runner.video_input import MediaInputRequest, VerifiedMediaInput
 
@@ -55,7 +60,18 @@ def prepare_media_input(
     process: subprocess.Popen[str] | None = None
     reader: threading.Thread | None = None
     try:
-        process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=True, env=runtime_environment())
+        if sys.platform == "win32":
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+                env=runtime_environment(),
+            )
+            attach_windows_process_job(process, kill_on_close=True)
+        else:
+            process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, start_new_session=True, env=runtime_environment())
         stream = process.stderr
         assert stream is not None
 
@@ -76,7 +92,15 @@ def prepare_media_input(
         reader.join(timeout=1)
         if is_cancelled():
             return None
-        if exit_status.si_code != os.CLD_EXITED or exit_status.si_status != 0:
+        exited_cleanly = (
+            exit_status.si_status == 0
+            if sys.platform == "win32"
+            else (
+                exit_status.si_code == os.CLD_EXITED
+                and exit_status.si_status == 0
+            )
+        )
+        if not exited_cleanly:
             logger.warning("Video input preparation failed: {}", "".join(errors))
             # Decoder tracebacks belong in worker diagnostics. Our own bounded
             # validation reasons are sufficient for the operator-facing refusal.
