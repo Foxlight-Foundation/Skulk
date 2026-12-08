@@ -10,12 +10,17 @@ from typing import ClassVar, cast
 import numpy as np
 import pytest
 
+from skulk.worker.runner.audio_cpp_speech import codec
 from skulk.worker.runner.audio_cpp_speech.client import (
     STREAM_FLUSH_SILENCE_SECONDS,
     AudioCppSpeechClient,
     SpeechServerError,
 )
-from skulk.worker.runner.audio_cpp_speech.codec import pcm16_to_wav, wav_to_pcm16
+from skulk.worker.runner.audio_cpp_speech.codec import (
+    pcm16_to_wav,
+    to_wav,
+    wav_to_pcm16,
+)
 from skulk.worker.runner.audio_cpp_speech.server import (
     PRIMARY_MODEL_ID,
     STREAMING_MODEL_ID,
@@ -320,3 +325,64 @@ def test_wav_round_trip_downmixes_stereo() -> None:
 
     assert rate == 22050
     assert np.frombuffer(pcm, dtype="<i2").tolist() == [200, -300]
+
+
+def _streamed_wav(pcm: bytes, rate: int) -> bytes:
+    """A WAV as ffmpeg writes it to a pipe: unknown sizes and a LIST chunk."""
+    fmt = (
+        (1).to_bytes(2, "little")
+        + (1).to_bytes(2, "little")
+        + rate.to_bytes(4, "little")
+        + (rate * 2).to_bytes(4, "little")
+        + (2).to_bytes(2, "little")
+        + (16).to_bytes(2, "little")
+    )
+    info = b"INFOISFT" + (6).to_bytes(4, "little") + b"Lavf\x00\x00"
+    return (
+        b"RIFF\xff\xff\xff\xffWAVE"
+        + b"fmt " + len(fmt).to_bytes(4, "little") + fmt
+        + b"LIST" + len(info).to_bytes(4, "little") + info
+        + b"data\xff\xff\xff\xff" + pcm
+    )
+
+
+def test_converted_audio_gets_a_header_with_real_sizes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ffmpeg's piped WAV declares no length; the server needs the real one."""
+    pcm = (np.arange(64, dtype="<i2") - 32).tobytes()
+    calls: list[list[str]] = []
+
+    def ffmpeg(arguments: list[str], _data: bytes) -> bytes:
+        calls.append(arguments)
+        return _streamed_wav(pcm, 44100)
+
+    monkeypatch.setattr(codec, "_run_ffmpeg", ffmpeg)
+
+    converted = to_wav(b"ID3 not a wav")
+
+    assert int.from_bytes(converted[4:8], "little") == len(converted) - 8
+    assert converted[36:40] == b"data"
+    assert int.from_bytes(converted[40:44], "little") == len(pcm)
+    assert wav_to_pcm16(converted) == (pcm, 44100)
+    assert "-ar" not in calls[0]
+
+
+def test_complete_wav_passes_through_and_an_incomplete_one_is_converted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a WAV the server can already read skips the converter."""
+    pcm = b"\x01\x00" * 32
+    complete = pcm16_to_wav(pcm, 16000)
+    converted: list[bytes] = []
+
+    def ffmpeg(_arguments: list[str], data: bytes) -> bytes:
+        converted.append(data)
+        return _streamed_wav(pcm, 16000)
+
+    monkeypatch.setattr(codec, "_run_ffmpeg", ffmpeg)
+
+    assert to_wav(complete) is complete
+    assert to_wav(_streamed_wav(pcm, 16000)) == complete
+    assert to_wav(complete, sample_rate=8000) == complete
+    assert len(converted) == 2

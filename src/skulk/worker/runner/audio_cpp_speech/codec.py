@@ -89,20 +89,71 @@ def is_wav(data: bytes) -> bool:
     return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE"
 
 
+def _is_plain_pcm16_wav(data: bytes) -> bool:
+    """Whether the bytes are a WAV with a complete header and 16-bit samples."""
+    if not is_wav(data):
+        return False
+    try:
+        with wave.open(io.BytesIO(data), "rb") as reader:
+            declared = reader.getnframes() * reader.getnchannels() * reader.getsampwidth()
+            return reader.getsampwidth() == 2 and 0 < declared <= len(data)
+    except (wave.Error, EOFError):
+        return False
+
+
+def _streamed_wav_to_wav(data: bytes) -> bytes:
+    """Rewrite a WAV that was written to a pipe so its header states real sizes.
+
+    ffmpeg cannot seek back on a pipe, so the WAV it writes there declares an
+    unknown length (and carries an extra ``LIST`` chunk). The audio.cpp server
+    reads the declared length and fails. The samples are everything after the
+    ``data`` chunk's header, whatever length that header claims.
+
+    Raises:
+        ValueError: The bytes have no ``fmt`` or ``data`` chunk, or are not
+            mono 16-bit PCM.
+    """
+    if not is_wav(data):
+        raise ValueError("audio conversion did not produce a WAV")
+    offset = 12
+    sample_rate: int | None = None
+    while offset + 8 <= len(data):
+        chunk = data[offset : offset + 4]
+        size = int.from_bytes(data[offset + 4 : offset + 8], "little")
+        body = offset + 8
+        if chunk == b"fmt " and body + 16 <= len(data):
+            channels = int.from_bytes(data[body + 2 : body + 4], "little")
+            bits = int.from_bytes(data[body + 14 : body + 16], "little")
+            if channels != 1 or bits != 16:
+                raise ValueError("audio conversion did not produce mono 16-bit PCM")
+            sample_rate = int.from_bytes(data[body + 4 : body + 8], "little")
+        elif chunk == b"data":
+            if sample_rate is None:
+                break
+            pcm = data[body:]
+            return pcm16_to_wav(pcm[: len(pcm) - len(pcm) % 2], sample_rate)
+        # A chunk is padded to an even length.
+        offset = body + size + (size % 2)
+    raise ValueError("audio conversion produced a WAV with no samples")
+
+
 def to_wav(data: bytes, *, sample_rate: int | None = None) -> bytes:
-    """Return the audio as mono 16-bit WAV, converting when it is not WAV.
+    """Return the audio as a 16-bit WAV the audio.cpp server can read.
+
+    A complete 16-bit WAV is returned unchanged when no rate is asked for.
+    Anything else (another container, another sample format, a WAV with an
+    incomplete header) is converted to mono 16-bit PCM.
 
     Args:
         data: Encoded audio in any container ffmpeg reads.
-        sample_rate: Resample to this rate. ``None`` keeps a WAV as it is and
-            keeps the source rate of anything else.
+        sample_rate: Resample to this rate. ``None`` keeps the source rate.
     """
-    if is_wav(data) and sample_rate is None:
+    if sample_rate is None and _is_plain_pcm16_wav(data):
         return data
     arguments = ["-i", "pipe:0", "-ac", "1", "-c:a", "pcm_s16le"]
     if sample_rate is not None:
         arguments += ["-ar", str(sample_rate)]
-    return _run_ffmpeg([*arguments, "-f", "wav", "pipe:1"], data)
+    return _streamed_wav_to_wav(_run_ffmpeg([*arguments, "-f", "wav", "pipe:1"], data))
 
 
 def wav_to_pcm16(data: bytes) -> tuple[bytes, int]:
