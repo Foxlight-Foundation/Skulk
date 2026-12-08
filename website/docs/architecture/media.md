@@ -409,6 +409,14 @@ speech cards off the text engines, so a speech card lands only on a node whose
 Every surface below gates on these declarations rather than on the model
 family.
 
+The speech runner (`worker/runner/speech/`) is two halves. `shell.py` holds
+what does not depend on the engine: the task loop, status and cancellation,
+tracing, error reporting, the order of realtime frames, and the shape of
+every audio and transcript chunk. `runner.py` is the `mlx_audio` half: it
+loads the model and calls it. A second speech engine subclasses the shell
+and supplies its own load, synthesis, transcription and realtime session, so
+what a caller sees on the wire is decided in one place for every engine.
+
 **Text to speech.** `POST /v1/audio/speech` sends a `SpeechSynthesis` command;
 the runner (`worker/runner/speech/`) emits `AudioChunk` frames on `DATA`. A
 batch request returns one raw audio body. A card declaring streaming can also
@@ -545,7 +553,7 @@ Paths are under `src/skulk/` unless they say otherwise.
 | `worker/runner/comfy/` | H3 graph (`graph.py`), LTX graphs (`ltx*.py`), inpainting preflight |
 | `worker/runner/mlx_video/` | Native video plan, memory admission, process |
 | `worker/runner/stable_diffusion_cpp/`, `image_models/` | Native and MLX image runners |
-| `worker/runner/speech/` | mlx-audio speech runner |
+| `worker/runner/speech/` | Speech runner: the engine-neutral shell (`shell.py`) and the mlx-audio half (`runner.py`) |
 | `packaging/skulk-comfy-ltx/` (repository root) | Source of the issued Comfy extension nodes |
 | `dashboard-react/src/audio/` (repository root) | Dashboard speech playback, realtime capture and voice selection |
 
