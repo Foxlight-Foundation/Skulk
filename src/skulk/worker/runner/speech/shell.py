@@ -774,5 +774,13 @@ class SpeechRunnerShell(ABC):
         finally:
             if session is not None and not completed:
                 with contextlib.suppress(Exception):
-                    session.close()
+                    self._abandon_realtime_session(session)
             self.current_status = RunnerReady()
+
+    def _abandon_realtime_session(self, session: RealtimeSession) -> None:
+        """Release a session whose task failed or was cancelled.
+
+        The default closes it. An engine whose ``close`` does more work to
+        finish cleanly overrides this to drop the session instead.
+        """
+        session.close()

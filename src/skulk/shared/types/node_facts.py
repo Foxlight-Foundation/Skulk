@@ -165,6 +165,27 @@ class AudioCppProbe(CamelCaseModel):
 
 
 @final
+class AudioCppSpeechLane(CamelCaseModel):
+    """One configured audio.cpp speech server and what its own probe reported.
+
+    The ``cpu`` variant is the primary executable: it serves every compute
+    lane its probe lists. A ``vulkan`` or ``cuda`` variant is a separately
+    installed executable that serves only that lane.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    variant: Literal["cpu", "vulkan", "cuda"]
+    """Which of the three executables this is."""
+
+    binary: EngineBinaryFact
+    """State of the configured executable."""
+
+    probe: AudioCppProbe = AudioCppProbe()
+    """The executable's verified revision and usable compute lanes."""
+
+
+@final
 class StableDiffusionCppProbe(CamelCaseModel):
     """Verified native image executable identity and observed GPU devices."""
 
@@ -407,6 +428,17 @@ class NodeFacts(CamelCaseModel):
 
     declared_audio_cpp_backends: str | None = None
     """Optional operator restriction, checked against the binary's usable lanes."""
+
+    audio_cpp_speech_lanes: tuple[AudioCppSpeechLane, ...] = Field(
+        default=(),
+        max_length=3,
+        description="Configured audio.cpp speech servers, at most one per variant. Empty on a node with none; a separate build from the audio.cpp music engine.",
+    )
+
+    audio_cpp_speech_installable_builds: dict[str, str] = Field(
+        default_factory=dict,
+        description="Published audio.cpp speech builds this host may install on demand, by backend tag; never installed proof.",
+    )
 
     def gpus_of(self, vendor: GpuVendor) -> tuple[GpuDeviceFact, ...]:
         """Return the observed GPUs of one vendor, preserving device order."""

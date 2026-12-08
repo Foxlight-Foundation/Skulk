@@ -20,6 +20,7 @@ from skulk.shared.models.memory_estimate import (
     estimate_music_workspace,
     estimate_recurrent_cache_bytes,
     estimate_shard_footprint,
+    estimate_speech_workspace,
     gb10_unified_memory_pool,
     gpu_working_set_ceiling,
     is_gb10_accelerator,
@@ -109,7 +110,11 @@ _GPU_OFFLOAD_ENGINE_PREFIXES: Final = (
     "vllm-",
     "comfy-",
     "stable_diffusion_cpp-",
+    "audio_cpp_speech-",
 )
+SPEECH_CPU_LANE: Final = "audio_cpp_speech-cpu"
+"""The served speech engine's CPU lane. Its server computes on the host, so it
+is admitted against system RAM even on a node whose other engines use a GPU."""
 _AUDIO_CPP_DISCRETE_LANES: Final = frozenset(
     {"audio_cpp-cuda", "audio_cpp-rocm", "audio_cpp-vulkan"}
 )
@@ -1167,6 +1172,7 @@ def filter_cycles_by_memory(
                 + kv_share
                 + recurrent_share
                 + estimate_music_workspace(model_card, resolved_backend=backend)
+                + estimate_speech_workspace(model_card, resolved_backend=backend)
                 + fixed_memory_by_node.get(node_id, Memory())
             )
             native_single_host = len(cycle.node_ids) == 1 and (
@@ -1182,7 +1188,11 @@ def filter_cycles_by_memory(
                     memory_settings=policy,
                 ) + fixed_memory_by_node.get(node_id, Memory())
             native_cpu = model_card.separation is not None and backend == "demucs-cpu"
-            node_vram_usable = None if native_cpu else node_vram.get(node_id)
+            node_vram_usable = (
+                None
+                if native_cpu or backend == SPEECH_CPU_LANE
+                else node_vram.get(node_id)
+            )
             node_shared_gpu = (
                 (shared_gpu_memory or {}).get(node_id)
                 if not native_cpu

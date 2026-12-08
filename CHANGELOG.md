@@ -7,6 +7,19 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- Speech models can run on Linux nodes with an AMD or NVIDIA GPU, or with only
+  a CPU, through a new engine, `audio_cpp_speech`. Before, text to speech and
+  transcription ran only on Macs. The node starts a local audio.cpp server for
+  the model; the speech, transcription and realtime APIs are unchanged. The
+  engine is a separate package from the audio.cpp music engine and leaves it
+  untouched. No engine package is published yet, so for now a node serves
+  speech this way only when an operator points
+  `SKULK_AUDIO_CPP_SPEECH_BIN` (or the `_VULKAN_BIN` / `_CUDA_BIN` form) at a
+  server built from audio.cpp v0.9.7. Translation is not available on this
+  engine.
+- Linux installs now include `imageio-ffmpeg`, which the new speech engine
+  uses to convert audio when the node has no `ffmpeg` of its own.
+
 - A model can be launched as soon as the model store has finished updating
   it. Before, a launch in the seconds after the store took a newer signed
   card for a model still named the older card: every node that tried to

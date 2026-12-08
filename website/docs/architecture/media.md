@@ -398,11 +398,15 @@ audio without appending another guide. The stage-by-stage settings are in the
 
 ### Speech
 
-Speech models are ordinary cards with an `[audio]` section, served on Apple
-Silicon by the `mlx_audio` engine, one node per model (see
-[Built-in engines](./engines.md#mlx-and-mlx-audio)). The platform table keeps
-speech cards off the text engines, so a speech card lands only on a node whose
-`mlx_audio` package imports. The card declares what the model truly supports:
+Speech models are ordinary cards with an `[audio]` section, one node per
+model. Two engines serve them: `mlx_audio` on Apple Silicon (see
+[Built-in engines](./engines.md#mlx-and-mlx-audio)) and `audio_cpp_speech`,
+a local audio.cpp server, on Linux AMD, NVIDIA and CPU nodes (see
+[audio.cpp speech](./engines.md#audiocpp-speech-audio_cpp_speech)). A card's
+files are for one of them, so the Apple build and the GGUF build of a model
+are two cards. The platform table keeps speech cards off the text engines,
+so a speech card lands only on a node that advertises its speech engine.
+Every route below behaves the same on both. The card declares what the model truly supports:
 `supports_streaming`, `supports_realtime`, `supports_reference_audio`,
 `supports_translation`, fixed `voices` with an ordered `voice_catalog`
 (display and preferred-language metadata) and a validated `default_voice`.

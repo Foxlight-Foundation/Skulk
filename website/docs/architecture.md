@@ -581,8 +581,9 @@ deliberately separate from the memory/topology axes above:
 - `compatible_backends` is a **hard filter**: the planner excludes any node whose
   advertised backends do not intersect it. A GGUF card lists the llama.cpp
   backends, so it can only land on a llama.cpp node; an MLX card lists MLX, so it
-  stays on the Macs; a speech card lists `mlx_audio`, so it can only land on a
-  node whose probed `mlx_audio` package can serve it. This is what keeps an MLX
+  stays on the Macs; a speech card lists a speech engine (`mlx_audio` for the
+  Apple build of a model, `audio_cpp_speech` for the audio.cpp GGUF build), so
+  it can only land on a node that advertises that engine. This is what keeps an MLX
   model off an AMD node, a GGUF model off a Mac without an MLX llama.cpp shim,
   and a TTS/STT model off a text-only MLX runner.
 - `backend_preference` is a **soft score**: when several compatible nodes
@@ -773,7 +774,8 @@ capability, selected-artifact completeness, exact engine/build support, and
 Skulk runner support. Signed capability claims preserve the first two even when
 Skulk cannot use them yet. The support matrix supplies the third. Platform
 limitations remain code-level gates applied last (for example, served vision
-requires an exact projector pin, and only `mlx_audio` owns TTS/STT), so catalog
+requires an exact projector pin, and only the two speech engines, `mlx_audio`
+and `audio_cpp_speech`, own TTS/STT), so catalog
 truth never shrinks to today's platform and no model card
 needs editing when Skulk catches up.
 Speech serving is the largest current example of that gating and has its own
