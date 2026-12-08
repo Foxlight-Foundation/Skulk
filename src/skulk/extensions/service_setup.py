@@ -68,7 +68,7 @@ from skulk.extensions.service_snapshot import (
     stage_service_runtime,
 )
 from skulk.extensions.terminal_install import TerminalInstaller
-from skulk.shared.constants import SKULK_CONFIG_HOME, offline_mode
+from skulk.shared.constants import SKULK_CONFIG_HOME
 from skulk.utils.runtime_files import (
     examine,
     has_borrowed_identity,
@@ -863,9 +863,7 @@ def main() -> None:
             reply = asyncio.run(
                 manager_request(
                     Path(connection.manager_root),
-                    # The node's offline mode reaches the manager per request:
-                    # offline, the built-in store's trust is not refreshed.
-                    CatalogRequest(action="read_catalog", offline=offline_mode()),
+                    CatalogRequest(action="read_catalog"),
                 )
             )
             listing = reply.get("result")

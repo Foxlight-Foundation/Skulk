@@ -35,6 +35,7 @@ from skulk.shared.types.worker.downloads import (
     DownloadAttemptId,
     DownloadCompleted,
     DownloadFailed,
+    DownloadPending,
 )
 from skulk.shared.types.worker.shards import PipelineShardMetadata, ShardMetadata
 from skulk.store.installed_cards import (
@@ -348,7 +349,6 @@ async def test_purge_all_unregisters_only_companion_artifact_alias(
         download_command_receiver=command_receive,
         event_sender=event_send,
         telemetry_sender=telemetry_send,
-        offline=True,
     )
     owner_card = _make_shard(ModelId("org/base")).model_card
     companion_id = ModelId("org/base-mtp")
@@ -380,7 +380,9 @@ async def test_purge_all_unregisters_only_companion_artifact_alias(
     assert not companion_directory.exists()
 
 
-async def test_revision_change_restarts_failed_download_state() -> None:
+async def test_revision_change_restarts_failed_download_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A failed attempt for an old pin must not suppress a corrected pin."""
 
     _command_send, command_receive = channel[ForwarderDownloadCommand]()
@@ -392,7 +394,6 @@ async def test_revision_change_restarts_failed_download_state() -> None:
         download_command_receiver=command_receive,
         event_sender=event_send,
         telemetry_sender=telemetry_send,
-        offline=True,
     )
     old_shard = _make_shard(source_revision="0" * 40)
     new_shard = _make_shard(source_revision="1" * 40)
@@ -402,15 +403,27 @@ async def test_revision_change_restarts_failed_download_state() -> None:
         error_message="old revision failed",
         model_directory="/missing",
     )
+    started: list[ShardMetadata] = []
+
+    def record_download_start(
+        shard: ShardMetadata,
+        _progress: RepoDownloadProgress,
+    ) -> None:
+        started.append(shard)
+
+    monkeypatch.setattr(coordinator, "_start_download_task", record_download_start)
 
     await coordinator._start_download(new_shard)
 
     status = coordinator.download_status[MODEL_ID]
-    assert isinstance(status, DownloadFailed)
+    assert isinstance(status, DownloadPending)
     assert status.shard_metadata.model_card.source_revision == "1" * 40
+    assert started == [new_shard]
 
 
-async def test_registry_identity_change_restarts_same_revision_status() -> None:
+async def test_registry_identity_change_restarts_same_revision_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A new signed quant cannot inherit stale same-alias completion state."""
     _command_send, command_receive = channel[ForwarderDownloadCommand]()
     event_send, _event_receive = channel[Event]()
@@ -421,7 +434,6 @@ async def test_registry_identity_change_restarts_same_revision_status() -> None:
         download_command_receiver=command_receive,
         event_sender=event_send,
         telemetry_sender=telemetry_send,
-        offline=True,
     )
     old_shard = _make_shard(
         source_revision="a" * 40,
@@ -439,22 +451,30 @@ async def test_registry_identity_change_restarts_same_revision_status() -> None:
         error_message="old artifact failed",
         model_directory="/missing",
     )
+    started: list[ShardMetadata] = []
+
+    def record_download_start(
+        shard: ShardMetadata,
+        _progress: RepoDownloadProgress,
+    ) -> None:
+        started.append(shard)
+
+    monkeypatch.setattr(coordinator, "_start_download_task", record_download_start)
 
     await coordinator._start_download(new_shard)
 
     status = coordinator.download_status[MODEL_ID]
-    assert isinstance(status, DownloadFailed)
+    assert isinstance(status, DownloadPending)
     assert status.shard_metadata.model_card.registry_card_id == f"card_{'b' * 52}"
     assert status.shard_metadata.model_card.gguf_file == "model-q5.gguf"
+    assert started == [new_shard]
 
 
-@pytest.mark.parametrize("offline", [False, True])
 async def test_complete_byte_probe_refreshes_signed_card_without_transfer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    offline: bool,
 ) -> None:
-    """A stale same-artifact sidecar refreshes locally, including offline."""
+    """A stale same-artifact sidecar refreshes locally without a transfer."""
 
     import skulk.shared.constants as constants
 
@@ -468,7 +488,6 @@ async def test_complete_byte_probe_refreshes_signed_card_without_transfer(
         download_command_receiver=command_receive,
         event_sender=event_send,
         telemetry_sender=telemetry_send,
-        offline=offline,
     )
     revision = "a" * 40
     old_shard = _make_shard(
@@ -552,7 +571,6 @@ async def test_startup_complete_probe_refreshes_signed_card_before_terminal_stat
         download_command_receiver=command_receive,
         event_sender=event_send,
         telemetry_sender=telemetry_send,
-        offline=True,
     )
     revision = "a" * 40
     old_shard = _make_shard(

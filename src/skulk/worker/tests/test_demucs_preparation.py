@@ -109,15 +109,14 @@ def request(controller: DemucsPreparationController, identifier: str) -> asyncio
     ))
 
 
-@pytest.mark.parametrize("offline", [False, True])
-async def test_prepare_runs_off_loop_with_worker_policy_and_finite_budget(tmp_path: Path, offline: bool) -> None:
-    """Waiting for native work leaves the worker loop responsive and forwards policy."""
+async def test_prepare_runs_off_loop_and_may_download_within_finite_budget(tmp_path: Path) -> None:
+    """Waiting for native work leaves the worker loop responsive; explicit work may download."""
     manager = Manager(tmp_path)
-    controller = DemucsPreparationController(manager, offline=offline, clock=lambda: 100.0)
+    controller = DemucsPreparationController(manager, clock=lambda: 100.0)
     assert controller.engine_builds() == {} and not manager.calls
     task = request(controller, "prepare")
     await entered(manager)
-    assert not task.done() and manager.calls == [("cpu", offline, 20.0, manager.calls[0][3])]
+    assert not task.done() and manager.calls == [("cpu", False, 20.0, manager.calls[0][3])]
     assert manager.calls[0][3] != threading.get_ident()
     manager.release.set()
     assert (await task).wheel == DEMUCS_PACKAGES[0]
@@ -130,7 +129,7 @@ async def test_cached_recovery_is_single_owned_offline_verification(tmp_path: Pa
     """An online worker rechecks cached libraries once without authorizing downloads."""
     manager = Manager(tmp_path)
     manager.cached = ((DEMUCS_PACKAGES[0], "cpu"),)
-    controller = DemucsPreparationController(manager, offline=False)
+    controller = DemucsPreparationController(manager)
     restoring = asyncio.create_task(controller.restore_cached())
     await entered(manager)
     assert not restoring.done() and controller.engine_builds() == {}
@@ -147,7 +146,7 @@ async def test_cached_recovery_is_single_owned_offline_verification(tmp_path: Pa
 async def test_empty_cached_recovery_has_no_install_effect(tmp_path: Path) -> None:
     """A first installation must remain engine-free after normal worker startup."""
     manager = Manager(tmp_path)
-    controller = DemucsPreparationController(manager, offline=False)
+    controller = DemucsPreparationController(manager)
     await controller.restore_cached()
     assert manager.discovery_calls == 1 and not manager.calls
     assert controller.engine_builds() == {}
@@ -158,7 +157,7 @@ async def test_shutdown_drains_running_cached_verification(tmp_path: Path) -> No
     """Shutdown cancels and joins the startup owner before closing its native cache."""
     manager = Manager(tmp_path)
     manager.cached = ((DEMUCS_PACKAGES[0], "cpu"),)
-    controller = DemucsPreparationController(manager, offline=False)
+    controller = DemucsPreparationController(manager)
     restoring = asyncio.create_task(controller.restore_cached())
     await entered(manager)
     await controller.close()
@@ -182,7 +181,7 @@ async def test_shutdown_joins_blocked_cache_discovery_before_return(tmp_path: Pa
             return ((DEMUCS_PACKAGES[0], "cpu"),)
 
     manager = DiscoveryManager(tmp_path)
-    controller = DemucsPreparationController(manager, offline=False)
+    controller = DemucsPreparationController(manager)
     restoring = asyncio.create_task(controller.restore_cached())
     async with asyncio.timeout(2):
         while not reading.is_set():
@@ -219,7 +218,7 @@ async def test_failed_metal_recheck_does_not_withdraw_final_cpu_fallback(tmp_pat
 
     cache.after_probe = reject_metal
     owner = manager(root, cache)
-    controller = DemucsPreparationController(owner, offline=False)
+    controller = DemucsPreparationController(owner)
     try:
         await controller.restore_cached()
         assert [call[1] for call in cache.calls] == ["mps", "cpu"]
@@ -236,7 +235,7 @@ def test_actual_executor_queue_consumes_absolute_preparation_deadline(tmp_path: 
         manager = Manager(tmp_path)
         manager.release.set()
         now = [100.0]
-        controller = DemucsPreparationController(manager, offline=True, clock=lambda: now[0])
+        controller = DemucsPreparationController(manager, clock=lambda: now[0])
         occupied = threading.Event()
         release = threading.Event()
 
@@ -275,7 +274,7 @@ def test_actual_executor_queue_consumes_absolute_preparation_deadline(tmp_path: 
 async def test_cancelling_coroutine_joins_owned_thread_before_return(tmp_path: Path) -> None:
     """No prepare thread is abandoned when its API/job owner is cancelled."""
     manager = Manager(tmp_path)
-    controller = DemucsPreparationController(manager, offline=True, clock=lambda: 100.0)
+    controller = DemucsPreparationController(manager, clock=lambda: 100.0)
     task = request(controller, "cancel")
     await entered(manager)
     task.cancel()
@@ -289,7 +288,7 @@ async def test_cancelling_coroutine_joins_owned_thread_before_return(tmp_path: P
 async def test_cancellation_before_request_and_duplicates_start_no_extra_effect(tmp_path: Path) -> None:
     """Ordered cancellation and replay cannot cause a second preparation."""
     manager = Manager(tmp_path)
-    controller = DemucsPreparationController(manager, offline=True, clock=lambda: 100.0)
+    controller = DemucsPreparationController(manager, clock=lambda: 100.0)
     controller.cancel(CommandId("pre-cancelled"))
     with pytest.raises(DemucsPreparationCancelledError):
         await request(controller, "pre-cancelled")
@@ -309,7 +308,7 @@ async def test_cancellation_before_request_and_duplicates_start_no_extra_effect(
 async def test_four_request_bound_keeps_fifth_out_of_native_queue(tmp_path: Path) -> None:
     """One worker cannot accumulate an unbounded set of native queue waiters."""
     manager = Manager(tmp_path)
-    controller = DemucsPreparationController(manager, offline=True, clock=lambda: 100.0)
+    controller = DemucsPreparationController(manager, clock=lambda: 100.0)
     tasks = [request(controller, f"job-{index}") for index in range(4)]
     await entered(manager, calls=4)
     with pytest.raises(RuntimeError, match="capacity"):
@@ -324,7 +323,7 @@ async def test_close_failure_retains_original_manager_for_retry(tmp_path: Path) 
     """Failed cleanup never replaces the handles still responsible for native work."""
     manager = Manager(tmp_path)
     manager.fail_close = True
-    controller = DemucsPreparationController(manager, offline=True, clock=lambda: 100.0)
+    controller = DemucsPreparationController(manager, clock=lambda: 100.0)
     with pytest.raises(RuntimeError, match="close failure"):
         await controller.close()
     await controller.close()
@@ -336,7 +335,7 @@ async def test_late_native_success_cannot_reopen_closed_resource_observations(tm
     """A result racing shutdown cannot advertise this worker as ready afterward."""
     manager = Manager(tmp_path)
     manager.ignore_cancel = True
-    controller = DemucsPreparationController(manager, offline=True, clock=lambda: 100.0)
+    controller = DemucsPreparationController(manager, clock=lambda: 100.0)
     prepared = request(controller, "late")
     await entered(manager)
     closing = asyncio.create_task(controller.close())
@@ -353,7 +352,7 @@ async def test_cancelling_close_owner_still_joins_before_cache_close(tmp_path: P
     """Repeated cancellation cannot abandon cleanup or close an active cache."""
     manager = Manager(tmp_path)
     manager.ignore_cancel = True
-    controller = DemucsPreparationController(manager, offline=True, clock=lambda: 100.0)
+    controller = DemucsPreparationController(manager, clock=lambda: 100.0)
     prepared = request(controller, "draining")
     await entered(manager)
     closing = asyncio.create_task(controller.close())
@@ -378,7 +377,7 @@ async def test_cancelling_close_owner_still_joins_before_cache_close(tmp_path: P
 async def test_expired_or_unbounded_prepare_never_executes(tmp_path: Path, expires: float) -> None:
     """A finite live complete budget is required before any native effect."""
     manager = Manager(tmp_path)
-    controller = DemucsPreparationController(manager, offline=True, clock=lambda: 100.0)
+    controller = DemucsPreparationController(manager, clock=lambda: 100.0)
     with pytest.raises(TimeoutError):
         await controller.prepare(CommandId("expired"), DEMUCS_PACKAGES[0], device="cpu", expires_at=expires, progress=lambda _: None)
     assert not manager.calls

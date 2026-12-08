@@ -1584,7 +1584,6 @@
   "settings.pairing.recent": "Recent invitations",
   "settings.pairing.remote.blocked.disabled": "Phone pairing through the relay is turned off on this node (connectivity.relay.enabled in skulk.yaml).",
   "settings.pairing.remote.blocked.notConfigured": "No relay is configured for this node. Set connectivity.relay.registration_url in skulk.yaml to pair a phone.",
-  "settings.pairing.remote.blocked.offline": "This node runs offline, so it cannot reach the relay to pair a phone.",
   "settings.pairing.remote.failure.busyRelay": "The relay is busy. Try again in a moment.",
   "settings.pairing.remote.failure.capacity": "The relay has no room for new clusters right now. Try again later.",
   "settings.pairing.remote.failure.deviceLimit": "This cluster already has the most paired devices it allows. Revoke a device before pairing another.",

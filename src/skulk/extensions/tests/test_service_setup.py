@@ -613,12 +613,12 @@ def test_pending_readiness_cli_identifies_retained_operation(
     assert "command incomplete" not in output.err
 
 
-def test_the_catalog_command_reads_in_the_hosts_offline_mode(
+def test_the_catalog_command_reads_either_reply_shape(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Offline, the terminal's catalog read asks for no store trust refresh."""
+    """The terminal's catalog read prints the review from either reply shape."""
     from pydantic import JsonValue
 
     from skulk.extensions.runtime_attachment import ServiceConnection
@@ -654,9 +654,8 @@ def test_the_catalog_command_reads_in_the_hosts_offline_mode(
 
     monkeypatch.setattr(service_setup, "SKULK_CONFIG_HOME", config)
     monkeypatch.setattr(service_setup, "manager_request", request)
-    monkeypatch.setattr(service_setup, "offline_mode", lambda: True)
     monkeypatch.setattr(sys, "argv", ["skulk-plugin-service", "catalog"])
     for _ in range(2):
         service_setup.main()
         assert json.loads(capsys.readouterr().out) == review
-    assert sent == [CatalogRequest(action="read_catalog", offline=True)] * 2
+    assert sent == [CatalogRequest(action="read_catalog")] * 2

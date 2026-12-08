@@ -84,8 +84,8 @@ def _log_derivation(facts: NodeFacts, derivation: BackendDerivation) -> None:
 def _with_install_eligibility(facts: NodeFacts) -> NodeFacts:
     """Record which engines this host may install when a model needs them.
 
-    Eligibility reads the host itself (git and uv present, offline mode, the
-    video switch), so it joins the process snapshot here rather than in the
+    Eligibility reads the host itself (git and uv present, the video
+    switch), so it joins the process snapshot here rather than in the
     probe, which tests drive with an injected environment.
     """
     from skulk.engines.inventory import node_engine_package_report
@@ -105,27 +105,25 @@ def _with_install_eligibility(facts: NodeFacts) -> NodeFacts:
         managed_vllm_variant,
         rehydrate_vllm,
     )
-    from skulk.shared.constants import offline_mode
     from skulk.shared.types.engine_packages import MAX_NODE_ENGINE_PACKAGES
 
     if rehydrate_vllm(facts) is not None:
         facts = gather_node_facts()
-    vllm_builds = installable_vllm_builds(facts, offline=offline_mode())
+    vllm_builds = installable_vllm_builds(facts)
     variants = tuple(
         variant
-        for variant in comfy_on_demand_variants(facts, offline=offline_mode())
+        for variant in comfy_on_demand_variants(facts)
         if variant == "cuda" or variant == "rocm"
     )
     classes = hardware_class_inventory(facts)
     if rehydrate_native_image(classes) is not None:
         facts = gather_node_facts()
-    image_builds = installable_image_builds(facts, classes, offline=offline_mode())
-    extension_offers, extension_installed = comfy_extension_inventory(facts, offline=offline_mode())
+    image_builds = installable_image_builds(facts, classes)
+    extension_offers, extension_installed = comfy_extension_inventory(facts)
     packages = node_engine_package_report()
     # Read from the package list this node last verified and kept; no network.
     package_offers = engine_package_offers(
-        facts.model_copy(update={"engine_package_builds": packages.builds}),
-        offline=offline_mode(),
+        facts.model_copy(update={"engine_package_builds": packages.builds})
     )
     return facts.model_copy(update={
         "engine_package_builds": packages.builds,
@@ -153,7 +151,7 @@ def _with_install_eligibility(facts: NodeFacts) -> NodeFacts:
             facts.vllm_binary.configured_path or ""
         ),
         "stable_diffusion_cpp_installable_builds": image_builds,
-        "mlx_video_installable_builds": installable_video_builds(facts, offline=offline_mode()),
+        "mlx_video_installable_builds": installable_video_builds(facts),
     })
 
 

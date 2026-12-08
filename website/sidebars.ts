@@ -64,6 +64,7 @@ const sidebars: SidebarsConfig = {
             "architecture/placement-and-memory", "architecture/workers-and-runners",
             "architecture/engines", "architecture/add-on-engines", "architecture/model-catalog",
             "architecture/model-store", "architecture/text-inference", "architecture/media",
+            "architecture/music-and-separation",
             "architecture/preservation", "architecture/extensions", "architecture/native-calls",
             "architecture/operator-identity", "architecture/steward", "architecture/restart-recovery",
             "architecture/node-facts", "architecture/dashboard", "architecture/diagnostics",

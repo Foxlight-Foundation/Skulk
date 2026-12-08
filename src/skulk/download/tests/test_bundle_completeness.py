@@ -78,6 +78,11 @@ def _card(root: str | None = None) -> ModelCard:
     )
 
 
+async def _unreachable_hub(*_args: object, **_kwargs: object) -> Never:
+    """Stand in for a node that cannot reach Hugging Face."""
+    raise ConnectionError("upstream metadata is unavailable")
+
+
 def _install(root: Path, card: ModelCard) -> Path:
     artifact = root / card.model_id.normalize()
     bundle_root = card.artifact_bundle.root if card.artifact_bundle is not None else None
@@ -92,7 +97,7 @@ def _install(root: Path, card: ModelCard) -> Path:
 
 @pytest.mark.parametrize("alias", [False, True])
 @pytest.mark.parametrize("bundle_root", [None, "payload/loader"])
-async def test_offline_download_status_recognizes_installed_bundle_without_hub_cache(
+async def test_unreachable_hub_status_recognizes_installed_bundle_without_hub_cache(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     alias: bool,
@@ -106,6 +111,7 @@ async def test_offline_download_status_recognizes_installed_bundle_without_hub_c
     monkeypatch.setattr(download_utils, "SKULK_MODELS_DIR", tmp_path)
     monkeypatch.setattr(constants, "SKULK_MODELS_DIR", tmp_path)
     monkeypatch.setattr(constants, "SKULK_MODELS_PATH", None)
+    monkeypatch.setattr(download_utils, "fetch_file_list_with_retry", _unreachable_hub)
     shard = PipelineShardMetadata(
         model_card=card,
         device_rank=0,
@@ -114,14 +120,14 @@ async def test_offline_download_status_recognizes_installed_bundle_without_hub_c
         end_layer=1,
         n_layers=1,
     )
-    progress = await ResumableShardDownloader(offline=True).get_shard_download_status_for_shard(shard)
+    progress = await ResumableShardDownloader().get_shard_download_status_for_shard(shard)
     assert progress.status == "complete"
     assert progress.completed_files == len(FILES)
     assert progress.downloaded == card.storage_size
 
 
 @pytest.mark.parametrize("damage", ["missing", "short", "no_manifest", "revision"])
-async def test_offline_bundle_status_refuses_incomplete_or_other_revision(
+async def test_unreachable_hub_bundle_status_refuses_incomplete_or_other_revision(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
 ) -> None:
     """Local discovery cannot turn bare or incomplete tensors into a ready download."""
@@ -138,6 +144,7 @@ async def test_offline_bundle_status_refuses_incomplete_or_other_revision(
     monkeypatch.setattr(download_utils, "SKULK_MODELS_DIR", tmp_path)
     monkeypatch.setattr(constants, "SKULK_MODELS_DIR", tmp_path)
     monkeypatch.setattr(constants, "SKULK_MODELS_PATH", None)
+    monkeypatch.setattr(download_utils, "fetch_file_list_with_retry", _unreachable_hub)
     shard = PipelineShardMetadata(
         model_card=card,
         device_rank=0,
@@ -146,19 +153,17 @@ async def test_offline_bundle_status_refuses_incomplete_or_other_revision(
         end_layer=1,
         n_layers=1,
     )
-    progress = await ResumableShardDownloader(offline=True).get_shard_download_status_for_shard(shard)
+    progress = await ResumableShardDownloader().get_shard_download_status_for_shard(shard)
     assert progress.status != "complete"
 
 
 @pytest.mark.parametrize("change", ["path", "size", "digest"])
 @pytest.mark.parametrize("revision", [REVISION, "b" * 40])
-@pytest.mark.parametrize("offline", [False, True])
-async def test_offline_status_handles_changed_bundle_selection_without_raising(
+async def test_unreachable_hub_status_handles_changed_bundle_selection_without_raising(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     change: str,
     revision: str,
-    offline: bool,
 ) -> None:
     """A previous generation's inventory is not the newly requested artifact."""
     previous = _card().model_copy(update={"source_repository": None})
@@ -196,10 +201,7 @@ async def test_offline_status_handles_changed_bundle_selection_without_raising(
     monkeypatch.setattr(constants, "SKULK_MODELS_DIR", tmp_path)
     monkeypatch.setattr(constants, "SKULK_MODELS_PATH", None)
 
-    async def unavailable(*_args: object, **_kwargs: object) -> Never:
-        raise ConnectionError("upstream metadata is unavailable")
-
-    monkeypatch.setattr(download_utils, "fetch_file_list_with_retry", unavailable)
+    monkeypatch.setattr(download_utils, "fetch_file_list_with_retry", _unreachable_hub)
     shard = PipelineShardMetadata(
         model_card=selected,
         device_rank=0,
@@ -208,7 +210,7 @@ async def test_offline_status_handles_changed_bundle_selection_without_raising(
         end_layer=1,
         n_layers=1,
     )
-    progress = await ResumableShardDownloader(offline=offline).get_shard_download_status_for_shard(shard)
+    progress = await ResumableShardDownloader().get_shard_download_status_for_shard(shard)
     assert progress.status != "complete"
 
 

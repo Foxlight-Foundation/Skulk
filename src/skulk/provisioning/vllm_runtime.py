@@ -302,7 +302,7 @@ def _gates_pass(facts: NodeFacts, env: Mapping[str, str]) -> bool:
 def rehydrate_vllm(
     facts: NodeFacts, *, environ: dict[str, str] | None = None
 ) -> Path | None:
-    """Wire a completed cache without network access, including on offline restarts."""
+    """Wire a completed cache without network access, so restarts need none."""
     env = os.environ if environ is None else environ
     if not _gates_pass(facts, env):
         return None
@@ -319,11 +319,11 @@ def rehydrate_vllm(
 
 
 def installable_vllm_builds(
-    facts: NodeFacts, *, offline: bool, environ: Mapping[str, str] | None = None
+    facts: NodeFacts, *, environ: Mapping[str, str] | None = None
 ) -> dict[str, str]:
     """Advertise first-use availability only for a matching published runtime and policy."""
     env = os.environ if environ is None else environ
-    if offline or not _gates_pass(facts, env):
+    if not _gates_pass(facts, env):
         return {}
     # uv is shipped with packaged Skulk as well as source installations.
     if not runtime_install_tool_available("uv"):
@@ -418,7 +418,6 @@ def _verify_runtime(
 def install_vllm_on_demand(
     facts: NodeFacts,
     *,
-    offline: bool,
     stop: threading.Event,
     run: Runner = subprocess.run,
     expected_build: str | None = None,
@@ -462,7 +461,7 @@ def install_vllm_on_demand(
             "the native runtime prerequisite check",
             "the host must supply the ROCm 7.2.3 SDK and OpenMPI 4.x libraries listed in the runtime guide",
         )
-    if not installable_vllm_builds(facts, offline=offline):
+    if not installable_vllm_builds(facts):
         raise VllmInstallError(
             "the eligibility check",
             "no installable vLLM runtime for this node and policy",
@@ -600,13 +599,11 @@ def main() -> None:
     """Eager installer compatibility entry point; ordinary nodes install on first use."""
     from skulk.facts import gather_node_facts
     from skulk.provisioning.comfy import stoppable_runner
-    from skulk.shared.constants import offline_mode
 
     stop = threading.Event()
     print(
         install_vllm_on_demand(
             gather_node_facts(),
-            offline=offline_mode(),
             stop=stop,
             run=stoppable_runner(stop),
         )

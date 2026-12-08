@@ -852,7 +852,7 @@ dispatch. Default/staging fallbacks with an expected signed card repeat the
 same installed-identity check; a stale fallback cannot undo a search refusal.
 Index hints default off and exact loaders explicitly opt in. Both coordinator
 completion probes and the Worker shortcut permit canonical separator reuse only
-with staging disabled, including offline cached use. Coordinator policy comes
+with staging disabled, including cached use without network access. Coordinator policy comes
 from its actual downloader; staged/cardless consumers cannot skip transfer.
 Startup-completion candidates must also be loader-discoverable or use that
 Store-direct policy; byte completeness alone cannot bypass staging.
@@ -2223,8 +2223,9 @@ verified trust for followers is a refusal, and busy followers (flagged in the
 manager inventory as `store_trust_retry`, whoever's read deferred them) are
 retried within five minutes. Private-catalog installations are unchanged. A private catalog replaces it;
 `use_builtin_catalog` / `POST /v1/plugins/managed/catalog/source/builtin`
-switches back. The node passes its offline mode per request because the
-manager runs with a fixed environment.
+switches back. The node drives store-trust renewal per request because the
+manager runs with a fixed environment; an unreachable store keeps its last
+verified trust.
 
 Optional `StewardToolProvider` offers bounded `extension_*` read and inert-proposal
 tools through `extensions/steward.py`. The steward binds each model step to the
@@ -2265,13 +2266,18 @@ Complete canonical and staged artifacts carry a strict
 `.skulk/installed-card.json` sidecar with the full card, exact artifact role and
 owner, verification state, and SHA-256 file manifest. Sidecars are durable
 installed truth; the central `registry.json` is a rebuildable index. Installed
-generations load before registry access and remain usable in `SKULK_OFFLINE=true`
-while complete. A registry replacement is reported as an update and becomes
+generations load before registry access and remain usable without network
+access while complete. A registry replacement is reported as an update and becomes
 active only after its new generation commits atomically. With a model store,
 the store's generation is the cluster's installed truth: every node reads the
 store registry on each inventory pass and whenever its API lists models
 (`record_store_installed_cards`), and places an alias the store holds with the
-store's card. That holds for a node with a staged copy of another generation
+store's card. A launch reads it too, before the API resolves the card
+(`API._load_launch_model_card`), and the master reads it once more before it
+refuses a placement whose card differs from its own
+(`Master._reread_store_for_placement_card`, bounded, only on a difference):
+a launch seconds after the store takes a newer card would otherwise name the
+older one and be refused by the store on every node. That holds for a node with a staged copy of another generation
 and for a node with no copy at all; a custom card keeps its precedence. Nodes
 that disagree about a model's card cannot launch it through each other, because
 the master compares the card in a placement with its own. The store server
@@ -2409,9 +2415,12 @@ no expiry), and custom cards (final override; deleting one rebuilds the catalog
 so the signed or installed card returns, or the model leaves). When the registry
 and its acceptable cache cannot be read, the cached catalog is read without its
 age limit ONLY to associate legacy installed artifacts that predate card
-records; it is never listed or placed from. `SKULK_OFFLINE=true` and
-`skulk --offline` are equivalent: no registry refresh, catalog = installed plus
-custom. A node that never reached the registry, with nothing installed and no
+records; it is never listed or placed from. The per-node `--offline` flag and
+`SKULK_OFFLINE` are accepted but ignored with a startup warning
+(`warn_about_deprecated_offline` in `main.py`); a node without internet access
+simply fails its registry refresh and downloads and keeps using installed and
+cached models. A cluster-wide no-internet setting is tracked separately; do not
+reintroduce a per-node switch. A node that never reached the registry, with nothing installed and no
 custom card, has an empty catalog and logs a warning naming the remedies.
 `/v1/models` `catalog_source` is `registry`, `installed`, or `custom`.
 `POST /models/add` keeps `max_pipeline_split_layer` from the signed card for
@@ -3160,8 +3169,8 @@ Cross-process file locks, staged adoption, hash/version/GPU checks and cancellab
 subprocess groups protect first use. The child runner resolves completed cache
 paths independently because it may start before the worker installs the engine.
 
-Startup only wires a completed cache, including offline restarts. Explicit
-`SKULK_VLLM_BIN` runtimes win; offline, opt-out and management policy prevent new
+Startup only wires a completed cache, so restarts need no network. Explicit
+`SKULK_VLLM_BIN` runtimes win; opt-out and management policy prevent new
 downloads. `install.sh --with-vllm` eagerly invokes the same provisioner. Build and
 exact-byte promotion live in `.github/workflows/vllm-runtime-wheel.yml`; source
 recipes and lockfiles live in `packaging/skulk-vllm-runtime/`. Publication is
@@ -4004,7 +4013,7 @@ The operator-authorized `POST /download/start` dispatches `RetryDownload` on
 variant preserves the existing `StartDownload` wire shape and automatic planner
 semantics. `DownloadCoordinator` consumes only a same-artifact terminal failure
 for an explicit retry, clears that attempt's progress throttle and starts a new
-attempt identity through the normal verifier/offline/capacity path. A retry
+attempt identity through the normal verifier/capacity path. A retry
 arriving during failure publication suppresses old callbacks and waits on the
 existing cleanup-to-queued-start handoff; it does not overlap owners or delete
 files. One admission lock orders the entire handoff preflight and registration

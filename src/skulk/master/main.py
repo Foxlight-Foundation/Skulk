@@ -357,6 +357,13 @@ instances are still pruned — just one minute later, once absence reflects
 real liveness rather than an unsettled view."""
 
 RECENTLY_FREED_MEMORY_GRACE_SECONDS = 0.0
+
+# Before the master refuses a placement whose card differs from its own, it
+# reads the model store once more: its own read can be a minute old, and the
+# store may have taken a newer signed card since. The read holds the command
+# loop, so it is short, and it is not repeated for this long after one.
+STORE_CARD_REREAD_SECONDS = 2.0
+STORE_CARD_REREAD_MIN_INTERVAL_SECONDS = 5.0
 """How long the planner credits just-deleted instance memory during placement.
 
 This is intentionally disabled by default. The old 30s credit bridged gossip
@@ -1361,6 +1368,7 @@ class Master:
         restart_recovery_enabled: bool = False,
         restart_recovery_fetcher: RestartRecordFetcher = fetch_peer_record,
         restart_recovery_restores_placements: bool = True,
+        refresh_store_cards: Callable[[], Awaitable[None]] | None = None,
     ):
         """Configure authoritative indexing and placement for one session.
 
@@ -1390,6 +1398,9 @@ class Master:
             restart_recovery_enabled: Whether cold-start recovery is enabled.
             restart_recovery_fetcher: Effect used to retrieve peer restart records.
             restart_recovery_restores_placements: Whether recovery restores models.
+            refresh_store_cards: Effect that reads the model store's registry
+                and applies the cards it holds to this node's catalog. It
+                must not raise. ``None`` when the node has no such reader.
 
         Creates session state and opens the event log. Component loops start in
         ``run``; construction performs no inference or placement dispatch.
@@ -1514,6 +1525,10 @@ class Master:
         # The Settings toggle ("Bring models back after a restart"). Off, a
         # restore still carries steward history but requests no placements.
         self._restart_recovery_restores_placements = restart_recovery_restores_placements
+        # The node sets this after construction for its first master, which
+        # is built before the node that owns the store client exists.
+        self.refresh_store_cards = refresh_store_cards
+        self._store_cards_reread_at: float | None = None
         # The model count operators see while restore runs: seeded from this
         # node's record, then updated when the chosen record or the
         # reconciliation with running instances changes it.
@@ -2300,6 +2315,60 @@ class Master:
                 f"catalog card for {command.model_card.model_id}. Refresh model "
                 "truth and retry."
             )
+
+    def _placement_card_is_ordered(self, command: PlaceInstance | CreateInstance) -> bool:
+        """Whether a placement's card is the one this master would place with."""
+        if isinstance(command, PlaceInstance):
+            ordered_card = self._ordered_placement_model_card(
+                command.model_card.model_id
+            )
+            return ordered_card is not None and same_authorized_model_card(
+                command.model_card, ordered_card
+            )
+        ordered_card = self._ordered_placement_model_card(
+            command.instance.shard_assignments.model_id
+        )
+        if ordered_card is None:
+            return False
+        try:
+            require_instance_model_card_identity(command.instance, ordered_card)
+        except PlacementError:
+            return False
+        return True
+
+    async def _reread_store_for_placement_card(
+        self, command: PlaceInstance | CreateInstance
+    ) -> None:
+        """Read the model store again when a placement's card is not this node's.
+
+        Every node places an alias the store holds with the store's card, and
+        learns that card from a read that can be a minute old. The node that
+        sent this placement read the store just before it did. When its card
+        differs from this master's, the likely cause is that the store took a
+        newer signed card and this master has not read it yet, so the master
+        reads the store before the ordinary check decides. A card that still
+        differs afterwards is refused as before.
+
+        A matching card costs nothing here. The read is bounded, is skipped
+        when one ran moments ago, and leaves the last answer in place when the
+        store cannot be read.
+
+        Args:
+            command: The quick or exact placement about to be checked.
+        """
+        refresh = self.refresh_store_cards
+        if refresh is None or self._placement_card_is_ordered(command):
+            return
+        now = time.monotonic()
+        if (
+            self._store_cards_reread_at is not None
+            and now - self._store_cards_reread_at
+            < STORE_CARD_REREAD_MIN_INTERVAL_SECONDS
+        ):
+            return
+        self._store_cards_reread_at = now
+        with anyio.move_on_after(STORE_CARD_REREAD_SECONDS):
+            await refresh()
 
     def _require_ordered_create_instance_card(self, command: CreateInstance) -> None:
         """Require an exact placement to match master-ordered card truth.
@@ -4999,12 +5068,14 @@ class Master:
                                     )
                                 generated_events.extend(transition_events)
                         case PlaceInstance():
+                            await self._reread_store_for_placement_card(command)
                             placement = self._place_requested_instance(command)
                             transition_events = get_transition_events(
                                 self.state.instances, placement, self.state.tasks
                             )
                             generated_events.extend(transition_events)
                         case CreateInstance():
+                            await self._reread_store_for_placement_card(command)
                             placement = self._create_requested_instance(command)
                             transition_events = get_transition_events(
                                 self.state.instances, placement, self.state.tasks

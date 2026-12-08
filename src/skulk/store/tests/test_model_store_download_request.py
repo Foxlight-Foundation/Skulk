@@ -986,6 +986,39 @@ async def test_store_client_preserves_the_rejection_reason(
 
 
 @pytest.mark.anyio
+async def test_worker_download_request_keeps_the_rejection_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A node refused while staging a model says why, not only "HTTP 409".
+
+    This message is what the node logs and what the master records for the
+    failed staging. The store's reason tells an operator that the placement
+    named a card the store no longer holds.
+    """
+    session = _RejectingSession(
+        _RejectionResponse(
+            409,
+            "409: the model store already holds the current signed card for "
+            "org/model",
+        )
+    )
+
+    def fake_session_factory(**_kwargs: object) -> _RejectingSession:
+        return session
+
+    monkeypatch.setattr(
+        model_store_client, "create_http_session", fake_session_factory
+    )
+    client = ModelStoreClient(store_host="store.local", store_port=58080)
+
+    with pytest.raises(
+        RuntimeError,
+        match="HTTP 409: 409: the model store already holds the current signed card",
+    ):
+        await client.request_and_wait_for_download("org/model")
+
+
+@pytest.mark.anyio
 async def test_store_client_reports_a_bodyless_rejection_by_code(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

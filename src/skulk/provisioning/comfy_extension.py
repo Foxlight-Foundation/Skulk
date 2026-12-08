@@ -323,7 +323,6 @@ def install_extension_payload(
     interpreter: Path,
     backend: str,
     *,
-    offline: bool,
     stop: threading.Event,
     download: Download,
     probe: Probe,
@@ -356,8 +355,6 @@ def install_extension_payload(
             if existing is not None:
                 probe(interpreter, existing, base_build, backend, stop)
                 return existing
-            if offline:
-                raise ValueError("the exact Comfy extension is unavailable or modified offline")
             stage = Path(tempfile.mkdtemp(prefix=f".{root.name}-", dir=root.parent))
             try:
                 archive = stage / wheel.filename
@@ -450,7 +447,6 @@ def install_comfy_extension(
     interpreter: Path,
     backend: str,
     *,
-    offline: bool,
     stop: threading.Event,
     run: Runner,
 ) -> Path:
@@ -460,7 +456,6 @@ def install_comfy_extension(
         expected_build: Composite base/torch/overlay identity stamped by master.
         interpreter: Actual selected Comfy interpreter, never the API environment.
         backend: GPU lane used for the real torch device probe.
-        offline: Permit only a complete archive-backed cached installation.
         stop: Shared installation cancellation signal.
         run: Bounded stoppable subprocess effect owned by the worker.
 
@@ -479,17 +474,17 @@ def install_comfy_extension(
     def probe(selected: Path, package: Path, base: str, compute: str, stopping: threading.Event) -> None:
         _probe_with_runner(selected, package, base, compute, stopping, run, wheel)
 
-    return install_extension_payload(wheel, base_build, interpreter, backend, offline=offline, stop=stop, download=_download, probe=probe)
+    return install_extension_payload(wheel, base_build, interpreter, backend, stop=stop, download=_download, probe=probe)
 
 
 def comfy_extension_inventory(
-    facts: NodeFacts, *, offline: bool, environ: Mapping[str, str] | None = None
+    facts: NodeFacts, *, environ: Mapping[str, str] | None = None
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Return installable and integrity-verified installed overlays for this snapshot.
 
     An installed base keeps its backend advertised as installed while a new
-    overlay is available. Offline and opted-out nodes can reuse a verified
-    cache, but cannot promise a download. Explicit base overrides are measured
+    overlay is available. Opted-out nodes can reuse a verified cache, but
+    cannot promise a download. Explicit base overrides are measured
     and never replaced with a managed base to make an overlay fit.
     """
     published = published_extensions()
@@ -503,7 +498,7 @@ def comfy_extension_inventory(
     env = os.environ if environ is None else environ
     if not SKULK_ENABLE_VIDEO_MODELS or env.get("SKULK_NODE_PARTICIPATION", "full").strip().lower() not in ("", "full"):
         return {}, {}
-    can_download = not offline and env.get("SKULK_NO_AUTO_PROVISION", "").strip() != "1"
+    can_download = env.get("SKULK_NO_AUTO_PROVISION", "").strip() != "1"
     bases: dict[str, str] = {}
     interpreter: Path | None = None
     if facts.comfy_binary.state == "ok" and facts.comfy_binary.configured_path is not None and facts.comfy_root_state == "ok":
@@ -512,7 +507,7 @@ def comfy_extension_inventory(
             interpreter = Path(facts.comfy_binary.configured_path)
             bases = {backend: base for backend in derive_node_backends(facts).installed_backends if backend in ("comfy-cuda", "comfy-rocm")}
     else:
-        for variant in comfy_on_demand_variants(facts, offline=offline, environ=env):
+        for variant in comfy_on_demand_variants(facts, environ=env):
             wheels = COMFY_TORCH_WHEELS.get((platform.machine(), variant), ())
             torch_wheel = next((wheel for wheel in wheels if wheel.name == "torch"), None)
             if torch_wheel is not None:
@@ -537,7 +532,6 @@ def prepare_comfy_extension(
     expected_build: str,
     backend: str,
     *,
-    offline: bool,
     stop: threading.Event,
     run: Runner,
 ) -> Path:
@@ -569,12 +563,12 @@ def prepare_comfy_extension(
     else:
         if wheel.comfy_revision != COMFY_PIN:
             raise ComfyInstallError("the extension check", "the placed extension requires a compatible retained base; refusing to install a different base")
-        root = install_comfy_on_demand(facts, offline=offline, run=run)
+        root = install_comfy_on_demand(facts, run=run)
         interpreter, checkout = comfy_interpreter(root), comfy_checkout(root)
     if read_checkout_head(checkout) != wheel.comfy_revision:
         raise ComfyInstallError("the extension check", "selected Comfy checkout differs from the overlay API pin")
     try:
-        return install_comfy_extension(expected_build, interpreter, backend, offline=offline, stop=stop, run=run)
+        return install_comfy_extension(expected_build, interpreter, backend, stop=stop, run=run)
     except InterruptedError:
         raise
     except (OSError, ValueError, httpx.HTTPError, subprocess.SubprocessError) as error:

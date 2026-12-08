@@ -49,8 +49,6 @@ from skulk.worker.tests.test_separation_input import packets
 async def fixture(
     root: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    offline: bool = False,
 ) -> tuple[Worker, Manager, Receiver[Event], Receiver[NodeTelemetry]]:
     """Construct the actual worker without launching its network/planning loops."""
     _, indexed = channel[IndexedEvent]()
@@ -65,7 +63,6 @@ async def fixture(
         command_sender=commands,
         download_command_sender=downloads,
         telemetry_sender=telemetry,
-        offline=offline,
     )
     worker._demucs_platforms = frozenset({"macosx_14_0_arm64"})
     # This fixture isolates separator inventory; native ACE has its own actual
@@ -73,7 +70,7 @@ async def fixture(
     worker._ace_step_platforms = frozenset()
     manager = Manager(root)
     manager.release.set()
-    worker._demucs_preparation = DemucsPreparationController(manager, offline=offline)
+    worker._demucs_preparation = DemucsPreparationController(manager)
     resources = NodeResources(
         backends=frozenset({"audio_cpp-metal", "demucs-cuda"}),
         on_demand_backends=frozenset({"demucs-cuda"}),
@@ -114,14 +111,11 @@ async def test_inventory_read_performs_no_native_effect_and_never_advertises_can
         await worker._demucs_preparation.close()
 
 
-@pytest.mark.parametrize("offline", [False, True])
-async def test_explicit_preparation_orders_verified_snapshot_and_preserves_offline_policy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offline: bool
+async def test_explicit_preparation_orders_verified_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The worker cannot signal success using package availability or stale facts."""
-    worker, manager, output, observations = await fixture(
-        tmp_path, monkeypatch, offline=offline
-    )
+    worker, manager, output, observations = await fixture(tmp_path, monkeypatch)
     try:
         request = DemucsPreparationRequested(
             request_id=CommandId("prepare"),
@@ -140,7 +134,7 @@ async def test_explicit_preparation_orders_verified_snapshot_and_preserves_offli
             == DEMUCS_PACKAGES[0].build_identity
         )
         assert (await observations.receive()).info == completed.resources
-        assert manager.calls[0][0:2] == ("cpu", offline)
+        assert manager.calls[0][0:2] == ("cpu", False)
         assert 0 < manager.calls[0][2] <= 30
     finally:
         await worker._demucs_preparation.close()

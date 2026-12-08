@@ -187,15 +187,16 @@ engines:
   package_channel: stable   # or: candidate, to install test builds too
 ```
 
-Three launch-time switches also stop a machine from installing an add-on
+Two launch-time switches also stop a machine from installing an add-on
 engine:
 
 - `SKULK_ENGINE_PACKAGES_DISABLE=1` turns add-on engines off on that machine
   only, whatever the cluster setting says.
 - `SKULK_NO_ENGINE_AUTOPROVISION=1` stops every engine install on first use,
   built-in engines included.
-- Offline mode (`SKULK_OFFLINE=true` or `skulk --offline`) stops all
-  downloads. Engines already on disk keep working.
+
+A machine without internet access cannot download an engine either; engines
+already on disk keep working.
 
 Cancelling a running request also works while the engine is silent. If the
 engine has not supplied a request ID, or cannot confirm cancellation, Skulk

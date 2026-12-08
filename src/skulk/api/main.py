@@ -472,7 +472,6 @@ from skulk.shared.constants import (
     SKULK_TRACING_CACHE_DIR,
     SKULK_VIDEO_STORE_DIR,
     SKULK_VIDEO_STORE_MAX_BYTES,
-    offline_mode,
     preferred_env_value,
 )
 from skulk.shared.data_plane_health import zenoh_isolated_nodes
@@ -791,6 +790,10 @@ _EXACT_CARD_CONVERGENCE_TIMEOUT_SECONDS: Final = 15.0
 _EXACT_CARD_CONVERGENCE_POLL_SECONDS: Final = 0.05
 _MODEL_LIST_STORE_CACHE_TTL_SECONDS = 5.0
 _MODEL_LIST_STORE_FETCH_TIMEOUT_SECONDS = 1.0
+# A launch reads the store's registry before it resolves the model's card. It
+# waits longer than a model listing does: a launch that places with a card the
+# store no longer holds fails on every node, which costs far more than this.
+_LAUNCH_STORE_FETCH_TIMEOUT_SECONDS = 3.0
 
 #: Chunk type flowing through the performance-envelope tap (duck-typed on
 #: ``text`` / ``stats`` / ``finish_reason``, like the field-telemetry tap).
@@ -2352,7 +2355,6 @@ class API:
                     remote_pairing=RemotePairingController(
                         service=operator_pairing_service,
                         relay_settings=self._relay_connectivity_settings,
-                        offline=offline_mode,
                         remote_access_state=lambda: self.operator_remote_access_state,
                         relay_link=self._operator_relay_link,
                         request_remote_access_check=(
@@ -4251,6 +4253,39 @@ class API:
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    async def _load_launch_model_card(self, model_id: ModelId) -> ModelCard:
+        """Return the card a launch places ``model_id`` with.
+
+        Reads the model store's registry first. Every node places an alias the
+        store holds with the store's card, and this node otherwise learns that
+        card from a read that can be a minute old. In that time the store may
+        have taken a newer signed card for the alias, for example through a
+        download requested a second ago. A launch that still names the older
+        card is refused by the store on every node that tries to stage it.
+
+        A store that cannot be read in time keeps this node's last answer, so
+        an unreachable store never blocks a launch.
+
+        Args:
+            model_id: Exact selectable alias requested by an API caller.
+
+        Returns:
+            The card the store holds for the alias, or the catalog's card for
+            an alias the store does not hold.
+
+        Raises:
+            HTTPException: With status 404 when the alias is not authorized in
+                the local catalog.
+        """
+        if self._store_client is not None:
+            # Zero the cache age so the read below is a new one and not the
+            # model list's answer from up to five seconds ago.
+            self._model_list_store_records_cached_at = 0.0
+            await self._cached_store_installed_records(
+                fetch_timeout=_LAUNCH_STORE_FETCH_TIMEOUT_SECONDS
+            )
+        return await self._load_authorized_model_card(model_id)
+
     async def _prepare_music_engine_for_mount(
         self,
         card: ModelCard,
@@ -4621,7 +4656,7 @@ class API:
     async def place_instance(
         self, payload: PlaceInstanceParams
     ) -> CreateInstanceResponse:
-        card = await self._load_authorized_model_card(payload.model_id)
+        card = await self._load_launch_model_card(payload.model_id)
         prepared = await self._prepare_music_engine_for_mount(
             card, set(payload.excluded_nodes)
         )
@@ -4830,7 +4865,7 @@ class API:
                     "be created through this endpoint"
                 ),
             )
-        model_card = await self._load_authorized_model_card(
+        model_card = await self._load_launch_model_card(
             instance.shard_assignments.model_id
         )
         try:
@@ -5060,6 +5095,11 @@ class API:
         if len(list(self.state.topology.list_nodes())) == 0:
             return PlacementPreviewResponse(previews=[])
 
+        # An exact launch embeds the card a preview carried, so a preview
+        # built from a store read a minute old makes that launch name a card
+        # the store may no longer hold. This read is the model list's own:
+        # at most five seconds old, and one second of waiting at most.
+        await self._cached_store_installed_records()
         try:
             model_card = await self._load_authorized_model_card(model_id)
         except HTTPException:
@@ -11447,6 +11487,8 @@ class API:
 
     async def _cached_store_installed_records(
         self,
+        *,
+        fetch_timeout: float | None = None,
     ) -> dict[ModelId, InstalledCardRecord]:
         """Return responsive last-known installed truth from the central store.
 
@@ -11455,6 +11497,10 @@ class API:
         an empty registry, replaces the short-lived cache. Failure or timeout
         retains the previous snapshot and lets node-local sidecars cover aliases
         that have never been observed centrally.
+
+        Args:
+            fetch_timeout: Seconds to wait for the store's registry. ``None``
+                is the model list's short wait; a launch passes a longer one.
 
         Returns:
             Valid base installed-card records keyed by exact model alias.
@@ -11478,7 +11524,11 @@ class API:
             try:
                 entries = await asyncio.wait_for(
                     self._store_client.fetch_registry(raise_on_error=True),
-                    timeout=_MODEL_LIST_STORE_FETCH_TIMEOUT_SECONDS,
+                    timeout=(
+                        _MODEL_LIST_STORE_FETCH_TIMEOUT_SECONDS
+                        if fetch_timeout is None
+                        else fetch_timeout
+                    ),
                 )
             except Exception as error:
                 logger.debug(

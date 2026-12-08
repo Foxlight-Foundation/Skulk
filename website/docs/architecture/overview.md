@@ -180,7 +180,8 @@ page not yet written points to where its part is described in the
 | [Model catalog](./model-catalog.md) | Model cards, the signed registry, installed cards, capability profiles | `shared/models/` | 11k |
 | [Model store and downloads](./model-store.md) | Downloading once, serving to nodes, staging, reconciliation | `store/model_store*.py`, `download/` | 15k |
 | [Text inference](./text-inference.md) | The request path, API formats, tool-call and reasoning handling | `api/main.py`, `api/adapters/`, `worker/engines/` | 22k in the API core |
-| [Media](./media.md) | Image, video, music, speech and source separation jobs | `api/video_*`, `api/music_*`, `api/separation_*`, runners | 7k in the API, plus runners |
+| [Media](./media.md) | Image, video and speech jobs, and how media travels | `api/video_*`, `api/realtime.py`, `worker/runner/` | 2k in the API, plus runners |
+| [Music and source separation](./music-and-separation.md) | Music generation and editing, and splitting a song into stems | `api/music_*`, `api/separation_*`, `worker/runner/ace_step/`, `worker/runner/demucs/` | 4k in the API, plus runners |
 | [Model preservation](./preservation.md) | Private archives, recovery kits, public copies, mirrors, peer sharing | `store/preservation*`, `store/mirror*`, `store/peer*`, `store/discovery*` | 17k |
 | [Extensions and capabilities](./extensions.md) | Plugins, the capability store, managed owners, setup | `extensions/` | 24k |
 | [Native calls and delegated inference](./native-calls.md) | Signed capability calls and inference through installed capabilities | `extensions/native_*`, `api/native_*`, `api/inference_*` | 8k |

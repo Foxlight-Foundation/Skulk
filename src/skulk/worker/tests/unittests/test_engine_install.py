@@ -128,7 +128,7 @@ async def test_native_video_install_publishes_only_verified_build(tmp_path: Path
     monkeypatch.setattr(facts_module, "refresh_node_facts", lambda: facts)
     monkeypatch.setattr(facts_module, "current_backend_derivation", lambda: BackendDerivation(backends=frozenset({"mlx_video-metal"})))
     installed: list[tuple[str, str]] = []
-    def install(backend: str, expected_build: str, *, offline: bool, stop: threading.Event) -> Path:
+    def install(backend: str, expected_build: str, *, stop: threading.Event) -> Path:
         installed.append((backend, expected_build))
         return tmp_path
     monkeypatch.setattr(mlx_video_module, "install_mlx_video", install)
@@ -213,10 +213,10 @@ async def test_a_finished_install_releases_every_waiter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     worker, events, commands = _worker(tmp_path)
-    offline_requests: list[bool] = []
+    install_requests: list[object] = []
 
-    def install(_facts: object, *, offline: bool, **_kwargs: object) -> Path:
-        offline_requests.append(offline)
+    def install(facts: object, **_kwargs: object) -> Path:
+        install_requests.append(facts)
         return tmp_path
 
     monkeypatch.setattr(comfy_module, "install_comfy_on_demand", install)
@@ -230,7 +230,7 @@ async def test_a_finished_install_releases_every_waiter(
 
     await worker._run_engine_install(job)
 
-    assert job.finished and job.succeeded and offline_requests == [False]
+    assert job.finished and job.succeeded and len(install_requests) == 1
     assert worker._on_demand_backends == frozenset()
     assert _statuses(events) == [(first, TaskStatus.Complete), (second, TaskStatus.Complete)]
     assert commands.collect() == []
@@ -253,7 +253,7 @@ async def test_a_failed_install_gives_each_waiter_up_with_the_step(
 ) -> None:
     worker, events, commands = _worker(tmp_path)
 
-    def refuse(_facts: object, *, offline: bool, **_kwargs: object) -> Path:
+    def refuse(_facts: object, **_kwargs: object) -> Path:
         raise comfy_module.ComfyInstallError("the disk-space check", "2.0 GB free")
 
     monkeypatch.setattr(comfy_module, "install_comfy_on_demand", refuse)
@@ -292,7 +292,7 @@ async def test_an_install_the_node_does_not_report_as_usable_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     worker, events, commands = _worker(tmp_path)
-    def install(_facts: object, *, offline: bool, **_kwargs: object) -> Path:
+    def install(_facts: object, **_kwargs: object) -> Path:
         return tmp_path
 
     monkeypatch.setattr(comfy_module, "install_comfy_on_demand", install)
@@ -322,8 +322,8 @@ async def test_retained_native_build_can_be_ready_while_default_is_on_demand(
     prepared: list[tuple[str, str]] = []
 
     def install(backend: str, build: str, _classes: frozenset[str], *,
-                offline: bool, stop: threading.Event) -> Path:
-        assert not offline and not stop.is_set()
+                stop: threading.Event) -> Path:
+        assert not stop.is_set()
         prepared.append((backend, build))
         return tmp_path / "verified-retained-server"
 
@@ -385,7 +385,7 @@ async def test_a_worker_shutting_down_ends_the_install_promptly(
     outcome: list[str] = []
 
     def install(
-        _facts: object, *, offline: bool, run: comfy_module.Runner, **_kwargs: object
+        _facts: object, *, run: comfy_module.Runner, **_kwargs: object
     ) -> Path:
         started.set()
         try:

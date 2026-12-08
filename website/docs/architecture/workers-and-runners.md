@@ -577,8 +577,9 @@ Related parts:
   what each runner does inside.
 - [Text inference](./text-inference.md): the request path into a runner and the
   MLX generation loop.
-- [Media](./media.md): input and output media, video, music and separation
+- [Media](./media.md): input and output media, image, video and speech
   jobs.
+- [Music and source separation](./music-and-separation.md): music and separation jobs.
 - [Model store](./model-store.md): staging, eviction and store downloads.
 - [Diagnostics](./diagnostics.md): the flight recorder and runner diagnostics.
 - [Cluster membership](./cluster.md): elections and topology edges.

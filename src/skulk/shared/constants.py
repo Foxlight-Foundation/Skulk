@@ -268,41 +268,10 @@ SKULK_VIDEO_STORE_MAX_BYTES = int(
     _env("SKULK_VIDEO_STORE_MAX_BYTES", str(32 * 1024**3)) or 32 * 1024**3
 )
 
-SKULK_OFFLINE = (_env("SKULK_OFFLINE", "false") or "false").lower() == "true"
-
 # Restart recovery brings placed models and steward proposal history back
 # after a single-node reboot or a whole-cluster restart. ``1`` turns it off at
 # launch: the node neither keeps its recovery record nor restores from it.
 SKULK_NO_RESTART_RECOVERY = (_env("SKULK_NO_RESTART_RECOVERY", "0") or "0") == "1"
-
-# ``skulk --offline`` switches this on at startup. The environment variable is
-# read once at import, so modules that ask ``offline_mode()`` at call time see
-# either way of going offline.
-_offline_flag = False
-
-
-def offline_mode() -> bool:
-    """Whether this node runs air-gapped: ``SKULK_OFFLINE`` or ``--offline``.
-
-    Returns:
-        ``True`` when either the environment variable or the command-line
-        flag asked for offline operation.
-    """
-
-    return SKULK_OFFLINE or _offline_flag
-
-
-def set_offline_mode() -> None:
-    """Put this process in offline mode, as ``skulk --offline`` does.
-
-    Side effects:
-        Every later ``offline_mode()`` call returns ``True``; nothing reaches
-        for the model registry after this.
-    """
-
-    global _offline_flag  # noqa: PLW0603
-    _offline_flag = True
-
 
 SKULK_TRACING_ENABLED = (
     _env("SKULK_TRACING_ENABLED", "false") or "false"

@@ -1055,7 +1055,7 @@ the owner configures in its place. Skulk verifies which publishers the built-in
 store trusts through the store's TUF repository, from a root shipped inside
 Skulk, and renews that trust by itself on each catalog read: a newer trust
 revision is applied, an older one never, and the store's revocations apply
-exactly as its current trust lists them. A host that cannot reach the store, or runs offline, uses the trust it
+exactly as its current trust lists them. A host that cannot reach the store uses the trust it
 last verified until that trust expires. A private catalog
 (`POST /v1/plugins/managed/catalog/source`) replaces the store, and
 `POST /v1/plugins/managed/catalog/source/builtin` switches back. A build that
@@ -1086,8 +1086,8 @@ every hour and after each store catalog read; the manager raises the
 installation's own trust revision without touching its source. The owner's
 periodic verification then reads the renewed trust, so a renewal keeps the
 capability running past its earlier expiry, and a store revocation of its
-publisher or release stops it. Offline, or when the store cannot be reached,
-the installation keeps running on the trust it holds until that expires. An
+publisher or release stops it. When the store cannot be reached, the
+installation keeps running on the trust it holds until that expires. An
 installation bound from a private catalog, or whose source its owner
 configured directly, keeps the trust it was given, as before.
 

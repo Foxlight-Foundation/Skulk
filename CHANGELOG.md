@@ -7,6 +7,57 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- A model can be launched as soon as the model store has finished updating
+  it. Before, a launch in the seconds after the store took a newer signed
+  card for a model still named the older card: every node that tried to
+  fetch the model was refused by the store, the launch failed with "A node
+  could not stage the model", and the automatic retry failed the same way.
+  A launch now reads the store before it picks the model's card, and the
+  master reads it once more before it refuses a card that differs from its
+  own. When a node is refused by the store while fetching a model, its log
+  and the recorded failure now carry the store's reason and not only
+  "HTTP 409".
+
+- Every part of Skulk now has its own architecture page, linked from the
+  system map. The steward's documentation search now reads those pages too,
+  so it keeps its knowledge of the system as the long narrative page shrinks.
+  Exact music placement no longer tells the caller a "signed support claim"
+  is missing: no such claim is checked, and the message now asks for a ready
+  audio.cpp build for the requested lane.
+
+- The per-node `--offline` flag and the `SKULK_OFFLINE` environment variable
+  no longer do anything. They were set on one node at a time in a system that
+  works as a cluster, and the cluster did not honor them everywhere (the model
+  store and some engine downloads ignored them), so they promised more than
+  they kept. Both are still accepted for now, so an existing launch
+  configuration keeps starting, and the node logs a warning at startup when
+  either is set; they will be removed in a later release. A node without
+  internet access now behaves like any other: downloads and registry refreshes
+  fail, and installed and cached models keep working. A setting that keeps the
+  whole cluster off the internet is planned. Phone pairing no longer reports
+  `offline` as a reason a node cannot register with the relay.
+
+- A Linux GPU node's startup can no longer be held indefinitely by the
+  llama.cpp binding's self-heal rebuild. The rebuild is watched for progress:
+  an early attempt that is still downloading slowly after two minutes is
+  started over (a fresh connection is usually fast), an attempt that makes no
+  progress for five minutes is stopped, and all attempts together get 45
+  minutes (`SKULK_LLAMA_WHEEL_REBUILD_MAX_SECONDS`). A healthy rebuild is
+  unaffected. A stopped one leaves the node without the in-process GGUF
+  engine until its next start, when it is tried again.
+
+- Clearing a node's staging (`POST /store/purge-staging`) no longer
+  deletes the model store's copies. A node can point its staging folder at the
+  store to load models straight from it, on the store host or through a shared
+  volume; clearing staging there removed every model folder in the store. The
+  purge now keeps any folder that is the store, lies inside it, or holds its
+  `registry.json` index, and logs that it kept it. Ordinary staging and the
+  node's own models folder are cleared as before. Staging eviction follows the
+  same rule: it used to protect the store only on the store host, so a node
+  whose staging folder was a shared store mount could evict the store's copies
+  when it made room. Such a node now evicts nothing there; a download that
+  needs the space fails before writing instead.
+
 - A Mac run as a service no longer tries to rebuild the llama.cpp Python
   binding at every start. The rebuild compiles with CUDA or Vulkan, so it
   failed on a Mac each time, and a stalled download inside it could hold the

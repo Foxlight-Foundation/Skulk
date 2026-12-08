@@ -450,16 +450,16 @@ def _extract_wheel(wheel_path: Path, staging: Path) -> tuple[str, dict[str, str]
 
 
 def prepare_audio_cpp(
-    *, allow_download: bool,
+    *,
     variant: AudioCppVariant = "cpu",
     environ: Mapping[str, str] | None = None,
 ) -> Path:
     """Wire an explicit binary or install one verified package for this host.
 
     This synchronous operation is called in a worker thread by the mount
-    preparation handler. Offline mode may use an intact cached package but
-    never contacts the package channel. A failed preparation does not change
-    the node's advertised backends or health.
+    preparation handler. An intact cached package is used without contacting
+    the package channel. A failed preparation does not change the node's
+    advertised backends or health.
     """
     env = os.environ if environ is None else environ
     variable = _bin_env_var_for_variant(variant)
@@ -485,11 +485,11 @@ def prepare_audio_cpp(
         audio_cpp_model_specs(path, environ=env)
         return path
     with _INSTALL_LOCK:
-        return _prepare_pinned_audio_cpp(allow_download=allow_download, env=env, variant=variant)
+        return _prepare_pinned_audio_cpp(env=env, variant=variant)
 
 
 def _prepare_pinned_audio_cpp(
-    *, allow_download: bool, env: Mapping[str, str], variant: AudioCppVariant
+    *, env: Mapping[str, str], variant: AudioCppVariant
 ) -> Path:
     """Serialize cache verification and installation within one worker process."""
 
@@ -500,10 +500,10 @@ def _prepare_pinned_audio_cpp(
     if cached is not None:
         os.environ[variable] = str(cached)
         return cached
-    if not allow_download or env.get(AUTOPROVISION_OPT_OUT_ENV) == "1":
+    if env.get(AUTOPROVISION_OPT_OUT_ENV) == "1":
         raise RuntimeError(
-            "audio.cpp is not in the verified local cache; this node is offline "
-            "or engine auto-provisioning is disabled"
+            "audio.cpp is not in the verified local cache and engine "
+            "auto-provisioning is disabled"
         )
     root.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="audio-cpp-", dir=root.parent) as temporary:

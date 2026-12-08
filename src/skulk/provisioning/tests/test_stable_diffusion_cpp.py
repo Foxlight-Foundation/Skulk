@@ -92,7 +92,7 @@ def test_linux_abi_gates_install_offers_and_prevents_package_acquisition(
     assert image_engine.wheel_for_host(backend, classes) == (
         wheel if eligible else None
     )
-    assert image_engine.installable_image_builds(facts, classes, offline=False) == (
+    assert image_engine.installable_image_builds(facts, classes) == (
         {backend: wheel.build_identity} if eligible else {}
     )
     if not eligible:
@@ -110,7 +110,6 @@ def test_linux_abi_gates_install_offers_and_prevents_package_acquisition(
                 backend,
                 wheel.build_identity,
                 classes,
-                offline=False,
                 stop=threading.Event(),
                 environ={},
             )
@@ -324,7 +323,6 @@ def test_unpublished_package_is_not_installable(
             "stable_diffusion_cpp-metal",
             "unknown",
             frozenset({"apple"}),
-            offline=False,
             stop=threading.Event(),
             environ={},
         )
@@ -593,7 +591,7 @@ def test_install_offer_requires_one_observed_device(device_count: int, monkeypat
     monkeypatch.delenv("SKULK_NODE_PARTICIPATION", raising=False)
     missing = EngineBinaryFact(env_var="unset")
     facts = NodeFacts(platform="darwin", llama_server_binary=missing, vllm_binary=missing, rpc_server_binary=missing, gpus=tuple(GpuDeviceFact(vendor="apple", name="Apple M4", index=index, detection_source="apple_platform") for index in range(device_count)))
-    builds = image_engine.installable_image_builds(facts, frozenset({"apple:apple-m4"}), offline=False)
+    builds = image_engine.installable_image_builds(facts, frozenset({"apple:apple-m4"}))
     assert bool(builds) == (device_count == 1)
 
 

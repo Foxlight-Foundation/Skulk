@@ -509,6 +509,7 @@ async def test_public_exact_instance_uses_real_native_barrier_before_forwarding(
     """The public method cannot dispatch an exact native instance ahead of preparation."""
     forwarded: list[Command] = []
     api = object.__new__(API)
+    api._store_client = None
     api.node_id = OWNER
     topology = Topology()
     topology.add_node(NODE)
@@ -555,6 +556,7 @@ async def test_public_ordinary_mount_uses_actual_platform_and_placement_without_
     """
     forwarded: list[Command] = []
     api = object.__new__(API)
+    api._store_client = None
     api.node_id = OWNER
     api.paused = False
     topology = Topology()

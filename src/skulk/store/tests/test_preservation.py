@@ -358,13 +358,12 @@ def denied(*args, **kwargs):
     raise AssertionError("network attempted")
 socket.socket.connect = denied
 socket.create_connection = denied
-from skulk.shared.constants import add_model_search_path, set_offline_mode
+from skulk.shared.constants import add_model_search_path
 from skulk.shared.models.model_cards import get_all_model_cards, ModelCard, ModelId
 from skulk.shared.models.remote_code_approval import require_remote_code_approval
 from skulk.store.config import load_skulk_config
 from skulk.store.model_store import ModelStore
 from skulk.store.installed_cards import verify_installed_card
-set_offline_mode()
 config = load_skulk_config()
 assert config and config.model_store and not config.model_store.download.allow_hf_fallback
 root = Path(config.model_store.store_path)
@@ -389,7 +388,8 @@ asyncio.run(check())
         env={
             **os.environ,
             "SKULK_HOME": str(home),
-            "SKULK_OFFLINE": "true",
+            # The recovered home must work with the registry out of reach.
+            "SKULK_MODEL_REGISTRY_ENABLED": "false",
             "SKULK_MODELS_DIR": str(home / "models"),
             "SKULK_MODELS_PATH": "",
         },

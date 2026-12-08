@@ -800,19 +800,6 @@ def test_registry_rejects_catalog_metadata_outside_card_identity() -> None:
         registry_model_cards(catalog)
 
 
-def test_offline_mode_disables_registry_network_refresh(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Air-gapped nodes use bundled cards without contacting public TUF."""
-    from skulk.shared import constants
-
-    monkeypatch.delenv("SKULK_TESTS", raising=False)
-    monkeypatch.setattr(model_cards_module, "SKULK_MODEL_REGISTRY_ENABLED", True)
-    monkeypatch.setattr(constants, "SKULK_OFFLINE", True)
-
-    assert not model_cards_module._registry_enabled()
-
-
 @pytest.mark.asyncio
 async def test_air_gap_restart_loads_installed_card_without_registry_lkg(
     tmp_path: Path,
@@ -2279,3 +2266,56 @@ def test_registry_metadata_carries_a_licence_and_tolerates_new_fields() -> None:
     entry["license"] = "Not An Identifier"
     with pytest.raises(ValueError):
         RegistryCatalog.model_validate_json(json.dumps(payload))
+
+
+async def test_failed_refresh_keeps_the_last_verified_engine_support(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A node that cannot read the registry keeps its verified support claims.
+
+    The support matrix is what makes an installed engine package eligible for
+    an installed model whose card does not name it, so losing it on a failed
+    refresh would stop that model launching though both are still installed.
+    """
+    support = RegistryEngineSupport.model_validate_json(
+        _engine_support_payload(), strict=False
+    )
+
+    class UnreachableClient:
+        def load_catalog(self, _catalog_validator: object = None) -> RegistryCatalog:
+            raise ConnectionError("registry unreachable")
+
+        def load_cached_engine_support(self) -> RegistryEngineSupport:
+            return support
+
+    monkeypatch.setattr(model_cards_module, "_registry_enabled", lambda: True)
+    monkeypatch.setattr(model_cards_module, "_registry_client", UnreachableClient())
+    monkeypatch.setattr(model_cards_module, "_registry_engine_support", ())
+    monkeypatch.setattr(model_cards_module, "_registry_current_cards", {})
+    monkeypatch.setattr(model_cards_module, "_card_cache", {})
+    monkeypatch.delenv("SKULK_TESTS", raising=False)
+
+    assert await model_cards_module._load_cards_from_registry() is False
+    assert model_cards_module._registry_engine_support == support.active_claims()
+
+
+async def test_failed_refresh_without_a_verified_cache_has_no_support(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no verified copy on disk, a failed refresh leaves no support claims."""
+
+    class UnreachableClient:
+        def load_catalog(self, _catalog_validator: object = None) -> RegistryCatalog:
+            raise ConnectionError("registry unreachable")
+
+        def load_cached_engine_support(self) -> RegistryEngineSupport:
+            raise FileNotFoundError("no verified engine support cache")
+
+    monkeypatch.setattr(model_cards_module, "_registry_enabled", lambda: True)
+    monkeypatch.setattr(model_cards_module, "_registry_client", UnreachableClient())
+    monkeypatch.setattr(model_cards_module, "_registry_current_cards", {})
+    monkeypatch.setattr(model_cards_module, "_card_cache", {})
+    monkeypatch.delenv("SKULK_TESTS", raising=False)
+
+    assert await model_cards_module._load_cards_from_registry() is False
+    assert model_cards_module._registry_engine_support == ()

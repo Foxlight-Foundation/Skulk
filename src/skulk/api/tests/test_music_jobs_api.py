@@ -110,6 +110,7 @@ async def test_mount_preflight_accepts_ready_music_without_qualification(
         swap_available=0,
     )
     api: Any = object.__new__(API)
+    api._store_client = None
     api.node_id = NodeId("api-node")
     api.state = SimpleNamespace(
         topology=topology, instances={}, engine_package_needs={}
@@ -181,6 +182,7 @@ async def test_strix_vulkan_claim_prepares_gpu_variant_before_placement(
         swap_available=0,
     )
     api: Any = object.__new__(API)
+    api._store_client = None
     api.node_id = NodeId("api-node")
     api.state = SimpleNamespace(
         topology=topology, instances={}, engine_package_needs={}
@@ -262,6 +264,7 @@ async def test_cuda_claim_prepares_exact_host_gpu_variant(
         swap_available=0,
     )
     api: Any = object.__new__(API)
+    api._store_client = None
     api.node_id = NodeId("api-node")
     api.state = SimpleNamespace(
         topology=topology, instances={}, engine_package_needs={}
@@ -436,6 +439,7 @@ async def test_dedicated_cuda_wheel_checks_compiled_sm_without_qualification(
         swap_available=0,
     )
     api: Any = object.__new__(API)
+    api._store_client = None
     api.node_id = NodeId("api-node")
     api.state = SimpleNamespace(
         topology=topology, instances={}, engine_package_needs={}
@@ -497,6 +501,7 @@ async def test_strix_vulkan_preparation_failure_uses_signed_cpu_fallback(
         swap_available=0,
     )
     api: Any = object.__new__(API)
+    api._store_client = None
     api.node_id = NodeId("api-node")
     api.state = SimpleNamespace(
         topology=topology, instances={}, engine_package_needs={}
@@ -563,6 +568,7 @@ async def test_mount_preflight_rejects_weights_only_system_memory_fit(
         swap_total=0, swap_available=0,
     )
     api: Any = object.__new__(API)
+    api._store_client = None
     api.state = SimpleNamespace(
         topology=topology, instances={}, engine_package_needs={}
     )
@@ -610,6 +616,7 @@ async def test_mount_preflight_uses_ordered_preparation_resources(
         swap_available=0,
     )
     api: Any = object.__new__(API)
+    api._store_client = None
     api.node_id = NodeId("api-node")
     api.state = SimpleNamespace(
         topology=topology, instances={}, engine_package_needs={}
@@ -654,6 +661,7 @@ async def test_music_place_dry_run_uses_ordered_preparation_resources(
         "engine_builds": {"audio_cpp-metal": "qualified-build"},
     })
     api: Any = object.__new__(API)
+    api._store_client = None
     api.state = SimpleNamespace(
         topology=Topology(), instances={}, node_network={}, downloads={},
         model_engine_orders={}, engine_package_needs={},
@@ -729,6 +737,7 @@ async def test_mount_preflight_uses_vram_for_gpu_music(
         swap_available=0,
     )
     api: Any = object.__new__(API)
+    api._store_client = None
     api.node_id = NodeId("api-node")
     api.state = SimpleNamespace(
         topology=topology, instances={}, engine_package_needs={}
@@ -789,6 +798,7 @@ async def test_exact_music_instance_prepares_its_specified_node_before_send(
         ephemeral_port=52415,
     )
     api: Any = object.__new__(API)
+    api._store_client = None
     api._send = AsyncMock()
     ready = NodeResources(
         backends=frozenset({"audio_cpp", "audio_cpp-cpu"}),
@@ -842,6 +852,7 @@ async def test_exact_music_rpc_instance_is_rejected_before_preparation(
         donor_endpoints={},
     )
     api: Any = object.__new__(API)
+    api._store_client = None
     api._send = AsyncMock()
     api._prepare_music_engine_for_mount = AsyncMock()
     monkeypatch.setattr(API, "_load_authorized_model_card", AsyncMock(return_value=card))
@@ -923,6 +934,7 @@ def _card() -> ModelCard:
 
 def _api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     api: Any = object.__new__(API)
+    api._store_client = None
     api.app = FastAPI()
     api.node_id = NodeId("api-node")
     api._system_id = SystemId()
@@ -1513,6 +1525,7 @@ async def test_windows_public_music_mounts_prepare_ordinary_and_exact_routes(
         else {}
     )
     api: Any = object.__new__(API)
+    api._store_client = None
     api.node_id = NodeId("win-api-node")
     api.paused = False
     api.paused_ev = anyio.Event()
@@ -1652,6 +1665,7 @@ async def test_platform_specific_cuda_sm_targets_do_not_bleed_across_os(
         swap_available=0,
     )
     api: Any = object.__new__(API)
+    api._store_client = None
     api.node_id = NodeId("api-node")
     api.state = SimpleNamespace(
         topology=topology, instances={}, engine_package_needs={}
@@ -1810,6 +1824,7 @@ async def test_windows_unified_igpu_reservations_and_unmeasured_discrete_refusal
         return None
 
     api: Any = object.__new__(API)
+    api._store_client = None
     api.node_id = NodeId("win-api-node")
     api.paused = False
     api.paused_ev = anyio.Event()

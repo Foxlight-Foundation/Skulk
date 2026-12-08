@@ -70,7 +70,6 @@ _PAIRING_STATE_ERRORS: Final = (OSError, RuntimeError, ValueError, sqlite3.Error
 # or a relay answer this node cannot use (502).
 _REGISTRATION_FAILURE_STATUS: Final[dict[RelayRegistrationFailure, int]] = {
     "disabled": status.HTTP_409_CONFLICT,
-    "offline": status.HTTP_409_CONFLICT,
     "not_configured": status.HTTP_409_CONFLICT,
     "rate_limited": status.HTTP_429_TOO_MANY_REQUESTS,
     "registration_paused": status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -429,9 +428,8 @@ _REMOTE_PAIRING_ERROR_RESPONSES: Final[dict[int | str, dict[str, object]]] = {
         "model": RemotePairingErrorBody,
         "description": (
             "Phone pairing cannot be turned on here: registration is turned off, "
-            "the node is offline, no relay is configured, another node manages "
-            "pairing, the cluster has its maximum of paired devices, or a "
-            "registration is in flight."
+            "no relay is configured, another node manages pairing, the cluster "
+            "has its maximum of paired devices, or a registration is in flight."
         ),
     },
     status.HTTP_429_TOO_MANY_REQUESTS: {

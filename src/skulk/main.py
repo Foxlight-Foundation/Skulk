@@ -56,7 +56,6 @@ from skulk.routing.zenoh_status import ZenohPeerSampler
 from skulk.shared.constants import (
     SKULK_LOG,
     SKULK_NO_RESTART_RECOVERY,
-    set_offline_mode,
 )
 from skulk.shared.election import Election, ElectionResult
 from skulk.shared.logging import (
@@ -813,7 +812,6 @@ class Node:
     api: API | None
 
     node_id: NodeId
-    offline: bool
     skulk_config: SkulkConfig | None
     store_client: ModelStoreClient | None
     store_server: ModelStoreServer | None
@@ -844,6 +842,10 @@ class Node:
             self._artifact_inventory_trigger_sender,
             self._artifact_inventory_trigger_receiver,
         ) = channel[None](1)
+        if self.master is not None:
+            # The first master is built before this node exists. A master
+            # elected later is given the same reader when it is constructed.
+            self.master.refresh_store_cards = self._refresh_store_installed_cards
 
     @classmethod
     async def create(cls, args: "Args") -> Self:
@@ -1008,7 +1010,7 @@ class Node:
         # the single-node model store install.sh writes for source installs;
         # without it the store-first download flow answers "Store not
         # configured" and a new user cannot download a model (#629).
-        bootstrap_store = write_bootstrap_config_if_absent(offline=args.offline)
+        bootstrap_store = write_bootstrap_config_if_absent()
         if bootstrap_store is not None:
             logger.info(
                 "No skulk.yaml found: wrote a single-node model store at "
@@ -1062,7 +1064,7 @@ class Node:
 
         # Create DownloadCoordinator (unless --no-downloads)
         if not args.no_downloads:
-            base_downloader = skulk_shard_downloader(offline=args.offline)
+            base_downloader = skulk_shard_downloader()
             if (
                 skulk_config is not None
                 and skulk_config.model_store is not None
@@ -1098,7 +1100,6 @@ class Node:
                 event_sender=event_router.sender(),
                 telemetry_sender=router.telemetry_sender(),
                 download_command_receiver=router.receiver(topics.DOWNLOAD_COMMANDS),
-                offline=args.offline,
                 staging_cache_path=coordinator_staging_path,
             )
         else:
@@ -1184,7 +1185,6 @@ class Node:
                 download_command_sender=router.sender(topics.DOWNLOAD_COMMANDS),
                 telemetry_sender=router.telemetry_sender(),
                 telemetry_view=telemetry_view,
-                offline=args.offline,
                 api_available=args.spawn_api,
                 data_transport="zenoh" if _zenoh_on else "gossipsub",
                 zenoh_peer_sampler=zenoh_peer_sampler,
@@ -1284,7 +1284,6 @@ class Node:
             master,
             api,
             node_id,
-            args.offline,
             skulk_config,
             store_client,
             store_server,
@@ -2016,6 +2015,7 @@ class Node:
                         restart_recovery_record=_load_restart_recovery_record(),
                         restart_recovery_enabled=RESTART_RECOVERY_ENABLED,
                         restart_recovery_restores_placements=_restart_recovery_restores_placements(),
+                        refresh_store_cards=self._refresh_store_installed_cards,
                         event_sender=self.event_router.sender(),
                         global_event_sender=self.router.sender(topics.GLOBAL_EVENTS),
                         local_event_receiver=self.router.receiver(topics.LOCAL_EVENTS),
@@ -2075,7 +2075,7 @@ class Node:
                 if result.is_new_master:
                     if self.download_coordinator:
                         await self.download_coordinator.shutdown()
-                        base_dl = skulk_shard_downloader(offline=self.offline)
+                        base_dl = skulk_shard_downloader()
                         ms = (
                             self.skulk_config.model_store
                             if self.skulk_config is not None
@@ -2115,7 +2115,6 @@ class Node:
                             download_command_receiver=self.router.receiver(
                                 topics.DOWNLOAD_COMMANDS
                             ),
-                            offline=self.offline,
                             staging_cache_path=elect_staging_path,
                             config_applied_callback=(
                                 self.api.refresh_config_dependent_capabilities
@@ -2160,7 +2159,6 @@ class Node:
                             # management/edge node as eligible (#279 review).
                             telemetry_sender=self.router.telemetry_sender(),
                             telemetry_view=self.telemetry_view,
-                            offline=self.offline,
                             api_available=self.api is not None,
                             data_transport=(
                                 "zenoh" if self.data_plane_zenoh else "gossipsub"
@@ -2319,23 +2317,15 @@ def main():
             f"(fingerprint {_ns_fingerprint})"
         )
 
-    # Before engine provisioning: the node's facts decide whether it may
-    # install engines later, and an offline node must not promise one.
-    if args.offline:
-        # The flag, not only the environment variable, must keep the model
-        # registry out of reach: an air-gapped node started with --offline
-        # alone would otherwise still try the network for its card catalog.
-        set_offline_mode()
-        logger.info("Running in OFFLINE mode — no internet checks, local models only")
+    warn_about_deprecated_offline(args)
 
     # Engine auto-provisioning (#614 Phase 3): before any serving decision,
     # ensure a Linux node without an explicit llama-server override has the
     # pinned managed build (fetch + checksum-verify on first run), then
     # re-derive capability facts so the advertised backends include it. macOS
-    # and opted-out nodes return immediately. --offline nodes never reach for
-    # the network (the air-gapped contract covers engine artifacts exactly
-    # like model downloads) but still wire an already-provisioned managed
-    # install from disk, so an offline restart keeps its served capability.
+    # and opted-out nodes return immediately. A node without internet access
+    # fails the fetch and still wires an already-provisioned managed install
+    # from disk, so its restart keeps its served capability.
     # Management-only launches skip entirely (whether via --no-worker or the
     # declared SKULK_NODE_PARTICIPATION=management): they are never placement
     # candidates and must stay side-effect free.
@@ -2353,7 +2343,7 @@ def main():
         # Reuse only a verified cache entry; fresh installations remain engine-free.
         rehydrate_cached_audio_cpp()
         facts = current_node_facts()
-        wired = ensure_llama_server(facts, allow_download=not args.offline) is not None
+        wired = ensure_llama_server(facts) is not None
         # ComfyUI is never downloaded at startup: its torch wheel set is
         # several gigabytes and most nodes never render video. Startup only
         # wires an install already on disk; a placement installs the engine
@@ -2542,7 +2532,11 @@ class Args(CamelCaseModel):
     tb_only: bool = False
     no_worker: bool = False
     no_downloads: bool = False
-    offline: bool = os.getenv("SKULK_OFFLINE", "false").lower() == "true"
+    # Accepted only so launch configurations that still pass --offline or set
+    # SKULK_OFFLINE keep starting. It changes no behavior: the switch was
+    # per-node and not enforced across the cluster, so it gave false
+    # assurance. Startup logs a deprecation warning when it is set.
+    deprecated_offline: bool = False
     no_batch: bool = False
     fast_synch: bool | None = None  # None = auto, True = force on, False = force off
     bootstrap_peers: list[str] = []
@@ -2596,8 +2590,12 @@ class Args(CamelCaseModel):
         parser.add_argument(
             "--offline",
             action="store_true",
+            dest="deprecated_offline",
             default=os.getenv("SKULK_OFFLINE", "false").lower() == "true",
-            help="Run in offline/air-gapped mode: skip internet checks, use only pre-staged local models",
+            help=(
+                "Deprecated and has no effect (as is SKULK_OFFLINE); it will "
+                "be removed in a future release"
+            ),
         )
         parser.add_argument(
             "--no-batch",
@@ -2643,3 +2641,33 @@ class Args(CamelCaseModel):
 
         args = parser.parse_args()
         return cls(**vars(args))  # pyright: ignore[reportAny] - We are intentionally validating here, we can't do it statically
+
+
+DEPRECATED_OFFLINE_WARNING: Final[str] = (
+    "--offline and SKULK_OFFLINE no longer do anything and will be removed in "
+    "a future release. This node behaves like any other: without internet "
+    "access, downloads and registry refreshes fail and installed models keep "
+    "working. A cluster-wide setting that keeps the cluster off the internet "
+    "is planned."
+)
+
+
+def warn_about_deprecated_offline(args: Args) -> bool:
+    """Warn once at startup when the retired offline switch was given.
+
+    The switch is still parsed so existing launch configurations start, but
+    it changes nothing; the warning tells the operator so instead of letting
+    them believe the node is kept off the internet.
+
+    Args:
+        args: Parsed node arguments.
+
+    Returns:
+        ``True`` when ``--offline`` or ``SKULK_OFFLINE`` was set and the
+        warning was logged, otherwise ``False``.
+    """
+
+    if not args.deprecated_offline:
+        return False
+    logger.warning(DEPRECATED_OFFLINE_WARNING)
+    return True

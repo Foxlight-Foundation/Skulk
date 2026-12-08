@@ -1400,8 +1400,16 @@ class ModelStoreClient:
                 session.post(url, **post_kwargs) as resp,  # pyright: ignore[reportArgumentType]
             ):
                 if resp.status not in (200, 201):
+                    # Keep the store's own explanation. This message is what
+                    # the node logs and what the master records for a failed
+                    # staging; a bare "HTTP 409" does not say that the store
+                    # holds a newer card than the placement named.
+                    detail = (await resp.text()).strip()
                     raise RuntimeError(
-                        f"Store download request failed: HTTP {resp.status}"
+                        f"Store download request failed: HTTP {resp.status}: "
+                        f"{detail[:300]}"
+                        if detail
+                        else f"Store download request failed: HTTP {resp.status}"
                     )
                 data: object = await resp.json()
                 if not isinstance(data, dict) or data.get("status") != "complete":
@@ -1875,7 +1883,7 @@ class ModelStoreDownloader(ShardDownloader):
 
     Wrapping pattern (mirrors how Skulk wraps its own downloaders)::
 
-        base = skulk_shard_downloader(offline=args.offline)
+        base = skulk_shard_downloader()
         downloader = ModelStoreDownloader(
             inner=base,
             store_client=store_client,
@@ -1944,6 +1952,21 @@ class ModelStoreDownloader(ShardDownloader):
         root = self._store_client.local_store_path
         return root is not None and directory.expanduser().resolve().is_relative_to(
             root.expanduser().resolve()
+        )
+
+    def contains_store_root(self, directory: Path) -> bool:
+        """Return whether deleting a directory would delete this node's Store.
+
+        Args:
+            directory: Directory about to be removed as a whole.
+
+        Returns:
+            True when the authoritative Store root is the directory itself or
+            lies anywhere below it. False on non-Store nodes.
+        """
+        root = self._store_client.local_store_path
+        return root is not None and root.expanduser().resolve().is_relative_to(
+            directory.expanduser().resolve()
         )
 
     def set_staging_capacity_callback(
