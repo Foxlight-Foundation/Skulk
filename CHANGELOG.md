@@ -67,6 +67,11 @@ This project records release notes here and mirrors public-facing notes in
   show the model card's maximum, which for Qwen 4 read "1024K ctx" while the
   loaded instance served 32K.
 
+- The MLX stack on Macs moves to mlx 0.32.5, mlx-vlm 0.8.3 and mlx-audio
+  0.6.9 (from 0.32.4, 0.7.8 and 0.5.9). mlx-lm stays on the Foxlight build
+  of 0.32.2, which is still upstream's latest release, and mflux stays at
+  0.22.0. Linux nodes move to the matching `mlx[cpu]` 0.32.5.
+
 - The dashboard chat follows each model's own reasoning controls. A model
   that accepts only part of the effort scale (Qwen 4: low, high and max)
   gets an effort picker beside the Thinking button, and the chosen level is
