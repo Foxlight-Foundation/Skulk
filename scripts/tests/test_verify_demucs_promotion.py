@@ -43,10 +43,10 @@ def test_separator_cli_uses_its_complete_fixed_family_inventory(
     promotion.main()
     selected = tuple(Path(line).name for line in capsys.readouterr().out.splitlines())
     assert selected == tuple(sorted(package.filename for package in packages))
-    assert len(selected) == 3
+    assert len(selected) == 4
 
 
-@pytest.mark.parametrize("index", range(3))
+@pytest.mark.parametrize("index", range(4))
 def test_each_missing_separator_architecture_refuses_publication(
     tmp_path: Path, index: int
 ) -> None:

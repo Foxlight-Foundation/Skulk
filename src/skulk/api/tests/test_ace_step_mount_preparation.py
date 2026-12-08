@@ -52,6 +52,7 @@ def backend(device: NativeMusicDevice) -> str:
 def candidate(package: AceStepWheel, device: NativeMusicDevice) -> NodeResources:
     """Actual host ABI/generic vendor facts and installable pins, without readiness."""
     mac = package.platform_tag.startswith("macosx_")
+    win = package.platform_tag == "win_amd64"
     return NodeResources(
         backends=frozenset(),
         architecture="arm64"
@@ -61,7 +62,11 @@ def candidate(package: AceStepWheel, device: NativeMusicDevice) -> NodeResources
         else "x86_64",
         hardware_classes=frozenset(
             {
-                "platform:darwin" if mac else "platform:linux",
+                "platform:darwin"
+                if mac
+                else "platform:win32"
+                if win
+                else "platform:linux",
                 "apple"
                 if mac
                 else "nvidia"

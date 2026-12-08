@@ -39,7 +39,7 @@ def test_wrong_os_architecture_or_libc_is_not_an_eligible_package() -> None:
         frozenset({"manylinux_2_17_x86_64"}),
         frozenset({"macosx_13_0_arm64"}),
         frozenset({"manylinux_2_28_riscv64"}),
-        frozenset({"win_amd64"}),
+        frozenset({"win32"}),
     ):
         with pytest.raises(ValueError, match="host ABI and compute"):
             select_demucs_package(tags, device="cpu")

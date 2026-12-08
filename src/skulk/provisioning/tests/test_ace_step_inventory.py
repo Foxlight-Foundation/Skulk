@@ -6,6 +6,7 @@ from pydantic import ValidationError
 from skulk.provisioning.ace_step_inventory import (
     ACE_STEP_ADAPTER_REVISION,
     ACE_STEP_PACKAGES,
+    ACE_STEP_WINDOWS_ADAPTER_REVISION,
     ace_step_package_revision,
     select_ace_step_package,
 )
@@ -35,6 +36,8 @@ def test_exact_package_provenance_can_advance_only_the_rocm_profile(
         == (
             candidate_revision
             if package.variant == "rocm"
+            else ACE_STEP_WINDOWS_ADAPTER_REVISION
+            if package.platform_tag == "win_amd64"
             else ACE_STEP_ADAPTER_REVISION
         )
         for package in ACE_STEP_PACKAGES
@@ -89,7 +92,7 @@ def test_reader_rejects_unimplemented_build_identities(build: str) -> None:
         AceStepWheel.model_validate(package.model_dump() | {"filename": filename})
 
 
-def test_exact_inventory_covers_all_six_built_dependency_profiles() -> None:
+def test_exact_inventory_covers_all_built_dependency_profiles() -> None:
     """Do not silently lose an architecture or its independent GPU dependency set."""
     assert {
         (package.platform_tag, package.variant) for package in ACE_STEP_PACKAGES
@@ -100,10 +103,12 @@ def test_exact_inventory_covers_all_six_built_dependency_profiles() -> None:
         ("manylinux_2_28_x86_64", "cuda"),
         ("manylinux_2_28_aarch64", "cuda"),
         ("linux_x86_64", "rocm"),
+        ("win_amd64", "cpu"),
+        ("win_amd64", "cuda"),
     }
-    assert len({package.filename for package in ACE_STEP_PACKAGES}) == 6
-    assert len({package.sha256 for package in ACE_STEP_PACKAGES}) == 6
-    assert len({package.payload_sha256 for package in ACE_STEP_PACKAGES}) == 6
+    assert len({package.filename for package in ACE_STEP_PACKAGES}) == 8
+    assert len({package.sha256 for package in ACE_STEP_PACKAGES}) == 8
+    assert len({package.payload_sha256 for package in ACE_STEP_PACKAGES}) == 8
 
 
 @pytest.mark.parametrize(
@@ -116,6 +121,8 @@ def test_exact_inventory_covers_all_six_built_dependency_profiles() -> None:
         ({"manylinux_2_28_x86_64", "linux_x86_64"}, "rocm", "rocm"),
         ({"manylinux_2_28_aarch64"}, "cpu", "cpu"),
         ({"manylinux_2_28_aarch64"}, "cuda", "cuda"),
+        ({"win_amd64"}, "cpu", "cpu"),
+        ({"win_amd64"}, "cuda", "cuda"),
     ],
 )
 def test_implemented_package_selection_uses_abi_and_explicit_lane(
@@ -132,7 +139,9 @@ def test_implemented_package_selection_uses_abi_and_explicit_lane(
 @pytest.mark.parametrize(
     ("platforms", "device"),
     [
-        ({"win_amd64"}, "cpu"),
+        ({"win32"}, "cpu"),
+        ({"win_amd64"}, "rocm"),
+        ({"win_amd64"}, "mps"),
         ({"macosx_13_0_arm64"}, "cpu"),
         ({"manylinux_2_27_x86_64"}, "cpu"),
         ({"linux_x86_64"}, "rocm"),
