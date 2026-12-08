@@ -651,8 +651,10 @@ def reserve_instance_system_ram(
         package_needs: What an engine package said a placed load takes, by
             runner; a larger figure replaces that shard's estimate.
         gb10_nodes: GB10 nodes (see ``gb10_node_ids``), whose committed
-            ceiling is ``gb10_working_set_ceiling`` rather than the Apple
-            working-set fraction.
+            host ceiling is the whole pool rather than the Apple working-set
+            fraction. Their GPU pool, derived from this figure, keeps
+            ``UMA_GPU_OS_HEADROOM`` once and caps committed placements at
+            ``gb10_working_set_ceiling``.
 
     Returns:
         Usable live system RAM keyed by node, for every node in ``node_memory``.
@@ -730,8 +732,12 @@ def reserve_instance_system_ram(
         if charged <= 0:
             usable[node_id] = usage.ram_available
             continue
+        # A GB10's GPU pool is derived from this figure and charges the OS
+        # headroom itself (``gb10_unified_memory_pool``), so the host
+        # reservation caps at the whole pool; capping it at total less the
+        # headroom as well would charge that headroom twice.
         ceiling = (
-            gb10_working_set_ceiling(usage.ram_total)
+            usage.ram_total
             if node_id in gb10_nodes
             else gpu_working_set_ceiling(usage.ram_total)
         ).in_bytes

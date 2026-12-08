@@ -41,10 +41,12 @@ def _gb10() -> SystemPerformanceProfile:
     )
 
 
-def _placed(node: NodeId) -> tuple[MlxRingInstance, PipelineShardMetadata]:
+def _placed(
+    node: NodeId, storage_gb: int = 60
+) -> tuple[MlxRingInstance, PipelineShardMetadata]:
     card = ModelCard(
         model_id=ModelId("test/large-text"),
-        storage_size=Memory.from_gb(60),
+        storage_size=Memory.from_gb(storage_gb),
         n_layers=32,
         hidden_size=4096,
         supports_tensor=False,
@@ -100,8 +102,8 @@ def test_gpu_pool_reserves_against_total_less_os_headroom() -> None:
     assert usable > int(TOTAL * GPU_WORKING_SET_FRACTION) - footprint
 
 
-def test_system_ram_reservation_uses_the_same_ceiling_on_gb10() -> None:
-    """Host-memory accounting agrees with the GPU pool on a GB10."""
+def test_system_ram_reservation_leaves_the_headroom_to_the_gpu_pool() -> None:
+    """On a GB10 the host reservation caps at the whole pool, not the Apple 75%."""
     node = NodeId()
     instance, shard = _placed(node)
     memory = {node: create_node_memory(Memory.from_gb(110).in_bytes, ram_total=TOTAL)}
@@ -131,7 +133,7 @@ def test_system_ram_reservation_uses_the_same_ceiling_on_gb10() -> None:
         unified_memory_gpu_nodes=frozenset({node}),
     )[node].ram_available.in_bytes
 
-    assert reserved == TOTAL - UMA_GPU_OS_HEADROOM.in_bytes - footprint
+    assert reserved == TOTAL - footprint
     assert apple_fraction == int(TOTAL * GPU_WORKING_SET_FRACTION) - footprint
 
 
@@ -139,3 +141,43 @@ def test_a_gb10_without_a_memory_reading_is_not_counted() -> None:
     """With no host reading the GB10 pool is unmeasured, so no ceiling applies."""
     node = NodeId()
     assert gb10_node_ids({node: _gb10()}, {}) == frozenset()
+
+
+def test_master_inputs_charge_the_os_headroom_once() -> None:
+    """Reserving host memory, then deriving the GPU pool, keeps 16 GB once.
+
+    128 GB total, 56 GB free, one 64 GB placement: the pool is the smaller of
+    free less the headroom (40 GB) and total less the headroom less the
+    placement (48 GB), not free less the headroom twice.
+    """
+    node = NodeId()
+    # A small model whose engine states 64 GB, so the placement is charged
+    # exactly 64 GB whatever the estimate.
+    instance, _shard = _placed(node, storage_gb=8)
+    instances = {instance.instance_id: instance}
+    systems = {node: _gb10()}
+    resources = {node: NodeResources(backends=frozenset({BACKEND}))}
+    memory = {node: create_node_memory(Memory.from_gb(56).in_bytes, ram_total=TOTAL)}
+    committed = Memory.from_gb(64).in_bytes
+    needs = {runner: committed for runner in instance.shard_assignments.runner_to_shard}
+
+    reserved = reserve_system_ram_usage(
+        memory,
+        instances,
+        usable_vram_by_node(systems, resources, node_memory=memory),
+        unified_memory_gpu_nodes=frozenset({node}),
+        gb10_nodes=gb10_node_ids(systems, memory),
+        package_needs=needs,
+    )
+    pool = usable_vram_by_node(
+        systems,
+        resources,
+        node_memory=reserved,
+        current_instances=instances,
+        package_needs=needs,
+    )[node].in_bytes
+
+    headroom = UMA_GPU_OS_HEADROOM.in_bytes
+    assert pool == min(
+        Memory.from_gb(56).in_bytes - headroom, TOTAL - headroom - committed
+    )
