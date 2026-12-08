@@ -60,6 +60,7 @@ from skulk.worker.runner.audio_cpp_speech.codec import (
     encode_pcm16,
     to_wav,
 )
+from skulk.worker.runner.audio_cpp_speech.gguf import read_audio_cpp_family
 from skulk.worker.runner.audio_cpp_speech.server import (
     PRIMARY_MODEL_ID,
     STREAMING_MODEL_ID,
@@ -449,12 +450,6 @@ class Runner(SpeechRunnerShell):
                 f"{card.model_id} does not declare whether it synthesizes or "
                 "transcribes; the audio.cpp speech engine needs that from its card"
             )
-        if card.family not in AUDIO_CPP_SPEECH_FAMILIES:
-            raise RuntimeError(
-                f"{card.model_id} is of family {card.family!r}, which the "
-                "packaged audio.cpp speech server is not built with "
-                f"(it has {', '.join(AUDIO_CPP_SPEECH_FAMILIES)})"
-            )
         if not card.gguf_file:
             raise RuntimeError(
                 f"{card.model_id} names no GGUF file for the audio.cpp speech engine"
@@ -472,6 +467,21 @@ class Runner(SpeechRunnerShell):
             artifact_root,
             card.gguf_file,
         )
+        # The file says which audio.cpp family it is. The card's ``family``
+        # is Skulk's own word for a model line and is not consulted here.
+        try:
+            family = read_audio_cpp_family(model_path)
+        except ValueError as error:
+            raise RuntimeError(
+                f"{card.model_id} cannot be served by the audio.cpp speech "
+                f"engine: {error}"
+            ) from error
+        if family not in AUDIO_CPP_SPEECH_FAMILIES:
+            raise RuntimeError(
+                f"{card.model_id} is an audio.cpp {family!r} model, which the "
+                "packaged speech server is not built with "
+                f"(it has {', '.join(AUDIO_CPP_SPEECH_FAMILIES)})"
+            )
         self._kind = "tts" if audio.kind == AudioCardKind.TextToSpeech else "stt"
         self._streaming = bool(audio.supports_streaming or audio.supports_realtime)
         self._sample_rate = (
@@ -481,12 +491,12 @@ class Runner(SpeechRunnerShell):
             if self._kind == "tts"
             else _DEFAULT_STT_SAMPLE_RATE
         )
-        self._option_names = request_option_names(model_specs, card.family)
+        self._option_names = request_option_names(model_specs, family)
         self.server = AudioCppSpeechServer(
             binary=binary,
             model_specs=model_specs,
             model_path=model_path,
-            family=card.family,
+            family=family,
             kind=self._kind,
             streaming=self._streaming,
             backend=compute,
