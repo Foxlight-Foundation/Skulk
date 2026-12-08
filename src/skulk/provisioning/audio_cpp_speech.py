@@ -131,9 +131,52 @@ class AudioCppSpeechWheel(BaseModel):
 # after its exact bytes loaded and ran the speech models on the hardware it is
 # built for. A platform with no entry installs nothing on demand; an operator
 # can still name an executable with the environment variables above.
+#
+# The x86_64 CUDA wheel is built and deliberately absent: its bytes have not
+# run on an NVIDIA machine of that architecture. Such a node still serves
+# speech on the CPU lane, or on a server its operator names.
 AUDIO_CPP_SPEECH_WHEELS: Final[
     dict[tuple[AudioCppSpeechVariant, str, str], AudioCppSpeechWheel]
-] = {}
+] = {
+    ("cpu", "linux", "x86_64"): AudioCppSpeechWheel(
+        filename=(
+            "skulk_audio_cpp_speech_cpu-0.9.7.post1-py3-none-manylinux_2_35_x86_64.whl"
+        ),
+        sha256="9aa1b1ecda22a1081e971fce840551b2f05e48ce5dde174b8746676a9e6316e5",
+        binary_sha256=(
+            "a90f131156f2223060fc2913b7d2e8c285d854640ebb1caedef93620bc6e3fa8"
+        ),
+    ),
+    ("cpu", "linux", "aarch64"): AudioCppSpeechWheel(
+        filename=(
+            "skulk_audio_cpp_speech_cpu-0.9.7.post1-py3-none-manylinux_2_35_aarch64.whl"
+        ),
+        sha256="7346477e3134c48ef24ccf18f0f12f3b1b3b81a8d2e864273649ce50bf21a674",
+        binary_sha256=(
+            "928096c6d57fbfd21d9738a87b5c675cdd793d3597fffef31c44cdf691dae5f1"
+        ),
+    ),
+    ("vulkan", "linux", "x86_64"): AudioCppSpeechWheel(
+        filename=(
+            "skulk_audio_cpp_speech_vulkan-0.9.7.post1-py3-none-manylinux_2_35_x86_64.whl"
+        ),
+        sha256="ac7b05d3d1088b913d923ca10ee470686ab262a0f50b91d8fe19b34153d1a399",
+        binary_sha256=(
+            "36efb8ddf8f676c611808753437f5dfc721544cc833257606dc1ddf1ac396e72"
+        ),
+    ),
+    # Compiled for compute capability 12.1 only (Grace Blackwell, GB10).
+    ("cuda", "linux", "aarch64"): AudioCppSpeechWheel(
+        filename=(
+            "skulk_audio_cpp_speech_cuda-0.9.7.post1-py3-none-manylinux_2_35_aarch64.whl"
+        ),
+        sha256="27f93c5499925dd260210df756687aab29fc1f42c08921f02818454ecc876808",
+        binary_sha256=(
+            "41deea3dfe4e10fe485144b6528594af0023e84d2d577f4259ea94ea568cb590"
+        ),
+        cuda_targets=frozenset({"nvidia:sm-12.1"}),
+    ),
+}
 
 
 def _host_target(system: str | None, machine: str | None) -> tuple[str, str]:

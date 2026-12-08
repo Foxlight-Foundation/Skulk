@@ -34,13 +34,45 @@ def test_provisioning_pin_equals_the_package_pin() -> None:
     assert str(pin["package_version"]).startswith("0.9.7.post")
 
 
-def test_no_wheel_is_listed_before_it_is_published() -> None:
-    """Every listed wheel names its own variant and platform in its key."""
-    for (variant, system, machine), wheel in audio_cpp_speech.AUDIO_CPP_SPEECH_WHEELS.items():
+def test_listed_wheels_name_their_own_variant_platform_and_package_version() -> None:
+    """Every listed wheel matches its key and the package version of the pin."""
+    pin = json.loads(
+        (
+            Path(__file__).resolve().parents[4]
+            / "packaging/skulk-audio-cpp-speech/pin.json"
+        ).read_text()
+    )
+    wheels = audio_cpp_speech.AUDIO_CPP_SPEECH_WHEELS
+    for (variant, system, machine), wheel in wheels.items():
         assert wheel.variant == variant
         assert system == "linux"
         assert wheel.filename.endswith(f"manylinux_2_35_{machine}.whl")
+        assert f"-{pin['package_version']}-" in wheel.filename
         assert bool(wheel.cuda_targets) == (variant == "cuda")
+    # One build per file: no two entries share a wheel or a server.
+    assert len({wheel.sha256 for wheel in wheels.values()}) == len(wheels)
+    assert len({wheel.binary_sha256 for wheel in wheels.values()}) == len(wheels)
+
+
+def test_the_published_wheels_are_the_ones_that_ran_on_hardware() -> None:
+    """The listing is exactly the four wheels whose bytes ran the models."""
+    wheels = audio_cpp_speech.AUDIO_CPP_SPEECH_WHEELS
+    assert set(wheels) == {
+        ("cpu", "linux", "x86_64"),
+        ("cpu", "linux", "aarch64"),
+        ("vulkan", "linux", "x86_64"),
+        ("cuda", "linux", "aarch64"),
+    }
+    assert wheels[("cuda", "linux", "aarch64")].cuda_targets == {"nvidia:sm-12.1"}
+    assert (
+        audio_cpp_speech.audio_cpp_speech_wheel_for_host(
+            "cuda", system="linux", machine="x86_64"
+        )
+        is None
+    )
+    assert audio_cpp_speech.audio_cpp_speech_wheel_for_host(
+        "vulkan", system="darwin", machine="arm64"
+    ) is None
 
 
 @pytest.fixture
