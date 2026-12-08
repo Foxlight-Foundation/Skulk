@@ -179,7 +179,12 @@ def assemble(
         encoding="utf-8",
     )
 
-    packaged_binary = package / "bin" / "audiocpp_server"
+    binary_name = (
+        "audiocpp_server.exe"
+        if binary.suffix.lower() == ".exe"
+        else "audiocpp_server"
+    )
+    packaged_binary = package / "bin" / binary_name
     shutil.copyfile(binary, packaged_binary)
     packaged_binary.chmod(0o755)
     if runtime_libraries:
@@ -229,10 +234,13 @@ def assemble(
     return out
 
 
-def required_wheel_members(variant: str, pin: dict[str, object]) -> frozenset[str]:
+def required_wheel_members(
+    variant: str, pin: dict[str, object], *, windows: bool = False
+) -> frozenset[str]:
     """Return the archive members every wheel of this variant must contain."""
     module = f"skulk_audio_cpp_speech_{variant}"
-    members = {f"{module}/bin/audiocpp_server"}
+    binary_name = "audiocpp_server.exe" if windows else "audiocpp_server"
+    members = {f"{module}/bin/{binary_name}"}
     members |= {f"{module}/model_specs/{family}.json" for family in families(pin)}
     members |= {
         f"{module}/licenses/{name}"

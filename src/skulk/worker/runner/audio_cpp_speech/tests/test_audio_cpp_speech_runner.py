@@ -4,10 +4,11 @@
 import base64
 import hashlib
 import json
+import os
 import time
 from collections.abc import Generator
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import cast
 
 import numpy as np
@@ -567,8 +568,15 @@ def test_bundled_voice_is_converted_once_and_request_audio_is_removed(
     first, second, third = (Path(str(body["voice_ref"])) for body in client.bodies)
     assert first == second and first.is_file()
     # Staged recordings are readable by this account only.
-    assert first.stat().st_mode & 0o777 == 0o600
-    assert first.parent.stat().st_mode & 0o777 == 0o700
+    if os.name == "nt":
+        from skulk.utils.runtime_files import examine, is_private_directory
+
+        custody = examine(first)
+        assert custody.owned and custody.exclusive
+        assert is_private_directory(first.parent)
+    else:
+        assert first.stat().st_mode & 0o777 == 0o600
+        assert first.parent.stat().st_mode & 0o777 == 0o700
     assert client.bodies[0]["reference_text"] == "Bundled words."
     assert client.bodies[2]["reference_text"] == "Uploaded words."
     assert not third.exists()
@@ -1012,3 +1020,127 @@ def test_speech_lanes_reserve_working_memory_from_the_right_pool() -> None:
     assert backend_offloads_to_vram("audio_cpp_speech-cuda")
     assert backend_offloads_to_vram("audio_cpp_speech-vulkan")
     assert not backend_offloads_to_vram("audio_cpp_speech-cpu")
+
+
+def test_windows_speech_server_binds_lifetime_job_and_codec_checks_exe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows speech servers enroll suspended into a kill-on-close job and avoid os.killpg."""
+    import sys as sys_mod
+
+    from skulk.worker.runner.audio_cpp_speech import codec as speech_codec
+    from skulk.worker.runner.audio_cpp_speech import server as speech_server
+
+    monkeypatch.setattr(speech_server.sys, "platform", "win32")
+    private_dirs: list[Path] = []
+
+    def fake_private_dir(path: Path) -> Path:
+        path.mkdir(parents=True, exist_ok=True)
+        private_dirs.append(path)
+        return path
+
+    import skulk.utils.runtime_files as runtime_files
+
+    monkeypatch.setattr(runtime_files, "private_directory", fake_private_dir)
+    monkeypatch.setattr(speech_server, "_free_loopback_port", lambda: 54321)
+
+    events: list[str] = []
+
+    class FakeJob:
+        def close(self) -> None:
+            events.append("job.close")
+
+    class FakePopen:
+        def __init__(self, command: list[str], **kwargs: object) -> None:
+            self.command = command
+            flags = kwargs.get("creationflags", 0)
+            self.creationflags: int = flags if isinstance(flags, int) else 0
+            self.pid = 4242
+            self._rc: int | None = None
+            events.append("popen")
+
+        def poll(self) -> int | None:
+            return self._rc
+
+        def kill(self) -> None:
+            self._rc = 1
+            events.append("process.kill")
+
+        def wait(self, timeout: float | None = None) -> int:
+            _ = timeout
+            self._rc = 1
+            events.append("process.wait")
+            return 1
+
+    def bind_ok(_proc: object) -> FakeJob:
+        events.append("bind")
+        return FakeJob()
+
+    def bind_fail(_proc: object) -> None:
+        return None
+
+    def resume_ok(_proc: object) -> None:
+        events.append("resume")
+
+    def no_system_ffmpeg(_name: str) -> str | None:
+        return None
+
+    monkeypatch.setattr(speech_server.subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(speech_server, "bind_server_to_runner_lifetime", bind_ok)
+    monkeypatch.setattr(speech_server, "resume_server_process", resume_ok)
+
+    class FakeResponse:
+        status_code = 200
+
+    class FakeHttpClient:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def __enter__(self) -> "FakeHttpClient":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def get(self, _url: str) -> FakeResponse:
+            return FakeResponse()
+
+    monkeypatch.setattr(speech_server.httpx, "Client", FakeHttpClient)
+
+    srv = speech_server.AudioCppSpeechServer(
+        binary=tmp_path / "bin" / "audiocpp_server.exe",
+        model_specs=tmp_path / "model_specs",
+        model_path=tmp_path / "model.gguf",
+        family="qwen3_tts",
+        kind="tts",
+        streaming=False,
+        backend="cuda",
+        work_dir=tmp_path / "work",
+    )
+    srv.start()
+    assert private_dirs == [tmp_path / "work"]
+    assert events == ["popen", "bind", "resume"]
+    spawned = cast(FakePopen, cast(object, srv.process))
+    assert spawned.creationflags & speech_server.WINDOWS_CREATE_SUSPENDED
+
+    srv.teardown()
+    assert "job.close" in events
+
+    # Unbound Windows job fails closed during start() instead of leaving an unsupervised GPU child.
+    events.clear()
+    monkeypatch.setattr(speech_server, "bind_server_to_runner_lifetime", bind_fail)
+    with pytest.raises(RuntimeError, match="Windows lifetime job"):
+        srv.start()
+
+    # Bundled ffmpeg check on Windows inspects .exe suffix rather than POSIX mode bits.
+    monkeypatch.setattr(speech_codec.sys, "platform", "win32")
+    monkeypatch.setattr(speech_codec.shutil, "which", no_system_ffmpeg)
+    fake_ffmpeg = tmp_path / "ffmpeg.exe"
+    fake_ffmpeg.write_bytes(b"MZ ffmpeg")
+    class _FfmpegStub(ModuleType):
+        @staticmethod
+        def get_ffmpeg_exe() -> str:
+            return str(fake_ffmpeg)
+
+    monkeypatch.setitem(sys_mod.modules, "imageio_ffmpeg", _FfmpegStub("imageio_ffmpeg"))
+    assert speech_codec.ffmpeg_executable() == fake_ffmpeg

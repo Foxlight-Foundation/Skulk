@@ -14,6 +14,7 @@ import io
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import wave
 from pathlib import Path
@@ -61,7 +62,12 @@ def ffmpeg_executable() -> Path:
             "This speech request needs ffmpeg to convert audio, and none was "
             "found; install ffmpeg on this node, or send and request WAV or PCM"
         ) from error
-    if not bundled.is_file() or not os.access(bundled, os.X_OK):
+    is_usable = (
+        bundled.is_file() and bundled.suffix.lower() == ".exe"
+        if sys.platform == "win32"
+        else bundled.is_file() and os.access(bundled, os.X_OK)
+    )
+    if not is_usable:
         raise RuntimeError(
             "Skulk's bundled ffmpeg is not executable; install ffmpeg on this node"
         )

@@ -94,10 +94,10 @@ class AudioCppSpeechWheel(BaseModel):
     model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
 
     filename: str = Field(
-        pattern=(
-            r"^skulk_audio_cpp_speech_(?:cpu|vulkan|cuda)-0\.9\.7\.post[0-9]+-"
-            r"py3-none-manylinux_2_35_(?:x86_64|aarch64)\.whl$"
-        )
+    pattern=(
+        r"^skulk_audio_cpp_speech_(?:cpu|vulkan|cuda)-0\.9\.7\.post[0-9]+-"
+        r"py3-none-(?:manylinux_2_35_(?:x86_64|aarch64)|win_amd64)\.whl$"
+    )
     )
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     binary_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -134,6 +134,15 @@ class AudioCppSpeechWheel(BaseModel):
     def platform_tag(self) -> str:
         """Return the wheel's platform tag, such as ``manylinux_2_35_x86_64``."""
         return self.filename.rsplit("-", 1)[1].removesuffix(".whl")
+
+    @property
+    def binary_relpath(self) -> str:
+        """Return the archive-relative executable path inside the package."""
+        return (
+            "bin/audiocpp_server.exe"
+            if self.platform_tag == "win_amd64"
+            else "bin/audiocpp_server"
+        )
 
 
 # Published wheels by (variant, system, machine). A wheel is listed here only
@@ -287,12 +296,21 @@ def bin_env_var_for_variant(variant: AudioCppSpeechVariant) -> str:
     }[variant]
 
 
+def _is_executable_server(path: Path) -> bool:
+    """Return whether ``path`` is an executable server file on this platform."""
+    if not path.is_file():
+        return False
+    if sys.platform == "win32":
+        return path.suffix.lower() in {".exe", ".cmd", ".bat"}
+    return os.access(path, os.X_OK)
+
+
 def required_members(wheel: AudioCppSpeechWheel) -> frozenset[str]:
     """Return the archive members a speech wheel must contain."""
     prefix = wheel.package_prefix
     return frozenset(
         {
-            prefix + "bin/audiocpp_server",
+            prefix + wheel.binary_relpath,
             *(prefix + "model_specs/" + name for name in AUDIO_CPP_SPEECH_MODEL_SPEC_SHA256),
             *(prefix + "licenses/" + name for name in _LICENSES),
         }
@@ -301,20 +319,45 @@ def required_members(wheel: AudioCppSpeechWheel) -> frozenset[str]:
 
 def speech_server_environment(
     environ: Mapping[str, str] | None = None,
+    *,
+    binary: Path | None = None,
 ) -> dict[str, str]:
     """Return the environment a speech server is probed and launched with.
 
     The CUDA build links the CUDA runtime, cuBLAS and NCCL, which are toolkit
     libraries, not part of the NVIDIA driver. A host that has the toolkit
     finds them on its own loader path. A driver-only host usually still has
-    them from Skulk's CUDA llama.cpp engine, whose NVIDIA packages put them
-    under ``nvidia/<package>/lib``: inside Skulk's Python environment, or,
-    when that environment is read-only, in the copy of that engine installed
-    for the user. Those directories are appended to ``LD_LIBRARY_PATH``,
-    after anything the operator set, so a library the operator chose still
-    wins.
+    them from Skulk's packaged wheel ``lib`` directory or CUDA llama.cpp
+    engine, whose NVIDIA packages put them under ``nvidia/<package>/lib`` (or
+    ``bin`` on Windows): inside Skulk's Python environment, or, when that
+    environment is read-only, in the copy of that engine installed for the
+    user. Bundled wheel libraries are prepended on Windows; fallback NVIDIA
+    package directories are appended after anything the operator set.
     """
     env = dict(os.environ if environ is None else environ)
+    if sys.platform == "win32":
+        prepended: list[str] = []
+        if binary is not None:
+            lib_dir = binary.parent.parent / "lib"
+            if lib_dir.is_dir():
+                prepended.append(str(lib_dir))
+        appended: list[str] = []
+        for root in sys.path:
+            packages = Path(root) / "nvidia"
+            if not root or not packages.is_dir():
+                continue
+            appended += [
+                str(library)
+                for library in sorted(packages.glob("*/bin"))
+                if library.is_dir()
+            ]
+        appended += [str(library) for library in user_cuda_runtime_library_dirs()]
+        if prepended or appended:
+            existing = [*filter(None, env.get("PATH", "").split(";"))]
+            env["PATH"] = ";".join(
+                dict.fromkeys([*prepended, *existing, *appended])
+            )
+        return env
     if sys.platform != "linux":
         return env
     directories: list[str] = []
@@ -361,7 +404,7 @@ def _cached_binary(root: Path, wheel: AudioCppSpeechWheel) -> Path | None:
     archive member it came from.
     """
     prefix = wheel.package_prefix
-    binary = root / prefix / "bin" / "audiocpp_server"
+    binary = root / prefix / wheel.binary_relpath
     wheel_path = root / wheel.filename
     try:
         raw = cast("object", json.loads((root / "provisioned.json").read_text()))
@@ -376,7 +419,7 @@ def _cached_binary(root: Path, wheel: AudioCppSpeechWheel) -> Path | None:
             or _sha256(wheel_path) != wheel.sha256
         ):
             return None
-        if not binary.is_file() or not os.access(binary, os.X_OK):
+        if not _is_executable_server(binary):
             return None
         member_hashes = record.get("member_sha256")
         if not isinstance(member_hashes, dict):
@@ -431,7 +474,7 @@ def verified_cached_audio_cpp_speech_binary(binary: Path) -> bool:
             continue
         root = _cache_root(wheel)
         if (
-            binary == root / wheel.package_prefix / "bin" / "audiocpp_server"
+            binary == root / wheel.package_prefix / wheel.binary_relpath
             and _cached_binary(root, wheel) == binary
         ):
             return True
@@ -555,8 +598,9 @@ def _extract_wheel(
             target.parent.mkdir(parents=True, exist_ok=True)
             with archive.open(item) as source, target.open("wb") as destination:
                 shutil.copyfileobj(source, destination, length=1024 * 1024)
-    binary = staging / prefix / "bin" / "audiocpp_server"
-    binary.chmod(0o755)
+    binary = staging / prefix / wheel.binary_relpath
+    if sys.platform != "win32":
+        binary.chmod(0o755)
     return _sha256(binary), {name: _sha256(staging / name) for name in sorted(wanted)}
 
 
@@ -585,7 +629,7 @@ def prepare_audio_cpp_speech(
     # which reinstalls it if any cached file has changed.
     if explicit and not is_managed_audio_cpp_speech_path(Path(explicit)):
         path = Path(explicit)
-        if not path.is_file() or not os.access(path, os.X_OK):
+        if not _is_executable_server(path):
             raise RuntimeError(
                 f"{variable} names no executable audio.cpp speech server: {explicit}"
             )

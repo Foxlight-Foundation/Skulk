@@ -20,7 +20,7 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 _WHEEL = re.compile(
     r"skulk_audio_cpp_speech_(?P<variant>cpu|vulkan|cuda)-"
     r"(?P<version>[0-9]+(?:\.[0-9]+)*(?:\.post[0-9]+)?)-"
-    r"py3-none-(?P<platform>manylinux_2_35_x86_64|manylinux_2_35_aarch64)\.whl"
+    r"py3-none-(?P<platform>manylinux_2_35_x86_64|manylinux_2_35_aarch64|win_amd64)\.whl"
 )
 
 
