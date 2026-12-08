@@ -877,6 +877,16 @@ class Runner(SpeechRunnerShell):
 
         return open_session
 
+    def _abandon_realtime_session(self, session: RealtimeSession) -> None:
+        """Drop a failed or cancelled live session at once.
+
+        Closing it would first send the flush silence and wait for the server
+        to take it, which is wasted on a session nobody will read and can
+        stall when the server is the reason the task failed.
+        """
+        _ = session
+        self._abort_live()
+
     def _transcribe_realtime(self, task: RealtimeAudioTranscription) -> None:
         """Run the shared realtime loop, then drop the connection it used."""
         try:

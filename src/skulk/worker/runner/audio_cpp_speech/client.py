@@ -13,8 +13,10 @@ import base64
 import contextlib
 import json
 import queue
+import select
 import socket
 import threading
+import time
 from collections.abc import Generator, Mapping
 from typing import Final, cast, final
 from urllib.parse import urlencode
@@ -32,6 +34,17 @@ _REQUEST_SECONDS: Final = 15 * 60.0
 _MAX_RESPONSE_BYTES: Final = 512 * 1024 * 1024
 _LIVE_CHUNK_BYTES: Final = 1024 * 1024
 _LIVE_CONNECT_SECONDS: Final = 10.0
+_LIVE_WRITE_BYTES: Final = 1024
+"""Size of one write to a live session. A socket reports room once it can
+take about this much, so a write of this size after that report does not
+wait."""
+_LIVE_SEND_SECONDS: Final = 5.0
+"""Longest a live session waits for the server to take audio it was sent.
+
+The server reads live audio as it arrives, so a write that cannot make
+progress for this long means the server has stopped. Failing the session then
+keeps the runner free to see a cancellation and serve the next task.
+"""
 
 STREAM_FLUSH_SILENCE_SECONDS: Final = 2.0
 """Silence sent after the last audio of a streaming transcription.
@@ -159,16 +172,45 @@ class LiveTranscription:
             self._finished.is_set() and self._deltas.empty() and self._error is None
         )
 
+    def _write(self, data: bytes) -> None:
+        """Write bytes to the connection without ever blocking for long.
+
+        The socket is asked whether it has room before each small write, and
+        the wait for room is bounded, so a server that stops reading fails
+        the session instead of holding the runner's task thread. The pieces
+        are small enough that a write the socket has room for never waits.
+        """
+        view = memoryview(data)
+        deadline = time.monotonic() + _LIVE_SEND_SECONDS
+        while view:
+            if self._aborted:
+                raise SpeechServerError("the live transcription was dropped")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SpeechServerError(
+                    "the audio.cpp speech server stopped accepting live audio"
+                )
+            try:
+                _readable, writable, _failed = select.select(
+                    [], [self._socket], [], min(remaining, 0.1)
+                )
+                if not writable:
+                    continue
+                sent = self._socket.send(view[:_LIVE_WRITE_BYTES])
+            except (OSError, ValueError) as error:
+                raise self._error or SpeechServerError(
+                    f"the audio.cpp speech server closed the live session: {error}"
+                ) from error
+            view = view[sent:]
+            # Progress resets the wait: the bound is on a stalled server, not
+            # on how long a large write takes.
+            deadline = time.monotonic() + _LIVE_SEND_SECONDS
+
     def _send(self, pcm: bytes) -> None:
         """Write PCM as HTTP chunks, bounded so one frame is never oversized."""
         for start in range(0, len(pcm), _LIVE_CHUNK_BYTES):
             piece = pcm[start : start + _LIVE_CHUNK_BYTES]
-            try:
-                self._socket.sendall(f"{len(piece):x}\r\n".encode("ascii") + piece + b"\r\n")
-            except OSError as error:
-                raise self._error or SpeechServerError(
-                    f"the audio.cpp speech server closed the live session: {error}"
-                ) from error
+            self._write(f"{len(piece):x}\r\n".encode("ascii") + piece + b"\r\n")
 
     def feed(self, samples: np.ndarray) -> None:
         """Send mono float samples at the session's sample rate."""
@@ -208,12 +250,7 @@ class LiveTranscription:
                 return
             self._input_closed = True
         self._send(silence_pcm16(STREAM_FLUSH_SILENCE_SECONDS, self._sample_rate))
-        try:
-            self._socket.sendall(b"0\r\n\r\n")
-        except OSError as error:
-            raise self._error or SpeechServerError(
-                f"the audio.cpp speech server closed the live session: {error}"
-            ) from error
+        self._write(b"0\r\n\r\n")
 
     def abort(self) -> None:
         """Drop the connection; the server ends the session as an error."""

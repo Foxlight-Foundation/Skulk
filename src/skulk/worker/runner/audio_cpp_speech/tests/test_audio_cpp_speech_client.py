@@ -315,6 +315,34 @@ def test_live_session_never_waits_for_text_while_audio_is_arriving(
     assert elapsed < 1.0
 
 
+def test_live_write_gives_up_when_the_server_stops_reading(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stalled server fails the session; it does not hold the task thread."""
+    import socket as socket_module
+
+    from skulk.worker.runner.audio_cpp_speech import client as client_module
+
+    monkeypatch.setattr(client_module, "_LIVE_SEND_SECONDS", 0.3)
+    listener = socket_module.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = cast("tuple[str, int]", listener.getsockname())[1]
+    live = client_module.LiveTranscription(
+        port=port, model=STREAMING_MODEL_ID, sample_rate=16000
+    )
+    accepted = listener.accept()[0]  # connected, and never read from
+    started = time.monotonic()
+
+    with pytest.raises(SpeechServerError, match="stopped accepting live audio"):
+        for _ in range(4000):
+            live.feed(np.zeros(16000, dtype=np.float32))
+    assert time.monotonic() - started < 10
+    live.abort()
+    accepted.close()
+    listener.close()
+
+
 def test_live_transcript_that_ends_without_completion_is_an_error(
     client: AudioCppSpeechClient,
 ) -> None:

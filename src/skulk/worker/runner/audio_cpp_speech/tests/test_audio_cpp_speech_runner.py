@@ -694,6 +694,39 @@ def test_realtime_session_feeds_audio_and_drops_its_connection(
     assert client.live.aborted and runner._live is None
 
 
+def test_failed_realtime_session_is_dropped_without_sending_more_audio(
+    tmp_path: Path,
+) -> None:
+    """A session whose task failed is aborted, not closed with a flush."""
+    command = CommandId("realtime-command")
+    task = RealtimeAudioTranscription(
+        instance_id=_INSTANCE,
+        command_id=command,
+        owner_node=NodeId("api-node"),
+        task_params=RealtimeAudioTranscriptionTaskParams(
+            model=_MODEL, input_sample_rate=16000
+        ),
+    )
+    runner, sender, client, _server = _runner(tmp_path, kind="stt", tasks=[task])
+    runner.realtime_audio_receiver = cast(  # pyright: ignore[reportAttributeAccessIssue]
+        "object",
+        _Frames(
+            [
+                # Sequence 2 arrives where 1 was expected: the task fails.
+                RealtimeAudioInputFrame(
+                    command_id=command, sequence=2, kind="chunk", data=b"\x00\x00"
+                )
+            ]
+        ),
+    )
+
+    runner.main()
+
+    errors = cast("list[ErrorChunk]", _chunks(sender, ErrorChunk))
+    assert "sequence mismatch" in errors[0].error_message
+    assert client.live.aborted and not client.live.closed
+
+
 def test_cancelling_a_blocking_request_restarts_the_server(tmp_path: Path) -> None:
     """A request the server is still computing is abandoned with the server."""
     task = _synthesis()
