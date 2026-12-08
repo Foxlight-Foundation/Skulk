@@ -237,6 +237,17 @@ or Vulkan package or workflow changes. The separate audio.cpp wheel workflow
 runs on music-package changes in PRs and on `dev`; both workflows refresh Linux
 APT metadata and retry once when a security mirror retires a package revision.
 Wheel publication in either workflow remains an explicit manual dispatch.
+The audio.cpp speech engine is a separate package and pin from the music
+engine: `packaging/skulk-audio-cpp-speech/` (`pin.json` holds the source
+revision, v0.9.7, the compiled speech families, the model spec digests and the
+license list; `assemble.py` fills one template per variant and refuses a
+checkout or spec that differs from the pin). The
+`audio-cpp-speech-engine-wheel` workflow builds Linux CPU (amd64, arm64),
+Vulkan (amd64) and CUDA 12.9 (amd64, arm64) candidates on pull requests that
+touch the package, and a manual dispatch with `publish=true`,
+`publish_run_id` and `publish_sha256` promotes the named wheels of an earlier
+run without rebuilding (`scripts/verify_audio_cpp_speech_promotion.py`). The
+music packages and their v0.8.2 pin are untouched by it.
 The audio.cpp Vulkan build applies a SHA-pinned MiniMax-only F32 matmul policy
 after the released sampler correction. It preserves the upstream F16 KV cache
 and other families/backends; a native graph-policy check runs before packaging.
