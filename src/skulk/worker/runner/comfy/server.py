@@ -23,12 +23,13 @@ import random
 import signal
 import socket
 import subprocess
+import sys
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, BinaryIO, Final, Literal, cast
+from typing import Any, BinaryIO, Final, Literal, Protocol, cast
 
 import aiohttp
 import httpx
@@ -80,14 +81,22 @@ class _TrustedNodeSchema(BaseModel):
     output: list[str] = Field(description="Comfy wire socket types for this exact trusted node.")
 
 
-def _set_pdeathsig() -> None:
-    """Ask the kernel to SIGKILL the server when the runner dies (Linux)."""
-    try:
-        libc = ctypes.CDLL("libc.so.6", use_errno=True)
-        pr_set_pdeathsig = 1
-        libc.prctl(pr_set_pdeathsig, signal.SIGKILL, 0, 0, 0)
-    except (OSError, AttributeError):
-        pass
+if sys.platform != "win32":
+
+    def _set_pdeathsig() -> None:
+        """Ask the kernel to SIGKILL the server when the runner dies (Linux)."""
+        try:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            pr_set_pdeathsig = 1
+            libc.prctl(pr_set_pdeathsig, signal.SIGKILL, 0, 0, 0)
+        except (OSError, AttributeError):
+            pass
+
+    def _signal_group(process: subprocess.Popen[bytes], sig: int) -> None:
+        try:
+            os.killpg(process.pid, sig)
+        except (OSError, AttributeError):
+            process.send_signal(sig)
 
 
 def pick_free_port() -> int:
@@ -167,6 +176,10 @@ def server_args(
     ]
 
 
+class _ClosableJob(Protocol):
+    def close(self) -> None: ...
+
+
 @dataclass
 class ComfyServer:
     """One managed ComfyUI process and the loopback URL it serves."""
@@ -184,6 +197,7 @@ class ComfyServer:
     base_url: str | None = None
     process: subprocess.Popen[bytes] | None = None
     _log: BinaryIO | None = field(default=None, repr=False)
+    _windows_job: _ClosableJob | None = field(default=None, repr=False)
 
     def start(self) -> None:
         """Spawn the server and wait for it to answer, retrying a lost port race."""
@@ -240,15 +254,44 @@ class ComfyServer:
         self._log = open(self.log_path, "wb")  # noqa: SIM115 - closed in teardown
         env = server_environment(self.interpreter)
         logger.info(f"spawning ComfyUI: {' '.join(args)} (log={self.log_path})")
-        self.process = subprocess.Popen(
-            args,
-            cwd=self.root,
-            stdout=self._log,
-            stderr=subprocess.STDOUT,
-            env=env,
-            preexec_fn=_set_pdeathsig if os.name == "posix" else None,
-            start_new_session=True,
-        )
+        if sys.platform == "win32":
+            from skulk.utils.process_groups import (
+                WINDOWS_CREATE_SUSPENDED,
+                resume_windows_process,
+            )
+            from skulk.worker.runner._windows_job import attach_kill_on_close_job
+
+            self.process = subprocess.Popen(
+                args,
+                cwd=self.root,
+                stdout=self._log,
+                stderr=subprocess.STDOUT,
+                env=env,
+                creationflags=(
+                    subprocess.CREATE_NEW_PROCESS_GROUP | WINDOWS_CREATE_SUSPENDED
+                ),
+            )
+            self._windows_job = attach_kill_on_close_job(self.process)
+            if self._windows_job is None:
+                self.teardown()
+                raise RuntimeError(
+                    "failed to attach ComfyUI server to a Windows kill-on-close Job Object"
+                )
+            try:
+                resume_windows_process(self.process)
+            except BaseException:
+                self.teardown()
+                raise
+        else:
+            self.process = subprocess.Popen(
+                args,
+                cwd=self.root,
+                stdout=self._log,
+                stderr=subprocess.STDOUT,
+                env=env,
+                preexec_fn=_set_pdeathsig,
+                start_new_session=True,
+            )
 
     def alive(self) -> bool:
         """Whether the server process is still running."""
@@ -324,19 +367,31 @@ class ComfyServer:
 
     def teardown(self) -> None:
         """Stop the server and its whole process group; always safe to call."""
+        job = self._windows_job
+        self._windows_job = None
+        if job is not None:
+            with contextlib.suppress(Exception):
+                job.close()
         process = self.process
         if process is not None:
             try:
                 if process.poll() is None:
-                    _signal_group(process, signal.SIGTERM)
-                    try:
-                        process.wait(timeout=15)
-                    except (subprocess.TimeoutExpired, InterruptedError):
-                        _signal_group(process, signal.SIGKILL)
+                    if sys.platform == "win32":
+                        process.kill()
                         with contextlib.suppress(
                             subprocess.TimeoutExpired, InterruptedError
                         ):
                             process.wait(timeout=5)
+                    else:
+                        _signal_group(process, signal.SIGTERM)
+                        try:
+                            process.wait(timeout=15)
+                        except (subprocess.TimeoutExpired, InterruptedError):
+                            _signal_group(process, signal.SIGKILL)
+                            with contextlib.suppress(
+                                subprocess.TimeoutExpired, InterruptedError
+                            ):
+                                process.wait(timeout=5)
             except Exception:  # noqa: BLE001 - teardown is best-effort
                 pass
             self.process = None
@@ -344,13 +399,6 @@ class ComfyServer:
             with contextlib.suppress(Exception):
                 self._log.close()
             self._log = None
-
-
-def _signal_group(process: subprocess.Popen[bytes], sig: int) -> None:
-    try:
-        os.killpg(process.pid, sig)
-    except (OSError, AttributeError):
-        process.send_signal(sig)
 
 
 @dataclass(frozen=True, slots=True)

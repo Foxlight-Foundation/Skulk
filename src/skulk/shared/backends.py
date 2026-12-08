@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import threading
 from collections.abc import Mapping
 from pathlib import Path
@@ -39,12 +40,15 @@ from loguru import logger
 _WINDOWS_EXECUTABLE_SUFFIXES: Final = (".exe", ".cmd", ".bat", ".com")
 
 
-def _is_executable_file(path: str) -> bool:
-    """Whether ``path`` names an existing executable file on this OS."""
+def _is_executable_file(path: str, *, platform_name: str | None = None) -> bool:
+    """Whether ``path`` names an existing executable file on ``platform_name``."""
     if not os.path.isfile(path):
         return False
-    if os.name == "nt":
+    effective = platform_name or sys.platform
+    if effective == "win32":
         return Path(path).suffix.lower() in _WINDOWS_EXECUTABLE_SUFFIXES
+    if os.name == "nt":
+        return True
     return os.access(path, os.X_OK)
 
 
@@ -623,7 +627,7 @@ _ENGINE_HARDWARE: Final[dict[EngineType, tuple[str, frozenset[str]]]] = {
         frozenset({"platform:darwin"}),
     ),
     "comfy": (
-        "a Linux machine with an NVIDIA GPU or an AMD Strix Halo GPU",
+        "a Linux or Windows machine with an NVIDIA GPU, or a Linux machine with an AMD Strix Halo GPU",
         frozenset({"nvidia", "amd:pci-1002-1586"}),
     ),
 }

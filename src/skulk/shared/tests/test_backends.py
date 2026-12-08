@@ -99,7 +99,7 @@ def test_engine_of(tag: str, expected: str | None) -> None:
         # The video engine installs on demand wherever its wheel sets apply.
         (
             frozenset({"comfy", "comfy-cuda", "comfy-rocm"}),
-            "a Linux machine with an NVIDIA GPU or an AMD Strix Halo GPU",
+            "a Linux or Windows machine with an NVIDIA GPU, or a Linux machine with an AMD Strix Halo GPU",
         ),
         (frozenset({"bogus"}), None),
         (frozenset[str](), None),
@@ -135,6 +135,9 @@ def test_video_engine_hardware_matches_the_rocm_wheel_set() -> None:
     }
     assert backend_hardware_present(
         frozenset({"comfy-cuda"}), frozenset({"platform:linux", "nvidia"})
+    )
+    assert backend_hardware_present(
+        frozenset({"comfy-cuda"}), frozenset({"platform:win32", "nvidia"})
     )
     # Another AMD GPU cannot run the recorded ROCm wheels.
     assert not backend_hardware_present(

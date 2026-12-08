@@ -227,6 +227,8 @@ jobs:
           src/skulk/facts/tests/test_probe.py
           src/skulk/facts/tests/test_derive.py
           src/skulk/provisioning/tests/test_llama_server.py
+          src/skulk/provisioning/tests/test_comfy.py
+          src/skulk/provisioning/tests/test_comfy_extension.py
           src/skulk/provisioning/tests/test_native_install_process.py
           src/skulk/worker/runner/demucs/tests/test_resident.py
           src/skulk/utils/info_gatherer/tests/test_windows_gpu.py

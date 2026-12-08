@@ -3,15 +3,19 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import types
 from pathlib import Path
 
+import psutil
 import pytest
 
 import skulk.provisioning.comfy as comfy
@@ -20,6 +24,7 @@ from skulk.provisioning.comfy import (
     RECORD_FILENAME,
     ComfyInstallCancelledError,
     ComfyInstallError,
+    comfy_interpreter,
     comfy_on_demand_variants,
     dormant_comfy,
     ensure_comfy,
@@ -33,12 +38,14 @@ from skulk.provisioning.comfy import (
 from skulk.provisioning.manifest import (
     COMFY_PIN,
     COMFY_TORCH_WHEELS,
+    WINDOWS_COMFY_TORCH_WHEELS,
     EngineVariant,
     PinnedWheel,
     wheel_set_digest,
 )
 from skulk.shared.backends import COMFY_BIN_ENV, COMFY_ROOT_ENV
 from skulk.shared.types.node_facts import GpuDeviceFact
+from skulk.utils.git_checkout import read_checkout_head
 
 
 @pytest.fixture(autouse=True)
@@ -111,10 +118,17 @@ def test_variant_chain_needs_linux_a_gpu_and_a_recorded_wheel_set(
 class _FakeRun:
     """Stands in for subprocess.run: records commands and fakes their effects."""
 
-    def __init__(self, *, head: str = COMFY_PIN, fail_on: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        head: str = COMFY_PIN,
+        fail_on: str | None = None,
+        platform_name: str | None = None,
+    ) -> None:
         self.commands: list[list[str]] = []
         self.head = head
         self.fail_on = fail_on
+        self.platform_name = platform_name
 
     def __call__(self, args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         self.commands.append(args)
@@ -130,7 +144,12 @@ class _FakeRun:
         elif args[1] == "-C" and args[3] == "rev-parse":
             return subprocess.CompletedProcess(args, 0, self.head + "\n", "")
         elif args[1] == "venv":
-            binary = Path(args[-1]) / "bin" / "python"
+            effective = self.platform_name or sys.platform
+            binary = (
+                Path(args[-1]) / "Scripts" / "python.exe"
+                if effective == "win32"
+                else Path(args[-1]) / "bin" / "python"
+            )
             binary.parent.mkdir(parents=True)
             binary.write_text("#!/bin/sh\n")
             binary.chmod(0o755)
@@ -140,11 +159,11 @@ class _FakeRun:
 
 
 def test_provision_builds_the_install_in_order_and_records_it(tmp_path: Path) -> None:
-    run = _FakeRun()
-    root = provision_comfy("cuda", run=run)
+    run = _FakeRun(platform_name="linux")
+    root = provision_comfy("cuda", run=run, platform_name="linux")
     assert root == _root(tmp_path, "aarch64", "cuda")
     assert (root / "ComfyUI" / "main.py").is_file()
-    assert os.access(root / "venv" / "bin" / "python", os.X_OK)
+    assert (root / "venv" / "bin" / "python").is_file()
     record = json.loads((root / RECORD_FILENAME).read_text())
     assert record["pin"] == COMFY_PIN and record["variant"] == "cuda"
     assert record["wheelSetDigest"] == wheel_set_digest(COMFY_TORCH_WHEELS[("aarch64", "cuda")])
@@ -169,37 +188,37 @@ def test_provision_builds_the_install_in_order_and_records_it(tmp_path: Path) ->
     assert "torch==2.14.0+cu130" in (root / "torch-constraints.txt").read_text()
     assert run.commands[6][1:3] == ["pip", "freeze"]
     # Idempotent: a complete install runs nothing.
-    again = _FakeRun()
-    assert provision_comfy("cuda", run=again) == root and again.commands == []
+    again = _FakeRun(platform_name="linux")
+    assert provision_comfy("cuda", run=again, platform_name="linux") == root and again.commands == []
 
 
 def test_provision_refuses_a_checkout_off_the_pin(tmp_path: Path) -> None:
-    run = _FakeRun(head="0" * 40)
+    run = _FakeRun(head="0" * 40, platform_name="linux")
     with pytest.raises(RuntimeError, match="not the pinned"):
-        provision_comfy("cuda", run=run)
+        provision_comfy("cuda", run=run, platform_name="linux")
     assert not _root(tmp_path, "aarch64", "cuda").exists()
     assert list((tmp_path / "engines" / "comfy" / COMFY_PIN).iterdir()) == []
 
 
 def test_provision_leaves_nothing_behind_when_an_install_step_fails(tmp_path: Path) -> None:
-    run = _FakeRun(fail_on="--require-hashes")
+    run = _FakeRun(fail_on="--require-hashes", platform_name="linux")
     with pytest.raises(RuntimeError, match="pinned torch wheel install failed"):
-        provision_comfy("cuda", run=run)
+        provision_comfy("cuda", run=run, platform_name="linux")
     assert list((tmp_path / "engines" / "comfy" / COMFY_PIN).iterdir()) == []
 
 
 def test_provision_needs_a_recorded_wheel_set() -> None:
     # The fixture machine is aarch64, which has no ROCm wheel set.
     with pytest.raises(RuntimeError, match="no ComfyUI torch wheel set"):
-        provision_comfy("rocm", run=_FakeRun())
+        provision_comfy("rocm", run=_FakeRun(platform_name="linux"), platform_name="linux")
 
 
 def test_provision_rocm_uses_the_amd_channel_and_its_own_root(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(comfy.platform_module, "machine", lambda: "x86_64")
-    run = _FakeRun()
-    root = provision_comfy("rocm", run=run)
+    run = _FakeRun(platform_name="linux")
+    root = provision_comfy("rocm", run=run, platform_name="linux")
     assert root == _root(tmp_path, "x86_64", "rocm")
     assert root != _root(tmp_path, "x86_64", "cuda")
     comfy_install = run.commands[5]
@@ -214,18 +233,18 @@ def test_provision_rocm_uses_the_amd_channel_and_its_own_root(
 
 def test_install_root_changes_with_the_wheel_set(monkeypatch: pytest.MonkeyPatch) -> None:
     """A wheel-set change without a pin change keys a fresh install."""
-    before = comfy.managed_comfy_root("cuda", "aarch64")
+    before = comfy.managed_comfy_root("cuda", "aarch64", platform_name="linux")
     wheels = COMFY_TORCH_WHEELS[("aarch64", "cuda")]
     changed = (wheels[0].model_copy(update={"sha256": "f" * 64}), *wheels[1:])
     monkeypatch.setitem(COMFY_TORCH_WHEELS, ("aarch64", "cuda"), changed)
-    after = comfy.managed_comfy_root("cuda", "aarch64")
+    after = comfy.managed_comfy_root("cuda", "aarch64", platform_name="linux")
     assert before != after and before.parent == after.parent
     assert after.name.startswith("cuda-") and len(after.name) == len("cuda-") + 12
 
 
 def test_ensure_honors_override_opt_out_and_the_video_gate(monkeypatch: pytest.MonkeyPatch) -> None:
     facts = make_facts(gpus=(NVIDIA_A40,))
-    provision_comfy("cuda", run=_FakeRun())
+    provision_comfy("cuda", run=_FakeRun(platform_name="linux"), platform_name="linux")
     # Even with an install on disk, an override or a closed gate wins.
     assert ensure_comfy(facts.model_copy(update={"comfy_binary": ok_bin(COMFY_BIN_ENV)})) is None
     # A half-set override is an operator decision too; never overwrite it.
@@ -249,7 +268,7 @@ def test_ensure_wires_only_an_existing_install(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(comfy, "provision_comfy", fake_provision)
     assert ensure_comfy(facts) is None
     # The module-level name is the real provisioner, imported before the patch.
-    root = provision_comfy("cuda", run=_FakeRun())
+    root = provision_comfy("cuda", run=_FakeRun(platform_name="linux"), platform_name="linux")
     assert dormant_comfy(facts) == root and managed_comfy_install(facts) == root
     assert COMFY_BIN_ENV not in os.environ
     assert ensure_comfy(facts) == root and calls == []
@@ -289,12 +308,12 @@ def test_legacy_layout_install_is_reused_when_its_record_matches(tmp_path: Path)
         json.dumps({"pin": COMFY_PIN, "variant": "cuda", "wheels": [{"filename": w.filename, "sha256": w.sha256} for w in wheels]})
     )
     assert managed_comfy_install(make_facts(gpus=(NVIDIA_A40,))) == legacy
-    run = _FakeRun()
-    assert provision_comfy("cuda", run=run) == legacy and run.commands == []
+    run = _FakeRun(platform_name="linux")
+    assert provision_comfy("cuda", run=run, platform_name="linux") == legacy and run.commands == []
     # A legacy install built on other wheels is not this wheel set and is ignored.
     (legacy / RECORD_FILENAME).write_text(json.dumps({"pin": COMFY_PIN, "variant": "cuda", "wheels": [{"filename": "torch-old.whl", "sha256": "0" * 64}]}))
     assert managed_comfy_install(make_facts(gpus=(NVIDIA_A40,))) is None
-    assert provision_comfy("cuda", run=_FakeRun()) == _root(tmp_path, "aarch64", "cuda")
+    assert provision_comfy("cuda", run=_FakeRun(platform_name="linux"), platform_name="linux") == _root(tmp_path, "aarch64", "cuda")
 
 
 def test_variant_chain_skips_amd_gpus_the_rocm_wheels_cannot_drive(
@@ -346,7 +365,7 @@ def test_on_demand_install_provisions_checks_the_gpu_and_exports(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _eligible(monkeypatch)
-    run = _FakeRun()
+    run = _FakeRun(platform_name="linux")
     root = install_comfy_on_demand(make_facts(gpus=(NVIDIA_A40,)), run=run)
     assert os.environ[COMFY_BIN_ENV] == str(root / "venv" / "bin" / "python")
     assert os.environ[COMFY_ROOT_ENV] == str(root / "ComfyUI")
@@ -360,8 +379,8 @@ def test_on_demand_install_wires_an_existing_install_without_downloading(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _eligible(monkeypatch)
-    root = provision_comfy("cuda", run=_FakeRun())
-    untouched = _FakeRun(fail_on="")
+    root = provision_comfy("cuda", run=_FakeRun(platform_name="linux"), platform_name="linux")
+    untouched = _FakeRun(fail_on="", platform_name="linux")
     assert install_comfy_on_demand(make_facts(gpus=(NVIDIA_A40,)), run=untouched) == root
     assert untouched.commands == []
 
@@ -395,7 +414,10 @@ def test_on_demand_install_fails_the_gpu_check_on_an_unusable_engine(
     _eligible(monkeypatch)
     facts = make_facts(gpus=(NVIDIA_A40,))
     with pytest.raises(ComfyInstallError) as raised:
-        install_comfy_on_demand(facts, run=_FakeRun(fail_on="torch.cuda.is_available"))
+        install_comfy_on_demand(
+            facts,
+            run=_FakeRun(fail_on="torch.cuda.is_available", platform_name="linux"),
+        )
     assert raised.value.step == "the GPU check"
     assert COMFY_BIN_ENV not in os.environ
     # Startup would wire a complete install without checking it again.
@@ -406,7 +428,8 @@ def test_on_demand_install_reports_a_failed_download(monkeypatch: pytest.MonkeyP
     _eligible(monkeypatch)
     with pytest.raises(ComfyInstallError) as raised:
         install_comfy_on_demand(
-            make_facts(gpus=(NVIDIA_A40,)), run=_FakeRun(fail_on="pip install")
+            make_facts(gpus=(NVIDIA_A40,)),
+            run=_FakeRun(fail_on="pip install", platform_name="linux"),
         )
     assert raised.value.step == "the engine download and install"
 
@@ -415,7 +438,7 @@ def test_on_demand_install_removes_only_abandoned_staging(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _eligible(monkeypatch)
-    target = comfy.managed_comfy_root("cuda", "aarch64")
+    target = comfy.managed_comfy_root("cuda", "aarch64", platform_name="linux")
     target.parent.mkdir(parents=True)
     abandoned = target.parent / f".{target.name}-interrupted"
     live = target.parent / f".{target.name}-running"
@@ -424,16 +447,22 @@ def test_on_demand_install_removes_only_abandoned_staging(
     stale = abandoned.stat().st_mtime - comfy._ABANDONED_STAGING_SECONDS - 60
     os.utime(abandoned, (stale, stale))
 
-    install_comfy_on_demand(make_facts(gpus=(NVIDIA_A40,)), run=_FakeRun())
+    install_comfy_on_demand(
+        make_facts(gpus=(NVIDIA_A40,)), run=_FakeRun(platform_name="linux")
+    )
 
     assert not abandoned.exists()
     assert live.is_dir()
 
 
-def test_installed_managed_comfy_finds_the_install_for_its_backend() -> None:
+def test_installed_managed_comfy_finds_the_install_for_its_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if sys.platform == "win32":
+        monkeypatch.setattr(comfy.platform_module, "machine", lambda: "AMD64")
     assert installed_managed_comfy("comfy-cuda") is None
     root = provision_comfy("cuda", run=_FakeRun())
-    expected = (root / "venv" / "bin" / "python", root / "ComfyUI")
+    expected = (comfy_interpreter(root), root / "ComfyUI")
     assert installed_managed_comfy("comfy-cuda") == expected
     assert installed_managed_comfy(None) == expected
     assert installed_managed_comfy("comfy-rocm") is None
@@ -454,7 +483,7 @@ class _StoppedRun(_FakeRun):
     """A fake runner whose command matching ``on`` is stopped mid-install."""
 
     def __init__(self, on: str) -> None:
-        super().__init__()
+        super().__init__(platform_name="linux")
         self.on = on
 
     def __call__(self, args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -464,7 +493,7 @@ class _StoppedRun(_FakeRun):
 
 
 def _staging_left(variant: EngineVariant = "cuda") -> list[Path]:
-    target = comfy.managed_comfy_root(variant, "aarch64")
+    target = comfy.managed_comfy_root(variant, "aarch64", platform_name="linux")
     return sorted(target.parent.glob(f".{target.name}-*")) if target.parent.is_dir() else []
 
 
@@ -497,15 +526,17 @@ def test_stoppable_runner_runs_a_command_and_captures_its_output() -> None:
         env=None,
     )
     assert completed.returncode == 3
-    assert completed.stdout == "out\n" and completed.stderr == "err\n"
+    assert completed.stdout == f"out{os.linesep}" and completed.stderr == f"err{os.linesep}"
 
 
 def _process_gone(pid: int, within_seconds: float) -> bool:
     deadline = time.monotonic() + within_seconds
     while time.monotonic() < deadline:
         try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
+            proc = psutil.Process(pid)
+            if proc.status() == psutil.STATUS_ZOMBIE:
+                return True
+        except psutil.NoSuchProcess:
             return True
         time.sleep(0.1)
     return False
@@ -541,4 +572,83 @@ def test_stoppable_runner_times_out_and_refuses_once_stopped() -> None:
     stopped.set()
     with pytest.raises(ComfyInstallCancelledError):
         stoppable_runner(stopped)([sys.executable, "-c", "print('never')"], capture_output=True)
+
+
+def test_windows_manifest_and_gitless_archive_provisioning(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    assert set(WINDOWS_COMFY_TORCH_WHEELS) == {("x86_64", "cuda")}
+    win_wheels = WINDOWS_COMFY_TORCH_WHEELS[("x86_64", "cuda")]
+    assert [wheel.name for wheel in win_wheels] == ["torch", "torchvision", "torchaudio"]
+    assert all("win_amd64.whl" in wheel.filename and "cp313" in wheel.filename for wheel in win_wheels)
+    assert wheel_set_digest(win_wheels) != wheel_set_digest(COMFY_TORCH_WHEELS[("x86_64", "cuda")])
+
+    monkeypatch.setattr(comfy.platform_module, "machine", lambda: "AMD64")
+    win_nvidia = make_facts(platform="win32", gpus=(NVIDIA_A40,))
+    win_amd = make_facts(platform="win32", gpus=(AMD_STRIX,))
+    assert select_comfy_variant_chain(win_nvidia) == ("cuda",)
+    assert select_comfy_variant_chain(win_amd) == ()
+
+    # Windows MSI nodes frequently lack git.exe; uv alone suffices and falls back
+    # to the SHA-256-verified source archive while stamping .git/HEAD.
+    def no_git(name: str) -> str | None:
+        return None if name == "git" else "/fake/bin/uv.exe"
+
+    monkeypatch.setattr(comfy, "_tool_path", no_git)
+    assert comfy_on_demand_variants(win_nvidia, environ={}) == ("cuda",)
+    assert comfy_on_demand_variants(make_facts(platform="linux", gpus=(NVIDIA_A40,)), environ={}) == ()
+
+    buffer = io.BytesIO()
+    prefix = f"ComfyUI-{COMFY_PIN}"
+    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+        for rel, content in (("main.py", b"# comfy\n"), ("requirements.txt", b"torch\n")):
+            info = tarfile.TarInfo(f"{prefix}/{rel}")
+            info.size = len(content)
+            archive.addfile(info, io.BytesIO(content))
+    archive_bytes = buffer.getvalue()
+    archive_digest = hashlib.sha256(archive_bytes).hexdigest()
+    monkeypatch.setattr(comfy, "COMFY_ARCHIVE_SHA256", archive_digest)
+    def respond(_request: comfy.httpx.Request) -> comfy.httpx.Response:
+        return comfy.httpx.Response(200, content=archive_bytes)
+
+    transport = comfy.httpx.MockTransport(respond)
+    original_client = comfy.httpx.Client
+
+    def mock_client(*, timeout: comfy.httpx.Timeout) -> comfy.httpx.Client:
+        return original_client(transport=transport, timeout=timeout)
+
+    monkeypatch.setattr(comfy.httpx, "Client", mock_client)
+    _eligible(monkeypatch)
+    run = _FakeRun(platform_name="win32")
+    root = install_comfy_on_demand(win_nvidia, run=run)
+    assert os.environ[COMFY_BIN_ENV] == str(root / "venv" / "Scripts" / "python.exe")
+    assert os.environ[COMFY_ROOT_ENV] == str(root / "ComfyUI")
+    assert read_checkout_head(root / "ComfyUI") == COMFY_PIN
+
+
+def test_packaged_windows_and_linux_bundle_uv_dependency() -> None:
+    import tomllib
+    from typing import cast
+
+    from packaging.requirements import Requirement
+
+    repo_root = Path(__file__).resolve().parents[4]
+    with (repo_root / "pyproject.toml").open("rb") as stream:
+        dependencies = cast(
+            list[str],
+            cast(dict[str, dict[str, object]], tomllib.load(stream))["project"][
+                "dependencies"
+            ],
+        )
+    uv_reqs = [
+        Requirement(item) for item in dependencies if Requirement(item).name == "uv"
+    ]
+    assert len(uv_reqs) == 1
+    marker = uv_reqs[0].marker
+    assert marker is not None
+    assert marker.evaluate({"sys_platform": "linux"})
+    assert marker.evaluate({"sys_platform": "win32"})
+    assert not marker.evaluate({"sys_platform": "darwin"})
+
+
 

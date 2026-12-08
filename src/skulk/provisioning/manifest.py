@@ -203,6 +203,16 @@ re-record the torch wheel set if it moves, and rerun the engine battery.
 COMFY_REPOSITORY: Final = "https://github.com/comfyanonymous/ComfyUI.git"
 """Upstream repository the managed checkout clones at the pin."""
 
+COMFY_ARCHIVE_URL: Final = (
+    f"https://codeload.github.com/comfyanonymous/ComfyUI/tar.gz/{COMFY_PIN}"
+)
+"""Immutable GitHub tarball fallback when ``git`` is absent (e.g. Windows MSI)."""
+
+COMFY_ARCHIVE_SHA256: Final = (
+    "df298b3baa82f1bd633b56ac9ccf230cdbe96abb1d66a96acb5f20e8fd8b20cb"
+)
+"""Exact SHA-256 of :data:`COMFY_ARCHIVE_URL` at :data:`COMFY_PIN`."""
+
 COMFY_PYTHON: Final = "3.13"
 """Interpreter the managed environment is created with; the wheel set below
 is recorded for its ``cp313`` tags."""
@@ -267,6 +277,16 @@ def _pytorch_wheel(
 
 def _cu130(name: str, version: str, machine: str, sha256: str) -> PinnedWheel:
     return _pytorch_wheel(name, version, "cu130", _PYTORCH_CU130_INDEX, machine, sha256)
+
+
+def _win_cu130(name: str, version: str, sha256: str) -> PinnedWheel:
+    return PinnedWheel(
+        name=name,
+        version=f"{version}+cu130",
+        filename=f"{name}-{version}%2Bcu130-cp313-cp313-win_amd64.whl",
+        sha256=sha256,
+        index=_PYTORCH_CU130_INDEX,
+    )
 
 
 def _amd(name: str, version: str, filename: str, sha256: str) -> PinnedWheel:
@@ -438,3 +458,44 @@ COMFY_TORCH_WHEELS: Final[dict[tuple[str, EngineVariant], tuple[PinnedWheel, ...
         ),
     ),
 }
+
+WINDOWS_COMFY_TORCH_WHEELS: Final[
+    dict[tuple[str, EngineVariant], tuple[PinnedWheel, ...]]
+] = {
+    ("x86_64", "cuda"): (
+        _win_cu130(
+            "torch",
+            "2.14.0",
+            "a980c9af25fbe3f5d8cf3880dd66628bcb45ad5aaf82ee380fd04f35d5e2e96b",
+        ),
+        _win_cu130(
+            "torchvision",
+            "0.29.0",
+            "6bb807fed6bf019235429042fcc97bb018361b6dd0de2513073928a92a2574ab",
+        ),
+        _win_cu130(
+            "torchaudio",
+            "2.11.0",
+            "ce09a7b144b7982b46c8fe399cf5f91d43dda571e9d6ddba67e928567551f614",
+        ),
+    ),
+}
+
+
+def normalize_comfy_machine(machine: str) -> str:
+    """Normalize OS-specific machine spellings (``AMD64``, ``ARM64``) to manifest keys."""
+    lowered = machine.strip().lower()
+    if lowered in ("x86_64", "amd64"):
+        return "x86_64"
+    if lowered in ("aarch64", "arm64"):
+        return "aarch64"
+    return lowered
+
+
+def comfy_torch_wheels_for_platform(
+    platform_name: str,
+) -> dict[tuple[str, EngineVariant], tuple[PinnedWheel, ...]]:
+    """Return the pinned ComfyUI torch wheel table for ``platform_name``."""
+    if platform_name == "win32":
+        return WINDOWS_COMFY_TORCH_WHEELS
+    return COMFY_TORCH_WHEELS

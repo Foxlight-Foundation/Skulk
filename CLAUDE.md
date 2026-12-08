@@ -1209,21 +1209,27 @@ A model card's `placement.compatible_backends` selects which engine serves it
 - **`comfy`** (`worker/runner/comfy/`, `provisioning/comfy.py`): served
   audio-video engine over a pinned ComfyUI checkout (`COMFY_PIN`, release
   v0.35.0) in its own managed virtual environment with a hash-pinned torch
-  wheel set (`COMFY_TORCH_WHEELS`: cu130 for aarch64 GB10 and x86_64 from
+  wheel set (`COMFY_TORCH_WHEELS` on Linux: cu130 for aarch64 GB10 and x86_64 from
   the PyTorch index; for x86_64 Strix Halo, AMD's stable ROCm 10.0.0
   channel, `stable.repo.amd.com/rocm/whl-next`, twelve pinned artifacts:
   the `rocm` runtime packages with the gfx1151 device libraries, torch
   with its gfx1151 device packages, torchvision, torchaudio, triton; that
   channel publishes no digests, so they are recorded by downloading each
-  artifact once).
+  artifact once; and `WINDOWS_COMFY_TORCH_WHEELS` on `win32` `x86_64`:
+  cu130 `cp313-win_amd64` torch, torchvision, and torchaudio from the
+  PyTorch index).
   Provisioned under `SKULK_ENGINES_DIR/comfy/<pin>/<variant>-<wheel-set
   digest>` (a wheel-set change reprovisions, never reuses) ON DEMAND, never
   at startup (startup only wires an install already on disk): video cards
   are listed by default (`SKULK_ENABLE_VIDEO_MODELS=false` hides them), an
-  eligible node (Linux NVIDIA, or AMD only on the gfx1151 Strix Halo PCI id
-  the ROCm wheels target; online; git and uv found, uv via the Linux `uv`
-  PyPI dependency in packaged runtimes) advertises the comfy tags in
-  `NodeResources.on_demand_backends` as well as `backends`, the placement
+  eligible node (Linux or Windows NVIDIA, or Linux AMD only on the gfx1151
+  Strix Halo PCI id the ROCm wheels target; online; `uv` found via `PATH` or
+  the bundled `uv` PyPI dependency, and `git` on `PATH` or, on Windows when
+  `git.exe` is absent, the SHA-256-verified `COMFY_ARCHIVE_URL` tarball
+  fallback stamping `.git/HEAD`) advertises the comfy tags in
+  `NodeResources.on_demand_backends` as well as `backends`, and on Windows
+  supervises install commands, media-input preparation, and the headless
+  ComfyUI server via kill-on-close Win32 Job Objects, the placement
   preview's `engine_install` warns that the ~7 GB engine installs with the
   model, and the worker's `InstallEngine` task installs it beside the model
   download (one shared job per engine; `LoadModel` waits; the new interpreter

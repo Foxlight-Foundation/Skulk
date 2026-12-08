@@ -406,13 +406,13 @@ def _check_comfy_engine(facts: NodeFacts) -> Sequence[CheckResult]:
             ),
             remediation=(
                 "`skulk doctor --fix` provisions the pinned ComfyUI checkout and "
-                "torch wheel set on a Linux NVIDIA or AMD node (several gigabytes); "
-                "alternatively set SKULK_COMFY_BIN and SKULK_COMFY_ROOT to a "
-                "hand-built install"
+                "torch wheel set on a Linux or Windows NVIDIA node or Linux AMD "
+                "node (several gigabytes); alternatively set SKULK_COMFY_BIN and "
+                "SKULK_COMFY_ROOT to a hand-built install"
                 if fix_available
                 else "this machine has no recorded ComfyUI wheel set (Linux NVIDIA "
-                "aarch64 or x86_64, or Linux AMD x86_64 today); set SKULK_COMFY_BIN "
-                "and SKULK_COMFY_ROOT to a hand-built install"
+                "aarch64 or x86_64, Windows NVIDIA x86_64, or Linux AMD x86_64 "
+                "today); set SKULK_COMFY_BIN and SKULK_COMFY_ROOT to a hand-built install"
             ),
             fix_available=fix_available,
         )
