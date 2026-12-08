@@ -552,12 +552,7 @@ def estimate_shard_footprint(
     # longest clip and 1080p measured about 60 GiB beside 48 GiB of weights
     # and overhead, so weights alone under-reserve a render.
     if (
-        resolved_backend is not None
-        and (
-            resolved_backend == "mlx_video-metal"
-            or resolved_backend == "comfy"
-            or resolved_backend.startswith("comfy-")
-        )
+        honors_video_memory_budget(resolved_backend)
         and model_card.runtime is not None
         and model_card.runtime.video_memory_budget_bytes is not None
     ):
@@ -576,6 +571,20 @@ def estimate_shard_footprint(
     ):
         footprint += Memory.from_bytes(model_card.vision.projector_size)
     return footprint
+
+
+def honors_video_memory_budget(resolved_backend: str | None) -> bool:
+    """Whether a backend reserves a card's ``runtime.video_memory_budget_bytes``.
+
+    The one test the estimator and placement's memory filter share, so the
+    master admits a video placement against the same reservation the worker
+    checks. Both video engines render one request on one host.
+    """
+    return resolved_backend is not None and (
+        resolved_backend == "mlx_video-metal"
+        or resolved_backend == "comfy"
+        or resolved_backend.startswith("comfy-")
+    )
 
 
 def gpu_working_set_ceiling(ram_total: Memory) -> Memory:

@@ -23,6 +23,7 @@ from skulk.shared.models.memory_estimate import (
     gb10_unified_memory_pool,
     gb10_working_set_ceiling,
     gpu_working_set_ceiling,
+    honors_video_memory_budget,
     is_gb10_accelerator,
     lazy_weight_bytes,
     memory_overhead_factor,
@@ -1211,12 +1212,14 @@ def filter_cycles_by_memory(
                 + fixed_memory_by_node.get(node_id, Memory())
             )
             native_single_host = len(cycle.node_ids) == 1 and (
-                backend == "mlx_video-metal" or model_card.separation is not None
+                honors_video_memory_budget(backend)
+                or model_card.separation is not None
             )
             if native_single_host:
-                # Native video and separation workloads are not proportional
-                # layer shards. Admission must use the same complete workload
-                # reservation as the worker, rather than the small weight file.
+                # Video and separation workloads are not proportional layer
+                # shards. Admission must use the same complete workload
+                # reservation as the worker, rather than the weight file, so
+                # a card's video memory budget is honored here too.
                 required_with_overhead = estimate_shard_footprint(
                     model_card, 1.0, context_budget,
                     resolved_backend=backend,

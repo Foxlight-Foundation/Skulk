@@ -5,11 +5,16 @@ from typing import Literal
 
 import pytest
 
-from skulk.master.placement import add_instance_to_placements, place_instance
+from skulk.master.placement import (
+    PlacementError,
+    add_instance_to_placements,
+    place_instance,
+)
 from skulk.master.tests.conftest import create_node_memory, create_node_network
 from skulk.master.tests.test_placement import place_instance_command
 from skulk.provisioning import comfy_extension
 from skulk.provisioning.manifest import COMFY_PIN
+from skulk.shared.models.model_cards import RuntimeCapabilityCardConfig
 from skulk.shared.tests.model_card_fixtures import load_fixture_card
 from skulk.shared.topology import Topology
 from skulk.shared.types.commands import CreateInstance
@@ -65,3 +70,25 @@ def test_h3_placement_keeps_the_installed_base_without_acquiring_ltx_nodes(monke
     resources = NodeResources(backends=frozenset({"comfy-cuda"}), engine_builds={"comfy-cuda": build}, installable_engine_builds={"comfy-cuda": build})
     placements = place_instance(place_instance_command(card), topology, {}, {node: create_node_memory(Memory.from_gb(256).in_bytes)}, {node: create_node_network()}, node_resources={node: resources}, node_vram={node: Memory.from_gb(256)})
     assert {shard.resolved_engine_build for shard in next(iter(placements.values())).shard_assignments.runner_to_shard.values()} == {base}
+
+
+@pytest.mark.parametrize(("budget_gib", "fits"), [(None, True), (64, False)])
+def test_comfy_placement_admits_against_the_card_video_budget(budget_gib: int | None, fits: bool) -> None:
+    """A Comfy render is admitted against the card's video budget, not its weights alone."""
+    card = asyncio.run(load_fixture_card(ModelId("Lightricks/LTX-2.5-distilled-comfy-int8")))
+    assert card is not None
+    if budget_gib is not None:
+        card = card.model_copy(update={"runtime": RuntimeCapabilityCardConfig(video_memory_budget_bytes=budget_gib * 1024**3)})
+    node = NodeId("comfy-gpu-with-60-gb")
+    topology = Topology()
+    topology.add_node(node)
+    base = f"comfy@{COMFY_PIN}/torch@2.14.0+cu130"
+    resources = NodeResources(backends=frozenset({"comfy-cuda"}), engine_builds={"comfy-cuda": base})
+    memory = {node: create_node_memory(Memory.from_gb(256).in_bytes)}
+    command = place_instance_command(card)
+    if fits:
+        placed = place_instance(command, topology, {}, memory, {node: create_node_network()}, node_resources={node: resources}, node_vram={node: Memory.from_gb(60)})
+        assert len(placed) == 1
+    else:
+        with pytest.raises(PlacementError):
+            place_instance(command, topology, {}, memory, {node: create_node_network()}, node_resources={node: resources}, node_vram={node: Memory.from_gb(60)})
