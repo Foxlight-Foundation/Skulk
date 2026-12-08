@@ -4,3 +4,4 @@
 src/skulk/extensions/native-*.json text eol=lf
 src/skulk/extensions/capability_store_root.json text eol=lf
 packaging/skulk-audio-cpp-cpu/src/skulk_audio_cpp_cpu/model_specs/*.json text eol=lf
+packaging/skulk-comfy-ltx/** text=auto eol=lf

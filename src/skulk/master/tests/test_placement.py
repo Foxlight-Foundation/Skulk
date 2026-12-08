@@ -1768,7 +1768,7 @@ def test_video_model_on_a_mac_only_cluster_names_the_missing_hardware() -> None:
 
     with pytest.raises(
         PlacementNoCapableMachineError,
-        match="it needs a Linux machine with an NVIDIA GPU or an AMD Strix Halo GPU",
+        match="it needs a Linux or Windows machine with an NVIDIA GPU, or a Linux machine with an AMD Strix Halo GPU",
     ):
         place_instance(
             place_instance_command(_video_engine_card()),

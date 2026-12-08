@@ -266,6 +266,11 @@ class ComfyServer:
                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
             )
             self._windows_job = attach_kill_on_close_job(self.process)
+            if self._windows_job is None:
+                self.teardown()
+                raise RuntimeError(
+                    "failed to attach ComfyUI server to a Windows kill-on-close Job Object"
+                )
         else:
             self.process = subprocess.Popen(
                 args,

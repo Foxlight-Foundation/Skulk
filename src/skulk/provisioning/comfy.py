@@ -10,7 +10,7 @@ built in a staging directory and renamed into place, so a half-finished
 install is never adopted.
 
 The same gates as the llama-server provisioner apply (opt-out, explicit
-override wins, Linux only). Because the torch wheel set is several gigabytes
+override wins, Linux and Windows NVIDIA). Because the torch wheel set is several gigabytes
 and most nodes never render video, a node does not install ComfyUI when it
 starts: it advertises that it can install the engine, and the worker installs
 it the first time a video model is placed there (``install_comfy_on_demand``),
@@ -64,7 +64,11 @@ from skulk.shared.backends import (
 )
 from skulk.shared.constants import SKULK_ENABLE_VIDEO_MODELS, SKULK_ENGINES_DIR
 from skulk.shared.types.node_facts import NodeFacts
-from skulk.utils.process_groups import attach_windows_process_job
+from skulk.utils.process_groups import (
+    WINDOWS_CREATE_SUSPENDED,
+    attach_windows_process_job,
+    release_windows_process_job,
+)
 
 _CLONE_TIMEOUT_SECONDS: Final = 600.0
 _VENV_TIMEOUT_SECONDS: Final = 300.0
@@ -180,7 +184,7 @@ def _install_complete(root: Path, *, platform_name: str | None = None) -> bool:
     return (
         (root / RECORD_FILENAME).is_file()
         and (comfy_checkout(root) / "main.py").is_file()
-        and _is_executable_file(str(interpreter))
+        and _is_executable_file(str(interpreter), platform_name=platform_name)
     )
 
 
@@ -679,9 +683,13 @@ def stoppable_runner(stop: threading.Event) -> Runner:
                     stdout=stdout_file if capture_output else None,
                     stderr=stderr_file if capture_output else None,
                     env=None if env is None else dict(env),
-                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+                    creationflags=(
+                        subprocess.CREATE_NEW_PROCESS_GROUP | WINDOWS_CREATE_SUSPENDED
+                    ),
                 )
-                attach_windows_process_job(process, kill_on_close=True)
+                attach_windows_process_job(
+                    process, kill_on_close=True, resume=True
+                )
             else:
                 process = subprocess.Popen(
                     command,
@@ -690,20 +698,23 @@ def stoppable_runner(stop: threading.Event) -> Runner:
                     env=None if env is None else dict(env),
                     start_new_session=True,
                 )
-            while True:
-                try:
-                    returncode = process.wait(timeout=_STOP_POLL_SECONDS)
-                    break
-                except subprocess.TimeoutExpired:
-                    pass
-                if stop.is_set():
-                    _end_process_group(process)
-                    raise ComfyInstallCancelledError(
-                        "the worker that asked for the install is shutting down"
-                    ) from None
-                if deadline is not None and time.monotonic() >= deadline:
-                    _end_process_group(process)
-                    raise subprocess.TimeoutExpired(command, timeout or 0.0)
+            try:
+                while True:
+                    try:
+                        returncode = process.wait(timeout=_STOP_POLL_SECONDS)
+                        break
+                    except subprocess.TimeoutExpired:
+                        pass
+                    if stop.is_set():
+                        _end_process_group(process)
+                        raise ComfyInstallCancelledError(
+                            "the worker that asked for the install is shutting down"
+                        ) from None
+                    if deadline is not None and time.monotonic() >= deadline:
+                        _end_process_group(process)
+                        raise subprocess.TimeoutExpired(command, timeout or 0.0)
+            finally:
+                release_windows_process_job(process, terminate=True)
             _ = stdout_file.seek(0)
             _ = stderr_file.seek(0)
             stdout = stdout_file.read().decode(errors="replace") if capture_output else ""
