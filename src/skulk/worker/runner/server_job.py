@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from typing import Protocol
+from typing import Final, Protocol
 
 if sys.platform == "win32":
     from skulk.worker.runner import _windows_job
+
+WINDOWS_CREATE_SUSPENDED: Final = 0x00000004
 
 
 class ServerJobGuard(Protocol):
@@ -32,3 +34,9 @@ def bind_server_to_runner_lifetime(
     if sys.platform != "win32":
         return None
     return _windows_job.attach_kill_on_close_job(process)
+
+
+def resume_server_process(process: subprocess.Popen[bytes]) -> None:
+    """Resume a Windows server spawned suspended after job enrollment."""
+    if sys.platform == "win32":
+        _windows_job.resume_suspended_process(process)

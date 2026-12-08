@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import queue
+import sys
 import threading
 import time
 from collections.abc import Callable, Generator, Iterator
@@ -706,9 +707,15 @@ class Runner(SpeechRunnerShell):
         the process's umask is.
         """
         voices = self.work_dir / "voices"
+        staged = voices / name
+        if sys.platform == "win32":
+            from skulk.utils.runtime_files import private_directory, write_private
+
+            private_directory(voices)
+            write_private(staged, wav)
+            return staged
         voices.mkdir(mode=0o700, parents=True, exist_ok=True)
         voices.chmod(0o700)
-        staged = voices / name
         descriptor = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(descriptor, "wb") as stream:
             stream.write(wav)

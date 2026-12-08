@@ -9,3 +9,4 @@ packaging/skulk-ace-step/** text=auto eol=lf
 src/skulk/shared/types/audio_separation.py text eol=lf
 src/skulk/shared/types/native_music.py text eol=lf
 LICENSE text eol=lf
+packaging/skulk-audio-cpp-speech/** text=auto eol=lf

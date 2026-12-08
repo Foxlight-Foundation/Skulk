@@ -1,3 +1,4 @@
+# pyright: reportAny=false
 # ruff: noqa: E402
 """Win32 Job Object and parent-synchronization guards for runner subprocesses.
 
@@ -34,8 +35,10 @@ _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 _PROCESS_SET_QUOTA = 0x0100
 _PROCESS_TERMINATE = 0x0001
 _SYNCHRONIZE = 0x00100000
+_PROCESS_SUSPEND_RESUME = 0x0800
 _WAIT_OBJECT_0 = 0
 _INFINITE = 0xFFFFFFFF
+CREATE_SUSPENDED = 0x00000004
 
 
 class _BasicLimitInformation(ctypes.Structure):
@@ -108,6 +111,11 @@ _WaitForSingleObject.restype = wt.DWORD
 _CloseHandle = _kernel32.CloseHandle
 _CloseHandle.argtypes = (wt.HANDLE,)
 _CloseHandle.restype = wt.BOOL
+
+_ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+_NtResumeProcess = _ntdll.NtResumeProcess
+_NtResumeProcess.argtypes = (wt.HANDLE,)
+_NtResumeProcess.restype = ctypes.c_long
 
 
 @final
@@ -202,3 +210,19 @@ def wait_for_handle_signaled(handle: int) -> bool:
         return result == _WAIT_OBJECT_0
     finally:
         _CloseHandle(handle)
+
+
+def resume_suspended_process(process: subprocess.Popen[bytes]) -> None:
+    """Resume a process spawned with ``CREATE_SUSPENDED`` after job assignment."""
+    proc_handle = _OpenProcess(_PROCESS_SUSPEND_RESUME, False, process.pid)
+    if not proc_handle:
+        raise OSError(
+            ctypes.get_last_error(),
+            f"OpenProcess({process.pid}) for NtResumeProcess failed",
+        )
+    try:
+        status = int(_NtResumeProcess(proc_handle))
+    finally:
+        _CloseHandle(proc_handle)
+    if status < 0:
+        raise OSError(status, f"NtResumeProcess({process.pid}) failed")

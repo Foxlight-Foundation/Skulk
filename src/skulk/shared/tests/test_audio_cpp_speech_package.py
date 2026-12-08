@@ -2,8 +2,10 @@
 
 import hashlib
 import json
+import sys
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+from types import ModuleType
 from typing import Callable, Protocol, cast
 
 import pytest
@@ -35,7 +37,7 @@ class AssembleModule(Protocol):
         ...
 
     def required_wheel_members(
-        self, variant: str, pin: dict[str, object]
+        self, variant: str, pin: dict[str, object], *, windows: bool = False
     ) -> frozenset[str]:
         """Return the members a wheel must contain."""
         ...
@@ -45,6 +47,14 @@ class PromotionModule(Protocol):
     """Typed contract for the standalone promotion verifier."""
 
     verify_artifacts: Callable[[Path, str], tuple[Path, ...]]
+
+
+class HatchBuildModule(Protocol):
+    """Typed contract for the generated hatchling wheel tag hook."""
+
+    def wheel_tag(self, system: str, machine: str) -> str:
+        """Resolve the binary wheel tag for a target host."""
+        ...
 
 
 def _load(script: Path, name: str) -> object:
@@ -257,3 +267,61 @@ def test_refuses_a_malformed_selection(
     """Every malformed selection is refused before anything is returned."""
     with pytest.raises(ValueError, match=message):
         _verifier().verify_artifacts(tmp_path, selection)
+
+
+def test_assembles_windows_exe_project_and_promotes_win_amd64_wheels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows speech packages keep audiocpp_server.exe, bundled DLLs, and win_amd64 tags."""
+    module = _assemble()
+    source, pin = _source(tmp_path, module.load_pin())
+    exe = tmp_path / "audiocpp_server.exe"
+    exe.write_bytes(b"MZ stand-in")
+    dll = tmp_path / "cublas64_12.dll"
+    dll.write_bytes(b"MZ cublas")
+
+    out = module.assemble(
+        variant="cuda",
+        source=source,
+        binary=exe,
+        out=tmp_path / "win-out",
+        runtime_libraries=(dll,),
+        pin=pin,
+        revision=_REVISION,
+    )
+
+    package = out / "src" / "skulk_audio_cpp_speech_cuda"
+    assert (package / "bin" / "audiocpp_server.exe").read_bytes() == b"MZ stand-in"
+    assert (package / "lib" / "cublas64_12.dll").read_bytes() == b"MZ cublas"
+    produced = {
+        path.relative_to(out / "src").as_posix()
+        for path in package.rglob("*")
+        if path.is_file()
+    }
+    assert module.required_wheel_members("cuda", pin, windows=True) <= produced
+
+    class _HatchStub(ModuleType):
+        BuildHookInterface: type[object] = object
+
+    for mod_name in (
+        "hatchling",
+        "hatchling.builders",
+        "hatchling.builders.hooks",
+        "hatchling.builders.hooks.plugin",
+        "hatchling.builders.hooks.plugin.interface",
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, _HatchStub(mod_name))
+    hatch_hook = cast(
+        HatchBuildModule, _load(out / "hatch_build.py", "audio_cpp_speech_hatch")
+    )
+    assert hatch_hook.wheel_tag("win32", "AMD64") == "py3-none-win_amd64"
+    assert hatch_hook.wheel_tag("win32", "x86_64") == "py3-none-win_amd64"
+
+    win_wheel = (
+        "skulk_audio_cpp_speech_cuda-0.9.7.post1-py3-none-win_amd64.whl"
+    )
+    promo_dir = tmp_path / "promo"
+    promo_dir.mkdir()
+    expected = _wheels(promo_dir, [win_wheel])
+    verified = _verifier().verify_artifacts(promo_dir, json.dumps(expected))
+    assert [wheel.name for wheel in verified] == [win_wheel]

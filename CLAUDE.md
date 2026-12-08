@@ -1070,7 +1070,7 @@ A model card's `placement.compatible_backends` selects which engine serves it
   removes its request-scoped temporary file after generation.
 - **`audio_cpp_speech`** (`worker/runner/audio_cpp_speech/`,
   `provisioning/audio_cpp_speech.py`): served speech engine for nodes without
-  `mlx_audio` (Linux AMD, NVIDIA and CPU). The worker starts an
+  `mlx_audio` (Linux and Windows AMD, NVIDIA and CPU). The worker starts an
   `audiocpp_server` built from the pinned audio.cpp speech revision (v0.9.7,
   families `qwen3_tts`, `fish_audio`, `parakeet_tdt`, `canary_asr`,
   `voxtral_realtime`) and drives its `/v1/audio/speech`,
@@ -1095,10 +1095,11 @@ A model card's `placement.compatible_backends` selects which engine serves it
   wheel is built and unlisted until it has run on such a machine, so an
   x86_64 NVIDIA node serves speech on the CPU lane or an operator's server.
   A wheel is offered only to a host whose platform tags include the wheel's
-  (glibc 2.35 or newer; never musl), the check pip would make. The CUDA
-  server finds NVIDIA's runtime libraries in Skulk's Python environment or,
+  (glibc 2.35 or newer on Linux, `win_amd64` on Windows; never musl), the check
+  pip would make. The CUDA server finds NVIDIA's runtime libraries in the
+  wheel's `lib` directory on Windows, in Skulk's Python environment, or,
   on a read-only install, in the user's copy of the CUDA llama.cpp engine
-  (`user_cuda_runtime_library_dirs`). With a wheel listed, an eligible node (Linux, auto-provisioning
+  (`user_cuda_runtime_library_dirs`). With a wheel listed, an eligible node (Linux or Windows, auto-provisioning
   on, full participation; Vulkan needs an AMD or Intel GPU; CUDA needs exactly
   one NVIDIA GPU of a generation the wheel was compiled for) offers the lane
   in `on_demand_backends`, and the worker's `InstallEngine` task installs it
@@ -1113,7 +1114,7 @@ A model card's `placement.compatible_backends` selects which engine serves it
   its last one or two words. The server reads and writes WAV and PCM only, so
   `audio_cpp_speech/codec.py` converts uploads, bundled MP3 reference voices
   and MP3/FLAC/Ogg/Opus responses through `ffmpeg` (system, else the
-  `imageio-ffmpeg` hard dependency, now also on Linux). A reference voice is
+  `imageio-ffmpeg` hard dependency across macOS, Linux and Windows). A reference voice is
   staged as a WAV and named by path. The server family comes from the GGUF
   header (`audiocpp.model_spec.family`, `audio_cpp_speech/gguf.py`), never
   from the card's `family`, which is Skulk's own vocabulary. Request options

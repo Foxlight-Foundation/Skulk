@@ -48,8 +48,11 @@ def test_listed_wheels_name_their_own_variant_platform_and_package_version() -> 
     wheels = audio_cpp_speech.AUDIO_CPP_SPEECH_WHEELS
     for (variant, system, machine), wheel in wheels.items():
         assert wheel.variant == variant
-        assert system == "linux"
-        assert wheel.filename.endswith(f"manylinux_2_35_{machine}.whl")
+        if system == "linux":
+            assert wheel.filename.endswith(f"manylinux_2_35_{machine}.whl")
+        else:
+            assert system == "win32" and machine == "x86_64"
+            assert wheel.filename.endswith("win_amd64.whl")
         assert f"-{pin['package_version']}-" in wheel.filename
         assert bool(wheel.cuda_targets) == (variant == "cuda")
     # One build per file: no two entries share a wheel or a server.
@@ -320,3 +323,86 @@ def test_server_environment_adds_nvidia_package_libraries_after_the_operators(
     ]
     monkeypatch.setattr(audio_cpp_speech.sys, "platform", "darwin")
     assert audio_cpp_speech.speech_server_environment({"A": "b"}) == {"A": "b"}
+
+
+def test_windows_wheel_installs_exe_and_dlls_and_wires_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows speech packages unpack audiocpp_server.exe + bundled DLLs and wire PATH."""
+    monkeypatch.setattr(
+        audio_cpp_speech,
+        "AUDIO_CPP_SPEECH_MODEL_SPEC_SHA256",
+        {
+            f"{family}.json": hashlib.sha256(family.encode()).hexdigest()
+            for family in audio_cpp_speech.AUDIO_CPP_SPEECH_FAMILIES
+        },
+    )
+    win_name = "skulk_audio_cpp_speech_cuda-0.9.7.post1-py3-none-win_amd64.whl"
+    win_exe = b"MZ speech server"
+    source = tmp_path / "win-source" / win_name
+    source.parent.mkdir()
+    provisional = AudioCppSpeechWheel(
+        filename=win_name,
+        sha256="0" * 64,
+        binary_sha256="0" * 64,
+        cuda_targets=frozenset({"nvidia:sm-8.9"}),
+    )
+    with zipfile.ZipFile(source, "w") as archive:
+        for member in sorted(audio_cpp_speech.required_members(provisional)):
+            if member.endswith("audiocpp_server.exe"):
+                archive.writestr(member, win_exe)
+            elif "/model_specs/" in member:
+                archive.writestr(member, Path(member).stem.encode())
+            else:
+                archive.writestr(member, b"license\n")
+        archive.writestr(
+            "skulk_audio_cpp_speech_cuda/lib/cublas64_12.dll", b"MZ cublas"
+        )
+    wheel = AudioCppSpeechWheel(
+        filename=win_name,
+        sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
+        binary_sha256=hashlib.sha256(win_exe).hexdigest(),
+        cuda_targets=frozenset({"nvidia:sm-8.9"}),
+    )
+    monkeypatch.setattr(
+        audio_cpp_speech,
+        "AUDIO_CPP_SPEECH_WHEELS",
+        {("cuda", "win32", "x86_64"): wheel},
+    )
+    monkeypatch.setattr(audio_cpp_speech.sys, "platform", "win32")
+    monkeypatch.setattr(audio_cpp_speech.platform, "machine", lambda: "AMD64")
+    monkeypatch.setattr(
+        audio_cpp_speech,
+        "platform_tags",
+        lambda: iter(("win_amd64", "any")),
+    )
+    monkeypatch.setattr(audio_cpp_speech, "SKULK_ENGINES_DIR", tmp_path / "engines")
+    def fake_download(_req: AudioCppSpeechWheel, dest: Path) -> None:
+        _ = dest.write_bytes(source.read_bytes())
+
+    monkeypatch.setattr(audio_cpp_speech, "_download_wheel", fake_download)
+    monkeypatch.delenv("SKULK_AUDIO_CPP_SPEECH_CUDA_BIN", raising=False)
+
+    binary = audio_cpp_speech.prepare_audio_cpp_speech(variant="cuda", environ={})
+    assert binary.name == "audiocpp_server.exe"
+    assert binary.read_bytes() == win_exe
+    assert (binary.parents[1] / "lib" / "cublas64_12.dll").read_bytes() == b"MZ cublas"
+    assert audio_cpp_speech.verified_cached_audio_cpp_speech_binary(binary)
+    os.environ.pop("SKULK_AUDIO_CPP_SPEECH_CUDA_BIN", None)
+
+    (tmp_path / "site" / "nvidia" / "cublas" / "bin").mkdir(parents=True)
+    monkeypatch.setattr(audio_cpp_speech.sys, "path", [str(tmp_path / "site")])
+    monkeypatch.setattr(
+        audio_cpp_speech,
+        "user_cuda_runtime_library_dirs",
+        lambda: [tmp_path / "user-cuda"],
+    )
+    env = audio_cpp_speech.speech_server_environment(
+        {"PATH": r"C:\Windows\System32"}, binary=binary
+    )
+    assert env["PATH"].split(";") == [
+        str(binary.parents[1] / "lib"),
+        r"C:\Windows\System32",
+        str(tmp_path / "site" / "nvidia" / "cublas" / "bin"),
+        str(tmp_path / "user-cuda"),
+    ]

@@ -58,7 +58,7 @@ runner limitations. A model family name alone cannot establish support. See
 | `llama_server` | Managed external llama-server for GGUF text, including supported native speculative decoding and driver/donor RPC placements. |
 | `vllm` | External GPU text serving with continuous batching and paged attention on supported CUDA/ROCm nodes. |
 | `mlx_audio` | Single-node MLX Audio TTS and STT on Apple Silicon. |
-| `audio_cpp_speech` | Separately installed, single-node audio.cpp server for TTS and STT on Linux AMD, NVIDIA and CPU nodes. |
+| `audio_cpp_speech` | Separately installed, single-node audio.cpp server for TTS and STT on Linux and Windows AMD, NVIDIA and CPU nodes. |
 | `comfy` | Managed headless ComfyUI for card-defined video and audio-video generation. |
 | `audio_cpp` | Separately installed, single-node audio.cpp server for card-defined music generation. |
 

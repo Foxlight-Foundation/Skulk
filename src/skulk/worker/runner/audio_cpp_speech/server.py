@@ -17,6 +17,13 @@ from typing import BinaryIO, Final, Literal, cast, final
 
 import httpx
 
+from skulk.worker.runner.server_job import (
+    WINDOWS_CREATE_SUSPENDED,
+    ServerJobGuard,
+    bind_server_to_runner_lifetime,
+    resume_server_process,
+)
+
 _STARTUP_SECONDS: Final = 600.0
 _MAX_REQUEST_BODY_BYTES: Final = 256 * 1024 * 1024
 _BUSY_TIMEOUT_MILLISECONDS: Final = 10 * 60 * 1000
@@ -150,6 +157,7 @@ class AudioCppSpeechServer:
         self.work_dir = work_dir
         self.port: int | None = None
         self.process: subprocess.Popen[bytes] | None = None
+        self._server_job: ServerJobGuard | None = None
         self._log: BinaryIO | None = None
         self._lock = threading.Lock()
 
@@ -169,8 +177,13 @@ class AudioCppSpeechServer:
         """
         # Owner-only: the directory holds this model's server log and the
         # reference recordings callers upload.
-        self.work_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.work_dir.chmod(0o700)
+        if sys.platform == "win32":
+            from skulk.utils.runtime_files import private_directory
+
+            private_directory(self.work_dir)
+        else:
+            self.work_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.work_dir.chmod(0o700)
         for _ in range(3):
             port = _free_loopback_port()
             config_path = self.work_dir / "server.json"
@@ -208,15 +221,40 @@ class AudioCppSpeechServer:
                 speech_server_environment,
             )
 
-            self.process = subprocess.Popen(  # noqa: S603 - pinned executable
-                command,
-                cwd=self.work_dir,
-                env=speech_server_environment(),
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-                preexec_fn=_parent_death_signal if sys.platform == "linux" else None,
-            )
+            env = speech_server_environment(binary=self.binary)
+            if sys.platform == "win32":
+                self.process = subprocess.Popen(  # noqa: S603 - pinned executable
+                    command,
+                    cwd=self.work_dir,
+                    env=env,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    creationflags=int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    | WINDOWS_CREATE_SUSPENDED,
+                )
+                self._server_job = bind_server_to_runner_lifetime(self.process)
+                if self._server_job is None:
+                    self.teardown()
+                    raise RuntimeError(
+                        "the audio.cpp speech server could not be bound to a Windows lifetime job"
+                    )
+                try:
+                    resume_server_process(self.process)
+                except OSError as error:
+                    self.teardown()
+                    raise RuntimeError(
+                        f"the audio.cpp speech server could not be resumed: {error}"
+                    ) from error
+            else:
+                self.process = subprocess.Popen(  # noqa: S603 - pinned executable
+                    command,
+                    cwd=self.work_dir,
+                    env=env,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                    preexec_fn=_parent_death_signal if sys.platform == "linux" else None,
+                )
             deadline = time.monotonic() + _STARTUP_SECONDS
             claimed = True
             with httpx.Client(timeout=5.0) as client:
@@ -264,16 +302,32 @@ class AudioCppSpeechServer:
         with self._lock:
             process = self.process
             self.process = None
+            job = self._server_job
+            self._server_job = None
         if process is not None and process.poll() is None:
-            with contextlib.suppress(OSError):
-                os.killpg(process.pid, signal.SIGTERM)
-            with contextlib.suppress(subprocess.TimeoutExpired, InterruptedError):
-                process.wait(timeout=5)
-            if process.poll() is None:
-                with contextlib.suppress(OSError):
-                    os.killpg(process.pid, signal.SIGKILL)
+            if sys.platform == "win32":
+                if job is not None:
+                    with contextlib.suppress(OSError):
+                        job.close()
+                    job = None
+                if process.poll() is None:
+                    with contextlib.suppress(OSError):
+                        process.kill()
                 with contextlib.suppress(subprocess.TimeoutExpired, InterruptedError):
                     process.wait(timeout=5)
+            else:
+                with contextlib.suppress(OSError):
+                    os.killpg(process.pid, signal.SIGTERM)
+                with contextlib.suppress(subprocess.TimeoutExpired, InterruptedError):
+                    process.wait(timeout=5)
+                if process.poll() is None:
+                    with contextlib.suppress(OSError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    with contextlib.suppress(subprocess.TimeoutExpired, InterruptedError):
+                        process.wait(timeout=5)
+        if job is not None:
+            with contextlib.suppress(OSError):
+                job.close()
         log = self._log
         self._log = None
         if log is not None:
