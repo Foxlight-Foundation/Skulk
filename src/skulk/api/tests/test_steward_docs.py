@@ -1,9 +1,14 @@
 """Docs grounding: section index and steward tool behavior."""
 
 import json
+from pathlib import Path
 from typing import cast
 
-from skulk.api.steward_docs import search_docs, split_sections
+from skulk.api.steward_docs import (
+    _doc_sources,  # pyright: ignore[reportPrivateUsage]
+    search_docs,
+    split_sections,
+)
 
 
 def test_sections_split_on_headings_and_bound_length() -> None:
@@ -72,6 +77,13 @@ def test_how_to_guides_are_indexed() -> None:
     assert results is not None and results
     sources = {s.source for s in results}
     assert any("docs/" in src for src in sources)
+
+
+def test_architecture_pages_are_indexed() -> None:
+    root = Path(__file__).resolve().parents[4]
+    sources = _doc_sources(root)
+    assert "website/docs/architecture/overview.md" in sources
+    assert not any(source.startswith("website/docs/api/") for source in sources)
 
 
 def test_shell_comments_in_fences_are_not_headings() -> None:

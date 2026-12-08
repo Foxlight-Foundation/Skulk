@@ -93,7 +93,7 @@ flowchart TB
    (`PrepareAudioCpp`, `PrepareAceStep`, `PrepareDemucs`), ordered as
    `*PreparationRequested` and `*PreparationCompleted` events. A lane is
    advertised only after its package has been verified and actually probed on
-   the device. The mount flow is on [Media](./media.md).
+   the device. The mount flow is on [Music and source separation](./music-and-separation.md).
 
 An on-demand install is offered only when every gate holds: the node fully
 participates, is online, has not set `SKULK_NO_ENGINE_AUTOPROVISION=1`, has no
@@ -722,7 +722,7 @@ one fewer than the cores this process may use; accelerator lanes use one. It
 is tied to the runner like llama-server (death signal on Linux, the parent
 watchdog on macOS, a Job Object on Windows), and the runner rehashes and
 probes the executable before every start. The mount flow, memory reserves and
-the `/v1/music` jobs are on [Media](./media.md).
+the `/v1/music` jobs are on [Music and source separation](./music-and-separation.md).
 
 ### Native ACE-Step and Demucs (`ace_step`, `demucs`)
 
@@ -745,7 +745,7 @@ the worker's file fences, so nothing it holds is released or cleaned up until
 its whole process group has exited; ACE-Step adds a detached custody guardian
 that keeps those fences even if Skulk dies first. Both use the dispatch loop at width one with a queue of four.
 Their phase memory budgets, workspaces, recovery and jobs are on
-[Media](./media.md).
+[Music and source separation](./music-and-separation.md).
 
 ### Test video engine (`test_video`)
 
