@@ -12,6 +12,8 @@ import pytest
 from anyio import to_thread
 
 import skulk.facts as facts_module
+import skulk.facts.inventory as inventory_module
+import skulk.provisioning.audio_cpp_speech as speech_module
 import skulk.provisioning.comfy as comfy_module
 import skulk.provisioning.mlx_video as mlx_video_module
 import skulk.provisioning.stable_diffusion_cpp as image_module
@@ -577,3 +579,78 @@ async def test_a_package_placement_without_its_build_fails_before_any_download(
 
     assert job.finished and not job.succeeded
     assert _statuses(events) == [(first, TaskStatus.Failed)]
+
+
+@pytest.mark.parametrize(
+    ("installed_build", "install_fails", "expected_step"),
+    [
+        ("placed-build", False, None),
+        ("another-build", False, "the engine check"),
+        (None, False, "the engine check"),
+        ("placed-build", True, "the download"),
+    ],
+)
+@pytest.mark.usefixtures("node_facts")
+async def test_speech_lane_install_is_judged_by_its_own_lane_and_build(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    installed_build: str | None,
+    install_fails: bool,
+    expected_step: str | None,
+) -> None:
+    """Another lane still on offer does not fail the lane that was installed."""
+    worker, events, commands = _worker(tmp_path)
+    requested: list[tuple[str | None, str | None]] = []
+
+    def install(resolved_backend: str | None, expected_build: str | None) -> Path:
+        requested.append((resolved_backend, expected_build))
+        if install_fails:
+            raise speech_module.AudioCppSpeechInstallError(
+                "the download", "private installer diagnostics"
+            )
+        return tmp_path
+
+    def builds(_backends: object, _facts: object) -> dict[str, str]:
+        if installed_build is None:
+            return {}
+        return {"audio_cpp_speech-vulkan": installed_build}
+
+    monkeypatch.setattr(speech_module, "install_audio_cpp_speech_on_demand", install)
+    monkeypatch.setattr(inventory_module, "engine_build_inventory", builds)
+    # The CPU lane of the same engine is still only on offer.
+    monkeypatch.setattr(
+        facts_module,
+        "current_backend_derivation",
+        lambda: BackendDerivation(
+            backends=frozenset(
+                {"audio_cpp_speech", "audio_cpp_speech-vulkan", "audio_cpp_speech-cpu"}
+            ),
+            on_demand_backends=frozenset({"audio_cpp_speech-cpu"}),
+        ),
+    )
+    task = TaskId("speech-install-task")
+    job = _EngineInstallJob(
+        engine="audio_cpp_speech",
+        resolved_backend="audio_cpp_speech-vulkan",
+        expected_build="placed-build",
+        waiters={_FIRST: task},
+    )
+
+    await worker._run_engine_install(job)
+
+    assert requested == [("audio_cpp_speech-vulkan", "placed-build")]
+    assert job.succeeded == (expected_step is None)
+    assert _statuses(events) == [
+        (task, TaskStatus.Complete if expected_step is None else TaskStatus.Failed)
+    ]
+    failures = [
+        forwarded.command
+        for forwarded in commands.collect()
+        if isinstance(forwarded.command, FailInstance)
+    ]
+    assert len(failures) == (0 if expected_step is None else 1)
+    for failure in failures:
+        assert failure.error_code == "engine_install_failed"
+        assert "speech engine" in failure.error_message
+        assert f"{expected_step} failed" in failure.error_message
+        assert "private installer diagnostics" not in failure.error_message

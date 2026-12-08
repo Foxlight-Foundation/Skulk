@@ -222,6 +222,41 @@ def required_members(wheel: AudioCppSpeechWheel) -> frozenset[str]:
     )
 
 
+def speech_server_environment(
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return the environment a speech server is probed and launched with.
+
+    The CUDA build links the CUDA runtime, cuBLAS and NCCL, which are toolkit
+    libraries, not part of the NVIDIA driver. A host that has the toolkit
+    finds them on its own loader path. A driver-only host usually still has
+    them inside Skulk's Python environment, where NVIDIA's own packages
+    (installed with Skulk's CUDA llama.cpp engine) put them under
+    ``nvidia/<package>/lib``. Those directories are appended to
+    ``LD_LIBRARY_PATH``, after anything the operator set, so a library the
+    operator chose still wins.
+    """
+    env = dict(os.environ if environ is None else environ)
+    if sys.platform != "linux":
+        return env
+    directories: list[str] = []
+    for root in sys.path:
+        packages = Path(root) / "nvidia"
+        if not root or not packages.is_dir():
+            continue
+        directories += [
+            str(library)
+            for library in sorted(packages.glob("*/lib"))
+            if library.is_dir()
+        ]
+    if directories:
+        existing = env.get("LD_LIBRARY_PATH", "")
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(
+            [*filter(None, existing.split(os.pathsep)), *dict.fromkeys(directories)]
+        )
+    return env
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -470,6 +505,54 @@ def prepare_audio_cpp_speech(
         )
     with _INSTALL_LOCK:
         return _prepare_pinned(wheel, env=env)
+
+
+class AudioCppSpeechInstallError(RuntimeError):
+    """One on-demand speech engine install failed, at a named step."""
+
+    def __init__(self, step: str, detail: str) -> None:
+        """Keep the step for operator guidance and the detail for the log."""
+        super().__init__(f"{step}: {detail}")
+        self.step = step
+        self.detail = detail
+
+
+def install_audio_cpp_speech_on_demand(
+    resolved_backend: str | None, expected_build: str | None
+) -> Path:
+    """Install the speech server a placement named, and return its executable.
+
+    The placement names a compute lane and the exact build it expects. The
+    wheel published for this host and lane must be that build; anything else
+    means the placement was made against a different release of Skulk, and
+    installing a different server under its name would be wrong.
+
+    Raises:
+        AudioCppSpeechInstallError: The placement is incomplete, no matching
+            wheel is published for this host, or the install failed.
+    """
+    variant: AudioCppSpeechVariant | None = None
+    for candidate in AUDIO_CPP_SPEECH_VARIANTS:
+        if resolved_backend == f"audio_cpp_speech-{candidate}":
+            variant = candidate
+    if variant is None or expected_build is None:
+        raise AudioCppSpeechInstallError(
+            "the placement check",
+            "speech placement lacks its compute lane or exact engine build",
+        )
+    wheel = audio_cpp_speech_wheel_for_host(variant)
+    if wheel is None or wheel.build_identity != expected_build:
+        raise AudioCppSpeechInstallError(
+            "the placement check",
+            f"no published {variant} speech engine package for this host is the "
+            "build the placement named",
+        )
+    try:
+        return prepare_audio_cpp_speech(variant=variant)
+    except httpx.HTTPError as error:
+        raise AudioCppSpeechInstallError("the download", str(error)) from error
+    except (OSError, RuntimeError, zipfile.BadZipFile) as error:
+        raise AudioCppSpeechInstallError("the install", str(error)) from error
 
 
 def _prepare_pinned(wheel: AudioCppSpeechWheel, *, env: Mapping[str, str]) -> Path:

@@ -278,14 +278,19 @@ def test_eligibility_follows_published_wheels_hardware_and_policy(
 
 def test_speech_gate_admits_the_speech_engine_and_no_other_card() -> None:
     """A speech card keeps the lane; a text card naming it does not."""
-    declared = frozenset({"mlx_audio", "audio_cpp_speech", "audio_cpp_speech-cuda"})
+    declared = frozenset({"mlx_audio", "audio_cpp_speech"})
+    lanes = {"audio_cpp_speech-cpu", "audio_cpp_speech-vulkan", "audio_cpp_speech-cuda"}
 
-    assert (
-        platform_compatible_backends(
-            declared, card_serves_vision=False, card_serves_speech=True
-        )
-        == declared
-    )
+    # The bare engine name means every lane; placement only ever picks a lane.
+    assert platform_compatible_backends(
+        declared, card_serves_vision=False, card_serves_speech=True
+    ) == frozenset({"mlx_audio"} | lanes)
+    # A card that names lanes keeps exactly those.
+    assert platform_compatible_backends(
+        frozenset({"audio_cpp_speech-cuda"}),
+        card_serves_vision=False,
+        card_serves_speech=True,
+    ) == frozenset({"audio_cpp_speech-cuda"})
     assert platform_compatible_backends(
         declared | {"llama_server"}, card_serves_vision=False
     ) == frozenset({"mlx_audio", "llama_server"})

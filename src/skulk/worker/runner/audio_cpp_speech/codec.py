@@ -1,0 +1,191 @@
+"""Audio conversion at the boundary of the audio.cpp speech server.
+
+The server reads and writes WAV and raw PCM only. Skulk's speech API accepts
+uploads in any common container and returns MP3, FLAC, Ogg or Opus on request,
+and the bundled reference voices are MP3. This module converts between the
+two: WAV and PCM are handled in process, and every other format goes through
+an ``ffmpeg`` executable.
+"""
+
+from __future__ import annotations
+
+import io
+import os
+import shutil
+import subprocess
+import wave
+from pathlib import Path
+from typing import Final, cast
+
+import numpy as np
+
+from skulk.shared.models.model_cards import AudioResponseFormat
+
+_FFMPEG_SECONDS: Final = 120.0
+_FFMPEG_CODEC_ARGUMENTS: Final[dict[AudioResponseFormat, tuple[str, ...]]] = {
+    AudioResponseFormat.Mp3: ("-f", "mp3"),
+    AudioResponseFormat.Flac: ("-f", "flac"),
+    AudioResponseFormat.Ogg: ("-c:a", "libvorbis", "-f", "ogg"),
+    AudioResponseFormat.Opus: ("-c:a", "libopus", "-f", "opus"),
+}
+
+
+def ffmpeg_executable() -> Path:
+    """Return an ``ffmpeg`` to convert with.
+
+    The system executable on ``PATH`` is preferred; otherwise the one the
+    ``imageio-ffmpeg`` package ships.
+
+    Raises:
+        RuntimeError: Neither is available. The message names the remedy.
+    """
+    system = shutil.which("ffmpeg")
+    if system is not None:
+        return Path(system)
+    try:
+        from imageio_ffmpeg import get_ffmpeg_exe
+
+        bundled = Path(str(get_ffmpeg_exe()))
+    except (ImportError, RuntimeError) as error:
+        raise RuntimeError(
+            "This speech request needs ffmpeg to convert audio, and none was "
+            "found; install ffmpeg on this node, or send and request WAV or PCM"
+        ) from error
+    if not bundled.is_file() or not os.access(bundled, os.X_OK):
+        raise RuntimeError(
+            "Skulk's bundled ffmpeg is not executable; install ffmpeg on this node"
+        )
+    return bundled
+
+
+def _run_ffmpeg(arguments: list[str], data: bytes) -> bytes:
+    """Pipe ``data`` through ffmpeg and return what it writes to standard output."""
+    command = [
+        str(ffmpeg_executable()),
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        *arguments,
+    ]
+    try:
+        completed = subprocess.run(  # noqa: S603 - resolved ffmpeg, fixed arguments
+            command,
+            input=data,
+            capture_output=True,
+            timeout=_FFMPEG_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError("ffmpeg did not finish converting the audio in time") from error
+    if completed.returncode != 0 or not completed.stdout:
+        detail = completed.stderr.decode("utf-8", errors="replace").strip()[-300:]
+        raise ValueError(f"audio could not be converted: {detail or 'no output'}")
+    return completed.stdout
+
+
+def is_wav(data: bytes) -> bool:
+    """Whether the bytes begin with a RIFF/WAVE header."""
+    return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE"
+
+
+def to_wav(data: bytes, *, sample_rate: int | None = None) -> bytes:
+    """Return the audio as mono 16-bit WAV, converting when it is not WAV.
+
+    Args:
+        data: Encoded audio in any container ffmpeg reads.
+        sample_rate: Resample to this rate. ``None`` keeps a WAV as it is and
+            keeps the source rate of anything else.
+    """
+    if is_wav(data) and sample_rate is None:
+        return data
+    arguments = ["-i", "pipe:0", "-ac", "1", "-c:a", "pcm_s16le"]
+    if sample_rate is not None:
+        arguments += ["-ar", str(sample_rate)]
+    return _run_ffmpeg([*arguments, "-f", "wav", "pipe:1"], data)
+
+
+def wav_to_pcm16(data: bytes) -> tuple[bytes, int]:
+    """Return a WAV's samples as mono little-endian PCM16, and its sample rate.
+
+    Raises:
+        ValueError: The bytes are not a 16-bit PCM WAV.
+    """
+    try:
+        with wave.open(io.BytesIO(data), "rb") as reader:
+            channels = reader.getnchannels()
+            width = reader.getsampwidth()
+            rate = reader.getframerate()
+            frames = reader.readframes(reader.getnframes())
+    except (wave.Error, EOFError) as error:
+        raise ValueError("the speech server returned audio that is not WAV") from error
+    if width != 2 or channels < 1:
+        raise ValueError("the speech server returned WAV that is not 16-bit PCM")
+    if channels > 1:
+        samples = np.frombuffer(frames, dtype="<i2").reshape(-1, channels)
+        mixed = cast("np.ndarray", samples.astype(np.float64).mean(axis=1))
+        frames = mixed.astype("<i2").tobytes()
+    return frames, rate
+
+
+def pcm16_to_wav(pcm: bytes, sample_rate: int) -> bytes:
+    """Wrap mono little-endian PCM16 in a WAV container."""
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as writer:
+        writer.setnchannels(1)
+        writer.setsampwidth(2)
+        writer.setframerate(sample_rate)
+        writer.writeframes(pcm)
+    return buffer.getvalue()
+
+
+def silence_pcm16(seconds: float, sample_rate: int) -> bytes:
+    """Return this much silence as mono PCM16."""
+    return b"\x00\x00" * max(0, int(seconds * sample_rate))
+
+
+def append_silence(wav: bytes, seconds: float) -> bytes:
+    """Return a mono 16-bit WAV with silence added at its end."""
+    pcm, rate = wav_to_pcm16(wav)
+    return pcm16_to_wav(pcm + silence_pcm16(seconds, rate), rate)
+
+
+def encode_pcm16(
+    pcm: bytes, sample_rate: int, response_format: AudioResponseFormat
+) -> bytes:
+    """Encode mono PCM16 into the response format a caller asked for.
+
+    Raises:
+        ValueError: The format has no encoder here.
+        RuntimeError: The format needs ffmpeg and none is available.
+    """
+    if response_format == AudioResponseFormat.Pcm:
+        return pcm
+    if response_format == AudioResponseFormat.Wav:
+        return pcm16_to_wav(pcm, sample_rate)
+    codec = _FFMPEG_CODEC_ARGUMENTS.get(response_format)
+    if codec is None:
+        raise ValueError(
+            f"the audio.cpp speech engine cannot encode {response_format.value}"
+        )
+    return _run_ffmpeg(
+        [
+            "-f",
+            "s16le",
+            "-ar",
+            str(sample_rate),
+            "-ac",
+            "1",
+            "-i",
+            "pipe:0",
+            *codec,
+            "pipe:1",
+        ],
+        pcm,
+    )
+
+
+def float_to_pcm16(samples: np.ndarray) -> bytes:
+    """Convert mono float samples in ``[-1, 1]`` to little-endian PCM16."""
+    clipped = np.clip(np.asarray(samples, dtype=np.float32), -1.0, 1.0)
+    return (clipped * 32767.0).astype("<i2").tobytes()

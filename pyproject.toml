@@ -72,11 +72,13 @@ dependencies = [
   # Upstream mlx-audio: the Foxlight fork (0.4.3 + upstream #693) is retired
   # as of the Lane C stack bump; 0.5.1 carries #693 and everything since.
   "mlx-audio==0.6.9; sys_platform == 'darwin'",
-  # HARD dependency of encoded MLX speech output. mlx-audio delegates MP3,
-  # FLAC, OGG, and Opus encoding to an ffmpeg executable; the packaged binary
-  # keeps those advertised formats working on a fresh install without requiring
-  # a separate Homebrew or system package.
-  "imageio-ffmpeg>=0.6.0; sys_platform == 'darwin'",
+  # HARD dependency of encoded speech output. mlx-audio delegates MP3, FLAC,
+  # OGG, and Opus encoding to an ffmpeg executable; the packaged binary keeps
+  # those advertised formats working on a fresh install without requiring a
+  # separate Homebrew or system package. On Linux the audio.cpp speech engine
+  # needs it for the same formats, for uploads that are not WAV, and for the
+  # bundled reference voices, which are MP3: the server reads WAV only.
+  "imageio-ffmpeg>=0.6.0; sys_platform == 'darwin' or sys_platform == 'linux'",
   "transformers>=5.14.0,<6.0.0",
   # HARD dependency of the MLX vision path, not an extra (#614's rule: nothing
   # optional may be load-bearing). transformers 5.x routes every

@@ -131,6 +131,7 @@ def probe_audio_cpp_speech(binary: str) -> AudioCppProbe:
     from skulk.provisioning.audio_cpp_speech import (
         AUDIO_CPP_SPEECH_SOURCE_RELEASE,
         AUDIO_CPP_SPEECH_SOURCE_REVISION,
+        speech_server_environment,
     )
 
     return _probe_audio_cpp_server(
@@ -141,6 +142,7 @@ def probe_audio_cpp_speech(binary: str) -> AudioCppProbe:
             "audio.cpp source revision differs from the pinned "
             f"{AUDIO_CPP_SPEECH_SOURCE_RELEASE} speech build"
         ),
+        environment=speech_server_environment(),
     )
 
 
@@ -149,9 +151,10 @@ def _probe_audio_cpp_server(
     *,
     revision_matches: Callable[[str], bool],
     revision_mismatch_detail: str,
+    environment: Mapping[str, str] | None = None,
 ) -> AudioCppProbe:
     """Run one audio.cpp server's version and device probes against a pin."""
-    env = dict(os.environ)
+    env = dict(os.environ if environment is None else environment)
     if sys.platform == "win32":
         lib_dir = Path(binary).parent.parent / "lib"
         if lib_dir.is_dir():

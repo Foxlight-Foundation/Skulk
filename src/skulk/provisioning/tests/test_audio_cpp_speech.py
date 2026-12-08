@@ -209,3 +209,24 @@ def test_explicit_server_is_checked_for_its_model_specs(
             variant="vulkan",
             environ={"SKULK_AUDIO_CPP_SPEECH_VULKAN_BIN": str(tmp_path / "absent")},
         )
+
+
+def test_server_environment_adds_nvidia_package_libraries_after_the_operators(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A driver-only host finds the CUDA runtime Skulk's environment carries."""
+    for package in ("cublas", "cuda_runtime"):
+        (tmp_path / "site" / "nvidia" / package / "lib").mkdir(parents=True)
+    (tmp_path / "site" / "nvidia" / "empty").mkdir()
+    monkeypatch.setattr(audio_cpp_speech.sys, "platform", "linux")
+    monkeypatch.setattr(audio_cpp_speech.sys, "path", [str(tmp_path / "site"), ""])
+
+    env = audio_cpp_speech.speech_server_environment({"LD_LIBRARY_PATH": "/opt/mine"})
+
+    assert env["LD_LIBRARY_PATH"].split(":") == [
+        "/opt/mine",
+        str(tmp_path / "site" / "nvidia" / "cublas" / "lib"),
+        str(tmp_path / "site" / "nvidia" / "cuda_runtime" / "lib"),
+    ]
+    monkeypatch.setattr(audio_cpp_speech.sys, "platform", "darwin")
+    assert audio_cpp_speech.speech_server_environment({"A": "b"}) == {"A": "b"}

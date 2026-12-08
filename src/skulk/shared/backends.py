@@ -203,6 +203,9 @@ ON_DEMAND_ENGINE_DOWNLOAD_BYTES: Final[dict[EngineType, int]] = {
     "comfy": 7 * 1024**3,
     "vllm": 8 * 1024**3,
     "mlx_video": 128 * 1024**2,
+    # Candidate wheels measured 8 MB (CPU), 25 MB (Vulkan) and 30 MB (CUDA,
+    # one GPU generation); the figure quoted is the largest, rounded up.
+    "audio_cpp_speech": 32 * 1024**2,
 }
 """Approximate download a node makes to install an on-demand engine, quoted to
 operators before a placement that triggers it (binary gigabytes, matching the
@@ -224,6 +227,8 @@ def engine_install_notice(engine: str, size_bytes: int) -> str:
         if engine == "comfy"
         else "Apple video engine"
         if engine == "mlx_video"
+        else "speech engine"
+        if engine == "audio_cpp_speech"
         else f"{engine} engine"
     )
     size = (
@@ -861,6 +866,17 @@ def platform_compatible_backends(
             for tag in filtered
             if (engine := engine_of(tag)) is None or engine in _SPEECH_SERVING_ENGINES
         )
+        # The served speech engine is placed by compute lane, never by its
+        # bare name: the lane decides which executable runs and which memory
+        # pool the model is admitted against. A card naming the bare engine
+        # accepts every lane; a card naming lanes keeps exactly those.
+        served = frozenset(
+            tag for tag in filtered if engine_of(tag) == "audio_cpp_speech"
+        )
+        if served:
+            filtered = (filtered - served) | (
+                expand_engine_backends(served) & AUDIO_CPP_SPEECH_COMPUTE_BACKENDS
+            )
     else:
         # The speech server holds speech families only; a text, music or
         # embedding card that names its engine cannot be loaded by it.

@@ -1,0 +1,93 @@
+"""A speech model places on the audio.cpp speech engine by lane and build."""
+
+import pytest
+
+from skulk.master.placement import PlacementError, place_instance
+from skulk.master.tests.conftest import create_node_memory, create_node_network
+from skulk.master.tests.test_placement import place_instance_command
+from skulk.shared.models.model_cards import (
+    AudioCardConfig,
+    AudioCardKind,
+    ModelCard,
+    ModelTask,
+    PlacementCardConfig,
+)
+from skulk.shared.topology import Topology
+from skulk.shared.types.common import ModelId, NodeId
+from skulk.shared.types.memory import Memory
+from skulk.shared.types.profiling import NodeResources
+
+_BUILD = "audio.cpp-speech@sha256:" + "a" * 64
+_NODE = NodeId("amd-node")
+
+
+def _card(*backends: str) -> ModelCard:
+    return ModelCard(
+        model_id=ModelId("audio-cpp/speech-test"),
+        source_revision="a" * 40,
+        gguf_file="speech-q8_0.gguf",
+        storage_size=Memory.from_gb(2),
+        n_layers=1,
+        hidden_size=32,
+        supports_tensor=False,
+        tasks=[ModelTask.TextToSpeech],
+        family="qwen3_tts",
+        audio=AudioCardConfig(kind=AudioCardKind.TextToSpeech),
+        placement=PlacementCardConfig(compatible_backends=frozenset(backends)),
+    )
+
+
+def _place(card: ModelCard, resources: NodeResources) -> None:
+    topology = Topology()
+    topology.add_node(_NODE)
+    placements = place_instance(
+        place_instance_command(card),
+        topology,
+        {},
+        {_NODE: create_node_memory(Memory.from_gb(32).in_bytes)},
+        {_NODE: create_node_network()},
+        node_resources={_NODE: resources},
+        node_vram={_NODE: Memory.from_gb(16)},
+    )
+    instance = next(iter(placements.values()))
+    shard = next(iter(instance.shard_assignments.runner_to_shard.values()))
+    assert shard.resolved_backend == "audio_cpp_speech-vulkan"
+    assert shard.resolved_engine_build == _BUILD
+
+
+@pytest.mark.parametrize("on_demand", [False, True])
+def test_bare_engine_card_places_on_a_lane_with_its_build(on_demand: bool) -> None:
+    """The card names the engine; the shard names the lane and the exact build."""
+    lane = "audio_cpp_speech-vulkan"
+    tags = frozenset({"audio_cpp_speech", lane})
+    _place(
+        _card("audio_cpp_speech"),
+        NodeResources(
+            backends=tags,
+            on_demand_backends=tags if on_demand else frozenset(),
+            installable_engine_builds={lane: _BUILD} if on_demand else {},
+            engine_builds={} if on_demand else {lane: _BUILD, "audio_cpp_speech": _BUILD},
+        ),
+    )
+
+
+def test_speech_card_is_not_placed_on_the_music_engine() -> None:
+    """A node with only the audio.cpp music engine cannot take a speech card."""
+    topology = Topology()
+    topology.add_node(_NODE)
+
+    with pytest.raises(PlacementError):
+        place_instance(
+            place_instance_command(_card("audio_cpp_speech")),
+            topology,
+            {},
+            {_NODE: create_node_memory(Memory.from_gb(32).in_bytes)},
+            {_NODE: create_node_network()},
+            node_resources={
+                _NODE: NodeResources(
+                    backends=frozenset({"audio_cpp", "audio_cpp-vulkan"}),
+                    engine_builds={"audio_cpp-vulkan": "audio.cpp@sha256:" + "b" * 64},
+                )
+            },
+            node_vram={_NODE: Memory.from_gb(16)},
+        )

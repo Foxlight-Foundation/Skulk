@@ -1,0 +1,696 @@
+# pyright: reportPrivateUsage=false
+"""The audio.cpp speech runner turns speech tasks into server requests."""
+
+import base64
+import hashlib
+import json
+from collections.abc import Generator
+from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
+
+import numpy as np
+import pytest
+from anyio import WouldBlock
+
+from skulk.shared.backends import ENGINE_UNAVAILABLE_FAILURE_MARKER
+from skulk.shared.models.memory_estimate import (
+    backend_offloads_to_vram,
+    estimate_speech_workspace,
+)
+from skulk.shared.models.model_cards import AudioResponseFormat, ModelCard, ModelId
+from skulk.shared.types.audio import (
+    AudioTranscriptionTaskParams,
+    RealtimeAudioInputFrame,
+    RealtimeAudioTranscriptionTaskParams,
+    SpeechSynthesisTaskParams,
+)
+from skulk.shared.types.chunks import AudioChunk, ErrorChunk, TranscriptionChunk
+from skulk.shared.types.common import CommandId, NodeId
+from skulk.shared.types.events import ChunkGenerated, Event
+from skulk.shared.types.tasks import (
+    AudioTranscription,
+    RealtimeAudioTranscription,
+    SpeechSynthesis,
+    Task,
+    TaskId,
+)
+from skulk.shared.types.worker.instances import BoundInstance, InstanceId
+from skulk.shared.types.worker.runners import RunnerId, RunnerReady
+from skulk.worker.runner.audio_cpp_speech import runner as speech_runner
+from skulk.worker.runner.audio_cpp_speech.codec import pcm16_to_wav, wav_to_pcm16
+from skulk.worker.runner.audio_cpp_speech.runner import (
+    Runner,
+    request_option_names,
+    speech_binary_for_lane,
+    synthesis_body,
+    transcription_result,
+)
+from skulk.worker.runner.audio_cpp_speech.server import (
+    PRIMARY_MODEL_ID,
+    STREAMING_MODEL_ID,
+    speech_server_config,
+)
+
+_MODEL = ModelId("audio-cpp/speech-test")
+_INSTANCE = InstanceId("speech-instance-1")
+_PIECES = [b"\x01\x00" * 100, b"\x02\x00" * 100]
+
+
+class _Sender:
+    def __init__(self) -> None:
+        self.events: list[Event] = []
+
+    def send(self, item: Event) -> None:
+        self.events.append(item)
+
+
+class _Tasks:
+    def __init__(self, items: list[Task]) -> None:
+        self._items = items
+
+    def __enter__(self):
+        return iter(self._items)
+
+    def __exit__(self, *_args: object) -> bool:
+        return False
+
+
+class _Cancellations:
+    def __init__(self, cancelled: list[TaskId] | None = None) -> None:
+        self.cancelled = cancelled or []
+
+    def receive_nowait(self) -> TaskId:
+        if not self.cancelled:
+            raise WouldBlock
+        return self.cancelled.pop(0)
+
+
+class _Frames:
+    def __init__(self, frames: list[RealtimeAudioInputFrame]) -> None:
+        self.frames = frames
+
+    def receive_timeout(self, _timeout: float) -> RealtimeAudioInputFrame:
+        if not self.frames:
+            raise WouldBlock
+        return self.frames.pop(0)
+
+
+class _Server:
+    base_url = "http://127.0.0.1:1"
+    port = 1
+
+    def __init__(self) -> None:
+        self.running = True
+        self.starts = 0
+        self.teardowns = 0
+
+    def alive(self) -> bool:
+        return self.running
+
+    def log_tail(self) -> str:
+        return "server log tail"
+
+    def start(self) -> None:
+        self.starts += 1
+        self.running = True
+
+    def teardown(self) -> None:
+        self.teardowns += 1
+        self.running = False
+
+
+class _Live:
+    input_sample_rate = 16000
+
+    def __init__(self) -> None:
+        self.done = False
+        self.closed = False
+        self.aborted = False
+        self.fed: list[np.ndarray] = []
+
+    def feed(self, samples: np.ndarray) -> None:
+        self.fed.append(samples)
+
+    def step(self, *, max_decode_tokens: int) -> list[str]:
+        _ = max_decode_tokens
+        if not self.closed:
+            return ["hel"] if len(self.fed) == 1 else []
+        if not self.done:
+            self.done = True
+            return ["lo"]
+        return []
+
+    def close(self) -> None:
+        self.closed = True
+
+    def abort(self) -> None:
+        self.aborted = True
+
+
+class _Client:
+    def __init__(self) -> None:
+        self.bodies: list[dict[str, object]] = []
+        self.transcriptions: list[dict[str, object]] = []
+        self.live = _Live()
+        self.live_requests: list[tuple[str, int]] = []
+        self.block_seconds = 0.0
+
+    def synthesize(self, body: dict[str, object]) -> tuple[bytes, int]:
+        import time
+
+        self.bodies.append(body)
+        time.sleep(self.block_seconds)
+        return b"".join(_PIECES), 22050
+
+    def synthesize_stream(
+        self, body: dict[str, object]
+    ) -> Generator[bytes, None, None]:
+        self.bodies.append(body)
+        yield from _PIECES
+
+    def transcribe(self, **request: object) -> dict[str, object]:
+        self.transcriptions.append(request)
+        return {"text": " hello world ", "language": "en"}
+
+    def transcribe_stream(self, **request: object) -> Generator[str, None, None]:
+        self.transcriptions.append(request)
+        yield from ("hello ", "world")
+
+    def open_live(
+        self, *, model: str, sample_rate: int, language: str | None = None
+    ) -> _Live:
+        _ = language
+        self.live_requests.append((model, sample_rate))
+        return self.live
+
+
+def _runner(
+    tmp_path: Path,
+    *,
+    kind: str = "tts",
+    streaming: bool = True,
+    tasks: list[Task] | None = None,
+    cancelled: list[TaskId] | None = None,
+) -> tuple[Runner, _Sender, _Client, _Server]:
+    sender = _Sender()
+    bound = SimpleNamespace(
+        instance=SimpleNamespace(),
+        bound_runner_id=RunnerId("speech-runner-1"),
+        bound_shard=SimpleNamespace(
+            world_size=1,
+            model_card=SimpleNamespace(model_id=_MODEL),
+            device_rank=0,
+        ),
+        bound_node_id=NodeId("node-1"),
+    )
+    runner = Runner(
+        bound_instance=cast(BoundInstance, cast(object, bound)),
+        event_sender=cast("object", sender),  # pyright: ignore[reportArgumentType]
+        task_receiver=cast("object", _Tasks(tasks or [])),  # pyright: ignore[reportArgumentType]
+        cancel_receiver=cast("object", _Cancellations(cancelled)),  # pyright: ignore[reportArgumentType]
+    )
+    client, server = _Client(), _Server()
+    runner.work_dir = tmp_path / "work"
+    runner.server = cast("object", server)  # pyright: ignore[reportAttributeAccessIssue]
+    runner.client = cast("object", client)  # pyright: ignore[reportAttributeAccessIssue]
+    runner._kind = "tts" if kind == "tts" else "stt"
+    runner._streaming = streaming
+    runner._sample_rate = 24000 if kind == "tts" else 16000
+    runner._option_names = frozenset({"language", "temperature", "seed"})
+    runner.current_status = RunnerReady()
+    return runner, sender, client, server
+
+
+def _synthesis(
+    *, stream: bool = False, response_format: AudioResponseFormat = AudioResponseFormat.Wav
+) -> SpeechSynthesis:
+    return SpeechSynthesis(
+        instance_id=_INSTANCE,
+        command_id=CommandId("speech-command"),
+        task_params=SpeechSynthesisTaskParams(
+            model=_MODEL,
+            input_text="Hello there.",
+            response_format=response_format,
+            stream=stream,
+        ),
+    )
+
+
+def _transcription(
+    audio: bytes = b"RIFF0000WAVEdata", **overrides: object
+) -> AudioTranscription:
+    return AudioTranscription(
+        instance_id=_INSTANCE,
+        command_id=CommandId("transcription-command"),
+        task_params=AudioTranscriptionTaskParams(
+            model=_MODEL,
+            audio_data=base64.b64encode(audio).decode("ascii"),
+            audio_sha256=hashlib.sha256(audio).hexdigest(),
+            **overrides,  # pyright: ignore[reportArgumentType]
+        ),
+    )
+
+
+def _unchanged(data: bytes) -> bytes:
+    """Stand in for the WAV conversion when the test's bytes are already WAV."""
+    return data
+
+
+def _chunks(sender: _Sender, kind: type) -> list[object]:
+    return [
+        event.chunk
+        for event in sender.events
+        if isinstance(event, ChunkGenerated) and isinstance(event.chunk, kind)
+    ]
+
+
+def test_synthesis_body_sends_only_options_the_family_declares() -> None:
+    """A control the model does not have is left out, not sent to be refused."""
+    params = SpeechSynthesisTaskParams(
+        model=_MODEL,
+        input_text="Hello.",
+        voice="alba",
+        speed=1.25,
+        lang_code="en",
+        temperature=0.7,
+        top_k=40,
+        seed=4294967295,
+    )
+
+    body = synthesis_body(
+        params,
+        option_names=frozenset({"language", "temperature", "seed"}),
+        reference_path=None,
+        reference_text=None,
+    )
+
+    assert body == {
+        "model": PRIMARY_MODEL_ID,
+        "input": "Hello.",
+        "voice": "alba",
+        "speed": 1.25,
+        "options": {"language": "en", "temperature": 0.7, "seed": "4294967295"},
+    }
+
+
+def test_synthesis_body_names_a_reference_recording_by_path(tmp_path: Path) -> None:
+    """A reference recording replaces the named voice."""
+    reference = tmp_path / "voice.wav"
+
+    body = synthesis_body(
+        SpeechSynthesisTaskParams(model=_MODEL, input_text="Hi.", voice="alba", speed=1),
+        option_names=frozenset(),
+        reference_path=reference,
+        reference_text="The reference words.",
+    )
+
+    assert body == {
+        "model": PRIMARY_MODEL_ID,
+        "input": "Hi.",
+        "voice_ref": str(reference),
+        "reference_text": "The reference words.",
+    }
+
+
+def test_request_option_names_come_from_the_pinned_spec(tmp_path: Path) -> None:
+    """The family's own spec says which request options exist."""
+    (tmp_path / "qwen3_tts.json").write_text(
+        json.dumps(
+            {"options": {"request": [{"name": "language"}, {"name": "seed"}, {}]}}
+        )
+    )
+
+    assert request_option_names(tmp_path, "qwen3_tts") == {"language", "seed"}
+    assert request_option_names(tmp_path, "absent") == frozenset()
+
+
+def test_transcription_result_converts_word_samples_to_seconds() -> None:
+    """Word offsets arrive as samples and leave as seconds."""
+    text, language, segments = transcription_result(
+        {
+            "text": " hello world ",
+            "words": [
+                {"word": "hello", "start_sample": 0, "end_sample": 8000, "confidence": 0.9},
+                {"word": "world", "start_sample": 8000, "end_sample": 16000},
+            ],
+            "sample_rate": 16000,
+        },
+        "en",
+    )
+
+    assert (text, language) == ("hello world", "en")
+    assert segments == [
+        {"id": 0, "text": "hello", "start": 0.0, "end": 0.5, "confidence": 0.9},
+        {"id": 1, "text": "world", "start": 0.5, "end": 1.0},
+    ]
+
+
+def test_server_config_gives_each_kind_the_entries_it_needs(tmp_path: Path) -> None:
+    """One resident model; a streaming transcriber gets a second entry."""
+    common = {
+        "port": 9,
+        "backend": "vulkan",
+        "model_path": tmp_path / "model.gguf",
+        "family": "parakeet_tdt",
+        "model_specs": tmp_path,
+        "threads": 1,
+    }
+
+    tts = speech_server_config(kind="tts", streaming=True, **common)  # pyright: ignore[reportArgumentType]
+    stt = speech_server_config(kind="stt", streaming=True, **common)  # pyright: ignore[reportArgumentType]
+    plain = speech_server_config(kind="stt", streaming=False, **common)  # pyright: ignore[reportArgumentType]
+
+    assert tts["host"] == "127.0.0.1" and tts["max_loaded_models"] == 1
+    assert [(m["id"], m["task"], m["mode"]) for m in cast("list[dict[str, str]]", tts["models"])] == [
+        (PRIMARY_MODEL_ID, "tts", "streaming")
+    ]
+    stt_models = cast("list[dict[str, object]]", stt["models"])
+    assert [(m["id"], m["task"], m["mode"]) for m in stt_models] == [
+        (PRIMARY_MODEL_ID, "asr", "offline"),
+        (STREAMING_MODEL_ID, "asr", "streaming"),
+    ]
+    assert "live_ingest" in stt_models[1] and "live_ingest" not in stt_models[0]
+    assert len(cast("list[object]", plain["models"])) == 1
+    with pytest.raises(ValueError, match="unsupported"):
+        speech_server_config(kind="tts", streaming=True, **{**common, "backend": "metal"})  # pyright: ignore[reportArgumentType]
+
+
+def test_complete_synthesis_from_a_streaming_model_is_one_wav(tmp_path: Path) -> None:
+    """A streaming session also serves a caller who wants the whole clip."""
+    runner, sender, client, _server = _runner(tmp_path, tasks=[_synthesis()])
+
+    runner.main()
+
+    audio = cast("list[AudioChunk]", _chunks(sender, AudioChunk))
+    assert len(audio) == 1 and audio[0].finish_reason == "stop"
+    pcm, rate = wav_to_pcm16(base64.b64decode(audio[0].data))
+    assert (pcm, rate) == (b"".join(_PIECES), 24000)
+    assert client.bodies == [{"model": PRIMARY_MODEL_ID, "input": "Hello there."}]
+
+
+def test_complete_synthesis_from_an_offline_model_uses_the_servers_rate(
+    tmp_path: Path,
+) -> None:
+    """Without a streaming mode the server's own WAV decides the sample rate."""
+    runner, sender, _client, _server = _runner(
+        tmp_path, streaming=False, tasks=[_synthesis()]
+    )
+
+    runner.main()
+
+    audio = cast("list[AudioChunk]", _chunks(sender, AudioChunk))
+    assert audio[0].sample_rate == 22050
+    assert wav_to_pcm16(base64.b64decode(audio[0].data))[1] == 22050
+
+
+def test_streamed_pcm_is_passed_on_piece_by_piece(tmp_path: Path) -> None:
+    """Raw PCM needs no encoder, so each piece leaves as it arrives."""
+    runner, sender, _client, _server = _runner(
+        tmp_path,
+        tasks=[_synthesis(stream=True, response_format=AudioResponseFormat.Pcm)],
+    )
+
+    runner.main()
+
+    audio = cast("list[AudioChunk]", _chunks(sender, AudioChunk))
+    assert [base64.b64decode(chunk.data) for chunk in audio] == [*_PIECES, b""]
+    assert [chunk.is_partial for chunk in audio] == [True, True, False]
+    assert audio[-1].finish_reason == "stop"
+    assert [chunk.chunk_index for chunk in audio] == [0, 1, 2]
+
+
+def test_streamed_container_audio_is_encoded_in_longer_segments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A container format costs an encoder run, so short pieces are joined."""
+    encoded: list[int] = []
+
+    def encode(pcm: bytes, _rate: int, _format: AudioResponseFormat) -> bytes:
+        encoded.append(len(pcm))
+        return b"MP3" + pcm[:2]
+
+    monkeypatch.setattr(speech_runner, "encode_pcm16", encode)
+    runner, sender, _client, _server = _runner(
+        tmp_path,
+        tasks=[_synthesis(stream=True, response_format=AudioResponseFormat.Mp3)],
+    )
+
+    runner.main()
+
+    assert encoded == [sum(len(piece) for piece in _PIECES)]
+    audio = cast("list[AudioChunk]", _chunks(sender, AudioChunk))
+    assert len(audio) == 2 and audio[-1].data == ""
+
+
+def test_bundled_voice_is_converted_once_and_request_audio_is_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bundled voice stays staged; an uploaded reference lives one request."""
+    source = tmp_path / "reference.mp3"
+    source.write_bytes(b"mp3 bytes")
+    conversions: list[bytes] = []
+
+    def convert(data: bytes) -> bytes:
+        conversions.append(data)
+        return pcm16_to_wav(b"\x00\x00" * 8, 24000)
+
+    def profile(_name: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            id="skulk", sha256="a" * 64, audio_path=source, transcript="Bundled words."
+        )
+
+    monkeypatch.setattr(speech_runner, "to_wav", convert)
+    monkeypatch.setattr(speech_runner, "bundled_reference_voice_profile", profile)
+    runner, _sender, client, _server = _runner(tmp_path)
+    bundled = SpeechSynthesis(
+        instance_id=_INSTANCE,
+        command_id=CommandId("c1"),
+        task_params=SpeechSynthesisTaskParams(
+            model=_MODEL, input_text="One.", reference_voice_profile="skulk"
+        ),
+    )
+    uploaded = SpeechSynthesis(
+        instance_id=_INSTANCE,
+        command_id=CommandId("c2"),
+        task_params=SpeechSynthesisTaskParams(
+            model=_MODEL,
+            input_text="Two.",
+            reference_audio_present=True,
+            reference_audio_sha256=hashlib.sha256(b"upload").hexdigest(),
+            reference_audio_data=b"upload",
+            reference_text="Uploaded words.",
+        ),
+    )
+
+    runner._run_tts(bundled)
+    runner._run_tts(bundled)
+    runner._run_tts(uploaded)
+
+    assert conversions == [b"mp3 bytes", b"upload"]
+    first, second, third = (Path(str(body["voice_ref"])) for body in client.bodies)
+    assert first == second and first.is_file()
+    assert client.bodies[0]["reference_text"] == "Bundled words."
+    assert client.bodies[2]["reference_text"] == "Uploaded words."
+    assert not third.exists()
+
+
+def test_transcription_uploads_once_and_trims_the_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Whole-file transcription is one request on the offline entry."""
+    monkeypatch.setattr(speech_runner, "to_wav", _unchanged)
+    runner, sender, client, _server = _runner(
+        tmp_path, kind="stt", tasks=[_transcription(language="en", prompt="Skulk")]
+    )
+
+    runner.main()
+
+    transcripts = cast("list[TranscriptionChunk]", _chunks(sender, TranscriptionChunk))
+    assert [(c.text, c.language, c.finish_reason) for c in transcripts] == [
+        ("hello world", "en", "stop")
+    ]
+    assert client.transcriptions == [
+        {
+            "model": PRIMARY_MODEL_ID,
+            "wav": b"RIFF0000WAVEdata",
+            "language": "en",
+            "prompt": "Skulk",
+            "details": False,
+        }
+    ]
+
+
+def test_translation_and_a_corrupt_upload_are_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What this engine cannot do, or cannot trust, fails with its reason."""
+    monkeypatch.setattr(speech_runner, "to_wav", _unchanged)
+    corrupt = _transcription()
+    corrupt = corrupt.model_copy(
+        update={
+            "task_id": TaskId("corrupt"),
+            "task_params": corrupt.task_params.model_copy(
+                update={"audio_sha256": "0" * 64}
+            ),
+        }
+    )
+    runner, sender, client, _server = _runner(
+        tmp_path,
+        kind="stt",
+        tasks=[_transcription(translate_to_english=True), corrupt],
+    )
+
+    runner.main()
+
+    errors = cast("list[ErrorChunk]", _chunks(sender, ErrorChunk))
+    assert "does not translate" in errors[0].error_message
+    assert errors[1].error_message == "Audio payload checksum mismatch"
+    assert client.transcriptions == []
+
+
+def test_streamed_transcription_pads_the_recording_and_emits_deltas(
+    tmp_path: Path,
+) -> None:
+    """The streaming entry gets trailing silence so its last words arrive."""
+    recording = pcm16_to_wav(b"\x05\x00" * 1600, 16000)
+    runner, sender, client, _server = _runner(
+        tmp_path, kind="stt", tasks=[_transcription(recording, stream=True)]
+    )
+
+    runner.main()
+
+    transcripts = cast("list[TranscriptionChunk]", _chunks(sender, TranscriptionChunk))
+    assert [(c.text, c.is_partial) for c in transcripts] == [
+        ("hello ", True),
+        ("world", True),
+        ("", False),
+    ]
+    request = client.transcriptions[0]
+    assert request["model"] == STREAMING_MODEL_ID
+    pcm, rate = wav_to_pcm16(cast(bytes, request["wav"]))
+    assert rate == 16000
+    assert pcm == b"\x05\x00" * 1600 + b"\x00\x00" * 32000
+
+
+def test_streaming_transcription_needs_a_streaming_model(tmp_path: Path) -> None:
+    """A model with no streaming mode says so; it does not fake deltas."""
+    recording = pcm16_to_wav(b"\x05\x00" * 16, 16000)
+    realtime = RealtimeAudioTranscription(
+        instance_id=_INSTANCE,
+        command_id=CommandId("realtime-command"),
+        owner_node=NodeId("api-node"),
+        task_params=RealtimeAudioTranscriptionTaskParams(
+            model=_MODEL, input_sample_rate=16000
+        ),
+    )
+    runner, sender, _client, _server = _runner(
+        tmp_path,
+        kind="stt",
+        streaming=False,
+        tasks=[_transcription(recording, stream=True), realtime],
+    )
+
+    runner.main()
+
+    errors = cast("list[ErrorChunk]", _chunks(sender, ErrorChunk))
+    assert [error.error_message for error in errors] == [
+        "the mounted speech model has no streaming transcription mode"
+    ] * 2
+
+
+def test_realtime_session_feeds_audio_and_drops_its_connection(
+    tmp_path: Path,
+) -> None:
+    """The shared realtime loop drives the live session, then it is released."""
+    command = CommandId("realtime-command")
+    task = RealtimeAudioTranscription(
+        instance_id=_INSTANCE,
+        command_id=command,
+        owner_node=NodeId("api-node"),
+        task_params=RealtimeAudioTranscriptionTaskParams(
+            model=_MODEL, input_sample_rate=16000
+        ),
+    )
+    runner, sender, client, _server = _runner(tmp_path, kind="stt", tasks=[task])
+    runner.realtime_audio_receiver = cast(  # pyright: ignore[reportAttributeAccessIssue]
+        "object",
+        _Frames(
+            [
+                RealtimeAudioInputFrame(
+                    command_id=command,
+                    sequence=1,
+                    kind="chunk",
+                    data=np.asarray([0, 16384], dtype=np.int16).tobytes(),
+                ),
+                RealtimeAudioInputFrame(command_id=command, sequence=2, kind="completed"),
+            ]
+        ),
+    )
+
+    runner.main()
+
+    transcripts = cast("list[TranscriptionChunk]", _chunks(sender, TranscriptionChunk))
+    assert [(c.text, c.is_partial) for c in transcripts] == [
+        ("hel", True),
+        ("lo", True),
+        ("hello", False),
+    ]
+    assert client.live_requests == [(STREAMING_MODEL_ID, 16000)]
+    assert np.allclose(client.live.fed[0], [0.0, 0.5])
+    assert client.live.aborted and runner._live is None
+
+
+def test_cancelling_a_blocking_request_restarts_the_server(tmp_path: Path) -> None:
+    """A request the server is still computing is abandoned with the server."""
+    task = _synthesis()
+    runner, sender, client, server = _runner(
+        tmp_path, streaming=False, tasks=[task], cancelled=[task.task_id]
+    )
+    client.block_seconds = 0.4
+
+    runner.main()
+
+    assert (server.teardowns, server.starts) == (1, 1)
+    assert _chunks(sender, AudioChunk) == []
+    assert _chunks(sender, ErrorChunk) == []
+
+
+def test_inference_without_a_running_server_ends_the_runner(tmp_path: Path) -> None:
+    """A dead server is not papered over; the supervisor replaces the runner."""
+    runner, _sender, _client, server = _runner(tmp_path, tasks=[_synthesis()])
+    server.running = False
+
+    with pytest.raises(RuntimeError, match="is not running: server log tail"):
+        runner.main()
+
+
+def test_lane_without_a_server_carries_the_not_installed_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The worker gives the instance up instead of relaunching into the gap."""
+    for name in (
+        "SKULK_AUDIO_CPP_SPEECH_BIN",
+        "SKULK_AUDIO_CPP_SPEECH_VULKAN_BIN",
+        "SKULK_AUDIO_CPP_SPEECH_CUDA_BIN",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    with pytest.raises(RuntimeError, match=ENGINE_UNAVAILABLE_FAILURE_MARKER):
+        speech_binary_for_lane("vulkan", None)
+
+
+def test_speech_lanes_reserve_working_memory_from_the_right_pool() -> None:
+    """A GPU lane admits against VRAM and carries the measured reserve."""
+    speech = cast(ModelCard, cast(object, SimpleNamespace(audio=object(), tasks=[], capabilities=[])))
+    text = cast(ModelCard, cast(object, SimpleNamespace(audio=None, tasks=[], capabilities=[])))
+
+    assert (
+        estimate_speech_workspace(speech, resolved_backend="audio_cpp_speech-vulkan").in_bytes
+        == 2 * 1024**3
+    )
+    assert estimate_speech_workspace(speech, resolved_backend="mlx_audio-metal").in_bytes == 0
+    assert estimate_speech_workspace(text, resolved_backend="audio_cpp_speech-cuda").in_bytes == 0
+    assert backend_offloads_to_vram("audio_cpp_speech-cuda")
+    assert backend_offloads_to_vram("audio_cpp_speech-vulkan")
+    assert not backend_offloads_to_vram("audio_cpp_speech-cpu")

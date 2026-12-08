@@ -2229,7 +2229,8 @@ def place_instance(
             if (
                 command.model_card.music is not None
                 or command.model_card.separation is not None
-                or engine_of(resolved_backend) in {"stable_diffusion_cpp", "mlx_video"}
+                or engine_of(resolved_backend)
+                in {"stable_diffusion_cpp", "mlx_video", "audio_cpp_speech"}
             ):
                 assert resources is not None
                 build = resources.engine_builds.get(resolved_backend) or (

@@ -30,6 +30,7 @@ compatible engines against these tags (see
 |---|---|---|---|---|---|
 | `mlx` | Text, vision, images (mflux), embeddings (through a Transformers runner) | Apple Silicon macOS, Metal | Text and images across nodes (ring or RDMA); embeddings single | In-process in the runner | Python dependencies installed with Skulk |
 | `mlx_audio` | Speech: text to speech, transcription, realtime transcription | Apple Silicon macOS, Metal, when `mlx_audio` imports | Single | In-process | Python dependency installed with Skulk |
+| `audio_cpp_speech` | Speech on nodes without `mlx_audio`: text to speech, transcription, realtime transcription | Linux CPU, Vulkan and CUDA | Single | Managed `audiocpp_server` subprocess behind a proxy | Pinned Foxlight wheel installed on demand, or operator binary |
 | `llama_cpp` | GGUF text and vision | Any node with `llama-cpp-python`; CPU, or the GPU lane its build was compiled for | Single | In-process (`llama-cpp-python`) | Optional `llama-cpp` extra, built by the operator for a GPU |
 | `llama_server` | GGUF text, vision (pinned projector), embeddings | Linux CUDA, Vulkan, CPU; Windows CUDA, Vulkan, CPU; macOS Metal (embeddings only); other lanes with an operator binary | Single, or many through llama.cpp RPC | Managed `llama-server` subprocess behind a proxy | Pinned upstream build, Foxlight engine wheel, or operator binary |
 | `vllm` | Text, with tools and reasoning parsers | Linux NVIDIA (x86_64, aarch64), Linux AMD ROCm (x86_64); one GPU | Single | Managed `vllm serve` subprocess | Managed runtime installed on first use, or operator binary |
@@ -45,7 +46,8 @@ Only `mlx` and `llama_server` can serve one model across several nodes
 (`engine_supports_multi_node`); every other engine is single-node. Some
 platform limits live in code rather than on cards
 (`platform_compatible_backends`): vision runs only on `mlx`, `llama_cpp`, and
-`llama_server` with a pinned projector; speech only on `mlx_audio`;
+`llama_server` with a pinned projector; speech only on `mlx_audio` and
+`audio_cpp_speech`;
 embeddings only on `mlx` and `llama_server`; music on `audio_cpp` or, for a
 native profile, `ace_step`; separation only on `demucs`; native image profiles
 only on `stable_diffusion_cpp`. The [Media](./media.md) page covers what the
@@ -726,6 +728,67 @@ watchdog on macOS, a Job Object on Windows), and the runner rehashes and
 probes the executable before every start. The mount flow, memory reserves and
 the `/v1/music` jobs are on [Music and source separation](./music-and-separation.md).
 
+### audio.cpp speech (`audio_cpp_speech`)
+
+Speech on Linux AMD, NVIDIA and CPU nodes is also a supervised audio.cpp
+server (`worker/runner/audio_cpp_speech/`), but it is a second engine with
+its own package and pin, not a mode of the music engine. The music server is
+built from release 0.8.2 with two music families and carried patches; the
+speech server is built from release 0.9.7
+(`AUDIO_CPP_SPEECH_SOURCE_REVISION`) with five speech families: Qwen3-TTS,
+Fish Audio, Parakeet TDT, Canary and Voxtral Realtime. Keeping them apart
+means a speech pin can move without requalifying music, and installing one
+never replaces the other. This is the same split as `mlx` and `mlx_audio` on
+the Macs.
+
+| Package | Hosts built |
+|---|---|
+| `skulk-audio-cpp-speech-cpu` | Linux x86_64 and aarch64 |
+| `skulk-audio-cpp-speech-vulkan` | Linux x86_64 |
+| `skulk-audio-cpp-speech-cuda` | Linux x86_64 (SM 7.5, 8.0, 8.6, 8.9, 12.0), Linux aarch64 (SM 12.1, GB10) |
+
+`packaging/skulk-audio-cpp-speech/pin.json` is the one build input, and the
+`audio-cpp-speech-engine-wheel` workflow builds the wheels and promotes exact
+earlier bytes. `provisioning/audio_cpp_speech.py` lists a wheel, with its
+executable's digest, only after those bytes have run the models on the
+hardware they are built for. A node with a listed wheel for a lane it can
+drive offers that lane on demand, and the worker installs it with the model
+(`InstallEngine`), the way the video and vLLM engines install. Until a wheel
+is listed, a node serves speech this way only when an operator names a
+server with `SKULK_AUDIO_CPP_SPEECH_BIN`, or `SKULK_AUDIO_CPP_SPEECH_VULKAN_BIN`
+or `SKULK_AUDIO_CPP_SPEECH_CUDA_BIN` for one lane.
+
+A server is advertised when it reports the pinned revision, enumerates the
+lane's device, and has the five pinned model specs beside it. Its build
+identity is `audio.cpp-speech@sha256:` followed by the executable's digest;
+placement stamps that on the shard, and the runner starts only that build.
+
+The runner is a subclass of the shared speech shell, so the task loop, chunk
+shapes, cancellation and realtime frame sequencing are the same code the MLX
+speech runner uses. What is particular to this engine:
+
+- **One resident model.** The server is configured with one loaded model. A
+  synthesis model has one entry, in streaming mode when its card streams,
+  and a complete response is the same stream collected. A transcription
+  model has a whole-file entry and, when its card streams, a second
+  streaming entry for `stream=true` and realtime; the server swaps them on
+  demand. Memory admission therefore counts one copy of the weights plus a
+  2 GiB working reserve.
+- **Flush silence.** A streaming transcriber writes each word a moment after
+  hearing it. Two seconds of silence follow the last audio of a streamed or
+  realtime transcription, because without it Voxtral Realtime was measured
+  to lose its last one or two words.
+- **WAV at the boundary.** The server reads and writes WAV and PCM.
+  `codec.py` converts everything else (uploads, the bundled MP3 reference
+  voices, MP3, FLAC, Ogg and Opus responses) through ffmpeg.
+- **Live transcription on one connection.** Realtime audio is written to the
+  request body while text deltas are read from the response
+  (`client.LiveTranscription`), over a plain socket.
+- **Cancellation.** A streamed request is cancelled by dropping its
+  connection. A blocking request cannot be stopped inside the server, so
+  cancelling one restarts the server.
+- **No translation.** A translation request is refused with its reason.
+
 ### Native ACE-Step and Demucs (`ace_step`, `demucs`)
 
 These two engines run model code Skulk does not import: each is a fixed
@@ -820,6 +883,7 @@ it, and a changed package needs a new version.
 | `provisioning/stable_diffusion_cpp.py` | Native image wheels, host matching, install, probe, families |
 | `provisioning/mlx_video.py` | MLX video wheels, isolated runtime, probe |
 | `provisioning/audio_cpp.py` | audio.cpp wheels per lane, preparation, cache verification |
+| `provisioning/audio_cpp_speech.py` | audio.cpp speech pin, wheels per lane, install, cache verification, install eligibility |
 | `provisioning/ace_step_*.py`, `demucs_*.py`, `native_runtime_manager.py` | Native audio package inventories, caches and preparation lifetime |
 | `provisioning/native_install_process.py` | Supervised native install commands |
 | `worker/runner/bootstrap.py` | Picks the runner for a shard's engine |
@@ -829,6 +893,7 @@ it, and a changed package needs a new version.
 | `worker/runner/llama_server/` | llama-server runner, slots and reservations, embeddings server |
 | `worker/runner/rpc_donor/runner.py` | RPC memory donor |
 | `worker/runner/vllm/` | vLLM runner and orphan sweep |
+| `worker/runner/audio_cpp_speech/` | audio.cpp speech runner, server supervision, HTTP and live transcription client, audio conversion |
 | `worker/runner/comfy/` | ComfyUI server, graphs, launch flags, orphan sweep |
 | `worker/runner/stable_diffusion_cpp/` | Native image server, adapter flags, packed-weight preparation |
 | `worker/runner/mlx_video/` | Native video runner and process supervision |
