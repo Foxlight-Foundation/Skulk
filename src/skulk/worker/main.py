@@ -37,6 +37,7 @@ from skulk.download.download_utils import (
     installed_artifact_in_path,
     resolve_native_music_source_directory,
 )
+from skulk.engines.estimate import NormalizedEngineEstimate
 from skulk.engines.load_results import (
     PROCESS_ENGINE_LOAD_RESULTS,
     EngineLoadResults,
@@ -2461,6 +2462,7 @@ class Worker:
         context_token_limit: int | None = None,
         *,
         engine_need: Memory | None = None,
+        engine_estimate: NormalizedEngineEstimate | None = None,
     ) -> str | None:
         """Reason this node cannot hold ``shard``, or ``None`` if it fits.
 
@@ -2487,11 +2489,14 @@ class Worker:
         instance). MLX grows KV lazily (no up-front window), so the budget floor is
         the correct estimate there, capped by a smaller enforced serving window.
 
-        ``engine_need`` is what an engine package's own adapter said this exact
-        load takes, in the pool this guard checks (see
-        ``_engine_package_stated_need``). The guard checks the larger of it and
-        the admitted footprint, so an engine that needs more than its declared
-        figure is refused only when this node cannot hold what it asks for now.
+        ``engine_need`` (single-pool) and ``engine_estimate`` (normalized
+        multi-pool) carry what an engine package's own adapter said this exact
+        load takes across physical memory pools (see
+        ``_engine_package_stated_need``). The primary admission pool checks the
+        larger of the engine's figure and the admitted footprint, any distinct
+        secondary physical pool (such as host system RAM alongside discrete GPU
+        VRAM) is checked against live local availability as well, and
+        unified/shared-memory aliases are counted once rather than twice.
         """
         if shard.model_card.separation is not None:
             from skulk.shared.models.separation_runtime import resolve_demucs_policy
@@ -2554,18 +2559,6 @@ class Worker:
             memory_settings=shard.memory_settings,
             cache_layer_count=shard.end_layer - shard.start_layer,
         )
-        if engine_need is not None and engine_need > footprint:
-            # The master reserved the admitted figure, so its accounting for
-            # this instance is short by the difference until the engine's
-            # figure is carried to it. This node's live memory is checked
-            # against what the engine says it takes.
-            logger.warning(
-                f"The engine package serving {shard.model_card.model_id} states "
-                f"~{engine_need.in_gb:.1f}GB for this load, above the "
-                f"~{footprint.in_gb:.1f}GB the launch was admitted on; checking "
-                "the engine's figure against this node's memory"
-            )
-            footprint = engine_need
         # On a discrete-GPU node the engine allocates from VRAM, not system RAM,
         # so size the guard against local usable VRAM or it would falsely refuse
         # the very placement the (VRAM-aware) master just admitted. None on
@@ -2578,6 +2571,58 @@ class Worker:
             and not backend_offloads_to_vram(shard.resolved_backend)
         )
         vram = None if in_system_ram else _local_usable_vram()
+        unified_gpu = _local_unified_memory_gpu() or (
+            engine_estimate is not None and engine_estimate.unified_memory_aliased
+        )
+        primary_need: Memory | None = engine_need
+        primary_was_stated = engine_need is not None
+        secondary_host_need: Memory | None = None
+        secondary_gpu_need: Memory | None = None
+        if engine_estimate is not None:
+            if unified_gpu:
+                unified_bytes = max(
+                    engine_estimate.host_bytes, engine_estimate.gpu_bytes
+                )
+                if unified_bytes > 0:
+                    candidate = Memory.from_bytes(unified_bytes)
+                    if primary_need is None or candidate > primary_need:
+                        primary_need = candidate
+                        primary_was_stated = (
+                            primary_was_stated or engine_estimate.any_stated()
+                        )
+            elif vram is not None:
+                if engine_estimate.gpu_bytes > 0:
+                    candidate = Memory.from_bytes(engine_estimate.gpu_bytes)
+                    if primary_need is None or candidate > primary_need:
+                        primary_need = candidate
+                        primary_was_stated = primary_was_stated or (
+                            engine_estimate.stated_bytes_for_pool("gpu") is not None
+                        )
+                if engine_estimate.host_bytes > 0:
+                    secondary_host_need = Memory.from_bytes(engine_estimate.host_bytes)
+            else:
+                if engine_estimate.host_bytes > 0:
+                    candidate = Memory.from_bytes(engine_estimate.host_bytes)
+                    if primary_need is None or candidate > primary_need:
+                        primary_need = candidate
+                        primary_was_stated = primary_was_stated or (
+                            engine_estimate.stated_bytes_for_pool("host") is not None
+                        )
+                if engine_estimate.gpu_bytes > 0:
+                    secondary_gpu_need = Memory.from_bytes(engine_estimate.gpu_bytes)
+        if primary_need is not None and primary_need > footprint:
+            # The master reserved the admitted figure, so its accounting for
+            # this instance is short by the difference until the engine's
+            # figure is carried to it. This node's live memory is checked
+            # against what the engine says it takes.
+            if primary_was_stated:
+                logger.warning(
+                    f"The engine package serving {shard.model_card.model_id} states "
+                    f"~{primary_need.in_gb:.1f}GB for this load, above the "
+                    f"~{footprint.in_gb:.1f}GB the launch was admitted on; checking "
+                    "the engine's figure against this node's memory"
+                )
+            footprint = primary_need
         if vram is not None:
             usable = vram
             pool = f"{vram.in_gb:.1f}GB usable GPU VRAM"
@@ -2647,12 +2692,42 @@ class Worker:
                 f"{_LOAD_FIT_TOLERANCE:.0%} fit tolerance. Refusing before load "
                 "to avoid an OOM abort that leaks GPU memory."
             )
+        if secondary_host_need is not None:
+            local_host = MemoryUsage.from_local_gpu_wireable()
+            if footprint_exceeds_usable(
+                secondary_host_need, local_host.ram_available, _LOAD_FIT_TOLERANCE
+            ):
+                return (
+                    f"Refusing to load a shard of {shard.model_card.model_id} on "
+                    f"{self.node_id}: ~{secondary_host_need.in_gb:.1f}GB of host "
+                    "RAM needed alongside GPU VRAM, but only "
+                    f"~{local_host.ram_available.in_gb:.1f}GB of system RAM is "
+                    f"available locally, beyond the {_LOAD_FIT_TOLERANCE:.0%} fit "
+                    "tolerance. Refusing before load to avoid an OOM abort."
+                )
+        if secondary_gpu_need is not None:
+            live_vram = _local_usable_vram()
+            if live_vram is None or footprint_exceeds_usable(
+                secondary_gpu_need, live_vram, _LOAD_FIT_TOLERANCE
+            ):
+                available_vram = (
+                    f"~{live_vram.in_gb:.1f}GB usable GPU VRAM"
+                    if live_vram is not None
+                    else "no usable discrete GPU VRAM"
+                )
+                return (
+                    f"Refusing to load a shard of {shard.model_card.model_id} on "
+                    f"{self.node_id}: ~{secondary_gpu_need.in_gb:.1f}GB of GPU "
+                    f"VRAM needed alongside system RAM, but {available_vram} is "
+                    f"available locally, beyond the {_LOAD_FIT_TOLERANCE:.0%} fit "
+                    "tolerance. Refusing before load to avoid an OOM abort."
+                )
         return None
 
     async def _engine_package_stated_need(
         self, instance: Instance, shard: ShardMetadata
-    ) -> Memory | None:
-        """Ask an engine package what this exact load takes, for the fit guard.
+    ) -> NormalizedEngineEstimate | None:
+        """Ask an engine package what this exact load takes across memory pools.
 
         Called when a load is dispatched: the model's files are on the node
         and the engine is installed, so the adapter can read both. It is asked
@@ -2660,20 +2735,43 @@ class Worker:
         adapter runs off the event loop in a short session of its own that
         loads nothing.
 
-        Returns ``None``, leaving the admitted figure in force, for a built-in
-        engine, when the engine does not know or cannot be asked, and when it
-        names a memory pool other than the one its lane was admitted against:
-        the figure cannot then be compared with this guard's pool, and the
-        disagreement is logged.
+        Returns ``None`` for a built-in engine or when the installed package or
+        model directory cannot be resolved yet. Otherwise returns a
+        ``NormalizedEngineEstimate`` preserving both host RAM and GPU VRAM pool
+        requirements while deduplicating unified/shared-memory aliases so
+        unified memory is counted once.
         """
         backend = shard.resolved_backend
         if backend is None or package_engine_of(backend) is None:
             return None
-        from skulk.engines.estimate import EngineNeed, ask_engine_need
+        import skulk.engines.estimate as estimate_module
+        from skulk.engines.protocol import EstimateResponse
+        from skulk.provisioning.engine_packages import EngineLane
         from skulk.worker.runner.bootstrap import installed_engine_package
         from skulk.worker.runner.engine_package.request import package_load_request
 
-        def ask() -> EngineNeed | None:
+        unified_memory = _local_unified_memory_gpu()
+        weight_bytes = max(
+            0,
+            int(
+                shard.model_card.storage_size.in_bytes
+                * self._shard_memory_fraction(shard)
+            ),
+        )
+
+        def _backend_lane(tag: str) -> EngineLane:
+            _, _, suffix = tag.rpartition("-")
+            if suffix == "metal":
+                return "metal"
+            if suffix == "cuda":
+                return "cuda"
+            if suffix == "rocm":
+                return "rocm"
+            if suffix == "vulkan":
+                return "vulkan"
+            return "cpu"
+
+        def ask() -> NormalizedEngineEstimate | None:
             try:
                 installed = installed_engine_package(
                     backend, shard.resolved_engine_build
@@ -2690,26 +2788,54 @@ class Worker:
                     f"{type(error).__name__}: {error}"
                 )
                 return None
-            return ask_engine_need(
+            if (
+                estimate_module.ask_engine_need
+                is not estimate_module._DEFAULT_ASK_ENGINE_NEED  # pyright: ignore[reportPrivateUsage]
+            ):
+                legacy = estimate_module.ask_engine_need(
+                    installed,
+                    instance_id=str(instance.instance_id),
+                    model=model,
+                    settings=settings,
+                )
+                claims_lane = getattr(installed.claims, "lane", None)
+                lane: EngineLane = (
+                    claims_lane
+                    if claims_lane in ("metal", "cuda", "rocm", "vulkan", "cpu")
+                    else _backend_lane(backend)
+                )
+                claims_overhead = getattr(
+                    installed.claims, "conservative_overhead_bytes", None
+                )
+                overhead = claims_overhead if isinstance(claims_overhead, int) else 0
+                legacy_response = (
+                    None
+                    if legacy is None
+                    else EstimateResponse(
+                        sequence=1,
+                        build_digest=installed.digest,
+                        pool=legacy.pool,
+                        load_bytes=legacy.bytes,
+                        steady_bytes=legacy.bytes,
+                    )
+                )
+                return estimate_module.normalize_engine_estimate(
+                    legacy_response,
+                    lane=lane,
+                    weight_bytes=weight_bytes,
+                    conservative_overhead_bytes=overhead,
+                    unified_memory=unified_memory,
+                )
+            return estimate_module.ask_engine_estimate(
                 installed,
                 instance_id=str(instance.instance_id),
                 model=model,
                 settings=settings,
+                weight_bytes=weight_bytes,
+                unified_memory=unified_memory,
             )
 
-        need = await to_thread.run_sync(ask)
-        if need is None:
-            return None
-        admitted_pool = "gpu" if backend_offloads_to_vram(backend) else "host"
-        if need.pool != admitted_pool:
-            logger.warning(
-                f"The engine package serving {shard.model_card.model_id} reports "
-                f"its memory need in the {need.pool} pool, but its {backend} lane "
-                f"was admitted against the {admitted_pool} pool; using the "
-                "admitted figure"
-            )
-            return None
-        return Memory.from_bytes(need.bytes)
+        return await to_thread.run_sync(ask)
 
     async def _give_up_on_instance(
         self,
@@ -6289,9 +6415,10 @@ class Worker:
                 # has loaded, so this is the last accurate point - current free
                 # memory now reflects those other loads - to refuse before the
                 # runner allocates and risks an OOM-abort that leaks GPU memory.
-                engine_need: Memory | None = None
+                engine_estimate: NormalizedEngineEstimate | None = None
+                stated_primary_need: Memory | None = None
                 if package_engine_of(shard.resolved_backend or "") is not None:
-                    engine_need = await self._engine_package_stated_need(
+                    engine_estimate = await self._engine_package_stated_need(
                         instance, shard
                     )
                     if (
@@ -6308,8 +6435,21 @@ class Worker:
                             )
                         )
                         return
+                    if engine_estimate is not None:
+                        admitted_pool: Literal["gpu", "host"] = (
+                            "gpu"
+                            if backend_offloads_to_vram(shard.resolved_backend or "")
+                            else "host"
+                        )
+                        stated_bytes = engine_estimate.stated_bytes_for_pool(
+                            admitted_pool
+                        )
+                        if stated_bytes is not None:
+                            stated_primary_need = Memory.from_bytes(stated_bytes)
                 fit_error = self._local_shard_fit_error(
-                    shard, instance.context_token_limit, engine_need=engine_need
+                    shard,
+                    instance.context_token_limit,
+                    engine_estimate=engine_estimate,
                 )
                 if fit_error is not None:
                     logger.error(fit_error)
@@ -6326,9 +6466,9 @@ class Worker:
                         )
                     return
                 if (
-                    engine_need is not None
+                    stated_primary_need is not None
                     and self.state.engine_package_needs.get(runner_id)
-                    != engine_need.in_bytes
+                    != stated_primary_need.in_bytes
                 ):
                     # The load is going ahead. The master reserved this
                     # placement on its own estimate; tell it what the engine
@@ -6337,7 +6477,8 @@ class Worker:
                     # per figure, so a reload does not grow the event log.
                     await self.event_sender.send(
                         EnginePackageNeedStated(
-                            runner_id=runner_id, need_bytes=engine_need.in_bytes
+                            runner_id=runner_id,
+                            need_bytes=stated_primary_need.in_bytes,
                         )
                     )
             logger.info(

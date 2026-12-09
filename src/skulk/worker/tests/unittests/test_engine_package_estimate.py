@@ -17,8 +17,13 @@ import skulk.worker.main as worker_main
 import skulk.worker.runner.bootstrap as bootstrap_module
 import skulk.worker.runner.engine_package.request as request_module
 from skulk import facts as facts_module
-from skulk.engines.estimate import EngineNeed
-from skulk.engines.protocol import LoadSettings, ModelIdentity
+from skulk.engines.estimate import EngineNeed, normalize_engine_estimate
+from skulk.engines.protocol import (
+    EstimateResponse,
+    LoadSettings,
+    ModelIdentity,
+    ResourcePoolEstimate,
+)
 from skulk.facts.testing import make_facts
 from skulk.provisioning.engine_install import InstalledEngine
 from skulk.routing.router import get_node_id_keypair
@@ -88,7 +93,7 @@ class _Runner:
 
 
 def _shard(backend: str) -> PipelineShardMetadata:
-    packaged = backend == _PACKAGE_TAG
+    packaged = backend.startswith("tensorfold-")
     return PipelineShardMetadata(
         model_card=memory_card(),
         device_rank=0,
@@ -386,3 +391,198 @@ async def test_a_built_in_engines_load_sends_no_figure(
 
     assert runner.started == [task]
     assert _stated(events.collect()) == []
+
+
+async def test_discrete_gpu_protocol_2_estimate_refuses_when_host_ram_is_insufficient(
+    tmp_path: Path, asked: _Asked, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RA1, RA2: discrete CUDA multi-pool estimate checks BOTH GPU VRAM and host RAM."""
+    cuda_tag = "tensorfold-cuda"
+    vram_need = Memory.from_gb(4).in_bytes
+    host_need = Memory.from_gb(64).in_bytes
+    response = EstimateResponse(
+        sequence=1,
+        build_digest="a" * 64,
+        pools=(
+            ResourcePoolEstimate(
+                pool="gpu",
+                device_index=0,
+                load_bytes=vram_need,
+                steady_bytes=vram_need,
+                shared_with_host=False,
+            ),
+            ResourcePoolEstimate(
+                pool="host",
+                load_bytes=host_need,
+                steady_bytes=Memory.from_gb(32).in_bytes,
+                shared_with_host=False,
+            ),
+        ),
+    )
+
+    def tight_host_ram(_cls: type[MemoryUsage]) -> MemoryUsage:
+        return MemoryUsage.from_bytes(
+            ram_total=Memory.from_gb(64).in_bytes,
+            ram_available=Memory.from_gb(32).in_bytes,
+            swap_total=0,
+            swap_available=0,
+        )
+
+    def query_multi_pool(*_arguments: object, **_keywords: object) -> EstimateResponse:
+        return response
+
+    def cuda_held(*_arguments: object, **_keywords: object) -> InstalledEngine:
+        return cast(
+            InstalledEngine,
+            cast(
+                object,
+                SimpleNamespace(
+                    digest="a" * 64,
+                    claims=SimpleNamespace(
+                        drafting=True,
+                        lane="cuda",
+                        conservative_overhead_bytes=_OVERHEAD,
+                    ),
+                ),
+            ),
+        )
+
+    del asked
+    monkeypatch.setattr(
+        estimate_module, "ask_engine_need", estimate_module._DEFAULT_ASK_ENGINE_NEED
+    )
+    monkeypatch.setattr(estimate_module, "_query_adapter_estimate", query_multi_pool)
+    monkeypatch.setattr(bootstrap_module, "installed_engine_package", cuda_held)
+    monkeypatch.setattr(worker_main, "_local_usable_vram", lambda: Memory.from_gb(16))
+    monkeypatch.setattr(worker_main, "_local_unified_memory_gpu", lambda: False)
+    monkeypatch.setattr(
+        MemoryUsage, "from_local_gpu_wireable", classmethod(tight_host_ram)
+    )
+    monkeypatch.setattr(
+        facts_module,
+        "_facts",
+        make_facts(platform="linux").model_copy(
+            update={"engine_package_overhead_bytes": {cuda_tag: _OVERHEAD}}
+        ),
+    )
+
+    # 4 GiB VRAM fits 16 GiB usable VRAM, but 64 GiB host RAM exceeds 32 GiB free RAM.
+    worker, runner, events = _worker(tmp_path, backend=cuda_tag)
+    normalized = normalize_engine_estimate(
+        response,
+        lane="cuda",
+        conservative_overhead_bytes=_OVERHEAD,
+        unified_memory=False,
+    )
+    refusal = worker._local_shard_fit_error(_shard(cuda_tag), engine_estimate=normalized)
+    assert refusal is not None
+    assert "64.0GB of host RAM needed" in refusal
+    assert "32.0GB of system RAM" in refusal
+
+    await worker._start_runner_task(LoadModel(instance_id=_INSTANCE))
+    collected = events.collect()
+    assert runner.started == []
+    assert TaskStatus.Failed in [
+        ev.task_status for ev in collected if isinstance(ev, TaskStatusUpdated)
+    ]
+    assert _stated(collected) == []
+
+    # Raising host available RAM to 80 GiB satisfies both pools and dispatches the load.
+    def ample_host_ram(_cls: type[MemoryUsage]) -> MemoryUsage:
+        return MemoryUsage.from_bytes(
+            ram_total=Memory.from_gb(128).in_bytes,
+            ram_available=Memory.from_gb(80).in_bytes,
+            swap_total=0,
+            swap_available=0,
+        )
+
+    monkeypatch.setattr(
+        MemoryUsage, "from_local_gpu_wireable", classmethod(ample_host_ram)
+    )
+    worker_ok, runner_ok, events_ok = _worker(tmp_path, backend=cuda_tag)
+    task_ok = LoadModel(instance_id=_INSTANCE)
+    await worker_ok._start_runner_task(task_ok)
+    assert runner_ok.started == [task_ok]
+    assert _stated(events_ok.collect()) == [(_RUNNER, vram_need)]
+
+
+@pytest.mark.parametrize("adapter_flags_shared", [True, False])
+async def test_unified_memory_protocol_2_pools_are_counted_once(
+    tmp_path: Path,
+    asked: _Asked,
+    monkeypatch: pytest.MonkeyPatch,
+    adapter_flags_shared: bool,
+) -> None:
+    """RA1, RA2: unified/shared-memory pools count 40 GiB once (fitting 64 GiB), never 80 GiB."""
+    pool_need = Memory.from_gb(40).in_bytes
+    response = EstimateResponse(
+        sequence=1,
+        build_digest="a" * 64,
+        pools=(
+            ResourcePoolEstimate(
+                pool="host",
+                load_bytes=pool_need,
+                steady_bytes=pool_need,
+                shared_with_host=False,
+            ),
+            ResourcePoolEstimate(
+                pool="gpu",
+                device_index=0,
+                load_bytes=pool_need,
+                steady_bytes=pool_need,
+                shared_with_host=adapter_flags_shared,
+            ),
+        ),
+    )
+
+    def unified_ram(_cls: type[MemoryUsage]) -> MemoryUsage:
+        return MemoryUsage.from_bytes(
+            ram_total=Memory.from_gb(96).in_bytes,
+            ram_available=Memory.from_gb(64).in_bytes,
+            swap_total=0,
+            swap_available=0,
+        )
+
+    def rocm_held(*_arguments: object, **_keywords: object) -> InstalledEngine:
+        return cast(
+            InstalledEngine,
+            cast(
+                object,
+                SimpleNamespace(
+                    digest="a" * 64,
+                    claims=SimpleNamespace(
+                        drafting=True,
+                        lane="rocm",
+                        conservative_overhead_bytes=_OVERHEAD,
+                    ),
+                ),
+            ),
+        )
+
+    def query_unified(*_arguments: object, **_keywords: object) -> EstimateResponse:
+        return response
+
+    del asked
+    monkeypatch.setattr(
+        estimate_module, "ask_engine_need", estimate_module._DEFAULT_ASK_ENGINE_NEED
+    )
+    monkeypatch.setattr(
+        estimate_module,
+        "_query_adapter_estimate",
+        query_unified,
+    )
+    monkeypatch.setattr(bootstrap_module, "installed_engine_package", rocm_held)
+    monkeypatch.setattr(worker_main, "_local_usable_vram", lambda: Memory.from_gb(64))
+    monkeypatch.setattr(
+        worker_main,
+        "_local_unified_memory_gpu",
+        lambda: not adapter_flags_shared,
+    )
+    monkeypatch.setattr(MemoryUsage, "from_local_gpu_wireable", classmethod(unified_ram))
+
+    worker, runner, events = _worker(tmp_path, backend=_PACKAGE_TAG)
+    task = LoadModel(instance_id=_INSTANCE)
+    await worker._start_runner_task(task)
+
+    assert runner.started == [task]
+    assert _stated(events.collect()) == [(_RUNNER, pool_need)]

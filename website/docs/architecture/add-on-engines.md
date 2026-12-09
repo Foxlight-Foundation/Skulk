@@ -63,6 +63,11 @@ A package is described by a **manifest** (`EnginePackageClaims` in
 - `conservative_overhead_bytes`: the memory the build takes beyond a model's
   weights, used for admission until the engine answers for itself;
 - `drafting`: whether loads on this build are stated with drafting on;
+- in **Manifest Schema 2** (`schema_version: 2`), a required `descriptor` pin
+  (`filename` ending in `.json`, exact `size` up to 256 KiB, and `sha256`) that
+  binds a signed, bounded `descriptor.json` capability and options document into
+  the manifest's canonical claims and revocation check (`descriptor` is
+  forbidden in `schema_version: 1`);
 - provenance (upstream repository, version and commit, and whether upstream or
   the publisher built the archive), recorded and never used to decide fit;
 - a validity window. A manifest past its expiry can no longer be installed; an
@@ -260,10 +265,14 @@ a reservation, and it is dropped when the instance is deleted.
 
 The engine reports **need only, never what is free**: availability is the
 master's and the worker's to decide, or two engines on one node would overbook
-it. An engine that does not know, refuses to say, misses the deadline, or names
-a memory pool other than the one its lane was admitted against (`gpu` for a
-CUDA, ROCm or Vulkan lane, `host` otherwise) changes nothing, and the launch
-proceeds on the admitted figure. See
+it. Under Control Protocol 1 the response names one pool (`gpu` or `host`).
+Under Control Protocol 2 the response may report multiple `pools` (host RAM and
+one or more GPU pools) and flag unified shared-memory aliases
+(`shared_with_host: true`). Normalization (`normalize_engine_estimate` in
+`engines/estimate.py`) accounts for both host RAM and discrete GPU VRAM, counts
+unified/shared-memory aliases (`shared_with_host: true` or Apple `metal`) once
+into the unified host pool instead of twice, and applies explicit conservative
+overhead whenever a pool figure is `null` (unknown never means zero). See
 [placement and memory](./placement-and-memory.md#5-reservations-memory-telemetry-cannot-show-yet).
 
 ### Install on first use
@@ -360,35 +369,225 @@ directory is a per-instance state directory under
 `SKULK_ENGINES_DIR/package-state/<build identity>/instances/`; the generation
 is never written. Standard error goes to a private log capped at 8 MiB.
 
-**Control protocol, version 1** (`engines/protocol.py`, `engines/adapter.py`).
-Host and adapter speak framed messages over the adapter's standard input and
-output: a four-byte big-endian length, then a UTF-8 JSON object of at most
-64 KiB. Every message carries its `type`, a `sequence` the response echoes,
-and the `build_digest` it belongs to. The requests are:
+**Control protocol, versions 1 and 2** (`engines/protocol.py`,
+`engines/adapter.py`). Host and adapter speak framed messages over the
+adapter's standard input and output: a four-byte big-endian length, then a
+UTF-8 JSON object of at most 64 KiB. Every message carries its `type`, a
+`sequence` the response echoes, and the `build_digest` it belongs to. Version
+negotiation picks the highest version both sides support (`PROTOCOL_VERSIONS_SUPPORTED = (1, 2)`). When version 1 is negotiated, the host emits and accepts strict Protocol 1 frames with no Protocol 2 fields. The requests are:
 
-| Request | Purpose |
-|---|---|
-| `hello` | Offer the protocol versions both this Skulk and the manifest speak; the adapter picks one |
-| `describe` | Engine version and the model families it claims (a claim, not a load promise) |
-| `probe` | Whether the package runs here; never readiness |
-| `estimate` | Memory one exact load needs, in the `gpu` or `host` pool; unknown is null, never zero |
-| `load` | Load a model with stated settings; answer the loopback port and the settings applied |
-| `health` | Whether a loaded instance still serves |
-| `cancel` | Cancel one in-flight request; answered only after the engine acknowledges |
-| `unload` | Release an instance's memory |
-| `stop` | Stop the engine and exit |
+| Request | Protocol | Purpose |
+|---|---|---|
+| `hello` | 1, 2 | Offer the protocol versions both this Skulk and the manifest speak; the adapter picks one |
+| `describe` | 1, 2 | Engine version and the model families it claims (a claim, not a load promise) |
+| `probe` | 1, 2 | Whether the package runs here; never readiness |
+| `inspect` | 2 | Metadata-only three-valued compatibility check (`compatible`, `unknown`, `incompatible`); timeout degrades to `unknown` |
+| `prepare` | 2 | Bounded load-time derived artifact preparation inside a host-owned cache directory outside the immutable model directory |
+| `estimate` | 1, 2 | Memory one exact load needs: single `pool` in v1, or multi-pool `pools` with `shared_with_host` in v2; unknown is null, never zero |
+| `load` | 1, 2 | Load a model with stated settings (plus resolved `options` and `options_digest` in v2); answer the loopback port and applied settings |
+| `health` | 1, 2 | Whether a loaded instance still serves |
+| `cancel` | 1, 2 | Cancel one in-flight request; answered only after the engine acknowledges |
+| `unload` | 1, 2 | Release an instance's memory |
+| `stop` | 1, 2 | Stop the engine and exit |
 
 Any request may instead be answered with a typed `error` (`load_refused`,
 `unsupported_model`, `engine_failed`, `busy`, `unknown_instance`,
-`invalid_request`, `internal`) and the engine's own bounded reason; that leaves
+`invalid_request`, `internal`, plus `settings_invalid`, `prepare_failed` and
+`feature_unsupported` in Protocol 2) and the engine's own bounded reason; that leaves
 the session usable. Unknown fields and unknown message types are refused. Any
 failure of the channel itself (a missed deadline, early exit, an oversized,
 malformed or mismatched frame, an answer for another sequence or build) ends
 the session and terminates the adapter's whole process group. Calls are
 serialized and never replayed after an uncertain outcome. Deadlines: 30
-seconds to start and for quick calls, 900 seconds for a load; the runner uses
-10 seconds for health and cancel and 20 for unload. The exact limits are in the
+seconds to start and for quick calls, 10 seconds default (60 s max) for
+`inspect`, 300 seconds default (1,800 s max) for `prepare`, and 900 seconds for
+a load; the runner uses 10 seconds for health and cancel and 20 for unload. The
+exact limits are in the
 [reference](../architecture-reference.md#engine-packages-add-on-engines).
+
+## Author reference: Schema 2 and Protocol 2
+
+Package authors targeting Skulk `>=2.5.0,<3` publish **Manifest Schema 2**
+(`schema_version: 2`) paired with **Control Protocol 2**
+(`control_protocol: {"minimum": 2, "maximum": 2}`, or `{"minimum": 1, "maximum": 2}`
+for dual-protocol adapters). Frozen JSON Schemas live in
+`src/skulk/engines/schemas/manifest-v2.schema.json` and
+`src/skulk/engines/schemas/descriptor-v2.schema.json`.
+
+### Coexistence with v1 packages and `index-v1.json`
+
+- **Manifest Schema 1 stays valid.** Existing signed `schema_version: 1`
+  packages keep their exact SHA-256 build identities, install unchanged with
+  `installed.descriptor = None`, and receive strict Protocol 1 frames without
+  `options`, `options_digest`, or `pools`.
+- **`index-v1.json` keeps one wire shape.** The store index schema is unchanged
+  so v1 hosts continue parsing `index-v1.json` without error. An index may list
+  a Schema 1 / Protocol 1 build (`skulk_versions: ">=2.0.3,<3"`,
+  `control_protocol: {"minimum": 1, "maximum": 1}`) beside a Schema 2 /
+  Protocol 2 build (`skulk_versions: ">=2.5.0,<3"`,
+  `control_protocol: {"minimum": 2, "maximum": 2}`); each host selects the
+  highest generation whose `skulk_versions` and `control_protocol` fit it.
+
+### Manifest Schema 2 and signed `descriptor.json`
+
+A `schema_version: 2` manifest adds one required claim, `descriptor`
+(`EngineDescriptorPin`):
+
+```json
+{
+  "filename": "descriptor.json",
+  "size": 1482,
+  "sha256": "<64-hex sha256>"
+}
+```
+
+- `filename` must end in `.json`; `size` must be between `1` and `262144` bytes
+  (256 KiB, `MAX_ENGINE_DESCRIPTOR_BYTES`).
+- Because `descriptor` is part of the signed canonical claims, the package's
+  Ed25519 signature and its build identity cover every byte of `descriptor.json`,
+  and `descriptor.sha256` is checked against `trust.revoked_artifacts`.
+- At installation (`install_engine_package` and `install_engine_package_on_demand`),
+  the host verifies the file's exact signed size and SHA-256, parses and
+  validates it with `parse_engine_descriptor` **before** committing the
+  generation (`descriptor_invalid` on violation), retains it as `descriptor.json`
+  beside `manifest.json` (and passes its path in `SKULK_ENGINE_DESCRIPTOR`),
+  re-verifies its size and SHA-256 on every `verify_installed_engine` check, and
+  exposes `installed.descriptor`.
+
+### Operations and feature negotiation
+
+`descriptor.json` (`EnginePackageDescriptor`, `schema_version: 2`) declares the
+operations the build serves in `operations` (1 to 16 entries):
+
+- Each `OperationDescriptor` declares `interface_version` (default `2`),
+  `features` (for `chat`: drawn from `CHAT_OPERATION_FEATURES` — `text`,
+  `usage`, `reasoning`, `tools`, `images`, `logprobs`, `multi_stream` — plus
+  optional namespaced extension features), `required_features` (default empty),
+  optional `max_parallel_streams` (`1..256`), and optional namespaced
+  `extensions`.
+- The current host runner advertises `IMPLEMENTED_CHAT_OPERATION_FEATURES`
+  (`text`, `usage`, `reasoning`) with `max_parallel_streams = 1` in
+  `DEFAULT_HOST_OPERATIONS["chat"]`. Declaring `tools`, `images`, `logprobs`, or
+  `multi_stream` in optional `features` remains valid (they are recorded in
+  `ignored_features`), whereas listing an unimplemented feature in
+  `required_features` refuses `chat` cleanly with `feature_unsupported`.
+- Extension keys on an operation or on the top-level descriptor must be
+  namespaced (`^[a-z0-9_]+\.[a-z0-9_.-]+$`) and bounded to 16 KiB canonical
+  JSON. Unknown optional features and unknown namespaced extensions are ignored
+  harmlessly.
+- An unknown entry in `required_features` marks **only that operation**
+  unsupported with refusal code `feature_unsupported`. Other operations on the
+  same package remain usable; the package as a whole becomes unusable on a host
+  only when the requested operation is unsupported or zero supported operations
+  remain.
+
+### Broad compatibility rules (`Compatible`, `Unknown`, `Incompatible`)
+
+Descriptors describe **reusable implementation capabilities**, never model-repo
+allowlists or per-repository qualification gates:
+
+- **Declared properties (`EnginePackageDescriptor`):**
+  - `artifact_formats`: required non-empty tuple of container formats (such as
+    `safetensors`, `gguf`).
+  - `architectures`: model architecture identifiers (such as `llama`, `qwen2`,
+    `qwen3`, `gemma3`), plus `allow_unlisted_architectures: bool`. Repository
+    paths (`org/model`) and single-card pins (`unknown:<id>`) are rejected by
+    the schema, and extra allowlist fields (`allowed_models`, `repositories`,
+    `model_ids`) are forbidden.
+  - `encodings` and `excluded_encodings`: disjoint weight/quantization encoding
+    sets (empty `encodings` admits any encoding not in `excluded_encodings`).
+  - `structural_requirements`, `excluded_structural_features`,
+    `required_components`, and `runtime_requirements` (`min_driver_version`,
+    `instruction_sets`, `min_device_memory_bytes`, `requires_unified_memory`).
+- **Three-valued static classification (`classify_model_compatibility`):**
+  - `compatible`: the requested operation is supported, `artifact_format`
+    matches, `encoding` is permitted, `architecture` is listed, and all required
+    components and structural tags are satisfied. Derivatives, fine-tunes,
+    merges, and re-quantizations sharing a declared `architecture` match
+    automatically without per-repository listing.
+  - `incompatible`: the operation, artifact format, encoding, required
+    component, or excluded structural feature mismatches, or `architecture` is a
+    known unlisted family on a family-specific build
+    (`allow_unlisted_architectures: false`).
+  - `unknown`: the container format is compatible (or unstated) and metadata is
+    incomplete (`architecture` uncurated, or components/structural tags
+    unverified), **or** `architecture` is unlisted on a general format loader
+    (`allow_unlisted_architectures: true`), so the host can consult `inspect` or
+    attempt a load instead of falsely blocking new families.
+
+### Declarative options schema subset and placement stamping
+
+A Schema 2 package may expose engine-specific configuration through
+`options_schema` and `option_defaults`:
+
+- **Bounds and subset:** `options_schema` must serialize to at most **16 KiB**
+  (`16384` canonical bytes) with container nesting depth at most **4**, rooted
+  at `{"type": "object", "additionalProperties": false, ...}`. Only the
+  declarative JSON Schema subset is admitted: `type` (`object`, `boolean`,
+  `integer`, `number`, `string`, `array`), `properties` (at most 64 per object),
+  `required`, `additionalProperties: false` (mandatory on every `object`),
+  `items` (primitive item types only, with optional `minItems` / `maxItems` up
+  to 256), `enum` (up to 64 distinct values), `minimum`, `maximum`, `minLength`,
+  `maxLength`, `default`, `description`, and `title`.
+- **Forbidden constructs:** `$ref`, `$dynamicRef`, `$id`, `$defs`, `pattern`
+  regexes, schema combinators (`anyOf`, `oneOf`, `allOf`, `not`), `http://` or
+  `https://` URLs anywhere in schema strings/enums/defaults, and UI or
+  executable hooks are rejected at parse time.
+- **Resolution and stamping (`resolve_engine_options`):** merges
+  `schema property defaults -> descriptor.option_defaults -> per-model options -> per-launch overrides`
+  (deep-merging nested `object` maps), validates strictly (booleans and integers
+  never coerce), enforces the 16 KiB and depth-4 bounds on the merged value, and
+  computes a deterministic SHA-256 `options_digest` over `canonical_json`.
+  Invalid or unknown options raise `EngineOptionsError` (`code="settings_invalid"`).
+- **End-to-end drift guard:** placement stamps `engine_options` and
+  `engine_options_digest` onto `ShardMetadata` (`stamp_shard_engine_options`).
+  Both `estimate` and `load` derive `LoadSettings` from that stamp
+  (`package_load_request` + `bind_descriptor_load_settings`), rejecting any
+  digest mismatch before starting the engine and failing with `settings_changed`
+  if `LoadResponse.applied` differs in host settings, `options`, or
+  `options_digest`.
+
+### Optional `inspect` and `prepare` lifecycle
+
+- **`inspect` (`descriptor.inspect`):** metadata-only local checkpoint check
+  over Control Protocol 2 (`InspectRequest` -> `InspectResponse` with
+  `result: "compatible" | "unknown" | "incompatible"`, optional `reason_code`,
+  and bounded `detail`). `AdapterSession.inspect` caps the call at
+  `timeout_seconds` (1..60 s, default 10 s); if the adapter times out, the
+  session terminates the hung process group and returns `result: "unknown"`
+  (`reason_code: "inspect_timeout"`), never fabricating `"incompatible"`.
+- **`prepare` (`descriptor.prepare`):** bounded load-time cache preparation
+  (`PrepareRequest` with deterministic `prepare_key` from `prepare_cache_key`,
+  host-owned `cache_directory`, `max_bytes`, `options`, and `options_digest` ->
+  `PrepareResponse` with `prepared_directory`, `bytes_used`, and `reused`).
+  `AdapterSession.prepare` snapshots `model.directory` before and after the
+  exchange (refusing and cleaning up with `prepare_failed` if the immutable
+  model directory was touched), rejects any path or symlink escaping
+  `cache_directory`, enforces `max_bytes` against actual disk usage, and
+  supports cooperative cancellation (`stop` event) and bounded timeouts
+  (1..1,800 s) with full process-group termination.
+
+### Multi-pool `estimate` and shared-memory aliasing
+
+Protocol 2 `EstimateResponse` may return `pools`: a tuple of
+`ResourcePoolEstimate` entries (`pool: "host" | "gpu"`, optional
+`device_index`, `load_bytes`, `steady_bytes`, and `shared_with_host: bool`).
+`normalize_engine_estimate` normalizes both Protocol 1 single-`pool` and
+Protocol 2 multi-pool responses into `NormalizedEngineEstimate`:
+
+- Discrete GPU builds account `host_bytes` (system RAM) and `gpu_bytes`
+  (dedicated VRAM, plus `gpu_bytes_by_device`) separately (`total_bytes = host_bytes + gpu_bytes`).
+  Before dispatching a load, the worker's fit guard checks **every** reported
+  physical pool — both `gpu_bytes` against live usable GPU VRAM and `host_bytes`
+  against live available system RAM — refusing cleanly before load if either
+  physical pool is insufficient.
+- Unified/shared-memory GPU entries (`shared_with_host: true`, unified-memory
+  hosts, or Apple `metal` lanes) alias system RAM and are folded into
+  `host_bytes` via `max` **once** (`gpu_bytes = 0`,
+  `unified_memory_aliased = True`), preventing double-counting.
+- `null` (`None`) figures mean unknown, never zero: missing primary-pool figures
+  fall back to `weight_bytes + conservative_overhead_bytes`, and missing
+  declared secondary-pool figures fall back to `conservative_overhead_bytes`.
 
 **Load.** A load states its settings outright
 (`worker/runner/engine_package/request.py`): the stamped context window, one
@@ -560,9 +759,11 @@ Paths are under `src/skulk/`.
 | `engines/inventory.py` | What a node holds, quick-checked; unusable and ambiguous lanes; finding a stamped build |
 | `engines/on_demand.py` | What a node could install, refreshing trust and index, installing the exact stamped build |
 | `engines/launch.py` | The launch contract: command, environment built from nothing, state directory, log |
-| `engines/protocol.py` | Control protocol version 1: frames and message types |
-| `engines/adapter.py` | One adapter session: start, handshake, deadlines, calls, process-group close |
-| `engines/estimate.py` | Asking an adapter what one exact load needs |
+| `engines/descriptor.py` | Schema 2 `descriptor.json` contract, feature negotiation, broad compatibility classifier, declarative options subset & resolver, frozen JSON Schema generators |
+| `engines/schemas/` | Frozen `manifest-v2.schema.json` and `descriptor-v2.schema.json` |
+| `engines/protocol.py` | Control protocol versions 1 and 2: frames, strict v1 wire compatibility, `inspect`, `prepare`, multi-pool `estimate`, and options-bearing `LoadSettings` |
+| `engines/adapter.py` | One adapter session: start, handshake, deadlines, `inspect` timeout degradation, `prepare` model-dir protection & budget checks, process-group close |
+| `engines/estimate.py` | Asking an adapter what one exact load needs and normalizing single-pool (v1) and multi-pool (v2) estimates with unified-memory alias deduplication |
 | `engines/dialect.py` | What the chat dialect cannot carry, shared by the API and the runner |
 | `engines/actions.py` | Activate, roll back and remove on the node that holds the package |
 | `engines/load_results.py` | Last load result per build and the remembered `unsupported_model` answers |

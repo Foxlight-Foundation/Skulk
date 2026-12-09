@@ -45,7 +45,7 @@ def test_an_installed_adapter_runs_with_only_the_contract_environment(
 
     launch = plan_adapter_launch(installed, state_directory=state)
     with adapter_session(launch) as session:
-        assert session.version == 1
+        assert session.version == 2
         described = session.describe()
 
     seen = set(described.model_families)
@@ -124,10 +124,38 @@ def test_leaving_the_block_stops_the_adapter_even_after_an_error(
 
 def test_a_manifest_outside_the_protocol_window_is_refused(tmp_path: Path) -> None:
     """A package written only for newer protocols does not start on this build."""
-    installed = install_test_package(tmp_path, tmp_path / "packages", protocol=(2, 3))
+    installed = install_test_package(tmp_path, tmp_path / "packages", protocol=(3, 4))
     with pytest.raises(EnginePackageRefusedError) as refused:
         plan_adapter_launch(installed, state_directory=tmp_path / "state")
     assert refused.value.code == "protocol_unsupported"
+
+
+def test_a_v1_package_negotiates_protocol_1_and_v2_exposes_descriptor_path(
+    tmp_path: Path,
+) -> None:
+    """Protocol 1 packages keep negotiating version 1; Schema 2 packages expose SKULK_ENGINE_DESCRIPTOR."""
+    from skulk.provisioning.tests.engine_package_fixtures import engine_descriptor_v2
+
+    v1 = install_test_package(tmp_path, tmp_path / "packages-v1", protocol=(1, 1))
+    v1_launch = plan_adapter_launch(v1, state_directory=tmp_path / "state-v1")
+    assert v1_launch.versions == (1,)
+    assert "SKULK_ENGINE_DESCRIPTOR" not in v1_launch.environment
+    with adapter_session(v1_launch) as session:
+        assert session.version == 1
+
+    v2 = install_test_package(
+        tmp_path,
+        tmp_path / "packages-v2",
+        protocol=(2, 2),
+        descriptor=engine_descriptor_v2(),
+    )
+    v2_launch = plan_adapter_launch(v2, state_directory=tmp_path / "state-v2")
+    assert v2_launch.versions == (2,)
+    assert v2_launch.environment["SKULK_ENGINE_DESCRIPTOR"] == str(
+        v2.root / "descriptor.json"
+    )
+    with adapter_session(v2_launch) as session:
+        assert session.version == 2
 
 
 def test_the_interpreter_range_is_checked_again_at_launch(tmp_path: Path) -> None:

@@ -198,7 +198,7 @@ def test_a_package_this_build_can_no_longer_run_is_reported_not_offered(
     """Skulk and its interpreter can change under an installed package."""
     packages = tmp_path / "packages"
     install_test_package(tmp_path, packages)
-    install_test_package(tmp_path, packages, lane="cuda", protocol=(2, 3))
+    install_test_package(tmp_path, packages, lane="cuda", protocol=(3, 4))
 
     def reasons(**running: str) -> dict[str, str]:
         found = read_engine_package_inventory(root=packages, **running)
@@ -212,7 +212,10 @@ def test_a_package_this_build_can_no_longer_run_is_reported_not_offered(
         "cuda": "skulk_version_unsupported",
     }
     assert reasons(python_version="3.11.9")["rocm"] == "adapter_python_unsupported"
-    assert read_engine_package_inventory(root=packages, python_version="3.11.9").active == {}
+    assert (
+        read_engine_package_inventory(root=packages, python_version="3.11.9").active
+        == {}
+    )
 
 
 def test_the_node_report_names_builds_and_problems_without_paths(

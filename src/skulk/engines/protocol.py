@@ -11,25 +11,47 @@ The contract is strict. Unknown fields and unknown types are refused, so a
 package built against a newer protocol fails loudly instead of being guessed at.
 Version negotiation picks the highest version both sides support.
 
+Protocol 1 is frozen for v1 packages. Protocol 2 adds resolved package options
+and ``options_digest`` on ``LoadSettings``, metadata-only ``inspect``, bounded
+load-time ``prepare``, multi-pool ``estimate`` responses with shared-memory
+aliasing flags, and additional typed refusal codes. When a session negotiates
+version 1, ``encode_frame(..., protocol_version=1)`` and
+``decode_* (..., protocol_version=1)`` enforce the exact v1 wire shape.
+
 This module is dependency-light and performs no I/O beyond the frame helpers,
 so an adapter can carry an equivalent copy of the framing without importing
 Skulk.
 """
 
+import json
 import struct
-from typing import Annotated, BinaryIO, Final, Literal, final
+from typing import Annotated, BinaryIO, Final, Literal, Self, cast, final
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    SerializerFunctionWrapHandler,
+    TypeAdapter,
+    ValidationError,
+    model_serializer,
+    model_validator,
+)
 
-PROTOCOL_VERSIONS_SUPPORTED: Final[tuple[int, ...]] = (1,)
+PROTOCOL_VERSIONS_SUPPORTED: Final[tuple[int, ...]] = (1, 2)
 """Control protocol versions this Skulk build speaks."""
 
 MAX_CONTROL_FRAME_BYTES: Final = 64 * 1024
 """Upper bound on one frame's JSON body, enforced on read and write."""
 
+MAX_CONTROL_OPTIONS_BYTES: Final = 16 * 1024
+"""Upper bound on canonical JSON size of ``options`` carried in control frames."""
+
 _LENGTH_PREFIX: Final = struct.Struct(">I")
 _MAX_TEXT_CHARS: Final = 1024
 _SHA256_HEX: Final = r"^[0-9a-f]{64}$"
+_ABSOLUTE_PATH: Final = r"^(?:/|[A-Za-z]:[/\\])"
 
 ControlErrorCode = Literal[
     "frame_too_large",
@@ -37,6 +59,15 @@ ControlErrorCode = Literal[
     "invalid_frame",
     "version_unsupported",
 ]
+
+
+def _canonical_options_bytes(options: dict[str, JsonValue]) -> bytes:
+    try:
+        return json.dumps(
+            options, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"options are not valid canonical JSON: {error}") from None
 
 
 @final
@@ -81,7 +112,7 @@ class ModelIdentity(_Strict):
     directory: str = Field(
         min_length=1,
         max_length=4096,
-        pattern=r"^/",
+        pattern=_ABSOLUTE_PATH,
         description="Absolute path of the model's files on this node.",
     )
 
@@ -105,6 +136,39 @@ class LoadSettings(_Strict):
         description="Prompt-cache precision label, engine-specific.",
     )
     drafting: bool = Field(description="Whether speculative drafting is enabled.")
+    options: dict[str, JsonValue] = Field(
+        default_factory=dict,
+        description=(
+            "Resolved package options under control protocol 2. Omitted on "
+            "protocol 1 wire frames."
+        ),
+    )
+    options_digest: str | None = Field(
+        default=None,
+        pattern=_SHA256_HEX,
+        description=(
+            "SHA-256 of canonical resolved options JSON under control protocol 2. "
+            "Omitted on protocol 1 wire frames."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _bounded_options(self) -> Self:
+        if len(_canonical_options_bytes(self.options)) > MAX_CONTROL_OPTIONS_BYTES:
+            raise ValueError(
+                f"options exceed {MAX_CONTROL_OPTIONS_BYTES} canonical bytes"
+            )
+        return self
+
+    @model_serializer(mode="wrap")
+    def _serialize(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, JsonValue]:
+        data = cast("dict[str, JsonValue]", handler(self))
+        if not self.options and self.options_digest is None:
+            data.pop("options", None)
+            data.pop("options_digest", None)
+        return data
 
 
 class _Frame(_Strict):
@@ -138,6 +202,66 @@ class ProbeRequest(_Frame):
     """Check that the package can run on this node. A probe is never readiness."""
 
     type: Literal["probe"] = "probe"
+
+
+class InspectRequest(_Frame):
+    """Ask whether a local checkpoint's metadata is compatible (protocol 2)."""
+
+    type: Literal["inspect"] = "inspect"
+    model: ModelIdentity
+    options: dict[str, JsonValue] = Field(
+        default_factory=dict,
+        description="Resolved package options to consider during metadata inspection.",
+    )
+
+    @model_validator(mode="after")
+    def _bounded_options(self) -> Self:
+        if len(_canonical_options_bytes(self.options)) > MAX_CONTROL_OPTIONS_BYTES:
+            raise ValueError(
+                f"options exceed {MAX_CONTROL_OPTIONS_BYTES} canonical bytes"
+            )
+        return self
+
+
+class PrepareRequest(_Frame):
+    """Prepare bounded derived cache artifacts outside the immutable model directory (protocol 2)."""
+
+    type: Literal["prepare"] = "prepare"
+    model: ModelIdentity
+    prepare_key: str = Field(
+        min_length=1,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9._-]+$",
+        description="Deterministic cache key covering build, model revision and options.",
+    )
+    cache_directory: str = Field(
+        min_length=1,
+        max_length=4096,
+        pattern=_ABSOLUTE_PATH,
+        description="Host-owned writable cache directory for prepared artifacts.",
+    )
+    max_bytes: int = Field(
+        ge=1,
+        le=64 * 1024**3,
+        description="Maximum total bytes the prepared directory may occupy.",
+    )
+    options: dict[str, JsonValue] = Field(
+        default_factory=dict,
+        description="Resolved package options governing preparation.",
+    )
+    options_digest: str | None = Field(
+        default=None,
+        pattern=_SHA256_HEX,
+        description="SHA-256 of canonical resolved options JSON.",
+    )
+
+    @model_validator(mode="after")
+    def _bounded_options(self) -> Self:
+        if len(_canonical_options_bytes(self.options)) > MAX_CONTROL_OPTIONS_BYTES:
+            raise ValueError(
+                f"options exceed {MAX_CONTROL_OPTIONS_BYTES} canonical bytes"
+            )
+        return self
 
 
 class EstimateRequest(_Frame):
@@ -190,6 +314,8 @@ RequestMessage = Annotated[
     HelloRequest
     | DescribeRequest
     | ProbeRequest
+    | InspectRequest
+    | PrepareRequest
     | EstimateRequest
     | LoadRequest
     | HealthRequest
@@ -228,28 +354,138 @@ class ProbeResponse(_Frame):
     detail: str = Field(max_length=_MAX_TEXT_CHARS)
 
 
+InspectResult = Literal["compatible", "unknown", "incompatible"]
+
+
+class InspectResponse(_Frame):
+    """Three-valued metadata compatibility verdict from ``inspect`` (protocol 2)."""
+
+    type: Literal["inspect"] = "inspect"
+    result: InspectResult
+    reason_code: str | None = Field(
+        default=None,
+        max_length=64,
+        pattern=r"^[a-z0-9_]+$",
+        description="Machine-readable incompatibility or uncertainty code.",
+    )
+    detail: str = Field(
+        default="",
+        max_length=_MAX_TEXT_CHARS,
+        description="Bounded operator-readable explanation.",
+    )
+
+
+class PrepareResponse(_Frame):
+    """Prepared cache directory and byte usage from ``prepare`` (protocol 2)."""
+
+    type: Literal["prepare"] = "prepare"
+    prepared_directory: str = Field(
+        min_length=1,
+        max_length=4096,
+        pattern=_ABSOLUTE_PATH,
+        description="Prepared artifact directory inside cache_directory.",
+    )
+    bytes_used: int = Field(
+        ge=0,
+        le=64 * 1024**3,
+        description="Total bytes occupied in the prepared directory.",
+    )
+    reused: bool = Field(
+        description="True when an intact cached preparation was reused."
+    )
+
+
+class ResourcePoolEstimate(_Strict):
+    """Memory need in one pool (host RAM or GPU device) under protocol 2."""
+
+    pool: Literal["host", "gpu"] = Field(
+        description="Memory pool: ``host`` for system RAM, ``gpu`` for device memory."
+    )
+    device_index: int | None = Field(
+        default=None,
+        ge=0,
+        le=63,
+        description="Zero-based GPU device index, or null for host / single-device pool.",
+    )
+    load_bytes: int | None = Field(
+        default=None,
+        ge=0,
+        description="Peak bytes in this pool while loading, or null when unknown.",
+    )
+    steady_bytes: int | None = Field(
+        default=None,
+        ge=0,
+        description="Bytes held in this pool once serving, or null when unknown.",
+    )
+    shared_with_host: bool = Field(
+        default=False,
+        description=(
+            "True when this GPU pool aliases unified host memory, so host and "
+            "GPU figures are counted once instead of twice."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _consistent_pool(self) -> Self:
+        if self.pool == "host":
+            if self.device_index is not None:
+                raise ValueError("host pool cannot specify device_index")
+            if self.shared_with_host:
+                raise ValueError("shared_with_host applies only to gpu pools")
+        return self
+
+
 class EstimateResponse(_Frame):
     """Memory need for one model. ``None`` byte counts mean unknown, never zero.
 
-    The adapter reports need only, never what is free. The host checks the
-    larger known figure against the pool the package's lane is admitted
-    against, so ``pool`` must name that pool or the figure is set aside.
+    The adapter reports need only, never what is free. Protocol 1 uses the
+    single-pool fields (``pool``, ``load_bytes``, ``steady_bytes``); Protocol 2
+    may instead return ``pools`` with separate host and GPU estimates.
     """
 
     type: Literal["estimate"] = "estimate"
-    pool: Literal["gpu", "host"] = Field(
+    pool: Literal["gpu", "host"] | None = Field(
+        default=None,
         description=(
-            "Where the bytes are taken from: ``gpu`` for the device memory of "
-            "a cuda, rocm or vulkan lane, ``host`` for system RAM, which is "
-            "also where a cpu lane and Apple unified memory are counted."
-        )
+            "Where the bytes are taken from (single-pool form): ``gpu`` for "
+            "device memory of a cuda, rocm or vulkan lane, ``host`` for system "
+            "RAM, which is also where a cpu lane and Apple unified memory are counted."
+        ),
     )
     load_bytes: int | None = Field(
-        ge=0, description="Peak bytes while loading, or null when unknown."
+        default=None,
+        ge=0,
+        description="Peak bytes while loading, or null when unknown.",
     )
     steady_bytes: int | None = Field(
-        ge=0, description="Bytes held once loaded and serving, or null when unknown."
+        default=None,
+        ge=0,
+        description="Bytes held once loaded and serving, or null when unknown.",
     )
+    pools: tuple[ResourcePoolEstimate, ...] = Field(
+        default=(),
+        max_length=16,
+        description="Multi-pool estimates under control protocol 2.",
+    )
+
+    @model_validator(mode="after")
+    def _single_or_multi_pool(self) -> Self:
+        if self.pool is not None:
+            if self.pools:
+                raise ValueError("estimate response cannot specify both pool and pools")
+            return self
+        if not self.pools:
+            raise ValueError("estimate response must specify pool or non-empty pools")
+        if self.load_bytes is not None or self.steady_bytes is not None:
+            raise ValueError(
+                "multi-pool estimate response cannot set top-level load_bytes or steady_bytes"
+            )
+        keys = [(entry.pool, entry.device_index) for entry in self.pools]
+        if len(set(keys)) != len(keys):
+            raise ValueError(
+                "estimate response pools must not repeat pool/device_index"
+            )
+        return self
 
 
 class LoadResponse(_Frame):
@@ -288,22 +524,26 @@ class StopResponse(_Frame):
     type: Literal["stop"] = "stop"
 
 
-ErrorCode = Literal[
+AdapterFailureCode = Literal[
     "load_refused",
     "unsupported_model",
+    "settings_invalid",
+    "prepare_failed",
+    "feature_unsupported",
     "engine_failed",
     "busy",
     "unknown_instance",
     "invalid_request",
     "internal",
 ]
+ErrorCode = AdapterFailureCode
 
 
 class ErrorResponse(_Frame):
     """A typed refusal. The message is the engine's own reason, bounded."""
 
     type: Literal["error"] = "error"
-    code: ErrorCode
+    code: AdapterFailureCode
     message: str = Field(max_length=_MAX_TEXT_CHARS)
 
 
@@ -311,6 +551,8 @@ ResponseMessage = Annotated[
     HelloResponse
     | DescribeResponse
     | ProbeResponse
+    | InspectResponse
+    | PrepareResponse
     | EstimateResponse
     | LoadResponse
     | HealthResponse
@@ -323,15 +565,171 @@ ResponseMessage = Annotated[
 
 _REQUEST_ADAPTER: Final[TypeAdapter[RequestMessage]] = TypeAdapter(RequestMessage)
 _RESPONSE_ADAPTER: Final[TypeAdapter[ResponseMessage]] = TypeAdapter(ResponseMessage)
+_PROTOCOL_1_ERROR_CODES: Final[frozenset[str]] = frozenset(
+    {
+        "load_refused",
+        "unsupported_model",
+        "engine_failed",
+        "busy",
+        "unknown_instance",
+        "invalid_request",
+        "internal",
+    }
+)
 
 
-def encode_frame(message: _Frame) -> bytes:
+def verify_applied_settings(
+    requested: LoadSettings,
+    applied: LoadSettings,
+    *,
+    protocol_version: int = 2,
+) -> str | None:
+    """Return ``None`` when ``applied`` matches ``requested``, or a drift reason."""
+    if protocol_version == 1:
+        if requested.options:
+            return "protocol 1 cannot apply engine package options"
+        v1_requested = (
+            requested.context_tokens,
+            requested.parallel_streams,
+            requested.cache_precision,
+            requested.drafting,
+        )
+        v1_applied = (
+            applied.context_tokens,
+            applied.parallel_streams,
+            applied.cache_precision,
+            applied.drafting,
+        )
+        if v1_requested != v1_applied:
+            return (
+                f"the engine took {_v1_settings_dict(applied)} where "
+                f"{_v1_settings_dict(requested)} was admitted"
+            )
+        return None
+    if applied != requested:
+        return (
+            f"the engine took {applied.model_dump()} where "
+            f"{requested.model_dump()} was admitted"
+        )
+    return None
+
+
+def _v1_settings_dict(settings: LoadSettings) -> dict[str, JsonValue]:
+    return {
+        "context_tokens": settings.context_tokens,
+        "parallel_streams": settings.parallel_streams,
+        "cache_precision": settings.cache_precision,
+        "drafting": settings.drafting,
+    }
+
+
+def _serialize_message_json(message: _Frame, *, protocol_version: int | None) -> bytes:
+    if protocol_version == 1:
+        if isinstance(
+            message,
+            (InspectRequest, InspectResponse, PrepareRequest, PrepareResponse),
+        ):
+            raise ControlProtocolError(
+                "version_unsupported",
+                f"{message.type!r} requires control protocol 2",
+            )
+        if isinstance(message, (EstimateRequest, LoadRequest)):
+            if message.settings.options:
+                raise ControlProtocolError(
+                    "version_unsupported",
+                    "control protocol 1 cannot carry engine options",
+                )
+            payload: dict[str, JsonValue] = {
+                "sequence": message.sequence,
+                "build_digest": message.build_digest,
+                "type": message.type,
+                "instance_id": message.instance_id,
+                "model": cast("dict[str, JsonValue]", message.model.model_dump()),
+                "settings": _v1_settings_dict(message.settings),
+            }
+            return json.dumps(payload, separators=(",", ":"), allow_nan=False).encode(
+                "utf-8"
+            )
+        if isinstance(message, LoadResponse):
+            if message.applied.options:
+                raise ControlProtocolError(
+                    "version_unsupported",
+                    "control protocol 1 cannot carry engine options",
+                )
+            payload = {
+                "sequence": message.sequence,
+                "build_digest": message.build_digest,
+                "type": message.type,
+                "endpoint_port": message.endpoint_port,
+                "applied": _v1_settings_dict(message.applied),
+            }
+            return json.dumps(payload, separators=(",", ":"), allow_nan=False).encode(
+                "utf-8"
+            )
+        if isinstance(message, EstimateResponse):
+            if message.pools or message.pool is None:
+                raise ControlProtocolError(
+                    "version_unsupported",
+                    "multi-pool estimates require control protocol 2",
+                )
+            payload = {
+                "sequence": message.sequence,
+                "build_digest": message.build_digest,
+                "type": message.type,
+                "pool": message.pool,
+                "load_bytes": message.load_bytes,
+                "steady_bytes": message.steady_bytes,
+            }
+            return json.dumps(payload, separators=(",", ":"), allow_nan=False).encode(
+                "utf-8"
+            )
+        if (
+            isinstance(message, ErrorResponse)
+            and message.code not in _PROTOCOL_1_ERROR_CODES
+        ):
+            raise ControlProtocolError(
+                "version_unsupported",
+                f"error code {message.code!r} requires control protocol 2",
+            )
+
+    if isinstance(message, EstimateResponse):
+        if message.pool is not None:
+            single_payload: dict[str, JsonValue] = {
+                "sequence": message.sequence,
+                "build_digest": message.build_digest,
+                "type": message.type,
+                "pool": message.pool,
+                "load_bytes": message.load_bytes,
+                "steady_bytes": message.steady_bytes,
+            }
+            return json.dumps(
+                single_payload, separators=(",", ":"), allow_nan=False
+            ).encode("utf-8")
+        multi_payload: dict[str, JsonValue] = {
+            "sequence": message.sequence,
+            "build_digest": message.build_digest,
+            "type": message.type,
+            "pools": [
+                cast("dict[str, JsonValue]", pool.model_dump())
+                for pool in message.pools
+            ],
+        }
+        return json.dumps(multi_payload, separators=(",", ":"), allow_nan=False).encode(
+            "utf-8"
+        )
+
+    return message.model_dump_json().encode("utf-8")
+
+
+def encode_frame(message: _Frame, *, protocol_version: int | None = None) -> bytes:
     """Serialize one control message as a length-prefixed frame.
 
+    When ``protocol_version == 1``, Protocol 2 message types and Protocol 2
+    fields (``options``, ``options_digest``, ``pools``) are never emitted.
     Raises ``ControlProtocolError`` with code ``frame_too_large`` when the JSON
     body exceeds ``MAX_CONTROL_FRAME_BYTES``.
     """
-    body = message.model_dump_json().encode("utf-8")
+    body = _serialize_message_json(message, protocol_version=protocol_version)
     if len(body) > MAX_CONTROL_FRAME_BYTES:
         raise ControlProtocolError(
             "frame_too_large",
@@ -361,20 +759,65 @@ def read_frame_body(stream: BinaryIO) -> bytes | None:
     return body
 
 
-def write_frame(stream: BinaryIO, message: _Frame) -> None:
+def write_frame(
+    stream: BinaryIO, message: _Frame, *, protocol_version: int | None = None
+) -> None:
     """Write one control message to ``stream`` and flush it."""
-    stream.write(encode_frame(message))
+    stream.write(encode_frame(message, protocol_version=protocol_version))
     stream.flush()
 
 
-def decode_request(body: bytes) -> RequestMessage:
+def _enforce_v1_wire_frame(body: bytes, message: _Frame) -> None:
+    if isinstance(
+        message,
+        (InspectRequest, InspectResponse, PrepareRequest, PrepareResponse),
+    ):
+        raise ControlProtocolError(
+            "invalid_frame", f"{message.type!r} is not valid in control protocol 1"
+        )
+    if isinstance(message, EstimateResponse) and message.pools:
+        raise ControlProtocolError(
+            "invalid_frame", "pools is not valid in control protocol 1"
+        )
+    if (
+        isinstance(message, ErrorResponse)
+        and message.code not in _PROTOCOL_1_ERROR_CODES
+    ):
+        raise ControlProtocolError(
+            "invalid_frame",
+            f"error code {message.code!r} is not valid in control protocol 1",
+        )
+    if isinstance(message, (EstimateRequest, LoadRequest, LoadResponse)):
+        raw = cast("dict[str, JsonValue]", json.loads(body))
+        key = "applied" if isinstance(message, LoadResponse) else "settings"
+        nested = raw.get(key)
+        if isinstance(nested, dict) and (
+            "options" in nested or "options_digest" in nested
+        ):
+            raise ControlProtocolError(
+                "invalid_frame",
+                f"{key} cannot carry options fields in control protocol 1",
+            )
+
+
+def decode_request(
+    body: bytes, *, protocol_version: int | None = None
+) -> RequestMessage:
     """Validate a frame body as a host-to-adapter request."""
-    return _decode(_REQUEST_ADAPTER, body)
+    decoded = _decode(_REQUEST_ADAPTER, body)
+    if protocol_version == 1:
+        _enforce_v1_wire_frame(body, decoded)
+    return decoded
 
 
-def decode_response(body: bytes) -> ResponseMessage:
+def decode_response(
+    body: bytes, *, protocol_version: int | None = None
+) -> ResponseMessage:
     """Validate a frame body as an adapter-to-host response."""
-    return _decode(_RESPONSE_ADAPTER, body)
+    decoded = _decode(_RESPONSE_ADAPTER, body)
+    if protocol_version == 1:
+        _enforce_v1_wire_frame(body, decoded)
+    return decoded
 
 
 def negotiate_version(

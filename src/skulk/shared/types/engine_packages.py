@@ -1,8 +1,9 @@
 """What a node reports about engine packages: the ones it holds and the ones it may install."""
 
-from typing import Final, Literal
+from collections.abc import Iterable
+from typing import Final, Literal, cast
 
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, field_validator
 
 from skulk.utils.pydantic_ext import CamelCaseModel
 
@@ -268,6 +269,20 @@ class NodeEnginePackage(CamelCaseModel):
             "node, or when the build later loads the model."
         ),
     )
+
+    @field_validator(
+        "installed_builds",
+        "load_results",
+        "unsupported_models",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_tuple_fields(cls, value: object) -> object:
+        # Strict mode rejects a list where a tuple is declared, but JSON wire
+        # payloads decoded through NodeResources validators arrive as lists.
+        if isinstance(value, list):
+            return tuple(cast("Iterable[object]", value))
+        return value
 
 
 class EnginePackageOperation(CamelCaseModel):

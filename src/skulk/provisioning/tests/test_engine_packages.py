@@ -6,6 +6,7 @@ import copy
 import dataclasses
 import hashlib
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -25,10 +26,12 @@ from skulk.provisioning.engine_packages import (
 from skulk.provisioning.tests.engine_package_fixtures import (
     ADAPTER_SHA256,
     ARCHIVE_SHA256,
+    DESCRIPTOR_SHA256,
     NOW,
     PUBLISHER,
     REQUIREMENT_SHA256,
     Claims,
+    engine_claims_v2,
 )
 from skulk.provisioning.tests.engine_package_fixtures import (
     engine_claims as _claims,
@@ -214,9 +217,7 @@ def test_manifest_outside_its_window_is_refused(
 
 
 @pytest.mark.parametrize("which", ["manifest", "archive", "adapter", "requirement"])
-def test_revoked_package_or_file_is_refused(
-    key: Ed25519PrivateKey, which: str
-) -> None:
+def test_revoked_package_or_file_is_refused(key: Ed25519PrivateKey, which: str) -> None:
     claims = _claims()
     digests = {
         "manifest": hashlib.sha256(canonical_json(claims)).hexdigest(),
@@ -330,7 +331,10 @@ def test_fitting_host_gets_the_highest_common_protocol(key: Ed25519PrivateKey) -
 @pytest.mark.parametrize(
     ("host", "code"),
     [
-        (dataclasses.replace(HOST, platform="linux-glibc-aarch64"), "platform_mismatch"),
+        (
+            dataclasses.replace(HOST, platform="linux-glibc-aarch64"),
+            "platform_mismatch",
+        ),
         (dataclasses.replace(HOST, platform="macos-arm64"), "platform_mismatch"),
         (dataclasses.replace(HOST, platform="linux-musl-x86_64"), "platform_mismatch"),
         (
@@ -429,3 +433,59 @@ def test_missing_file_and_symlink_are_refused(tmp_path: Path) -> None:
         with pytest.raises(EnginePackageRefusedError) as caught:
             verify_engine_file(path, size=len(content), sha256=digest)
         assert caught.value.code == "archive_corrupt"
+
+
+def test_schema_2_manifest_verifies_descriptor_pin_and_revocation(
+    key: Ed25519PrivateKey,
+) -> None:
+    """VE2: Schema 2 requires a signed descriptor pin and checks it against revocations."""
+    claims_v2, raw_descriptor = engine_claims_v2()
+    package = verify_engine_manifest(_sign(key, claims_v2), _trust(key), now=NOW)
+
+    assert package.claims.schema_version == 2
+    assert package.claims.descriptor is not None
+    assert package.claims.descriptor.filename == "descriptor.json"
+    assert package.claims.descriptor.size == len(raw_descriptor)
+    assert (
+        package.claims.descriptor.sha256 == hashlib.sha256(raw_descriptor).hexdigest()
+    )
+    assert package.digest == hashlib.sha256(canonical_json(claims_v2)).hexdigest()
+
+    # Revoking the signed descriptor SHA-256 refuses the manifest.
+    revoked_trust = _trust(key, revoked_artifacts=[package.claims.descriptor.sha256])
+    assert _refusal(_sign(key, claims_v2), revoked_trust) == "artifact_revoked"
+
+
+@pytest.mark.parametrize(
+    "invalid_claims",
+    [
+        # Schema 1 forbids descriptor
+        lambda: _with(
+            _claims(),
+            ("descriptor",),
+            {
+                "filename": "descriptor.json",
+                "size": 128,
+                "sha256": DESCRIPTOR_SHA256,
+            },
+        ),
+        # Schema 3 unsupported
+        lambda: _with(_claims(), ("schema_version",), 3),
+        # Schema 2 descriptor must end in .json
+        lambda: _with(
+            engine_claims_v2()[0], ("descriptor", "filename"), "descriptor.yaml"
+        ),
+        # Schema 2 descriptor size must be 1..MAX_ENGINE_DESCRIPTOR_BYTES
+        lambda: _with(engine_claims_v2()[0], ("descriptor", "size"), 0),
+        lambda: _with(
+            engine_claims_v2()[0],
+            ("descriptor", "size"),
+            engine_packages.MAX_ENGINE_DESCRIPTOR_BYTES + 1,
+        ),
+    ],
+)
+def test_schema_1_and_2_descriptor_pin_invariants(
+    key: Ed25519PrivateKey, invalid_claims: Callable[[], Claims]
+) -> None:
+    claims = invalid_claims()
+    assert _refusal(_sign(key, claims), _trust(key)) == "manifest_invalid"

@@ -2,9 +2,16 @@
 
 import pytest
 
-from skulk.master.placement import PlacementError, place_instance
+from skulk.engines.descriptor import parse_engine_descriptor, resolve_engine_options
+from skulk.extensions.runtime_artifacts import canonical_json
+from skulk.master.placement import (
+    PlacementError,
+    place_instance,
+    stamp_shard_engine_options,
+)
 from skulk.master.tests.conftest import create_node_memory, create_node_network
 from skulk.master.tests.test_placement import place_instance_command
+from skulk.provisioning.tests.engine_package_fixtures import engine_descriptor_v2
 from skulk.shared.models.engine_memory_settings import (
     EngineMemorySettings,
     engine_package_memory_settings,
@@ -153,8 +160,12 @@ def _chosen_node(
         topology,
         {},
         {
-            BUILT_IN_NODE: create_node_memory(Memory.from_gb(built_in_memory_gb).in_bytes),
-            PACKAGE_NODE: create_node_memory(Memory.from_gb(package_memory_gb).in_bytes),
+            BUILT_IN_NODE: create_node_memory(
+                Memory.from_gb(built_in_memory_gb).in_bytes
+            ),
+            PACKAGE_NODE: create_node_memory(
+                Memory.from_gb(package_memory_gb).in_bytes
+            ),
         },
         {BUILT_IN_NODE: create_node_network(), PACKAGE_NODE: create_node_network()},
         node_resources={
@@ -205,9 +216,7 @@ def test_a_card_preference_for_the_package_chooses_its_node(preferred: str) -> N
 
 def test_a_card_preference_for_a_built_in_engine_is_ranked_as_before() -> None:
     assert (
-        _chosen_node(
-            _sized_card(("llama_cpp-vulkan",)), built_in_memory_gb=16
-        )
+        _chosen_node(_sized_card(("llama_cpp-vulkan",)), built_in_memory_gb=16)
         == BUILT_IN_NODE
     )
 
@@ -291,13 +300,17 @@ def test_a_node_that_holds_the_package_is_preferred_to_one_that_would_install_it
     declared: str,
 ) -> None:
     """Even against more free memory on the node that would have to install."""
-    node, shard = _between_holder_and_installer(_sized_card_for(declared), holder_memory_gb=16)
+    node, shard = _between_holder_and_installer(
+        _sized_card_for(declared), holder_memory_gb=16
+    )
 
     assert node == NodeId("node-holder")
     assert shard.resolved_engine_build == PACKAGE_BUILD
 
 
-def test_a_person_who_rules_out_the_holder_gets_the_install_on_the_node_they_left() -> None:
+def test_a_person_who_rules_out_the_holder_gets_the_install_on_the_node_they_left() -> (
+    None
+):
     node, shard = _between_holder_and_installer(
         _sized_card_for("tensorfold"), holder_memory_gb=16, excluded=True
     )
@@ -427,3 +440,52 @@ def test_built_in_engines_keep_their_memory_rule_and_their_report() -> None:
     assert node_engine_memory_settings(
         ["llama_cpp-vulkan", PACKAGE_TAG], {PACKAGE_TAG: 7}, {}
     ) == {"llama_cpp": plain, PACKAGE_TAG: declared}
+
+
+def test_placement_stamps_resolved_engine_options_and_rejects_drift() -> None:
+    """OP2: Resolved options and their canonical digest travel on ShardMetadata and reject drift."""
+    descriptor = parse_engine_descriptor(canonical_json(engine_descriptor_v2()))
+    topology = Topology()
+    topology.add_node(NODE)
+    resources = NodeResources(
+        backends=frozenset({PACKAGE_TAG}),
+        engine_builds={PACKAGE_TAG: PACKAGE_BUILD},
+    )
+
+    placements = place_instance(
+        place_instance_command(_card(PACKAGE_TAG)),
+        topology,
+        {},
+        {NODE: create_node_memory(Memory.from_gb(16).in_bytes)},
+        {NODE: create_node_network()},
+        node_resources={NODE: resources},
+        engine_options={"kv_cache_dtype": "fp8", "max_num_seqs": 8},
+        engine_descriptors={PACKAGE_BUILD: descriptor},
+    )
+    instance = next(iter(placements.values()))
+    shard = next(iter(instance.shard_assignments.runner_to_shard.values()))
+
+    expected = resolve_engine_options(
+        descriptor,
+        launch_overrides={"kv_cache_dtype": "fp8", "max_num_seqs": 8},
+    )
+    assert shard.engine_options == expected.options
+    assert shard.engine_options_digest == expected.options_digest
+
+    # Invalid options against the package descriptor fail placement cleanly.
+    with pytest.raises(PlacementError, match="Invalid engine package options"):
+        place_instance(
+            place_instance_command(_card(PACKAGE_TAG)),
+            topology,
+            {},
+            {NODE: create_node_memory(Memory.from_gb(16).in_bytes)},
+            {NODE: create_node_network()},
+            node_resources={NODE: resources},
+            engine_options={"unknown_knob": True},
+            engine_descriptors={PACKAGE_BUILD: descriptor},
+        )
+
+    # Pre-stamped shard with drifted digest is rejected.
+    drifted = shard.model_copy(update={"engine_options_digest": "0" * 64})
+    with pytest.raises(PlacementError, match="Invalid stamped engine options"):
+        stamp_shard_engine_options(drifted, descriptor=descriptor)

@@ -7,10 +7,22 @@ from typing import cast
 
 import pytest
 
-from skulk.engines.estimate import EngineNeed, ask_engine_need, stated_need
+from skulk.engines.estimate import (
+    EngineNeed,
+    ask_engine_estimate,
+    ask_engine_need,
+    normalize_engine_estimate,
+    stated_need,
+)
 from skulk.engines.launch import engine_state_directory
-from skulk.engines.protocol import EstimateResponse, LoadSettings, ModelIdentity
+from skulk.engines.protocol import (
+    EstimateResponse,
+    LoadSettings,
+    ModelIdentity,
+    ResourcePoolEstimate,
+)
 from skulk.engines.tests.package_fixtures import install_test_package
+from skulk.provisioning.tests.engine_package_fixtures import engine_descriptor_v2
 
 ESTIMATING_ADAPTER = rb"""
 import json, os, struct, sys, time
@@ -48,6 +60,16 @@ while True:
             json.dump({"request": request, "state": os.environ["SKULK_ENGINE_STATE"]}, handle)
         if mode == "known":
             send({**base, "pool": "gpu", "load_bytes": 5000, "steady_bytes": 3000})
+        elif mode == "multi_discrete":
+            send({**base, "pools": [
+                {"pool": "host", "device_index": None, "load_bytes": 2000, "steady_bytes": 1500, "shared_with_host": False},
+                {"pool": "gpu", "device_index": 0, "load_bytes": 9000, "steady_bytes": 7000, "shared_with_host": False},
+            ]})
+        elif mode == "multi_unified":
+            send({**base, "pools": [
+                {"pool": "host", "device_index": None, "load_bytes": 8000, "steady_bytes": 7000, "shared_with_host": False},
+                {"pool": "gpu", "device_index": 0, "load_bytes": 8000, "steady_bytes": 7000, "shared_with_host": True},
+            ]})
         elif mode == "unknown":
             send({**base, "pool": "host", "load_bytes": None, "steady_bytes": None})
         elif mode == "refuse":
@@ -74,9 +96,7 @@ def _model(tmp_path: Path, mode: str) -> ModelIdentity:
     )
 
 
-def _estimate(
-    load_bytes: int | None, steady_bytes: int | None
-) -> EstimateResponse:
+def _estimate(load_bytes: int | None, steady_bytes: int | None) -> EstimateResponse:
     return EstimateResponse(
         sequence=1,
         build_digest="a" * 64,
@@ -207,3 +227,130 @@ def test_an_adapter_that_cannot_start_states_no_need(tmp_path: Path) -> None:
     )
 
     assert need is None
+
+
+def test_multi_pool_normalization_accounts_discrete_unified_and_unknown_fallbacks() -> (
+    None
+):
+    """RA1, RA2: discrete pools sum host + GPU; unified aliases count once; None uses fallback."""
+    discrete_resp = EstimateResponse(
+        sequence=1,
+        build_digest="a" * 64,
+        pools=(
+            ResourcePoolEstimate(pool="host", load_bytes=2000, steady_bytes=1000),
+            ResourcePoolEstimate(
+                pool="gpu",
+                device_index=0,
+                load_bytes=10000,
+                steady_bytes=8000,
+                shared_with_host=False,
+            ),
+        ),
+    )
+    discrete = normalize_engine_estimate(
+        discrete_resp,
+        lane="cuda",
+        weight_bytes=6000,
+        conservative_overhead_bytes=1500,
+    )
+    assert discrete.host_bytes == 2000
+    assert discrete.gpu_bytes == 10000
+    assert discrete.gpu_bytes_by_device == {0: 10000}
+    assert discrete.unified_memory_aliased is False
+    assert discrete.total_bytes == 12000
+
+    # Shared-with-host UMA alias counts ONCE instead of 8000 + 8000 = 16000.
+    uma_resp = EstimateResponse(
+        sequence=2,
+        build_digest="a" * 64,
+        pools=(
+            ResourcePoolEstimate(pool="host", load_bytes=8000, steady_bytes=7000),
+            ResourcePoolEstimate(
+                pool="gpu",
+                device_index=0,
+                load_bytes=8000,
+                steady_bytes=7500,
+                shared_with_host=True,
+            ),
+        ),
+    )
+    uma = normalize_engine_estimate(
+        uma_resp,
+        lane="rocm",
+        weight_bytes=6000,
+        conservative_overhead_bytes=1500,
+    )
+    assert uma.host_bytes == 8000
+    assert uma.gpu_bytes == 0
+    assert uma.unified_memory_aliased is True
+    assert uma.total_bytes == 8000
+
+    # Apple Metal lane also deduplicates unified host + GPU pools once.
+    metal = normalize_engine_estimate(
+        discrete_resp,
+        lane="metal",
+        weight_bytes=6000,
+        conservative_overhead_bytes=1500,
+    )
+    assert metal.host_bytes == 10000
+    assert metal.gpu_bytes == 0
+    assert metal.unified_memory_aliased is True
+    assert metal.total_bytes == 10000
+
+    # Unknown (None) figures never count as zero: conservative overhead is applied.
+    unknown_resp = EstimateResponse(
+        sequence=3,
+        build_digest="a" * 64,
+        pools=(
+            ResourcePoolEstimate(pool="host", load_bytes=None, steady_bytes=None),
+            ResourcePoolEstimate(
+                pool="gpu", device_index=0, load_bytes=None, steady_bytes=None
+            ),
+        ),
+    )
+    fallback = normalize_engine_estimate(
+        unknown_resp,
+        lane="cuda",
+        weight_bytes=6000,
+        conservative_overhead_bytes=1500,
+    )
+    assert fallback.host_bytes == 1500
+    assert fallback.gpu_bytes == 7500
+    assert fallback.total_bytes == 9000
+    assert all(p.used_fallback for p in fallback.pools)
+
+
+def test_schema_2_estimate_binds_descriptor_options_and_reads_multi_pool(
+    tmp_path: Path,
+) -> None:
+    """OP2, RA1: Schema 2 ask_engine_estimate sends resolved options + digest and parses pools."""
+    installed = install_test_package(
+        tmp_path,
+        tmp_path / "packages",
+        adapter=ESTIMATING_ADAPTER,
+        protocol=(2, 2),
+        descriptor=engine_descriptor_v2(),
+    )
+    model = _model(tmp_path, "multi_discrete")
+    est = ask_engine_estimate(
+        installed,
+        instance_id="instance-v2",
+        model=model,
+        settings=SETTINGS,
+        weight_bytes=4000,
+        state_root=tmp_path / "state",
+    )
+    assert est.host_bytes == 2000
+    assert est.gpu_bytes == 9000
+    assert est.total_bytes == 11000
+    asked = cast(
+        "dict[str, object]",
+        json.loads((Path(model.directory) / "asked.json").read_text()),
+    )
+    req_settings = cast(
+        "dict[str, object]", cast("dict[str, object]", asked["request"])["settings"]
+    )
+    assert installed.descriptor is not None
+    assert req_settings["options"] == installed.descriptor.option_defaults
+    assert isinstance(req_settings["options_digest"], str)
+    assert len(req_settings["options_digest"]) == 64

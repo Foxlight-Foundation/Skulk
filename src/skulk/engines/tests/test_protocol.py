@@ -5,19 +5,32 @@ import json
 import struct
 
 import pytest
+from pydantic import JsonValue, TypeAdapter
 
 from skulk.engines.protocol import (
     MAX_CONTROL_FRAME_BYTES,
+    PROTOCOL_VERSIONS_SUPPORTED,
     ControlProtocolError,
     DescribeResponse,
+    ErrorResponse,
+    EstimateRequest,
+    EstimateResponse,
     HelloRequest,
+    InspectRequest,
+    InspectResponse,
+    LoadRequest,
+    LoadResponse,
     LoadSettings,
     ModelIdentity,
+    PrepareRequest,
+    PrepareResponse,
+    ResourcePoolEstimate,
     decode_request,
     decode_response,
     encode_frame,
     negotiate_version,
     read_frame_body,
+    verify_applied_settings,
     write_frame,
 )
 
@@ -159,3 +172,210 @@ def test_disjoint_windows_are_refused() -> None:
     with pytest.raises(ControlProtocolError) as refused:
         negotiate_version((2,), supported=(1,))
     assert refused.value.code == "version_unsupported"
+
+
+def test_host_supports_protocols_1_and_2() -> None:
+    assert PROTOCOL_VERSIONS_SUPPORTED == (1, 2)
+    assert negotiate_version((1,)) == 1
+    assert negotiate_version((1, 2)) == 2
+    assert negotiate_version((2,)) == 2
+
+
+def test_model_identity_accepts_posix_and_windows_absolute_paths() -> None:
+    assert (
+        ModelIdentity(
+            model_id="org/m", source_revision=None, directory="/var/models/m"
+        ).directory
+        == "/var/models/m"
+    )
+    assert (
+        ModelIdentity(
+            model_id="org/m", source_revision=None, directory=r"C:\models\m"
+        ).directory
+        == r"C:\models\m"
+    )
+    assert (
+        ModelIdentity(
+            model_id="org/m", source_revision=None, directory="D:/models/m"
+        ).directory
+        == "D:/models/m"
+    )
+    with pytest.raises(ValueError):
+        ModelIdentity(
+            model_id="org/m", source_revision=None, directory="relative/models/m"
+        )
+
+
+def test_protocol_1_serialization_omits_v2_fields_and_rejects_v2_messages() -> None:
+    """AC11: Protocol 1 wire frames stay 100% strict v1 without options or pools."""
+    load_req = LoadRequest(
+        sequence=2,
+        build_digest=DIGEST,
+        instance_id="i1",
+        model=MODEL,
+        settings=SETTINGS,
+    )
+    v1_body = _body(encode_frame(load_req, protocol_version=1))
+    parsed_v1 = TypeAdapter(dict[str, JsonValue]).validate_json(v1_body)
+    v1_settings = parsed_v1["settings"]
+    assert isinstance(v1_settings, dict)
+    assert set(v1_settings) == {
+        "context_tokens",
+        "parallel_streams",
+        "cache_precision",
+        "drafting",
+    }
+    assert decode_request(v1_body, protocol_version=1) == load_req
+
+    # Non-empty options on protocol 1 are refused instead of silently dropped.
+    with_options = LoadRequest(
+        sequence=3,
+        build_digest=DIGEST,
+        instance_id="i1",
+        model=MODEL,
+        settings=SETTINGS.model_copy(
+            update={"options": {"threads": 4}, "options_digest": "e" * 64}
+        ),
+    )
+    with pytest.raises(ControlProtocolError) as opt_err:
+        encode_frame(with_options, protocol_version=1)
+    assert opt_err.value.code == "version_unsupported"
+
+    # Incoming v2 options fields on a negotiated v1 stream are rejected.
+    v2_body = _body(encode_frame(with_options, protocol_version=2))
+    with pytest.raises(ControlProtocolError) as wire_err:
+        decode_request(v2_body, protocol_version=1)
+    assert wire_err.value.code == "invalid_frame"
+
+    # Inspect, Prepare, multi-pool EstimateResponse, and v2 error codes are refused on v1.
+    inspect_req = InspectRequest(sequence=4, build_digest=DIGEST, model=MODEL)
+    with pytest.raises(ControlProtocolError):
+        encode_frame(inspect_req, protocol_version=1)
+    with pytest.raises(ControlProtocolError):
+        decode_request(_body(encode_frame(inspect_req)), protocol_version=1)
+
+    multi_est = EstimateResponse(
+        sequence=5,
+        build_digest=DIGEST,
+        pools=(
+            ResourcePoolEstimate(pool="host", load_bytes=1024, steady_bytes=512),
+            ResourcePoolEstimate(
+                pool="gpu", device_index=0, load_bytes=4096, steady_bytes=2048
+            ),
+        ),
+    )
+    with pytest.raises(ControlProtocolError):
+        encode_frame(multi_est, protocol_version=1)
+    with pytest.raises(ControlProtocolError):
+        decode_response(
+            _body(encode_frame(multi_est, protocol_version=2)), protocol_version=1
+        )
+
+    v2_err = ErrorResponse(
+        sequence=6,
+        build_digest=DIGEST,
+        code="settings_invalid",
+        message="bad option",
+    )
+    with pytest.raises(ControlProtocolError):
+        encode_frame(v2_err, protocol_version=1)
+    with pytest.raises(ControlProtocolError):
+        decode_response(
+            _body(encode_frame(v2_err, protocol_version=2)), protocol_version=1
+        )
+
+
+def test_protocol_2_messages_and_settings_drift_verification() -> None:
+    """Protocol 2 round-trips inspect, prepare, multi-pool estimate and options."""
+    opts_digest = "f" * 64
+    v2_settings = LoadSettings(
+        context_tokens=16384,
+        parallel_streams=2,
+        cache_precision="fp8",
+        drafting=True,
+        options={"kv_cache_dtype": "fp8"},
+        options_digest=opts_digest,
+    )
+    est_req = EstimateRequest(
+        sequence=1,
+        build_digest=DIGEST,
+        instance_id="inst-1",
+        model=MODEL,
+        settings=v2_settings,
+    )
+    assert decode_request(_body(encode_frame(est_req, protocol_version=2))) == est_req
+
+    inspect_resp = InspectResponse(
+        sequence=2,
+        build_digest=DIGEST,
+        result="incompatible",
+        reason_code="architecture_unsupported",
+        detail="no mamba2 backend",
+    )
+    assert (
+        decode_response(_body(encode_frame(inspect_resp, protocol_version=2)))
+        == inspect_resp
+    )
+
+    prep_req = PrepareRequest(
+        sequence=3,
+        build_digest=DIGEST,
+        model=MODEL,
+        prepare_key="key-123",
+        cache_directory="/var/cache/skulk/prep",
+        max_bytes=1024 * 1024,
+        options={"kv_cache_dtype": "fp8"},
+        options_digest=opts_digest,
+    )
+    assert decode_request(_body(encode_frame(prep_req, protocol_version=2))) == prep_req
+
+    prep_resp = PrepareResponse(
+        sequence=3,
+        build_digest=DIGEST,
+        prepared_directory="/var/cache/skulk/prep/out",
+        bytes_used=4096,
+        reused=True,
+    )
+    assert (
+        decode_response(_body(encode_frame(prep_resp, protocol_version=2))) == prep_resp
+    )
+
+    multi_est = EstimateResponse(
+        sequence=4,
+        build_digest=DIGEST,
+        pools=(
+            ResourcePoolEstimate(pool="host", load_bytes=100, steady_bytes=80),
+            ResourcePoolEstimate(
+                pool="gpu",
+                device_index=0,
+                load_bytes=200,
+                steady_bytes=150,
+                shared_with_host=True,
+            ),
+        ),
+    )
+    assert (
+        decode_response(_body(encode_frame(multi_est, protocol_version=2))) == multi_est
+    )
+
+    load_resp = LoadResponse(
+        sequence=5,
+        build_digest=DIGEST,
+        endpoint_port=8123,
+        applied=v2_settings,
+    )
+    assert (
+        decode_response(_body(encode_frame(load_resp, protocol_version=2))) == load_resp
+    )
+
+    assert verify_applied_settings(v2_settings, v2_settings, protocol_version=2) is None
+    drifted_opt = v2_settings.model_copy(update={"options": {"kv_cache_dtype": "fp16"}})
+    assert (
+        verify_applied_settings(v2_settings, drifted_opt, protocol_version=2)
+        is not None
+    )
+    drifted_digest = v2_settings.model_copy(update={"options_digest": "0" * 64})
+    assert (
+        verify_applied_settings(v2_settings, drifted_digest, protocol_version=2)
+        is not None
+    )

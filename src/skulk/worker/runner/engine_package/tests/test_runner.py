@@ -10,6 +10,7 @@ over real pipes, processes and HTTP.
 import json
 import os
 import signal
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -227,6 +228,8 @@ while True:
         applied = dict(request["settings"])
         if config["mode"] == "shrink":
             applied["context_tokens"] //= 2
+        if config["mode"] == "drift-options":
+            applied["options"] = {"kv_cache_dtype": "fp16"}
         server = ThreadingHTTPServer(("127.0.0.1", 0), Engine)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         send({**base, "endpoint_port": server.server_address[1], "applied": applied})
@@ -393,7 +396,14 @@ def test_interrupted_unload_still_stops_the_owned_adapter(
     harness = _Harness(tmp_path, monkeypatch, "slow-unload")
     harness.load()
     pid = harness.adapter_pid()
-    child_pid = cast(int, next(entry["engine_child"] for entry in harness.record() if "engine_child" in entry))
+    child_pid = cast(
+        int,
+        next(
+            entry["engine_child"]
+            for entry in harness.record()
+            if "engine_child" in entry
+        ),
+    )
     stop = threading.Event()
 
     def interrupt(_number: int, _frame: object) -> None:
@@ -949,7 +959,8 @@ def test_a_dead_adapter_ends_the_runner(
     harness.load()
     try:
         harness.runner._ensure_server_alive()
-        os.kill(harness.adapter_pid(), signal.SIGKILL)
+        kill_signal = signal.SIGTERM if sys.platform == "win32" else signal.SIGKILL
+        os.kill(harness.adapter_pid(), kill_signal)
         with pytest.raises(RuntimeError, match="health check"):
             harness.runner._ensure_server_alive()
     finally:
@@ -1215,3 +1226,243 @@ def test_incomplete_http_response_settles_engine_work_before_reusing_the_slot(
         loop.join(timeout=10)
         harness.close()
     assert not loop.is_alive()
+
+
+def test_schema_2_runner_sends_stamped_options_and_rejects_drift_or_bad_features(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OP2, VE4: Estimate and load get identical options+digest; drift and unsupported required features fail load."""
+    from skulk.engines.descriptor import parse_engine_descriptor, resolve_engine_options
+    from skulk.engines.estimate import bind_descriptor_load_settings
+    from skulk.extensions.runtime_artifacts import canonical_json
+    from skulk.provisioning.tests.engine_package_fixtures import engine_descriptor_v2
+
+    descriptor_doc = engine_descriptor_v2()
+    parsed_descriptor = parse_engine_descriptor(canonical_json(descriptor_doc))
+    resolved = resolve_engine_options(
+        parsed_descriptor, launch_overrides={"kv_cache_dtype": "fp8"}
+    )
+
+    model_dir = tmp_path / "model-v2"
+    model_dir.mkdir()
+    record_path = tmp_path / "record-v2.jsonl"
+    (model_dir / "mode.json").write_text(
+        json.dumps({"mode": "normal", "record": str(record_path)})
+    )
+    installed = install_test_package(
+        tmp_path,
+        tmp_path / "packages-v2",
+        adapter=ENGINE_ADAPTER,
+        protocol=(2, 2),
+        descriptor=descriptor_doc,
+    )
+
+    def model_path(*_arguments: object, **_keywords: object) -> Path:
+        return model_dir
+
+    def ignore_event(_event: Event) -> None:
+        return None
+
+    monkeypatch.setattr(request_module, "build_model_path", model_path)
+
+    base_bound = _bound()
+    base_shard = base_bound.bound_shard
+    stamped_shard = base_shard.model_copy(
+        update={
+            "resolved_engine_build": installed.digest,
+            "engine_options": resolved.options,
+            "engine_options_digest": resolved.options_digest,
+        }
+    )
+    stamped_instance = get_mlx_ring_instance(
+        INSTANCE, MODEL, {NODE: RUNNER}, {RUNNER: stamped_shard}
+    )
+    bound = BoundInstance(
+        instance=stamped_instance, bound_runner_id=RUNNER, bound_node_id=NODE
+    )
+
+    _, raw_req_settings = request_module.package_load_request(
+        stamped_shard, 8192, installed.claims.drafting
+    )
+    est_settings = bind_descriptor_load_settings(raw_req_settings, installed.descriptor)
+    assert est_settings.options == resolved.options
+    assert est_settings.options_digest == resolved.options_digest
+
+    event_sender, event_receiver = mp_channel[Event]()
+    task_sender, task_receiver = mp_channel[Task]()
+    cancel_sender, cancel_receiver = mp_channel[TaskId]()
+    monkeypatch.setattr(event_sender, "send", ignore_event)
+    runner = Runner(
+        bound,
+        event_sender,
+        task_receiver,
+        cancel_receiver,
+        installed,
+        context_token_limit=8192,
+        state_root=tmp_path / "state-v2",
+    )
+    try:
+        runner.handle_task(LoadModel(instance_id=INSTANCE))
+        entries = [
+            cast("dict[str, object]", json.loads(line))
+            for line in record_path.read_text().splitlines()
+        ]
+        load_entry = cast("dict[str, object]", entries[0]["load"])
+        assert load_entry["settings"] == est_settings.model_dump()
+    finally:
+        runner._teardown_server()
+        for ch in (
+            event_sender,
+            event_receiver,
+            task_sender,
+            task_receiver,
+            cancel_sender,
+            cancel_receiver,
+        ):
+            ch.close()
+
+    # Options drift returned in LoadResponse.applied fails with settings_changed.
+    (model_dir / "mode.json").write_text(
+        json.dumps({"mode": "drift-options", "record": str(record_path)})
+    )
+    event_sender2, event_receiver2 = mp_channel[Event]()
+    task_sender2, task_receiver2 = mp_channel[Task]()
+    cancel_sender2, cancel_receiver2 = mp_channel[TaskId]()
+    monkeypatch.setattr(event_sender2, "send", ignore_event)
+    drift_runner = Runner(
+        bound,
+        event_sender2,
+        task_receiver2,
+        cancel_receiver2,
+        installed,
+        context_token_limit=8192,
+        state_root=tmp_path / "state-v2-drift",
+    )
+    try:
+        with pytest.raises(RuntimeError) as drift_err:
+            drift_runner.handle_task(LoadModel(instance_id=INSTANCE))
+        assert engine_load_refusal_code(str(drift_err.value)) == "settings_changed"
+    finally:
+        drift_runner._teardown_server()
+        for ch in (
+            event_sender2,
+            event_receiver2,
+            task_sender2,
+            task_receiver2,
+            cancel_sender2,
+            cancel_receiver2,
+        ):
+            ch.close()
+
+    # Unknown or unimplemented required_feature on 'chat' fails load with
+    # feature_unsupported, while optional unimplemented features still load.
+    optional_tools_doc = engine_descriptor_v2()
+    optional_tools_doc["operations"] = {
+        "chat": {
+            "interface_version": 2,
+            "features": ["text", "tools", "images", "logprobs"],
+            "required_features": [],
+        }
+    }
+    optional_installed = install_test_package(
+        tmp_path,
+        tmp_path / "packages-v2-opt-tools",
+        adapter=ENGINE_ADAPTER,
+        protocol=(2, 2),
+        descriptor=optional_tools_doc,
+    )
+    (model_dir / "mode.json").write_text(
+        json.dumps({"mode": "normal", "record": str(record_path)})
+    )
+    opt_sender, opt_receiver = mp_channel[Event]()
+    opt_task_sender, opt_task_receiver = mp_channel[Task]()
+    opt_cancel_sender, opt_cancel_receiver = mp_channel[TaskId]()
+    monkeypatch.setattr(opt_sender, "send", ignore_event)
+    opt_runner = Runner(
+        bound.model_copy(
+            update={
+                "instance": get_mlx_ring_instance(
+                    INSTANCE,
+                    MODEL,
+                    {NODE: RUNNER},
+                    {
+                        RUNNER: stamped_shard.model_copy(
+                            update={"resolved_engine_build": optional_installed.digest}
+                        )
+                    },
+                )
+            }
+        ),
+        opt_sender,
+        opt_task_receiver,
+        opt_cancel_receiver,
+        optional_installed,
+        context_token_limit=8192,
+        state_root=tmp_path / "state-v2-opt-tools",
+    )
+    try:
+        opt_runner.handle_task(LoadModel(instance_id=INSTANCE))
+        assert opt_runner.base_url is not None
+    finally:
+        opt_runner._teardown_server()
+        for ch in (
+            opt_sender,
+            opt_receiver,
+            opt_task_sender,
+            opt_task_receiver,
+            opt_cancel_sender,
+            opt_cancel_receiver,
+        ):
+            ch.close()
+
+    for unimplemented_required in (
+        "tools",
+        "images",
+        "logprobs",
+        "unknown_mandatory_feature",
+    ):
+        bad_feat_doc = engine_descriptor_v2()
+        bad_feat_doc["operations"] = {
+            "chat": {
+                "interface_version": 2,
+                "features": ["text", unimplemented_required],
+                "required_features": [unimplemented_required],
+            }
+        }
+        bad_installed = install_test_package(
+            tmp_path,
+            tmp_path / f"packages-v2-feat-{unimplemented_required}",
+            adapter=ENGINE_ADAPTER,
+            protocol=(2, 2),
+            descriptor=bad_feat_doc,
+        )
+        event_sender3, event_receiver3 = mp_channel[Event]()
+        task_sender3, task_receiver3 = mp_channel[Task]()
+        cancel_sender3, cancel_receiver3 = mp_channel[TaskId]()
+        monkeypatch.setattr(event_sender3, "send", ignore_event)
+        feat_runner = Runner(
+            _bound(),
+            event_sender3,
+            task_receiver3,
+            cancel_receiver3,
+            bad_installed,
+            context_token_limit=8192,
+            state_root=tmp_path / f"state-v2-feat-{unimplemented_required}",
+        )
+        try:
+            with pytest.raises(RuntimeError) as feat_err:
+                feat_runner.handle_task(LoadModel(instance_id=INSTANCE))
+            assert (
+                engine_load_refusal_code(str(feat_err.value)) == "feature_unsupported"
+            )
+        finally:
+            feat_runner._teardown_server()
+            for ch in (
+                event_sender3,
+                event_receiver3,
+                task_sender3,
+                task_receiver3,
+                cancel_sender3,
+                cancel_receiver3,
+            ):
+                ch.close()
