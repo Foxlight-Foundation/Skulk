@@ -1,6 +1,7 @@
 """What a node reports about engine packages: the ones it holds and the ones it may install."""
 
 import json
+from collections.abc import Iterable
 from typing import Final, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
@@ -17,6 +18,12 @@ MAX_REPORTED_ENGINE_BUILDS: Final = 16
 MAX_REPORTED_UNSUPPORTED_MODELS: Final = 32
 """Most models one lane reports as refused by one of its builds."""
 
+MAX_ENGINE_OPERATIONS: Final = 128
+"""Most engine package operations one node retains in its bounded registry."""
+
+MAX_REPORTED_ENGINE_OPERATIONS: Final = 32
+"""Most active and recent engine package operations reported in telemetry."""
+
 UNSUPPORTED_MODEL_CODE: Final = "unsupported_model"
 """The refusal code that says a build cannot load a model at all. It is the
 one refusal a node remembers and placement acts on: it depends on the build
@@ -30,11 +37,40 @@ ENGINE_BUILD_PATTERN: Final = _DIGEST
 ENGINE_ID_PATTERN: Final = r"^[a-z0-9]+(?:-[a-z0-9]+)*\.[a-z0-9]+(?:_[a-z0-9]+)*$"
 """Shape of ``publisher.engine``, the same one a signed manifest must have."""
 
+ENGINE_OPERATION_ID_PATTERN: Final = r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+"""Shape of a caller-supplied or generated idempotent operation identifier."""
+
 EnginePackageLane = Literal["metal", "cuda", "rocm", "vulkan", "cpu"]
 """The accelerator classes a package build may execute on."""
 
+EnginePackageChannel = Literal["stable", "candidate"]
+"""Promotion channel of a published package build."""
+
+EnginePackageStatus = Literal["active", "staged", "unusable", "offered"]
+"""Lifecycle status of one package lane on one node."""
+
 EnginePackageAction = Literal["activate", "rollback", "remove"]
 """What a person may ask a node to do with a package it holds."""
+
+EnginePackageOperationKind = Literal[
+    "stage", "update", "activate", "rollback", "remove", "refresh"
+]
+"""All bounded engine package operations a node's update service tracks."""
+
+EnginePackageOperationPhase = Literal[
+    "queued",
+    "verifying_metadata",
+    "downloading",
+    "unpacking",
+    "activating",
+    "completed",
+    "cancelled",
+    "failed",
+]
+"""Progress and terminal phases of one engine package operation."""
+
+EnginePinAction = Literal["keep", "pin_target", "clear"]
+"""How a guarded activation or rollback interacts with the lane's pin."""
 
 
 def _is_none(value: object) -> bool:
@@ -140,9 +176,11 @@ class NodeEnginePackage(CamelCaseModel):
         max_length=96,
         description="The backend tag placements are stamped with, such as tensorfold-rocm.",
     )
-    status: Literal["active", "unusable", "offered"] = Field(
+    status: EnginePackageStatus = Field(
         description=(
             "active: the node holds a usable build and new launches use it. "
+            "staged: the node holds intact build(s) on disk without an active "
+            "selection yet. "
             "unusable: the node holds a build it cannot offer; see problem. "
             "offered: the node holds none and may install this build when a "
             "model placed there needs it."
@@ -154,7 +192,7 @@ class NodeEnginePackage(CamelCaseModel):
         description=(
             "Manifest digest of the active or offered build, which is the "
             "build identity stamped on a placement. Absent when the node "
-            "cannot tell which build is active."
+            "cannot tell which build is active or when builds are only staged."
         ),
     )
     engine_version: str | None = Field(
@@ -172,7 +210,7 @@ class NodeEnginePackage(CamelCaseModel):
         max_length=64,
         description="Trust ID of the publisher that signed the active build.",
     )
-    channel: Literal["stable", "candidate"] | None = Field(
+    channel: EnginePackageChannel | None = Field(
         default=None,
         description="How far an offered build is promoted. Absent for a held build.",
     )
@@ -185,6 +223,58 @@ class NodeEnginePackage(CamelCaseModel):
         default=None,
         pattern=_DIGEST,
         description="The build a rollback would return to, when one is kept.",
+    )
+    pinned_build: str | None = Field(
+        default=None,
+        pattern=_DIGEST,
+        description=(
+            "Manifest digest pinned for this node, engine and lane, or null "
+            "when unpinned."
+        ),
+    )
+    pin_revision: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Monotonic pin policy revision for this node, engine and lane "
+            "(0 when never pinned; advances on every pin or unpin change)."
+        ),
+    )
+    available_build: str | None = Field(
+        default=None,
+        pattern=_DIGEST,
+        description=(
+            "Recommended manifest digest for this host in the followed channel "
+            "from the node's kept verified index, even when already installed."
+        ),
+    )
+    available_engine_version: str | None = Field(
+        default=None,
+        max_length=64,
+        description="Engine version of available_build from the kept verified index.",
+    )
+    available_generation: int | None = Field(
+        default=None,
+        ge=1,
+        description="Package generation of available_build from the kept verified index.",
+    )
+    available_channel: EnginePackageChannel | None = Field(
+        default=None,
+        description="Promotion channel of available_build from the kept verified index.",
+    )
+    available_download_bytes: int | None = Field(
+        default=None,
+        ge=0,
+        description="Download bytes declared by the index for available_build.",
+    )
+    update_available: bool = Field(
+        default=False,
+        description=(
+            "True for a held lane when the node's kept verified index offers a "
+            "compatible build in the followed channel with a newer generation "
+            "or a distinct preferred digest for this host than the active build "
+            "(reported independently of whether the lane is pinned)."
+        ),
     )
     problem: str | None = Field(
         default=None,
@@ -258,3 +348,108 @@ class NodeEnginePackage(CamelCaseModel):
         except (EnginePackageRefusedError, TypeError, ValueError) as error:
             raise ValueError(str(error)) from None
         return cast("dict[str, JsonValue]", parsed.model_dump(mode="json"))
+
+    @field_validator(
+        "installed_builds",
+        "load_results",
+        "unsupported_models",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_tuple_fields(cls, value: object) -> object:
+        # Strict mode rejects a list where a tuple is declared, but JSON wire
+        # payloads decoded through NodeResources validators arrive as lists.
+        if isinstance(value, list):
+            return tuple(cast("Iterable[object]", value))
+        return value
+
+
+class EnginePackageOperation(CamelCaseModel):
+    """Bounded progress and outcome record for one engine package operation."""
+
+    model_config = ConfigDict(frozen=True)
+
+    operation_id: str = Field(
+        pattern=ENGINE_OPERATION_ID_PATTERN,
+        description="Caller-supplied or generated idempotent operation identifier.",
+    )
+    node_id: str = Field(
+        min_length=1,
+        max_length=128,
+        description="Node executing the operation.",
+    )
+    engine_id: str | None = Field(
+        default=None,
+        max_length=64,
+        pattern=ENGINE_ID_PATTERN,
+        description="Target publisher.engine identity, or null for node discovery refresh.",
+    )
+    lane: EnginePackageLane | None = Field(
+        default=None,
+        description="Target accelerator class, or null for node discovery refresh.",
+    )
+    kind: EnginePackageOperationKind = Field(
+        description="Operation kind: stage, update, activate, rollback, remove or refresh."
+    )
+    target_build: str | None = Field(
+        default=None,
+        pattern=_DIGEST,
+        description="Resolved exact manifest digest targeted by the operation, when applicable.",
+    )
+    expected_active_build: str | None = Field(
+        default=None,
+        pattern=_DIGEST,
+        description="Active build digest asserted by the caller before activation or rollback.",
+    )
+    require_expected_active_build: bool = Field(
+        default=False,
+        description="Whether expected_active_build (including null) was explicitly asserted.",
+    )
+    phase: EnginePackageOperationPhase = Field(
+        description="Current execution or terminal phase."
+    )
+    bytes_downloaded: int = Field(
+        default=0,
+        ge=0,
+        description="Package bytes downloaded so far during staging.",
+    )
+    bytes_total: int | None = Field(
+        default=None,
+        ge=0,
+        description="Total package bytes expected to download, once manifest is verified.",
+    )
+    committed_active_build: str | None = Field(
+        default=None,
+        pattern=_DIGEST,
+        description=(
+            "Active build digest committed by an atomic pointer flip. Present "
+            "once activation commits, even if a late cancellation arrived at or "
+            "after the flip."
+        ),
+    )
+    error_code: str | None = Field(
+        default=None,
+        max_length=64,
+        pattern=r"^[a-z_]+$",
+        description="Typed refusal or failure code when phase is cancelled or failed.",
+    )
+    message: str | None = Field(
+        default=None,
+        max_length=512,
+        description="Path-free operator summary of the failure or outcome.",
+    )
+    started_at_unix_ms: int = Field(
+        default=0,
+        ge=0,
+        description="When the operation entered the node's registry.",
+    )
+    updated_at_unix_ms: int = Field(
+        default=0,
+        ge=0,
+        description="When the operation last changed phase or progress.",
+    )
+
+    @property
+    def is_terminal(self) -> bool:
+        """Whether the operation has reached a final terminal phase."""
+        return self.phase in ("completed", "cancelled", "failed")

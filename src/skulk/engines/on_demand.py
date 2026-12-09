@@ -25,7 +25,7 @@ import platform
 import sys
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Final, final
 
@@ -34,6 +34,7 @@ import yaml
 from loguru import logger
 from pydantic import ValidationError
 
+from skulk.engines.inventory import installed_engine_for_backend
 from skulk.engines.protocol import PROTOCOL_VERSIONS_SUPPORTED
 from skulk.extensions.capability_store import (
     StoreTrustClient,
@@ -55,20 +56,32 @@ from skulk.provisioning.engine_install import (
     InstalledEngine,
     activate_engine_generation,
     install_engine_package,
+    installed_engine_generation,
+    verify_installed_engine,
 )
 from skulk.provisioning.engine_packages import (
     MAX_ENGINE_MANIFEST_BYTES,
     EngineHost,
+    EngineHostRequirements,
     EngineLane,
     EnginePackageRefusedError,
     check_engine_host,
+    engine_host_refusal,
     verify_engine_manifest,
 )
 from skulk.provisioning.engine_trust import engine_trust_client, load_engine_trust
 from skulk.provisioning.llama_server import AUTOPROVISION_OPT_OUT_ENV
-from skulk.shared.backends import engine_packages_disabled
-from skulk.shared.types.engine_packages import NodeEnginePackage
+from skulk.shared.backends import engine_packages_disabled, package_engine_of
+from skulk.shared.models.engine_memory_settings import (
+    engine_package_memory_settings,
+)
+from skulk.shared.types.engine_packages import (
+    MAX_NODE_ENGINE_PACKAGES,
+    NodeEnginePackage,
+)
+from skulk.shared.types.engine_pins import EnginePackagePin, with_engine_pins
 from skulk.shared.types.node_facts import NodeFacts
+from skulk.shared.types.profiling import NodeResources
 from skulk.shared.version import get_skulk_version
 from skulk.store.config import (
     SkulkConfig,
@@ -191,6 +204,38 @@ def engine_host_of(
     )
 
 
+def retained_engine_trust_or_none(
+    trust_client: StoreTrustClient | None = None,
+) -> RuntimeTrust | None:
+    """Read the retained engine trust without network I/O or expiry failure."""
+    reader = trust_client if trust_client is not None else engine_trust_client()
+    try:
+        return reader.last_known_good(now=0)
+    except (StoreTrustUnavailableError, OSError, ValueError):
+        return None
+
+
+def check_installed_build_not_revoked(
+    installed: InstalledEngine,
+    trust: RuntimeTrust | None,
+) -> None:
+    """Refuse an installed build whose publisher or artifacts were revoked."""
+    if trust is None:
+        return
+    claims = installed.claims
+    if claims.publisher in trust.revoked_publishers:
+        raise EnginePackageRefusedError(
+            "trust_refused", "the publisher of this engine build has been revoked"
+        )
+    pinned = {installed.digest, claims.archive.sha256, claims.adapter.sha256} | {
+        requirement.sha256 for requirement in claims.external_requirements
+    }
+    if pinned & set(trust.revoked_artifacts):
+        raise EnginePackageRefusedError(
+            "artifact_revoked", "the package or one of its files has been revoked"
+        )
+
+
 def _kept_index(
     trust_client: StoreTrustClient | None,
     index_client: EngineIndexClient | None,
@@ -206,7 +251,7 @@ def _kept_index(
         return None
 
 
-def engine_package_offers(
+def recommended_engine_packages(
     facts: NodeFacts,
     *,
     environ: Mapping[str, str] | None = None,
@@ -216,28 +261,16 @@ def engine_package_offers(
     platform_name: str | None = None,
     now: int | None = None,
 ) -> dict[str, EngineIndexEntry]:
-    """The package builds this node would install on demand, by backend tag.
+    """Return the followed-channel recommended build per backend tag from cache.
 
-    Reads only the kept package list. A tag the node already holds a package
-    for is not offered again: moving an installed engine to a newer build is
-    an explicit action, never a side effect of launching a model. A packaged
-    Skulk cannot run a Python adapter, so it is offered none.
-
-    Args:
-        facts: The node's observed facts, including the packages it holds.
-        environ: Environment to read switches from; the process's by default.
-        channels: The channels to offer from; the cluster setting by default.
-        trust_client: Engine trust reader, for tests.
-        index_client: Package list reader, for tests.
-        platform_name: Artifact family, for tests.
-        now: Unix time for expiry checks; the current time by default.
-
-    Returns:
-        The chosen build for each backend tag. Empty when nothing is offered,
-        for any reason; a problem with the optional package list never stops
-        a node from gathering its facts.
+    Unlike ``engine_package_offers``, this includes backend tags the node
+    already holds on disk so update inventory reports newer channel builds
+    independently of active and pinned builds (UP1). Never touches the network.
     """
-    if not on_demand_gates_pass(environ):
+    env = os.environ if environ is None else environ
+    if engine_packages_disabled() or env.get(
+        "SKULK_NODE_PARTICIPATION", ""
+    ).strip().lower() not in ("", "full"):
         return {}
     host = engine_host_of(facts, platform_name=platform_name)
     if host is None:
@@ -257,17 +290,207 @@ def engine_package_offers(
             host,
             channels=channels if channels is not None else followed_channels(),
         ).items()
-        if tag not in facts.engine_package_builds
-        and not (packaged and entry.adapter_python_requires is not None)
+        if not (packaged and entry.adapter_python_requires is not None)
     }
+
+
+def _staged_entry_for_pin(
+    engine_id: str,
+    lane: EngineLane,
+    digest: str,
+    host: EngineHost,
+    *,
+    packaged: bool,
+    trust: RuntimeTrust | None,
+    root: Path,
+) -> EngineIndexEntry | None:
+    """Synthesize an offer entry for a pinned build already staged on disk."""
+    try:
+        installed = installed_engine_generation(engine_id, lane, digest, root=root)
+        check_installed_build_not_revoked(installed, trust)
+    except (EnginePackageRefusedError, OSError):
+        return None
+    claims = installed.claims
+    if (
+        claims.engine_id != engine_id
+        or claims.lane != lane
+        or (packaged and claims.adapter.python_requires is not None)
+    ):
+        return None
+    needs = EngineHostRequirements(
+        platform=claims.platform,
+        lane=claims.lane,
+        compute_targets=claims.compute_targets,
+        skulk_versions=claims.skulk_versions,
+        control_protocol=claims.control_protocol,
+        python_requires=claims.adapter.python_requires,
+    )
+    if engine_host_refusal(needs, host) is not None:
+        return None
+    total_download = max(
+        1,
+        claims.archive.size
+        + claims.adapter.size
+        + sum(req.size for req in claims.external_requirements),
+    )
+    return EngineIndexEntry(
+        engine_id=claims.engine_id,
+        engine_version=claims.engine_version,
+        generation=claims.generation,
+        channel="stable",
+        platform=claims.platform,
+        lane=claims.lane,
+        compute_targets=claims.compute_targets,
+        skulk_versions=claims.skulk_versions,
+        control_protocol=claims.control_protocol,
+        adapter_python_requires=claims.adapter.python_requires,
+        manifest_digest=installed.digest,
+        directory=f"{claims.engine_id}/{claims.lane}/{installed.digest}",
+        download_bytes=total_download,
+        conservative_overhead_bytes=claims.conservative_overhead_bytes,
+    )
+
+
+def engine_package_offers(
+    facts: NodeFacts,
+    *,
+    environ: Mapping[str, str] | None = None,
+    channels: frozenset[EngineChannel] | None = None,
+    trust_client: StoreTrustClient | None = None,
+    index_client: EngineIndexClient | None = None,
+    platform_name: str | None = None,
+    now: int | None = None,
+    pinned_builds: Mapping[tuple[str, str], str] | None = None,
+    root: Path = ENGINE_PACKAGES_DIR,
+) -> dict[str, EngineIndexEntry]:
+    """The package builds this node would install on demand, by backend tag.
+
+    Reads only the kept package list (and staged generations on disk when a
+    lane is pinned). A tag the node already holds an active package for is not
+    offered again: moving an installed engine to a newer build is an explicit
+    action, never a side effect of launching a model. When a lane is pinned to
+    an exact build ``P``, first-use selection offers ``P`` only and never falls
+    back to an unpinned newer recommendation.
+    """
+    if not on_demand_gates_pass(environ):
+        return {}
+    host = engine_host_of(facts, platform_name=platform_name)
+    if host is None:
+        return {}
+    current = now if now is not None else int(time.time())
+    try:
+        index = _kept_index(trust_client, index_client, current)
+    except (OSError, ValueError):
+        index = None
+    if index is None and not pinned_builds:
+        return {}
+    packaged = bool(getattr(sys, "frozen", False))
+    chosen: dict[str, EngineIndexEntry] = (
+        {
+            tag: entry
+            for tag, entry in installable_engine_packages(
+                index,
+                host,
+                channels=channels if channels is not None else followed_channels(),
+            ).items()
+            if tag not in facts.engine_package_builds
+            and not (packaged and entry.adapter_python_requires is not None)
+        }
+        if index is not None
+        else {}
+    )
+    if not pinned_builds:
+        return chosen
+    retained_trust = retained_engine_trust_or_none(trust_client)
+    for (engine_id, raw_lane), pinned_digest in sorted(pinned_builds.items()):
+        if "." not in engine_id:
+            continue
+        engine_name = engine_id.split(".", 1)[1]
+        tag = f"{engine_name}-{raw_lane}"
+        existing = chosen.get(tag)
+        if existing is not None and (
+            existing.engine_id == engine_id and existing.lane == raw_lane
+        ):
+            chosen.pop(tag, None)
+        if (
+            tag in facts.engine_package_builds
+            or package_engine_of(tag) != engine_name
+        ):
+            continue
+        matched: EngineIndexEntry | None = None
+        if index is not None:
+            matched = next(
+                (
+                    candidate
+                    for candidate in index.claims.entries
+                    if candidate.engine_id == engine_id
+                    and candidate.lane == raw_lane
+                    and candidate.manifest_digest == pinned_digest
+                    and engine_host_refusal(candidate.requirements, host) is None
+                    and not (
+                        packaged and candidate.adapter_python_requires is not None
+                    )
+                ),
+                None,
+            )
+        if matched is None and raw_lane in ("metal", "cuda", "rocm", "vulkan", "cpu"):
+            matched = _staged_entry_for_pin(
+                engine_id,
+                raw_lane,
+                pinned_digest,
+                host,
+                packaged=packaged,
+                trust=retained_trust,
+                root=root,
+            )
+        if matched is not None:
+            chosen[tag] = matched
+    return chosen
+
+
+def _update_is_available(
+    package: NodeEnginePackage, recommended: EngineIndexEntry
+) -> bool:
+    """Whether ``recommended`` represents an available update for ``package``."""
+    if package.status == "offered":
+        return (
+            recommended.manifest_digest != package.build
+            and (
+                package.generation is None
+                or recommended.generation >= package.generation
+            )
+        )
+    if package.status == "active":
+        return (
+            recommended.manifest_digest != package.build
+            and (
+                package.generation is None
+                or recommended.generation >= package.generation
+            )
+        )
+    if package.status == "staged":
+        return recommended.manifest_digest not in package.installed_builds
+    return recommended.manifest_digest != package.build
 
 
 def offered_engine_package_reports(
     offers: Mapping[str, EngineIndexEntry],
+    *,
+    recommendations: Mapping[str, EngineIndexEntry] | None = None,
 ) -> tuple[NodeEnginePackage, ...]:
     """Each offered build as the cluster's engines report shows it, by tag."""
-    return tuple(
-        NodeEnginePackage(
+    reports: list[NodeEnginePackage] = []
+    for tag, entry in sorted(offers.items()):
+        rec = (
+            recommendations.get(tag)
+            if recommendations is not None
+            else entry
+        )
+        if rec is not None and (
+            rec.engine_id != entry.engine_id or rec.lane != entry.lane
+        ):
+            rec = None
+        base = NodeEnginePackage(
             engine_id=entry.engine_id,
             lane=entry.lane,
             backend_tag=tag,
@@ -278,8 +501,196 @@ def offered_engine_package_reports(
             channel=entry.channel,
             download_bytes=entry.download_bytes,
             overhead_bytes=entry.conservative_overhead_bytes,
+            available_build=None if rec is None else rec.manifest_digest,
+            available_engine_version=None if rec is None else rec.engine_version,
+            available_generation=None if rec is None else rec.generation,
+            available_channel=None if rec is None else rec.channel,
+            available_download_bytes=None if rec is None else rec.download_bytes,
         )
-        for tag, entry in sorted(offers.items())
+        if rec is not None and _update_is_available(base, rec):
+            base = base.model_copy(update={"update_available": True})
+        reports.append(base)
+    return tuple(reports)
+
+
+def with_available_engine_updates(
+    held: Sequence[NodeEnginePackage],
+    offers: Mapping[str, EngineIndexEntry],
+    recommendations: Mapping[str, EngineIndexEntry] | None = None,
+) -> tuple[NodeEnginePackage, ...]:
+    """Combine disk-held lanes with first-use offers and channel update truth."""
+    recs = recommendations if recommendations is not None else offers
+    combined: list[NodeEnginePackage] = []
+    held_lanes: set[tuple[str, str]] = set()
+    for package in held:
+        held_lanes.add((package.engine_id, package.lane))
+        rec = recs.get(package.backend_tag)
+        if rec is not None and (
+            rec.engine_id != package.engine_id or rec.lane != package.lane
+        ):
+            rec = None
+        offer = offers.get(package.backend_tag)
+        if offer is not None and (
+            offer.engine_id != package.engine_id or offer.lane != package.lane
+        ):
+            offer = None
+        updates: dict[str, object] = {}
+        if rec is not None:
+            updates["available_build"] = rec.manifest_digest
+            updates["available_engine_version"] = rec.engine_version
+            updates["available_generation"] = rec.generation
+            updates["available_channel"] = rec.channel
+            updates["available_download_bytes"] = rec.download_bytes
+            updates["update_available"] = _update_is_available(package, rec)
+        if (
+            package.status == "staged"
+            and offer is not None
+            and package.overhead_bytes is None
+        ):
+            updates["overhead_bytes"] = offer.conservative_overhead_bytes
+        combined.append(package.model_copy(update=updates) if updates else package)
+    for report in offered_engine_package_reports(offers, recommendations=recs):
+        if (report.engine_id, report.lane) not in held_lanes:
+            combined.append(report)
+    combined.sort(key=lambda package: (package.engine_id, package.lane))
+    return tuple(combined[:MAX_NODE_ENGINE_PACKAGES])
+
+
+def constrain_resources_to_pins(
+    resources: NodeResources,
+    pins_for_node: Mapping[str, EnginePackagePin] | None,
+    *,
+    root: Path = ENGINE_PACKAGES_DIR,
+) -> NodeResources:
+    """Overlay ``pins_for_node`` onto ``resources`` and constrain effective builds."""
+    if not pins_for_node:
+        return resources
+    packages = list(with_engine_pins(resources.engine_packages, pins_for_node))
+    backends = set(resources.backends)
+    on_demand = set(resources.on_demand_backends)
+    engine_builds = dict(resources.engine_builds)
+    installable = dict(resources.installable_engine_builds)
+    memory_settings = dict(resources.engine_memory_settings)
+    changed = packages != list(resources.engine_packages)
+    for pin in pins_for_node.values():
+        pinned = pin.pinned_build
+        if pinned is None:
+            continue
+        tag = pin.backend_tag
+        if package_engine_of(tag) != pin.engine_id.split(".", 1)[1]:
+            continue
+        pkg_idx = next(
+            (
+                idx
+                for idx, pkg in enumerate(packages)
+                if pkg.engine_id == pin.engine_id and pkg.lane == pin.lane
+            ),
+            None,
+        )
+        package_row = None if pkg_idx is None else packages[pkg_idx]
+        on_disk = (
+            package_row is not None and pinned in package_row.installed_builds
+        )
+        if tag in backends and tag not in on_demand:
+            if engine_builds.get(tag) == pinned:
+                continue
+            if on_disk:
+                engine_builds[tag] = pinned
+                pinned_overhead = engine_package_overhead_bytes_for_build(
+                    tag, pinned, root=root
+                )
+                if pinned_overhead is not None:
+                    memory_settings[tag] = engine_package_memory_settings(
+                        pinned_overhead
+                    )
+                changed = True
+            else:
+                backends.discard(tag)
+                engine_builds.pop(tag, None)
+                changed = True
+        elif tag in on_demand or (
+            package_row is not None and package_row.status == "staged"
+        ):
+            published = published_engine_package(pinned)
+            in_index = (
+                published is not None
+                and published.engine_id == pin.engine_id
+                and published.lane == pin.lane
+            )
+            if on_disk or in_index:
+                if installable.get(tag) != pinned or tag not in on_demand:
+                    backends.add(tag)
+                    on_demand.add(tag)
+                    installable[tag] = pinned
+                    pinned_overhead = (
+                        published.conservative_overhead_bytes
+                        if in_index and published is not None
+                        else engine_package_overhead_bytes_for_build(
+                            tag, pinned, root=root
+                        )
+                    )
+                    if pinned_overhead is not None:
+                        memory_settings[tag] = engine_package_memory_settings(
+                            pinned_overhead
+                        )
+                    elif (
+                        package_row is not None
+                        and package_row.overhead_bytes is not None
+                    ):
+                        memory_settings[tag] = engine_package_memory_settings(
+                            package_row.overhead_bytes
+                        )
+                    changed = True
+                if (
+                    pkg_idx is not None
+                    and package_row is not None
+                    and package_row.status == "offered"
+                    and package_row.build != pinned
+                    and in_index
+                    and published is not None
+                ):
+                    packages[pkg_idx] = package_row.model_copy(
+                        update={
+                            "build": published.manifest_digest,
+                            "engine_version": published.engine_version,
+                            "generation": published.generation,
+                            "channel": published.channel,
+                            "download_bytes": published.download_bytes,
+                            "overhead_bytes": published.conservative_overhead_bytes,
+                            "update_available": (
+                                package_row.available_build is not None
+                                and package_row.available_build
+                                != published.manifest_digest
+                                and (
+                                    package_row.available_generation is None
+                                    or package_row.available_generation
+                                    >= published.generation
+                                )
+                            ),
+                        }
+                    )
+                    changed = True
+            else:
+                if (
+                    tag in backends
+                    or tag in on_demand
+                    or tag in installable
+                ):
+                    backends.discard(tag)
+                    on_demand.discard(tag)
+                    installable.pop(tag, None)
+                    changed = True
+    if not changed:
+        return resources
+    return resources.model_copy(
+        update={
+            "backends": frozenset(backends),
+            "on_demand_backends": frozenset(on_demand),
+            "engine_builds": engine_builds,
+            "installable_engine_builds": installable,
+            "engine_memory_settings": memory_settings,
+            "engine_packages": tuple(packages),
+        }
     )
 
 
@@ -319,6 +730,87 @@ def published_engine_package(
         ),
         None,
     )
+
+
+def engine_package_overhead_bytes_for_build(
+    backend_tag: str,
+    build_digest: str | None,
+    *,
+    fallback_overheads: Mapping[str, int] | None = None,
+    root: Path = ENGINE_PACKAGES_DIR,
+    trust_client: StoreTrustClient | None = None,
+    index_client: EngineIndexClient | None = None,
+    now: int | None = None,
+) -> int | None:
+    """Resolve ``conservative_overhead_bytes`` for ``(backend_tag, build_digest)``.
+
+    Reads the installed generation's verified manifest on disk first (including
+    side-by-side non-active or staged generations), then the kept verified index
+    entry for ``build_digest``, and finally falls back to ``fallback_overheads``
+    when ``build_digest`` is ``None`` or cannot be found on disk or in the kept
+    index.
+    """
+    if package_engine_of(backend_tag) is None:
+        return None
+    if (
+        build_digest is not None
+        and len(build_digest) == 64
+        and set(build_digest) <= set("0123456789abcdef")
+    ):
+        try:
+            installed = installed_engine_for_backend(
+                backend_tag, build_digest, root=root
+            )
+        except EnginePackageRefusedError:
+            installed = None
+        if installed is not None and installed.digest == build_digest:
+            return installed.claims.conservative_overhead_bytes
+        if not engine_packages_disabled() and root.is_dir() and not root.is_symlink():
+            try:
+                engine_dirs = sorted(root.iterdir())
+            except OSError:
+                engine_dirs = []
+            for engine_dir in engine_dirs:
+                if (
+                    not engine_dir.is_dir()
+                    or engine_dir.is_symlink()
+                    or "." not in engine_dir.name
+                ):
+                    continue
+                try:
+                    lane_dirs = sorted(engine_dir.iterdir())
+                except OSError:
+                    continue
+                for lane_dir in lane_dirs:
+                    candidate = lane_dir / build_digest
+                    if (
+                        lane_dir.name not in ("metal", "cuda", "rocm", "vulkan", "cpu")
+                        or f"{engine_dir.name.split('.', 1)[1]}-{lane_dir.name}"
+                        != backend_tag
+                        or not candidate.is_dir()
+                        or candidate.is_symlink()
+                    ):
+                        continue
+                    try:
+                        staged = verify_installed_engine(candidate, deep=False)
+                    except EnginePackageRefusedError:
+                        continue
+                    if (
+                        staged.digest == build_digest
+                        and staged.claims.backend_tag == backend_tag
+                    ):
+                        return staged.claims.conservative_overhead_bytes
+        published = published_engine_package(
+            build_digest,
+            trust_client=trust_client,
+            index_client=index_client,
+            now=now,
+        )
+        if published is not None and published.backend_tag == backend_tag:
+            return published.conservative_overhead_bytes
+    if fallback_overheads is not None:
+        return fallback_overheads.get(backend_tag)
+    return None
 
 
 _KNOWN_DOWNLOAD_BYTES: Final[dict[str, int]] = {}
@@ -453,6 +945,54 @@ def install_engine_package_on_demand(
             "the host check", "no engine package is built for this operating system"
         )
     current = now if now is not None else int(time.time())
+    retained_trust = retained_engine_trust_or_none(trust_client)
+    if root.is_dir() and not root.is_symlink():
+        for engine_dir in sorted(root.iterdir()):
+            if not engine_dir.is_dir() or engine_dir.is_symlink() or "." not in engine_dir.name:
+                continue
+            for lane_dir in sorted(engine_dir.iterdir()):
+                if (
+                    lane_dir.name not in ("metal", "cuda", "rocm", "vulkan", "cpu")
+                    or f"{engine_dir.name.split('.', 1)[1]}-{lane_dir.name}" != backend_tag
+                    or not (lane_dir / expected_build).is_dir()
+                ):
+                    continue
+                try:
+                    staged = verify_installed_engine(
+                        lane_dir / expected_build, deep=True
+                    )
+                except EnginePackageRefusedError:
+                    continue
+                try:
+                    check_installed_build_not_revoked(staged, retained_trust)
+                    refusal = engine_host_refusal(
+                        EngineHostRequirements(
+                            platform=staged.claims.platform,
+                            lane=staged.claims.lane,
+                            compute_targets=staged.claims.compute_targets,
+                            skulk_versions=staged.claims.skulk_versions,
+                            control_protocol=staged.claims.control_protocol,
+                            python_requires=staged.claims.adapter.python_requires,
+                        ),
+                        host,
+                    )
+                    if refusal is not None:
+                        raise refusal
+                except EnginePackageRefusedError as refused:
+                    raise EnginePackageInstallError(
+                        "the manifest check", f"{refused.code}: {refused}"
+                    ) from None
+                try:
+                    return activate_engine_generation(
+                        staged.claims.engine_id,
+                        staged.claims.lane,
+                        staged.digest,
+                        root=root,
+                    )
+                except EnginePackageRefusedError as refused:
+                    raise EnginePackageInstallError(
+                        "the package download", f"{refused.code}: {refused}"
+                    ) from None
     try:
         trust: RuntimeTrust = load_engine_trust(
             offline=False, now=current, client=trust_client

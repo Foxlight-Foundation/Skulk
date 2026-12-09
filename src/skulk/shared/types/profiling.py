@@ -27,6 +27,8 @@ from skulk.shared.models.llama_server_settings import (
 )
 from skulk.shared.types.engine_packages import (
     MAX_NODE_ENGINE_PACKAGES,
+    MAX_REPORTED_ENGINE_OPERATIONS,
+    EnginePackageOperation,
     NodeEnginePackage,
 )
 from skulk.shared.types.memory import Memory
@@ -435,6 +437,15 @@ class NodeResources(CamelCaseModel):
             "an offered build's download size from it."
         ),
     )
+    engine_package_operations: tuple[EnginePackageOperation, ...] = Field(
+        default=(),
+        max_length=MAX_REPORTED_ENGINE_OPERATIONS,
+        exclude_if=_no_engine_packages,
+        description=(
+            "Active and recent bounded engine package operations on this "
+            "node, newest first."
+        ),
+    )
 
     @field_validator("native_music_probes", mode="before")
     @classmethod
@@ -516,7 +527,12 @@ class NodeResources(CamelCaseModel):
             return frozenset(cast("Iterable[str]", v))
         return v
 
-    @field_validator("capability_conflicts", mode="before")
+    @field_validator(
+        "capability_conflicts",
+        "engine_packages",
+        "engine_package_operations",
+        mode="before",
+    )
     @classmethod
     def _coerce_capability_conflicts(cls, v: object) -> object:
         # Same wire-shape coercion as backends: JSON arrays arrive as lists,

@@ -13,6 +13,7 @@ from pydantic.alias_generators import to_camel
 
 from skulk.shared.topology import Topology, TopologySnapshot
 from skulk.shared.types.common import ModelId, NodeId
+from skulk.shared.types.engine_pins import EnginePackagePin
 from skulk.shared.types.profiling import (
     NodeNetworkInfo,
     NodeThunderboltInfo,
@@ -203,6 +204,15 @@ class State(CamelCaseModel):
             "Optional per-model engine package options keyed by model name "
             "and backend key (engine name or lane tag), stored independently "
             "of signed model cards (OP2)."
+        ),
+    )
+
+    engine_package_pins: Mapping[NodeId, Mapping[str, EnginePackagePin]] = Field(
+        default={},
+        description=(
+            "Durable revisioned per-node, per-engine, per-lane pin records, "
+            "including explicit unpin tombstones (pinned_build=None) that "
+            "prevent older pins from resurrecting across failover or restart."
         ),
     )
 

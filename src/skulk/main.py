@@ -44,6 +44,10 @@ from skulk.engines.order_record import (
     ModelEngineOrderRecorder,
     read_model_engine_orders,
 )
+from skulk.engines.pin_record import (
+    EnginePackagePinRecorder,
+    read_engine_package_pins,
+)
 from skulk.extensions import load_extensions
 from skulk.extensions.host_network import (
     namespace_fingerprint,
@@ -1252,6 +1256,7 @@ class Node:
             # from the engine orders and per-model options this node saved.
             initial_model_engine_orders=read_model_engine_orders() or {},
             initial_model_engine_options=read_model_engine_options() or {},
+            initial_engine_package_pins=read_engine_package_pins() or {},
             restart_recovery_record=_load_restart_recovery_record(),
             restart_recovery_enabled=RESTART_RECOVERY_ENABLED,
             restart_recovery_restores_placements=_restart_recovery_restores_placements(),
@@ -1346,6 +1351,9 @@ class Node:
             )
             tg.start_soon(
                 ModelEngineOptionsRecorder(state_provider=self._replicated_view).run
+            )
+            tg.start_soon(
+                EnginePackagePinRecorder(state_provider=self._replicated_view).run
             )
             if RESTART_RECOVERY_ENABLED:
                 tg.start_soon(
@@ -2026,6 +2034,7 @@ class Node:
                             and prior_state.last_event_applied_idx >= 0
                             else read_model_engine_options() or {}
                         ),
+                        initial_engine_package_pins=read_engine_package_pins(),
                         restart_recovery_record=_load_restart_recovery_record(),
                         restart_recovery_enabled=RESTART_RECOVERY_ENABLED,
                         restart_recovery_restores_placements=_restart_recovery_restores_placements(),

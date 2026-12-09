@@ -17,9 +17,14 @@ from skulk.shared.types.common import (
 from skulk.shared.types.engine_packages import (
     ENGINE_BUILD_PATTERN,
     ENGINE_ID_PATTERN,
+    ENGINE_OPERATION_ID_PATTERN,
     EnginePackageAction,
     EnginePackageLane,
+    EnginePackageOperation,
+    EnginePackageOperationKind,
+    EnginePinAction,
 )
+from skulk.shared.types.engine_pins import EnginePackagePin, EnginePinRefusalCode
 from skulk.shared.types.native_music import NativeMusicDevice
 from skulk.shared.types.profiling import NodeResources
 from skulk.shared.types.restart_recovery import DepartedPlacement, PlacementIntent
@@ -292,6 +297,15 @@ class EnginePackageChangeRequested(BaseEvent):
     lane: EnginePackageLane
     action: EnginePackageAction
     build: str | None = Field(default=None, pattern=ENGINE_BUILD_PATTERN)
+    expected_active_build: str | None = Field(
+        default=None, pattern=ENGINE_BUILD_PATTERN
+    )
+    require_expected_active_build: bool = False
+    effective_pinned_build: str | None = Field(
+        default=None, pattern=ENGINE_BUILD_PATTERN
+    )
+    pin_action: EnginePinAction = "keep"
+    expected_pin_revision: int | None = Field(default=None, ge=0)
     expires_at: float = Field(
         description="Unix deadline after which a replayed request changes nothing."
     )
@@ -322,6 +336,17 @@ class EnginePackageChangeCompleted(BaseEvent):
             "launch is stamped with the build that is now active."
         ),
     )
+    committed_active_build: str | None = Field(
+        default=None,
+        pattern=ENGINE_BUILD_PATTERN,
+        description="Active build committed by this change, when applicable.",
+    )
+    engine_id: str | None = Field(
+        default=None, max_length=64, pattern=ENGINE_ID_PATTERN
+    )
+    lane: EnginePackageLane | None = None
+    pin_action: EnginePinAction = "keep"
+    expected_pin_revision: int | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def _require_matching_outcome(self) -> "EnginePackageChangeCompleted":
@@ -331,6 +356,98 @@ class EnginePackageChangeCompleted(BaseEvent):
         if not self.success and (self.code is None or self.resources is not None):
             raise ValueError("A refused engine package change requires its code")
         return self
+
+
+class EnginePackagePinSet(BaseEvent):
+    """Master-ordered revisioned pin or explicit unpin tombstone mutation."""
+
+    model_config = ConfigDict(frozen=True)
+
+    pin: EnginePackagePin = Field(
+        description="New revisioned pin or explicit unpin tombstone."
+    )
+    mutation_command_id: CommandId | None = Field(
+        default=None, description="Command this pin mutation answers, when direct."
+    )
+
+
+class EnginePackagePinRefused(BaseEvent):
+    """Master-ordered typed refusal of a stale or over-limit pin mutation."""
+
+    model_config = ConfigDict(frozen=True)
+
+    mutation_command_id: CommandId = Field(description="Command being refused.")
+    node_id: NodeId
+    engine_id: str = Field(max_length=64, pattern=ENGINE_ID_PATTERN)
+    lane: EnginePackageLane
+    code: EnginePinRefusalCode
+    expected_revision: int = Field(ge=0)
+    current_revision: int = Field(ge=0)
+    current_pinned_build: str | None = Field(
+        default=None, pattern=ENGINE_BUILD_PATTERN
+    )
+
+
+class EnginePackageOperationRequested(BaseEvent):
+    """Master-ordered request for one worker to run an engine package operation."""
+
+    model_config = ConfigDict(frozen=True)
+
+    request_id: CommandId = Field(description="Correlated command ID.")
+    operation_id: str = Field(pattern=ENGINE_OPERATION_ID_PATTERN)
+    target_node: NodeId
+    owner_node: NodeId
+    kind: EnginePackageOperationKind
+    engine_id: str | None = Field(
+        default=None, max_length=64, pattern=ENGINE_ID_PATTERN
+    )
+    lane: EnginePackageLane | None = None
+    target_build: str | None = Field(default=None, pattern=ENGINE_BUILD_PATTERN)
+    bundle_path: str | None = Field(default=None, min_length=1, max_length=1024)
+    offline: bool = False
+    expected_active_build: str | None = Field(
+        default=None, pattern=ENGINE_BUILD_PATTERN
+    )
+    require_expected_active_build: bool = False
+    effective_pinned_build: str | None = Field(
+        default=None, pattern=ENGINE_BUILD_PATTERN
+    )
+    pin_action: EnginePinAction = "keep"
+    expected_pin_revision: int | None = Field(default=None, ge=0)
+    expires_at: float = Field(
+        description="Unix deadline after which a replayed request starts nothing."
+    )
+
+
+class EnginePackageOperationCancelRequested(BaseEvent):
+    """Master-ordered request to cancel an engine package operation on a worker."""
+
+    model_config = ConfigDict(frozen=True)
+
+    request_id: CommandId = Field(description="Correlated cancel command ID.")
+    operation_id: str = Field(pattern=ENGINE_OPERATION_ID_PATTERN)
+    target_node: NodeId
+    owner_node: NodeId
+    expires_at: float = Field(
+        description="Unix deadline after which a replayed cancel is ignored."
+    )
+
+
+class EnginePackageOperationCompleted(BaseEvent):
+    """Terminal result of one engine package operation on a worker node."""
+
+    model_config = ConfigDict(frozen=True)
+
+    request_id: CommandId = Field(description="Correlated command ID.")
+    target_node: NodeId
+    owner_node: NodeId
+    operation: EnginePackageOperation
+    resources: NodeResources | None = Field(
+        default=None,
+        description="Fresh worker-reported node resources when inventory may have changed.",
+    )
+    pin_action: EnginePinAction = "keep"
+    expected_pin_revision: int | None = Field(default=None, ge=0)
 
 
 class NodeTimeoutEvidence(FrozenModel):
@@ -613,6 +730,11 @@ Event = (
     | EnginePackageNeedStated
     | EnginePackageChangeRequested
     | EnginePackageChangeCompleted
+    | EnginePackagePinSet
+    | EnginePackagePinRefused
+    | EnginePackageOperationRequested
+    | EnginePackageOperationCancelRequested
+    | EnginePackageOperationCompleted
     | NodeTimedOut
     | NodeGatheredInfo
     | NodeDownloadProgress
@@ -657,6 +779,11 @@ _PERSISTED_CONTROL_EVENT_TYPES: tuple[type[BaseEvent], ...] = (
     EnginePackageNeedStated,
     EnginePackageChangeRequested,
     EnginePackageChangeCompleted,
+    EnginePackagePinSet,
+    EnginePackagePinRefused,
+    EnginePackageOperationRequested,
+    EnginePackageOperationCancelRequested,
+    EnginePackageOperationCompleted,
     NodeTimedOut,
     TopologyEdgeCreated,
     TopologyEdgeDeleted,

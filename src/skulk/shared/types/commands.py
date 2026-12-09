@@ -1,7 +1,7 @@
-from typing import Literal, final
+from typing import Literal, Self, final
 from uuid import UUID
 
-from pydantic import ConfigDict, Field, JsonValue, field_validator
+from pydantic import ConfigDict, Field, JsonValue, field_validator, model_validator
 
 from skulk.api.types import (
     ImageEditsTaskParams,
@@ -29,8 +29,11 @@ from skulk.shared.types.engine_orders import engine_order_problem
 from skulk.shared.types.engine_packages import (
     ENGINE_BUILD_PATTERN,
     ENGINE_ID_PATTERN,
+    ENGINE_OPERATION_ID_PATTERN,
     EnginePackageAction,
     EnginePackageLane,
+    EnginePackageOperationKind,
+    EnginePinAction,
 )
 from skulk.shared.types.music import MusicGenerationTaskParams
 from skulk.shared.types.music_edits import MusicEditingTaskParams
@@ -260,6 +263,142 @@ class ChangeEnginePackage(BaseCommand):
             "become active, so the request is safe to read twice."
         ),
     )
+    expected_active_build: str | None = Field(
+        default=None,
+        pattern=ENGINE_BUILD_PATTERN,
+        description="Optional active-build precondition checked before pointer flip.",
+    )
+    require_expected_active_build: bool = Field(
+        default=False,
+        description="Whether expected_active_build (including null) is strictly enforced.",
+    )
+    pin_action: EnginePinAction = Field(
+        default="keep",
+        description="Whether to keep, update to the activated build, or clear the lane pin.",
+    )
+    expected_pin_revision: int | None = Field(
+        default=None,
+        ge=0,
+        description="Optimistic concurrency revision required when pin_action != 'keep'.",
+    )
+
+
+class SetEnginePackagePin(BaseCommand):
+    """Ask the master to set or clear a revisioned pin for one node, engine and lane."""
+
+    model_config = ConfigDict(frozen=True)
+
+    node_id: NodeId = Field(description="The node whose package lane is pinned or unpinned.")
+    engine_id: str = Field(
+        max_length=64,
+        pattern=ENGINE_ID_PATTERN,
+        description="The publisher.engine identity.",
+    )
+    lane: EnginePackageLane = Field(
+        description="The accelerator class of the package."
+    )
+    pinned_build: str | None = Field(
+        default=None,
+        pattern=ENGINE_BUILD_PATTERN,
+        description="Manifest digest to pin, or null to write an explicit unpin tombstone.",
+    )
+    expected_revision: int = Field(
+        ge=0,
+        description=(
+            "Expected current pin revision (0 when never pinned). Stale "
+            "revisions are refused unless repeating the exact current state."
+        ),
+    )
+
+
+class StartEnginePackageOperation(BaseCommand):
+    """Order one bounded engine package operation on one target worker node."""
+
+    model_config = ConfigDict(frozen=True)
+
+    operation_id: str = Field(
+        pattern=ENGINE_OPERATION_ID_PATTERN,
+        description="Idempotent caller-supplied or generated operation identifier.",
+    )
+    target_node: NodeId = Field(description="The node that runs the operation.")
+    owner_node: NodeId = Field(description="The API node initiating the operation.")
+    kind: EnginePackageOperationKind = Field(
+        description="Operation kind: stage, update, activate, rollback, remove or refresh."
+    )
+    engine_id: str | None = Field(
+        default=None,
+        max_length=64,
+        pattern=ENGINE_ID_PATTERN,
+        description="Target publisher.engine identity (required unless kind is refresh).",
+    )
+    lane: EnginePackageLane | None = Field(
+        default=None,
+        description="Target accelerator class (required unless kind is refresh).",
+    )
+    target_build: str | None = Field(
+        default=None,
+        pattern=ENGINE_BUILD_PATTERN,
+        description=(
+            "Exact manifest digest to stage, update, activate, roll back to or "
+            "remove. Omitting on stage/update resolves the followed channel's "
+            "current recommendation to one exact digest before starting."
+        ),
+    )
+    bundle_path: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=1024,
+        description="Optional local directory on target_node holding a signed bundle.",
+    )
+    offline: bool = Field(
+        default=False,
+        description="When true, forbid all network I/O and read only retained caches/local bundle.",
+    )
+    expected_active_build: str | None = Field(
+        default=None,
+        pattern=ENGINE_BUILD_PATTERN,
+        description="Active build asserted by the caller before activation or rollback.",
+    )
+    require_expected_active_build: bool = Field(
+        default=False,
+        description="Whether expected_active_build (including null) is strictly enforced.",
+    )
+    pin_action: EnginePinAction = Field(
+        default="keep",
+        description="Whether to keep, update to the activated build, or clear the lane pin.",
+    )
+    expected_pin_revision: int | None = Field(
+        default=None,
+        ge=0,
+        description="Optimistic concurrency revision required when pin_action != 'keep'.",
+    )
+
+    @model_validator(mode="after")
+    def _validate_target_fields(self) -> Self:
+        if self.kind != "refresh" and (self.engine_id is None or self.lane is None):
+            raise ValueError(f"{self.kind} requires both engine_id and lane")
+        if self.kind == "activate" and self.target_build is None:
+            raise ValueError("activate requires an exact target_build")
+        if self.pin_action != "keep" and self.kind not in (
+            "activate",
+            "rollback",
+            "update",
+        ):
+            raise ValueError("pin_action only applies to activate, rollback or update")
+        return self
+
+
+class CancelEnginePackageOperation(BaseCommand):
+    """Request cancellation of an engine package operation on one target node."""
+
+    model_config = ConfigDict(frozen=True)
+
+    operation_id: str = Field(
+        pattern=ENGINE_OPERATION_ID_PATTERN,
+        description="Identifier of the operation to cancel.",
+    )
+    target_node: NodeId = Field(description="The node running the operation.")
+    owner_node: NodeId = Field(description="The API node requesting cancellation.")
 
 
 class SetModelEngineOrder(BaseCommand):
@@ -623,6 +762,9 @@ Command = (
     | PrepareDemucs
     | PrepareAceStep
     | ChangeEnginePackage
+    | SetEnginePackagePin
+    | StartEnginePackageOperation
+    | CancelEnginePackageOperation
     | TextEmbedding
     | SpeechSynthesis
     | AudioTranscription
