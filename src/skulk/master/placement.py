@@ -3320,7 +3320,6 @@ def replacement_command_for_engine_refused_instance(
         system_role=instance.system_role,
         requested_context_tokens=instance.requested_context_tokens,
         engine_order=list(instance.engine_order) or None,
-        engine_options=_instance_engine_options(instance),
     )
 
 

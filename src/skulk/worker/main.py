@@ -772,11 +772,25 @@ def engine_package_load_results(
                         )
                     except EngineOptionsError:
                         options_digest = None
-        conditions = (
-            node_conditions_for_backend(node_resources, tag)
-            if node_resources is not None
-            else None
-        )
+        conditions: str | None = None
+        if node_resources is not None:
+            conditions = node_conditions_for_backend(node_resources, tag)
+        elif include_scope:
+            from skulk.engines.compatibility import node_conditions_fingerprint
+            from skulk.facts import hardware_class_inventory, known_node_facts
+            from skulk.utils.info_gatherer.system_info import host_architecture
+
+            facts = known_node_facts()
+            lane = tag.rsplit("-", 1)[-1] if "-" in tag else None
+            conditions = node_conditions_fingerprint(
+                lane=lane,
+                architecture=host_architecture(),
+                hardware_classes=(
+                    hardware_class_inventory(facts)
+                    if facts is not None
+                    else frozenset()
+                ),
+            )
         results.append(
             (
                 tag,
@@ -1816,6 +1830,7 @@ class Worker:
         # Process-wide, so what this node learned about its engine package
         # builds survives the worker being replaced at an election change.
         self._engine_load_results: EngineLoadResults = PROCESS_ENGINE_LOAD_RESULTS
+        self._last_node_resources: NodeResources | None = None
         self._stopped: anyio.Event = anyio.Event()
 
     def _note_engine_package_loads(
@@ -1826,9 +1841,14 @@ class Worker:
         Returns:
             Whether a load ended that this node has not reported yet.
         """
+        effective_resources = (
+            node_resources
+            if node_resources is not None
+            else getattr(self, "_last_node_resources", None)
+        )
         changed = False
         for tag, result in engine_package_load_results(
-            self.runners, node_resources=node_resources
+            self.runners, node_resources=effective_resources
         ):
             changed = self._engine_load_results.record(tag, result) or changed
         return changed
@@ -1863,6 +1883,7 @@ class Worker:
             data_transport=self._data_transport,
             zenoh_connected_peers=peers,
         )
+        self._last_node_resources = resources
         self._note_engine_package_loads(resources)
         ready = self._demucs_preparation.engine_builds()
         # Derive builds from one locked probe snapshot. Separate build/probe
