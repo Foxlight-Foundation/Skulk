@@ -54,6 +54,8 @@ export function applyEnginePin(report: EnginesReport, pin: EnginePackagePin): En
       ...engine,
       nodes: engine.nodes.map(entry => {
         if (entry.nodeId !== pin.nodeId || entry.package.lane !== pin.lane) return entry;
+        const currentRevision = entry.package.pinRevision ?? 0;
+        if (pin.revision < currentRevision) return entry;
         return {
           ...entry,
           package: {
@@ -68,6 +70,8 @@ export function applyEnginePin(report: EnginesReport, pin: EnginePackagePin): En
   return { ...report, engines };
 }
 
+const TERMINAL_OPERATION_PHASES = new Set(['completed', 'cancelled', 'failed']);
+
 /**
  * Upsert one started or updated engine package operation into the cached report.
  */
@@ -76,6 +80,20 @@ export function applyEngineOperation(
   operation: EnginePackageOperation,
 ): EnginesReport {
   const existing = report.operations ?? [];
+  const prior = existing.find(item => item.operationId === operation.operationId);
+  if (prior) {
+    const priorTerminal = TERMINAL_OPERATION_PHASES.has(prior.phase);
+    const incomingTerminal = TERMINAL_OPERATION_PHASES.has(operation.phase);
+    if (priorTerminal && !incomingTerminal) {
+      return report;
+    }
+    if (
+      priorTerminal === incomingTerminal &&
+      (prior.updatedAtUnixMs ?? 0) > (operation.updatedAtUnixMs ?? 0)
+    ) {
+      return report;
+    }
+  }
   const rest = existing.filter(item => item.operationId !== operation.operationId);
   return {
     ...report,
