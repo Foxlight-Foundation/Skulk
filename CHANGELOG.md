@@ -25,6 +25,11 @@ This project records release notes here and mirrors public-facing notes in
   Pillow 13 for image parsing; current certificate roots (certifi); filelock,
   setuptools and uv; KaTeX 0.18 in the dashboard; and patched dashboard and
   docs-site tooling. Every node rebuilds its networking library on update.
+- Security: python-tuf moves to 7.0.1 (GHSA-qp9x-wp8f-qgjj). python-tuf 6
+  matched TUF delegation path patterns without regard to letter case on
+  Windows. Skulk's model registry, capability store and engine trust clients
+  already pass their embedded root explicitly, so behavior is unchanged. The
+  preservation core moves from 0.38.0 to 0.41.0 to allow python-tuf 7.
 - Large transfers between nodes no longer arrive up to 2.5 seconds late. The
   end of a large message on the data plane (a speech or image upload, a
   generated image, a finished video or music file) could stay in the sending

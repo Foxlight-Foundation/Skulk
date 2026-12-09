@@ -18,6 +18,11 @@ This release also carries security updates for the networking stack
 (including a gossipsub fix against unbounded backoff state from peers), image
 parsing (Pillow 13), certificate roots, and dashboard rendering (KaTeX 0.18).
 
+Skulk now uses python-tuf 7.0.1, which fixes a Windows-only flaw in how TUF
+delegation paths were matched (GHSA-qp9x-wp8f-qgjj). The model registry,
+capability store and engine-trust clients behave as before. The bundled
+preservation core moves to 0.41.0.
+
 If a remote model's output connection is known to be disconnected, Chat and
 API requests now end with an actionable `data_plane_unavailable` error instead
 of waiting indefinitely. The error points to data-plane setup; active work is

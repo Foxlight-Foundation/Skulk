@@ -569,8 +569,8 @@ wheels = [
 
 [[package]]
 name = "foxlight-model-preservation"
-version = "0.38.0"
-source = { git = "https://github.com/Foxlight-Foundation/foxlight-model-preservation.git?rev=e2982df0612ba9cb263000cf3eb480b3b2e4f814#e2982df0612ba9cb263000cf3eb480b3b2e4f814" }
+version = "0.41.0"
+source = { git = "https://github.com/Foxlight-Foundation/foxlight-model-preservation.git?rev=43f1401e59e9ecc66a4a80df349d6cf372cd9d7d#43f1401e59e9ecc66a4a80df349d6cf372cd9d7d" }
 dependencies = [
     { name = "cryptography" },
     { name = "jsonschema" },
@@ -2672,7 +2672,7 @@ requires-dist = [
     { name = "ddgs", specifier = ">=9.6.1" },
     { name = "fastapi", specifier = ">=0.116.1" },
     { name = "filelock", specifier = ">=3.18.0" },
-    { name = "foxlight-model-preservation", extras = ["peer"], git = "https://github.com/Foxlight-Foundation/foxlight-model-preservation.git?rev=e2982df0612ba9cb263000cf3eb480b3b2e4f814" },
+    { name = "foxlight-model-preservation", extras = ["peer"], git = "https://github.com/Foxlight-Foundation/foxlight-model-preservation.git?rev=43f1401e59e9ecc66a4a80df349d6cf372cd9d7d" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "huggingface-hub", specifier = ">=1.8.0" },
     { name = "hypercorn", specifier = ">=0.18.0" },
@@ -2711,7 +2711,7 @@ requires-dist = [
     { name = "tomlkit", specifier = ">=0.14.0" },
     { name = "torchvision", marker = "sys_platform == 'darwin'", specifier = "==0.28.0" },
     { name = "transformers", specifier = ">=5.14.0,<6.0.0" },
-    { name = "tuf", specifier = ">=6,<7" },
+    { name = "tuf", specifier = ">=7.0.1,<8" },
     { name = "types-aiofiles", specifier = ">=24.1.0.20250708" },
     { name = "types-pyyaml", specifier = ">=6.0.12" },
     { name = "uv", marker = "sys_platform == 'linux' or sys_platform == 'win32'", specifier = ">=0.8" },
@@ -3104,15 +3104,15 @@ wheels = [
 
 [[package]]
 name = "tuf"
-version = "6.0.0"
+version = "7.0.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "securesystemslib" },
     { name = "urllib3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/25/b5/377a566dfa8286b2ca27ddbc792ab1645de0b6c65dd5bf03027b3bf8cc8f/tuf-6.0.0.tar.gz", hash = "sha256:9eed0f7888c5fff45dc62164ff243a05d47fb8a3208035eb268974287e0aee8d", size = 271268, upload-time = "2025-03-11T10:48:45.489Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/9c/dd/52e7390cbac308e6b1cfe6be9bc3a96fe26326d5893cc297a52bb72792a9/tuf-7.0.1.tar.gz", hash = "sha256:5ada1db78da3518fa851e28588f4b2249b8662a28ae528f54afa2a1de541fb31", size = 274148, upload-time = "2026-09-02T06:19:52.071Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/6b/3d/161ab4fec446048707cb13e8ba22220e05a6c4a6587d3631feeb5715037e/tuf-6.0.0-py3-none-any.whl", hash = "sha256:458f663a233d95cc76dde0e1a3d01796516a05ce2781fefafebe037f7729601a", size = 54774, upload-time = "2025-03-11T10:48:44.188Z" },
+    { url = "https://files.pythonhosted.org/packages/a2/10/171e306e4a19ff980b9029ce5a523881e34bc6a2a52750fb1853f49f0fb9/tuf-7.0.1-py3-none-any.whl", hash = "sha256:d30434bda6e079ab303fb30d1b3006d939a10ca34783b1573d61cd9b802fa45c", size = 56253, upload-time = "2026-09-02T06:19:50.608Z" },
 ]
 
 [[package]]
