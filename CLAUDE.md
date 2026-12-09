@@ -1364,31 +1364,42 @@ manifest claim must leave the identity of every earlier manifest unchanged.
 quick-checked, never hashed), `on_demand.py` (what it could install from its
 kept index), `launch.py` (the adapter's environment is built from nothing; the
 generation is never written), `protocol.py` and `adapter.py` (strict framed
-control protocol version 1; a channel failure ends the session and its process
-group; calls are never replayed), `estimate.py`, `actions.py`,
-`load_results.py`, `order_record.py`, `options_record.py`, `compatibility.py`, `pin_record.py`, `updates.py` and `cli.py`
-(`skulk engines`). One generic
-runner, `worker/runner/engine_package/`, serves every package: lifecycle on the
-control channel, tokens on the loopback port a load returns. The engine is
-loaded for one stream, so the runner uses the queueing dispatch loop
-(`queue_admitted=True`, at most 256 waiting): never the queue-less form at one
-slot, which stops reading after the first waiting request and holds the
-worker's planning loop, so a cancel for a waiting request arrives too late.
-Each active generation owns asynchronous HTTP I/O and a cancellation observer:
-control cancellation does not wait for another SSE line. The observer drains
-its control thread before releasing the permit. Without a response ID or a
-matching acknowledged cancellation it retires the owned adapter; health then
-fails and replaces the runner. No generation read timeout is added. Both a
-finish event and `[DONE]` are required for success; premature EOF is an error.
-HTTP transport failures and incomplete streams settle engine work before permit
-reuse; declared refusals remain terminal outcomes. Settlement is shielded,
-attempted once, and its control thread drains. Generation errors also mark the
-task failed, preserving ordinary cancellation/runner-retirement precedence.
-Retirement withdraws `base_url` before releasing the generation permit, so
-queued work cannot contact a different listener that reuses the old port.
-Adapter close runs in `finally` even if unload is interrupted by SIGTERM.
-The supervisor grants package backends 45 seconds for control/unload/group
-cleanup and 10 seconds after SIGTERM before KILL, leaving built-in grace intact.
+control protocol versions 1 and 2; a channel failure ends the session and its
+process group; calls are never replayed), `dialect.py` (engine-neutral chat
+dialect v1/v2 feature negotiation, request building, and SSE/JSON parsing),
+`estimate.py`, `actions.py`, `load_results.py`, `order_record.py`,
+`options_record.py`, `compatibility.py`, `pin_record.py`, `updates.py` and
+`cli.py` (`skulk engines`). One generic runner,
+`worker/runner/engine_package/`, serves every package: lifecycle on the control
+channel, tokens on the loopback port a load returns. Protocol 1 / Schema 1
+builds load for one stream and keep the frozen v1 text/usage/reasoning dialect;
+Protocol 2 / Schema 2 builds negotiate declared `chat` features (`text`,
+`usage`, `reasoning`, `tools`, `images`, `logprobs`, `multi_stream`) and
+`max_parallel_streams` from their signed descriptor, capped by
+`SKULK_ENGINE_PACKAGE_MAX_PARALLEL_STREAMS` (default 16, upper bound 256). The
+runner always uses the queueing dispatch loop (`queue_admitted=True`, at most
+256 waiting) and reconfigures `ServedConcurrentDispatch` to the applied stream
+count after load; never use the queue-less form at one slot, which stops
+reading after the first waiting request and holds the worker's planning loop,
+so a cancel for a waiting request arrives too late. Each active generation owns
+asynchronous HTTP I/O and a cancellation observer: control cancellation does not
+wait for another SSE line, and in multi-slot mode retiring a single-slot or
+unsettled adapter fences concurrent streams cleanly. The observer drains its
+control thread before releasing the permit. Without a response ID or a matching
+acknowledged cancellation it retires the owned adapter; health then fails and
+replaces the runner. No generation read timeout is added. Both a finish event
+and `[DONE]` are required for SSE success; premature EOF is an error. Protocol 2
+adapters may also return `application/json` completions, which undergo the same
+no-tools scaffolding scrub as SSE streams. HTTP transport failures and
+incomplete streams settle engine work before permit reuse; declared refusals
+remain terminal outcomes. Settlement is shielded, attempted once, and its
+control thread drains. Generation errors also mark the task failed, preserving
+ordinary cancellation/runner-retirement precedence. Retirement withdraws
+`base_url` before releasing the generation permit, so queued work cannot contact
+a different listener that reuses the old port. Adapter close runs in `finally`
+even if unload is interrupted by SIGTERM. The supervisor grants package backends
+45 seconds for control/unload/group cleanup and 10 seconds after SIGTERM before
+KILL, leaving built-in grace intact.
 
 A package is eligible for a model when its verified Schema 2 `descriptor.json`
 (bound strictly to the selected build digest on `NodeEnginePackage.descriptor`)
@@ -1406,17 +1417,26 @@ it on local model files (`inspect_installed_engine_model` / `Runner._load_model`
 and any timeout degrades back to `unknown` rather than inventing `incompatible`.
 A signed card without a curated architecture carries `unknown:<card id>`, so an
 entry for it covers that card only. A placement with a `system_role` is never
-put on a package (`without_engine_packages` in `place_instance`): the steward
-runs with tools and the package chat dialect has none. Keep that guard. A text
-card with a `vision` section stays eligible: the package serves its text and an
-image request is refused (`unsupported_request_reason` in `engines/dialect.py`). The API's
-shared text dispatch point refuses a tool, image or logprobs request with a
-400 before dispatch when nothing but engine packages serves the model
-(`engine_package_refusal`), because a runner-side refusal arrives after the
-200 is committed; the runner keeps the same check as the final guard. Only a card for another operation
-(music, image, video, speech, embeddings, separation) is kept off packages in
-`_card_platform_backends`; never add `card.vision` to that list, because most
-signed chat cards have a vision section.
+put on a package (`without_engine_packages` in `place_instance`): keep that
+guard so steward traffic stays on built-in backends. Placement stamps the
+selected build's negotiated chat feature tuple onto
+`BaseShardMetadata.engine_chat_features` so already-running instances retain
+their feature contract even after a newer build is activated or rolled back,
+and `Runner._load_model` refuses a control-protocol-1 downgrade whenever
+Protocol 2 features were declared. A text card with a `vision` section stays
+eligible: Protocol 2 builds declaring `images` receive `VISION_MEDIA` bytes and
+OpenAI `image_url` parts, while builds without `images` serve text and refuse
+image requests (`unsupported_request_reason` in `engines/dialect.py`). Both the
+API's shared text dispatch point (`engine_package_refusal`, using the same
+runner lifecycle filter as master) and master instance routing
+(`text_generation_instances` via `instance_supports_text_request`) check
+declared features so unsupported tool, image, or logprobs requests are refused
+with a 400 before dispatch when no viable candidate declares them and otherwise
+route only to capable instances; the runner keeps the same check as the final
+guard. Only a card for another operation (music, image, video, speech,
+embeddings, separation) is kept off packages in `_card_platform_backends`; never
+add `card.vision` to that list, because most signed chat cards have a vision
+section.
 
 Which engine runs a model is decided by the first of three levels with an answer
 for a node: a person's order for the model (`State.model_engine_orders`, set

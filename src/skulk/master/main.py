@@ -14,6 +14,7 @@ import yaml
 from loguru import logger
 from pydantic import JsonValue
 
+from skulk.engines.dialect import instance_supports_text_request
 from skulk.master.placement import (
     PlacementError,
     PlacementInfoPendingError,
@@ -266,6 +267,7 @@ from skulk.shared.types.telemetry import (
     TelemetryView,
     record_membership_from_event,
 )
+from skulk.shared.types.text_generation import TextGenerationTaskParams
 from skulk.shared.types.video import VideoGenerationTaskParams
 from skulk.shared.types.worker.downloads import (
     DownloadAttemptId,
@@ -976,16 +978,35 @@ def retire_download_failure_lineages(
     return kept, present
 
 
-def text_generation_instances(state: State, model_id: ModelId) -> list[InstanceId]:
+def text_generation_instances(
+    state: State,
+    model_id: ModelId,
+    *,
+    task_params: TextGenerationTaskParams | None = None,
+    node_resources: Mapping[NodeId, NodeResources] | None = None,
+) -> list[InstanceId]:
     """Rank viable text placements by readiness, ordinary role and active load.
 
     A failed or shutting-down rank cannot execute queued work. Keep cold placements
     eligible only after their initial runner status arrives and behind ready
     capacity, and do not divert ordinary requests into
     a resident steward when an ordinary placement is ready. Completed lifecycle
-    tasks are retained state, not outstanding inference load.
+    tasks are retained state, not outstanding inference load. When ``task_params``
+    is supplied, packaged instances whose negotiated chat features cannot carry
+    the request are excluded.
     """
-    return _generation_instances(state, model_id, TextGenerationTask)
+    candidates = _generation_instances(state, model_id, TextGenerationTask)
+    if task_params is None:
+        return candidates
+    return [
+        instance_id
+        for instance_id in candidates
+        if instance_supports_text_request(
+            state.instances[instance_id],
+            task_params,
+            node_resources=node_resources,
+        )
+    ]
 
 
 def image_generation_instances(state: State, model_id: ModelId) -> list[InstanceId]:
@@ -4685,7 +4706,14 @@ class Master:
                             generated_events.append(ace_step_preparation_event(self.state, command, now_unix=time.time()))
                         case TextGeneration():
                             eligible = text_generation_instances(
-                                self.state, command.task_params.model
+                                self.state,
+                                command.task_params.model,
+                                task_params=(
+                                    None
+                                    if command.target_instance_id is not None
+                                    else command.task_params
+                                ),
+                                node_resources=self._telemetry_view.node_resources,
                             )
                             task_id = TaskId()
                             target_unavailable = False

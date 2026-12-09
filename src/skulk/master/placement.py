@@ -24,6 +24,7 @@ from skulk.engines.descriptor import (
     resolve_engine_options,
     verify_stamped_engine_options,
 )
+from skulk.engines.dialect import negotiated_chat_features
 from skulk.engines.load_results import scoped_refusal_matches
 from skulk.master.placement_utils import (
     SPEECH_CPU_LANE,
@@ -1189,6 +1190,12 @@ def _stamp_engine_package_options(
             model_options=resolved_model_options,
             launch_overrides=launch_overrides,
         )
+        if descriptor is not None:
+            chat_features = tuple(sorted(negotiated_chat_features(descriptor)))
+            if stamped.engine_chat_features != chat_features:
+                stamped = stamped.model_copy(
+                    update={"engine_chat_features": chat_features}
+                )
         if stamped != shard:
             shards[runner_id] = stamped
             changed = True

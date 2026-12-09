@@ -743,7 +743,14 @@ from skulk.shared.types.worker.instances import (
     LlamaRpcInstance,
     instance_meta_of,
 )
-from skulk.shared.types.worker.runners import RunnerId, RunnerReady, RunnerRunning
+from skulk.shared.types.worker.runners import (
+    RunnerFailed,
+    RunnerId,
+    RunnerReady,
+    RunnerRunning,
+    RunnerShutdown,
+    RunnerShuttingDown,
+)
 from skulk.shared.types.worker.shards import (
     PipelineShardMetadata,
     Sharding,
@@ -7678,18 +7685,39 @@ class API:
     ) -> list[Instance]:
         """Return the instances a text request for ``model_id`` could be sent to.
 
-        The one named instance when the request targets one, otherwise every
-        instance of the model. Empty when nothing matches, in which case
-        dispatch decides what happens.
+        The one named instance when the request targets one, otherwise viable
+        instances of the model following the master's lifecycle filter: failed,
+        shutting-down, and shut-down runners are always excluded, and once any
+        candidate has reported live runner statuses, unreported instances are
+        excluded too so a broken or unreported replica cannot mask an early 400
+        feature refusal. Empty when nothing matches, in which case dispatch
+        decides what happens.
         """
         if target_instance_id is not None:
             target = self.state.instances.get(target_instance_id)
             return [] if target is None else [target]
-        return [
+        matching = [
             instance
             for instance in self.state.instances.values()
             if instance.shard_assignments.model_id == model_id
+            and instance.shard_assignments.runner_to_shard
         ]
+        viable: list[Instance] = []
+        non_terminal: list[Instance] = []
+        for instance in matching:
+            statuses = [
+                self.state.runners.get(runner_id)
+                for runner_id in instance.shard_assignments.runner_to_shard
+            ]
+            if any(
+                isinstance(status, (RunnerFailed, RunnerShuttingDown, RunnerShutdown))
+                for status in statuses
+            ):
+                continue
+            non_terminal.append(instance)
+            if all(status is not None for status in statuses):
+                viable.append(instance)
+        return viable if viable else non_terminal
 
     async def _send_text_generation_with_images(
         self,
@@ -7702,15 +7730,16 @@ class API:
         # IndexError that crashes the runner (#233; empty messages reached
         # apply_chat_template([]) -> list index out of range).
         validate_renderable_text_generation(task_params)
-        # An engine package's chat dialect carries no tools, images or
-        # logprobs. Refuse here, while a 400 is still possible: the runner's
-        # own refusal arrives after the 200 is committed, and a client that
-        # checks only the status takes it for an answer. Only a model that
-        # nothing but engine packages serve is refused; with a built-in
-        # engine among its instances the request is dispatched as before.
+        # Refuse requests that require chat features (tools, images, logprobs)
+        # not declared by any candidate engine package build while an HTTP 400
+        # is still possible, before committing a streaming 200 status. Only
+        # models where every candidate runs wholly on engine packages lacking a
+        # requested feature are refused; built-in engines or Protocol 2 builds
+        # declaring the feature proceed (including VISION_MEDIA transfer).
         package_refusal = engine_package_refusal(
             self._text_generation_candidates(task_params.model, target_instance_id),
             task_params,
+            node_resources=self._telemetry_view.node_resources,
         )
         if package_refusal is not None:
             raise HTTPException(status_code=400, detail=package_refusal)

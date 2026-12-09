@@ -560,6 +560,9 @@ async def chat_request_to_text_generation(
         stream=request.stream,
         tools=resolved_tools,
         tool_choice=resolved_tool_choice,
+        parallel_tool_calls=(
+            request.parallel_tool_calls if resolved_tools else None
+        ),
         reasoning_effort=resolved_effort,
         enable_thinking=resolved_thinking,
         chat_template_messages=chat_template_messages
@@ -615,7 +618,9 @@ def chunk_to_response(
     """Convert a TokenChunk to one streaming chat-completion chunk."""
     # Build logprobs if available
     logprobs: Logprobs | None = None
-    if chunk.logprob is not None:
+    if chunk.logprobs_content:
+        logprobs = Logprobs(content=list(chunk.logprobs_content))
+    elif chunk.logprob is not None:
         logprobs = Logprobs(
             content=[
                 LogprobsContentItem(
@@ -791,7 +796,9 @@ async def collect_chat_response(
                     thinking_parts.append(chunk.text)
                 else:
                     text_parts.append(chunk.text)
-                if chunk.logprob is not None:
+                if chunk.logprobs_content:
+                    logprobs_content.extend(chunk.logprobs_content)
+                elif chunk.logprob is not None:
                     logprobs_content.append(
                         LogprobsContentItem(
                             token=chunk.text,
