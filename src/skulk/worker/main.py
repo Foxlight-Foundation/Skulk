@@ -43,6 +43,10 @@ from skulk.engines.load_results import (
     EngineLoadResults,
     with_load_results,
 )
+from skulk.engines.updates import (
+    PROCESS_ENGINE_UPDATES,
+    EngineUpdateService,
+)
 from skulk.provisioning.ace_step_inventory import (
     ACE_STEP_PACKAGES,
     select_ace_step_package,
@@ -142,7 +146,11 @@ from skulk.shared.types.diagnostics import (
     RunnerTaskCancelResponse,
     VisionMediaIngressDiagnostics,
 )
-from skulk.shared.types.engine_packages import NodeEngineLoadResult
+from skulk.shared.types.engine_packages import (
+    EnginePackageOperation,
+    NodeEngineLoadResult,
+)
+from skulk.shared.types.engine_pins import EnginePackagePinMap, active_pinned_build
 from skulk.shared.types.events import (
     AceStepPreparationCompleted,
     AceStepPreparationRequested,
@@ -155,6 +163,10 @@ from skulk.shared.types.events import (
     EnginePackageChangeCompleted,
     EnginePackageChangeRequested,
     EnginePackageNeedStated,
+    EnginePackageOperationCancelRequested,
+    EnginePackageOperationCompleted,
+    EnginePackageOperationRequested,
+    EnginePackagePinSet,
     Event,
     IndexedEvent,
     ModelTrustApprovalChanged,
@@ -1768,7 +1780,21 @@ class Worker:
         # Process-wide, so what this node learned about its engine package
         # builds survives the worker being replaced at an election change.
         self._engine_load_results: EngineLoadResults = PROCESS_ENGINE_LOAD_RESULTS
+        self._engine_updates: EngineUpdateService = PROCESS_ENGINE_UPDATES
+        self._engine_packages_root: Path | None = None
         self._stopped: anyio.Event = anyio.Event()
+
+    def _worker_engine_package_pins(self) -> EnginePackagePinMap:
+        try:
+            return self.state.engine_package_pins
+        except AttributeError:
+            return {}
+
+    def _worker_engine_packages_root(self) -> Path | None:
+        try:
+            return self._engine_packages_root
+        except AttributeError:
+            return None
 
     def _note_engine_package_loads(self) -> bool:
         """Record how the engine package loads this worker can see ended.
@@ -1867,7 +1893,7 @@ class Worker:
             except ValueError:
                 continue
             installable[lane] = native_package.build_identity
-        return resources.model_copy(
+        assembled = resources.model_copy(
             update={
                 "backends": frozenset(
                     lane for lane in resources.backends
@@ -1899,8 +1925,25 @@ class Worker:
                 "engine_packages": with_load_results(
                     resources.engine_packages, self._engine_load_results
                 ),
+                "engine_package_operations": self._engine_updates.list_operations(
+                    node_id=str(self.node_id)
+                ),
             }
         )
+        pins_for_node = self._worker_engine_package_pins().get(self.node_id)
+        if pins_for_node:
+            from skulk.engines.on_demand import constrain_resources_to_pins
+
+            assembled = constrain_resources_to_pins(
+                assembled,
+                pins_for_node,
+                root=(
+                    self._worker_engine_packages_root()
+                    or (SKULK_ENGINES_DIR / "packages")
+                ),
+            )
+        self._on_demand_backends = assembled.on_demand_backends
+        return assembled
 
     @asynccontextmanager
     async def _native_music_preparation_scope(
@@ -2136,26 +2179,69 @@ class Worker:
         """
         if request.expires_at <= time.time():
             return
-        from skulk.engines.actions import change_engine_package
+        from skulk.engines.actions import (
+            EngineActionRefusedError,
+            change_engine_package,
+        )
         from skulk.facts import current_backend_derivation, refresh_node_facts
         from skulk.provisioning.engine_packages import EnginePackageRefusedError
 
         code: str | None = None
+        committed_active: str | None = None
         resources: NodeResources | None = None
+        effective_pin = (
+            None
+            if request.pin_action != "keep"
+            else (
+                request.effective_pinned_build
+                or active_pinned_build(
+                    self._worker_engine_package_pins(),
+                    self.node_id,
+                    request.engine_id,
+                    request.lane,
+                )
+            )
+        )
+        root_override = self._worker_engine_packages_root()
         try:
             in_use = engine_package_builds_in_use(
                 self.runners,
                 f"{request.engine_id.split('.', 1)[1]}-{request.lane}",
             )
-            await to_thread.run_sync(
-                lambda: change_engine_package(
-                    request.engine_id,
-                    request.lane,
-                    request.action,
-                    request.build,
-                    builds_in_use=in_use,
+            if (
+                root_override is None
+                and not request.require_expected_active_build
+                and request.expected_active_build is None
+                and effective_pin is None
+            ):
+                committed_active = await to_thread.run_sync(
+                    lambda: change_engine_package(
+                        request.engine_id,
+                        request.lane,
+                        request.action,
+                        request.build,
+                        builds_in_use=in_use,
+                    )
                 )
-            )
+            else:
+                effective_root = (
+                    root_override
+                    if root_override is not None
+                    else SKULK_ENGINES_DIR / "packages"
+                )
+                committed_active = await to_thread.run_sync(
+                    lambda: change_engine_package(
+                        request.engine_id,
+                        request.lane,
+                        request.action,
+                        request.build,
+                        builds_in_use=in_use,
+                        root=effective_root,
+                        expected_active_build=request.expected_active_build,
+                        require_expected_active_build=request.require_expected_active_build,
+                        pinned_build=effective_pin,
+                    )
+                )
             await to_thread.run_sync(refresh_node_facts)
             derivation = await to_thread.run_sync(current_backend_derivation)
             self._on_demand_backends = derivation.on_demand_backends
@@ -2164,7 +2250,7 @@ class Worker:
                 await self._telemetry_sender.send(
                     NodeTelemetry(node_id=self.node_id, info=resources)
                 )
-        except EnginePackageRefusedError as refused:
+        except (EnginePackageRefusedError, EngineActionRefusedError) as refused:
             code = refused.code
             logger.warning(
                 f"Engine package {request.action} refused for {request.engine_id} "
@@ -2184,8 +2270,167 @@ class Worker:
                 success=code is None,
                 code=code,
                 resources=resources if code is None else None,
+                committed_active_build=committed_active if code is None else None,
+                engine_id=request.engine_id,
+                lane=request.lane,
+                pin_action=request.pin_action,
+                expected_pin_revision=request.expected_pin_revision,
             )
         )
+
+    async def _run_engine_package_operation(
+        self, request: EnginePackageOperationRequested
+    ) -> None:
+        """Execute one bounded engine package operation and publish its outcome."""
+        if request.expires_at <= time.time():
+            return
+        from skulk.engines.actions import EngineActionRefusedError
+        from skulk.facts import (
+            current_backend_derivation,
+            current_node_facts,
+            refresh_node_facts,
+        )
+
+        effective_pin = (
+            None
+            if request.pin_action != "keep" or request.engine_id is None or request.lane is None
+            else (
+                request.effective_pinned_build
+                or active_pinned_build(
+                    self._worker_engine_package_pins(),
+                    self.node_id,
+                    request.engine_id,
+                    request.lane,
+                )
+            )
+        )
+        in_use: Container[str] = (
+            engine_package_builds_in_use(
+                self.runners,
+                f"{request.engine_id.split('.', 1)[1]}-{request.lane}",
+            )
+            if request.engine_id is not None and request.lane is not None
+            else frozenset()
+        )
+        bundle = Path(request.bundle_path) if request.bundle_path is not None else None
+        progress_dirty = threading.Event()
+        operation_done = False
+
+        async def _stream_operation_telemetry() -> None:
+            while not operation_done:
+                await anyio.sleep(0.25)
+                if operation_done or not progress_dirty.is_set():
+                    continue
+                progress_dirty.clear()
+                with suppress(Exception):
+                    await self._publish_fresh_node_resources()
+
+        def _notify_progress(_snapshot: EnginePackageOperation) -> None:
+            progress_dirty.set()
+
+        now_ms = int(time.time() * 1000)
+        operation: EnginePackageOperation | None = None
+        try:
+            facts = await to_thread.run_sync(current_node_facts)
+            async with anyio.create_task_group() as op_tg:
+                op_tg.start_soon(_stream_operation_telemetry)
+                try:
+                    operation = await to_thread.run_sync(
+                        lambda: self._engine_updates.run_operation(
+                            operation_id=request.operation_id,
+                            node_id=self.node_id,
+                            kind=request.kind,
+                            facts=facts,
+                            engine_id=request.engine_id,
+                            lane=request.lane,
+                            target_build=request.target_build,
+                            bundle_path=bundle,
+                            offline=request.offline,
+                            expected_active_build=request.expected_active_build,
+                            require_expected_active_build=request.require_expected_active_build,
+                            pinned_build=effective_pin,
+                            builds_in_use=in_use,
+                            on_update=_notify_progress,
+                            root=(
+                                self._worker_engine_packages_root()
+                                or (SKULK_ENGINES_DIR / "packages")
+                            ),
+                        )
+                    )
+                finally:
+                    operation_done = True
+                    op_tg.cancel_scope.cancel()
+        except EngineActionRefusedError as refused:
+            operation = EnginePackageOperation(
+                operation_id=request.operation_id,
+                node_id=str(self.node_id),
+                engine_id=request.engine_id,
+                lane=request.lane,
+                kind=request.kind,
+                target_build=request.target_build,
+                expected_active_build=request.expected_active_build,
+                require_expected_active_build=request.require_expected_active_build,
+                phase="failed",
+                error_code=refused.code,
+                message=refused.message[:512],
+                started_at_unix_ms=now_ms,
+                updated_at_unix_ms=now_ms,
+            )
+        except Exception as failure:  # noqa: BLE001 - report bounded terminal error
+            logger.opt(exception=failure).error(
+                f"Engine package operation {request.operation_id} ({request.kind}) failed"
+            )
+            operation = EnginePackageOperation(
+                operation_id=request.operation_id,
+                node_id=str(self.node_id),
+                engine_id=request.engine_id,
+                lane=request.lane,
+                kind=request.kind,
+                target_build=request.target_build,
+                expected_active_build=request.expected_active_build,
+                require_expected_active_build=request.require_expected_active_build,
+                phase="failed",
+                error_code="change_failed",
+                message="The engine package operation failed unexpectedly; check the node log.",
+                started_at_unix_ms=now_ms,
+                updated_at_unix_ms=now_ms,
+            )
+        assert operation is not None
+        resources: NodeResources | None = None
+        try:
+            await to_thread.run_sync(refresh_node_facts)
+            derivation = await to_thread.run_sync(current_backend_derivation)
+            self._on_demand_backends = derivation.on_demand_backends
+            resources = await self._gather_node_resources()
+            if self._telemetry_sender is not None:
+                await self._telemetry_sender.send(
+                    NodeTelemetry(node_id=self.node_id, info=resources)
+                )
+        except Exception as error:  # noqa: BLE001 - still emit operation completion if refresh fails
+            logger.opt(exception=error).warning(
+                "Could not gather fresh node resources after engine operation"
+            )
+        await self.event_sender.send(
+            EnginePackageOperationCompleted(
+                request_id=request.request_id,
+                target_node=self.node_id,
+                owner_node=request.owner_node,
+                operation=operation,
+                resources=resources,
+                pin_action=request.pin_action,
+                expected_pin_revision=request.expected_pin_revision,
+            )
+        )
+
+    async def _cancel_engine_package_operation(
+        self, request: EnginePackageOperationCancelRequested
+    ) -> None:
+        """Signal cancellation for a local engine package operation."""
+        if request.expires_at <= time.time():
+            return
+        self._engine_updates.cancel_operation(request.operation_id)
+        with suppress(Exception):
+            await self._publish_fresh_node_resources()
 
     def _effective_downloads(self) -> dict[NodeId, list[DownloadProgress]]:
         """Return durable outcomes overlaid with live download telemetry."""
@@ -2264,16 +2509,33 @@ class Worker:
                 return "Native separation policy differs from placement; refresh resources and replan this configuration"
         if shard.memory_settings is not None and shard.resolved_backend is not None:
             if package_engine_of(shard.resolved_backend) is not None:
+                from skulk.engines.on_demand import (
+                    engine_package_overhead_bytes_for_build,
+                )
                 from skulk.facts import known_node_facts
 
-                # The same figure this node advertised: the memory the
-                # package build it holds (or was offered) declares. With no
-                # facts gathered yet nothing vouches for the stamped figure,
-                # so the comparison below refuses.
+                # The same figure this node advertised for the stamped build
+                # (which can be a pinned side-by-side generation whose overhead
+                # differs from the active generation in facts). With no facts
+                # gathered yet nothing vouches for the stamped figure, so the
+                # comparison below refuses.
                 facts = known_node_facts()
+                overheads: dict[str, int] = {}
+                if facts is not None:
+                    resolved_overhead = engine_package_overhead_bytes_for_build(
+                        shard.resolved_backend,
+                        shard.resolved_engine_build,
+                        fallback_overheads=facts.engine_package_overhead_bytes,
+                        root=(
+                            self._worker_engine_packages_root()
+                            or (SKULK_ENGINES_DIR / "packages")
+                        ),
+                    )
+                    if resolved_overhead is not None:
+                        overheads = {shard.resolved_backend: resolved_overhead}
                 actual = backend_engine_memory_settings(
                     shard.resolved_backend,
-                    facts.engine_package_overhead_bytes if facts is not None else {},
+                    overheads,
                     os.environ,
                 )
             else:
@@ -2757,9 +3019,22 @@ class Worker:
         # Same shape for the video engine: a ComfyUI server whose runner died
         # keeps the diffusion weights resident on the GPU.
         sweep_orphaned_comfy_servers()
-        # Planning reads which advertised engines still install on demand; the
-        # facts snapshot was gathered at startup, so this is a cached read.
-        from skulk.facts import current_backend_derivation
+        # Clean leftover partial staging directories and repair any interrupted
+        # active/previous generation pointers before advertising node capacity.
+        from skulk.facts import (
+            current_backend_derivation,
+            known_node_facts,
+            refresh_node_facts,
+        )
+        from skulk.provisioning.engine_install import (
+            reconcile_engine_installations,
+        )
+
+        repaired_engine_lanes = await to_thread.run_sync(
+            reconcile_engine_installations
+        )
+        if repaired_engine_lanes > 0 and known_node_facts() is not None:
+            await to_thread.run_sync(refresh_node_facts)
 
         self._on_demand_backends = (
             await to_thread.run_sync(current_backend_derivation)
@@ -4476,6 +4751,30 @@ class Worker:
                     and event.expires_at > time.time()
                 ):
                     self._tg.start_soon(self._change_engine_package, event)
+
+                if (
+                    isinstance(event, EnginePackageOperationRequested)
+                    and event.target_node == self.node_id
+                    and event.expires_at > time.time()
+                ):
+                    self._tg.start_soon(
+                        self._run_engine_package_operation, event
+                    )
+
+                if (
+                    isinstance(event, EnginePackageOperationCancelRequested)
+                    and event.target_node == self.node_id
+                    and event.expires_at > time.time()
+                ):
+                    self._tg.start_soon(
+                        self._cancel_engine_package_operation, event
+                    )
+
+                if (
+                    isinstance(event, EnginePackagePinSet)
+                    and event.pin.node_id == self.node_id
+                ):
+                    self._tg.start_soon(self._report_engine_package_loads)
 
                 if (
                     isinstance(event, DemucsPreparationRequested)

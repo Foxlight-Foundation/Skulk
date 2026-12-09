@@ -91,7 +91,8 @@ def _with_install_eligibility(facts: NodeFacts) -> NodeFacts:
     from skulk.engines.inventory import node_engine_package_report
     from skulk.engines.on_demand import (
         engine_package_offers,
-        offered_engine_package_reports,
+        recommended_engine_packages,
+        with_available_engine_updates,
     )
     from skulk.provisioning.audio_cpp_speech import (
         installable_audio_cpp_speech_builds,
@@ -108,7 +109,6 @@ def _with_install_eligibility(facts: NodeFacts) -> NodeFacts:
         managed_vllm_variant,
         rehydrate_vllm,
     )
-    from skulk.shared.types.engine_packages import MAX_NODE_ENGINE_PACKAGES
 
     if rehydrate_vllm(facts) is not None:
         facts = gather_node_facts()
@@ -124,10 +124,12 @@ def _with_install_eligibility(facts: NodeFacts) -> NodeFacts:
     image_builds = installable_image_builds(facts, classes)
     extension_offers, extension_installed = comfy_extension_inventory(facts)
     packages = node_engine_package_report()
-    # Read from the package list this node last verified and kept; no network.
-    package_offers = engine_package_offers(
-        facts.model_copy(update={"engine_package_builds": packages.builds})
+    facts_with_builds = facts.model_copy(
+        update={"engine_package_builds": packages.builds}
     )
+    # Read from the package list this node last verified and kept; no network.
+    package_offers = engine_package_offers(facts_with_builds)
+    package_recommendations = recommended_engine_packages(facts_with_builds)
     return facts.model_copy(update={
         "engine_package_builds": packages.builds,
         "engine_package_installable_builds": {
@@ -142,10 +144,11 @@ def _with_install_eligibility(facts: NodeFacts) -> NodeFacts:
             **packages.overhead_bytes,
         },
         "engine_package_problems": packages.problems,
-        "engine_packages": (
-            *packages.packages,
-            *offered_engine_package_reports(package_offers),
-        )[:MAX_NODE_ENGINE_PACKAGES],
+        "engine_packages": with_available_engine_updates(
+            packages.packages,
+            package_offers,
+            package_recommendations,
+        ),
         "comfy_on_demand_variants": variants,
         "comfy_extension_installable_builds": extension_offers,
         "comfy_extension_installed_builds": extension_installed,

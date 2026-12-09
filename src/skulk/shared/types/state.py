@@ -12,6 +12,7 @@ from pydantic.alias_generators import to_camel
 
 from skulk.shared.topology import Topology, TopologySnapshot
 from skulk.shared.types.common import ModelId, NodeId
+from skulk.shared.types.engine_pins import EnginePackagePin
 from skulk.shared.types.profiling import (
     NodeNetworkInfo,
     NodeThunderboltInfo,
@@ -195,6 +196,15 @@ class State(CamelCaseModel):
                 for key, item in cast("Mapping[object, object]", value).items()
             }
         return value
+
+    engine_package_pins: Mapping[NodeId, Mapping[str, EnginePackagePin]] = Field(
+        default={},
+        description=(
+            "Durable revisioned per-node, per-engine, per-lane pin records, "
+            "including explicit unpin tombstones (pinned_build=None) that "
+            "prevent older pins from resurrecting across failover or restart."
+        ),
+    )
 
     last_event_applied_idx: int = Field(default=-1, ge=-1)
 

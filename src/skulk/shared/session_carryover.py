@@ -139,6 +139,7 @@ def seed_state_for_new_session(prior: State, now: datetime | None = None) -> Sta
         ),
         steward_action_proposals=prior.steward_action_proposals,
         model_engine_orders=prior.model_engine_orders,
+        engine_package_pins=prior.engine_package_pins,
         engine_package_needs=prior.engine_package_needs,
         # A failover in the middle of a cold-start restore hands the unfinished
         # restore to the new master instead of declaring it done.

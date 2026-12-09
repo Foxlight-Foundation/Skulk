@@ -101,6 +101,7 @@ from skulk.shared.types.commands import (
     AudioSeparation,
     AudioTranscription,
     CancelDownload,
+    CancelEnginePackageOperation,
     ChangeEnginePackage,
     CreateInstance,
     DecideStewardAction,
@@ -123,11 +124,13 @@ from skulk.shared.types.commands import (
     RefuseInstancePlacement,
     RequestEventLog,
     SendInputChunk,
+    SetEnginePackagePin,
     SetModelEngineOrder,
     SetModelTrustApproval,
     SetTracingEnabled,
     SpeechSynthesis,
     StartDownload,
+    StartEnginePackageOperation,
     TaskCancelled,
     TaskFinished,
     TestCommand,
@@ -137,6 +140,21 @@ from skulk.shared.types.commands import (
 )
 from skulk.shared.types.common import CommandId, NodeId, SessionId, SystemId
 from skulk.shared.types.engine_orders import MAX_MODEL_ENGINE_ORDERS
+from skulk.shared.types.engine_packages import (
+    EnginePackageLane,
+    EnginePackageOperation,
+    EnginePinAction,
+)
+from skulk.shared.types.engine_pins import (
+    MAX_ENGINE_PACKAGE_PINS,
+    EnginePackagePin,
+    EnginePackagePinMap,
+    engine_package_pin,
+    engine_pin_slot,
+    pin_record_count,
+    put_engine_package_pin,
+    reconcile_engine_package_pins,
+)
 from skulk.shared.types.events import (
     AceStepPreparationCompleted,
     AceStepPreparationRequested,
@@ -149,6 +167,11 @@ from skulk.shared.types.events import (
     DepartedPlacementsChanged,
     EnginePackageChangeCompleted,
     EnginePackageChangeRequested,
+    EnginePackageOperationCancelRequested,
+    EnginePackageOperationCompleted,
+    EnginePackageOperationRequested,
+    EnginePackagePinRefused,
+    EnginePackagePinSet,
     Event,
     GlobalForwarderEvent,
     IndexedEvent,
@@ -1365,6 +1388,7 @@ class Master:
         state_sync_store_http_host: str | None = None,
         initial_model_trust_identities: tuple[str, ...] = (),
         initial_model_engine_orders: Mapping[ModelId, Sequence[str]] | None = None,
+        initial_engine_package_pins: EnginePackagePinMap | None = None,
         restart_recovery_record: ClusterIntentRecord | None = None,
         restart_recovery_enabled: bool = False,
         restart_recovery_fetcher: RestartRecordFetcher = fetch_peer_record,
@@ -1463,6 +1487,25 @@ class Master:
             # saved orders with it so no node replaces its saved copy with none.
             initial_state = initial_state.model_copy(
                 update={"model_engine_orders": dict(self._model_engine_orders)}
+            )
+        self._engine_package_pins: dict[NodeId, dict[str, EnginePackagePin]] = (
+            reconcile_engine_package_pins(
+                initial_state.engine_package_pins
+                if initial_state is not None
+                else None,
+                initial_engine_package_pins,
+            )
+        )
+        self._pending_pin_mutations: dict[
+            tuple[NodeId, str], tuple[CommandId, float]
+        ] = {}
+        self._pending_pin_events: list[Event] = []
+        if (
+            initial_state is not None
+            and self._engine_package_pins != initial_state.engine_package_pins
+        ):
+            initial_state = initial_state.model_copy(
+                update={"engine_package_pins": dict(self._engine_package_pins)}
             )
         # Custom-card events are pass-through State events, so authoritative
         # ownership races need a master-local ordered view. Seed aliases lazily
@@ -1598,6 +1641,7 @@ class Master:
             ),
             steward_action_proposals=restored_proposals,
             model_engine_orders=dict(self._model_engine_orders),
+            engine_package_pins=dict(self._engine_package_pins),
             # Every node keeps its record untouched until this session has
             # restored from it; RestartRecoveryCompleted clears the flag.
             restart_recovery_pending=cold_start,
@@ -1615,7 +1659,12 @@ class Master:
             initial_state
             if initial_state is not None
             else self.state
-            if self._model_trust_approvals or cold_start or self._model_engine_orders
+            if (
+                self._model_trust_approvals
+                or cold_start
+                or self._model_engine_orders
+                or self._engine_package_pins
+            )
             else None
         )
         self._started_monotonic = time.monotonic()
@@ -1797,6 +1846,8 @@ class Master:
             self._record_audio_cpp_preparation(indexed.event)
         if isinstance(indexed.event, EnginePackageChangeCompleted):
             self._record_engine_package_change(indexed.event)
+        if isinstance(indexed.event, EnginePackageOperationCompleted):
+            self._record_engine_package_operation(indexed.event)
         if isinstance(indexed.event, AceStepPreparationCompleted):
             result = indexed.event
             resources = result.resources
@@ -1948,6 +1999,7 @@ class Master:
             ),
             approved_remote_code_identities=self._model_trust_approvals,
             model_engine_orders=self._model_engine_orders,
+            engine_package_pins=self._effective_engine_package_pins(),
             served_context_default=self._served_context_default(),
             native_music_commitments=self._native_music_placement_commitments(
                 candidate_command, after_delete
@@ -1994,6 +2046,7 @@ class Master:
             ),
             approved_remote_code_identities=self._model_trust_approvals,
             model_engine_orders=self._model_engine_orders,
+            engine_package_pins=self._effective_engine_package_pins(),
             served_context_default=self._served_context_default(),
             native_music_commitments=self._native_music_placement_commitments(command, self.state.instances),
             package_needs=self.state.engine_package_needs,
@@ -2029,6 +2082,7 @@ class Master:
                 ),
                 approved_remote_code_identities=self._model_trust_approvals,
                 model_engine_orders=self._model_engine_orders,
+                engine_package_pins=self._effective_engine_package_pins(),
                 node_resources=resources,
                 native_music_commitments=self._native_music_placement_commitments(command, self.state.instances),
                 package_needs=self.state.engine_package_needs,
@@ -2128,18 +2182,247 @@ class Master:
         return ordered_card
 
     def _order_engine_change(
-        self, command: SetModelEngineOrder | ChangeEnginePackage
+        self,
+        command: (
+            SetModelEngineOrder
+            | ChangeEnginePackage
+            | SetEnginePackagePin
+            | StartEnginePackageOperation
+            | CancelEnginePackageOperation
+        ),
     ) -> list[Event]:
-        """Order one of the two engine commands a person can send.
+        """Order one of the engine package, pin or engine-order commands.
 
         The command loop's own match is as large as the type checker can
-        follow, so both commands share one of its cases and are told apart
-        here.
+        follow, so all engine commands share one of its cases and are told
+        apart here.
         """
         if isinstance(command, ChangeEnginePackage):
             return [self._order_engine_package_change(command)]
+        if isinstance(command, SetEnginePackagePin):
+            return [self._order_engine_package_pin(command)]
+        if isinstance(command, StartEnginePackageOperation):
+            return [self._order_engine_package_operation(command)]
+        if isinstance(command, CancelEnginePackageOperation):
+            return self._order_engine_package_operation_cancel(command)
         event = self._order_model_engine_order(command)
         return [] if event is None else [event]
+
+    def _effective_engine_package_pins(self) -> EnginePackagePinMap:
+        """Return ordered pin policy, falling back to State in bare test instances."""
+        try:
+            return self._engine_package_pins
+        except AttributeError:
+            return self.state.engine_package_pins
+
+    def _ensure_pin_tracking(
+        self,
+    ) -> tuple[
+        dict[NodeId, dict[str, EnginePackagePin]],
+        dict[tuple[NodeId, str], tuple[CommandId, float]],
+        list[Event],
+    ]:
+        try:
+            pins = self._engine_package_pins
+        except AttributeError:
+            pins = reconcile_engine_package_pins(self.state.engine_package_pins)
+            self._engine_package_pins = pins
+        try:
+            pending = self._pending_pin_mutations
+        except AttributeError:
+            pending = {}
+            self._pending_pin_mutations = pending
+        try:
+            events = self._pending_pin_events
+        except AttributeError:
+            events = []
+            self._pending_pin_events = events
+        return pins, pending, events
+
+    def _expire_pending_pin_mutations(self, now: float) -> None:
+        _, pending_mutations, _ = self._ensure_pin_tracking()
+        expired = [
+            key
+            for key, (_, deadline) in pending_mutations.items()
+            if deadline <= now
+            or key[0] not in self.state.topology.list_nodes()
+        ]
+        for key in expired:
+            pending_mutations.pop(key, None)
+
+    def _validate_action_pin_guard(
+        self,
+        *,
+        request_id: CommandId,
+        target_node: NodeId,
+        engine_id: str,
+        lane: EnginePackageLane,
+        action_kind: str,
+        target_build: str | None,
+        pin_action: EnginePinAction,
+        expected_pin_revision: int | None,
+        expires_at: float,
+    ) -> tuple[str | None, str | None]:
+        """Validate pin preconditions and reserve pending pin updates if needed."""
+        now = time.time()
+        pins, pending_mutations, _ = self._ensure_pin_tracking()
+        self._expire_pending_pin_mutations(now)
+        current = engine_package_pin(
+            pins, target_node, engine_id, lane
+        )
+        cur_rev = 0 if current is None else current.revision
+        cur_pin = None if current is None else current.pinned_build
+        slot = engine_pin_slot(engine_id, lane)
+        if expected_pin_revision is not None and expected_pin_revision != cur_rev:
+            return None, "pin_revision_conflict"
+        if pin_action != "keep":
+            if expected_pin_revision is None:
+                return None, "pin_revision_conflict"
+            if (target_node, slot) in pending_mutations:
+                return None, "pin_operation_in_progress"
+            if (
+                current is None
+                and pin_record_count(pins)
+                >= MAX_ENGINE_PACKAGE_PINS
+            ):
+                return None, "pin_limit_reached"
+            pending_mutations[(target_node, slot)] = (
+                request_id,
+                expires_at,
+            )
+            return None, None
+        if (
+            action_kind in ("activate", "update", "rollback")
+            and cur_pin is not None
+            and target_build is not None
+            and target_build != cur_pin
+        ):
+            return None, "pin_conflict"
+        return cur_pin, None
+
+    def _commit_action_pin_mutation(
+        self,
+        *,
+        request_id: CommandId,
+        target_node: NodeId,
+        engine_id: str | None,
+        lane: EnginePackageLane | None,
+        succeeded: bool,
+        committed_active_build: str | None,
+        pin_action: EnginePinAction,
+        expected_pin_revision: int | None,
+    ) -> None:
+        """Release any pending pin reservation and commit pin changes on success."""
+        if engine_id is None or lane is None:
+            return
+        pins, pending_mutations, pending_events = self._ensure_pin_tracking()
+        slot = engine_pin_slot(engine_id, lane)
+        pending = pending_mutations.get((target_node, slot))
+        if pending is not None and pending[0] == request_id:
+            pending_mutations.pop((target_node, slot), None)
+        if not succeeded or pin_action == "keep":
+            return
+        current = engine_package_pin(
+            pins, target_node, engine_id, lane
+        )
+        cur_rev = 0 if current is None else current.revision
+        if expected_pin_revision is not None and cur_rev != expected_pin_revision:
+            return
+        if pin_action == "pin_target":
+            if committed_active_build is None:
+                return
+            new_build: str | None = committed_active_build
+        else:
+            new_build = None
+        pin = EnginePackagePin(
+            node_id=target_node,
+            engine_id=engine_id,
+            lane=lane,
+            revision=cur_rev + 1,
+            pinned_build=new_build,
+        )
+        self._engine_package_pins = put_engine_package_pin(
+            pins, pin
+        )
+        pending_events.append(
+            EnginePackagePinSet(pin=pin, mutation_command_id=request_id)
+        )
+
+    def _order_engine_package_pin(
+        self, command: SetEnginePackagePin
+    ) -> EnginePackagePinSet | EnginePackagePinRefused:
+        """Order one revisioned pin or explicit unpin tombstone mutation."""
+        pins, pending_mutations, _ = self._ensure_pin_tracking()
+        self._expire_pending_pin_mutations(time.time())
+        current = engine_package_pin(
+            pins,
+            command.node_id,
+            command.engine_id,
+            command.lane,
+        )
+        cur_rev = 0 if current is None else current.revision
+        cur_build = None if current is None else current.pinned_build
+        slot = engine_pin_slot(command.engine_id, command.lane)
+        if (command.node_id, slot) in pending_mutations:
+            return EnginePackagePinRefused(
+                mutation_command_id=command.command_id,
+                node_id=command.node_id,
+                engine_id=command.engine_id,
+                lane=command.lane,
+                code="pin_operation_in_progress",
+                expected_revision=command.expected_revision,
+                current_revision=cur_rev,
+                current_pinned_build=cur_build,
+            )
+        if (
+            current is not None
+            and cur_build == command.pinned_build
+            and command.expected_revision <= cur_rev
+        ):
+            return EnginePackagePinSet(
+                pin=current,
+                mutation_command_id=command.command_id,
+            )
+        if command.expected_revision != cur_rev:
+            return EnginePackagePinRefused(
+                mutation_command_id=command.command_id,
+                node_id=command.node_id,
+                engine_id=command.engine_id,
+                lane=command.lane,
+                code="pin_revision_conflict",
+                expected_revision=command.expected_revision,
+                current_revision=cur_rev,
+                current_pinned_build=cur_build,
+            )
+        if (
+            current is None
+            and pin_record_count(pins)
+            >= MAX_ENGINE_PACKAGE_PINS
+        ):
+            return EnginePackagePinRefused(
+                mutation_command_id=command.command_id,
+                node_id=command.node_id,
+                engine_id=command.engine_id,
+                lane=command.lane,
+                code="pin_limit_reached",
+                expected_revision=command.expected_revision,
+                current_revision=cur_rev,
+                current_pinned_build=cur_build,
+            )
+        pin = EnginePackagePin(
+            node_id=command.node_id,
+            engine_id=command.engine_id,
+            lane=command.lane,
+            revision=cur_rev + 1,
+            pinned_build=command.pinned_build,
+        )
+        self._engine_package_pins = put_engine_package_pin(
+            pins, pin
+        )
+        return EnginePackagePinSet(
+            pin=pin,
+            mutation_command_id=command.command_id,
+        )
 
     def _order_engine_package_change(
         self, command: ChangeEnginePackage
@@ -2157,6 +2440,26 @@ class Master:
                 success=False,
                 code="node_unavailable",
             )
+        expires_at = time.time() + _ENGINE_PACKAGE_CHANGE_SECONDS
+        effective_pin, refusal_code = self._validate_action_pin_guard(
+            request_id=command.command_id,
+            target_node=command.target_node,
+            engine_id=command.engine_id,
+            lane=command.lane,
+            action_kind=command.action,
+            target_build=command.build,
+            pin_action=command.pin_action,
+            expected_pin_revision=command.expected_pin_revision,
+            expires_at=expires_at,
+        )
+        if refusal_code is not None:
+            return EnginePackageChangeCompleted(
+                request_id=command.command_id,
+                target_node=command.target_node,
+                owner_node=command.owner_node,
+                success=False,
+                code=refusal_code,
+            )
         return EnginePackageChangeRequested(
             request_id=command.command_id,
             target_node=command.target_node,
@@ -2165,25 +2468,151 @@ class Master:
             lane=command.lane,
             action=command.action,
             build=command.build,
-            expires_at=time.time() + _ENGINE_PACKAGE_CHANGE_SECONDS,
+            expected_active_build=command.expected_active_build,
+            require_expected_active_build=command.require_expected_active_build,
+            effective_pinned_build=effective_pin,
+            pin_action=command.pin_action,
+            expected_pin_revision=command.expected_pin_revision,
+            expires_at=expires_at,
         )
+
+    def _order_engine_package_operation(
+        self, command: StartEnginePackageOperation
+    ) -> EnginePackageOperationRequested | EnginePackageOperationCompleted:
+        """Order one engine package operation on its target worker node."""
+        now_ms = int(time.time() * 1000)
+        if command.target_node not in self.state.topology.list_nodes():
+            return EnginePackageOperationCompleted(
+                request_id=command.command_id,
+                target_node=command.target_node,
+                owner_node=command.owner_node,
+                operation=EnginePackageOperation(
+                    operation_id=command.operation_id,
+                    node_id=str(command.target_node),
+                    engine_id=command.engine_id,
+                    lane=command.lane,
+                    kind=command.kind,
+                    target_build=command.target_build,
+                    expected_active_build=command.expected_active_build,
+                    require_expected_active_build=command.require_expected_active_build,
+                    phase="failed",
+                    error_code="node_unavailable",
+                    message="Target node is not a live member of the cluster.",
+                    started_at_unix_ms=now_ms,
+                    updated_at_unix_ms=now_ms,
+                ),
+            )
+        expires_at = time.time() + max(_ENGINE_PACKAGE_CHANGE_SECONDS, 900.0)
+        effective_pin: str | None = None
+        if command.kind != "refresh":
+            assert command.engine_id is not None and command.lane is not None
+            effective_pin, refusal_code = self._validate_action_pin_guard(
+                request_id=command.command_id,
+                target_node=command.target_node,
+                engine_id=command.engine_id,
+                lane=command.lane,
+                action_kind=command.kind,
+                target_build=command.target_build,
+                pin_action=command.pin_action,
+                expected_pin_revision=command.expected_pin_revision,
+                expires_at=expires_at,
+            )
+            if refusal_code is not None:
+                return EnginePackageOperationCompleted(
+                    request_id=command.command_id,
+                    target_node=command.target_node,
+                    owner_node=command.owner_node,
+                    operation=EnginePackageOperation(
+                        operation_id=command.operation_id,
+                        node_id=str(command.target_node),
+                        engine_id=command.engine_id,
+                        lane=command.lane,
+                        kind=command.kind,
+                        target_build=command.target_build,
+                        expected_active_build=command.expected_active_build,
+                        require_expected_active_build=command.require_expected_active_build,
+                        phase="failed",
+                        error_code=refusal_code,
+                        message="Engine package operation refused by pin policy.",
+                        started_at_unix_ms=now_ms,
+                        updated_at_unix_ms=now_ms,
+                    ),
+                )
+        return EnginePackageOperationRequested(
+            request_id=command.command_id,
+            operation_id=command.operation_id,
+            target_node=command.target_node,
+            owner_node=command.owner_node,
+            kind=command.kind,
+            engine_id=command.engine_id,
+            lane=command.lane,
+            target_build=command.target_build,
+            bundle_path=command.bundle_path,
+            offline=command.offline,
+            expected_active_build=command.expected_active_build,
+            require_expected_active_build=command.require_expected_active_build,
+            effective_pinned_build=effective_pin,
+            pin_action=command.pin_action,
+            expected_pin_revision=command.expected_pin_revision,
+            expires_at=expires_at,
+        )
+
+    def _order_engine_package_operation_cancel(
+        self, command: CancelEnginePackageOperation
+    ) -> list[Event]:
+        """Order a cancellation request for an in-flight operation on a live worker."""
+        if command.target_node not in self.state.topology.list_nodes():
+            return []
+        return [
+            EnginePackageOperationCancelRequested(
+                request_id=command.command_id,
+                operation_id=command.operation_id,
+                target_node=command.target_node,
+                owner_node=command.owner_node,
+                expires_at=time.time() + _ENGINE_PACKAGE_CHANGE_SECONDS,
+            )
+        ]
 
     def _record_engine_package_change(
         self, event: EnginePackageChangeCompleted
     ) -> None:
-        """Let placement see a changed node's packages before the answer is broadcast.
-
-        Telemetry is lossy and may arrive after the API has told a person the
-        change was made. The worker's own fresh report rides the ordered
-        answer, so a launch sent straight after it is stamped with the build
-        that is now active. Ordinary telemetry refreshes the same facts later.
-        """
+        """Let placement see a changed node's packages before the answer is broadcast."""
         if (
             event.success
             and event.resources is not None
             and event.target_node in self.state.topology.list_nodes()
         ):
             self._telemetry_view.node_resources[event.target_node] = event.resources
+        self._commit_action_pin_mutation(
+            request_id=event.request_id,
+            target_node=event.target_node,
+            engine_id=event.engine_id,
+            lane=event.lane,
+            succeeded=event.success,
+            committed_active_build=event.committed_active_build,
+            pin_action=event.pin_action,
+            expected_pin_revision=event.expected_pin_revision,
+        )
+
+    def _record_engine_package_operation(
+        self, event: EnginePackageOperationCompleted
+    ) -> None:
+        """Update cached node resources and commit any guarded pin transition."""
+        if (
+            event.resources is not None
+            and event.target_node in self.state.topology.list_nodes()
+        ):
+            self._telemetry_view.node_resources[event.target_node] = event.resources
+        self._commit_action_pin_mutation(
+            request_id=event.request_id,
+            target_node=event.target_node,
+            engine_id=event.operation.engine_id,
+            lane=event.operation.lane,
+            succeeded=event.operation.phase == "completed",
+            committed_active_build=event.operation.committed_active_build,
+            pin_action=event.pin_action,
+            expected_pin_revision=event.expected_pin_revision,
+        )
 
     def _order_model_engine_order(
         self, command: SetModelEngineOrder
@@ -2690,6 +3119,7 @@ class Master:
             ),
             approved_remote_code_identities=self._model_trust_approvals,
             model_engine_orders=self._model_engine_orders,
+            engine_package_pins=self._effective_engine_package_pins(),
             served_context_default=self._served_context_default(),
             native_music_commitments=self._native_music_placement_commitments(command, current_instances),
             package_needs=self.state.engine_package_needs,
@@ -4650,7 +5080,13 @@ class Master:
                                     approved=command.approved,
                                 )
                             )
-                        case SetModelEngineOrder() | ChangeEnginePackage():
+                        case (
+                            SetModelEngineOrder()
+                            | ChangeEnginePackage()
+                            | SetEnginePackagePin()
+                            | StartEnginePackageOperation()
+                            | CancelEnginePackageOperation()
+                        ):
                             generated_events.extend(self._order_engine_change(command))
                         case ProposeStewardAction():
                             proposal = command.proposal
@@ -5510,6 +5946,7 @@ class Master:
                         ),
                         approved_remote_code_identities=self._model_trust_approvals,
                         model_engine_orders=self._model_engine_orders,
+                        engine_package_pins=self._effective_engine_package_pins(),
                         served_context_default=self._served_context_default(),
                         native_music_commitments=self._native_music_placement_commitments(
                             replace_command, after_delete
@@ -5645,6 +6082,7 @@ class Master:
                     ),
                     approved_remote_code_identities=self._model_trust_approvals,
                     model_engine_orders=self._model_engine_orders,
+                    engine_package_pins=self._effective_engine_package_pins(),
                     served_context_default=self._served_context_default(),
                     native_music_commitments=self._native_music_placement_commitments(replace_command, after_delete),
                     package_needs=self.state.engine_package_needs,
@@ -5883,6 +6321,7 @@ class Master:
             ),
             approved_remote_code_identities=self._model_trust_approvals,
             model_engine_orders=self._model_engine_orders,
+            engine_package_pins=self._effective_engine_package_pins(),
             served_context_default=self._served_context_default(),
             native_music_commitments=self._native_music_placement_commitments(command, current_instances),
             package_needs=self.state.engine_package_needs,
@@ -6286,6 +6725,10 @@ class Master:
                     self._append_event_log(event)
                     await self._send_event(indexed)
                     await self._persist_snapshot()
+                    while self._pending_pin_events:
+                        await self._queue_control_event(
+                            self._pending_pin_events.pop(0)
+                        )
 
                 # drain() advances ordering before its events have been applied.
                 # Publish consumption only after the entire batch has completed,
