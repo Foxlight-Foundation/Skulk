@@ -24,7 +24,7 @@ from __future__ import annotations
 import base64
 import json
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal, cast, final
@@ -34,6 +34,7 @@ from pydantic import JsonValue
 from skulk.api.types import (
     CompletionTokensDetails,
     GenerationStats,
+    LogprobsContentItem,
     PromptTokensDetails,
     ToolCallItem,
     TopLogprobItem,
@@ -615,6 +616,7 @@ class TokenLogprob:
 
     token: str
     logprob: float
+    bytes: list[int] | None = None
     top_logprobs: list[TopLogprobItem] | None = None
 
 
@@ -684,6 +686,7 @@ def _parse_choice_logprobs(choice: Mapping[str, Any]) -> tuple[TokenLogprob, ...
             TokenLogprob(
                 token=token,
                 logprob=logprob,
+                bytes=_parse_int_bytes(item_map.get("bytes")),
                 top_logprobs=top_items or None,
             )
         )
@@ -925,6 +928,21 @@ class DialectStreamParser:
         )
 
 
+def logprob_content_items(
+    entries: Sequence[TokenLogprob],
+) -> list[LogprobsContentItem]:
+    """Convert parsed dialect token logprob entries into OpenAI ``LogprobsContentItem`` objects."""
+    return [
+        LogprobsContentItem(
+            token=lp.token,
+            logprob=lp.logprob,
+            bytes=lp.bytes,
+            top_logprobs=lp.top_logprobs or [],
+        )
+        for lp in entries
+    ]
+
+
 def parse_chat_completion_response(
     payload: Mapping[str, Any],
     *,
@@ -998,6 +1016,11 @@ def parse_chat_completion_response(
                         usage=None,
                         logprob=lp.logprob,
                         top_logprobs=lp.top_logprobs,
+                        logprobs_content=(
+                            logprob_content_items((lp,))
+                            if lp.bytes is not None
+                            else None
+                        ),
                     )
                 )
         elif logprobs:
@@ -1007,8 +1030,7 @@ def parse_chat_completion_response(
                     text=content,
                     token_id=-1,
                     usage=None,
-                    logprob=logprobs[0].logprob,
-                    top_logprobs=logprobs[0].top_logprobs,
+                    logprobs_content=logprob_content_items(logprobs),
                 )
             )
         else:

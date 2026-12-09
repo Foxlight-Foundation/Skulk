@@ -2414,6 +2414,25 @@ def test_logprobs_preserved_across_scaffolding_scrub_holdback_and_flush(
     ]
     assert buf3.flush() == []
 
+    # Overlapping short/long marker prefixes (e.g. `<｜DSML｜` vs
+    # `<｜DSML｜function_calls>`, `<atem:` vs `<atem:function_calls>`) must
+    # hold the raw prefix before stripping so output matches StreamingScaffoldingScrub.
+    for parts, expected in [
+        (["<｜DSML｜", "function_calls>"], []),
+        (["<atem:", "function_calls>"], []),
+        (["<atem:", "invoke>"], [("invoke>", -0.2)]),
+        (["x<｜DSML｜", "function_calls>"], [("x", -0.1)]),
+    ]:
+        overlap_buf = runner_module._LogprobScaffoldingScrub()
+        out_pieces: list[tuple[str, float | None]] = []
+        for idx, part in enumerate(parts):
+            lp = -0.1 * (idx + 1)
+            for piece in overlap_buf.feed(part, lp, None):
+                out_pieces.append((piece.text, piece.logprob))
+        for piece in overlap_buf.flush():
+            out_pieces.append((piece.text, piece.logprob))
+        assert out_pieces == [(t, pytest.approx(score)) for t, score in expected]
+
     # End-to-end through the real Protocol 2 runner stream.
     runner, events, _, _, _, _, close = _p2_harness(
         tmp_path,

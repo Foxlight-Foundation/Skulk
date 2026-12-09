@@ -7,6 +7,7 @@ from skulk.api.types import (
     FinishReason,
     GenerationStats,
     ImageGenerationStats,
+    LogprobsContentItem,
     ToolCallItem,
     TopLogprobItem,
     Usage,
@@ -38,6 +39,7 @@ class TokenChunk(BaseChunk):
     stats: GenerationStats | None = None
     logprob: float | None = None
     top_logprobs: list[TopLogprobItem] | None = None
+    logprobs_content: list[LogprobsContentItem] | None = None
     is_thinking: bool = False
 
 

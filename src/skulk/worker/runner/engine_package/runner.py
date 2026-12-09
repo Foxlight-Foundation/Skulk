@@ -61,7 +61,7 @@ import anyio
 import httpx
 from anyio.to_thread import run_sync as run_in_worker_thread
 
-from skulk.api.types import GenerationStats, TopLogprobItem, Usage
+from skulk.api.types import GenerationStats, LogprobsContentItem, TopLogprobItem, Usage
 from skulk.engines.adapter import (
     AdapterFailedError,
     AdapterRefusedError,
@@ -76,6 +76,7 @@ from skulk.engines.dialect import (
     chat_request_body,
     dialect_usage,
     format_engine_error,
+    logprob_content_items,
     negotiated_chat_features,
     parse_chat_completion_response,
     unsupported_request_reason,
@@ -169,22 +170,28 @@ class _HeldLogprobToken:
     text: str
     logprob: float | None
     top_logprobs: list[TopLogprobItem] | None
+    logprobs_content: list[LogprobsContentItem] | None = None
 
 
 def _strip_marker_spans(
     segments: list[_HeldLogprobToken],
+    *,
+    max_end: int | None = None,
 ) -> list[_HeldLogprobToken]:
-    """Remove complete scaffolding markers from ``segments`` while keeping per-token logprobs."""
+    """Remove complete scaffolding markers ending at or before ``max_end`` while keeping per-token logprobs."""
     if not segments:
         return []
     current = list(segments)
-    while current:
+    limit = sum(len(seg.text) for seg in current) if max_end is None else max_end
+    if limit <= 0:
+        return current
+    while current and limit > 0:
         changed = False
         for marker in _SCAFFOLDING_MARKERS_LONGEST_FIRST:
             marker_len = len(marker)
-            while current:
+            while current and limit >= marker_len:
                 text = "".join(seg.text for seg in current)
-                idx = text.find(marker)
+                idx = text.find(marker, 0, limit)
                 if idx == -1:
                     break
                 changed = True
@@ -205,10 +212,12 @@ def _strip_marker_spans(
                                     text=remaining,
                                     logprob=seg.logprob,
                                     top_logprobs=seg.top_logprobs,
+                                    logprobs_content=seg.logprobs_content,
                                 )
                             )
                     pos = seg_end
                 current = next_segments
+                limit -= marker_len
         if not changed:
             break
     return current
@@ -226,20 +235,34 @@ class _LogprobScaffoldingScrub:
         text: str,
         logprob: float | None,
         top_logprobs: list[TopLogprobItem] | None,
+        logprobs_content: list[LogprobsContentItem] | None = None,
     ) -> list[_HeldLogprobToken]:
         if not text:
             return []
         self._pending.append(
-            _HeldLogprobToken(text=text, logprob=logprob, top_logprobs=top_logprobs)
+            _HeldLogprobToken(
+                text=text,
+                logprob=logprob,
+                top_logprobs=top_logprobs,
+                logprobs_content=logprobs_content,
+            )
         )
-        # Remove complete markers across the whole pending buffer first so
-        # marker fragments are never separated across emissions.
-        self._pending = deque(_strip_marker_spans(list(self._pending)))
+        # Compute hold-back on the unmodified raw text BEFORE stripping so short
+        # markers that prefix longer ones (e.g. `<｜DSML｜` or `<atem:`) stay
+        # intact while the longer marker may still arrive.
+        raw = "".join(seg.text for seg in self._pending)
+        keep = _partial_scaffolding_suffix_length(raw)
+        safe_end = len(raw) - keep
+        if safe_end <= 0:
+            return []
+        self._pending = deque(
+            _strip_marker_spans(list(self._pending), max_end=safe_end)
+        )
         if not self._pending:
             return []
         combined = "".join(seg.text for seg in self._pending)
-        keep = _partial_scaffolding_suffix_length(combined)
-        emit_len = len(combined) - keep
+        keep_after = max(keep, _partial_scaffolding_suffix_length(combined))
+        emit_len = len(combined) - keep_after
         if emit_len <= 0:
             return []
         emittable: list[_HeldLogprobToken] = []
@@ -280,6 +303,7 @@ def _scrub_json_content_chunks(
                         usage=None,
                         logprob=piece.logprob,
                         top_logprobs=piece.top_logprobs,
+                        logprobs_content=piece.logprobs_content,
                     )
                 )
         elif text_scrub is not None:
@@ -296,7 +320,10 @@ def _scrub_json_content_chunks(
             continue
         if logprob_scrub is not None:
             for piece in logprob_scrub.feed(
-                chunk.text, chunk.logprob, chunk.top_logprobs
+                chunk.text,
+                chunk.logprob,
+                chunk.top_logprobs,
+                chunk.logprobs_content,
             ):
                 out.append(
                     TokenChunk(
@@ -306,6 +333,7 @@ def _scrub_json_content_chunks(
                         usage=None,
                         logprob=piece.logprob,
                         top_logprobs=piece.top_logprobs,
+                        logprobs_content=piece.logprobs_content,
                     )
                 )
         elif text_scrub is not None:
@@ -1032,17 +1060,23 @@ class Runner(ServedConcurrentDispatch):
                                     lp_entries = delta.logprobs
                                     if logprob_scrub is not None:
                                         if (
-                                            len(lp_entries) > 1
+                                            lp_entries
                                             and "".join(
                                                 lp.token for lp in lp_entries
                                             )
                                             == delta.content
                                         ):
                                             for lp in lp_entries:
+                                                lp_items = (
+                                                    logprob_content_items((lp,))
+                                                    if lp.bytes is not None
+                                                    else None
+                                                )
                                                 for piece in logprob_scrub.feed(
                                                     lp.token,
                                                     lp.logprob,
                                                     lp.top_logprobs,
+                                                    lp_items,
                                                 ):
                                                     self._send_token(
                                                         command_id,
@@ -1050,13 +1084,14 @@ class Runner(ServedConcurrentDispatch):
                                                         piece.text,
                                                         logprob=piece.logprob,
                                                         top_logprobs=piece.top_logprobs,
+                                                        logprobs_content=piece.logprobs_content,
                                                     )
-                                        elif len(lp_entries) > 0:
-                                            first_lp = lp_entries[0]
+                                        elif lp_entries:
                                             for piece in logprob_scrub.feed(
                                                 delta.content,
-                                                first_lp.logprob,
-                                                first_lp.top_logprobs,
+                                                None,
+                                                None,
+                                                logprob_content_items(lp_entries),
                                             ):
                                                 self._send_token(
                                                     command_id,
@@ -1064,6 +1099,7 @@ class Runner(ServedConcurrentDispatch):
                                                     piece.text,
                                                     logprob=piece.logprob,
                                                     top_logprobs=piece.top_logprobs,
+                                                    logprobs_content=piece.logprobs_content,
                                                 )
                                         else:
                                             for piece in logprob_scrub.feed(
@@ -1075,13 +1111,11 @@ class Runner(ServedConcurrentDispatch):
                                                     piece.text,
                                                     logprob=piece.logprob,
                                                     top_logprobs=piece.top_logprobs,
+                                                    logprobs_content=piece.logprobs_content,
                                                 )
-                                    elif allow_logprobs and len(lp_entries) > 0:
+                                    elif allow_logprobs and lp_entries:
                                         if (
-                                            len(lp_entries) > 1
-                                            and "".join(
-                                                lp.token for lp in lp_entries
-                                            )
+                                            "".join(lp.token for lp in lp_entries)
                                             == delta.content
                                         ):
                                             for lp in lp_entries:
@@ -1091,15 +1125,20 @@ class Runner(ServedConcurrentDispatch):
                                                     lp.token,
                                                     logprob=lp.logprob,
                                                     top_logprobs=lp.top_logprobs,
+                                                    logprobs_content=(
+                                                        logprob_content_items((lp,))
+                                                        if lp.bytes is not None
+                                                        else None
+                                                    ),
                                                 )
                                         else:
-                                            first_lp = lp_entries[0]
                                             self._send_token(
                                                 command_id,
                                                 model_id,
                                                 delta.content,
-                                                logprob=first_lp.logprob,
-                                                top_logprobs=first_lp.top_logprobs,
+                                                logprobs_content=logprob_content_items(
+                                                    lp_entries
+                                                ),
                                             )
                                     else:
                                         emitted = (
@@ -1177,6 +1216,7 @@ class Runner(ServedConcurrentDispatch):
                     piece.text,
                     logprob=piece.logprob,
                     top_logprobs=piece.top_logprobs,
+                    logprobs_content=piece.logprobs_content,
                 )
         elif scrub is not None:
             tail = scrub.flush()
@@ -1270,6 +1310,7 @@ class Runner(ServedConcurrentDispatch):
         stats: GenerationStats | None = None,
         logprob: float | None = None,
         top_logprobs: list[TopLogprobItem] | None = None,
+        logprobs_content: list[LogprobsContentItem] | None = None,
     ) -> None:
         """Emit one token chunk; an empty chunk is sent only as the terminal one."""
         if not text and finish_reason is None:
@@ -1287,6 +1328,7 @@ class Runner(ServedConcurrentDispatch):
                     stats=stats,
                     logprob=logprob,
                     top_logprobs=top_logprobs,
+                    logprobs_content=logprobs_content,
                 ),
             )
         )

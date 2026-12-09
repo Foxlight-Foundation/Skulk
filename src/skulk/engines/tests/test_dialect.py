@@ -737,3 +737,79 @@ def test_dialect_v2_gates_usage_and_reasoning_controls_by_declared_features() ->
     assert frozen_v1["stream_options"] == {"include_usage": True}
     assert frozen_v1["chat_template_kwargs"] == {"enable_thinking": False}
     assert "reasoning_effort" not in frozen_v1
+
+
+def test_byte_fallback_logprobs_preserve_all_entries_and_bytes_through_chat_adapter() -> (
+    None
+):
+    from skulk.api.adapters.chat_completions import chunk_to_response
+    from skulk.shared.types.common import CommandId
+
+    chunks, _, _ = parse_chat_completion_response(
+        {
+            "id": "chat-byte-lp",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "😀"},
+                    "logprobs": {
+                        "content": [
+                            {
+                                "token": "<0xF0>",
+                                "logprob": -0.1,
+                                "bytes": [240],
+                                "top_logprobs": [
+                                    {"token": "<0xF0>", "logprob": -0.1, "bytes": [240]}
+                                ],
+                            },
+                            {
+                                "token": "<0x9F>",
+                                "logprob": -0.2,
+                                "bytes": [159],
+                                "top_logprobs": [],
+                            },
+                            {
+                                "token": "<0x98>",
+                                "logprob": -0.3,
+                                "bytes": [152],
+                                "top_logprobs": [],
+                            },
+                            {
+                                "token": "<0x80>",
+                                "logprob": -0.4,
+                                "bytes": [128],
+                                "top_logprobs": [],
+                            },
+                        ]
+                    },
+                    "finish_reason": "stop",
+                }
+            ],
+        },
+        model_id=_MODEL,
+        allow_logprobs=True,
+    )
+    assert len(chunks) == 1
+    assert chunks[0].text == "😀"
+    assert chunks[0].logprobs_content is not None
+    assert [(item.token, item.logprob, item.bytes) for item in chunks[0].logprobs_content] == [
+        ("<0xF0>", pytest.approx(-0.1), [240]),
+        ("<0x9F>", pytest.approx(-0.2), [159]),
+        ("<0x98>", pytest.approx(-0.3), [152]),
+        ("<0x80>", pytest.approx(-0.4), [128]),
+    ]
+    wire = chunk_to_response(chunks[0], CommandId("cmd-byte-lp"))
+    assert wire.choices[0].logprobs is not None
+    assert wire.choices[0].logprobs.content is not None
+    assert [item.token for item in wire.choices[0].logprobs.content] == [
+        "<0xF0>",
+        "<0x9F>",
+        "<0x98>",
+        "<0x80>",
+    ]
+    assert [item.bytes for item in wire.choices[0].logprobs.content] == [
+        [240],
+        [159],
+        [152],
+        [128],
+    ]
