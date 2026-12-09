@@ -157,6 +157,48 @@ class NormalizedEngineEstimate:
     unified_memory_aliased: bool
     total_bytes: int
 
+    def any_stated(self) -> bool:
+        """True when the adapter explicitly stated at least one pool byte figure."""
+        return any(
+            _known_peak(entry.load_bytes, entry.steady_bytes) is not None
+            for entry in self.pools
+        )
+
+    def stated_bytes_for_pool(self, pool: MemoryPool) -> int | None:
+        """Adapter-stated peak bytes for ``pool``, or ``None`` when none was stated.
+
+        Used when publishing ``EnginePackageNeedStated`` for a shard's admitted
+        primary pool so fallback figures for unknown (``None``) entries stay
+        local to the worker fit guard instead of entering replicated cluster
+        state. Unified/shared-memory aliases resolve to the deduplicated figure
+        once.
+        """
+        if self.unified_memory_aliased:
+            known = [
+                peak
+                for entry in self.pools
+                if (peak := _known_peak(entry.load_bytes, entry.steady_bytes))
+                is not None
+            ]
+            return max(known) if known else None
+        if pool == "gpu":
+            known = [
+                peak
+                for entry in self.pools
+                if entry.pool == "gpu"
+                and not entry.shared_with_host
+                and (peak := _known_peak(entry.load_bytes, entry.steady_bytes))
+                is not None
+            ]
+            return sum(known) if known else None
+        known = [
+            peak
+            for entry in self.pools
+            if entry.pool == "host"
+            and (peak := _known_peak(entry.load_bytes, entry.steady_bytes)) is not None
+        ]
+        return max(known) if known else None
+
 
 def _known_peak(load_bytes: int | None, steady_bytes: int | None) -> int | None:
     known = [count for count in (load_bytes, steady_bytes) if count is not None]
@@ -186,7 +228,11 @@ def normalize_engine_estimate(
     secondary_fallback = max(0, conservative_overhead_bytes)
 
     raw_pools: tuple[ResourcePoolEstimate, ...]
-    if response is None:
+    if response is None or (
+        response.pool is not None
+        and response.load_bytes is None
+        and response.steady_bytes is None
+    ):
         raw_pools = (
             ResourcePoolEstimate(
                 pool=primary_pool,
@@ -382,10 +428,17 @@ def ask_engine_need(
     instance_id: str,
     model: ModelIdentity,
     settings: LoadSettings,
+    unified_memory: bool = False,
     state_root: Path = ENGINE_STATE_DIR,
     deadline_seconds: float = ESTIMATE_DEADLINE_SECONDS,
 ) -> EngineNeed | None:
-    """Start the package's adapter, ask what this load needs, and stop it."""
+    """Start the package's adapter, ask what this load needs, and return one primary-pool figure.
+
+    Single-pool convenience wrapper around the adapter ``estimate`` exchange.
+    Callers enforcing fit across multiple physical memory pools (such as discrete
+    GPU VRAM alongside host system RAM) should call ``ask_engine_estimate`` so
+    every reported pool is checked.
+    """
     response = _query_adapter_estimate(
         installed,
         instance_id=instance_id,
@@ -396,12 +449,20 @@ def ask_engine_need(
     )
     if response is None:
         return None
-    preferred = primary_pool_for_lane(installed.claims.lane) if response.pools else None
+    is_unified = unified_memory or installed.claims.lane == "metal"
+    preferred = (
+        primary_pool_for_lane(installed.claims.lane, unified_memory=is_unified)
+        if response.pools
+        else None
+    )
     return stated_need(
         response,
         preferred_pool=preferred,
-        unified_memory=(installed.claims.lane == "metal") and bool(response.pools),
+        unified_memory=is_unified and bool(response.pools),
     )
+
+
+_DEFAULT_ASK_ENGINE_NEED: Final = ask_engine_need
 
 
 def ask_engine_estimate(

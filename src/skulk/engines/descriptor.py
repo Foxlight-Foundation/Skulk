@@ -90,6 +90,15 @@ CHAT_OPERATION_FEATURES: Final[frozenset[str]] = frozenset(
 )
 """Standard feature vocabulary for the ``chat`` operation at interface version 2."""
 
+IMPLEMENTED_CHAT_OPERATION_FEATURES: Final[frozenset[str]] = frozenset(
+    {
+        "text",
+        "usage",
+        "reasoning",
+    }
+)
+"""Chat features implemented by the host runner before tool/multimodal dialect support lands."""
+
 _OPTION_PROPERTY_NAME: Final = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$")
 _PRIMITIVE_OPTION_TYPES: Final[frozenset[str]] = frozenset(
     {"boolean", "integer", "number", "string"}
@@ -906,16 +915,18 @@ OperationRefusalCode = Literal[
 @final
 @dataclass(frozen=True)
 class HostOperationSpec:
-    """Interface versions and features a host reader understands for one operation."""
+    """Interface versions, features, and stream limit a host reader implements."""
 
     interface_versions: frozenset[int]
     supported_features: frozenset[str]
+    max_parallel_streams: int | None = None
 
 
 DEFAULT_HOST_OPERATIONS: Final[dict[str, HostOperationSpec]] = {
     "chat": HostOperationSpec(
         interface_versions=frozenset({1, 2}),
-        supported_features=CHAT_OPERATION_FEATURES,
+        supported_features=IMPLEMENTED_CHAT_OPERATION_FEATURES,
+        max_parallel_streams=1,
     ),
 }
 
@@ -970,6 +981,14 @@ class NegotiatedDescriptor:
         return None if first is None else first.refusal_code
 
 
+def _effective_parallel_streams(
+    declared: int | None, host_limit: int | None
+) -> int | None:
+    if declared is not None and host_limit is not None:
+        return min(declared, host_limit)
+    return declared if declared is not None else host_limit
+
+
 def negotiate_operation(
     descriptor: EnginePackageDescriptor,
     operation: str,
@@ -1008,6 +1027,9 @@ def negotiate_operation(
             refusal_code="operation_unsupported",
             reason=f"host does not support operation {operation!r}",
         )
+    effective_streams = _effective_parallel_streams(
+        declared.max_parallel_streams, host_spec.max_parallel_streams
+    )
     if declared.interface_version not in host_spec.interface_versions:
         return NegotiatedOperation(
             operation=operation,
@@ -1016,7 +1038,7 @@ def negotiate_operation(
             negotiated_features=frozenset(),
             ignored_features=declared.features,
             missing_required_features=frozenset(),
-            max_parallel_streams=declared.max_parallel_streams,
+            max_parallel_streams=effective_streams,
             refusal_code="interface_version_unsupported",
             reason=(
                 f"operation {operation!r} requires interface version "
@@ -1037,7 +1059,7 @@ def negotiate_operation(
             negotiated_features=frozenset(),
             ignored_features=ignored,
             missing_required_features=missing_required,
-            max_parallel_streams=declared.max_parallel_streams,
+            max_parallel_streams=effective_streams,
             refusal_code="feature_unsupported",
             reason=(
                 f"operation {operation!r} requires unsupported feature(s): "
@@ -1051,7 +1073,7 @@ def negotiate_operation(
         negotiated_features=negotiated,
         ignored_features=ignored,
         missing_required_features=frozenset(),
-        max_parallel_streams=declared.max_parallel_streams,
+        max_parallel_streams=effective_streams,
     )
 
 

@@ -460,10 +460,17 @@ A `schema_version: 2` manifest adds one required claim, `descriptor`
 operations the build serves in `operations` (1 to 16 entries):
 
 - Each `OperationDescriptor` declares `interface_version` (default `2`),
-  `features` (for `chat`: drawn from `text`, `usage`, `reasoning`, `tools`,
-  `images`, `logprobs`, `multi_stream`, plus optional namespaced extension
-  features), `required_features` (default empty), optional `max_parallel_streams`
-  (`1..256`), and optional namespaced `extensions`.
+  `features` (for `chat`: drawn from `CHAT_OPERATION_FEATURES` — `text`,
+  `usage`, `reasoning`, `tools`, `images`, `logprobs`, `multi_stream` — plus
+  optional namespaced extension features), `required_features` (default empty),
+  optional `max_parallel_streams` (`1..256`), and optional namespaced
+  `extensions`.
+- The current host runner advertises `IMPLEMENTED_CHAT_OPERATION_FEATURES`
+  (`text`, `usage`, `reasoning`) with `max_parallel_streams = 1` in
+  `DEFAULT_HOST_OPERATIONS["chat"]`. Declaring `tools`, `images`, `logprobs`, or
+  `multi_stream` in optional `features` remains valid (they are recorded in
+  `ignored_features`), whereas listing an unimplemented feature in
+  `required_features` refuses `chat` cleanly with `feature_unsupported`.
 - Extension keys on an operation or on the top-level descriptor must be
   namespaced (`^[a-z0-9_]+\.[a-z0-9_.-]+$`) and bounded to 16 KiB canonical
   JSON. Unknown optional features and unknown namespaced extensions are ignored
@@ -570,6 +577,10 @@ Protocol 2 multi-pool responses into `NormalizedEngineEstimate`:
 
 - Discrete GPU builds account `host_bytes` (system RAM) and `gpu_bytes`
   (dedicated VRAM, plus `gpu_bytes_by_device`) separately (`total_bytes = host_bytes + gpu_bytes`).
+  Before dispatching a load, the worker's fit guard checks **every** reported
+  physical pool — both `gpu_bytes` against live usable GPU VRAM and `host_bytes`
+  against live available system RAM — refusing cleanly before load if either
+  physical pool is insufficient.
 - Unified/shared-memory GPU entries (`shared_with_host: true`, unified-memory
   hosts, or Apple `metal` lanes) alias system RAM and are folded into
   `host_bytes` via `max` **once** (`gpu_bytes = 0`,

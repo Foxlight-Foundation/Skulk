@@ -1354,47 +1354,115 @@ def test_schema_2_runner_sends_stamped_options_and_rejects_drift_or_bad_features
         ):
             ch.close()
 
-    # Unknown required_feature on 'chat' fails load with feature_unsupported.
-    bad_feat_doc = engine_descriptor_v2()
-    bad_feat_doc["operations"] = {
+    # Unknown or unimplemented required_feature on 'chat' fails load with
+    # feature_unsupported, while optional unimplemented features still load.
+    optional_tools_doc = engine_descriptor_v2()
+    optional_tools_doc["operations"] = {
         "chat": {
             "interface_version": 2,
-            "features": ["text", "unknown_mandatory_feature"],
-            "required_features": ["unknown_mandatory_feature"],
+            "features": ["text", "tools", "images", "logprobs"],
+            "required_features": [],
         }
     }
-    bad_installed = install_test_package(
+    optional_installed = install_test_package(
         tmp_path,
-        tmp_path / "packages-v2-feat",
+        tmp_path / "packages-v2-opt-tools",
         adapter=ENGINE_ADAPTER,
         protocol=(2, 2),
-        descriptor=bad_feat_doc,
+        descriptor=optional_tools_doc,
     )
-    event_sender3, event_receiver3 = mp_channel[Event]()
-    task_sender3, task_receiver3 = mp_channel[Task]()
-    cancel_sender3, cancel_receiver3 = mp_channel[TaskId]()
-    monkeypatch.setattr(event_sender3, "send", ignore_event)
-    feat_runner = Runner(
-        _bound(),
-        event_sender3,
-        task_receiver3,
-        cancel_receiver3,
-        bad_installed,
+    (model_dir / "mode.json").write_text(
+        json.dumps({"mode": "normal", "record": str(record_path)})
+    )
+    opt_sender, opt_receiver = mp_channel[Event]()
+    opt_task_sender, opt_task_receiver = mp_channel[Task]()
+    opt_cancel_sender, opt_cancel_receiver = mp_channel[TaskId]()
+    monkeypatch.setattr(opt_sender, "send", ignore_event)
+    opt_runner = Runner(
+        bound.model_copy(
+            update={
+                "instance": get_mlx_ring_instance(
+                    INSTANCE,
+                    MODEL,
+                    {NODE: RUNNER},
+                    {
+                        RUNNER: stamped_shard.model_copy(
+                            update={"resolved_engine_build": optional_installed.digest}
+                        )
+                    },
+                )
+            }
+        ),
+        opt_sender,
+        opt_task_receiver,
+        opt_cancel_receiver,
+        optional_installed,
         context_token_limit=8192,
-        state_root=tmp_path / "state-v2-feat",
+        state_root=tmp_path / "state-v2-opt-tools",
     )
     try:
-        with pytest.raises(RuntimeError) as feat_err:
-            feat_runner.handle_task(LoadModel(instance_id=INSTANCE))
-        assert engine_load_refusal_code(str(feat_err.value)) == "feature_unsupported"
+        opt_runner.handle_task(LoadModel(instance_id=INSTANCE))
+        assert opt_runner.base_url is not None
     finally:
-        feat_runner._teardown_server()
+        opt_runner._teardown_server()
         for ch in (
-            event_sender3,
-            event_receiver3,
-            task_sender3,
-            task_receiver3,
-            cancel_sender3,
-            cancel_receiver3,
+            opt_sender,
+            opt_receiver,
+            opt_task_sender,
+            opt_task_receiver,
+            opt_cancel_sender,
+            opt_cancel_receiver,
         ):
             ch.close()
+
+    for unimplemented_required in (
+        "tools",
+        "images",
+        "logprobs",
+        "unknown_mandatory_feature",
+    ):
+        bad_feat_doc = engine_descriptor_v2()
+        bad_feat_doc["operations"] = {
+            "chat": {
+                "interface_version": 2,
+                "features": ["text", unimplemented_required],
+                "required_features": [unimplemented_required],
+            }
+        }
+        bad_installed = install_test_package(
+            tmp_path,
+            tmp_path / f"packages-v2-feat-{unimplemented_required}",
+            adapter=ENGINE_ADAPTER,
+            protocol=(2, 2),
+            descriptor=bad_feat_doc,
+        )
+        event_sender3, event_receiver3 = mp_channel[Event]()
+        task_sender3, task_receiver3 = mp_channel[Task]()
+        cancel_sender3, cancel_receiver3 = mp_channel[TaskId]()
+        monkeypatch.setattr(event_sender3, "send", ignore_event)
+        feat_runner = Runner(
+            _bound(),
+            event_sender3,
+            task_receiver3,
+            cancel_receiver3,
+            bad_installed,
+            context_token_limit=8192,
+            state_root=tmp_path / f"state-v2-feat-{unimplemented_required}",
+        )
+        try:
+            with pytest.raises(RuntimeError) as feat_err:
+                feat_runner.handle_task(LoadModel(instance_id=INSTANCE))
+            assert (
+                engine_load_refusal_code(str(feat_err.value)) == "feature_unsupported"
+            )
+        finally:
+            feat_runner._teardown_server()
+            for ch in (
+                event_sender3,
+                event_receiver3,
+                task_sender3,
+                task_receiver3,
+                cancel_sender3,
+                cancel_receiver3,
+            ):
+                ch.close()
