@@ -1611,6 +1611,19 @@ where
             .peer_score
             .below_threshold(peer_id, |ts| ts.accept_px_threshold);
         for (topic_hash, px, backoff) in prune_data {
+            // Foxlight backport of libp2p-gossipsub 0.50.1 (RUSTSEC-2026-0534):
+            // a PRUNE for a topic we have no mesh for would still record a
+            // backoff entry, letting any peer grow backoff state without bound
+            // by naming arbitrary topics.
+            if !self.mesh.contains_key(&topic_hash) {
+                tracing::debug!(
+                    peer=%peer_id,
+                    topic=%topic_hash,
+                    "PRUNE: Received prune for unknown topic from peer"
+                );
+                continue;
+            }
+
             if self.remove_peer_from_mesh(peer_id, &topic_hash, backoff, true) {
                 #[cfg(feature = "metrics")]
                 if let Some(m) = self.metrics.as_mut() {

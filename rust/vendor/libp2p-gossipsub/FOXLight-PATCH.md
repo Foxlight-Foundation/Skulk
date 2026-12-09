@@ -51,3 +51,24 @@ license notices remain in the upstream files. Review these local changes when
 updating the dependency and remove the backport only after equivalent upstream
 behavior passes the regressions. Source tests do not establish full-cluster
 cold-start qualification.
+
+# Unknown-topic PRUNE backport (RUSTSEC-2026-0534)
+
+Upstream 0.50.1 ignores a PRUNE control entry for a topic the local node has no
+mesh for. Before that fix, `handle_prune` still called `remove_peer_from_mesh`,
+which records a backoff entry for the named topic, so any connected peer could
+grow backoff state without bound by naming arbitrary topics. `src/behaviour.rs`
+now applies the same guard; PRUNE handling for subscribed topics, the recorded
+backoff duration, PX handling and every wire format are unchanged. A peer that
+sends PRUNE for a topic we never meshed was already a no-op for routing.
+
+The regression test drives `handle_prune` with 64 unknown topics and asserts no
+backoff is retained, then confirms a subscribed-topic PRUNE still records one:
+
+```sh
+cargo test --manifest-path rust/vendor/libp2p-gossipsub/Cargo.toml \
+  --lib test_handle_prune_unknown_topic_records_no_backoff
+```
+
+Remove this backport together with the subscription backport when Skulk moves
+to an upstream release that contains both fixes.
