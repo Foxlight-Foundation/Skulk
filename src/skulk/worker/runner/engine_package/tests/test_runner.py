@@ -1695,6 +1695,71 @@ class Engine(BaseHTTPRequestHandler):
                 self.wfile.flush()
                 return
 
+            if tag == "logprobs-holdback":
+                self.wfile.write(
+                    piece(
+                        {"content": "<"},
+                        logprobs={
+                            "content": [
+                                {
+                                    "token": "<",
+                                    "logprob": -0.1,
+                                    "top_logprobs": [
+                                        {"token": "<", "logprob": -0.1},
+                                        {"token": ">", "logprob": -2.0},
+                                    ],
+                                }
+                            ]
+                        },
+                    )
+                )
+                self.wfile.write(
+                    piece(
+                        {"content": "3"},
+                        logprobs={
+                            "content": [
+                                {
+                                    "token": "3",
+                                    "logprob": -0.2,
+                                    "top_logprobs": [
+                                        {"token": "3", "logprob": -0.2},
+                                        {"token": "4", "logprob": -1.8},
+                                    ],
+                                }
+                            ]
+                        },
+                    )
+                )
+                self.wfile.write(
+                    piece(
+                        {"content": "<"},
+                        logprobs={
+                            "content": [
+                                {
+                                    "token": "<",
+                                    "logprob": -0.5,
+                                    "top_logprobs": [
+                                        {"token": "<", "logprob": -0.5},
+                                    ],
+                                }
+                            ]
+                        },
+                    )
+                )
+                self.wfile.write(piece({}, "stop"))
+                self.wfile.write(
+                    event(
+                        {
+                            "id": req_id,
+                            "choices": [],
+                            "usage": {"prompt_tokens": 8, "completion_tokens": 3},
+                        }
+                    )
+                )
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+
             if tag.startswith("barrier-"):
                 self.wfile.write(piece({"content": f"start:{tag}"}))
                 self.wfile.flush()
@@ -2293,3 +2358,67 @@ def test_protocol_2_multi_slot_cancels_active_sibling_and_queued_waiter_independ
         loop.join(timeout=10)
         close()
     assert not loop.is_alive()
+
+
+def test_logprobs_preserved_across_scaffolding_scrub_holdback_and_flush(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Held-back prefix tokens like '<' retain their exact logprobs on release and flush."""
+    from skulk.api.types import TopLogprobItem
+
+    # Direct unit test of the scrub buffer: '<' then '3', scaffold removal, and flush.
+    buf = runner_module._LogprobScaffoldingScrub()
+    top_lt = [TopLogprobItem(token="<", logprob=-0.1)]
+    top_3 = [TopLogprobItem(token="3", logprob=-0.2)]
+    assert buf.feed("<", -0.1, top_lt) == []
+    released = buf.feed("3", -0.2, top_3)
+    assert [(p.text, p.logprob, p.top_logprobs) for p in released] == [
+        ("<", -0.1, top_lt),
+        ("3", -0.2, top_3),
+    ]
+    # Split scaffolding tag is stripped while the following real token keeps its logprob.
+    assert buf.feed("<", -0.01, None) == []
+    assert buf.feed("tool_call", -0.02, None) == []
+    assert buf.feed(">", -0.03, None) == []
+    assert [(p.text, p.logprob) for p in buf.feed("ok", -0.4, None)] == [("ok", -0.4)]
+    # Trailing held-back '<' keeps its logprob on flush().
+    top_tail = [TopLogprobItem(token="<", logprob=-0.5)]
+    assert buf.feed("<", -0.5, top_tail) == []
+    flushed = buf.flush()
+    assert [(p.text, p.logprob, p.top_logprobs) for p in flushed] == [
+        ("<", -0.5, top_tail)
+    ]
+
+    # End-to-end through the real Protocol 2 runner stream.
+    runner, events, _, _, _, _, close = _p2_harness(
+        tmp_path,
+        monkeypatch,
+        features=["text", "usage", "logprobs"],
+        max_parallel_streams=1,
+    )
+    try:
+        runner.handle_task(LoadModel(instance_id=INSTANCE))
+        t_lp = _generation(
+            input=[InputMessage(role="user", content="logprobs-holdback")],
+            logprobs=True,
+            top_logprobs=2,
+        )
+        runner._generate(t_lp)
+        lp_chunks = [
+            c
+            for c in _task_chunks(events, t_lp)
+            if isinstance(c, TokenChunk) and c.text
+        ]
+        assert [(c.text, c.logprob) for c in lp_chunks] == [
+            ("<", pytest.approx(-0.1)),
+            ("3", pytest.approx(-0.2)),
+            ("<", pytest.approx(-0.5)),
+        ]
+        assert lp_chunks[0].top_logprobs is not None
+        assert [t.token for t in lp_chunks[0].top_logprobs] == ["<", ">"]
+        assert lp_chunks[1].top_logprobs is not None
+        assert [t.token for t in lp_chunks[1].top_logprobs] == ["3", "4"]
+        assert lp_chunks[2].top_logprobs is not None
+        assert [t.token for t in lp_chunks[2].top_logprobs] == ["<"]
+    finally:
+        close()

@@ -60,7 +60,10 @@ def _descriptor(features: list[str]) -> dict[str, JsonValue]:
 
 
 def _build_api_with_package(
-    *, descriptor: dict[str, JsonValue] | None
+    *,
+    descriptor: dict[str, JsonValue] | None,
+    shard_chat_features: tuple[str, ...] | None = None,
+    active_build: str = _BUILD,
 ) -> tuple[API, Receiver[ForwarderCommand], Receiver[VisionMediaPacket]]:
     command_sender, command_receiver = channel[ForwarderCommand]()
     download_sender, _ = channel[ForwarderDownloadCommand]()
@@ -103,6 +106,7 @@ def _build_api_with_package(
                     n_layers=1,
                     resolved_backend=_BACKEND,
                     resolved_engine_build=_BUILD,
+                    engine_chat_features=shard_chat_features,
                 )
             },
         ),
@@ -118,7 +122,7 @@ def _build_api_with_package(
                 lane="rocm",
                 backend_tag=_BACKEND,
                 status="active",
-                build=_BUILD,
+                build=active_build,
                 descriptor=descriptor,
             ),
         ),
@@ -274,3 +278,25 @@ async def test_api_schema_1_package_refuses_tools_images_and_logprobs_early() ->
         with pytest.raises(HTTPException) as caught:
             await api._send_text_generation_with_images(params)  # pyright: ignore[reportPrivateUsage]
         assert caught.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_api_retains_running_instance_stamped_features_after_build_activation() -> (
+    None
+):
+    """Activating build B on the lane must not falsely HTTP-400 running instance A."""
+    api, command_receiver, _ = _build_api_with_package(
+        descriptor=_descriptor(["text", "usage"]),
+        shard_chat_features=("images", "logprobs", "text", "tools", "usage"),
+        active_build="b" * 64,
+    )
+    cmd = await api._send_text_generation_with_images(  # pyright: ignore[reportPrivateUsage]
+        TextGenerationTaskParams(
+            model=_MODEL,
+            input=[InputMessage(role="user", content="hi")],
+            tools=[_TOOL],
+            logprobs=True,
+        )
+    )
+    dispatched = await command_receiver.receive_at_least(1)
+    assert dispatched[0].command.command_id == cmd.command_id

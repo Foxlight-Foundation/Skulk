@@ -234,9 +234,11 @@ def resolve_instance_chat_features(
 
     Returns ``None`` when the instance has no shards or any shard runs on a
     built-in (or unstamped) engine. When every shard runs on an engine package,
-    reads the matching build's Schema 2 descriptor from ``node_resources`` if
-    available, falling back to ``V1_CHAT_OPERATION_FEATURES`` for Schema 1
-    builds or when ``node_resources`` is omitted.
+    prefers the shard's placement-stamped ``engine_chat_features`` (strictly
+    bound to the running build across later lane activations or rollbacks),
+    falling back to the matching build's Schema 2 descriptor from
+    ``node_resources`` when absent, and to ``V1_CHAT_OPERATION_FEATURES`` for
+    Schema 1 builds or when ``node_resources`` is omitted.
     """
     runner_to_shard = instance.shard_assignments.runner_to_shard
     if not runner_to_shard:
@@ -250,26 +252,51 @@ def resolve_instance_chat_features(
         backend = shard.resolved_backend
         if backend is None or package_engine_of(backend) is None:
             return None
-        shard_features = V1_CHAT_OPERATION_FEATURES
-        if node_resources is not None:
-            node_id = runner_to_node.get(runner_id)
-            resources = node_resources.get(node_id) if node_id is not None else None
-            if resources is not None:
-                for package in resources.engine_packages:
-                    if package.backend_tag != backend:
-                        continue
-                    if (
-                        shard.resolved_engine_build is not None
-                        and package.build != shard.resolved_engine_build
-                    ):
-                        continue
-                    if package.descriptor is not None:
-                        shard_features = negotiated_chat_features(package.descriptor)
-                    break
+        if shard.engine_chat_features is not None:
+            shard_features = frozenset(shard.engine_chat_features)
+        else:
+            shard_features = V1_CHAT_OPERATION_FEATURES
+            if node_resources is not None:
+                node_id = runner_to_node.get(runner_id)
+                resources = node_resources.get(node_id) if node_id is not None else None
+                if resources is not None:
+                    for package in resources.engine_packages:
+                        if package.backend_tag != backend:
+                            continue
+                        if (
+                            shard.resolved_engine_build is not None
+                            and package.build != shard.resolved_engine_build
+                        ):
+                            continue
+                        if package.descriptor is not None:
+                            shard_features = negotiated_chat_features(
+                                package.descriptor
+                            )
+                        break
         effective = (
             shard_features if effective is None else (effective & shard_features)
         )
     return effective
+
+
+def instance_supports_text_request(
+    instance: Instance,
+    params: TextGenerationTaskParams,
+    *,
+    node_resources: Mapping[NodeId, NodeResources] | None = None,
+) -> bool:
+    """Return whether ``instance`` can carry every chat feature requested by ``params``.
+
+    Non-packaged (built-in or unstamped) instances always return ``True``.
+    Wholly packaged instances return ``True`` only when their resolved chat
+    features admit ``params``.
+    """
+    features = resolve_instance_chat_features(
+        instance, node_resources=node_resources
+    )
+    if features is None:
+        return True
+    return unsupported_request_reason(params, declared_features=features) is None
 
 
 def engine_package_refusal(
@@ -420,12 +447,14 @@ def chat_request_body(
     model_id: ModelId,
     *,
     declared_features: AbstractSet[str] = V1_CHAT_OPERATION_FEATURES,
+    dialect_version: int = 1,
 ) -> dict[str, Any]:
     """Build an OpenAI-compatible dialect v1/v2 chat request from task parameters.
 
     Only fields the caller set (and that ``declared_features`` permits) are
     sent, so an engine's own defaults apply to the rest and Protocol 1 packages
-    receive the exact frozen v1 payload shape.
+    receive the exact frozen v1 payload shape (including omitting top-level
+    ``reasoning_effort``, which is a Dialect v2 field).
     """
     allow_images = "images" in declared_features
     body: dict[str, Any] = {
@@ -448,7 +477,8 @@ def chat_request_body(
     if params.enable_thinking is not None:
         body["chat_template_kwargs"] = {"enable_thinking": params.enable_thinking}
     if (
-        "reasoning" in declared_features
+        dialect_version >= 2
+        and "reasoning" in declared_features
         and params.reasoning_effort is not None
         and params.reasoning_effort != "none"
     ):

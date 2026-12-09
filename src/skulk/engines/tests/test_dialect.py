@@ -17,10 +17,12 @@ from skulk.engines.dialect import (
     dialect_usage,
     engine_package_refusal,
     image_data_uri,
+    instance_supports_text_request,
     negotiated_chat_features,
     negotiated_chat_parallel_streams,
     parse_chat_completion_response,
     parse_sse_chunk,
+    resolve_instance_chat_features,
     served_only_by_engine_packages,
     unsupported_request_reason,
 )
@@ -60,7 +62,11 @@ def _params(**fields: object) -> TextGenerationTaskParams:
 
 
 def _instance(
-    name: str, backend: str | None, *, build: str | None = None
+    name: str,
+    backend: str | None,
+    *,
+    build: str | None = None,
+    chat_features: tuple[str, ...] | None = None,
 ) -> MlxRingInstance:
     """Build a single-rank instance whose shard is stamped with ``backend``."""
     card = ModelCard(
@@ -87,6 +93,7 @@ def _instance(
                     n_layers=1,
                     resolved_backend=backend,
                     resolved_engine_build=build,
+                    engine_chat_features=chat_features,
                 )
             },
         ),
@@ -332,6 +339,81 @@ def test_engine_package_refusal_reads_descriptor_features_from_node_resources() 
         is not None
     )
 
+    # instance_supports_text_request matches the exact per-instance feature contract.
+    built_in = _instance("built-in", "mlx-metal")
+    assert instance_supports_text_request(built_in, tools_req, node_resources=resources)
+    assert instance_supports_text_request(v2_inst, tools_req, node_resources=resources)
+    assert not instance_supports_text_request(
+        v1_inst, tools_req, node_resources=resources
+    )
+    assert not instance_supports_text_request(
+        v2_inst, logprobs_req, node_resources=resources
+    )
+
+
+def test_stamped_engine_chat_features_survive_later_build_activation() -> None:
+    """Running instance stamped for build A keeps build A's features after build B activates."""
+    build_a = "a" * 64
+    build_b = "b" * 64
+    running_a = _instance(
+        "node-lane",
+        "tensorfold-rocm",
+        build=build_a,
+        chat_features=("images", "logprobs", "reasoning", "text", "tools", "usage"),
+    )
+    # Build B becomes active on the same lane with a text-only descriptor (or Schema 1 None).
+    resources_after_activation = _node_resources(
+        "node-lane",
+        build=build_b,
+        descriptor=_descriptor_doc(["text", "usage"]),
+    )
+    resolved = resolve_instance_chat_features(
+        running_a, node_resources=resources_after_activation
+    )
+    assert resolved == frozenset(
+        {"images", "logprobs", "reasoning", "text", "tools", "usage"}
+    )
+    assert (
+        engine_package_refusal(
+            [running_a],
+            _params(tools=[_TOOL], images=[_PNG_B64], logprobs=True),
+            node_resources=resources_after_activation,
+        )
+        is None
+    )
+
+
+def test_chat_request_body_omits_reasoning_effort_on_dialect_v1() -> None:
+    """Protocol 1 / Dialect v1 payload stays frozen and omits top-level reasoning_effort."""
+    params = _params(reasoning_effort="high", enable_thinking=True)
+
+    v1_default = chat_request_body(params, _MODEL)
+    v1_explicit = chat_request_body(
+        params,
+        _MODEL,
+        declared_features=V1_CHAT_OPERATION_FEATURES,
+        dialect_version=1,
+    )
+    assert "reasoning_effort" not in v1_default
+    assert "reasoning_effort" not in v1_explicit
+    assert v1_default["chat_template_kwargs"] == {"enable_thinking": True}
+
+    v2_body = chat_request_body(
+        params,
+        _MODEL,
+        declared_features=CHAT_OPERATION_FEATURES,
+        dialect_version=2,
+    )
+    assert v2_body["reasoning_effort"] == "high"
+
+    v2_no_reasoning = chat_request_body(
+        params,
+        _MODEL,
+        declared_features=frozenset({"text", "usage"}),
+        dialect_version=2,
+    )
+    assert "reasoning_effort" not in v2_no_reasoning
+
 
 def test_chat_request_body_forwards_declared_v2_features_and_protects_v1() -> None:
     params = _params(
@@ -355,7 +437,12 @@ def test_chat_request_body_forwards_declared_v2_features_and_protects_v1() -> No
         ],
     )
 
-    v2_body = chat_request_body(params, _MODEL, declared_features=CHAT_OPERATION_FEATURES)
+    v2_body = chat_request_body(
+        params,
+        _MODEL,
+        declared_features=CHAT_OPERATION_FEATURES,
+        dialect_version=2,
+    )
     assert v2_body["tools"] == [_TOOL]
     assert v2_body["tool_choice"] == "required"
     assert v2_body["parallel_tool_calls"] is False

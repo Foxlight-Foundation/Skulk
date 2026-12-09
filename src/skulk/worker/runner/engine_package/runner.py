@@ -50,10 +50,12 @@ import json
 import shutil
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final, Literal, cast
+from typing import Any, Final, Literal, cast, final
 
 import anyio
 import httpx
@@ -135,6 +137,7 @@ from skulk.worker.runner.generation_stats import (
     usage_count,
 )
 from skulk.worker.runner.llm_inference.scaffolding_scrub import (
+    SCAFFOLDING_MARKERS,
     StreamingScaffoldingScrub,
 )
 from skulk.worker.runner.served_concurrency import ServedConcurrentDispatch
@@ -144,6 +147,125 @@ _CANCEL_DEADLINE_SECONDS: Final = 10.0
 _UNLOAD_DEADLINE_SECONDS: Final = 20.0
 _MAX_RESPONSE_ID_CHARS: Final = 128
 _CANCELLATION_POLL_SECONDS: Final = 0.05
+_SCAFFOLDING_MARKERS_LONGEST_FIRST: Final = tuple(
+    sorted(SCAFFOLDING_MARKERS, key=len, reverse=True)
+)
+_LONGEST_SCAFFOLDING_MARKER: Final = max(
+    len(marker) for marker in SCAFFOLDING_MARKERS
+)
+
+
+def _partial_scaffolding_suffix_length(text: str) -> int:
+    for length in range(min(_LONGEST_SCAFFOLDING_MARKER - 1, len(text)), 0, -1):
+        tail = text[-length:]
+        if any(marker.startswith(tail) for marker in SCAFFOLDING_MARKERS):
+            return length
+    return 0
+
+
+@final
+@dataclass(frozen=True)
+class _HeldLogprobToken:
+    text: str
+    logprob: float | None
+    top_logprobs: list[TopLogprobItem] | None
+
+
+def _strip_marker_spans(
+    segments: list[_HeldLogprobToken],
+) -> list[_HeldLogprobToken]:
+    """Remove complete scaffolding markers from ``segments`` while keeping per-token logprobs."""
+    if not segments:
+        return []
+    combined = "".join(seg.text for seg in segments)
+    if not any(marker in combined for marker in _SCAFFOLDING_MARKERS_LONGEST_FIRST):
+        return segments
+    current = list(segments)
+    for marker in _SCAFFOLDING_MARKERS_LONGEST_FIRST:
+        marker_len = len(marker)
+        while current:
+            text = "".join(seg.text for seg in current)
+            idx = text.find(marker)
+            if idx == -1:
+                break
+            end = idx + marker_len
+            next_segments: list[_HeldLogprobToken] = []
+            pos = 0
+            for seg in current:
+                seg_end = pos + len(seg.text)
+                if seg_end <= idx or pos >= end:
+                    next_segments.append(seg)
+                else:
+                    left = seg.text[: max(0, idx - pos)]
+                    right = seg.text[max(0, end - pos) :]
+                    remaining = left + right
+                    if remaining:
+                        next_segments.append(
+                            _HeldLogprobToken(
+                                text=remaining,
+                                logprob=seg.logprob,
+                                top_logprobs=seg.top_logprobs,
+                            )
+                        )
+                pos = seg_end
+            current = next_segments
+    return current
+
+
+@final
+class _LogprobScaffoldingScrub:
+    """Scaffolding scrub that preserves per-token logprobs across hold-back and flush."""
+
+    def __init__(self) -> None:
+        self._pending: deque[_HeldLogprobToken] = deque()
+
+    def feed(
+        self,
+        text: str,
+        logprob: float | None,
+        top_logprobs: list[TopLogprobItem] | None,
+    ) -> list[_HeldLogprobToken]:
+        if not text:
+            return []
+        self._pending.append(
+            _HeldLogprobToken(text=text, logprob=logprob, top_logprobs=top_logprobs)
+        )
+        combined = "".join(seg.text for seg in self._pending)
+        keep = _partial_scaffolding_suffix_length(combined)
+        emit_len = len(combined) - keep
+        if emit_len <= 0:
+            return []
+        emittable: list[_HeldLogprobToken] = []
+        remaining = emit_len
+        while remaining > 0 and self._pending:
+            head = self._pending.popleft()
+            if len(head.text) <= remaining:
+                emittable.append(head)
+                remaining -= len(head.text)
+            else:
+                emittable.append(
+                    _HeldLogprobToken(
+                        text=head.text[:remaining],
+                        logprob=head.logprob,
+                        top_logprobs=head.top_logprobs,
+                    )
+                )
+                self._pending.appendleft(
+                    _HeldLogprobToken(
+                        text=head.text[remaining:],
+                        logprob=head.logprob,
+                        top_logprobs=head.top_logprobs,
+                    )
+                )
+                remaining = 0
+        return _strip_marker_spans(emittable)
+
+    def flush(self) -> list[_HeldLogprobToken]:
+        if not self._pending:
+            return []
+        emittable = list(self._pending)
+        self._pending.clear()
+        return _strip_marker_spans(emittable)
 
 __all__ = [
     "Runner",
@@ -312,6 +434,7 @@ class Runner(ServedConcurrentDispatch):
             None if installed is None else self._instance_state_directory(installed)
         )
         self._protocol_version: int = 1
+        self._chat_dialect_version: int = 1
         self._declared_chat_features: frozenset[str] = negotiated_chat_features(
             installed.descriptor if installed is not None else None
         )
@@ -438,6 +561,7 @@ class Runner(ServedConcurrentDispatch):
         self.update_status(RunnerLoading())
         self.acknowledge_task(task)
         installed, state_directory = self._package()
+        chat_op = None
         if installed.descriptor is not None:
             chat_op = negotiate_operation(installed.descriptor, "chat")
             if not chat_op.supported:
@@ -483,8 +607,14 @@ class Runner(ServedConcurrentDispatch):
                     if settings.parallel_streams > 1:
                         settings = settings.model_copy(update={"parallel_streams": 1})
                     declared_features = V1_CHAT_OPERATION_FEATURES
+                    chat_dialect_version = 1
                 else:
                     declared_features = negotiated_chat_features(installed.descriptor)
+                    chat_dialect_version = (
+                        min(protocol_version, chat_op.interface_version)
+                        if chat_op is not None
+                        else 1
+                    )
                 if (
                     installed.descriptor is not None
                     and installed.descriptor.inspect.supported
@@ -551,6 +681,7 @@ class Runner(ServedConcurrentDispatch):
             self._teardown_server()
             raise
         self._protocol_version = protocol_version
+        self._chat_dialect_version = chat_dialect_version
         self._declared_chat_features = declared_features
         if loaded.applied.parallel_streams != self._max_concurrency:
             self._reconfigure_concurrency(loaded.applied.parallel_streams)
@@ -649,7 +780,10 @@ class Runner(ServedConcurrentDispatch):
                 command_id=str(command_id),
             )
             body = chat_request_body(
-                task.task_params, model_id, declared_features=declared_features
+                task.task_params,
+                model_id,
+                declared_features=declared_features,
+                dialect_version=self._chat_dialect_version,
             )
             self._stream(task, body, declared_features)
         except Exception as error:  # noqa: BLE001 - surfaced as an ErrorChunk
@@ -715,7 +849,16 @@ class Runner(ServedConcurrentDispatch):
         settlement_attempted = False
         stream_error: Exception | None = None
         non_stream_payload: dict[str, Any] | None = None
-        scrub = StreamingScaffoldingScrub() if not task.task_params.tools else None
+        logprob_scrub = (
+            _LogprobScaffoldingScrub()
+            if (not task.task_params.tools and allow_logprobs)
+            else None
+        )
+        scrub = (
+            StreamingScaffoldingScrub()
+            if (not task.task_params.tools and logprob_scrub is None)
+            else None
+        )
         # A queued or prefilling request can stay silent indefinitely. Only an
         # actual cancellation interrupts it; this is not a generation timeout.
         timeout = httpx.Timeout(connect=15.0, read=None, write=30.0, pool=None)
@@ -818,7 +961,7 @@ class Runner(ServedConcurrentDispatch):
                                     )
                                 if delta.content:
                                     lp_entries = delta.logprobs
-                                    if allow_logprobs and len(lp_entries) > 0:
+                                    if logprob_scrub is not None:
                                         if (
                                             len(lp_entries) > 1
                                             and "".join(
@@ -827,34 +970,68 @@ class Runner(ServedConcurrentDispatch):
                                             == delta.content
                                         ):
                                             for lp in lp_entries:
-                                                emitted = (
-                                                    scrub.feed(lp.token)
-                                                    if scrub is not None
-                                                    else lp.token
-                                                )
-                                                if emitted:
+                                                for piece in logprob_scrub.feed(
+                                                    lp.token,
+                                                    lp.logprob,
+                                                    lp.top_logprobs,
+                                                ):
                                                     self._send_token(
                                                         command_id,
                                                         model_id,
-                                                        emitted,
-                                                        logprob=lp.logprob,
-                                                        top_logprobs=lp.top_logprobs,
+                                                        piece.text,
+                                                        logprob=piece.logprob,
+                                                        top_logprobs=piece.top_logprobs,
                                                     )
-                                        else:
+                                        elif len(lp_entries) > 0:
                                             first_lp = lp_entries[0]
-                                            emitted = (
-                                                scrub.feed(delta.content)
-                                                if scrub is not None
-                                                else delta.content
-                                            )
-                                            if emitted:
+                                            for piece in logprob_scrub.feed(
+                                                delta.content,
+                                                first_lp.logprob,
+                                                first_lp.top_logprobs,
+                                            ):
                                                 self._send_token(
                                                     command_id,
                                                     model_id,
-                                                    emitted,
-                                                    logprob=first_lp.logprob,
-                                                    top_logprobs=first_lp.top_logprobs,
+                                                    piece.text,
+                                                    logprob=piece.logprob,
+                                                    top_logprobs=piece.top_logprobs,
                                                 )
+                                        else:
+                                            for piece in logprob_scrub.feed(
+                                                delta.content, None, None
+                                            ):
+                                                self._send_token(
+                                                    command_id,
+                                                    model_id,
+                                                    piece.text,
+                                                    logprob=piece.logprob,
+                                                    top_logprobs=piece.top_logprobs,
+                                                )
+                                    elif allow_logprobs and len(lp_entries) > 0:
+                                        if (
+                                            len(lp_entries) > 1
+                                            and "".join(
+                                                lp.token for lp in lp_entries
+                                            )
+                                            == delta.content
+                                        ):
+                                            for lp in lp_entries:
+                                                self._send_token(
+                                                    command_id,
+                                                    model_id,
+                                                    lp.token,
+                                                    logprob=lp.logprob,
+                                                    top_logprobs=lp.top_logprobs,
+                                                )
+                                        else:
+                                            first_lp = lp_entries[0]
+                                            self._send_token(
+                                                command_id,
+                                                model_id,
+                                                delta.content,
+                                                logprob=first_lp.logprob,
+                                                top_logprobs=first_lp.top_logprobs,
+                                            )
                                     else:
                                         emitted = (
                                             scrub.feed(delta.content)
@@ -917,7 +1094,16 @@ class Runner(ServedConcurrentDispatch):
             raise RuntimeError(
                 "the engine closed an incomplete response before its finish and [DONE] events"
             )
-        if scrub is not None:
+        if logprob_scrub is not None:
+            for piece in logprob_scrub.flush():
+                self._send_token(
+                    command_id,
+                    model_id,
+                    piece.text,
+                    logprob=piece.logprob,
+                    top_logprobs=piece.top_logprobs,
+                )
+        elif scrub is not None:
             tail = scrub.flush()
             if tail:
                 self._send_token(command_id, model_id, tail)

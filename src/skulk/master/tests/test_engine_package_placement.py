@@ -489,3 +489,123 @@ def test_placement_stamps_resolved_engine_options_and_rejects_drift() -> None:
     drifted = shard.model_copy(update={"engine_options_digest": "0" * 64})
     with pytest.raises(PlacementError, match="Invalid stamped engine options"):
         stamp_shard_engine_options(drifted, descriptor=descriptor)
+
+
+def test_placement_stamps_negotiated_chat_features_retained_across_activation() -> None:
+    """Running instance keeps its build A chat features even after build B becomes active."""
+    from skulk.engines.dialect import (
+        engine_package_refusal,
+        resolve_instance_chat_features,
+    )
+    from skulk.shared.types.engine_packages import NodeEnginePackage
+    from skulk.shared.types.text_generation import (
+        InputMessage,
+        TextGenerationTaskParams,
+    )
+    from skulk.shared.types.worker.shards import PipelineShardMetadata
+
+    build_a = "a" * 64
+    build_b = "b" * 64
+    desc_a_doc = engine_descriptor_v2()
+    desc_a_doc["operations"] = {
+        "chat": {
+            "interface_version": 2,
+            "features": ["text", "usage", "tools", "images", "logprobs"],
+            "required_features": ["text"],
+        }
+    }
+    desc_a = parse_engine_descriptor(canonical_json(desc_a_doc))
+
+    topology = Topology()
+    topology.add_node(NODE)
+    resources_a = NodeResources(
+        backends=frozenset({PACKAGE_TAG}),
+        engine_builds={PACKAGE_TAG: build_a},
+        engine_packages=(
+            NodeEnginePackage(
+                engine_id="foxlight.tensorfold",
+                lane="rocm",
+                backend_tag=PACKAGE_TAG,
+                status="active",
+                build=build_a,
+                descriptor=desc_a_doc,
+            ),
+        ),
+    )
+
+    placements = place_instance(
+        place_instance_command(_card(PACKAGE_TAG)),
+        topology,
+        {},
+        {NODE: create_node_memory(Memory.from_gb(16).in_bytes)},
+        {NODE: create_node_network()},
+        node_resources={NODE: resources_a},
+        engine_descriptors={build_a: desc_a},
+    )
+    instance = next(iter(placements.values()))
+    shard = next(iter(instance.shard_assignments.runner_to_shard.values()))
+    assert shard.engine_chat_features == (
+        "images",
+        "logprobs",
+        "text",
+        "tools",
+        "usage",
+    )
+
+    # Strict JSON round-trip coerces list -> tuple and preserves stamped features.
+    dumped = shard.model_dump(mode="json")
+    restored = PipelineShardMetadata.model_validate(dumped)
+    assert restored.engine_chat_features == shard.engine_chat_features
+
+    # Schema 1 / unstamped shard omits engineChatFeatures from wire JSON.
+    plain_shard = _place(
+        _card(PACKAGE_TAG),
+        NodeResources(
+            backends=frozenset({PACKAGE_TAG}),
+            engine_builds={PACKAGE_TAG: PACKAGE_BUILD},
+        ),
+    )
+    assert plain_shard.engine_chat_features is None
+    assert "engineChatFeatures" not in plain_shard.model_dump(by_alias=True)
+
+    # Operator now activates build B (text-only) on the same lane while instance A keeps running.
+    desc_b_doc = engine_descriptor_v2()
+    desc_b_doc["operations"] = {
+        "chat": {
+            "interface_version": 2,
+            "features": ["text", "usage"],
+            "required_features": ["text"],
+        }
+    }
+    resources_b = {
+        NODE: NodeResources(
+            backends=frozenset({PACKAGE_TAG}),
+            engine_builds={PACKAGE_TAG: build_b},
+            engine_packages=(
+                NodeEnginePackage(
+                    engine_id="foxlight.tensorfold",
+                    lane="rocm",
+                    backend_tag=PACKAGE_TAG,
+                    status="active",
+                    build=build_b,
+                    descriptor=desc_b_doc,
+                ),
+            ),
+        )
+    }
+    assert resolve_instance_chat_features(
+        instance, node_resources=resources_b
+    ) == frozenset({"images", "logprobs", "text", "tools", "usage"})
+    params = TextGenerationTaskParams(
+        model=ModelId("test/text"),
+        input=[InputMessage(role="user", content="hi")],
+        tools=[
+            {
+                "type": "function",
+                "function": {"name": "get_time", "parameters": {"type": "object"}},
+            }
+        ],
+        images=["aGVsbG8="],
+        logprobs=True,
+    )
+    assert engine_package_refusal([instance], params, node_resources=resources_b) is None
