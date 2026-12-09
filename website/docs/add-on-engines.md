@@ -123,17 +123,37 @@ each add-on engine and, for every machine, one of:
 
 | Status | Meaning |
 |---|---|
-| Installed | The machine has a build that new launches use. |
-| Not installed yet | The machine installs it the first time a model placed there needs it. The download size is shown. |
+| Installed | The machine has an active build that new launches use. |
+| Staged | The machine has verified build(s) on disk without an active selection yet. |
+| Not installed yet | The machine installs it the first time a model placed there needs it, or when you stage it explicitly. The download size is shown. |
 | Cannot be used | The machine has a build it cannot offer. The panel says why, for example that its files are not intact. |
 
-For an installed engine the panel also shows how the last model load ended,
-and any models the build cannot load.
+For each machine and accelerator lane, the panel independently shows the active
+build, staged or earlier builds on disk, the rollback build, any pinned build
+with its policy revision, any available update from the followed channel
+(version, generation and download size), live operation progress, how the last
+model load ended, and any models the build cannot load.
 
 From the panel you can:
 
-- **Use this build**: make another build that is already on the machine the
-  one new launches use.
+- **Check for updates**: refresh signed engine package discovery across your
+  machines without downloading or activating any build. Ordinary views read
+  cached telemetry only.
+- **Stage**: download, verify and unpack a build side-by-side without changing
+  the active build new launches use.
+- **Update** (or **Update & pin new build** / **Update & unpin** on a pinned
+  lane): stage a verified build and atomically switch new launches to it while
+  keeping the previous build for rollback. Updates never change a model's
+  preferred engine order.
+- **Pin** / **Unpin**: lock one machine's engine lane to an exact build digest
+  using revisioned optimistic concurrency. Clearing a pin writes a monotonic
+  unpin tombstone so an older pin cannot resurrect after a restart or master
+  failover.
+- **Cancel**: cancel an in-flight download or staging operation before the
+  activation pointer flip; partial files are removed and the active build stays
+  unchanged.
+- **Use this build** / **Rollback**: switch new launches to another build
+  already on disk, or return to the previous verified build.
 - **Remove**: delete one earlier build, or the whole engine, from a machine.
   Model files are not touched.
 
@@ -146,8 +166,21 @@ engines off.
 ### From a terminal
 
 ```bash
-# Show every machine's add-on engines
+# Show every machine's add-on engines, pins and available updates
 skulk engines list
+
+# Refresh signed discovery across the cluster and show available updates
+skulk engines check
+
+# Stage a verified build without changing the active selection
+skulk engines install foxlight.tensorfold --node <node id> --lane rocm [--build <digest>]
+
+# Stage and atomically activate a verified build (explicit update; stable channel by default)
+skulk engines update foxlight.tensorfold --node <node id> --lane rocm [--build <digest>]
+
+# Pin or unpin a lane on one machine
+skulk engines pin foxlight.tensorfold --node <node id> --lane rocm --build <digest>
+skulk engines unpin foxlight.tensorfold --node <node id> --lane rocm
 
 # Make a build on this machine's disk the one new launches use
 skulk engines activate foxlight.tensorfold <build>
@@ -157,12 +190,19 @@ skulk engines rollback foxlight.tensorfold
 
 # Delete one build, or the whole engine when no build is named
 skulk engines remove foxlight.tensorfold [<build>]
+
+# Cancel an in-flight stage or update operation
+skulk engines cancel <operation id>
 ```
 
-Each command changes the machine it runs on. Add `--node <node id>` to change
-another machine, and `--lane metal|cuda|rocm|vulkan|cpu` when a machine holds
-the engine for more than one kind of accelerator. `list` prints the build
-identifiers the other commands take.
+Each command targets the machine it runs on unless `--node <node id>` is given,
+and infers `--lane` when a machine reports only one accelerator class for the
+engine. `install` and `update` wait until the operation reaches a terminal
+phase by default; pass `--no-wait` to print the operation ID and exit
+immediately. On a pinned lane, `update`, `activate` and `rollback` accept
+`--pin-action keep|pin_target|clear_pin` with `--expected-pin-revision <int>`,
+and `--expected-active <digest>` to guard against concurrent changes. `list`
+prints the full build digests the other commands take.
 
 ### When something is wrong
 
