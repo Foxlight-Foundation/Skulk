@@ -7,6 +7,24 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- A web page can no longer make a node act on its behalf. The API listens on
+  the LAN, and CORS only kept other sites from reading its answers: a page in
+  a browser on the same network could still restart a node, stop models or
+  delete downloads by submitting a request, or reach every route after
+  rebinding its own hostname to the node's address. Requests that change
+  something, and realtime WebSockets, now need a browser origin the node
+  trusts: a private-network address, its own hostname or MagicDNS name, a
+  loopback page on the same machine, or an origin listed in
+  `SKULK_CORS_ALLOWED_ORIGINS`. The dashboard, the CLI, SDKs, other nodes and
+  the phone app are unaffected. A browser UI served from another domain needs
+  its origin in that list, as it already did to read responses.
+- Security updates: a connected peer can no longer grow a node's gossipsub
+  backoff state without bound by sending PRUNE for topics the node never
+  joined (a backport of libp2p-gossipsub 0.50.1's fix). Patched releases of
+  tokio, h2, quinn, rustls, rustls-webpki, snow, serde_json, url and rustix;
+  Pillow 13 for image parsing; current certificate roots (certifi); filelock,
+  setuptools and uv; KaTeX 0.18 in the dashboard; and patched dashboard and
+  docs-site tooling. Every node rebuilds its networking library on update.
 - Security: python-tuf moves to 7.0.1 (GHSA-qp9x-wp8f-qgjj). python-tuf 6
   matched TUF delegation path patterns without regard to letter case on
   Windows. Skulk's model registry, capability store and engine trust clients

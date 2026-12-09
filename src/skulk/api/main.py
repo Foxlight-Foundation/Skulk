@@ -54,6 +54,7 @@ from anyio import (
     to_thread,
 )
 from fastapi import (
+    Body,
     FastAPI,
     File,
     Form,
@@ -103,6 +104,7 @@ from skulk.api.adapters.responses import (
     generate_responses_stream,
     responses_request_to_text_generation,
 )
+from skulk.api.browser_origin_guard import BrowserOriginGuard
 from skulk.api.data_plane import DataPlaneObserver
 from skulk.api.demucs_preparation import DemucsMountPreparer
 from skulk.api.diagnostics_compatibility import (
@@ -111,15 +113,26 @@ from skulk.api.diagnostics_compatibility import (
     parse_peer_node_diagnostics,
 )
 from skulk.api.engines import (
+    ApiEnginePinAction,
     EngineActivateRequest,
+    EngineApiError,
     EngineChangeResponse,
+    EngineInstallRequest,
+    EnginePinClearRequest,
+    EnginePinSetRequest,
+    EngineRefreshRequest,
+    EngineRefreshResponse,
     EngineRemoveRequest,
     EngineRollbackRequest,
     EnginesResponse,
+    EngineUpdateRequest,
     engine_change_refusal,
     engines_view,
     held_engine_package,
+    merge_engine_operations,
+    normalize_pin_action,
     reported_engine_package,
+    resolve_recommended_engine_build,
 )
 from skulk.api.field_telemetry import (
     FieldTelemetryCollector,
@@ -534,6 +547,7 @@ from skulk.shared.models.model_cards import (
 from skulk.shared.models.registry import RegistryAdvisory
 from skulk.shared.models.remote_code_approval import (
     approved_remote_code_identities,
+    browser_origin_trusted,
     loopback_mutation_allowed,
     remote_code_execution_requires_approval,
     remote_code_is_automatically_trusted,
@@ -583,6 +597,7 @@ from skulk.shared.types.chunks import (
 from skulk.shared.types.commands import (
     AddCustomModelCard,
     AudioTranscription,
+    CancelEnginePackageOperation,
     ChangeEnginePackage,
     Command,
     CreateInstance,
@@ -603,11 +618,13 @@ from skulk.shared.types.commands import (
     ProposeStewardAction,
     RealtimeAudioTranscription,
     RetryDownload,
+    SetEnginePackagePin,
     SetModelEngineOrder,
     SetModelTrustApproval,
     SetTracingEnabled,
     SpeechSynthesis,
     StartDownload,
+    StartEnginePackageOperation,
     TaskCancelled,
     TaskFinished,
     TextEmbedding,
@@ -651,9 +668,13 @@ from skulk.shared.types.engine_orders import (
     engine_order_problem,
 )
 from skulk.shared.types.engine_packages import (
+    ENGINE_ID_PATTERN,
+    MAX_ENGINE_OPERATIONS,
     EnginePackageAction,
     EnginePackageLane,
+    EnginePackageOperation,
 )
+from skulk.shared.types.engine_pins import EnginePackagePin, engine_package_pin
 from skulk.shared.types.events import (
     AceStepPreparationCompleted,
     AudioCppPreparationCompleted,
@@ -661,6 +682,9 @@ from skulk.shared.types.events import (
     CustomModelCardDeleted,
     DemucsPreparationCompleted,
     EnginePackageChangeCompleted,
+    EnginePackageOperationCompleted,
+    EnginePackagePinRefused,
+    EnginePackagePinSet,
     Event,
     IndexedEvent,
     InstanceCreated,
@@ -721,7 +745,14 @@ from skulk.shared.types.worker.instances import (
     LlamaRpcInstance,
     instance_meta_of,
 )
-from skulk.shared.types.worker.runners import RunnerId, RunnerReady, RunnerRunning
+from skulk.shared.types.worker.runners import (
+    RunnerFailed,
+    RunnerId,
+    RunnerReady,
+    RunnerRunning,
+    RunnerShutdown,
+    RunnerShuttingDown,
+)
 from skulk.shared.types.worker.shards import (
     PipelineShardMetadata,
     Sharding,
@@ -1517,6 +1548,15 @@ _ENGINE_ORDER_CONFIRM_SECONDS: Final = 10.0
 # How long an engine package change may take to be answered by its node. A
 # large build is hashed in full before it is activated.
 _ENGINE_CHANGE_CONFIRM_SECONDS: Final = 100.0
+
+# How long a pin mutation may take to be confirmed by the master.
+_ENGINE_PIN_CONFIRM_SECONDS: Final = 10.0
+
+# How long a blocking refresh request waits for nodes to finish refreshing.
+_ENGINE_REFRESH_CONFIRM_SECONDS: Final = 15.0
+
+# Bound on API-side engine operation records cached across nodes.
+_MAX_API_ENGINE_OPERATIONS: Final = MAX_ENGINE_OPERATIONS * 4
 
 # How long POST /place_instance waits for node memory info to finish
 # gossiping before giving up with 503. Covers the window between cluster
@@ -2568,6 +2608,15 @@ class API:
         self._audio_cpp_prepare_results: dict[CommandId, AudioCppPreparationCompleted] = {}
         self._engine_change_events: dict[CommandId, anyio.Event] = {}
         self._engine_change_results: dict[CommandId, EnginePackageChangeCompleted] = {}
+        self._engine_pin_events: dict[CommandId, anyio.Event] = {}
+        self._engine_pin_results: dict[
+            CommandId, EnginePackagePinSet | EnginePackagePinRefused
+        ] = {}
+        self._engine_operation_events: dict[CommandId, anyio.Event] = {}
+        self._engine_operation_results: dict[
+            CommandId, EnginePackageOperationCompleted
+        ] = {}
+        self._engine_operations: dict[str, EnginePackageOperation] = {}
         self._demucs_mount_preparer = DemucsMountPreparer(
             self.node_id,
             lambda: self.state,
@@ -2760,6 +2809,24 @@ class API:
 
     def _setup_exception_handlers(self) -> None:
         self.app.exception_handler(HTTPException)(self.http_exception_handler)
+        self.app.exception_handler(EngineApiError)(self.engine_api_error_handler)
+
+    async def engine_api_error_handler(
+        self, _: Request, exc: EngineApiError
+    ) -> JSONResponse:
+        error_info: dict[str, object] = {
+            "message": exc.message,
+            "type": HTTPStatus(exc.status_code).phrase,
+            "code": exc.code if exc.code is not None else exc.status_code,
+        }
+        content: dict[str, object] = {"error": error_info}
+        if exc.code is not None:
+            content["code"] = exc.code
+        if exc.current_revision is not None:
+            content["currentRevision"] = exc.current_revision
+        if exc.include_current_pin:
+            content["currentPinnedBuild"] = exc.current_pinned_build
+        return JSONResponse(content, status_code=exc.status_code)
 
     async def http_exception_handler(
         self, _: Request, exc: HTTPException
@@ -2805,6 +2872,14 @@ class API:
             for origin in raw_extra.split(",")
             if origin.strip()
         ]
+        # Registered before CORS so CORS stays outermost: preflights are
+        # answered by CORS, and a refused state change still carries CORS
+        # headers for trusted origins that were simply mis-addressed.
+        self.app.add_middleware(
+            BrowserOriginGuard,
+            self_host_names=self._known_self_host_names,
+            allowed_origins=frozenset(extra_origins),
+        )
         self.app.add_middleware(
             CORSMiddleware,
             allow_origins=extra_origins,
@@ -2989,19 +3064,85 @@ class API:
             summary="List engine packages across the cluster",
             description=(
                 "Return every engine package a node holds or may install, "
-                "grouped by engine ID, from what each node last advertised. "
-                "For each node and lane: whether the build is active, held but "
-                "unusable (with a short reason), or offered for install on "
-                "first use; the build's manifest digest, engine version, "
-                "package generation and publisher; the builds on the node's "
-                "disk and the one a rollback would return to, and how the "
-                "last model load on each build ended since the node started. "
-                "Read-only: it "
-                "starts nothing, installs nothing and changes no state. Built-in "
-                "engines are not listed here; they appear in each node's "
-                "resources in /state."
+                "grouped by engine ID, from what each node last advertised "
+                "overlaid with replicated pin policy. For each node and lane: "
+                "whether the build is active, staged, unusable (with a short "
+                "reason), or offered for install on first use; the build's "
+                "manifest digest, engine version, package generation and "
+                "publisher; the builds on the node's disk, rollback build, "
+                "pinned build and pin revision, recommended available update "
+                "metadata, and active or recent operations. Read-only and "
+                "strictly cache-backed: it starts nothing, fetches nothing, "
+                "installs nothing and changes no state. Built-in engines are "
+                "not listed here; they appear in each node's resources in /state."
             ),
         )(self.list_engines)
+        self.app.post(
+            "/v1/engines/refresh",
+            status_code=202,
+            tags=["Engines"],
+            summary="Refresh signed engine package discovery",
+            description=(
+                "Trigger a bounded discovery refresh on one node or every live "
+                "node in the cluster without activating or downloading any "
+                "engine build. Returns the started refresh operation handles "
+                "and the latest cached inventory snapshot."
+            ),
+        )(self.refresh_engines)
+        self.app.get(
+            "/v1/engines/operations/{operation_id}",
+            tags=["Engines"],
+            summary="Inspect an engine package operation",
+            description=(
+                "Return the current or terminal progress record for one engine "
+                "package operation (stage, update, activate, rollback, remove "
+                "or refresh) across the cluster, including phase, byte-level "
+                "download progress, resolved targetBuild, committedActiveBuild "
+                "and any typed refusal code. Returns 404 when unknown."
+            ),
+        )(self.get_engine_operation)
+        self.app.delete(
+            "/v1/engines/operations/{operation_id}",
+            tags=["Engines"],
+            summary="Cancel an in-flight engine package operation",
+            description=(
+                "Request cancellation of an in-flight engine package operation "
+                "on its target node. Cancellation before the atomic activation "
+                "pointer flip cleans up partial files and leaves the active "
+                "build unchanged; if activation already committed, the "
+                "committedActiveBuild is preserved and surfaced. Returns 404 "
+                "when unknown."
+            ),
+        )(self.cancel_engine_operation)
+        self.app.post(
+            "/v1/engines/{engine_id}/install",
+            status_code=202,
+            tags=["Engines"],
+            summary="Stage an engine package build without activating it",
+            description=(
+                "Download, verify and unpack one signed engine package build "
+                "into a side-by-side generation folder on one node without "
+                "changing the active build used by new launches. When build is "
+                "omitted, the followed channel's recommendation on that node "
+                "is resolved to one exact manifest digest before dispatching. "
+                "Supports idempotent operationId and offline local bundlePath "
+                "imports."
+            ),
+        )(self.install_engine_build)
+        self.app.post(
+            "/v1/engines/{engine_id}/update",
+            status_code=202,
+            tags=["Engines"],
+            summary="Stage and atomically activate an engine package build",
+            description=(
+                "Stage one verified engine package build on one node and "
+                "atomically switch new launches to it while keeping the prior "
+                "build for rollback. Running models keep the build they "
+                "started on. Enforces optional expectedActiveBuild and lane "
+                "pin guards (returning 409 on active_build_changed, "
+                "pin_conflict or pin_revision_conflict)."
+            ),
+        )(self.update_engine_build)
         self.app.post(
             "/v1/engines/{engine_id}/activate",
             tags=["Engines"],
@@ -3011,11 +3152,12 @@ class API:
                 "launches there use. The build is hashed in full first, and the "
                 "build that was active is kept as the one a rollback returns "
                 "to. Models already running keep the build they started on. "
-                "Nothing is downloaded. Returns the lane as the node reports it "
-                "afterwards. 404 when the node, the package or the build is not "
-                "there; 409 when the build is damaged, this Skulk version cannot "
-                "run it, or engine packages are turned off on the node; 503 when "
-                "the node did not answer in time."
+                "Nothing is downloaded. Optional expectedActiveBuild, "
+                "requireExpectedActiveBuild, pinAction and expectedPinRevision "
+                "guard against concurrent changes and lane pins. Returns 404 "
+                "when the node, package or build is missing; 409 on damaged "
+                "build, incompatible Skulk version, active_build_changed, "
+                "pin_conflict or pin_revision_conflict; 503 on timeout."
             ),
         )(self.activate_engine_build)
         self.app.post(
@@ -3026,10 +3168,11 @@ class API:
                 "Make the build that was active before the current one the "
                 "build new launches use again. The two swap places, so a second "
                 "rollback undoes the first. Models already running keep the "
-                "build they started on. 404 when the node or the package is not "
-                "there or no earlier build is kept; 409 when the earlier build "
-                "is damaged or cannot run on this Skulk version; 503 when the "
-                "node did not answer in time."
+                "build they started on. Optional expectedActiveBuild, "
+                "pinAction and expectedPinRevision guard concurrent changes "
+                "and lane pins. Returns 404 when the node, package or earlier "
+                "build is missing; 409 on damaged build, incompatibility or "
+                "guard conflicts; 503 on timeout."
             ),
         )(self.rollback_engine_build)
         self.app.post(
@@ -3048,6 +3191,32 @@ class API:
                 "503 when the node did not answer in time."
             ),
         )(self.remove_engine_build)
+        self.app.put(
+            "/v1/engines/{engine_id}/pin",
+            tags=["Engines"],
+            summary="Pin an engine package lane on a node to an exact build",
+            description=(
+                "Set a durable revisioned pin binding one node, engine ID and "
+                "lane to an exact manifest digest. Requires expectedRevision "
+                "for optimistic concurrency (0 when never pinned). Returns the "
+                "new EnginePackagePin or 409 Conflict with typed code "
+                "(pin_revision_conflict, pin_operation_in_progress or "
+                "pin_limit_reached) and currentRevision / currentPinnedBuild."
+            ),
+        )(self.set_engine_pin)
+        self.app.delete(
+            "/v1/engines/{engine_id}/pin",
+            tags=["Engines"],
+            summary="Clear an engine package pin on a node",
+            description=(
+                "Clear the pin for one node, engine ID and lane by writing a "
+                "monotonic unpin tombstone (pinnedBuild=null at revision+1) so "
+                "older pins never resurrect across failovers or restarts. "
+                "Accepts nodeId, lane and expectedRevision as query parameters "
+                "or JSON body. Returns the tombstone EnginePackagePin or 409 "
+                "Conflict on stale revision."
+            ),
+        )(self.clear_engine_pin)
         self.app.get(
             "/models/requirements",
             tags=["Models"],
@@ -4734,6 +4903,7 @@ class API:
                     ),
                     approved_remote_code_identities=self._cluster_remote_code_approvals(),
                     model_engine_orders=self.state.model_engine_orders,
+                    model_engine_options=getattr(self.state, "model_engine_options", {}),
                     shared_gpu_memory=self._shared_gpu_memory_for_placement(
                         placement_resources, dry_run_vram
                     ),
@@ -5228,6 +5398,7 @@ class API:
                     unified_memory_gpu_nodes=placement_unified_memory_gpu_nodes,
                     approved_remote_code_identities=self._cluster_remote_code_approvals(),
                     model_engine_orders=self.state.model_engine_orders,
+                    model_engine_options=getattr(self.state, "model_engine_options", {}),
                     shared_gpu_memory=self._shared_gpu_memory_for_placement(
                         self._telemetry_view.node_resources, placement_node_vram
                     ),
@@ -5393,6 +5564,7 @@ class API:
                             unified_memory_gpu_nodes=placement_unified_memory_gpu_nodes,
                             approved_remote_code_identities=self._cluster_remote_code_approvals(),
                             model_engine_orders=self.state.model_engine_orders,
+                    model_engine_options=getattr(self.state, "model_engine_options", {}),
                             shared_gpu_memory=self._shared_gpu_memory_for_placement(
                                 self._telemetry_view.node_resources,
                                 placement_node_vram,
@@ -7523,18 +7695,39 @@ class API:
     ) -> list[Instance]:
         """Return the instances a text request for ``model_id`` could be sent to.
 
-        The one named instance when the request targets one, otherwise every
-        instance of the model. Empty when nothing matches, in which case
-        dispatch decides what happens.
+        The one named instance when the request targets one, otherwise viable
+        instances of the model following the master's lifecycle filter: failed,
+        shutting-down, and shut-down runners are always excluded, and once any
+        candidate has reported live runner statuses, unreported instances are
+        excluded too so a broken or unreported replica cannot mask an early 400
+        feature refusal. Empty when nothing matches, in which case dispatch
+        decides what happens.
         """
         if target_instance_id is not None:
             target = self.state.instances.get(target_instance_id)
             return [] if target is None else [target]
-        return [
+        matching = [
             instance
             for instance in self.state.instances.values()
             if instance.shard_assignments.model_id == model_id
+            and instance.shard_assignments.runner_to_shard
         ]
+        viable: list[Instance] = []
+        non_terminal: list[Instance] = []
+        for instance in matching:
+            statuses = [
+                self.state.runners.get(runner_id)
+                for runner_id in instance.shard_assignments.runner_to_shard
+            ]
+            if any(
+                isinstance(status, (RunnerFailed, RunnerShuttingDown, RunnerShutdown))
+                for status in statuses
+            ):
+                continue
+            non_terminal.append(instance)
+            if all(status is not None for status in statuses):
+                viable.append(instance)
+        return viable if viable else non_terminal
 
     async def _send_text_generation_with_images(
         self,
@@ -7547,15 +7740,16 @@ class API:
         # IndexError that crashes the runner (#233; empty messages reached
         # apply_chat_template([]) -> list index out of range).
         validate_renderable_text_generation(task_params)
-        # An engine package's chat dialect carries no tools, images or
-        # logprobs. Refuse here, while a 400 is still possible: the runner's
-        # own refusal arrives after the 200 is committed, and a client that
-        # checks only the status takes it for an answer. Only a model that
-        # nothing but engine packages serve is refused; with a built-in
-        # engine among its instances the request is dispatched as before.
+        # Refuse requests that require chat features (tools, images, logprobs)
+        # not declared by any candidate engine package build while an HTTP 400
+        # is still possible, before committing a streaming 200 status. Only
+        # models where every candidate runs wholly on engine packages lacking a
+        # requested feature are refused; built-in engines or Protocol 2 builds
+        # declaring the feature proceed (including VISION_MEDIA transfer).
         package_refusal = engine_package_refusal(
             self._text_generation_candidates(task_params.model, target_instance_id),
             task_params,
+            node_resources=self._telemetry_view.node_resources,
         )
         if package_refusal is not None:
             raise HTTPException(status_code=400, detail=package_refusal)
@@ -13296,6 +13490,36 @@ class API:
                         self._engine_change_results[event.request_id] = event
                         change_waiter.set()
 
+                if (
+                    isinstance(event, EnginePackagePinSet)
+                    and event.mutation_command_id is not None
+                ):
+                    pin_waiter = self._engine_pin_events.get(event.mutation_command_id)
+                    if pin_waiter is not None:
+                        self._engine_pin_results[event.mutation_command_id] = event
+                        pin_waiter.set()
+
+                if isinstance(event, EnginePackagePinRefused):
+                    pin_waiter = self._engine_pin_events.get(event.mutation_command_id)
+                    if pin_waiter is not None:
+                        self._engine_pin_results[event.mutation_command_id] = event
+                        pin_waiter.set()
+
+                if isinstance(event, EnginePackageOperationCompleted):
+                    self._record_api_engine_operation(event.operation)
+                    if event.resources is not None and (
+                        event.target_node in self._telemetry_view.node_resources
+                        or event.target_node in self.state.topology.list_nodes()
+                    ):
+                        self._telemetry_view.node_resources[event.target_node] = (
+                            event.resources
+                        )
+                    if event.owner_node == self.node_id:
+                        op_waiter = self._engine_operation_events.get(event.request_id)
+                        if op_waiter is not None:
+                            self._engine_operation_results[event.request_id] = event
+                            op_waiter.set()
+
                 if isinstance(event, DemucsPreparationCompleted):
                     self._demucs_mount_preparer.record(event)
                 if isinstance(event, AceStepPreparationCompleted):
@@ -17430,16 +17654,452 @@ class API:
             ),
         )
 
+    def _record_api_engine_operation(self, operation: EnginePackageOperation) -> None:
+        """Retain one API-observed engine package operation in a bounded cache."""
+        if (
+            operation.operation_id not in self._engine_operations
+            and len(self._engine_operations) >= _MAX_API_ENGINE_OPERATIONS
+        ):
+            evict_id = next(
+                (
+                    op_id
+                    for op_id, existing in self._engine_operations.items()
+                    if existing.is_terminal
+                ),
+                None,
+            )
+            if evict_id is None:
+                evict_id = next(iter(self._engine_operations))
+            del self._engine_operations[evict_id]
+        self._engine_operations[operation.operation_id] = operation
+
+    def _find_engine_operation(
+        self, operation_id: str
+    ) -> EnginePackageOperation | None:
+        """Look up the freshest snapshot of one engine operation across nodes."""
+        for op in merge_engine_operations(
+            self._telemetry_view.node_resources,
+            tuple(self._engine_operations.values()),
+        ):
+            if op.operation_id == operation_id:
+                return op
+        return None
+
+    def _known_engine_nodes(self) -> list[NodeId]:
+        """Return live/reporting node IDs in deterministic order."""
+        nodes = set(self._telemetry_view.node_resources.keys())
+        nodes.update(self.state.topology.list_nodes())
+        return sorted(nodes, key=str)
+
+    @staticmethod
+    def _validate_engine_id(engine_id: str) -> None:
+        if re.fullmatch(ENGINE_ID_PATTERN, engine_id) is None:
+            raise HTTPException(
+                status_code=404, detail=f"{engine_id} is not an engine package name."
+            )
+
     async def list_engines(self) -> EnginesResponse:
         """Return every engine package the cluster's nodes hold or may install.
 
         Returns:
             One entry per engine ID, assembled from the node resources each
-            node last advertised. Nothing is read from disk or started.
+            node last advertised overlaid with replicated pins and active or
+            recent operations. Nothing is read from disk, fetched or started.
         """
         return engines_view(
             self._telemetry_view.node_resources,
             packages_enabled=not engine_packages_disabled(),
+            engine_package_pins=self.state.engine_package_pins,
+            operations=tuple(self._engine_operations.values()),
+        )
+
+    async def refresh_engines(
+        self,
+        payload: Annotated[EngineRefreshRequest | None, Body()] = None,
+    ) -> EngineRefreshResponse:
+        """Trigger bounded discovery refresh on one or all live nodes."""
+        req = payload if payload is not None else EngineRefreshRequest()
+        known_nodes = self._known_engine_nodes()
+        if req.node_id is not None:
+            target = NodeId(req.node_id)
+            if target not in known_nodes:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Node {req.node_id} is not a live member of the cluster.",
+                )
+            targets = [target]
+        else:
+            targets = known_nodes
+            if req.operation_id is not None and len(targets) != 1:
+                raise HTTPException(
+                    status_code=422,
+                    detail="operationId can only be supplied when refreshing a single node.",
+                )
+
+        operation_ids: list[str] = []
+        waiters: list[tuple[CommandId, anyio.Event]] = []
+        try:
+            for target in targets:
+                if req.operation_id is not None:
+                    existing = self._find_engine_operation(req.operation_id)
+                    if existing is not None:
+                        if (
+                            existing.node_id != str(target)
+                            or existing.kind != "refresh"
+                            or existing.engine_id is not None
+                            or existing.lane is not None
+                        ):
+                            status_code, detail = engine_change_refusal(
+                                "operation_id_conflict"
+                            )
+                            raise EngineApiError(
+                                status_code, detail, code="operation_id_conflict"
+                            )
+                        operation_ids.append(existing.operation_id)
+                        continue
+                op_id = req.operation_id or f"engop-{uuid4().hex[:16]}"
+                now_ms = int(time.time() * 1000)
+                queued = EnginePackageOperation(
+                    operation_id=op_id,
+                    node_id=str(target),
+                    kind="refresh",
+                    phase="queued",
+                    started_at_unix_ms=now_ms,
+                    updated_at_unix_ms=now_ms,
+                )
+                self._record_api_engine_operation(queued)
+                command = StartEnginePackageOperation(
+                    operation_id=op_id,
+                    target_node=target,
+                    owner_node=self.node_id,
+                    kind="refresh",
+                    offline=req.offline,
+                )
+                if req.wait:
+                    waiter = anyio.Event()
+                    self._engine_operation_events[command.command_id] = waiter
+                    waiters.append((command.command_id, waiter))
+                await self._send(command)
+                operation_ids.append(op_id)
+
+            if req.wait and waiters:
+                with anyio.move_on_after(_ENGINE_REFRESH_CONFIRM_SECONDS):
+                    for _, waiter in waiters:
+                        await waiter.wait()
+        finally:
+            for cmd_id, _ in waiters:
+                self._engine_operation_events.pop(cmd_id, None)
+                self._engine_operation_results.pop(cmd_id, None)
+
+        operations = [
+            op
+            for op_id in operation_ids
+            if (op := self._find_engine_operation(op_id)) is not None
+        ]
+        return EngineRefreshResponse(
+            operations=operations,
+            engines=await self.list_engines(),
+        )
+
+    async def get_engine_operation(
+        self, operation_id: str
+    ) -> EnginePackageOperation:
+        """Return current or terminal progress for one engine package operation."""
+        operation = self._find_engine_operation(operation_id)
+        if operation is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Engine package operation {operation_id} was not found.",
+            )
+        return operation
+
+    async def cancel_engine_operation(
+        self, operation_id: str
+    ) -> EnginePackageOperation:
+        """Request cancellation of an in-flight engine package operation."""
+        operation = self._find_engine_operation(operation_id)
+        if operation is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Engine package operation {operation_id} was not found.",
+            )
+        if operation.is_terminal:
+            return operation
+        await self._send(
+            CancelEnginePackageOperation(
+                operation_id=operation_id,
+                target_node=NodeId(operation.node_id),
+                owner_node=self.node_id,
+            )
+        )
+        return self._find_engine_operation(operation_id) or operation
+
+    async def _start_engine_operation(
+        self,
+        *,
+        engine_id: str,
+        kind: Literal["stage", "update"],
+        payload: EngineInstallRequest,
+        expected_active_build: str | None = None,
+        require_expected_active_build: bool = False,
+        pin_action: ApiEnginePinAction = "keep",
+        expected_pin_revision: int | None = None,
+    ) -> EnginePackageOperation:
+        """Validate, resolve target digest, and dispatch a stage or update operation."""
+        self._validate_engine_id(engine_id)
+        target = NodeId(payload.node_id)
+        if target not in self._known_engine_nodes():
+            raise HTTPException(
+                status_code=404,
+                detail=f"Node {payload.node_id} is not a live member of the cluster.",
+            )
+        if payload.operation_id is not None:
+            existing = self._find_engine_operation(payload.operation_id)
+            if existing is not None:
+                if (
+                    existing.node_id != payload.node_id
+                    or existing.kind != kind
+                    or existing.engine_id != engine_id
+                    or existing.lane != payload.lane
+                ):
+                    status_code, detail = engine_change_refusal("operation_id_conflict")
+                    raise EngineApiError(
+                        status_code, detail, code="operation_id_conflict"
+                    )
+                return existing
+
+        resources = self._telemetry_view.node_resources.get(target)
+        resolved_build = payload.build
+        if resolved_build is None and payload.bundle_path is None:
+            resolved_build = resolve_recommended_engine_build(
+                resources, engine_id, payload.lane
+            )
+            if resolved_build is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=(
+                        f"No compatible published build for {engine_id} ({payload.lane}) "
+                        f"is known on node {payload.node_id}. Run POST /v1/engines/refresh "
+                        "or pass an explicit build digest."
+                    ),
+                )
+
+        normalized_pin_action = normalize_pin_action(pin_action)
+        if kind == "update":
+            current_pin = engine_package_pin(
+                self.state.engine_package_pins, target, engine_id, payload.lane
+            )
+            cur_rev = 0 if current_pin is None else current_pin.revision
+            cur_pin_build = None if current_pin is None else current_pin.pinned_build
+            if expected_pin_revision is not None and expected_pin_revision != cur_rev:
+                status_code, detail = engine_change_refusal("pin_revision_conflict")
+                raise EngineApiError(
+                    status_code,
+                    detail,
+                    code="pin_revision_conflict",
+                    current_revision=cur_rev,
+                    current_pinned_build=cur_pin_build,
+                    include_current_pin=True,
+                )
+            if normalized_pin_action != "keep" and expected_pin_revision is None:
+                status_code, detail = engine_change_refusal("pin_revision_conflict")
+                raise EngineApiError(
+                    status_code,
+                    detail,
+                    code="pin_revision_conflict",
+                    current_revision=cur_rev,
+                    current_pinned_build=cur_pin_build,
+                    include_current_pin=True,
+                )
+            if (
+                normalized_pin_action == "keep"
+                and cur_pin_build is not None
+                and resolved_build is not None
+                and resolved_build != cur_pin_build
+            ):
+                status_code, detail = engine_change_refusal("pin_conflict")
+                raise EngineApiError(
+                    status_code,
+                    detail,
+                    code="pin_conflict",
+                    current_revision=cur_rev,
+                    current_pinned_build=cur_pin_build,
+                    include_current_pin=True,
+                )
+            if expected_active_build is not None or require_expected_active_build:
+                package = reported_engine_package(resources, engine_id, payload.lane)
+                observed_active = (
+                    package.build
+                    if (package is not None and package.status == "active")
+                    else None
+                )
+                if observed_active != expected_active_build:
+                    status_code, detail = engine_change_refusal("active_build_changed")
+                    raise EngineApiError(
+                        status_code, detail, code="active_build_changed"
+                    )
+
+        operation_id = payload.operation_id or f"engop-{uuid4().hex[:16]}"
+        now_ms = int(time.time() * 1000)
+        queued = EnginePackageOperation(
+            operation_id=operation_id,
+            node_id=payload.node_id,
+            engine_id=engine_id,
+            lane=payload.lane,
+            kind=kind,
+            target_build=resolved_build,
+            expected_active_build=expected_active_build,
+            require_expected_active_build=require_expected_active_build,
+            phase="queued",
+            started_at_unix_ms=now_ms,
+            updated_at_unix_ms=now_ms,
+        )
+        self._record_api_engine_operation(queued)
+        command = StartEnginePackageOperation(
+            operation_id=operation_id,
+            target_node=target,
+            owner_node=self.node_id,
+            kind=kind,
+            engine_id=engine_id,
+            lane=payload.lane,
+            target_build=resolved_build,
+            bundle_path=payload.bundle_path,
+            offline=payload.offline,
+            expected_active_build=expected_active_build,
+            require_expected_active_build=require_expected_active_build,
+            pin_action=normalized_pin_action,
+            expected_pin_revision=expected_pin_revision,
+        )
+        await self._send(command)
+        return self._find_engine_operation(operation_id) or queued
+
+    async def install_engine_build(
+        self, engine_id: str, payload: EngineInstallRequest
+    ) -> EnginePackageOperation:
+        """Stage a verified build on one node without changing active selection."""
+        return await self._start_engine_operation(
+            engine_id=engine_id,
+            kind="stage",
+            payload=payload,
+        )
+
+    async def update_engine_build(
+        self, engine_id: str, payload: EngineUpdateRequest
+    ) -> EnginePackageOperation:
+        """Stage and atomically activate a verified build on one node."""
+        return await self._start_engine_operation(
+            engine_id=engine_id,
+            kind="update",
+            payload=payload,
+            expected_active_build=payload.expected_active_build,
+            require_expected_active_build=payload.require_expected_active_build,
+            pin_action=payload.pin_action,
+            expected_pin_revision=payload.expected_pin_revision,
+        )
+
+    async def _mutate_engine_pin(
+        self,
+        *,
+        engine_id: str,
+        node_id: str,
+        lane: EnginePackageLane,
+        pinned_build: str | None,
+        expected_revision: int,
+    ) -> EnginePackagePin:
+        """Send one revisioned pin or unpin tombstone mutation and await outcome."""
+        self._validate_engine_id(engine_id)
+        try:
+            command = SetEnginePackagePin(
+                node_id=NodeId(node_id),
+                engine_id=engine_id,
+                lane=lane,
+                pinned_build=pinned_build,
+                expected_revision=expected_revision,
+            )
+        except ValidationError:
+            raise HTTPException(
+                status_code=404, detail=f"{engine_id} is not an engine package name."
+            ) from None
+        waiter = anyio.Event()
+        self._engine_pin_events[command.command_id] = waiter
+        try:
+            await self._send(command)
+            with anyio.move_on_after(_ENGINE_PIN_CONFIRM_SECONDS):
+                await waiter.wait()
+            result = self._engine_pin_results.pop(command.command_id, None)
+        finally:
+            self._engine_pin_events.pop(command.command_id, None)
+            self._engine_pin_results.pop(command.command_id, None)
+        if result is None:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "The pin change was sent but the cluster has not confirmed "
+                    "it yet. Read /v1/engines to see what is in force before "
+                    "trying again."
+                ),
+            )
+        if isinstance(result, EnginePackagePinRefused):
+            status_code, detail = engine_change_refusal(result.code)
+            raise EngineApiError(
+                status_code,
+                detail,
+                code=result.code,
+                current_revision=result.current_revision,
+                current_pinned_build=result.current_pinned_build,
+                include_current_pin=True,
+            )
+        return result.pin
+
+    async def set_engine_pin(
+        self, engine_id: str, payload: EnginePinSetRequest
+    ) -> EnginePackagePin:
+        """Set a durable revisioned pin for one node, engine and lane."""
+        return await self._mutate_engine_pin(
+            engine_id=engine_id,
+            node_id=payload.node_id,
+            lane=payload.lane,
+            pinned_build=payload.build,
+            expected_revision=payload.expected_revision,
+        )
+
+    async def clear_engine_pin(
+        self,
+        engine_id: str,
+        node_id: Annotated[
+            str | None, Query(alias="nodeId", min_length=1, max_length=128)
+        ] = None,
+        lane: Annotated[EnginePackageLane | None, Query()] = None,
+        expected_revision: Annotated[
+            int | None, Query(alias="expectedRevision", ge=0)
+        ] = None,
+        payload: Annotated[EnginePinClearRequest | None, Body()] = None,
+    ) -> EnginePackagePin:
+        """Clear a pin by writing a monotonic unpin tombstone."""
+        resolved_node = (
+            payload.node_id if payload is not None else node_id
+        )
+        resolved_lane = payload.lane if payload is not None else lane
+        resolved_rev = (
+            payload.expected_revision
+            if payload is not None
+            else expected_revision
+        )
+        if (
+            resolved_node is None
+            or resolved_lane is None
+            or resolved_rev is None
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="nodeId, lane and expectedRevision are required to clear an engine pin.",
+            )
+        return await self._mutate_engine_pin(
+            engine_id=engine_id,
+            node_id=resolved_node,
+            lane=resolved_lane,
+            pinned_build=None,
+            expected_revision=resolved_rev,
         )
 
     async def _change_engine_package(
@@ -17449,6 +18109,11 @@ class API:
         lane: EnginePackageLane,
         action: EnginePackageAction,
         build: str | None,
+        *,
+        expected_active_build: str | None = None,
+        require_expected_active_build: bool = False,
+        pin_action: ApiEnginePinAction = "keep",
+        expected_pin_revision: int | None = None,
     ) -> EngineChangeResponse:
         """Ask one node to change an engine package it holds and wait for its answer.
 
@@ -17458,14 +18123,17 @@ class API:
             lane: The accelerator class of the package.
             action: What the node is asked to do.
             build: The build to activate or remove, when one is named.
+            expected_active_build: Optional active build guard.
+            require_expected_active_build: Enforce expected_active_build even when null.
+            pin_action: How to handle the lane's pin (keep, pin_target, clear_pin).
+            expected_pin_revision: Optimistic concurrency revision for pin mutations.
 
         Returns:
             The lane as the node reported it straight after the change.
 
         Raises:
-            HTTPException: 404 when the node reports no such package, the
-                status ``engine_change_refusal`` gives for a refusal, 503 when
-                the node does not answer in time.
+            HTTPException: 404 when the node reports no such package or 503 on timeout.
+            EngineApiError: Typed refusal with status from ``engine_change_refusal``.
         """
         target = NodeId(node_id)
         held = held_engine_package(
@@ -17487,6 +18155,10 @@ class API:
                 lane=lane,
                 action=action,
                 build=build,
+                expected_active_build=expected_active_build,
+                require_expected_active_build=require_expected_active_build,
+                pin_action=normalize_pin_action(pin_action),
+                expected_pin_revision=expected_pin_revision,
             )
         except ValidationError:
             raise HTTPException(
@@ -17512,13 +18184,44 @@ class API:
             )
         if not result.success:
             status_code, detail = engine_change_refusal(result.code)
-            raise HTTPException(status_code=status_code, detail=detail)
+            if status_code == 500:
+                raise HTTPException(status_code=status_code, detail=detail)
+            current_pin = engine_package_pin(
+                self.state.engine_package_pins, target, engine_id, lane
+            )
+            pin_related = result.code in (
+                "pin_conflict",
+                "pin_revision_conflict",
+                "pin_operation_in_progress",
+                "pin_limit_reached",
+            )
+            raise EngineApiError(
+                status_code,
+                detail,
+                code=result.code,
+                current_revision=(
+                    (0 if current_pin is None else current_pin.revision)
+                    if pin_related
+                    else None
+                ),
+                current_pinned_build=(
+                    (None if current_pin is None else current_pin.pinned_build)
+                    if pin_related
+                    else None
+                ),
+                include_current_pin=pin_related,
+            )
         return EngineChangeResponse(
             node_id=node_id,
             engine_id=engine_id,
             lane=lane,
             action=action,
-            package=reported_engine_package(result.resources, engine_id, lane),
+            package=reported_engine_package(
+                result.resources,
+                engine_id,
+                lane,
+                pins_for_node=self.state.engine_package_pins.get(target),
+            ),
         )
 
     async def activate_engine_build(
@@ -17528,13 +18231,21 @@ class API:
 
         Args:
             engine_id: The publisher.engine identity.
-            payload: The node, the accelerator class and the build.
+            payload: The node, accelerator class, build and optional guards.
 
         Returns:
             The lane as the node reported it after the change.
         """
         return await self._change_engine_package(
-            engine_id, payload.node_id, payload.lane, "activate", payload.build
+            engine_id,
+            payload.node_id,
+            payload.lane,
+            "activate",
+            payload.build,
+            expected_active_build=payload.expected_active_build,
+            require_expected_active_build=payload.require_expected_active_build,
+            pin_action=payload.pin_action,
+            expected_pin_revision=payload.expected_pin_revision,
         )
 
     async def rollback_engine_build(
@@ -17544,7 +18255,7 @@ class API:
 
         Args:
             engine_id: The publisher.engine identity.
-            payload: The node and the accelerator class.
+            payload: The node, accelerator class and optional guards.
 
         Returns:
             The lane as the node reported it after the change.
@@ -17570,6 +18281,10 @@ class API:
             payload.lane,
             "rollback",
             None if held is None else held.rollback_build,
+            expected_active_build=payload.expected_active_build,
+            require_expected_active_build=payload.require_expected_active_build,
+            pin_action=payload.pin_action,
+            expected_pin_revision=payload.expected_pin_revision,
         )
 
     async def remove_engine_build(
@@ -20875,6 +21590,28 @@ class API:
             model_id,
         )
 
+    def _websocket_origin_trusted(self, websocket: WebSocket) -> bool:
+        """Return whether a WebSocket handshake's browser Origin is trusted.
+
+        CORS never applies to WebSockets, and the bridge's Origin-equals-Host
+        check alone cannot stop a DNS-rebound page, whose hostname appears in
+        both headers. Apply the same Origin rule as state-changing HTTP
+        requests (see ``BrowserOriginGuard``) before the bridge accepts.
+        """
+        if websocket.scope.get(OPERATOR_GATEWAY_AUTHORIZED_SCOPE_KEY) is True:
+            return True
+        client = websocket.client
+        raw_extra = os.environ.get("SKULK_CORS_ALLOWED_ORIGINS", "")
+        allowed = frozenset(
+            origin.strip().rstrip("/") for origin in raw_extra.split(",") if origin.strip()
+        )
+        return browser_origin_trusted(
+            client.host if client is not None else None,
+            websocket.headers.get("origin"),
+            self_host_names=self._known_self_host_names(),
+            allowed_origins=allowed,
+        )
+
     async def realtime_transcription(
         self,
         websocket: WebSocket,
@@ -20891,6 +21628,9 @@ class API:
             cancels it when the socket disconnects or reaches a terminal event.
         """
 
+        if not self._websocket_origin_trusted(websocket):
+            await websocket.close(code=1008, reason="cross-origin WebSocket denied")
+            return
         await RealtimeTranscriptionBridge(
             websocket=websocket,
             model=model,
@@ -20917,6 +21657,9 @@ class API:
             bounded provider transports and disconnect cancels active work.
         """
 
+        if not self._websocket_origin_trusted(websocket):
+            await websocket.close(code=1008, reason="cross-origin WebSocket denied")
+            return
         await RealtimeTranscriptionBridge(
             websocket=websocket,
             model=stt_model,

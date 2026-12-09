@@ -211,6 +211,18 @@ class ServedConcurrentDispatch:
         self._admission_inflight: dict[TaskId, int] = {}
         self._admission_lock = threading.Lock()
 
+    def _reconfigure_concurrency(self, max_concurrency: int) -> None:
+        """Adjust concurrency while idle (for example after LoadModel negotiates slots)."""
+        if max_concurrency < 1:
+            raise ValueError("max_concurrency must be at least 1")
+        with self._status_lock:
+            if self._inflight != 0 or self._dispatch_waiters != 0 or self._admitted:
+                raise RuntimeError(
+                    "cannot reconfigure runner concurrency while tasks are active"
+                )
+            self._max_concurrency = max_concurrency
+            self._dispatch_permits = threading.Semaphore(max_concurrency)
+
     # --- cancellation ---------------------------------------------------------
 
     def _drain_cancellations(self) -> None:
@@ -288,8 +300,9 @@ class ServedConcurrentDispatch:
         # _dispatch_permits semaphore (acquired before each submit) caps SUBMITTED
         # jobs to the same bound, so the pool's otherwise-unbounded submit queue
         # never accumulates a backlog -- excess load backpressures the receiver.
+        pool_workers = self._max_concurrency
         pool = ThreadPoolExecutor(
-            max_workers=self._max_concurrency,
+            max_workers=pool_workers,
             thread_name_prefix=self._dispatch_thread_prefix,
         )
         try:
@@ -428,6 +441,13 @@ class ServedConcurrentDispatch:
                             # generation, so serial handling is correct.
                             self.send_task_status(task, TaskStatus.Running)
                             self.handle_task(task)
+                            if self._max_concurrency != pool_workers:
+                                pool.shutdown(wait=True)
+                                pool_workers = self._max_concurrency
+                                pool = ThreadPoolExecutor(
+                                    max_workers=pool_workers,
+                                    thread_name_prefix=self._dispatch_thread_prefix,
+                                )
                             # _load_model sets current_status = RunnerReady() by
                             # direct assignment (no broadcast); broadcast it here so
                             # the worker learns the runner is ready -- but ONLY AFTER
@@ -468,6 +488,25 @@ class ServedConcurrentDispatch:
 
     def _dispatch_admitted(self, pool: ThreadPoolExecutor) -> None:
         """Settle the admission queue: drop what was cancelled, dispatch what fits."""
+        if not self._admitted:
+            return
+        # Drop any cancelled queued tasks anywhere in the queue first so a
+        # cancelled waiter sitting behind a still-waiting task reports
+        # Cancelled promptly without blocking on active slots.
+        self._drain_cancellations()
+        remaining: deque[GenerationTask] = deque()
+        while self._admitted:
+            queued = self._admitted.popleft()
+            if self._was_cancelled(queued.task_id):
+                try:
+                    self.send_task_status(queued, TaskStatus.Cancelled)
+                finally:
+                    self._note_dispatch_waiter_finished()
+                    self._mark_ready_if_idle_after_waiter_terminal()
+                    self._retire_task_id(queued.task_id)
+            else:
+                remaining.append(queued)
+        self._admitted = remaining
         while self._admitted:
             head = self._admitted[0]
             if self._is_cancelled(head.task_id):

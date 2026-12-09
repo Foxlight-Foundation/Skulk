@@ -175,7 +175,7 @@ jobs:
           uv venv --managed-python --python 3.13.13 "$PACKAGE_ROOT/tools"
           uv pip install --python "$TOOLS_PYTHON" pydantic==2.12.5 psutil==7.2.1 packaging==26.0 basedpyright==1.37.1 pytest==9.1.1 httpx==0.28.1
           if [[ "$RUNNER_OS" == "Windows" ]]; then
-            uv pip install --python "$TOOLS_PYTHON" "foxlight-model-preservation @ git+https://github.com/Foxlight-Foundation/foxlight-model-preservation.git@80bc561d3cc4b9e246b7bdd1815e1416cb575927"
+            uv pip install --python "$TOOLS_PYTHON" "foxlight-model-preservation @ git+https://github.com/Foxlight-Foundation/foxlight-model-preservation.git@43f1401e59e9ecc66a4a80df349d6cf372cd9d7d"
           fi
           "$TOOLS_PYTHON" -c 'import os,sys; assert sys.platform == "win32" or hasattr(os, "waitid"), "Core requires non-reaping process observation"'
           : > "$PACKAGE_ROOT/empty-pytest.ini"

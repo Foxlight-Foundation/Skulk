@@ -465,12 +465,15 @@ operations the build serves in `operations` (1 to 16 entries):
   optional namespaced extension features), `required_features` (default empty),
   optional `max_parallel_streams` (`1..256`), and optional namespaced
   `extensions`.
-- The current host runner advertises `IMPLEMENTED_CHAT_OPERATION_FEATURES`
-  (`text`, `usage`, `reasoning`) with `max_parallel_streams = 1` in
-  `DEFAULT_HOST_OPERATIONS["chat"]`. Declaring `tools`, `images`, `logprobs`, or
-  `multi_stream` in optional `features` remains valid (they are recorded in
-  `ignored_features`), whereas listing an unimplemented feature in
-  `required_features` refuses `chat` cleanly with `feature_unsupported`.
+- The host runner advertises the full `CHAT_OPERATION_FEATURES` vocabulary
+  (`text`, `usage`, `reasoning`, `tools`, `images`, `logprobs`, `multi_stream`)
+  with no fixed single-stream ceiling in `DEFAULT_HOST_OPERATIONS["chat"]`
+  (`max_parallel_streams = None`, bounded per build by the descriptor's
+  `max_parallel_streams`, optional host limits, and `256`). Protocol 1 /
+  Schema 1 packages remain single-stream text, reasoning, and usage only.
+  Listing an unknown or unimplemented feature in optional `features` records it
+  in `ignored_features`, whereas listing one in `required_features` refuses
+  `chat` cleanly with `feature_unsupported`.
 - Extension keys on an operation or on the top-level descriptor must be
   namespaced (`^[a-z0-9_]+\.[a-z0-9_.-]+$`) and bounded to 16 KiB canonical
   JSON. Unknown optional features and unknown namespaced extensions are ignored
@@ -590,8 +593,12 @@ Protocol 2 multi-pool responses into `NormalizedEngineEstimate`:
   declared secondary-pool figures fall back to `conservative_overhead_bytes`.
 
 **Load.** A load states its settings outright
-(`worker/runner/engine_package/request.py`): the stamped context window, one
-stream, the engine's default cache precision, and drafting on only when the
+(`worker/runner/engine_package/request.py`): the stamped context window,
+`parallel_streams` (`1` for Protocol 1 / Schema 1 or single-stream builds, or
+up to the descriptor's `max_parallel_streams`, host limit
+`SKULK_ENGINE_PACKAGE_MAX_PARALLEL_STREAMS`, and `256` when a Protocol 2 build
+declares `multi_stream`), the engine's default cache precision, resolved
+Schema 2 `options` and `options_digest`, and drafting on only when the
 installed build's signed manifest says `drafting: true`. Whether drafting helps
 is a property of an engine build, so the build's publisher states it and no
 setting in Skulk does. With it on, the engine drafts with what the model's own
@@ -600,21 +607,30 @@ free memory: a load that reports applied settings different from those stated
 fails as `settings_changed`.
 
 **Data path.** Tokens never travel the control channel. A successful load
-returns a loopback port serving one pinned chat dialect: a streamed
-`POST /v1/chat/completions` with usage, carrying only the sampling fields the
-caller set and `enable_thinking`. The runner proxies generation to it and turns
-the server-sent events into token chunks. A 400 whose error names
+returns a loopback port serving OpenAI-compatible chat completions
+(`POST /v1/chat/completions`, streamed with `stream_options.include_usage`, or
+non-streamed JSON responses under Protocol 2). Protocol 1 builds keep the
+frozen v1 text, reasoning, and usage dialect; Protocol 2 builds additionally
+carry the features their signed descriptor declares: `tools` (`tools`,
+`tool_choice`, `parallel_tool_calls`, accumulating streamed or non-streamed
+`tool_calls` into `ToolCallChunk`), vision `images` (transferred over
+`VISION_MEDIA` and spliced locally into OpenAI `image_url` data URIs without
+entering `State` or the event log), per-token `logprobs` (`logprob` and
+`top_logprobs` on `TokenChunk`), `reasoning` (`reasoning_content` / `reasoning`
+and `reasoning_tokens`), and final `usage`. A 400 whose error names
 `context_length_exceeded` becomes the API's context-overflow error, and an
 error event inside an open stream is a refusal, never an empty reply.
 
-**Queueing.** The engine is loaded for one stream, so the runner uses the shared
-dispatch loop with its own queue (`ServedConcurrentDispatch` with
-`queue_admitted=True`): further requests are acknowledged and wait, oldest
-first, at most 256 of them (`MAX_WAITING_REQUESTS`); one past that fails at
-once. Because the loop keeps reading, the worker's planning loop never waits on
-a busy runner, and a cancel for a waiting request drops it before it reaches
-the engine. The queue-less form must not be used at one slot: it stops reading
-after the first waiting request. See
+**Queueing and multi-slot concurrency.** The runner uses the shared dispatch
+loop with its own bounded admission queue (`ServedConcurrentDispatch` with
+`queue_admitted=True`, up to `MAX_WAITING_REQUESTS` = 256 waiting requests; one
+past that fails at once). Protocol 1 and single-stream builds run one active
+stream at a time; Protocol 2 builds declaring `multi_stream` and
+`max_parallel_streams` above `1` run up to their admitted `parallel_streams`
+concurrently with independent per-request streams, errors, and cancellations.
+Because the loop keeps reading while slots are occupied, the worker's planning
+loop never stalls behind a busy runner, and a cancel for any queued request
+drops it promptly before it reaches the engine. See
 [workers and runners](./workers-and-runners.md#the-shared-dispatch-loop).
 
 **Cancellation and settlement.** Each active generation owns asynchronous HTTP
@@ -682,15 +698,20 @@ report only.
 
 ### Requests the dialect cannot carry
 
-The package chat dialect has **no tools, no images and no per-token log
-probabilities** (`engines/dialect.py`). The API's shared text dispatch point
-(`_send_text_generation_with_images` in `api/main.py`) answers 400 before
-dispatch when every instance the request could reach runs wholly on engine
-packages (`engine_package_refusal`). It must refuse there: a refusal from the
-runner arrives after the HTTP 200 is committed, and a client that checks only
-the status would take it for an answer. When at least one instance runs on a
-built-in engine, the request is dispatched as before. The runner applies the
-same rule as the final guard for a request that reaches it another way.
+Each engine package build serves only the chat features its signed descriptor
+declares (`engines/dialect.py`; Protocol 1 / Schema 1 builds keep the pinned v1
+set of `text`, `usage`, and `reasoning` with no tools, images, or logprobs).
+The API's shared text dispatch point (`_send_text_generation_with_images` in
+`api/main.py`) reads each candidate build's negotiated `chat` features from
+node resources and answers HTTP 400 **before** dispatch and before any
+`VISION_MEDIA` staging when every candidate instance runs wholly on engine
+packages that do not declare a requested feature (`engine_package_refusal`). It
+must refuse there: a refusal from the runner arrives after the HTTP 200 stream
+status is committed, and a client that checks only the status would take it for
+an answer. Pure text requests continue working whenever `text` is supported,
+and when at least one candidate instance is a built-in engine or a Protocol 2
+build declaring the requested features, the request is dispatched normally. The
+runner enforces the exact same feature set as the final guard.
 
 ### Changing what a node holds
 

@@ -9,6 +9,14 @@ from uuid import UUID
 
 from pydantic import JsonValue
 
+from skulk.engines.compatibility import (
+    evaluate_card_descriptor_compatibility,
+    model_artifact_identity,
+    model_primary_operation,
+    node_conditions_for_backend,
+    node_descriptors_by_build,
+    selected_package_build_for_tag,
+)
 from skulk.engines.descriptor import (
     EngineOptionsError,
     EnginePackageDescriptor,
@@ -16,6 +24,8 @@ from skulk.engines.descriptor import (
     resolve_engine_options,
     verify_stamped_engine_options,
 )
+from skulk.engines.dialect import negotiated_chat_features
+from skulk.engines.load_results import scoped_refusal_matches
 from skulk.master.placement_utils import (
     SPEECH_CPU_LANE,
     Cycle,
@@ -90,6 +100,10 @@ from skulk.shared.types.commands import (
     PlaceInstance,
 )
 from skulk.shared.types.common import NodeId
+from skulk.shared.types.engine_options import (
+    ModelEngineOptionsMap,
+    model_engine_options_for_backend,
+)
 from skulk.shared.types.engine_orders import (
     layered_engine_order,
     model_engine_order,
@@ -368,6 +382,7 @@ def add_instance_to_placements(
     shared_gpu_memory: Mapping[NodeId, Memory] | None = None,
     engine_package_pins: EnginePackagePinMap | None = None,
     *,
+    model_engine_options: ModelEngineOptionsMap | None = None,
     engine_options: Mapping[str, JsonValue] | None = None,
     engine_descriptors: Mapping[str, EnginePackageDescriptor] | None = None,
 ) -> Mapping[InstanceId, Instance]:
@@ -667,15 +682,25 @@ def add_instance_to_placements(
                     )
                 continue
             # A shard that names no engine is not given a build that refused
-            # its model as unsupported. One that names its engine keeps it.
-            resources = without_engine_builds(
+            # its model/artifact/operation/options/conditions scope as
+            # unsupported. One that names its engine keeps it.
+            filtered_for_node, _ = without_scoped_unsupporting_builds(
                 {node_id: resources},
-                engine_builds_unsupporting(
-                    node_resources or {}, shard.model_card.model_id
-                ),
-            )[node_id]
+                shard.model_card,
+                all_node_resources=node_resources or {},
+                model_engine_options=model_engine_options,
+                launch_overrides=engine_options,
+                engine_descriptors=engine_descriptors,
+            )
+            resources = filtered_for_node[node_id]
             backend = resolve_node_backend(
-                _card_platform_backends(shard.model_card, resources),
+                _card_platform_backends(shard.model_card, resources)
+                if engine_descriptors is None
+                else _card_platform_backends(
+                    shard.model_card,
+                    resources,
+                    engine_descriptors=engine_descriptors,
+                ),
                 _engine_order(shard.model_card, model_engine_orders, launch_order),
                 resources.backends,
             )
@@ -731,8 +756,11 @@ def add_instance_to_placements(
     assignments = _stamp_separation_policy(assignments)
     assignments = _stamp_engine_package_options(
         assignments,
+        model_engine_options=model_engine_options,
         launch_overrides=engine_options,
-        descriptors_by_build=engine_descriptors,
+        descriptors_by_build=_collect_cluster_descriptors(
+            node_resources, engine_descriptors
+        ),
     )
     fixed_memory_by_node: dict[NodeId, Memory] = {}
     first_shard = next(iter(assignments.runner_to_shard.values()), None)
@@ -1040,8 +1068,8 @@ def stamp_shard_engine_options(
             shard.engine_options, shard.engine_options_digest
         )
     except EngineOptionsError as error:
-        raise PlacementError(
-            f"Invalid stamped engine options: {error.message}"
+        raise PlacementSettingsInvalidError(
+            f"Invalid stamped engine options ({error.code}): {error.message}"
         ) from None
 
     if descriptor is not None:
@@ -1057,8 +1085,8 @@ def stamp_shard_engine_options(
                 launch_overrides=launch_overrides,
             )
         except EngineOptionsError as error:
-            raise PlacementError(
-                f"Invalid engine package options: {error.message}"
+            raise PlacementSettingsInvalidError(
+                f"Invalid engine package options ({error.code}): {error.message}"
             ) from None
         if (
             shard.engine_options_digest is not None
@@ -1085,8 +1113,8 @@ def stamp_shard_engine_options(
         try:
             digest = canonical_options_digest(merged)
         except EngineOptionsError as error:
-            raise PlacementError(
-                f"Invalid engine package options: {error.message}"
+            raise PlacementSettingsInvalidError(
+                f"Invalid engine package options ({error.code}): {error.message}"
             ) from None
         return shard.model_copy(
             update={
@@ -1100,9 +1128,24 @@ def stamp_shard_engine_options(
     return shard
 
 
+def _collect_cluster_descriptors(
+    node_resources: Mapping[NodeId, NodeResources] | None,
+    explicit: Mapping[str, EnginePackageDescriptor] | None = None,
+) -> dict[str, EnginePackageDescriptor]:
+    """Merge verified per-build descriptors from cluster telemetry and explicit args."""
+    descriptors: dict[str, EnginePackageDescriptor] = {}
+    if node_resources:
+        for resources in node_resources.values():
+            descriptors.update(node_descriptors_by_build(resources))
+    if explicit:
+        descriptors.update(explicit)
+    return descriptors
+
+
 def _stamp_engine_package_options(
     assignments: ShardAssignments,
     *,
+    model_engine_options: ModelEngineOptionsMap | None = None,
     model_options: Mapping[str, JsonValue] | None = None,
     launch_overrides: Mapping[str, JsonValue] | None = None,
     descriptors_by_build: Mapping[str, EnginePackageDescriptor] | None = None,
@@ -1119,8 +1162,8 @@ def _stamp_engine_package_options(
                         shard.engine_options, shard.engine_options_digest
                     )
                 except EngineOptionsError as error:
-                    raise PlacementError(
-                        f"Invalid stamped engine options: {error.message}"
+                    raise PlacementSettingsInvalidError(
+                        f"Invalid stamped engine options ({error.code}): {error.message}"
                     ) from None
             continue
         descriptor = (
@@ -1129,12 +1172,30 @@ def _stamp_engine_package_options(
             and shard.resolved_engine_build is not None
             else None
         )
+        explicit_shard_options = bool(
+            shard.engine_options or shard.engine_options_digest is not None
+        )
+        resolved_model_options = (
+            model_options
+            if model_options is not None
+            else None
+            if explicit_shard_options and launch_overrides is None
+            else model_engine_options_for_backend(
+                model_engine_options, shard.model_card.model_id, backend
+            )
+        )
         stamped = stamp_shard_engine_options(
             shard,
             descriptor=descriptor,
-            model_options=model_options,
+            model_options=resolved_model_options,
             launch_overrides=launch_overrides,
         )
+        if descriptor is not None:
+            chat_features = tuple(sorted(negotiated_chat_features(descriptor)))
+            if stamped.engine_chat_features != chat_features:
+                stamped = stamped.model_copy(
+                    update={"engine_chat_features": chat_features}
+                )
         if stamped != shard:
             shards[runner_id] = stamped
             changed = True
@@ -1281,14 +1342,19 @@ UNSUPPORTED_BY_ENGINE_BUILD_REFUSAL: Final = (
 
 
 def engine_builds_unsupporting(
-    node_resources: Mapping[NodeId, NodeResources], model_id: ModelId
+    node_resources: Mapping[NodeId, NodeResources],
+    model_id: ModelId,
+    *,
+    artifact_identity: str | None = None,
+    operation: str | None = None,
+    options_digest: str | None = None,
+    node_conditions: str | None = None,
 ) -> frozenset[str]:
     """The engine package builds that refused ``model_id`` as unsupported.
 
-    Each node reports the models its builds refused. A build is the same
-    bytes wherever it is installed, and this refusal depends on the build and
-    the model only, so one node's report counts for every node that holds or
-    could install the build.
+    When scoped fields are present on the refusal and supplied by the caller,
+    only refusals matching the exact ``(build, artifact_identity, operation,
+    options_digest, node_conditions)`` scope are returned (``CM4``).
     """
     named = str(model_id)[:256]
     return frozenset(
@@ -1296,8 +1362,135 @@ def engine_builds_unsupporting(
         for resources in node_resources.values()
         for package in resources.engine_packages
         for refusal in package.unsupported_models
-        if refusal.model_id == named
+        if scoped_refusal_matches(
+            refusal,
+            model_id=named,
+            artifact_identity=artifact_identity,
+            operation=operation,
+            options_digest=options_digest,
+            node_conditions=node_conditions,
+        )
     )
+
+
+def _effective_options_digest_for_scope(
+    card: ModelCard,
+    backend_tag: str,
+    descriptor: EnginePackageDescriptor | None,
+    *,
+    model_engine_options: ModelEngineOptionsMap | None,
+    launch_overrides: Mapping[str, JsonValue] | None,
+) -> str | None:
+    """Compute canonical resolved options digest for negative-cache lookup.
+
+    Returns ``None`` when options violate schema bounds so placement proceeds
+    to the authoritative ``settings_invalid`` refusal instead of silently
+    treating invalid options as a cached incompatibility.
+    """
+    per_model = model_engine_options_for_backend(
+        model_engine_options, card.model_id, backend_tag
+    )
+    if descriptor is not None:
+        try:
+            return resolve_engine_options(
+                descriptor,
+                model_options=per_model,
+                launch_overrides=launch_overrides,
+            ).options_digest
+        except EngineOptionsError:
+            return None
+    merged: dict[str, JsonValue] = {}
+    if per_model:
+        merged.update(deepcopy(per_model))
+    if launch_overrides:
+        merged.update(deepcopy(dict(launch_overrides)))
+    try:
+        return canonical_options_digest(merged)
+    except EngineOptionsError:
+        return None
+
+
+def without_scoped_unsupporting_builds(
+    target_node_resources: Mapping[NodeId, NodeResources],
+    card: ModelCard,
+    *,
+    all_node_resources: Mapping[NodeId, NodeResources] | None = None,
+    operation: str | None = None,
+    model_engine_options: ModelEngineOptionsMap | None = None,
+    launch_overrides: Mapping[str, JsonValue] | None = None,
+    engine_descriptors: Mapping[str, EnginePackageDescriptor] | None = None,
+) -> tuple[Mapping[NodeId, NodeResources], frozenset[str]]:
+    """Drop only engine package tags whose exact scope was refused as unsupported.
+
+    Evaluates the full ``CM4`` tuple ``(build, artifact_identity, operation,
+    options_digest, node_conditions)`` per node and lane, so a refusal for one
+    artifact revision, quantization, build, operation, option set, or node
+    condition never poisons another.
+    """
+    source_resources = (
+        all_node_resources if all_node_resources is not None else target_node_resources
+    )
+    all_refusals = tuple(
+        refusal
+        for resources in source_resources.values()
+        for package in resources.engine_packages
+        for refusal in package.unsupported_models
+    )
+    if not all_refusals:
+        return target_node_resources, frozenset()
+    artifact_identity = model_artifact_identity(card)
+    resolved_op = (
+        operation if operation is not None else (model_primary_operation(card) or "chat")
+    )
+    cluster_descriptors = _collect_cluster_descriptors(
+        source_resources, engine_descriptors
+    )
+    named = str(card.model_id)[:256]
+    changed: dict[NodeId, NodeResources] = {}
+    dropped_builds: set[str] = set()
+    for node_id, resources in target_node_resources.items():
+        dropped_tags: set[str] = set()
+        for tag in resources.backends | resources.on_demand_backends:
+            if package_engine_of(tag) is None:
+                continue
+            build = selected_package_build_for_tag(resources, tag)
+            if build is None:
+                continue
+            descriptor = cluster_descriptors.get(build)
+            options_digest = _effective_options_digest_for_scope(
+                card,
+                tag,
+                descriptor,
+                model_engine_options=model_engine_options,
+                launch_overrides=launch_overrides,
+            )
+            if options_digest is None:
+                continue
+            conditions = node_conditions_for_backend(resources, tag)
+            if any(
+                scoped_refusal_matches(
+                    refusal,
+                    model_id=named,
+                    build=build,
+                    artifact_identity=artifact_identity,
+                    operation=resolved_op,
+                    options_digest=options_digest,
+                    node_conditions=conditions,
+                )
+                for refusal in all_refusals
+            ):
+                dropped_tags.add(tag)
+                dropped_builds.add(build)
+        if dropped_tags:
+            changed[node_id] = resources.model_copy(
+                update={
+                    "backends": resources.backends - dropped_tags,
+                    "on_demand_backends": resources.on_demand_backends - dropped_tags,
+                }
+            )
+    if not changed:
+        return target_node_resources, frozenset()
+    return {**target_node_resources, **changed}, frozenset(dropped_builds)
 
 
 def without_engine_builds(
@@ -1383,6 +1576,8 @@ def _cycle_built_in_engine_score(
     card: ModelCard,
     node_resources: Mapping[NodeId, NodeResources],
     preference: tuple[str, ...],
+    *,
+    engine_descriptors: Mapping[str, EnginePackageDescriptor] | None = None,
 ) -> int:
     """Prefer a cycle that does not fall back to an installed engine package.
 
@@ -1401,7 +1596,13 @@ def _cycle_built_in_engine_score(
         if resources is None:
             continue
         resolved = resolve_node_backend(
-            _card_platform_backends(card, resources), preference, resources.backends
+            _card_platform_backends(card, resources)
+            if engine_descriptors is None
+            else _card_platform_backends(
+                card, resources, engine_descriptors=engine_descriptors
+            ),
+            preference,
+            resources.backends,
         )
         if resolved is None or package_engine_of(resolved) is None:
             continue
@@ -1411,20 +1612,54 @@ def _cycle_built_in_engine_score(
     return 1
 
 
+def _descriptor_incompatibilities_for_node(
+    card: ModelCard,
+    node_resources: NodeResources,
+    *,
+    engine_descriptors: Mapping[str, EnginePackageDescriptor] | None = None,
+    operation: str | None = None,
+) -> list[str]:
+    """Return human-readable scoped incompatibility explanations for Schema 2 packages."""
+    descriptors = node_descriptors_by_build(node_resources, engine_descriptors)
+    reasons: list[str] = []
+    for tag in sorted(node_resources.backends):
+        if package_engine_of(tag) is None:
+            continue
+        build = selected_package_build_for_tag(node_resources, tag)
+        descriptor = descriptors.get(build) if build is not None else None
+        if descriptor is None:
+            continue
+        verdict = evaluate_card_descriptor_compatibility(
+            card, descriptor, operation=operation
+        )
+        if verdict.result == "incompatible":
+            code = verdict.reason_code or "incompatible"
+            detail = verdict.detail or code
+            reasons.append(f"{tag}: {code} ({detail})")
+    return reasons
+
+
 def _card_platform_backends(
     card: ModelCard,
     node_resources: NodeResources | None = None,
+    *,
+    engine_descriptors: Mapping[str, EnginePackageDescriptor] | None = None,
+    operation: str | None = None,
 ) -> frozenset[str]:
     """The card's compatible backends minus current platform limitations.
 
     Cards declare MODEL truth (what the model and its artifacts can do); which
     of those capabilities our runner implementations can currently exploit is
     PLATFORM truth and lives in code (``platform_compatible_backends``), so a
-    platform gap is never encoded on a card. Every placement-side read of
-    ``compatible_backends`` goes through this helper so eligibility, the
-    common-engine cycle rule, and backend stamping all agree.
+    platform gap is never encoded on a card. For Schema 2 engine packages,
+    broad package-descriptor matching (``BC1``–``BC5``, ``CM1``–``CM3``) admits
+    ``compatible`` and ``unknown`` verdicts directly from verified artifact
+    facts without requiring any curated registry row or qualification record,
+    while rejecting scoped technical ``incompatible`` contradictions.
     """
     compatible = set(expand_engine_backends(model_engine_requirements(card)))
+    descriptor_covered_tags: set[str] = set()
+    descriptor_incompatible_tags: set[str] = set()
     if node_resources is not None:
         compatible.update(
             registry_compatible_backends_for_node(
@@ -1432,6 +1667,27 @@ def _card_platform_backends(
                 node_backends=node_resources.backends,
             )
         )
+        descriptors = node_descriptors_by_build(node_resources, engine_descriptors)
+        for tag in sorted(node_resources.backends):
+            pkg_engine = package_engine_of(tag)
+            if pkg_engine is None:
+                continue
+            build = selected_package_build_for_tag(node_resources, tag)
+            descriptor = descriptors.get(build) if build is not None else None
+            if descriptor is None:
+                continue
+            descriptor_covered_tags.add(tag)
+            verdict = evaluate_card_descriptor_compatibility(
+                card, descriptor, operation=operation
+            )
+            if verdict.result in ("compatible", "unknown"):
+                compatible.add(tag)
+            else:
+                descriptor_incompatible_tags.add(tag)
+                compatible.discard(tag)
+                # Drop any bare package-engine tag so resolve_node_backend does
+                # not re-expand it back onto this incompatible build lane.
+                compatible.discard(pkg_engine)
     profile = resolve_model_capability_profile(card.model_id, model_card=card)
     filtered = platform_compatible_backends(
         frozenset(compatible),
@@ -1455,6 +1711,10 @@ def _card_platform_backends(
             family_predates_in_process_llama_cpp(card)
         ),
     )
+    if descriptor_incompatible_tags:
+        filtered = frozenset(
+            tag for tag in filtered if tag not in descriptor_incompatible_tags
+        )
     if node_resources is not None:
         if (
             card.music is not None
@@ -1464,22 +1724,15 @@ def _card_platform_backends(
             or card_serves_speech(card)
             or card_serves_embeddings(card)
         ):
-            # An installed engine package serves text generation and nothing
-            # else: its manifest has no way yet to say it implements another
-            # operation. The shared platform filter passes any tag whose
-            # engine this build has no name for, so without this a non-text
-            # card would be placed on a node's package only for its runner
-            # to refuse the load.
-            #
-            # A text card that also has a vision section is not in this list.
-            # The package runner loads it and serves its text, and refuses a
-            # request that carries an image, one request at a time. Most
-            # signed chat cards have a vision section, so keeping them off a
-            # package made every registry engine-support entry for one inert.
+            # Schema 1 engine packages declare no operation vocabulary and serve
+            # text generation only; Schema 2 packages are governed by their
+            # negotiated descriptor operation above.
             filtered = frozenset(
                 tag
                 for tag in filtered
-                if package_engine_of(tag) is None or tag not in node_resources.backends
+                if package_engine_of(tag) is None
+                or tag not in node_resources.backends
+                or tag in descriptor_covered_tags
             )
         filtered = frozenset(
             tag
@@ -1651,6 +1904,7 @@ PlacementFailureCode: TypeAlias = Literal[
     "placement_info_pending",
     "model_code_approval_required",
     "model_card_identity_mismatch",
+    "settings_invalid",
 ]
 
 
@@ -1699,6 +1953,12 @@ class PlacementModelCardIdentityError(PlacementError):
     """A caller-specified shard embeds a card for a different model alias."""
 
     code: ClassVar[PlacementFailureCode] = "model_card_identity_mismatch"
+
+
+class PlacementSettingsInvalidError(PlacementError):
+    """Engine package options violated the build's declarative options schema."""
+
+    code: ClassVar[PlacementFailureCode] = "settings_invalid"
 
 
 def require_instance_model_card_identity(
@@ -1811,6 +2071,7 @@ def place_instance(
     shared_gpu_memory: Mapping[NodeId, Memory] | None = None,
     engine_package_pins: EnginePackagePinMap | None = None,
     *,
+    model_engine_options: ModelEngineOptionsMap | None = None,
     engine_options: Mapping[str, JsonValue] | None = None,
     engine_descriptors: Mapping[str, EnginePackageDescriptor] | None = None,
 ) -> dict[InstanceId, Instance]:
@@ -1820,19 +2081,25 @@ def place_instance(
     backend_preference = _engine_order(
         command.model_card, model_engine_orders, command.engine_order
     )
+    effective_launch_options = (
+        engine_options if engine_options is not None else command.engine_options
+    )
     unsupporting_builds: frozenset[str] = frozenset()
     if node_resources is not None:
         if engine_package_pins:
             node_resources = with_engine_package_pins(
                 node_resources, engine_package_pins
             )
-        # An engine package build that refused this model as unsupported is
-        # not on offer for it, so the next engine in the order is chosen. A
-        # cluster where no build refused anything keeps the mapping it passed.
-        unsupporting_builds = engine_builds_unsupporting(
-            node_resources, command.model_card.model_id
+        # An engine package build that refused this exact model/artifact/
+        # operation/options/conditions scope as unsupported is not on offer
+        # for it, so the next engine in the order is chosen (CM4).
+        node_resources, unsupporting_builds = without_scoped_unsupporting_builds(
+            node_resources,
+            command.model_card,
+            model_engine_options=model_engine_options,
+            launch_overrides=effective_launch_options,
+            engine_descriptors=engine_descriptors,
         )
-        node_resources = without_engine_builds(node_resources, unsupporting_builds)
         if command.system_role is not None:
             # A system placement runs every turn with tools, and the chat
             # dialect of an engine package carries none. A card, an order or
@@ -2002,6 +2269,7 @@ def place_instance(
     # advertise no engines at all), or one whose hardware classes show the
     # machine the model needs. Any of them keeps the detailed message.
     unjudged_nodes: set[NodeId] = set()
+    descriptor_incompatibilities: list[str] = []
     for node_id in topology.list_nodes():
         resources = resolved_node_resources.get(node_id)
         if resources is None:
@@ -2009,10 +2277,24 @@ def place_instance(
             if matrix_only:
                 pending_matrix_nodes.add(node_id)
             continue
-        compatible_backends = _card_platform_backends(command.model_card, resources)
+        compatible_backends = (
+            _card_platform_backends(command.model_card, resources)
+            if engine_descriptors is None
+            else _card_platform_backends(
+                command.model_card, resources, engine_descriptors=engine_descriptors
+            )
+        )
         compatible_backend_summary.update(compatible_backends)
         if resources.backends & compatible_backends:
             backend_capable_nodes.add(node_id)
+        else:
+            descriptor_incompatibilities.extend(
+                _descriptor_incompatibilities_for_node(
+                    command.model_card,
+                    resources,
+                    engine_descriptors=engine_descriptors,
+                )
+            )
         if resources.participation != "full" or backend_hardware_present(
             command.model_card.placement.compatible_backends,
             resources.hardware_classes,
@@ -2041,6 +2323,11 @@ def place_instance(
                 raise PlacementError(
                     UNSUPPORTED_BY_ENGINE_BUILD_REFUSAL
                     + f" Engines this model can use: {sorted(compatible_backend_summary)}."
+                )
+            if descriptor_incompatibilities:
+                reasons = "; ".join(sorted(set(descriptor_incompatibilities)))
+                raise PlacementError(
+                    f"No compatible engine package can serve this model: {reasons}."
                 )
             # Name the hardware only when every node has reported and none
             # could be the machine the model needs.
@@ -2241,7 +2528,13 @@ def place_instance(
         )
         cycle_resolved_backends = {
             node_id: resolve_node_backend(
-                _card_platform_backends(command.model_card, resources),
+                _card_platform_backends(command.model_card, resources)
+                if engine_descriptors is None
+                else _card_platform_backends(
+                    command.model_card,
+                    resources,
+                    engine_descriptors=engine_descriptors,
+                ),
                 backend_preference,
                 resources.backends,
             )
@@ -2286,9 +2579,21 @@ def place_instance(
                         if not backend_offloads_to_vram(tag)
                     )
                     if (
-                        _card_platform_backends(
-                            command.model_card,
-                            resources.model_copy(update={"backends": non_gpu_backends}),
+                        (
+                            _card_platform_backends(
+                                command.model_card,
+                                resources.model_copy(
+                                    update={"backends": non_gpu_backends}
+                                ),
+                            )
+                            if engine_descriptors is None
+                            else _card_platform_backends(
+                                command.model_card,
+                                resources.model_copy(
+                                    update={"backends": non_gpu_backends}
+                                ),
+                                engine_descriptors=engine_descriptors,
+                            )
                         )
                         & non_gpu_backends
                     ):
@@ -2313,7 +2618,13 @@ def place_instance(
                     fixed_memory_by_node=standard_fixed,
                     resolved_backends={
                         node_id: resolve_node_backend(
-                            _card_platform_backends(command.model_card, resources),
+                            _card_platform_backends(command.model_card, resources)
+                            if engine_descriptors is None
+                            else _card_platform_backends(
+                                command.model_card,
+                                resources,
+                                engine_descriptors=engine_descriptors,
+                            ),
                             backend_preference,
                             resources.backends,
                         )
@@ -2524,6 +2835,7 @@ def place_instance(
                     tuple(cycle.node_ids), resolved_node_resources
                 ),
                 backend_preference,
+                engine_descriptors=engine_descriptors,
             ),
             _cycle_download_score(
                 cycle, command.model_card.model_id, resolved_download_status
@@ -2570,7 +2882,13 @@ def place_instance(
         is not None
     ):
         single_node_backend = resolve_node_backend(
-            _card_platform_backends(command.model_card, single_resources),
+            _card_platform_backends(command.model_card, single_resources)
+            if engine_descriptors is None
+            else _card_platform_backends(
+                command.model_card,
+                single_resources,
+                engine_descriptors=engine_descriptors,
+            ),
             backend_preference,
             single_resources.backends,
         )
@@ -2629,7 +2947,13 @@ def place_instance(
     else:
         selected_resolved_backends = {
             node_id: resolve_node_backend(
-                _card_platform_backends(command.model_card, resources),
+                _card_platform_backends(command.model_card, resources)
+                if engine_descriptors is None
+                else _card_platform_backends(
+                    command.model_card,
+                    resources,
+                    engine_descriptors=engine_descriptors,
+                ),
                 backend_preference,
                 resources.backends,
             )
@@ -2665,7 +2989,13 @@ def place_instance(
     stamped_runner_to_shard = dict(shard_assignments.runner_to_shard)
     for node_id, runner_id in shard_assignments.node_to_runner.items():
         resources = resolved_node_resources.get(node_id)
-        compatible_backends = _card_platform_backends(command.model_card, resources)
+        compatible_backends = (
+            _card_platform_backends(command.model_card, resources)
+            if engine_descriptors is None
+            else _card_platform_backends(
+                command.model_card, resources, engine_descriptors=engine_descriptors
+            )
+        )
         if selected_is_rpc:
             compatible_backends = (
                 frozenset({selected_rpc_backend})
@@ -2748,8 +3078,11 @@ def place_instance(
     shard_assignments = _stamp_separation_policy(shard_assignments)
     shard_assignments = _stamp_engine_package_options(
         shard_assignments,
-        launch_overrides=engine_options,
-        descriptors_by_build=engine_descriptors,
+        model_engine_options=model_engine_options,
+        launch_overrides=effective_launch_options,
+        descriptors_by_build=_collect_cluster_descriptors(
+            resolved_node_resources, engine_descriptors
+        ),
     )
 
     # Stamp the context-admission ceiling into the placement decision (#279
@@ -3041,7 +3374,16 @@ def replacement_command_for_refused_instance(instance: Instance) -> PlaceInstanc
         requested_context_tokens=instance.requested_context_tokens,
         # A launch that picked its engine keeps the pick through a repair.
         engine_order=list(instance.engine_order) or None,
+        engine_options=_instance_engine_options(instance),
     )
+
+
+def _instance_engine_options(instance: Instance) -> dict[str, JsonValue] | None:
+    """Return stamped non-empty package options from an instance's shards, if any."""
+    for shard in instance.shard_assignments.runner_to_shard.values():
+        if shard.engine_options:
+            return dict(shard.engine_options)
+    return None
 
 
 def replacement_command_for_engine_refused_instance(
@@ -3110,6 +3452,7 @@ def replacement_command_for_download_failed_instance(
         requested_context_tokens=instance.requested_context_tokens,
         # A launch that picked its engine keeps the pick through a repair.
         engine_order=list(instance.engine_order) or None,
+        engine_options=_instance_engine_options(instance),
     )
 
 

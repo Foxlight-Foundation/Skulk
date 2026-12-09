@@ -404,15 +404,16 @@ class AdapterSession:
                 mutated = True
 
         if mutated:
-            shutil.rmtree(cache_root, ignore_errors=True)
-            if self.alive:
-                self._dead = True
-                if self._process is not None:
-                    terminate_process_group(
-                        self._process,
-                        grace_seconds=_TERMINATE_GRACE_SECONDS,
-                        confirm_members=True,
-                    )
+            self._dead = True
+            drained = True
+            if self._process is not None:
+                drained = terminate_process_group(
+                    self._process,
+                    grace_seconds=_TERMINATE_GRACE_SECONDS,
+                    confirm_members=True,
+                )
+            if drained:
+                shutil.rmtree(cache_root, ignore_errors=True)
             raise AdapterRefusedError(
                 "prepare_failed",
                 "adapter modified the immutable model directory during prepare",

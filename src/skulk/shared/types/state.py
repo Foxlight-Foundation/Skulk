@@ -5,6 +5,7 @@ from typing import Any, cast
 from pydantic import (
     ConfigDict,
     Field,
+    JsonValue,
     field_serializer,
     field_validator,
 )
@@ -196,6 +197,15 @@ class State(CamelCaseModel):
                 for key, item in cast("Mapping[object, object]", value).items()
             }
         return value
+
+    model_engine_options: Mapping[ModelId, Mapping[str, dict[str, JsonValue]]] = Field(
+        default={},
+        description=(
+            "Optional per-model engine package options keyed by model name "
+            "and backend key (engine name or lane tag), stored independently "
+            "of signed model cards (OP2)."
+        ),
+    )
 
     engine_package_pins: Mapping[NodeId, Mapping[str, EnginePackagePin]] = Field(
         default={},

@@ -5,11 +5,21 @@ import { Provider } from 'react-redux';
 import { ThemeProvider } from 'styled-components';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiSlice } from '../../store/api';
-import { applyEngineChange, engineChangeErrorDetail } from '../../store/endpoints/engines';
+import {
+  applyEngineChange,
+  applyEngineOperation,
+  applyEnginePin,
+  engineChangeErrorDetail,
+} from '../../store/endpoints/engines';
 import { darkTheme } from '../../theme/theme';
-import type { EnginePackage, EnginesReport } from '../../types/engines';
+import type { EnginePackage, EnginePackageOperation, EnginesReport } from '../../types/engines';
 import { EnginesPanel } from './EnginesPanel';
-import { engineBuildRows, engineProblemSentence, laneLabel } from './enginesView';
+import {
+  engineBuildRows,
+  engineProblemSentence,
+  laneLabel,
+  operationProgressPercent,
+} from './enginesView';
 
 Object.defineProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT', { value: true, configurable: true });
 const translate = (_key: string, fallback: string, params?: Record<string, unknown>) =>
@@ -56,6 +66,18 @@ describe('the builds a machine holds', () => {
   it('has nothing to list for an engine that is only offered', () => {
     expect(engineBuildRows(held({ status: 'offered', installedBuilds: [], rollbackBuild: null }))).toEqual([]);
   });
+
+  it('marks builds of a staged-only lane as staged and calculates download percent', () => {
+    expect(engineBuildRows(held({ status: 'staged', build: null, installedBuilds: [THIRD], rollbackBuild: null }))).toEqual([
+      { build: THIRD, role: 'staged' },
+    ]);
+    expect(operationProgressPercent({
+      operationId: 'op-1', nodeId: 'node-a', kind: 'stage', phase: 'downloading', bytesDownloaded: 25, bytesTotal: 100,
+    })).toBe(25);
+    expect(operationProgressPercent({
+      operationId: 'op-1', nodeId: 'node-a', kind: 'stage', phase: 'queued', bytesDownloaded: 0, bytesTotal: null,
+    })).toBeNull();
+  });
 });
 
 describe('words for hardware and problems', () => {
@@ -90,6 +112,21 @@ describe('a machine\'s answer to a change', () => {
     expect(engineChangeErrorDetail({ status: 409, data: { detail: 'Not there.' } })).toBe('Not there.');
     expect(engineChangeErrorDetail({ status: 'FETCH_ERROR', error: 'offline' })).toBeNull();
   });
+
+  it('overlays pins and operations onto the cached report', () => {
+    const before = reportOf({ nodeId: 'node-a', package: held() });
+    const pinned = applyEnginePin(before, {
+      nodeId: 'node-a', engineId: ENGINE, lane: 'rocm', revision: 2, pinnedBuild: SECOND,
+    });
+    expect(pinned.engines[0]!.nodes[0]!.package.pinnedBuild).toBe(SECOND);
+    expect(pinned.engines[0]!.nodes[0]!.package.pinRevision).toBe(2);
+
+    const op: EnginePackageOperation = {
+      operationId: 'op-stage-1', nodeId: 'node-a', engineId: ENGINE, lane: 'rocm', kind: 'stage', phase: 'queued',
+    };
+    const withOp = applyEngineOperation(pinned, op);
+    expect(withOp.operations).toEqual([op]);
+  });
 });
 
 describe('the engines panel', () => {
@@ -97,8 +134,8 @@ describe('the engines panel', () => {
   let host: HTMLDivElement;
   let store: ReturnType<typeof makeStore>;
   let report: EnginesReport;
-  let changes: { path: string; body: Record<string, unknown> }[];
-  let answer: (path: string, body: Record<string, unknown>) => Response;
+  let changes: { method: string; path: string; body: Record<string, unknown> | null }[];
+  let answer: (path: string, body: Record<string, unknown>, method?: string) => Response;
 
   function makeStore() {
     return configureStore({ reducer: { [apiSlice.reducerPath]: apiSlice.reducer }, middleware: defaults => defaults().concat(apiSlice.middleware) });
@@ -123,12 +160,14 @@ describe('the engines panel', () => {
     answer = () => json({ error: { message: 'unexpected' } }, 500);
     vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = new Request(input, init);
-      const path = new URL(request.url).pathname;
-      if (path === '/state') return json({ nodeIdentities: { 'node-a': { friendlyName: 'Workshop PC' } } });
-      if (path === '/v1/engines') return json(report);
-      const body = await request.json() as Record<string, unknown>;
-      changes.push({ path, body });
-      return answer(path, body);
+      const url = new URL(request.url);
+      const path = `${url.pathname}${url.search}`;
+      if (url.pathname === '/state') return json({ nodeIdentities: { 'node-a': { friendlyName: 'Workshop PC' } } });
+      if (url.pathname === '/v1/engines' && request.method === 'GET') return json(report);
+      const rawText = await request.text();
+      const body = rawText ? JSON.parse(rawText) as Record<string, unknown> : null;
+      changes.push({ method: request.method, path, body });
+      return answer(path, body ?? {}, request.method);
     });
     store = makeStore();
     host = document.createElement('div');
@@ -190,7 +229,7 @@ describe('the engines panel', () => {
     await shows('Workshop PC');
     await click(control('Use build aaaaaaaaaaaa on Workshop PC'));
     await act(async () => { await vi.waitFor(() => expect(control('Use build bbbbbbbbbbbb on Workshop PC')).not.toBeNull()); });
-    expect(changes).toEqual([{ path: `/v1/engines/${ENGINE}/activate`, body: { nodeId: 'node-a', lane: 'rocm', build: FIRST } }]);
+    expect(changes).toEqual([{ method: 'POST', path: `/v1/engines/${ENGINE}/activate`, body: { nodeId: 'node-a', lane: 'rocm', build: FIRST } }]);
     expect(control('Use build aaaaaaaaaaaa on Workshop PC')).toBeNull();
     expect([...host.querySelectorAll('li')][0]!.textContent).toContain('build aaaaaaaaaaaa');
   });
@@ -206,7 +245,7 @@ describe('the engines panel', () => {
     await click(control('Remove build cccccccccccc from Workshop PC'));
     await click(button('Delete this build'));
     await act(async () => { await vi.waitFor(() => expect(host.textContent).not.toContain('build cccccccccccc')); });
-    expect(changes).toEqual([{ path: `/v1/engines/${ENGINE}/remove`, body: { nodeId: 'node-a', lane: 'rocm', build: THIRD } }]);
+    expect(changes).toEqual([{ method: 'POST', path: `/v1/engines/${ENGINE}/remove`, body: { nodeId: 'node-a', lane: 'rocm', build: THIRD } }]);
   });
 
   it('removes the whole engine from a machine after saying what that means', async () => {
@@ -218,7 +257,7 @@ describe('the engines panel', () => {
     expect(changes).toEqual([]);
     await click(button('Remove the engine'));
     await shows('No machine has an add-on engine');
-    expect(changes).toEqual([{ path: `/v1/engines/${ENGINE}/remove`, body: { nodeId: 'node-a', lane: 'rocm' } }]);
+    expect(changes).toEqual([{ method: 'POST', path: `/v1/engines/${ENGINE}/remove`, body: { nodeId: 'node-a', lane: 'rocm' } }]);
   });
 
   it('shows the machine\'s own sentence when it refuses, and changes nothing', async () => {
@@ -232,13 +271,107 @@ describe('the engines panel', () => {
     expect(host.textContent).toContain('build bbbbbbbbbbbb');
   });
 
-  it('offers no change for an engine a machine does not hold yet', async () => {
+  it('offers Stage for an engine a machine does not hold yet, without remove or activate', async () => {
     report = reportOf({ nodeId: 'node-a', package: held({ status: 'offered', channel: 'candidate', installedBuilds: [], rollbackBuild: null, downloadBytes: 10 * 1024 ** 2, publisher: null }) });
+    answer = () => json({ operationId: 'op-stage-offered', nodeId: 'node-a', engineId: ENGINE, lane: 'rocm', kind: 'stage', targetBuild: SECOND, phase: 'queued' }, 202);
     await render();
     await shows('Not installed yet');
     expect(host.textContent).toContain('Test build');
     expect(host.textContent).toContain('installs it the first time a model placed here needs it (about 10MB to download)');
-    expect(host.querySelectorAll('article button')).toHaveLength(0);
+    expect(control('Remove tensorfold from Workshop PC')).toBeNull();
+    await click(control('Stage tensorfold on Workshop PC'));
+    await act(async () => { await vi.waitFor(() => expect(changes).toHaveLength(1)); });
+    expect(changes[0]).toEqual({ method: 'POST', path: `/v1/engines/${ENGINE}/install`, body: { nodeId: 'node-a', lane: 'rocm', build: SECOND } });
+  });
+
+  it('checks for updates, stages or updates available builds, pins/unpins, and cancels in-flight operations', async () => {
+    const FOURTH = 'd'.repeat(64);
+    const updatedReport = reportOf({
+      nodeId: 'node-a',
+      package: held({
+        availableBuild: FOURTH,
+        availableEngineVersion: '1.4.0',
+        availableGeneration: 5,
+        availableChannel: 'stable',
+        availableDownloadBytes: 50 * 1024 ** 2,
+        updateAvailable: true,
+        pinnedBuild: SECOND,
+        pinRevision: 2,
+      }),
+    });
+    report = updatedReport;
+    answer = (path, body, method) => {
+      if (path === '/v1/engines/refresh') {
+        return json({ operations: [], engines: updatedReport }, 202);
+      }
+      if (path.endsWith('/update')) {
+        return json({
+          operationId: 'op-upd-1',
+          nodeId: 'node-a',
+          engineId: ENGINE,
+          lane: 'rocm',
+          kind: 'update',
+          targetBuild: String(body.build),
+          phase: 'downloading',
+          bytesDownloaded: 25 * 1024 ** 2,
+          bytesTotal: 50 * 1024 ** 2,
+        }, 202);
+      }
+      if (path === '/v1/engines/operations/op-upd-1' && method === 'DELETE') {
+        return json({
+          operationId: 'op-upd-1',
+          nodeId: 'node-a',
+          engineId: ENGINE,
+          lane: 'rocm',
+          kind: 'update',
+          targetBuild: FOURTH,
+          phase: 'cancelled',
+        });
+      }
+      if (path.startsWith(`/v1/engines/${ENGINE}/pin`) && method === 'DELETE') {
+        return json({ nodeId: 'node-a', engineId: ENGINE, lane: 'rocm', revision: 3, pinnedBuild: null });
+      }
+      if (path === `/v1/engines/${ENGINE}/pin` && method === 'PUT') {
+        return json({ nodeId: 'node-a', engineId: ENGINE, lane: 'rocm', revision: 4, pinnedBuild: String(body.build) });
+      }
+      return json({ error: { message: 'unexpected' } }, 500);
+    };
+
+    await render();
+    await shows('Update 1.4.0');
+    expect(host.textContent).toContain('Pinned bbbbbbbbbbbb · rev 2');
+
+    // Check for updates
+    await click(button('Check for updates'));
+    await act(async () => { await vi.waitFor(() => expect(changes.some(c => c.path === '/v1/engines/refresh')).toBe(true)); });
+
+    // Unpin active build
+    await click(control('Unpin build bbbbbbbbbbbb on Workshop PC'));
+    await act(async () => { await vi.waitFor(() => expect(control('Pin build bbbbbbbbbbbb on Workshop PC')).not.toBeNull()); });
+    expect(changes.some(c => c.method === 'DELETE' && c.path === `/v1/engines/${ENGINE}/pin?nodeId=node-a&lane=rocm&expectedRevision=2`)).toBe(true);
+
+    // Pin build again with advanced revision 3
+    await click(control('Pin build bbbbbbbbbbbb on Workshop PC'));
+    await act(async () => { await vi.waitFor(() => expect(host.textContent).toContain('Pinned bbbbbbbbbbbb · rev 4')); });
+    expect(changes.some(c => c.method === 'PUT' && c.path === `/v1/engines/${ENGINE}/pin` && c.body?.expectedRevision === 3)).toBe(true);
+
+    // Trigger guarded update with pin_target and verify live progress bar + cancel button
+    await click(control('Update and pin dddddddddddd on Workshop PC'));
+    await shows('Downloading');
+    expect(host.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('50');
+    const updateCall = changes.find(c => c.path === `/v1/engines/${ENGINE}/update`);
+    expect(updateCall?.body).toEqual({
+      nodeId: 'node-a',
+      lane: 'rocm',
+      build: FOURTH,
+      expectedActiveBuild: SECOND,
+      pinAction: 'pin_target',
+      expectedPinRevision: 4,
+    });
+
+    // Cancel in-flight operation
+    await click(control('Cancel operation on Workshop PC'));
+    await act(async () => { await vi.waitFor(() => expect(changes.some(c => c.method === 'DELETE' && c.path === '/v1/engines/operations/op-upd-1')).toBe(true)); });
   });
 
   it('explains an engine a machine cannot use and still lets it be switched or removed', async () => {

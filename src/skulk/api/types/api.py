@@ -2618,6 +2618,7 @@ class PlacementPreview(BaseModel):
             "placement_info_pending",
             "model_code_approval_required",
             "model_card_identity_mismatch",
+            "settings_invalid",
         ]
         | None
     ) = Field(

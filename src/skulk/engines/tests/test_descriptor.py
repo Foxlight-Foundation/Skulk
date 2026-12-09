@@ -87,9 +87,8 @@ def test_descriptor_bounds_are_enforced() -> None:
 
 
 def test_unknown_optional_features_and_namespaced_extensions_are_ignored() -> None:
-    """VE4: unknown/unimplemented optional features and namespaced extensions do not break hosts."""
-    assert set(IMPLEMENTED_CHAT_OPERATION_FEATURES) == {"text", "usage", "reasoning"}
-    assert IMPLEMENTED_CHAT_OPERATION_FEATURES < CHAT_OPERATION_FEATURES
+    """VE4: unknown optional features and namespaced extensions do not break hosts."""
+    assert IMPLEMENTED_CHAT_OPERATION_FEATURES == CHAT_OPERATION_FEATURES
     doc = engine_descriptor_v2()
     chat = doc["operations"]
     assert isinstance(chat, dict)
@@ -100,6 +99,9 @@ def test_unknown_optional_features_and_namespaced_extensions_are_ignored() -> No
             "usage",
             "reasoning",
             "tools",
+            "images",
+            "logprobs",
+            "multi_stream",
             "foxlight.speculative_tree",
             "future_optional_feature",
         ],
@@ -113,40 +115,74 @@ def test_unknown_optional_features_and_namespaced_extensions_are_ignored() -> No
     negotiated = negotiate_operation(descriptor, "chat")
     assert negotiated.supported is True
     assert negotiated.refusal_code is None
-    assert negotiated.negotiated_features == frozenset({"text", "usage", "reasoning"})
+    assert negotiated.negotiated_features == CHAT_OPERATION_FEATURES
     assert negotiated.ignored_features == frozenset(
-        {"tools", "foxlight.speculative_tree", "future_optional_feature"}
+        {"foxlight.speculative_tree", "future_optional_feature"}
     )
-    assert negotiated.max_parallel_streams == 1
+    assert negotiated.max_parallel_streams == 8
 
-    future_host = {
+    capped_host = {
         "chat": HostOperationSpec(
             interface_versions=frozenset({1, 2}),
             supported_features=CHAT_OPERATION_FEATURES,
-            max_parallel_streams=16,
+            max_parallel_streams=4,
         )
     }
-    expanded = negotiate_operation(descriptor, "chat", host_operations=future_host)
-    assert expanded.supported is True
-    assert expanded.negotiated_features == frozenset(
-        {"text", "usage", "reasoning", "tools"}
-    )
-    assert expanded.max_parallel_streams == 8
+    capped = negotiate_operation(descriptor, "chat", host_operations=capped_host)
+    assert capped.supported is True
+    assert capped.negotiated_features == CHAT_OPERATION_FEATURES
+    assert capped.max_parallel_streams == 4
 
 
 @pytest.mark.parametrize(
-    "required_feature",
-    ["tools", "images", "logprobs", "multi_stream"],
+    "chat_feature",
+    sorted(CHAT_OPERATION_FEATURES),
 )
-def test_unimplemented_chat_features_succeed_when_optional_and_refuse_when_required(
-    required_feature: str,
+def test_all_standard_chat_features_succeed_when_optional_or_required(
+    chat_feature: str,
 ) -> None:
-    """Optional unimplemented Schema 2 chat features stay usable; requiring them refuses."""
+    """All seven standard Protocol 2 chat features negotiate cleanly."""
+    features_list: list[JsonValue] = list(sorted({"text", chat_feature}))
     optional_doc = engine_descriptor_v2()
     optional_doc["operations"] = {
         "chat": {
             "interface_version": 2,
-            "features": ["text", required_feature],
+            "features": features_list,
+            "required_features": [],
+        }
+    }
+    optional_neg = negotiate_operation(_parse(optional_doc), "chat")
+    assert optional_neg.supported is True
+    assert chat_feature in optional_neg.negotiated_features
+    assert optional_neg.ignored_features == frozenset()
+
+    required_doc = engine_descriptor_v2()
+    required_doc["operations"] = {
+        "chat": {
+            "interface_version": 2,
+            "features": features_list,
+            "required_features": [chat_feature],
+        }
+    }
+    required_neg = negotiate_operation(_parse(required_doc), "chat")
+    assert required_neg.supported is True
+    assert chat_feature in required_neg.negotiated_features
+    assert required_neg.missing_required_features == frozenset()
+
+
+@pytest.mark.parametrize(
+    "unknown_feature",
+    ["audio_in", "foxlight.future_feature", "future_required_feature"],
+)
+def test_unimplemented_chat_features_succeed_when_optional_and_refuse_when_required(
+    unknown_feature: str,
+) -> None:
+    """Optional unknown Schema 2 chat features stay usable; requiring them refuses."""
+    optional_doc = engine_descriptor_v2()
+    optional_doc["operations"] = {
+        "chat": {
+            "interface_version": 2,
+            "features": ["text", unknown_feature],
             "required_features": [],
         }
     }
@@ -154,21 +190,21 @@ def test_unimplemented_chat_features_succeed_when_optional_and_refuse_when_requi
     optional_neg = negotiate_operation(optional_desc, "chat")
     assert optional_neg.supported is True
     assert optional_neg.negotiated_features == frozenset({"text"})
-    assert optional_neg.ignored_features == frozenset({required_feature})
+    assert optional_neg.ignored_features == frozenset({unknown_feature})
 
     required_doc = engine_descriptor_v2()
     required_doc["operations"] = {
         "chat": {
             "interface_version": 2,
-            "features": ["text", required_feature],
-            "required_features": [required_feature],
+            "features": ["text", unknown_feature],
+            "required_features": [unknown_feature],
         }
     }
     required_desc = _parse(required_doc)
     required_neg = negotiate_operation(required_desc, "chat")
     assert required_neg.supported is False
     assert required_neg.refusal_code == "feature_unsupported"
-    assert required_neg.missing_required_features == frozenset({required_feature})
+    assert required_neg.missing_required_features == frozenset({unknown_feature})
 
 
 def test_non_namespaced_extension_keys_are_refused() -> None:

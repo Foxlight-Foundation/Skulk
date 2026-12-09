@@ -40,6 +40,27 @@ bindings while `versionStatus` reported "consistent".
 
 ## Entries (newest first)
 
+- **wire-neutral** (2026-12-09): security patch releases plus one vendored
+  backport. The pinned `libp2p-gossipsub` 0.49.5 copy now ignores a PRUNE
+  entry for a topic the node has no mesh for (upstream 0.50.1,
+  RUSTSEC-2026-0534); before, such an entry still recorded backoff state, so
+  any connected peer could grow it without bound. PRUNE for subscribed
+  topics, backoff durations, PX handling and framing are unchanged. The
+  lockfile moves `tokio` 1.48.0 to 1.54.1, `h2` 0.4.12 to 0.4.21,
+  `quinn-proto` 0.11.15 to 0.11.19, `quinn-udp` 0.5.14 to 0.5.16, `rustls`
+  0.23.45 to 0.23.48, `rustls-webpki` 0.103.15 to 0.103.17, `webpki-roots`
+  and `webpki-root-certs` to 1.0.12, `snow` 0.9.6 to 0.9.7, `serde_json`,
+  `url`, `rustix`, `anyhow`, `crossbeam-epoch` and `event-listener` to
+  patched releases, with `mio`, `socket2`, `libc` and a few support crates
+  moving alongside. These fix panics, unbounded memory and validation bugs
+  on malformed input only. Protocol ids, topics, framing, behaviour
+  composition, key derivation and session configuration are unchanged, so
+  `NETWORK_VERSION` remains v0.0.3. A bindings release (version bump plus the
+  Windows wheel) is still needed for auto-updating nodes to rebuild with
+  these fixes. Not covered: `hickory` 0.25 (via `libp2p-dns` and
+  `libp2p-mdns`) and `lz4_flex` 0.10 (via `zenoh-transport`) still need
+  their parents upgraded; `yamux` 0.12.1 remains compiled only for the
+  unused legacy mode.
 - **wire-neutral** (2026-12-09): Zenoh's TLS link is now the pinned copy in
   `rust/vendor/zenoh-link-tls/`: the 1.9.0 source with upstream commit
   `169d9182` (eclipse-zenoh/zenoh pull request 2910), which no release through
