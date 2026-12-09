@@ -651,6 +651,7 @@ before resuming workloads.
 - **Topics:** see "Pubsub topics" below
 - **Discovery:** mDNS by default; `--bootstrap-peers` multiaddrs for explicit static peers
 - **Subscription repair:** the pinned `rust/vendor/libp2p-gossipsub/` backport reannounces existing local subscriptions on each additional connection and on close-with-remaining. This repairs a `Subscribe` prefetched by the dying handler. First-connection peer scoring, blacklisting, final-disconnect cleanup and local subscriptions remain authoritative; protocol ids, authentication, framing and namespace/key derivation are unchanged.
+- **Data-plane TLS link:** the pinned `rust/vendor/zenoh-link-tls/` copy (1.9.0 plus upstream commit `169d9182`, in no release through 1.10.2) flushes before a write returns and keeps the receive and transmit tasks out of one rustls connection at the same time. The released link leaves the end of a large message in the TLS buffer when the socket is full, until the next write on the link (the keep-alive, 2.5 s later on an idle link). Zenoh messages, keys, QoS and framing are unchanged; a closing link additionally sends TLS `close_notify`.
 
 ### Election
 

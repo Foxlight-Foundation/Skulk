@@ -1,0 +1,41 @@
+{
+  "upstream_crate": "zenoh-link-tls",
+  "version": "1.9.0",
+  "archive_sha256": "e6f6b308ae2599f9c1344fbcd3418b2c3a3a9fe287ec39501ba834168493ba37",
+  "original_vcs": {
+    "git": {
+      "sha1": "81c6c933b6e41d72a05f04c4442ef57717ddc72b"
+    },
+    "path_in_vcs": "io/zenoh-links/zenoh-link-tls"
+  },
+  "backported_commit": {
+    "repository": "https://github.com/eclipse-zenoh/zenoh",
+    "sha1": "169d9182cb4d2b947741226370ab9b9ac5cc60d9",
+    "pull_request": 2910,
+    "subject": "fix(tls): stop a read and a write from entering the same rustls connection",
+    "absent_from_releases": [
+      "1.9.0",
+      "1.10.0",
+      "1.10.1",
+      "1.10.2"
+    ]
+  },
+  "original_files": {
+    ".cargo_vcs_info.json": "60fda1cdcd05a76ba4abbea7f8e0b94c3d54f205f85d3671dad26642ba4b2219",
+    "Cargo.lock": "569337caef75086e7f23e66b499cb3bbce4a626e85550e1c44cdaa018faee41b",
+    "Cargo.toml": "593ae7ab82188f8dc21a64ce256329e9b47f0d356534b72bc30e610a9b89b295",
+    "Cargo.toml.orig": "43d540e7aa20e538eedd4a8e8fcaa5f9a4fdf6f5cd7219285d9373e6d3890dfe",
+    "README.md": "d41a9abcd7c2e09b0d224d658b02d80672b156867c7432c02345309e776c150b",
+    "src/lib.rs": "91b67551028fa77dcf2293dd046c4b474fa569bed58d63aa6497243c418f5227",
+    "src/unicast.rs": "e70a39cfd12e1492fe5ee51e214b08902a56f86719e25a9ecf31e94145d13b29",
+    "src/utils.rs": "c316da4c339d0609c1b1d2dcbec5d24dc0d60fd211abf4848ea3e448794d5b1b"
+  },
+  "local_changes": [
+    "src/unicast.rs: the backported commit's change to this file, applied to the 1.9.0 source (split read and write halves, flush before write_all returns, close_notify on close, no destructor)",
+    "src/concurrent_io_tests.rs: the backported commit's test, plus three final lines that register the flush regression as a child module",
+    "src/flush_tests.rs: regression test for the missing flush",
+    "Cargo.toml: exclusion of Cargo-regenerated reserved provenance files from repackaging, and test-only tokio features that upstream takes from its workspace; the zenoh-runtime dependency the backported commit removes is kept, unused, so the production lock changes only by this package's source",
+    "FOXLight-PATCH.md: maintenance notes",
+    "upstream-provenance.json: original archive and member hashes"
+  ]
+}

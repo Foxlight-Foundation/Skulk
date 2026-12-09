@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["rust/networking", "rust/skulk_pyo3_bindings", "rust/util"]
-exclude = ["rust/vendor/libp2p-gossipsub"]
+exclude = ["rust/vendor/libp2p-gossipsub", "rust/vendor/zenoh-link-tls"]
 
 [workspace.package]
 version = "0.0.1"
@@ -139,3 +139,7 @@ verbose_file_reads = "warn"
 # one of a peer's overlapping connections closes. See the vendor provenance.
 [patch.crates-io]
 libp2p-gossipsub = { path = "rust/vendor/libp2p-gossipsub" }
+# Zenoh's TLS link as released (through 1.10.2) returns from a write without
+# flushing, so the end of a large message can wait for the next keep-alive
+# (2.5 s). This is the 1.9.0 source with upstream's fix; see its provenance.
+zenoh-link-tls = { path = "rust/vendor/zenoh-link-tls" }

@@ -7,6 +7,15 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- Large transfers between nodes no longer arrive up to 2.5 seconds late. The
+  end of a large message on the data plane (a speech or image upload, a
+  generated image, a finished video or music file) could stay in the sending
+  node's TLS buffer until that connection's next keep-alive. It showed on the
+  first large transfers over a new connection. Nothing was lost. The cause is in Zenoh's TLS link, which
+  returned from a write without flushing; Skulk now carries Zenoh's own fix
+  for it, which no Zenoh release contains yet. Every node rebuilds its
+  networking library on update, and Windows nodes get a new signed wheel
+  (bindings 0.2.14).
 - Launching a model again after its download failed now tries the download
   again. Before, a node kept the failure in memory and replayed it at once on
   every later launch of that model, so the launch kept failing with "A node

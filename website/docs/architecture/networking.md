@@ -125,6 +125,16 @@ connected peer with no known subscriptions. The patch repeats the local
 subscriptions on every additional connection and when a connection closes
 while another remains. It changes no protocol, topic or message format.
 
+Skulk also carries a patched copy of Zenoh's TLS link, `zenoh-link-tls` 1.9.0,
+in `rust/vendor/zenoh-link-tls/` (provenance and tests in its
+`FOXLight-PATCH.md`). Every data-plane link is TLS, and the released link
+returns from a write without flushing: when the socket is full, the end of a
+large message waits in the TLS buffer for the next write on that link, which
+on an idle link is the keep-alive 2.5 s later. The patch is upstream's own
+fix, which no Zenoh release contains yet: it flushes before a write returns
+and keeps the receive and transmit tasks from entering one TLS connection at
+the same time. It changes no Zenoh message, key or framing.
+
 **Publishing outcomes** are handled per kind (`_publish_gossipsub_packet` in
 `routing/router.py`). "No peers subscribed" is normal for a lone node and is
 ignored, except on telemetry (below). "All peer queues full" drops the message
@@ -463,6 +473,7 @@ commit touching the Rust tree moves.
 | `rust/networking/src/data_plane_trust.rs` | Scouting port, certificate authority, member certificates and name. |
 | `rust/networking/WIRE_COMPAT.md` | The log of every wire change and wire-neutral judgment. |
 | `rust/vendor/libp2p-gossipsub/` | Patched gossipsub with subscription reannouncement. |
+| `rust/vendor/zenoh-link-tls/` | Patched Zenoh TLS link that flushes each write. |
 | `rust/skulk_pyo3_bindings/src/` | Python bindings, exit safety, logging bridge. |
 
 ## What it stores

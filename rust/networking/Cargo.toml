@@ -42,6 +42,10 @@ log = { workspace = true }
 libp2p = { workspace = true, features = ["full"] }
 # Declare the backport directly so source distributions carry its path dependency.
 libp2p-gossipsub = { path = "../vendor/libp2p-gossipsub" }
+# The data plane's TLS link with upstream's flush fix. Nothing here names the
+# crate: zenoh uses it. It is declared so source distributions carry the path
+# dependency, as above.
+zenoh-link-tls = { path = "../vendor/zenoh-link-tls" }
 pin-project = "1.1.10"
 
 # data-plane trust: the Zenoh mutual-TLS authority is derived from the libp2p
