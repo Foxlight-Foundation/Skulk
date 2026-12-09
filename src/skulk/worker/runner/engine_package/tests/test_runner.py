@@ -32,7 +32,7 @@ from skulk.shared.backends import (
 )
 from skulk.shared.constants import CONTEXT_LENGTH_EXCEEDED_PREFIX
 from skulk.shared.models.model_cards import ModelCard, ModelId, ModelTask
-from skulk.shared.types.chunks import ErrorChunk, TokenChunk
+from skulk.shared.types.chunks import ErrorChunk, TokenChunk, ToolCallChunk
 from skulk.shared.types.common import CommandId, NodeId
 from skulk.shared.types.events import (
     ChunkGenerated,
@@ -1415,11 +1415,53 @@ def test_schema_2_runner_sends_stamped_options_and_rejects_drift_or_bad_features
         ):
             ch.close()
 
+    for required_supported in ("tools", "images", "logprobs", "multi_stream"):
+        ok_feat_doc = engine_descriptor_v2()
+        ok_feat_doc["operations"] = {
+            "chat": {
+                "interface_version": 2,
+                "features": ["text", required_supported],
+                "required_features": [required_supported],
+            }
+        }
+        ok_installed = install_test_package(
+            tmp_path,
+            tmp_path / f"packages-v2-ok-{required_supported}",
+            adapter=ENGINE_ADAPTER,
+            protocol=(2, 2),
+            descriptor=ok_feat_doc,
+        )
+        ok_sender, ok_receiver = mp_channel[Event]()
+        ok_task_sender, ok_task_receiver = mp_channel[Task]()
+        ok_cancel_sender, ok_cancel_receiver = mp_channel[TaskId]()
+        monkeypatch.setattr(ok_sender, "send", ignore_event)
+        ok_runner = Runner(
+            _bound(),
+            ok_sender,
+            ok_task_receiver,
+            ok_cancel_receiver,
+            ok_installed,
+            context_token_limit=8192,
+            state_root=tmp_path / f"state-v2-ok-{required_supported}",
+        )
+        try:
+            ok_runner.handle_task(LoadModel(instance_id=INSTANCE))
+            assert ok_runner.base_url is not None
+        finally:
+            ok_runner._teardown_server()
+            for ch in (
+                ok_sender,
+                ok_receiver,
+                ok_task_sender,
+                ok_task_receiver,
+                ok_cancel_sender,
+                ok_cancel_receiver,
+            ):
+                ch.close()
+
     for unimplemented_required in (
-        "tools",
-        "images",
-        "logprobs",
         "unknown_mandatory_feature",
+        "foxlight.future_required",
     ):
         bad_feat_doc = engine_descriptor_v2()
         bad_feat_doc["operations"] = {
@@ -1466,3 +1508,788 @@ def test_schema_2_runner_sends_stamped_options_and_rejects_drift_or_bad_features
                 cancel_receiver3,
             ):
                 ch.close()
+
+
+PROTOCOL_2_ADAPTER = rb"""
+import json, os, struct, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+digest = os.environ["SKULK_ENGINE_BUILD_DIGEST"]
+config = {"record": None, "barrier_count": 0}
+record_lock = threading.Lock()
+cancel_lock = threading.Lock()
+cancelled_ids = set()
+barrier_lock = threading.Lock()
+active_prompts = []
+barrier_ready = threading.Event()
+release_held = threading.Event()
+
+
+def record(entry):
+    if config["record"] is None:
+        return
+    with record_lock, open(config["record"], "a") as handle:
+        handle.write(json.dumps(entry) + "\n")
+
+
+def event(payload):
+    return ("data: " + json.dumps(payload) + "\n\n").encode()
+
+
+def is_cancelled(req_id):
+    with cancel_lock:
+        return req_id in cancelled_ids
+
+
+class Engine(BaseHTTPRequestHandler):
+    def log_message(self, *_arguments):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        last_content = body["messages"][-1]["content"]
+        tag = last_content if isinstance(last_content, str) else "multimodal"
+        req_id = f"req-{tag}"
+        record({"request": body, "req_id": req_id})
+
+        if tag == "fail-400":
+            payload = json.dumps(
+                {"error": {"message": "bad prompt", "type": "invalid_request_error"}}
+            ).encode()
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        if tag == "tools-json":
+            payload = json.dumps(
+                {
+                    "id": req_id,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "reasoning_content": "checking clock",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call_json_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "get_time",
+                                            "arguments": '{"tz":"UTC"}',
+                                        },
+                                    }
+                                ],
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 14,
+                        "completion_tokens": 7,
+                        "completion_tokens_details": {"reasoning_tokens": 2},
+                    },
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+
+        def piece(delta, finish=None, logprobs=None):
+            choice = {"index": 0, "delta": delta, "finish_reason": finish}
+            if logprobs is not None:
+                choice["logprobs"] = logprobs
+            return event({"id": req_id, "choices": [choice]})
+
+        try:
+            if tag == "tools-stream":
+                self.wfile.write(piece({"reasoning": "planning call"}))
+                self.wfile.write(
+                    piece(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_s1",
+                                    "type": "function",
+                                    "function": {"name": "get_time", "arguments": '{"tz":'},
+                                }
+                            ]
+                        }
+                    )
+                )
+                self.wfile.write(
+                    piece(
+                        {
+                            "tool_calls": [
+                                {"index": 0, "function": {"arguments": '"UTC"}'}},
+                                {
+                                    "index": 1,
+                                    "id": "call_s2",
+                                    "type": "function",
+                                    "function": {"name": "get_weather", "arguments": "{}"},
+                                },
+                            ]
+                        }
+                    )
+                )
+                self.wfile.write(piece({}, "tool_calls"))
+                self.wfile.write(
+                    event(
+                        {
+                            "id": req_id,
+                            "choices": [],
+                            "usage": {
+                                "prompt_tokens": 20,
+                                "completion_tokens": 10,
+                                "completion_tokens_details": {"reasoning_tokens": 3},
+                            },
+                        }
+                    )
+                )
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+
+            if tag == "logprobs-stream":
+                self.wfile.write(
+                    piece(
+                        {"content": "Hi"},
+                        logprobs={
+                            "content": [
+                                {
+                                    "token": "Hi",
+                                    "logprob": -0.12,
+                                    "bytes": [72, 105],
+                                    "top_logprobs": [
+                                        {"token": "Hi", "logprob": -0.12, "bytes": [72, 105]},
+                                        {"token": "Hello", "logprob": -1.5, "bytes": [72, 101, 108, 108, 111]},
+                                    ],
+                                }
+                            ]
+                        },
+                    )
+                )
+                self.wfile.write(piece({}, "stop"))
+                self.wfile.write(
+                    event(
+                        {
+                            "id": req_id,
+                            "choices": [],
+                            "usage": {"prompt_tokens": 8, "completion_tokens": 1},
+                        }
+                    )
+                )
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+
+            if tag.startswith("barrier-"):
+                self.wfile.write(piece({"content": f"start:{tag}"}))
+                self.wfile.flush()
+                with barrier_lock:
+                    active_prompts.append(tag)
+                    if len(active_prompts) >= config["barrier_count"]:
+                        barrier_ready.set()
+                if not barrier_ready.wait(timeout=10.0):
+                    self.wfile.write(
+                        event({"id": req_id, "error": {"message": "barrier timed out"}})
+                    )
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+                self.wfile.write(piece({"content": f":done:{tag}"}))
+                self.wfile.write(piece({}, "stop"))
+                self.wfile.write(
+                    event(
+                        {
+                            "id": req_id,
+                            "choices": [],
+                            "usage": {"prompt_tokens": 6, "completion_tokens": 2},
+                        }
+                    )
+                )
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+
+            if tag.startswith("silent-"):
+                self.wfile.write(piece({"content": f"started:{tag}"}))
+                self.wfile.flush()
+                record({"silent": req_id})
+                deadline = time.monotonic() + 15.0
+                while not is_cancelled(req_id) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                return
+
+            if tag.startswith("hold-"):
+                self.wfile.write(piece({"content": f"holding:{tag}"}))
+                self.wfile.flush()
+                record({"holding": req_id})
+                deadline = time.monotonic() + 15.0
+                while (
+                    not release_held.is_set()
+                    and not is_cancelled(req_id)
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.02)
+                if is_cancelled(req_id):
+                    return
+                self.wfile.write(piece({"content": f":released:{tag}"}))
+                self.wfile.write(piece({}, "stop"))
+                self.wfile.write(
+                    event(
+                        {
+                            "id": req_id,
+                            "choices": [],
+                            "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+                        }
+                    )
+                )
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+
+            if tag == "multimodal":
+                image_urls = [
+                    part["image_url"]["url"]
+                    for part in last_content
+                    if isinstance(part, dict) and part.get("type") == "image_url"
+                ]
+                self.wfile.write(piece({"content": f"saw {len(image_urls)} image(s)"}))
+                self.wfile.write(piece({}, "stop"))
+                self.wfile.write(
+                    event(
+                        {
+                            "id": req_id,
+                            "choices": [],
+                            "usage": {"prompt_tokens": 15, "completion_tokens": 4},
+                        }
+                    )
+                )
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
+
+            self.wfile.write(piece({"content": f"reply:{tag}"}))
+            self.wfile.write(piece({}, "stop"))
+            self.wfile.write(
+                event(
+                    {
+                        "id": req_id,
+                        "choices": [],
+                        "usage": {"prompt_tokens": 4, "completion_tokens": 1},
+                    }
+                )
+            )
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+def read_frame():
+    head = sys.stdin.buffer.read(4)
+    if not head:
+        return None
+    (length,) = struct.unpack(">I", head)
+    return json.loads(sys.stdin.buffer.read(length))
+
+
+def send(message):
+    body = json.dumps(message, separators=(",", ":")).encode()
+    sys.stdout.buffer.write(struct.pack(">I", len(body)) + body)
+    sys.stdout.buffer.flush()
+
+
+server = None
+while True:
+    request = read_frame()
+    if request is None:
+        break
+    kind = request["type"]
+    base = {"type": kind, "sequence": request["sequence"], "build_digest": digest}
+    if kind == "hello":
+        send({**base, "version": max(request["versions"])})
+    elif kind == "load":
+        with open(os.path.join(request["model"]["directory"], "mode.json")) as handle:
+            config.update(json.load(handle))
+        record({"load": request})
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Engine)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        send(
+            {
+                **base,
+                "endpoint_port": server.server_address[1],
+                "applied": dict(request["settings"]),
+            }
+        )
+    elif kind == "health":
+        send({**base, "ready": True})
+    elif kind == "cancel":
+        req_id = request["request_id"]
+        record({"cancel": req_id})
+        with cancel_lock:
+            cancelled_ids.add(req_id)
+        if req_id.startswith("req-silent-"):
+            release_held.set()
+        send({**base, "request_id": req_id, "acknowledged": True})
+    elif kind == "unload":
+        release_held.set()
+        record({"unload": request["instance_id"]})
+        send({**base, "released": True})
+    elif kind == "stop":
+        release_held.set()
+        record({"stop": True})
+        send(base)
+        break
+"""
+
+
+def _p2_harness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    features: list[str],
+    max_parallel_streams: int | None = 2,
+    barrier_count: int = 0,
+    installing: bool = False,
+) -> tuple[
+    Runner,
+    list[Event],
+    MpSender[Task],
+    MpSender[TaskId],
+    Path,
+    InstalledEngine,
+    Callable[[], None],
+]:
+    from pydantic import JsonValue
+
+    from skulk.provisioning.tests.engine_package_fixtures import engine_descriptor_v2
+
+    descriptor = engine_descriptor_v2()
+    chat_op: dict[str, JsonValue] = {
+        "interface_version": 2,
+        "features": list(features),
+        "required_features": ["text"],
+    }
+    if max_parallel_streams is not None:
+        chat_op["max_parallel_streams"] = max_parallel_streams
+    descriptor["operations"] = {"chat": chat_op}
+    descriptor["inspect"] = {"supported": False, "timeout_seconds": 10}
+    descriptor["options_schema"] = None
+    descriptor["option_defaults"] = {}
+
+    model_dir = tmp_path / "model-p2"
+    model_dir.mkdir(exist_ok=True)
+    record_path = tmp_path / "record-p2.jsonl"
+    (model_dir / "mode.json").write_text(
+        json.dumps({"record": str(record_path), "barrier_count": barrier_count})
+    )
+    installed = install_test_package(
+        tmp_path,
+        tmp_path / "packages-p2",
+        adapter=PROTOCOL_2_ADAPTER,
+        protocol=(2, 2),
+        descriptor=descriptor,
+    )
+
+    def model_path(*_arguments: object, **_keywords: object) -> Path:
+        return model_dir
+
+    monkeypatch.setattr(request_module, "build_model_path", model_path)
+    events: list[Event] = []
+    events_lock = threading.Lock()
+
+    def capture(event: Event) -> None:
+        with events_lock:
+            events.append(event)
+
+    event_sender, event_receiver = mp_channel[Event]()
+    task_sender, task_receiver = mp_channel[Task]()
+    cancel_sender, cancel_receiver = mp_channel[TaskId]()
+    monkeypatch.setattr(event_sender, "send", capture)
+
+    runner = Runner(
+        _bound(),
+        event_sender,
+        task_receiver,
+        cancel_receiver,
+        None if installing else installed,
+        context_token_limit=8192,
+        find_installed=lambda: installed,
+        state_root=tmp_path / "state-p2",
+    )
+
+    def close() -> None:
+        runner._teardown_server()
+        for ch in (
+            event_sender,
+            event_receiver,
+            task_sender,
+            task_receiver,
+            cancel_sender,
+            cancel_receiver,
+        ):
+            ch.close()
+
+    return runner, events, task_sender, cancel_sender, record_path, installed, close
+
+
+def _read_records(record_path: Path) -> list[dict[str, object]]:
+    if not record_path.exists():
+        return []
+    return [
+        cast("dict[str, object]", json.loads(line))
+        for line in record_path.read_text().splitlines()
+    ]
+
+
+def _task_has_status(events: list[Event], task: Task, status: TaskStatus) -> bool:
+    return any(
+        isinstance(e, TaskStatusUpdated)
+        and e.task_id == task.task_id
+        and e.task_status == status
+        for e in list(events)
+    )
+
+
+def _task_acknowledged(events: list[Event], task: Task) -> bool:
+    return any(
+        isinstance(e, TaskAcknowledged) and e.task_id == task.task_id
+        for e in list(events)
+    )
+
+
+def _task_chunks(events: list[Event], task: TextGeneration) -> list[object]:
+    return [
+        e.chunk
+        for e in list(events)
+        if isinstance(e, ChunkGenerated) and e.command_id == task.command_id
+    ]
+
+
+def test_package_load_request_respects_descriptor_multi_stream_and_host_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OP1: Multi-stream Protocol 2 requests parallel_streams > 1 bounded by descriptor and host cap."""
+    from skulk.engines.descriptor import parse_engine_descriptor
+    from skulk.extensions.runtime_artifacts import canonical_json
+    from skulk.provisioning.tests.engine_package_fixtures import engine_descriptor_v2
+
+    def _model_path(*_arguments: object, **_keywords: object) -> Path:
+        return tmp_path
+
+    monkeypatch.setattr(request_module, "build_model_path", _model_path)
+    shard = _bound().bound_shard
+
+    # Schema 1 (no descriptor) stays strictly single-stream.
+    _, v1_settings = request_module.package_load_request(shard, 8192, False)
+    assert v1_settings.parallel_streams == 1
+
+    # Schema 2 without multi_stream stays single-stream even with max_parallel_streams=4.
+    single_desc = parse_engine_descriptor(canonical_json(engine_descriptor_v2()))
+    _, single_settings = request_module.package_load_request(
+        shard, 8192, False, descriptor=single_desc
+    )
+    assert single_settings.parallel_streams == 1
+
+    # Schema 2 with multi_stream and max_parallel_streams=6 requests 6.
+    multi_doc = engine_descriptor_v2()
+    multi_doc["operations"] = {
+        "chat": {
+            "interface_version": 2,
+            "features": ["text", "usage", "multi_stream"],
+            "required_features": ["text"],
+            "max_parallel_streams": 6,
+        }
+    }
+    multi_desc = parse_engine_descriptor(canonical_json(multi_doc))
+    _, multi_settings = request_module.package_load_request(
+        shard, 8192, False, descriptor=multi_desc
+    )
+    assert multi_settings.parallel_streams == 6
+
+    # Explicit cap and env cap both bound parallel_streams cleanly.
+    _, capped_settings = request_module.package_load_request(
+        shard, 8192, False, descriptor=multi_desc, max_parallel_streams=3
+    )
+    assert capped_settings.parallel_streams == 3
+    monkeypatch.setenv(request_module.MAX_PARALLEL_STREAMS_ENV, "2")
+    _, env_capped = request_module.package_load_request(
+        shard, 8192, False, descriptor=multi_desc
+    )
+    assert env_capped.parallel_streams == 2
+
+
+def test_protocol_2_chat_parity_tools_images_logprobs_reasoning_and_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EP07: Protocol 2 package serves streamed/JSON tools, vision images, logprobs, reasoning, and usage."""
+    import base64
+
+    tool_def = {
+        "type": "function",
+        "function": {"name": "get_time", "parameters": {"type": "object"}},
+    }
+    png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16).decode("ascii")
+    runner, events, _, _, record_path, _, close = _p2_harness(
+        tmp_path,
+        monkeypatch,
+        features=[
+            "text",
+            "usage",
+            "reasoning",
+            "tools",
+            "images",
+            "logprobs",
+            "multi_stream",
+        ],
+        max_parallel_streams=2,
+    )
+    try:
+        runner.handle_task(LoadModel(instance_id=INSTANCE))
+
+        # 1. Streamed tools + reasoning + parallel tool calls + usage.
+        t_tools = _generation(
+            input=[InputMessage(role="user", content="tools-stream")],
+            tools=[tool_def],
+            tool_choice="auto",
+            parallel_tool_calls=True,
+        )
+        runner._generate(t_tools)
+        tool_chunks = _task_chunks(events, t_tools)
+        thinking = [
+            c for c in tool_chunks if isinstance(c, TokenChunk) and c.is_thinking
+        ]
+        assert "".join(c.text for c in thinking) == "planning call"
+        tc_chunk = next(c for c in tool_chunks if isinstance(c, ToolCallChunk))
+        assert tc_chunk.finish_reason == "tool_calls"
+        assert [(tc.id, tc.name, tc.arguments) for tc in tc_chunk.tool_calls] == [
+            ("call_s1", "get_time", '{"tz":"UTC"}'),
+            ("call_s2", "get_weather", "{}"),
+        ]
+        assert tc_chunk.usage is not None
+        assert tc_chunk.usage.prompt_tokens == 20
+        assert tc_chunk.usage.completion_tokens == 10
+        assert tc_chunk.usage.completion_tokens_details.reasoning_tokens == 3
+        assert tc_chunk.stats is not None
+
+        # 2. Non-streamed JSON tool response.
+        t_json_tools = _generation(
+            input=[InputMessage(role="user", content="tools-json")],
+            tools=[tool_def],
+        )
+        runner._generate(t_json_tools)
+        json_chunks = _task_chunks(events, t_json_tools)
+        assert any(
+            isinstance(c, TokenChunk) and c.is_thinking and c.text == "checking clock"
+            for c in json_chunks
+        )
+        json_tc = next(c for c in json_chunks if isinstance(c, ToolCallChunk))
+        assert json_tc.tool_calls[0].id == "call_json_1"
+        assert json_tc.tool_calls[0].name == "get_time"
+        assert json_tc.usage is not None
+        assert json_tc.usage.completion_tokens_details.reasoning_tokens == 2
+
+        # 3. Vision images spliced into OpenAI image_url data URIs.
+        t_img = _generation(
+            input=[InputMessage(role="user", content="describe")],
+            images=[png_b64],
+            chat_template_messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "describe"},
+                        {"type": "image"},
+                    ],
+                }
+            ],
+        )
+        runner._generate(t_img)
+        img_chunks = _task_chunks(events, t_img)
+        assert "".join(
+            c.text for c in img_chunks if isinstance(c, TokenChunk)
+        ) == "saw 1 image(s)"
+        sent_img_req = next(
+            cast("dict[str, object]", entry["request"])
+            for entry in _read_records(record_path)
+            if entry.get("req_id") == "req-multimodal"
+        )
+        sent_msgs = cast("list[dict[str, object]]", sent_img_req["messages"])
+        sent_parts = cast("list[dict[str, object]]", sent_msgs[0]["content"])
+        assert sent_parts[1] == {
+            "type": "image_url",
+            "image_url": {"url": f"data:image/png;base64,{png_b64}"},
+        }
+
+        # 4. Logprobs + top_logprobs on TokenChunk.
+        t_lp = _generation(
+            input=[InputMessage(role="user", content="logprobs-stream")],
+            logprobs=True,
+            top_logprobs=2,
+        )
+        runner._generate(t_lp)
+        lp_chunks = [
+            c
+            for c in _task_chunks(events, t_lp)
+            if isinstance(c, TokenChunk) and c.text
+        ]
+        assert len(lp_chunks) == 1
+        assert lp_chunks[0].text == "Hi"
+        assert lp_chunks[0].logprob == pytest.approx(-0.12)
+        assert lp_chunks[0].top_logprobs is not None
+        assert [t.token for t in lp_chunks[0].top_logprobs] == ["Hi", "Hello"]
+    finally:
+        close()
+
+
+def test_protocol_2_multi_slot_concurrent_execution_and_error_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EP07: Two requests execute simultaneously on a parallel_streams=2 build and isolate errors."""
+    runner, events, task_sender, _, record_path, _, close = _p2_harness(
+        tmp_path,
+        monkeypatch,
+        features=["text", "usage", "multi_stream"],
+        max_parallel_streams=2,
+        barrier_count=2,
+        installing=True,
+    )
+    loop = threading.Thread(target=runner.main)
+    try:
+        loop.start()
+        load = LoadModel(instance_id=INSTANCE)
+        task_sender.send(load)
+        assert _until(lambda: _task_has_status(events, load, TaskStatus.Complete))
+        assert runner._max_concurrency == 2
+        load_rec = next(
+            cast("dict[str, dict[str, object]]", e["load"])
+            for e in _read_records(record_path)
+            if "load" in e
+        )
+        assert load_rec["settings"]["parallel_streams"] == 2
+
+        # Both barrier tasks must be simultaneously inside the adapter HTTP handler
+        # to release the barrier (would deadlock under serial execution).
+        t1 = _named("barrier-1")
+        t2 = _named("barrier-2")
+        task_sender.send(t1)
+        task_sender.send(t2)
+        assert _until(lambda: _task_has_status(events, t1, TaskStatus.Complete))
+        assert _until(lambda: _task_has_status(events, t2, TaskStatus.Complete))
+
+        for task, label in ((t1, "barrier-1"), (t2, "barrier-2")):
+            chunks = [
+                c for c in _task_chunks(events, task) if isinstance(c, TokenChunk)
+            ]
+            assert "".join(c.text for c in chunks) == f"start:{label}:done:{label}"
+            terminal = next(c for c in chunks if c.finish_reason is not None)
+            assert terminal.stats is not None and terminal.stats.serving_batches is True
+
+        # Independent error isolation: one failing request does not harm a concurrent sibling.
+        t_fail = _named("fail-400")
+        t_ok = _named("ok-sibling")
+        task_sender.send(t_fail)
+        task_sender.send(t_ok)
+        assert _until(lambda: _task_has_status(events, t_fail, TaskStatus.Failed))
+        assert _until(lambda: _task_has_status(events, t_ok, TaskStatus.Complete))
+        assert any(isinstance(c, ErrorChunk) for c in _task_chunks(events, t_fail))
+        assert (
+            "".join(
+                c.text
+                for c in _task_chunks(events, t_ok)
+                if isinstance(c, TokenChunk)
+            )
+            == "reply:ok-sibling"
+        )
+    finally:
+        task_sender.close()
+        loop.join(timeout=10)
+        close()
+    assert not loop.is_alive()
+
+
+def test_protocol_2_multi_slot_cancels_active_sibling_and_queued_waiter_independently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EP07: Cancelling one active stream preserves its sibling; queued tasks drop promptly."""
+    runner, events, task_sender, cancel_sender, record_path, _, close = _p2_harness(
+        tmp_path,
+        monkeypatch,
+        features=["text", "usage", "multi_stream"],
+        max_parallel_streams=2,
+    )
+    loop = threading.Thread(target=runner.main)
+    try:
+        loop.start()
+        load = LoadModel(instance_id=INSTANCE)
+        task_sender.send(load)
+        assert _until(lambda: _task_has_status(events, load, TaskStatus.Complete))
+
+        # Fill both slots: slot 1 is silent-1 (will be cancelled), slot 2 is hold-1 (must survive).
+        t_silent = _named("silent-1")
+        t_hold = _named("hold-1")
+        task_sender.send(t_silent)
+        task_sender.send(t_hold)
+        assert _until(
+            lambda: {"silent": "req-silent-1"} in _read_records(record_path)
+            and {"holding": "req-hold-1"} in _read_records(record_path)
+        )
+
+        # Queue two additional tasks behind the two active slots.
+        t_q1 = _named("queued-keep")
+        t_q2 = _named("queued-cancel")
+        task_sender.send(t_q1)
+        task_sender.send(t_q2)
+        assert _until(
+            lambda: _task_acknowledged(events, t_q1)
+            and _task_acknowledged(events, t_q2)
+        )
+
+        # Cancel the SECOND queued task while both slots are still occupied!
+        cancel_sender.send(t_q2.task_id)
+        assert _until(lambda: _task_has_status(events, t_q2, TaskStatus.Cancelled))
+        assert not any(
+            e.get("req_id") == "req-queued-cancel" for e in _read_records(record_path)
+        )
+
+        # Cancel the active silent-1 stream; adapter cancels ONLY req-silent-1
+        # and releases hold-1 so hold-1 and queued-keep both complete cleanly.
+        cancel_sender.send(t_silent.task_id)
+        assert _until(lambda: _task_has_status(events, t_silent, TaskStatus.Cancelled))
+        assert _until(lambda: _task_has_status(events, t_hold, TaskStatus.Complete))
+        assert _until(lambda: _task_has_status(events, t_q1, TaskStatus.Complete))
+        assert {"cancel": "req-silent-1"} in _read_records(record_path)
+        assert (
+            "".join(
+                c.text
+                for c in _task_chunks(events, t_hold)
+                if isinstance(c, TokenChunk)
+            )
+            == "holding:hold-1:released:hold-1"
+        )
+        assert (
+            "".join(
+                c.text
+                for c in _task_chunks(events, t_q1)
+                if isinstance(c, TokenChunk)
+            )
+            == "reply:queued-keep"
+        )
+    finally:
+        task_sender.close()
+        loop.join(timeout=10)
+        close()
+    assert not loop.is_alive()

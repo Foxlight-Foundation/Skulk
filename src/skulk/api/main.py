@@ -7550,15 +7550,16 @@ class API:
         # IndexError that crashes the runner (#233; empty messages reached
         # apply_chat_template([]) -> list index out of range).
         validate_renderable_text_generation(task_params)
-        # An engine package's chat dialect carries no tools, images or
-        # logprobs. Refuse here, while a 400 is still possible: the runner's
-        # own refusal arrives after the 200 is committed, and a client that
-        # checks only the status takes it for an answer. Only a model that
-        # nothing but engine packages serve is refused; with a built-in
-        # engine among its instances the request is dispatched as before.
+        # Refuse requests that require chat features (tools, images, logprobs)
+        # not declared by any candidate engine package build while an HTTP 400
+        # is still possible, before committing a streaming 200 status. Only
+        # models where every candidate runs wholly on engine packages lacking a
+        # requested feature are refused; built-in engines or Protocol 2 builds
+        # declaring the feature proceed (including VISION_MEDIA transfer).
         package_refusal = engine_package_refusal(
             self._text_generation_candidates(task_params.model, target_instance_id),
             task_params,
+            node_resources=self._telemetry_view.node_resources,
         )
         if package_refusal is not None:
             raise HTTPException(status_code=400, detail=package_refusal)

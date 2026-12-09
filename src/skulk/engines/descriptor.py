@@ -90,14 +90,8 @@ CHAT_OPERATION_FEATURES: Final[frozenset[str]] = frozenset(
 )
 """Standard feature vocabulary for the ``chat`` operation at interface version 2."""
 
-IMPLEMENTED_CHAT_OPERATION_FEATURES: Final[frozenset[str]] = frozenset(
-    {
-        "text",
-        "usage",
-        "reasoning",
-    }
-)
-"""Chat features implemented by the host runner before tool/multimodal dialect support lands."""
+IMPLEMENTED_CHAT_OPERATION_FEATURES: Final[frozenset[str]] = CHAT_OPERATION_FEATURES
+"""Chat features implemented by the host engine-package runner at interface version 2."""
 
 _OPTION_PROPERTY_NAME: Final = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$")
 _PRIMITIVE_OPTION_TYPES: Final[frozenset[str]] = frozenset(
@@ -926,7 +920,7 @@ DEFAULT_HOST_OPERATIONS: Final[dict[str, HostOperationSpec]] = {
     "chat": HostOperationSpec(
         interface_versions=frozenset({1, 2}),
         supported_features=IMPLEMENTED_CHAT_OPERATION_FEATURES,
-        max_parallel_streams=1,
+        max_parallel_streams=None,
     ),
 }
 

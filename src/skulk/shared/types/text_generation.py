@@ -166,6 +166,8 @@ class TextGenerationTaskParams(BaseModel, frozen=True):
     """OpenAI tool_choice passthrough ("auto"/"none"/"required" or a forced
     function selector). Previously accepted at the API boundary but dropped
     before dispatch, so served engines always saw None."""
+    parallel_tool_calls: bool | None = None
+    """Optional OpenAI parallel_tool_calls passthrough when tools are offered."""
     bench: bool = False
     top_k: int | None = None
     stop: str | list[str] | None = None

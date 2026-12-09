@@ -560,6 +560,9 @@ async def chat_request_to_text_generation(
         stream=request.stream,
         tools=resolved_tools,
         tool_choice=resolved_tool_choice,
+        parallel_tool_calls=(
+            request.parallel_tool_calls if resolved_tools else None
+        ),
         reasoning_effort=resolved_effort,
         enable_thinking=resolved_thinking,
         chat_template_messages=chat_template_messages
