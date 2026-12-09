@@ -6,8 +6,9 @@ import tarfile
 from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from pydantic import JsonValue
 
-from skulk.extensions.runtime_artifacts import RuntimeTrust
+from skulk.extensions.runtime_artifacts import RuntimeTrust, canonical_json
 from skulk.provisioning.engine_install import (
     DirectoryPackageSource,
     InstalledEngine,
@@ -92,6 +93,7 @@ def install_test_package(
     python_requires: str = ">=3.12",
     activate: bool = True,
     drafting: bool = False,
+    descriptor: dict[str, JsonValue] | None = None,
 ) -> InstalledEngine:
     """Sign a manifest for real files, install it under ``root`` and activate it.
 
@@ -136,6 +138,15 @@ def install_test_package(
     claims["external_requirements"] = []
     if drafting:
         claims["drafting"] = True
+    if descriptor is not None:
+        raw_descriptor = canonical_json(descriptor)
+        (files / "descriptor.json").write_bytes(raw_descriptor)
+        claims["schema_version"] = 2
+        claims["descriptor"] = {
+            "filename": "descriptor.json",
+            "size": len(raw_descriptor),
+            "sha256": _sha256(raw_descriptor),
+        }
     key = Ed25519PrivateKey.generate()
     trust = RuntimeTrust(
         revision=1, expires_at=NOW + 86_400, publishers={PUBLISHER: public_hex(key)}

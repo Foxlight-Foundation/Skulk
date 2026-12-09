@@ -11,8 +11,10 @@ model, and a cluster that uses no add-on engine behaves exactly as it did
 before.
 
 This page is for the person who runs a cluster. The HTTP routes are in the
-[API guide](api-guide.md#engine-packages-across-the-cluster) and the design is
-in [Architecture](architecture.md).
+[API guide](api-guide.md#engine-packages-across-the-cluster), the architecture
+is in [Architecture](architecture.md), and the normative Manifest Schema 2 and
+Control Protocol 2 package-author specification is in
+[Add-on engines architecture and author reference](architecture/add-on-engines.md#author-reference-schema-2-and-protocol-2).
 
 ## What you need
 

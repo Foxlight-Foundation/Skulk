@@ -73,6 +73,9 @@ MAX_ENGINE_ADAPTER_BYTES: Final = 1024 * 1024
 """Largest adapter program. An adapter is a small translation layer, never an
 engine."""
 
+MAX_ENGINE_DESCRIPTOR_BYTES: Final = 256 * 1024
+"""Largest signed package descriptor accepted in manifest schema 2."""
+
 _HASH_BLOCK_BYTES: Final = 1024 * 1024
 
 EngineId = Annotated[
@@ -97,6 +100,7 @@ Signature = Annotated[str, Field(pattern=r"^[a-f0-9]{128}$")]
 
 EnginePackageRefusal = Literal[
     "manifest_invalid",
+    "descriptor_invalid",
     "trust_unavailable",
     "trust_refused",
     "signature_refused",
@@ -181,7 +185,15 @@ def _archive_name(value: str) -> str:
     return value
 
 
+def _descriptor_name(value: str) -> str:
+    """Require a descriptor file name whose suffix is .json."""
+    if not value.endswith(".json"):
+        raise ValueError("descriptor must be a .json file")
+    return value
+
+
 ArchiveFileName = Annotated[FileName, AfterValidator(_archive_name)]
+DescriptorFileName = Annotated[FileName, AfterValidator(_descriptor_name)]
 VersionRange = Annotated[
     str, Field(min_length=1, max_length=128), AfterValidator(_specifier)
 ]
@@ -365,10 +377,25 @@ class EngineProvenance(_Contract):
 
 
 @final
+class EngineDescriptorPin(_Contract):
+    """Signed pin of a manifest schema 2 package's bounded descriptor.json."""
+
+    filename: DescriptorFileName = Field(
+        description="Descriptor file name on the package host; must end in .json."
+    )
+    size: int = Field(
+        ge=1,
+        le=MAX_ENGINE_DESCRIPTOR_BYTES,
+        description="Exact descriptor size in bytes.",
+    )
+    sha256: Digest = Field(description="SHA-256 of the descriptor bytes.")
+
+
+@final
 class EnginePackageClaims(_Contract):
     """Everything a publisher signs about one engine build for one platform."""
 
-    schema_version: Literal[1] = Field(description="Manifest schema version.")
+    schema_version: Literal[1, 2] = Field(description="Manifest schema version.")
     engine_id: EngineId = Field(description="publisher.engine identity.")
     publisher: Identifier = Field(description="Signing publisher's trust ID.")
     engine_version: str = Field(
@@ -401,6 +428,13 @@ class EnginePackageClaims(_Contract):
     )
     archive: EngineArchive = Field(description="The engine build.")
     adapter: EngineAdapter = Field(description="The adapter program.")
+    descriptor: EngineDescriptorPin | None = Field(
+        default=None,
+        description=(
+            "Signed capability and options descriptor pin. Required in "
+            "manifest schema 2 and forbidden in manifest schema 1."
+        ),
+    )
     external_requirements: tuple[EngineExternalRequirement, ...] = Field(
         default=(), max_length=8, description="Pinned files the package needs."
     )
@@ -433,11 +467,15 @@ class EnginePackageClaims(_Contract):
 
     @model_validator(mode="after")
     def consistent(self) -> Self:
-        """Require a real validity window and distinct compute targets."""
+        """Require a real validity window, distinct targets, and matching descriptor pin."""
         if self.expires_at <= self.issued_at:
             raise ValueError("expires_at must follow issued_at")
         if len(set(self.compute_targets)) != len(self.compute_targets):
             raise ValueError("compute_targets must not repeat")
+        if (self.schema_version == 2) != (self.descriptor is not None):
+            raise ValueError(
+                "descriptor is required in manifest schema 2 and forbidden in schema 1"
+            )
         return self
 
     @property
@@ -558,14 +596,14 @@ def verify_engine_manifest(
             f"({error.error_count()} problems)",
         ) from None
     if not claims.issued_at <= now < claims.expires_at:
-        raise _refuse(
-            "window_refused", "the manifest is outside its validity window"
-        )
+        raise _refuse("window_refused", "the manifest is outside its validity window")
     digest = hashlib.sha256(payload).hexdigest()
     revoked = set(trust.revoked_artifacts)
     pinned = {digest, claims.archive.sha256, claims.adapter.sha256} | {
         requirement.sha256 for requirement in claims.external_requirements
     }
+    if claims.descriptor is not None:
+        pinned.add(claims.descriptor.sha256)
     if pinned & revoked:
         raise _refuse(
             "artifact_revoked", "the package or one of its files has been revoked"
@@ -671,8 +709,7 @@ def engine_host_refusal(
     if not platform_matches(needs.platform, host.platform):
         return _refuse(
             "platform_mismatch",
-            f"the package is built for {needs.platform}; this host is "
-            f"{host.platform}",
+            f"the package is built for {needs.platform}; this host is {host.platform}",
         )
     if needs.lane not in host.lanes:
         return _refuse(

@@ -1,0 +1,475 @@
+{
+  "$defs": {
+    "EngineAdapter": {
+      "additionalProperties": false,
+      "description": "The adapter program: the only part of a package Skulk talks to.",
+      "properties": {
+        "filename": {
+          "description": "Adapter file name on the package host.",
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]*$",
+          "title": "Filename",
+          "type": "string"
+        },
+        "kind": {
+          "description": "'python' is a single standard-library program run by the node's Skulk interpreter in isolated mode; 'native' is an executable.",
+          "enum": [
+            "python",
+            "native"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "python_requires": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Interpreter versions a 'python' adapter runs on.",
+          "title": "Python Requires"
+        },
+        "sha256": {
+          "description": "SHA-256 of the adapter bytes.",
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        },
+        "size": {
+          "description": "Exact adapter size in bytes.",
+          "maximum": 1048576,
+          "minimum": 1,
+          "title": "Size",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "filename",
+        "size",
+        "sha256",
+        "kind"
+      ],
+      "title": "EngineAdapter",
+      "type": "object"
+    },
+    "EngineArchive": {
+      "additionalProperties": false,
+      "description": "The engine build itself: one archive, pinned by size and digest.",
+      "properties": {
+        "executable": {
+          "description": "Engine executable, relative to the unpacked archive root.",
+          "maxLength": 255,
+          "minLength": 1,
+          "title": "Executable",
+          "type": "string"
+        },
+        "filename": {
+          "description": "Archive file name on the package host; its suffix names the format.",
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]*$",
+          "title": "Filename",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "SHA-256 of the archive bytes.",
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        },
+        "size": {
+          "description": "Exact archive size in bytes.",
+          "maximum": 3221225472,
+          "minimum": 1,
+          "title": "Size",
+          "type": "integer"
+        },
+        "unpacked_size": {
+          "description": "Declared unpacked size in bytes, for the free-space check.",
+          "maximum": 8589934592,
+          "minimum": 1,
+          "title": "Unpacked Size",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "filename",
+        "size",
+        "sha256",
+        "unpacked_size",
+        "executable"
+      ],
+      "title": "EngineArchive",
+      "type": "object"
+    },
+    "EngineDescriptorPin": {
+      "additionalProperties": false,
+      "description": "Signed pin of a manifest schema 2 package's bounded descriptor.json.",
+      "properties": {
+        "filename": {
+          "description": "Descriptor file name on the package host; must end in .json.",
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]*$",
+          "title": "Filename",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "SHA-256 of the descriptor bytes.",
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        },
+        "size": {
+          "description": "Exact descriptor size in bytes.",
+          "maximum": 262144,
+          "minimum": 1,
+          "title": "Size",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "filename",
+        "size",
+        "sha256"
+      ],
+      "title": "EngineDescriptorPin",
+      "type": "object"
+    },
+    "EngineExternalRequirement": {
+      "additionalProperties": false,
+      "description": "A file the package needs but does not carry, pinned by digest.\n\nIt lets a package depend on a library distribution its publisher may not\nredistribute. The node obtains exactly these bytes from the named address,\nor from a file on an air-gapped cluster. Without ``unpack`` the file is\nkept as it came; with it, the named members are unpacked and the file is\nnot kept.",
+      "properties": {
+        "filename": {
+          "description": "Exact file name of the distribution.",
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]*$",
+          "title": "Filename",
+          "type": "string"
+        },
+        "name": {
+          "description": "Distribution name, for messages.",
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z0-9._:@-]+$",
+          "title": "Name",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "SHA-256 of the distribution bytes.",
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        },
+        "size": {
+          "description": "Exact size.",
+          "maximum": 3221225472,
+          "minimum": 1,
+          "title": "Size",
+          "type": "integer"
+        },
+        "unpack": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EngineRequirementUnpack"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Members to unpack out of the file at install. Absent on a requirement that is kept whole."
+        },
+        "url": {
+          "description": "Exact HTTPS address of the file at its own publisher. The signed digest, not the address, decides whether the bytes are accepted.",
+          "maxLength": 512,
+          "pattern": "^https://[A-Za-z0-9.-]+/[A-Za-z0-9._~/+%-]+$",
+          "title": "Url",
+          "type": "string"
+        },
+        "version": {
+          "description": "Exact version.",
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version",
+        "filename",
+        "size",
+        "sha256",
+        "url"
+      ],
+      "title": "EngineExternalRequirement",
+      "type": "object"
+    },
+    "EngineProtocolRange": {
+      "additionalProperties": false,
+      "description": "The control-protocol versions an adapter speaks, both ends included.",
+      "properties": {
+        "maximum": {
+          "maximum": 65535,
+          "minimum": 1,
+          "title": "Maximum",
+          "type": "integer"
+        },
+        "minimum": {
+          "maximum": 65535,
+          "minimum": 1,
+          "title": "Minimum",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "minimum",
+        "maximum"
+      ],
+      "title": "EngineProtocolRange",
+      "type": "object"
+    },
+    "EngineProvenance": {
+      "additionalProperties": false,
+      "description": "Where the engine build came from. Recorded, never used to decide fit.",
+      "properties": {
+        "built_by": {
+          "description": "'upstream' means the archive is upstream's own release, mirrored byte for byte; 'publisher' means the manifest's publisher built it.",
+          "enum": [
+            "upstream",
+            "publisher"
+          ],
+          "title": "Built By",
+          "type": "string"
+        },
+        "repository": {
+          "description": "Upstream source repository, as owner/name.",
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$",
+          "title": "Repository",
+          "type": "string"
+        },
+        "source_commit": {
+          "description": "Upstream commit the build was made from.",
+          "pattern": "^[a-f0-9]{40}$",
+          "title": "Source Commit",
+          "type": "string"
+        },
+        "version": {
+          "description": "Upstream version.",
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repository",
+        "version",
+        "source_commit",
+        "built_by"
+      ],
+      "title": "EngineProvenance",
+      "type": "object"
+    },
+    "EngineRequirementUnpack": {
+      "additionalProperties": false,
+      "description": "The members of a pinned distribution a node unpacks when it installs.\n\nA package that needs a few files out of a vendor's distribution names\nthem here. The node takes them from the vendor's own file, whose digest\nthe manifest signs, so the publisher redistributes nothing and the rest\nof the distribution never stays on the node's disk. The members land\nunder ``requirements/<requirement name>/`` at the paths they have inside\nthe distribution, and the distribution file itself is not kept.",
+      "properties": {
+        "members": {
+          "description": "Exact member paths inside the distribution, each a regular file.",
+          "items": {
+            "maxLength": 255,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 256,
+          "minItems": 1,
+          "title": "Members",
+          "type": "array"
+        },
+        "unpacked_size": {
+          "description": "Declared total size of the named members in bytes, for the free-space check. Unpacking more than this is refused.",
+          "maximum": 8589934592,
+          "minimum": 1,
+          "title": "Unpacked Size",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "members",
+        "unpacked_size"
+      ],
+      "title": "EngineRequirementUnpack",
+      "type": "object"
+    }
+  },
+  "$id": "https://schemas.foxlight.ai/skulk/engine-package/manifest-v2.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Everything a publisher signs about one engine build for one platform.",
+  "properties": {
+    "adapter": {
+      "$ref": "#/$defs/EngineAdapter",
+      "description": "The adapter program."
+    },
+    "archive": {
+      "$ref": "#/$defs/EngineArchive",
+      "description": "The engine build."
+    },
+    "compute_targets": {
+      "default": [],
+      "description": "Exact device targets the build was compiled for. Empty means any device of the lane.",
+      "items": {
+        "maxLength": 32,
+        "pattern": "^[a-z0-9_]+$",
+        "type": "string"
+      },
+      "maxItems": 16,
+      "title": "Compute Targets",
+      "type": "array"
+    },
+    "conservative_overhead_bytes": {
+      "description": "Memory added to a model's weight bytes for admission until a node has answered with the adapter's own estimate.",
+      "maximum": 68719476736,
+      "minimum": 0,
+      "title": "Conservative Overhead Bytes",
+      "type": "integer"
+    },
+    "control_protocol": {
+      "$ref": "#/$defs/EngineProtocolRange",
+      "description": "Control-protocol versions the adapter speaks."
+    },
+    "descriptor": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EngineDescriptorPin"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Signed capability and options descriptor pin. Required in manifest schema 2 and forbidden in manifest schema 1."
+    },
+    "drafting": {
+      "default": false,
+      "description": "Whether a load on this build is stated with drafting on, which lets the engine draft with what the model's own files bring. A publisher sets it for a build on which drafting was measured to help. A manifest that leaves it out states drafting off.",
+      "title": "Drafting",
+      "type": "boolean"
+    },
+    "engine_id": {
+      "description": "publisher.engine identity.",
+      "maxLength": 64,
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*\\.[a-z0-9]+(?:_[a-z0-9]+)*$",
+      "title": "Engine Id",
+      "type": "string"
+    },
+    "engine_version": {
+      "description": "Version of the engine inside.",
+      "maxLength": 64,
+      "minLength": 1,
+      "title": "Engine Version",
+      "type": "string"
+    },
+    "expires_at": {
+      "description": "UTC Unix time after which the package may no longer be installed. An installed package keeps working.",
+      "exclusiveMinimum": 0,
+      "title": "Expires At",
+      "type": "integer"
+    },
+    "external_requirements": {
+      "default": [],
+      "description": "Pinned files the package needs.",
+      "items": {
+        "$ref": "#/$defs/EngineExternalRequirement"
+      },
+      "maxItems": 8,
+      "title": "External Requirements",
+      "type": "array"
+    },
+    "generation": {
+      "description": "Package generation for this engine and platform. It rises with every published change, including adapter-only ones.",
+      "minimum": 1,
+      "title": "Generation",
+      "type": "integer"
+    },
+    "issued_at": {
+      "description": "UTC Unix time of signing.",
+      "exclusiveMinimum": 0,
+      "title": "Issued At",
+      "type": "integer"
+    },
+    "lane": {
+      "description": "Accelerator class the build executes on.",
+      "enum": [
+        "metal",
+        "cuda",
+        "rocm",
+        "vulkan",
+        "cpu"
+      ],
+      "title": "Lane",
+      "type": "string"
+    },
+    "platform": {
+      "description": "Operating system, C library where it matters, and machine.",
+      "maxLength": 64,
+      "pattern": "^[a-z0-9]+(?:[.-][a-z0-9_]+)*$",
+      "title": "Platform",
+      "type": "string"
+    },
+    "provenance": {
+      "$ref": "#/$defs/EngineProvenance",
+      "description": "Origin of the engine build."
+    },
+    "publisher": {
+      "description": "Signing publisher's trust ID.",
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[a-zA-Z0-9._:@-]+$",
+      "title": "Publisher",
+      "type": "string"
+    },
+    "schema_version": {
+      "description": "Manifest schema version.",
+      "enum": [
+        1,
+        2
+      ],
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "skulk_versions": {
+      "description": "Skulk versions the package runs on.",
+      "maxLength": 128,
+      "minLength": 1,
+      "title": "Skulk Versions",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "engine_id",
+    "publisher",
+    "engine_version",
+    "generation",
+    "platform",
+    "lane",
+    "skulk_versions",
+    "control_protocol",
+    "archive",
+    "adapter",
+    "conservative_overhead_bytes",
+    "provenance",
+    "issued_at",
+    "expires_at"
+  ],
+  "title": "EnginePackageClaims",
+  "type": "object"
+}

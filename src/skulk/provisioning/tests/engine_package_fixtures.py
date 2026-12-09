@@ -14,6 +14,7 @@ PUBLISHER = "foxlight-engines"
 ARCHIVE_SHA256 = "a" * 64
 ADAPTER_SHA256 = "b" * 64
 REQUIREMENT_SHA256 = "c" * 64
+DESCRIPTOR_SHA256 = "e" * 64
 
 Claims = dict[str, JsonValue]
 ClaimPath = tuple[str | int, ...]
@@ -21,9 +22,11 @@ ClaimPath = tuple[str | int, ...]
 
 def public_hex(key: Ed25519PrivateKey) -> str:
     """The raw public key as the trust document writes it."""
-    return key.public_key().public_bytes(
-        serialization.Encoding.Raw, serialization.PublicFormat.Raw
-    ).hex()
+    return (
+        key.public_key()
+        .public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        .hex()
+    )
 
 
 def engine_claims() -> Claims:
@@ -73,6 +76,100 @@ def engine_claims() -> Claims:
         "issued_at": NOW - 60,
         "expires_at": NOW + 86_400,
     }
+
+
+def engine_descriptor_v2() -> Claims:
+    """Valid Schema 2 descriptor document for a TensorFold safetensors build."""
+    return {
+        "schema_version": 2,
+        "operations": {
+            "chat": {
+                "interface_version": 2,
+                "features": ["text", "usage", "reasoning"],
+                "required_features": ["text"],
+                "max_parallel_streams": 4,
+                "extensions": {"foxlight.stream_framing": "sse-v2"},
+            }
+        },
+        "artifact_formats": ["safetensors"],
+        "architectures": ["llama", "qwen2", "qwen3", "gemma3"],
+        "allow_unlisted_architectures": False,
+        "encodings": ["bf16", "fp16", "fp8", "awq_4bit"],
+        "excluded_encodings": ["nf4"],
+        "structural_requirements": [],
+        "excluded_structural_features": [],
+        "required_components": ["tokenizer"],
+        "runtime_requirements": {
+            "min_driver_version": "6.3",
+            "instruction_sets": ["avx2"],
+            "requires_unified_memory": False,
+        },
+        "options_schema": {
+            "type": "object",
+            "title": "TensorFold options",
+            "additionalProperties": False,
+            "properties": {
+                "kv_cache_dtype": {
+                    "type": "string",
+                    "enum": ["auto", "fp16", "fp8"],
+                    "default": "auto",
+                    "description": "KV cache storage type.",
+                },
+                "max_num_seqs": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 64,
+                    "default": 4,
+                },
+                "prefill": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "chunk_tokens": {
+                            "type": "integer",
+                            "minimum": 128,
+                            "maximum": 32768,
+                            "default": 2048,
+                        },
+                        "pinned_host_buffers": {
+                            "type": "boolean",
+                            "default": True,
+                        },
+                    },
+                },
+            },
+        },
+        "option_defaults": {
+            "kv_cache_dtype": "auto",
+            "max_num_seqs": 4,
+            "prefill": {"chunk_tokens": 2048, "pinned_host_buffers": True},
+        },
+        "inspect": {"supported": True, "timeout_seconds": 10},
+        "prepare": {
+            "supported": True,
+            "max_bytes": 2 * 1024**3,
+            "timeout_seconds": 120,
+        },
+        "extensions": {"foxlight.release_track": "ep04"},
+    }
+
+
+def engine_claims_v2(descriptor: Claims | None = None) -> tuple[Claims, bytes]:
+    """Valid Manifest Schema 2 claims and their matching canonical descriptor bytes."""
+    descriptor_doc = engine_descriptor_v2() if descriptor is None else descriptor
+    raw_descriptor = canonical_json(descriptor_doc)
+    import hashlib
+
+    claims = engine_claims()
+    claims["schema_version"] = 2
+    claims["skulk_versions"] = ">=2.5.0,<3"
+    claims["control_protocol"] = {"minimum": 2, "maximum": 2}
+    claims["descriptor"] = {
+        "filename": "descriptor.json",
+        "size": len(raw_descriptor),
+        "sha256": hashlib.sha256(raw_descriptor).hexdigest(),
+    }
+    return claims, raw_descriptor
 
 
 def engine_signature(

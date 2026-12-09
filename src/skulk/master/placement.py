@@ -7,6 +7,15 @@ from copy import deepcopy
 from typing import ClassVar, Final, Literal, Sequence, TypeAlias
 from uuid import UUID
 
+from pydantic import JsonValue
+
+from skulk.engines.descriptor import (
+    EngineOptionsError,
+    EnginePackageDescriptor,
+    canonical_options_digest,
+    resolve_engine_options,
+    verify_stamped_engine_options,
+)
 from skulk.master.placement_utils import (
     SPEECH_CPU_LANE,
     Cycle,
@@ -288,11 +297,15 @@ def _resolve_bare_speech_shard(
     )
 
 
-def _comfy_placement_build(card: ModelCard, backend: str, resources: NodeResources) -> str | None:
+def _comfy_placement_build(
+    card: ModelCard, backend: str, resources: NodeResources
+) -> str | None:
     """Bind new LTX instances to an issued overlay while retaining ordinary base use."""
     from skulk.provisioning.comfy_extension import extension_for_build
 
-    installed = resources.engine_builds.get(backend) or resources.engine_builds.get("comfy")
+    installed = resources.engine_builds.get(backend) or resources.engine_builds.get(
+        "comfy"
+    )
     offered = resources.installable_engine_builds.get(backend)
     if card.family == "ltx-2.5":
         if extension_for_build(offered) is not None:
@@ -300,7 +313,9 @@ def _comfy_placement_build(card: ModelCard, backend: str, resources: NodeResourc
         return installed or offered
     # A base-only family has no reason to acquire the LTX node wheel merely
     # because another instance installed it on the same physical node.
-    return installed.partition("/extension@sha256:")[0] if installed is not None else None
+    return (
+        installed.partition("/extension@sha256:")[0] if installed is not None else None
+    )
 
 
 def _effective_vram_for_resolved_backends(
@@ -350,6 +365,9 @@ def add_instance_to_placements(
     model_engine_orders: Mapping[ModelId, Sequence[str]] | None = None,
     package_needs: Mapping[RunnerId, int] | None = None,
     shared_gpu_memory: Mapping[NodeId, Memory] | None = None,
+    *,
+    engine_options: Mapping[str, JsonValue] | None = None,
+    engine_descriptors: Mapping[str, EnginePackageDescriptor] | None = None,
 ) -> Mapping[InstanceId, Instance]:
     """Validate and add one caller-specified exact instance placement.
 
@@ -411,7 +429,9 @@ def add_instance_to_placements(
         or len(assignments.runner_to_shard) != 1
         or isinstance(command.instance, LlamaRpcInstance)
     ):
-        raise PlacementError("Source separation requires one complete single-host model runner")
+        raise PlacementError(
+            "Source separation requires one complete single-host model runner"
+        )
     if separation_instance and any(
         shard.world_size != 1
         or shard.device_rank != 0
@@ -428,8 +448,10 @@ def add_instance_to_placements(
     if music_instance and len(assignments.runner_to_shard) != 1:
         raise PlacementError("Music instances require exactly one runner shard")
     if native_music_instance and any(
-        shard.world_size != 1 or shard.device_rank != 0
-        or shard.start_layer != 0 or shard.end_layer != shard.model_card.n_layers
+        shard.world_size != 1
+        or shard.device_rank != 0
+        or shard.start_layer != 0
+        or shard.end_layer != shard.model_card.n_layers
         or shard.n_layers != shard.model_card.n_layers
         for shard in assignments.runner_to_shard.values()
     ):
@@ -443,42 +465,77 @@ def add_instance_to_placements(
         for node_id, runner_id in assignments.node_to_runner.items():
             shard = resolved_shards[runner_id]
             resources = (node_resources or {}).get(node_id)
-            if shard.model_card.music is not None and shard.model_card.music.native is not None:
+            if (
+                shard.model_card.music is not None
+                and shard.model_card.music.native is not None
+            ):
                 assessment = _assess_native_music_node(
-                    shard.model_card, node_id, resources,
-                    current_instances if native_music_commitments is None else native_music_commitments,
+                    shard.model_card,
+                    node_id,
+                    resources,
+                    current_instances
+                    if native_music_commitments is None
+                    else native_music_commitments,
                     explicit_backend=shard.resolved_backend,
                     node_is_unified=node_id in (unified_memory_gpu_nodes or ()) or None,
-                    engine_order=_engine_order(shard.model_card, model_engine_orders, launch_order),
+                    engine_order=_engine_order(
+                        shard.model_card, model_engine_orders, launch_order
+                    ),
                     package_needs=package_needs,
                 )
                 build = "ace_step@sha256:" + assessment.policy.payload_sha256
-                if shard.resolved_engine_build is not None and shard.resolved_engine_build != build:
-                    raise PlacementError("Explicit native music build differs from live verified resources")
-                if shard.native_music_policy is not None and shard.native_music_policy != assessment.policy:
-                    raise PlacementError("Explicit native music policy differs from the current card/library")
-                resolved_shards[runner_id] = shard.model_copy(update={
-                    "resolved_backend": assessment.policy.backend,
-                    "resolved_engine_build": build,
-                    "native_music_policy": assessment.policy,
-                })
+                if (
+                    shard.resolved_engine_build is not None
+                    and shard.resolved_engine_build != build
+                ):
+                    raise PlacementError(
+                        "Explicit native music build differs from live verified resources"
+                    )
+                if (
+                    shard.native_music_policy is not None
+                    and shard.native_music_policy != assessment.policy
+                ):
+                    raise PlacementError(
+                        "Explicit native music policy differs from the current card/library"
+                    )
+                resolved_shards[runner_id] = shard.model_copy(
+                    update={
+                        "resolved_backend": assessment.policy.backend,
+                        "resolved_engine_build": build,
+                        "native_music_policy": assessment.policy,
+                    }
+                )
                 continue
             if shard.model_card.separation is not None:
                 if resources is None:
-                    raise PlacementInfoPendingError("Verified native separation backend telemetry is required before placement")
+                    raise PlacementInfoPendingError(
+                        "Verified native separation backend telemetry is required before placement"
+                    )
                 ready = _card_platform_backends(shard.model_card, resources)
                 backend = shard.resolved_backend or resolve_node_backend(
-                    ready, _engine_order(shard.model_card, model_engine_orders, launch_order), resources.backends
+                    ready,
+                    _engine_order(shard.model_card, model_engine_orders, launch_order),
+                    resources.backends,
                 )
                 if backend is None or backend not in ready:
-                    raise PlacementInfoPendingError("Prepare a compatible native separation package before placement")
+                    raise PlacementInfoPendingError(
+                        "Prepare a compatible native separation package before placement"
+                    )
                 build = resources.engine_builds.get(backend)
                 assert build is not None
-                if shard.resolved_engine_build is not None and shard.resolved_engine_build != build:
-                    raise PlacementError("Explicit native separation build differs from live verified resources")
-                resolved_shards[runner_id] = shard.model_copy(update={
-                    "resolved_backend": backend, "resolved_engine_build": build,
-                })
+                if (
+                    shard.resolved_engine_build is not None
+                    and shard.resolved_engine_build != build
+                ):
+                    raise PlacementError(
+                        "Explicit native separation build differs from live verified resources"
+                    )
+                resolved_shards[runner_id] = shard.model_copy(
+                    update={
+                        "resolved_backend": backend,
+                        "resolved_engine_build": build,
+                    }
+                )
                 continue
             if shard.model_card.music is not None:
                 if resources is None:
@@ -545,12 +602,21 @@ def add_instance_to_placements(
                     resolved_shards[runner_id] = shard.model_copy(
                         update={"resolved_engine_build": build}
                     )
-                elif engine_of(shard.resolved_backend) == "comfy" and shard.resolved_engine_build is None:
+                elif (
+                    engine_of(shard.resolved_backend) == "comfy"
+                    and shard.resolved_engine_build is None
+                ):
                     if resources is None:
-                        raise PlacementError("Backend telemetry is required for exact Comfy placement")
-                    build = _comfy_placement_build(shard.model_card, shard.resolved_backend, resources)
+                        raise PlacementError(
+                            "Backend telemetry is required for exact Comfy placement"
+                        )
+                    build = _comfy_placement_build(
+                        shard.model_card, shard.resolved_backend, resources
+                    )
                     if build is not None:
-                        resolved_shards[runner_id] = shard.model_copy(update={"resolved_engine_build": build})
+                        resolved_shards[runner_id] = shard.model_copy(
+                            update={"resolved_engine_build": build}
+                        )
                 continue
             if resources is None:
                 # Production callers always supply resources. Retain the legacy
@@ -610,6 +676,11 @@ def add_instance_to_placements(
         )
     assignments = _stamp_llama_server_settings(assignments, node_resources or {})
     assignments = _stamp_separation_policy(assignments)
+    assignments = _stamp_engine_package_options(
+        assignments,
+        launch_overrides=engine_options,
+        descriptors_by_build=engine_descriptors,
+    )
     fixed_memory_by_node: dict[NodeId, Memory] = {}
     first_shard = next(iter(assignments.runner_to_shard.values()), None)
     if first_shard is not None:
@@ -676,7 +747,10 @@ def add_instance_to_placements(
     if not isinstance(instance, LlamaRpcInstance):
         for node_id, runner_id in assignments.node_to_runner.items():
             shard = assignments.runner_to_shard[runner_id]
-            if shard.model_card.music is not None and shard.model_card.music.native is not None:
+            if (
+                shard.model_card.music is not None
+                and shard.model_card.music.native is not None
+            ):
                 # The raw actual three-pool assessment above already admitted
                 # the full model and future workspace. Generic RAM/VRAM inputs
                 # are reserved and must not charge that same footprint again.
@@ -704,8 +778,12 @@ def add_instance_to_placements(
                 else (
                     (
                         memory.ram_available
-                        if separation_instance and shard.resolved_backend == "demucs-cpu"
-                        else min(memory.ram_available, gpu_working_set_ceiling(memory.ram_total))
+                        if separation_instance
+                        and shard.resolved_backend == "demucs-cpu"
+                        else min(
+                            memory.ram_available,
+                            gpu_working_set_ceiling(memory.ram_total),
+                        )
                     )
                     if (memory := node_memory.get(node_id)) is not None
                     else None
@@ -756,11 +834,18 @@ def _assess_native_music_node(
     """
     preference = _engine_order(card) if engine_order is None else engine_order
     if resources is None or resources.participation != "full":
-        raise PlacementInfoPendingError("Prepare and publish native music resources before placement")
-    ready = _card_platform_backends(card, resources) & resources.backends - resources.on_demand_backends
+        raise PlacementInfoPendingError(
+            "Prepare and publish native music resources before placement"
+        )
+    ready = (
+        _card_platform_backends(card, resources)
+        & resources.backends - resources.on_demand_backends
+    )
     if explicit_backend is not None:
         if explicit_backend not in ready:
-            raise PlacementError("Explicit native music backend is not ready or compatible")
+            raise PlacementError(
+                "Explicit native music backend is not ready or compatible"
+            )
         ready = frozenset({explicit_backend})
     reasons: list[str] = []
     refresh_needed = False
@@ -769,8 +854,13 @@ def _assess_native_music_node(
         assert backend is not None
         try:
             assessed = assess_native_music_placement(
-                card, backend, node, resources, commitments,
-                now_unix_ms=int(time.time() * 1000), node_is_unified=node_is_unified,
+                card,
+                backend,
+                node,
+                resources,
+                commitments,
+                now_unix_ms=int(time.time() * 1000),
+                node_is_unified=node_is_unified,
                 package_needs=package_needs,
             )
         except ValueError as error:
@@ -780,13 +870,25 @@ def _assess_native_music_node(
                 return assessed
             reasons.append(assessed.refusal)
             sampled_age = int(time.time() * 1000) - assessed.capacity.sampled_at_unix_ms
-            refresh_needed |= assessed.capacity.sampled_at_unix_ms <= 0 or sampled_age > 120_000 or sampled_age < -30_000
+            refresh_needed |= (
+                assessed.capacity.sampled_at_unix_ms <= 0
+                or sampled_age > 120_000
+                or sampled_age < -30_000
+            )
         ready = ready - {backend}
     if reasons:
         if refresh_needed:
-            raise PlacementInfoPendingError("Native music resources need refresh through mount preparation before placement/repair: " + "; ".join(dict.fromkeys(reasons)))
-        raise PlacementError("Native music cannot fit this configuration: " + "; ".join(dict.fromkeys(reasons)))
-    raise PlacementInfoPendingError("Prepare a compatible native music package before placement")
+            raise PlacementInfoPendingError(
+                "Native music resources need refresh through mount preparation before placement/repair: "
+                + "; ".join(dict.fromkeys(reasons))
+            )
+        raise PlacementError(
+            "Native music cannot fit this configuration: "
+            + "; ".join(dict.fromkeys(reasons))
+        )
+    raise PlacementInfoPendingError(
+        "Prepare a compatible native music package before placement"
+    )
 
 
 def _stamp_separation_policy(assignments: ShardAssignments) -> ShardAssignments:
@@ -804,7 +906,9 @@ def _stamp_separation_policy(assignments: ShardAssignments) -> ShardAssignments:
         except ValueError as error:
             raise PlacementError(str(error)) from error
         if shard.separation_policy is not None and shard.separation_policy != policy:
-            raise PlacementError("Native separation policy changed; replan before loading")
+            raise PlacementError(
+                "Native separation policy changed; replan before loading"
+            )
         shards[runner_id] = shard.model_copy(update={"separation_policy": policy})
     return assignments.model_copy(update={"runner_to_shard": shards})
 
@@ -867,6 +971,122 @@ def _stamp_llama_server_settings(
         # Exact requests cannot substitute client-supplied slot settings for the
         # node's observation. The worker verifies this stamp before spawning.
         shards[runner_id] = shard.model_copy(update={"llama_server_settings": settings})
+    return assignments.model_copy(update={"runner_to_shard": shards})
+
+
+def stamp_shard_engine_options(
+    shard: ShardMetadata,
+    *,
+    descriptor: EnginePackageDescriptor | None = None,
+    model_options: Mapping[str, JsonValue] | None = None,
+    launch_overrides: Mapping[str, JsonValue] | None = None,
+) -> ShardMetadata:
+    """Resolve, validate, and stamp engine package options + digest onto ``shard``."""
+    try:
+        existing_digest = verify_stamped_engine_options(
+            shard.engine_options, shard.engine_options_digest
+        )
+    except EngineOptionsError as error:
+        raise PlacementError(
+            f"Invalid stamped engine options: {error.message}"
+        ) from None
+
+    if descriptor is not None:
+        base_model_options = (
+            model_options
+            if model_options is not None
+            else (shard.engine_options if shard.engine_options else None)
+        )
+        try:
+            resolved = resolve_engine_options(
+                descriptor,
+                model_options=base_model_options,
+                launch_overrides=launch_overrides,
+            )
+        except EngineOptionsError as error:
+            raise PlacementError(
+                f"Invalid engine package options: {error.message}"
+            ) from None
+        if (
+            shard.engine_options_digest is not None
+            and model_options is None
+            and launch_overrides is None
+            and shard.engine_options_digest != resolved.options_digest
+        ):
+            raise PlacementError(
+                "Explicit engine_options_digest differs from resolved descriptor options"
+            )
+        return shard.model_copy(
+            update={
+                "engine_options": resolved.options,
+                "engine_options_digest": resolved.options_digest,
+            }
+        )
+
+    if model_options is not None or launch_overrides is not None:
+        merged: dict[str, JsonValue] = deepcopy(dict(shard.engine_options))
+        if model_options is not None:
+            merged.update(deepcopy(dict(model_options)))
+        if launch_overrides is not None:
+            merged.update(deepcopy(dict(launch_overrides)))
+        try:
+            digest = canonical_options_digest(merged)
+        except EngineOptionsError as error:
+            raise PlacementError(
+                f"Invalid engine package options: {error.message}"
+            ) from None
+        return shard.model_copy(
+            update={
+                "engine_options": merged,
+                "engine_options_digest": digest,
+            }
+        )
+
+    if existing_digest is not None and shard.engine_options_digest != existing_digest:
+        return shard.model_copy(update={"engine_options_digest": existing_digest})
+    return shard
+
+
+def _stamp_engine_package_options(
+    assignments: ShardAssignments,
+    *,
+    model_options: Mapping[str, JsonValue] | None = None,
+    launch_overrides: Mapping[str, JsonValue] | None = None,
+    descriptors_by_build: Mapping[str, EnginePackageDescriptor] | None = None,
+) -> ShardAssignments:
+    shards = dict(assignments.runner_to_shard)
+    changed = False
+    for runner_id, shard in list(shards.items()):
+        backend = shard.resolved_backend or ""
+        is_package = package_engine_of(backend) is not None
+        if not is_package:
+            if shard.engine_options or shard.engine_options_digest is not None:
+                try:
+                    _ = verify_stamped_engine_options(
+                        shard.engine_options, shard.engine_options_digest
+                    )
+                except EngineOptionsError as error:
+                    raise PlacementError(
+                        f"Invalid stamped engine options: {error.message}"
+                    ) from None
+            continue
+        descriptor = (
+            descriptors_by_build.get(shard.resolved_engine_build)
+            if descriptors_by_build is not None
+            and shard.resolved_engine_build is not None
+            else None
+        )
+        stamped = stamp_shard_engine_options(
+            shard,
+            descriptor=descriptor,
+            model_options=model_options,
+            launch_overrides=launch_overrides,
+        )
+        if stamped != shard:
+            shards[runner_id] = stamped
+            changed = True
+    if not changed:
+        return assignments
     return assignments.model_copy(update={"runner_to_shard": shards})
 
 
@@ -1145,7 +1365,9 @@ def _card_platform_backends(
         card_serves_vision=card.vision is not None,
         card_serves_speech=card_serves_speech(card),
         card_serves_music=card.music is not None,
-        card_has_native_music_profile=(card.music is not None and card.music.native is not None),
+        card_has_native_music_profile=(
+            card.music is not None and card.music.native is not None
+        ),
         card_serves_separation=card.separation is not None,
         card_serves_embeddings=card_serves_embeddings(card),
         card_has_native_image_profile=card.image is not None,
@@ -1184,8 +1406,7 @@ def _card_platform_backends(
             filtered = frozenset(
                 tag
                 for tag in filtered
-                if package_engine_of(tag) is None
-                or tag not in node_resources.backends
+                if package_engine_of(tag) is None or tag not in node_resources.backends
             )
         filtered = frozenset(
             tag
@@ -1203,22 +1424,36 @@ def _card_platform_backends(
             # Installable package pins are preparation candidates, not ready
             # engines. Only the node's verified live inventory admits placement.
             filtered = frozenset(
-                tag for tag in filtered
+                tag
+                for tag in filtered
                 if tag in node_resources.backends
                 and tag not in node_resources.on_demand_backends
-                and re.fullmatch(r"demucs@sha256:[a-f0-9]{64}", node_resources.engine_builds.get(tag, "")) is not None
+                and re.fullmatch(
+                    r"demucs@sha256:[a-f0-9]{64}",
+                    node_resources.engine_builds.get(tag, ""),
+                )
+                is not None
             )
         if card.music is not None and card.music.native is not None:
             filtered = frozenset(
-                tag for tag in filtered
+                tag
+                for tag in filtered
                 if tag in ACE_STEP_COMPUTE_BACKENDS
-                and tag in node_resources.backends and tag not in node_resources.on_demand_backends
+                and tag in node_resources.backends
+                and tag not in node_resources.on_demand_backends
                 and (probe := node_resources.native_music_probes.get(tag)) is not None
-                and node_resources.engine_builds.get(tag) == "ace_step@sha256:" + probe.payload_sha256
-                and any(package.payload_sha256 == probe.payload_sha256 and (
-                    package.variant == probe.device
-                    or package.variant == "cpu" and probe.device == "mps" and package.platform_tag.startswith("macosx_")
-                ) for package in ACE_STEP_PACKAGES)
+                and node_resources.engine_builds.get(tag)
+                == "ace_step@sha256:" + probe.payload_sha256
+                and any(
+                    package.payload_sha256 == probe.payload_sha256
+                    and (
+                        package.variant == probe.device
+                        or package.variant == "cpu"
+                        and probe.device == "mps"
+                        and package.platform_tag.startswith("macosx_")
+                    )
+                    for package in ACE_STEP_PACKAGES
+                )
             )
     return (
         filtered
@@ -1501,6 +1736,9 @@ def place_instance(
     model_engine_orders: Mapping[ModelId, Sequence[str]] | None = None,
     package_needs: Mapping[RunnerId, int] | None = None,
     shared_gpu_memory: Mapping[NodeId, Memory] | None = None,
+    *,
+    engine_options: Mapping[str, JsonValue] | None = None,
+    engine_descriptors: Mapping[str, EnginePackageDescriptor] | None = None,
 ) -> dict[InstanceId, Instance]:
     # One order ranks this placement's engines everywhere below: an order given
     # for this launch, then the person's order for the model, then the card's
@@ -1523,7 +1761,10 @@ def place_instance(
             # a signed registry entry may make a package eligible for the
             # model; none of them makes it able to serve this role.
             node_resources = without_engine_packages(node_resources)
-    native_music = command.model_card.music is not None and command.model_card.music.native is not None
+    native_music = (
+        command.model_card.music is not None
+        and command.model_card.music.native is not None
+    )
     if native_music and command.sharding != Sharding.Pipeline:
         raise PlacementError("Native music requires single-host pipeline placement")
     if command.model_card.image is not None and (
@@ -1537,7 +1778,9 @@ def place_instance(
     if command.model_card.separation is not None and (
         command.min_nodes != 1 or command.sharding != Sharding.Pipeline
     ):
-        raise PlacementError("Source separation requires single-host pipeline placement")
+        raise PlacementError(
+            "Source separation requires single-host pipeline placement"
+        )
     if remote_code_approval_required(
         command.model_card, approved_remote_code_identities
     ):
@@ -1545,28 +1788,38 @@ def place_instance(
 
     cycles = topology.get_cycles()
     candidate_cycles = list(filter(lambda it: len(it) >= command.min_nodes, cycles))
-    if command.model_card.music is not None or command.model_card.image is not None or command.model_card.separation is not None:
+    if (
+        command.model_card.music is not None
+        or command.model_card.image is not None
+        or command.model_card.separation is not None
+    ):
         # audio.cpp runs one complete model on one host; a larger cycle could
         # otherwise be selected when no single node passes memory admission.
         candidate_cycles = [cycle for cycle in candidate_cycles if len(cycle) == 1]
     if command.model_card.separation is not None:
         observations = node_resources or {}
         candidate_cycles = [
-            cycle for cycle in candidate_cycles
+            cycle
+            for cycle in candidate_cycles
             if (resources := observations.get(cycle.node_ids[0])) is not None
             and _card_platform_backends(command.model_card, resources)
         ]
         if not candidate_cycles:
-            raise PlacementInfoPendingError("Prepare and publish verified native separation resources before placement")
+            raise PlacementInfoPendingError(
+                "Prepare and publish verified native separation resources before placement"
+            )
     if native_music:
         observations = node_resources or {}
         candidate_cycles = [
-            cycle for cycle in candidate_cycles
+            cycle
+            for cycle in candidate_cycles
             if (resources := observations.get(cycle.node_ids[0])) is not None
             and _card_platform_backends(command.model_card, resources)
         ]
         if not candidate_cycles:
-            raise PlacementInfoPendingError("Native ACE placement/repair requires mount preparation and published verified library resources; an installable package is not ready")
+            raise PlacementInfoPendingError(
+                "Native ACE placement/repair requires mount preparation and published verified library resources; an installable package is not ready"
+            )
     if not candidate_cycles:
         if command.model_card.music is not None:
             raise PlacementError(
@@ -1885,8 +2138,12 @@ def place_instance(
             node = standard_cycle.node_ids[0]
             try:
                 native_assessments[node] = _assess_native_music_node(
-                    command.model_card, node, resolved_node_resources.get(node),
-                    current_instances if native_music_commitments is None else native_music_commitments,
+                    command.model_card,
+                    node,
+                    resolved_node_resources.get(node),
+                    current_instances
+                    if native_music_commitments is None
+                    else native_music_commitments,
                     node_is_unified=node in (unified_memory_gpu_nodes or ()) or None,
                     engine_order=backend_preference,
                     package_needs=package_needs,
@@ -1950,10 +2207,13 @@ def place_instance(
                         for tag in resources.backends
                         if not backend_offloads_to_vram(tag)
                     )
-                    if _card_platform_backends(
-                        command.model_card,
-                        resources.model_copy(update={"backends": non_gpu_backends}),
-                    ) & non_gpu_backends:
+                    if (
+                        _card_platform_backends(
+                            command.model_card,
+                            resources.model_copy(update={"backends": non_gpu_backends}),
+                        )
+                        & non_gpu_backends
+                    ):
                         cpu_fallback_resources[node_id] = resources.model_copy(
                             update={"backends": non_gpu_backends}
                         )
@@ -2093,7 +2353,9 @@ def place_instance(
     if len(cycles_with_sufficient_memory) == 0:
         if memory_diagnostics.pending_info_node_ids:
             if native_music and native_pending_reasons:
-                raise PlacementInfoPendingError("; ".join(dict.fromkeys(native_pending_reasons))[:2048])
+                raise PlacementInfoPendingError(
+                    "; ".join(dict.fromkeys(native_pending_reasons))[:2048]
+                )
             raise PlacementInfoPendingError(
                 "Memory info has not been gathered yet for node(s) "
                 f"[{', '.join(str(n) for n in memory_diagnostics.pending_info_node_ids)}] "
@@ -2202,7 +2464,9 @@ def place_instance(
         ),
     )
     if (
-        selected_override := cycle_resource_overrides.get(tuple(selected_cycle.node_ids))
+        selected_override := cycle_resource_overrides.get(
+            tuple(selected_cycle.node_ids)
+        )
     ) is not None:
         resolved_node_resources = dict(selected_override)
 
@@ -2220,13 +2484,22 @@ def place_instance(
         selected_cycle, command.model_card, resolved_node_resources
     )
     single_node_backend: str | None = None
-    if len(selected_cycle) == 1 and (single_resources := resolved_node_resources.get(selected_cycle.node_ids[0])) is not None:
+    if (
+        len(selected_cycle) == 1
+        and (
+            single_resources := resolved_node_resources.get(selected_cycle.node_ids[0])
+        )
+        is not None
+    ):
         single_node_backend = resolve_node_backend(
             _card_platform_backends(command.model_card, single_resources),
-            backend_preference, single_resources.backends,
+            backend_preference,
+            single_resources.backends,
         )
     if native_music:
-        single_node_backend = native_assessments[selected_cycle.node_ids[0]].policy.backend
+        single_node_backend = native_assessments[
+            selected_cycle.node_ids[0]
+        ].policy.backend
     if command.instance_meta == InstanceMeta.LlamaRpc and not selected_is_rpc:
         raise PlacementError(
             "Requested a multi-node llama.cpp (RPC) placement, but the "
@@ -2379,7 +2652,9 @@ def place_instance(
                 if build is not None:
                     updates["resolved_engine_build"] = build
             if engine_of(resolved_backend) == "comfy" and resources is not None:
-                build = _comfy_placement_build(command.model_card, resolved_backend, resources)
+                build = _comfy_placement_build(
+                    command.model_card, resolved_backend, resources
+                )
                 if build is not None:
                     updates["resolved_engine_build"] = build
             stamped_runner_to_shard[runner_id] = shard.model_copy(update=updates)
@@ -2393,6 +2668,11 @@ def place_instance(
         shard_assignments, resolved_node_resources
     )
     shard_assignments = _stamp_separation_policy(shard_assignments)
+    shard_assignments = _stamp_engine_package_options(
+        shard_assignments,
+        launch_overrides=engine_options,
+        descriptors_by_build=engine_descriptors,
+    )
 
     # Stamp the context-admission ceiling into the placement decision (#279
     # slice 2). Computed once here, so every rank reads the identical value off
@@ -2686,7 +2966,9 @@ def replacement_command_for_refused_instance(instance: Instance) -> PlaceInstanc
     )
 
 
-def replacement_command_for_engine_refused_instance(instance: Instance) -> PlaceInstance:
+def replacement_command_for_engine_refused_instance(
+    instance: Instance,
+) -> PlaceInstance:
     """Build a *same-width* re-placement for a model an engine package refused.
 
     The engine's refusal says nothing about the node or its memory, so the

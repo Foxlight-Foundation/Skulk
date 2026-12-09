@@ -40,6 +40,7 @@ from skulk.provisioning.tests.engine_package_fixtures import (
     PUBLISHER,
     Claims,
     engine_claims,
+    engine_descriptor_v2,
     sign_engine_claims,
 )
 from skulk.shared.backends import ENGINE_PACKAGES_DISABLE_ENV
@@ -107,7 +108,11 @@ class _Store:
     def _respond(self, request: httpx.Request) -> httpx.Response:
         self.seen.append(str(request.url))
         content = self.served.get(str(request.url))
-        return httpx.Response(404) if content is None else httpx.Response(200, content=content)
+        return (
+            httpx.Response(404)
+            if content is None
+            else httpx.Response(200, content=content)
+        )
 
     @property
     def transport(self) -> httpx.MockTransport:
@@ -252,6 +257,7 @@ def test_a_node_is_described_by_its_observed_hardware() -> None:
     assert nvidia.compute_targets == {"sm_86"}
     assert mac.lanes == {"cpu", "metal"}
     assert plain.lanes == {"cpu"} and plain.compute_targets == frozenset()
+    assert strix.control_protocols == (1, 2)
 
 
 def test_nothing_is_offered_before_the_node_has_a_package_list(
@@ -431,7 +437,9 @@ def test_an_older_build_a_placement_names_is_installed_while_it_stays_listed(
 
     store.install(strix, first)
 
-    assert read_engine_package_inventory(root=store.packages).active[TAG].digest == first
+    assert (
+        read_engine_package_inventory(root=store.packages).active[TAG].digest == first
+    )
 
 
 def _failed_step(store: _Store, facts: NodeFacts, build: str, tag: str = TAG) -> str:
@@ -494,9 +502,7 @@ def test_a_node_the_build_does_not_fit_refuses_to_install_it(store: _Store) -> N
     assert _failed_step(store, nvidia, store.digest) == "the manifest check"
 
 
-def test_an_opted_out_node_installs_nothing(
-    store: _Store, strix: NodeFacts
-) -> None:
+def test_an_opted_out_node_installs_nothing(store: _Store, strix: NodeFacts) -> None:
     with pytest.raises(EnginePackageInstallError) as caught:
         install_engine_package_on_demand(
             TAG,
@@ -513,3 +519,82 @@ def test_an_opted_out_node_installs_nothing(
         )
     assert caught.value.step == "the install check"
     assert store.seen == []
+
+
+def test_on_demand_installs_schema_2_package_and_verifies_descriptor(
+    store: _Store, strix: NodeFacts, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On-demand store installation fetches, verifies and retains descriptor.json."""
+    from skulk.engines import on_demand as on_demand_module
+
+    monkeypatch.setattr(on_demand_module, "get_skulk_version", lambda: "2.5.0")
+    archive = _archive()
+    raw_descriptor = canonical_json(engine_descriptor_v2())
+    claims = engine_claims()
+    claims.update(
+        schema_version=2,
+        generation=2,
+        skulk_versions=">=2.5.0,<99",
+        control_protocol={"minimum": 2, "maximum": 2},
+        issued_at=store.now - 60,
+        expires_at=store.now + 3600,
+        external_requirements=[],
+        archive={
+            "filename": "engine.tar.gz",
+            "size": len(archive),
+            "sha256": _sha256(archive),
+            "unpacked_size": 1_000_000,
+            "executable": "bin/engine",
+        },
+        adapter={
+            "filename": "adapter.py",
+            "size": len(ADAPTER),
+            "sha256": _sha256(ADAPTER),
+            "kind": "python",
+            "python_requires": ">=3.12",
+        },
+        descriptor={
+            "filename": "descriptor.json",
+            "size": len(raw_descriptor),
+            "sha256": _sha256(raw_descriptor),
+        },
+    )
+    digest = _sha256(canonical_json(claims))
+    directory = f"foxlight.tensorfold/rocm/{digest}"
+    store.served[f"{STORE}{directory}/manifest.json"] = sign_engine_claims(
+        store.key, claims
+    )
+    store.served[f"{STORE}{directory}/engine.tar.gz"] = archive
+    store.served[f"{STORE}{directory}/adapter.py"] = ADAPTER
+    store.served[f"{STORE}{directory}/descriptor.json"] = raw_descriptor
+    store.entries.append(
+        {
+            "engine_id": "foxlight.tensorfold",
+            "engine_version": "2.0.0",
+            "generation": 2,
+            "channel": "stable",
+            "platform": PLATFORM,
+            "lane": "rocm",
+            "compute_targets": ["gfx1151"],
+            "skulk_versions": ">=2.5.0,<99",
+            "control_protocol": {"minimum": 2, "maximum": 2},
+            "adapter_python_requires": ">=3.12",
+            "manifest_digest": digest,
+            "directory": directory,
+            "download_bytes": len(archive) + len(ADAPTER) + len(raw_descriptor),
+            "conservative_overhead_bytes": 2 * 1024**3,
+        }
+    )
+    store.publish_list()
+    assert store.refresh()
+    assert store.offers(strix) == {TAG: digest}
+
+    store.install(strix, digest)
+
+    active = read_engine_package_inventory(
+        root=store.packages, skulk_version="2.5.0"
+    ).active[TAG]
+    assert active.digest == digest
+    assert active.descriptor is not None
+    assert active.descriptor.schema_version == 2
+    assert active.descriptor.artifact_formats == ("safetensors",)

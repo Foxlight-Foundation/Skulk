@@ -155,6 +155,10 @@ def plan_adapter_launch(
         "SKULK_ENGINE_EXECUTABLE": str(installed.executable),
         "SKULK_ENGINE_STATE": str(state_directory),
     }
+    if installed.descriptor is not None:
+        descriptor_file = installed.root / "descriptor.json"
+        if descriptor_file.is_file():
+            environment["SKULK_ENGINE_DESCRIPTOR"] = str(descriptor_file)
     if installed.requirements:
         # One folder holds every pinned requirement: a file kept whole under
         # its own file name, or a folder named after a requirement whose
@@ -173,7 +177,9 @@ def plan_adapter_launch(
 
 def _open_log(path: Path) -> int:
     """Open the adapter log for appending, starting over once it is large."""
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    if sys.platform != "win32":
+        flags |= os.O_NOFOLLOW
     with contextlib.suppress(OSError):
         if path.stat().st_size > _LOG_LIMIT_BYTES:
             flags |= os.O_TRUNC

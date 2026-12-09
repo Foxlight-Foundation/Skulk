@@ -184,8 +184,8 @@ def engine_host_of(
         compute_targets=frozenset(targets),
         skulk_version=get_skulk_version(),
         control_protocols=(
-            min(PROTOCOL_VERSIONS_SUPPORTED),
-            max(PROTOCOL_VERSIONS_SUPPORTED),
+            PROTOCOL_VERSIONS_SUPPORTED[0],
+            PROTOCOL_VERSIONS_SUPPORTED[-1],
         ),
         python_version=platform.python_version(),
     )
@@ -377,9 +377,7 @@ def refresh_engine_package_list(
     return True
 
 
-def _fetch_manifest(
-    address: str, transport: httpx.BaseTransport | None
-) -> bytes:
+def _fetch_manifest(address: str, transport: httpx.BaseTransport | None) -> bytes:
     """Read one signed manifest, stopping at the manifest size bound."""
     received = bytearray()
     with (
@@ -460,12 +458,16 @@ def install_engine_package_on_demand(
             offline=False, now=current, client=trust_client
         )
     except EnginePackageRefusedError as refused:
-        raise EnginePackageInstallError("the engine trust check", str(refused)) from None
+        raise EnginePackageInstallError(
+            "the engine trust check", str(refused)
+        ) from None
     reader = index_client if index_client is not None else EngineIndexClient()
     try:
         index = reader.load(trust, offline=False, now=current)
     except EngineIndexRefusedError as refused:
-        raise EnginePackageInstallError("the package list check", str(refused)) from None
+        raise EnginePackageInstallError(
+            "the package list check", str(refused)
+        ) from None
     entry = next(
         (
             candidate
@@ -524,6 +526,9 @@ def install_engine_package_on_demand(
             package.claims.engine_id, package.claims.lane, package.digest, root=root
         )
     except EnginePackageRefusedError as refused:
-        raise EnginePackageInstallError(
-            "the package download", f"{refused.code}: {refused}"
-        ) from None
+        step = (
+            "the descriptor check"
+            if refused.code == "descriptor_invalid"
+            else "the package download"
+        )
+        raise EnginePackageInstallError(step, f"{refused.code}: {refused}") from None

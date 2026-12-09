@@ -1,7 +1,7 @@
 from enum import Enum
 from typing import TypeAlias, final
 
-from pydantic import Field
+from pydantic import Field, JsonValue
 
 from skulk.shared.models.engine_memory_settings import EngineMemorySettings
 from skulk.shared.models.llama_server_settings import LlamaServerSettings
@@ -38,6 +38,15 @@ class BaseShardMetadata(TaggedModel):
     resolved_engine_build: str | None = Field(
         default=None,
         description="Exact native engine build selected by placement and required at sidecar launch.",
+    )
+    engine_options: dict[str, JsonValue] = Field(
+        default_factory=dict,
+        description="Resolved engine package options stamped by placement for both memory estimation and load.",
+    )
+    engine_options_digest: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{64}$",
+        description="SHA-256 of canonical resolved engine_options JSON, verified against drift before estimate and load.",
     )
     memory_settings: EngineMemorySettings | None = Field(
         default=None,
