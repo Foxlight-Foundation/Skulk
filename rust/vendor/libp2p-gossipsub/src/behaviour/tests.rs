@@ -1456,6 +1456,40 @@ fn test_handle_prune_peer_in_mesh() {
     );
 }
 
+#[test]
+fn test_handle_prune_unknown_topic_records_no_backoff() {
+    let (mut gs, peers, _, topic_hashes) = inject_nodes1()
+        .peer_no(5)
+        .topics(vec![String::from("topic1")])
+        .to_subscribe(true)
+        .create_network();
+
+    let unknown_topics: Vec<TopicHash> = (0..64)
+        .map(|index| TopicHash::from_raw(format!("unknown-{index}")))
+        .collect();
+    gs.handle_prune(
+        &peers[0],
+        unknown_topics
+            .iter()
+            .map(|topic| (topic.clone(), vec![], Some(60)))
+            .collect(),
+    );
+
+    for topic in &unknown_topics {
+        assert!(
+            gs.backoffs.get_backoff_time(topic, &peers[0]).is_none(),
+            "PRUNE for an unknown topic must not record backoff state"
+        );
+        assert!(!gs.mesh.contains_key(topic));
+    }
+
+    // A PRUNE for a subscribed topic still records the requested backoff.
+    gs.mesh
+        .insert(topic_hashes[0].clone(), peers.iter().cloned().collect());
+    gs.handle_prune(&peers[0], vec![(topic_hashes[0].clone(), vec![], Some(60))]);
+    assert!(gs.backoffs.get_backoff_time(&topic_hashes[0], &peers[0]).is_some());
+}
+
 fn count_control_msgs(
     receivers: HashMap<PeerId, Receiver>,
     mut filter: impl FnMut(&PeerId, &RpcOut) -> bool,

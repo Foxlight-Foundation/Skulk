@@ -104,6 +104,7 @@ from skulk.api.adapters.responses import (
     generate_responses_stream,
     responses_request_to_text_generation,
 )
+from skulk.api.browser_origin_guard import BrowserOriginGuard
 from skulk.api.data_plane import DataPlaneObserver
 from skulk.api.demucs_preparation import DemucsMountPreparer
 from skulk.api.diagnostics_compatibility import (
@@ -546,6 +547,7 @@ from skulk.shared.models.model_cards import (
 from skulk.shared.models.registry import RegistryAdvisory
 from skulk.shared.models.remote_code_approval import (
     approved_remote_code_identities,
+    browser_origin_trusted,
     loopback_mutation_allowed,
     remote_code_execution_requires_approval,
     remote_code_is_automatically_trusted,
@@ -2870,6 +2872,14 @@ class API:
             for origin in raw_extra.split(",")
             if origin.strip()
         ]
+        # Registered before CORS so CORS stays outermost: preflights are
+        # answered by CORS, and a refused state change still carries CORS
+        # headers for trusted origins that were simply mis-addressed.
+        self.app.add_middleware(
+            BrowserOriginGuard,
+            self_host_names=self._known_self_host_names,
+            allowed_origins=frozenset(extra_origins),
+        )
         self.app.add_middleware(
             CORSMiddleware,
             allow_origins=extra_origins,
@@ -21580,6 +21590,28 @@ class API:
             model_id,
         )
 
+    def _websocket_origin_trusted(self, websocket: WebSocket) -> bool:
+        """Return whether a WebSocket handshake's browser Origin is trusted.
+
+        CORS never applies to WebSockets, and the bridge's Origin-equals-Host
+        check alone cannot stop a DNS-rebound page, whose hostname appears in
+        both headers. Apply the same Origin rule as state-changing HTTP
+        requests (see ``BrowserOriginGuard``) before the bridge accepts.
+        """
+        if websocket.scope.get(OPERATOR_GATEWAY_AUTHORIZED_SCOPE_KEY) is True:
+            return True
+        client = websocket.client
+        raw_extra = os.environ.get("SKULK_CORS_ALLOWED_ORIGINS", "")
+        allowed = frozenset(
+            origin.strip().rstrip("/") for origin in raw_extra.split(",") if origin.strip()
+        )
+        return browser_origin_trusted(
+            client.host if client is not None else None,
+            websocket.headers.get("origin"),
+            self_host_names=self._known_self_host_names(),
+            allowed_origins=allowed,
+        )
+
     async def realtime_transcription(
         self,
         websocket: WebSocket,
@@ -21596,6 +21628,9 @@ class API:
             cancels it when the socket disconnects or reaches a terminal event.
         """
 
+        if not self._websocket_origin_trusted(websocket):
+            await websocket.close(code=1008, reason="cross-origin WebSocket denied")
+            return
         await RealtimeTranscriptionBridge(
             websocket=websocket,
             model=model,
@@ -21622,6 +21657,9 @@ class API:
             bounded provider transports and disconnect cancels active work.
         """
 
+        if not self._websocket_origin_trusted(websocket):
+            await websocket.close(code=1008, reason="cross-origin WebSocket denied")
+            return
         await RealtimeTranscriptionBridge(
             websocket=websocket,
             model=stt_model,

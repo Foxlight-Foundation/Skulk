@@ -326,15 +326,48 @@ def trusted_fabric_mutation_allowed(
 
     if forwarding_headers_present or not _is_trusted_fabric_host(client_host):
         return False
+    return browser_origin_trusted(client_host, origin, self_host_names=self_host_names)
+
+
+def browser_origin_trusted(
+    client_host: str | None,
+    origin: str | None,
+    *,
+    self_host_names: "AbstractSet[str] | None" = None,
+    allowed_origins: "AbstractSet[str] | None" = None,
+) -> bool:
+    """Return whether a browser Origin may drive this node.
+
+    This is the Origin half of :func:`trusted_fabric_mutation_allowed`, usable
+    on its own for routes that do not require a fabric socket peer. Requests
+    without an Origin are not browser cross-site requests and are allowed;
+    every browser sends Origin on cross-origin and state-changing requests.
+
+    Args:
+        client_host: Socket peer host reported by the ASGI server.
+        origin: Optional browser Origin header.
+        self_host_names: Lowercased hostnames this node knows as its own.
+        allowed_origins: Exact operator-allowlisted origins
+            (``SKULK_CORS_ALLOWED_ORIGINS``), without trailing slashes.
+
+    Returns:
+        ``True`` for an absent Origin, an allowlisted origin, a loopback origin
+        from a loopback peer, a private-LAN or CGNAT IPv4 literal origin, or a
+        hostname this node positively knows as its own. A DNS-rebound
+        attacker hostname matches none of these.
+    """
+
     if origin is None:
+        return True
+    if allowed_origins is not None and origin.rstrip("/") in allowed_origins:
         return True
     try:
         parsed_origin = urlsplit(origin)
+        origin_host = parsed_origin.hostname
     except ValueError:
         return False
     if parsed_origin.scheme not in {"http", "https"}:
         return False
-    origin_host = parsed_origin.hostname
     # A loopback Origin only proves the page came from the CLIENT's own
     # machine, so it is honored only when the socket peer is loopback too;
     # otherwise a page served from a user's localhost could drive mutations

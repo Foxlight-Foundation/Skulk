@@ -254,6 +254,35 @@ reports `running: false`, and `null` marks only an unexpected probe failure.
 
 For the full interactive reference with request/response schemas, see the [API Reference](/api/skulk-api).
 
+## Browser Origin Policy
+
+The API listens on every interface so the dashboard can be browsed from the
+LAN. CORS decides which browser origins may *read* responses; it does not stop
+a page from *sending* a request. Every state-changing request (`POST`, `PUT`,
+`PATCH`, `DELETE`) and every WebSocket handshake that carries an `Origin`
+header must therefore come from a trusted origin, or the node answers
+`403 Forbidden` (WebSockets close with code `1008`) before any handler runs:
+
+- a private-LAN or CGNAT IPv4 address (`10.0.0.0/8`, `172.16.0.0/12`,
+  `192.168.0.0/16`, `100.64.0.0/10`),
+- `localhost` or a loopback address, only when the request itself arrives over
+  loopback,
+- a hostname this node knows as its own (its hostname, short name, `.local`
+  name, and Tailscale MagicDNS name), or
+- an exact origin listed in `SKULK_CORS_ALLOWED_ORIGINS`.
+
+Requests without `Origin` (the CLI, SDKs, other nodes, the native app) and
+requests the authenticated operator gateway has already authorized are
+unaffected. `GET`, `HEAD` and `OPTIONS` are not inspected. A DNS-rebound
+page fails this check because its hostname is never one the node recognizes as
+its own, even though it appears in both `Origin` and `Host`. A browser UI on
+any other origin (a custom domain or reverse proxy) must be listed in
+`SKULK_CORS_ALLOWED_ORIGINS`, which it already needed to read responses.
+
+WebSocket handshakes (`/v1/realtime`, `/v1/fabric/chains/speech`) must also be
+same-origin: the `Origin` must name the same host and port as `Host`. An
+allowlisted origin therefore does not open these sockets from another origin.
+
 ## Operator Device Pairing
 
 Operator pairing is explicitly started on the host that will act as the
