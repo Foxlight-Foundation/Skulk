@@ -272,6 +272,10 @@ its own, even though it appears in both `Origin` and `Host`. A browser UI on
 any other origin (a custom domain or reverse proxy) must be listed in
 `SKULK_CORS_ALLOWED_ORIGINS`, which it already needed to read responses.
 
+WebSocket handshakes (`/v1/realtime`, `/v1/fabric/chains/speech`) must also be
+same-origin: the `Origin` must name the same host and port as `Host`. An
+allowlisted origin therefore does not open these sockets from another origin.
+
 ## Operator Device Pairing
 
 Operator pairing is explicitly started on the host that will act as the
