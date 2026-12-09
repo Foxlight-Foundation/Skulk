@@ -30,9 +30,10 @@ import tarfile
 import threading
 import time
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Final, Protocol, final
+from typing import Final, Literal, Protocol, cast, final
 
 import httpx
 from filelock import BaseFileLock, FileLock
@@ -76,6 +77,16 @@ _STAGING_PREFIX: Final = ".staging-"
 _DAMAGED_PREFIX: Final = ".damaged-"
 _REMOVING_PREFIX: Final = ".removing-"
 _LEFTOVER_PREFIXES: Final = (_STAGING_PREFIX, _DAMAGED_PREFIX, _REMOVING_PREFIX)
+_POINTER_TEMP_PREFIX: Final = f".{_POINTER_NAME}."
+_RECONCILE_LOCK_SECONDS: Final = 5.0
+
+InstallProgressCallback = Callable[
+    [Literal["downloading", "unpacking"], int, int], None
+]
+"""Progress callback receiving ``(phase, bytes_downloaded, bytes_total)``."""
+
+PointerCommitHook = Callable[[str | None, str], None]
+"""Called under the lane lock after verification and right before writing active.json."""
 
 
 def _refuse(code: EnginePackageRefusal, message: str) -> EnginePackageRefusedError:
@@ -135,6 +146,16 @@ class DirectoryPackageSource:
         self, request: EngineFileRequest, destination: Path, stop: threading.Event
     ) -> None:
         """Copy the named file out of the directory."""
+        self.fetch_with_progress(request, destination, stop)
+
+    def fetch_with_progress(
+        self,
+        request: EngineFileRequest,
+        destination: Path,
+        stop: threading.Event,
+        on_bytes: Callable[[int], None] | None = None,
+    ) -> None:
+        """Copy the named file out of the directory, reporting chunk progress."""
         origin = self.directory / request.filename
         if origin.is_symlink() or not origin.is_file():
             raise _refuse(
@@ -146,6 +167,8 @@ class DirectoryPackageSource:
                     if stop.is_set():
                         raise _refuse("install_cancelled", "installation cancelled")
                     writer.write(block)
+                    if on_bytes is not None:
+                        on_bytes(len(block))
         except OSError as error:
             raise _refuse(
                 "source_unavailable",
@@ -190,6 +213,16 @@ class HttpPackageSource:
         self, request: EngineFileRequest, destination: Path, stop: threading.Event
     ) -> None:
         """Stream the file to ``destination``, stopping at its signed size."""
+        self.fetch_with_progress(request, destination, stop)
+
+    def fetch_with_progress(
+        self,
+        request: EngineFileRequest,
+        destination: Path,
+        stop: threading.Event,
+        on_bytes: Callable[[int], None] | None = None,
+    ) -> None:
+        """Stream the file to ``destination``, reporting chunk progress."""
         address = request.url or self.base_url + request.filename
         received = 0
         try:
@@ -218,6 +251,8 @@ class HttpPackageSource:
                             f"{request.filename} is larger than the manifest signed",
                         )
                     writer.write(block)
+                    if on_bytes is not None:
+                        on_bytes(len(block))
         except (httpx.HTTPError, OSError) as error:
             raise _refuse(
                 "source_unavailable",
@@ -291,15 +326,21 @@ def _lock(lane_directory: Path) -> BaseFileLock:
     return FileLock(str(lane_directory / "install.lock"), timeout=_LOCK_SECONDS)
 
 
-def _sweep(lane_directory: Path) -> None:
+def _sweep(lane_directory: Path) -> bool:
     """Remove what an interrupted installation or removal left behind.
 
     Called only while holding the lane's lock, so nothing it removes is in
     use by another installation.
     """
+    cleaned = False
     for entry in lane_directory.iterdir():
         if entry.name.startswith(_LEFTOVER_PREFIXES):
             shutil.rmtree(entry, ignore_errors=True)
+            cleaned = True
+        elif entry.name.startswith(_POINTER_TEMP_PREFIX) and not entry.is_dir():
+            entry.unlink(missing_ok=True)
+            cleaned = True
+    return cleaned
 
 
 def _write_atomic(path: Path, content: bytes) -> None:
@@ -596,22 +637,55 @@ def _stage(
     source: EnginePackageSource,
     staging: Path,
     stop: threading.Event,
+    progress: InstallProgressCallback | None = None,
 ) -> None:
     """Fetch, check and lay out one generation inside ``staging``."""
     claims = package.claims
-    downloads = staging / "download"
-    for name in (*_TREE_DIRS, "download"):
+    downloads = staging / "dl"
+    for name in (*_TREE_DIRS, "dl"):
         _private_directory(staging / name)
+    requests = _requests(claims)
+    total_bytes = sum(req.size for req in requests)
+    downloaded_bytes = 0
+    if progress is not None:
+        progress("downloading", 0, total_bytes)
     fetched: dict[str, Path] = {}
-    for request in _requests(claims):
+    for index, request in enumerate(requests):
         if stop.is_set():
             raise _refuse("install_cancelled", "installation cancelled")
         if request.filename in fetched:
             raise _refuse("manifest_invalid", "the manifest names one file twice")
-        path = downloads / request.filename
-        source.fetch(request, path, stop)
+        # Keep scratch download file names compact so Windows hosts without
+        # LongPathsEnabled never hit MAX_PATH on long external wheel names.
+        path = downloads / f"f{index}"
+        fetcher = getattr(source, "fetch_with_progress", None)
+        if callable(fetcher):
+            file_before = downloaded_bytes
+
+            def _on_chunk(
+                delta: int, *, _base: int = file_before
+            ) -> None:
+                nonlocal downloaded_bytes
+                downloaded_bytes += delta
+                if progress is not None:
+                    progress("downloading", downloaded_bytes, total_bytes)
+
+            cast(
+                "Callable[[EngineFileRequest, Path, threading.Event, Callable[[int], None]], None]",
+                fetcher,
+            )(request, path, stop, _on_chunk)
+            downloaded_bytes = file_before + request.size
+        else:
+            source.fetch(request, path, stop)
+            downloaded_bytes += request.size
+            if progress is not None:
+                progress("downloading", downloaded_bytes, total_bytes)
         verify_engine_file(path, size=request.size, sha256=request.sha256)
         fetched[request.filename] = path
+    if stop.is_set():
+        raise _refuse("install_cancelled", "installation cancelled")
+    if progress is not None:
+        progress("unpacking", total_bytes, total_bytes)
     archive_path = fetched[claims.archive.filename]
     engine = staging / _ENGINE_DIR
     if claims.archive.filename.endswith(".zip"):
@@ -666,6 +740,7 @@ def install_engine_package(
     *,
     root: Path = ENGINE_PACKAGES_DIR,
     stop: threading.Event | None = None,
+    progress: InstallProgressCallback | None = None,
 ) -> InstalledEngine:
     """Install one verified package as a generation, beside any others.
 
@@ -707,6 +782,8 @@ def install_engine_package(
     target = lane_directory / package.digest
     with _lock(lane_directory):
         _sweep(lane_directory)
+        if cancel.is_set():
+            raise _refuse("install_cancelled", "installation cancelled")
         if target.exists():
             with contextlib.suppress(EnginePackageRefusedError):
                 return verify_installed_engine(target)
@@ -727,11 +804,11 @@ def install_engine_package(
                 f"the installation needs {needed} bytes free and the engines "
                 f"folder has {free}",
             )
-        tag = f"{package.digest[:16]}-{secrets.token_hex(4)}"
+        tag = f"{package.digest[:8]}-{secrets.token_hex(3)}"
         staging = lane_directory / f"{_STAGING_PREFIX}{tag}"
         _private_directory(staging)
         try:
-            _stage(package, source, staging, cancel)
+            _stage(package, source, staging, cancel, progress=progress)
             if target.exists():
                 # Present but not intact: set it aside rather than write into
                 # files a running engine may still have open.
@@ -854,6 +931,7 @@ def activate_engine_generation(
     digest: str,
     *,
     root: Path = ENGINE_PACKAGES_DIR,
+    before_commit: PointerCommitHook | None = None,
 ) -> InstalledEngine:
     """Make an installed generation the one new placements use.
 
@@ -868,20 +946,27 @@ def activate_engine_generation(
     with _lock(lane_directory):
         installed = verify_installed_engine(lane_directory / digest)
         pointer = _read_pointer(lane_directory)
+        current_active = None if pointer is None else pointer.active
+        if before_commit is not None:
+            before_commit(current_active, digest)
         if pointer is None or pointer.active != digest:
             _write_pointer(
                 lane_directory,
                 _Pointer(
                     schema_version=1,
                     active=digest,
-                    previous=None if pointer is None else pointer.active,
+                    previous=current_active,
                 ),
             )
         return installed
 
 
 def rollback_engine(
-    engine_id: str, lane: EngineLane, *, root: Path = ENGINE_PACKAGES_DIR
+    engine_id: str,
+    lane: EngineLane,
+    *,
+    root: Path = ENGINE_PACKAGES_DIR,
+    before_commit: PointerCommitHook | None = None,
 ) -> InstalledEngine:
     """Return to the generation that was active before the current one.
 
@@ -900,6 +985,8 @@ def rollback_engine(
                 "generation_missing", "there is no earlier generation to return to"
             )
         installed = verify_installed_engine(lane_directory / pointer.previous)
+        if before_commit is not None:
+            before_commit(pointer.active, pointer.previous)
         _write_pointer(
             lane_directory,
             _Pointer(schema_version=1, active=pointer.previous, previous=pointer.active),
@@ -937,7 +1024,7 @@ def remove_engine_generation(
                 "generation_missing", "that engine generation is not installed"
             )
         doomed = lane_directory / (
-            f"{_REMOVING_PREFIX}{digest[:16]}-{secrets.token_hex(4)}"
+            f"{_REMOVING_PREFIX}{digest[:8]}-{secrets.token_hex(3)}"
         )
         os.rename(target, doomed)
         if pointer is not None and pointer.previous == digest:
@@ -975,7 +1062,126 @@ def remove_engine_package(
         record.unlink(missing_ok=True)
         for digest in generations:
             doomed = lane_directory / (
-                f"{_REMOVING_PREFIX}{digest[:16]}-{secrets.token_hex(4)}"
+                f"{_REMOVING_PREFIX}{digest[:8]}-{secrets.token_hex(3)}"
             )
             os.rename(lane_directory / digest, doomed)
             shutil.rmtree(doomed, ignore_errors=True)
+
+
+def reconcile_engine_installations(*, root: Path = ENGINE_PACKAGES_DIR) -> int:
+    """Clean leftover staging trees and repair active/previous pointers on startup.
+
+    Removes partial ``.staging-*``, ``.damaged-*``, ``.removing-*`` directories
+    and leftover ``.active.json.*`` scratch files under every engine lane.
+    When ``previous`` names a missing or damaged generation, clears ``previous``
+    to ``None``. When ``active`` is missing or damaged after an interrupted
+    process crash while ``previous`` passes a full deep hash check, restores
+    ``active`` to ``previous``. A corrupt ``active.json`` or a damaged lane with
+    no intact ``previous`` is left in place so ``skulk doctor`` and node
+    inventory continue to surface the problem explicitly.
+
+    Returns:
+        Number of lanes where leftover entries or pointers were cleaned/repaired.
+    """
+    if not root.is_dir() or root.is_symlink():
+        return 0
+    repaired_lanes = 0
+    try:
+        engine_dirs = sorted(
+            entry
+            for entry in root.iterdir()
+            if entry.is_dir() and not entry.is_symlink() and "." in entry.name
+        )[:64]
+    except OSError:
+        return 0
+    valid_lanes = {"metal", "cuda", "rocm", "vulkan", "cpu"}
+    for engine_dir in engine_dirs:
+        try:
+            lane_dirs = sorted(
+                entry
+                for entry in engine_dir.iterdir()
+                if entry.name in valid_lanes
+                and entry.is_dir()
+                and not entry.is_symlink()
+            )
+        except OSError:
+            continue
+        for lane_dir in lane_dirs:
+            lane_changed = False
+            try:
+                lock = FileLock(
+                    str(lane_dir / "install.lock"),
+                    timeout=_RECONCILE_LOCK_SECONDS,
+                )
+                with lock:
+                    if _sweep(lane_dir):
+                        lane_changed = True
+                    try:
+                        pointer = _read_pointer(lane_dir)
+                    except EnginePackageRefusedError:
+                        pointer = None
+                    if pointer is not None:
+                        previous = pointer.previous
+                        if previous is not None:
+                            if previous == pointer.active:
+                                previous = None
+                            else:
+                                try:
+                                    prev_installed = verify_installed_engine(
+                                        lane_dir / previous, deep=False
+                                    )
+                                    if (
+                                        prev_installed.claims.engine_id
+                                        != engine_dir.name
+                                        or prev_installed.claims.lane
+                                        != lane_dir.name
+                                    ):
+                                        previous = None
+                                except EnginePackageRefusedError:
+                                    previous = None
+                        active_intact = False
+                        try:
+                            act_installed = verify_installed_engine(
+                                lane_dir / pointer.active, deep=False
+                            )
+                            active_intact = (
+                                act_installed.claims.engine_id == engine_dir.name
+                                and act_installed.claims.lane == lane_dir.name
+                            )
+                        except EnginePackageRefusedError:
+                            active_intact = False
+                        if active_intact:
+                            if previous != pointer.previous:
+                                _write_pointer(
+                                    lane_dir,
+                                    _Pointer(
+                                        schema_version=1,
+                                        active=pointer.active,
+                                        previous=previous,
+                                    ),
+                                )
+                                lane_changed = True
+                        elif previous is not None:
+                            with contextlib.suppress(EnginePackageRefusedError):
+                                verified_prev = verify_installed_engine(
+                                    lane_dir / previous, deep=True
+                                )
+                                if (
+                                    verified_prev.claims.engine_id
+                                    == engine_dir.name
+                                    and verified_prev.claims.lane == lane_dir.name
+                                ):
+                                    _write_pointer(
+                                        lane_dir,
+                                        _Pointer(
+                                            schema_version=1,
+                                            active=previous,
+                                            previous=None,
+                                        ),
+                                    )
+                                    lane_changed = True
+            except (OSError, TimeoutError):
+                continue
+            if lane_changed:
+                repaired_lanes += 1
+    return repaired_lanes

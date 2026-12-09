@@ -6,6 +6,7 @@ from loguru import logger
 
 from skulk.shared.backends import package_engine_of
 from skulk.shared.types.common import NodeId
+from skulk.shared.types.engine_pins import put_engine_package_pin
 from skulk.shared.types.events import (
     AceStepPreparationCompleted,
     AceStepPreparationRequested,
@@ -20,6 +21,11 @@ from skulk.shared.types.events import (
     EnginePackageChangeCompleted,
     EnginePackageChangeRequested,
     EnginePackageNeedStated,
+    EnginePackageOperationCancelRequested,
+    EnginePackageOperationCompleted,
+    EnginePackageOperationRequested,
+    EnginePackagePinRefused,
+    EnginePackagePinSet,
     Event,
     IndexedEvent,
     InputChunkReceived,
@@ -106,6 +112,10 @@ def event_apply(event: Event, state: State) -> State:
             | AceStepPreparationCompleted()
             | EnginePackageChangeRequested()
             | EnginePackageChangeCompleted()
+            | EnginePackagePinRefused()
+            | EnginePackageOperationRequested()
+            | EnginePackageOperationCancelRequested()
+            | EnginePackageOperationCompleted()
             | ChunkGenerated()
             | TaskAcknowledged()
             | InputChunkReceived()
@@ -149,6 +159,8 @@ def event_apply(event: Event, state: State) -> State:
             return state.model_copy(update={"tracing_enabled": event.enabled})
         case ModelEngineOrderChanged():
             return apply_model_engine_order_changed(event, state)
+        case EnginePackagePinSet():
+            return apply_engine_package_pin_set(event, state)
         case ModelTrustApprovalChanged():
             approvals = set(state.model_trust_approved_remote_code_identities)
             if event.approved:
@@ -515,6 +527,16 @@ def apply_model_engine_order_changed(
     else:
         orders.pop(event.model_id, None)
     return state.model_copy(update={"model_engine_orders": orders})
+
+
+def apply_engine_package_pin_set(
+    event: EnginePackagePinSet, state: State
+) -> State:
+    """Apply a revisioned pin or explicit unpin tombstone monotonically."""
+    pins = put_engine_package_pin(state.engine_package_pins, event.pin)
+    if pins == state.engine_package_pins:
+        return state
+    return state.model_copy(update={"engine_package_pins": pins})
 
 
 def apply_node_timed_out(event: NodeTimedOut, state: State) -> State:

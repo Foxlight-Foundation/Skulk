@@ -85,6 +85,7 @@ from skulk.shared.types.engine_orders import (
     layered_engine_order,
     model_engine_order,
 )
+from skulk.shared.types.engine_pins import EnginePackagePinMap
 from skulk.shared.types.events import (
     Event,
     InstanceCreated,
@@ -350,6 +351,7 @@ def add_instance_to_placements(
     model_engine_orders: Mapping[ModelId, Sequence[str]] | None = None,
     package_needs: Mapping[RunnerId, int] | None = None,
     shared_gpu_memory: Mapping[NodeId, Memory] | None = None,
+    engine_package_pins: EnginePackagePinMap | None = None,
 ) -> Mapping[InstanceId, Instance]:
     """Validate and add one caller-specified exact instance placement.
 
@@ -438,6 +440,10 @@ def add_instance_to_placements(
         command.instance,
         approved_remote_code_identities,
     )
+    if node_resources is not None and engine_package_pins:
+        node_resources = with_engine_package_pins(
+            node_resources, engine_package_pins
+        )
     if not isinstance(command.instance, LlamaRpcInstance):
         resolved_shards = dict(assignments.runner_to_shard)
         for node_id, runner_id in assignments.node_to_runner.items():
@@ -551,6 +557,39 @@ def add_instance_to_placements(
                     build = _comfy_placement_build(shard.model_card, shard.resolved_backend, resources)
                     if build is not None:
                         resolved_shards[runner_id] = shard.model_copy(update={"resolved_engine_build": build})
+                elif package_engine_of(shard.resolved_backend) is not None:
+                    if resources is None:
+                        raise PlacementError(
+                            "Backend telemetry is required for exact engine package placement"
+                        )
+                    build = resources.engine_builds.get(shard.resolved_backend) or (
+                        resources.installable_engine_builds.get(shard.resolved_backend)
+                        if shard.resolved_backend in resources.on_demand_backends
+                        else None
+                    )
+                    if build is None:
+                        raise PlacementError(
+                            "Exact engine package placement lacks a usable or pinned build on the target node"
+                        )
+                    if (
+                        shard.resolved_engine_build is not None
+                        and shard.resolved_engine_build != build
+                        and any(
+                            pin.backend_tag == shard.resolved_backend
+                            and pin.pinned_build == build
+                            for pin in (engine_package_pins or {})
+                            .get(node_id, {})
+                            .values()
+                        )
+                    ):
+                        raise PlacementError(
+                            f"Engine package {shard.resolved_backend} on {node_id} "
+                            f"is pinned to build {build[:12]}"
+                        )
+                    if shard.resolved_engine_build is None:
+                        resolved_shards[runner_id] = shard.model_copy(
+                            update={"resolved_engine_build": build}
+                        )
                 continue
             if resources is None:
                 # Production callers always supply resources. Retain the legacy
@@ -604,6 +643,20 @@ def add_instance_to_placements(
                 build = _comfy_placement_build(shard.model_card, backend, resources)
                 if build is not None:
                     updates["resolved_engine_build"] = build
+            if (
+                package_engine_of(backend) is not None
+                and shard.resolved_engine_build is None
+            ):
+                build = resources.engine_builds.get(backend) or (
+                    resources.installable_engine_builds.get(backend)
+                    if backend in resources.on_demand_backends
+                    else None
+                )
+                if build is None:
+                    raise PlacementError(
+                        "Engine package placement lacks its exact package build"
+                    )
+                updates["resolved_engine_build"] = build
             resolved_shards[runner_id] = shard.model_copy(update=updates)
         assignments = assignments.model_copy(
             update={"runner_to_shard": resolved_shards}
@@ -1085,6 +1138,26 @@ def without_engine_packages(
     return {**node_resources, **changed} if changed else node_resources
 
 
+def with_engine_package_pins(
+    node_resources: Mapping[NodeId, NodeResources],
+    engine_package_pins: EnginePackagePinMap | None,
+) -> Mapping[NodeId, NodeResources]:
+    """Constrain advertised engine package builds on each node to active pins."""
+    if not engine_package_pins:
+        return node_resources
+    from skulk.engines.on_demand import constrain_resources_to_pins
+
+    changed: dict[NodeId, NodeResources] = {}
+    for node_id, resources in node_resources.items():
+        pins_for_node = engine_package_pins.get(node_id)
+        if not pins_for_node:
+            continue
+        constrained = constrain_resources_to_pins(resources, pins_for_node)
+        if constrained is not resources:
+            changed[node_id] = constrained
+    return {**node_resources, **changed} if changed else node_resources
+
+
 def _cycle_built_in_engine_score(
     cycle: Cycle,
     card: ModelCard,
@@ -1501,6 +1574,7 @@ def place_instance(
     model_engine_orders: Mapping[ModelId, Sequence[str]] | None = None,
     package_needs: Mapping[RunnerId, int] | None = None,
     shared_gpu_memory: Mapping[NodeId, Memory] | None = None,
+    engine_package_pins: EnginePackagePinMap | None = None,
 ) -> dict[InstanceId, Instance]:
     # One order ranks this placement's engines everywhere below: an order given
     # for this launch, then the person's order for the model, then the card's
@@ -1510,6 +1584,10 @@ def place_instance(
     )
     unsupporting_builds: frozenset[str] = frozenset()
     if node_resources is not None:
+        if engine_package_pins:
+            node_resources = with_engine_package_pins(
+                node_resources, engine_package_pins
+            )
         # An engine package build that refused this model as unsupported is
         # not on offer for it, so the next engine in the order is chosen. A
         # cluster where no build refused anything keeps the mapping it passed.

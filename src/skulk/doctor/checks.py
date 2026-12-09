@@ -554,8 +554,9 @@ def _check_engine_packages(facts: NodeFacts) -> Sequence[CheckResult]:
     held = [package for package in facts.engine_packages if package.status != "offered"]
     offered = len(facts.engine_packages) - len(held)
     usable = [package for package in held if package.status == "active"]
+    staged = [package for package in held if package.status == "staged"]
     results: list[CheckResult] = []
-    if usable or not held:
+    if usable or staged or not held:
         named = ", ".join(
             f"{_engine_package_name(package)} {package.engine_version or ''}".strip()
             for package in usable[:_ENGINE_PACKAGES_NAMED]
@@ -564,6 +565,8 @@ def _check_engine_packages(facts: NodeFacts) -> Sequence[CheckResult]:
         detail = (
             f"usable: {named}" + (f" and {more} more" if more > 0 else "")
             if usable
+            else f"{len(staged)} staged on disk (none active yet)"
+            if staged
             else "none installed"
         )
         if offered:

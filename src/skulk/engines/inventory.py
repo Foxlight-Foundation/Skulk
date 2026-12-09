@@ -27,6 +27,7 @@ from skulk.provisioning.engine_install import (
     ENGINE_PACKAGES_DIR,
     InstalledEngine,
     active_engine,
+    active_engine_generation,
     installed_engine_generations,
     rollback_engine_generation,
     verify_installed_engine,
@@ -277,10 +278,12 @@ def _lane_builds(
 def _held_packages(
     inventory: EnginePackageInventory, root: Path
 ) -> tuple[NodeEnginePackage, ...]:
-    """Every lane with an active generation, as the engines report shows it."""
+    """Every lane on disk (active, staged or unusable), as the engines report shows it."""
     held: list[NodeEnginePackage] = []
+    seen_lanes: set[tuple[str, str]] = set()
     for tag, installed in inventory.active.items():
         claims = installed.claims
+        seen_lanes.add((claims.engine_id, claims.lane))
         builds, rollback = _lane_builds(claims.engine_id, claims.lane, root)
         held.append(
             NodeEnginePackage(
@@ -298,6 +301,7 @@ def _held_packages(
             )
         )
     for entry in inventory.unusable:
+        seen_lanes.add((entry.engine_id, entry.lane))
         builds, rollback = _lane_builds(entry.engine_id, entry.lane, root)
         held.append(
             NodeEnginePackage(
@@ -310,6 +314,50 @@ def _held_packages(
                 problem=entry.reason,
             )
         )
+    if not engine_packages_disabled() and root.is_dir():
+        try:
+            engine_directories = sorted(
+                candidate
+                for candidate in root.iterdir()
+                if candidate.is_dir()
+                and not candidate.is_symlink()
+                and _valid_engine_id(candidate.name)
+            )[:_MAX_ENGINES]
+        except OSError:
+            engine_directories = []
+        for engine_directory in engine_directories:
+            try:
+                lane_directories = sorted(engine_directory.iterdir())
+            except OSError:
+                continue
+            for lane_directory in lane_directories:
+                if (
+                    lane_directory.name not in _LANES
+                    or not lane_directory.is_dir()
+                    or lane_directory.is_symlink()
+                    or (engine_directory.name, lane_directory.name) in seen_lanes
+                ):
+                    continue
+                lane = cast(EngineLane, lane_directory.name)
+                if (
+                    active_engine_generation(
+                        engine_directory.name, lane, root=root
+                    )
+                    is not None
+                ):
+                    continue
+                builds, _ = _lane_builds(engine_directory.name, lane, root)
+                if not builds:
+                    continue
+                held.append(
+                    NodeEnginePackage(
+                        engine_id=engine_directory.name,
+                        lane=lane,
+                        backend_tag=f"{engine_directory.name.split('.', 1)[1]}-{lane}",
+                        status="staged",
+                        installed_builds=builds,
+                    )
+                )
     held.sort(key=lambda package: (package.engine_id, package.lane))
     return tuple(held[:MAX_NODE_ENGINE_PACKAGES])
 
