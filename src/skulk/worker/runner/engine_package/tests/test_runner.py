@@ -78,8 +78,16 @@ MODEL = ModelId("org/model")
 INSTANCE = InstanceId("instance-a")
 
 ENGINE_ADAPTER = rb"""
-import json, os, socket, struct, subprocess, sys, threading, time
+import json, os, socket, socketserver, struct, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class _LoopbackHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
 digest = os.environ["SKULK_ENGINE_BUILD_DIGEST"]
 config = {"mode": "normal", "record": None}
