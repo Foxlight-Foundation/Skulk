@@ -38,6 +38,7 @@ from skulk.provisioning.tests.engine_package_fixtures import (
     NOW,
     PUBLISHER,
     engine_claims,
+    engine_descriptor_v2,
     public_hex,
     sign_engine_claims,
 )
@@ -49,7 +50,9 @@ LIBRARY = b"library bytes " * 64
 ADAPTER = b"print('adapter')\n"
 REQUIREMENT = b"pinned requirement bytes " * 32
 PACKAGE_HOST = "https://packages.example.invalid/engines/"
-REQUIREMENT_URL = "https://vendor.example.invalid/whl/vendor_runtime-1.0-py3-none-any.whl"
+REQUIREMENT_URL = (
+    "https://vendor.example.invalid/whl/vendor_runtime-1.0-py3-none-any.whl"
+)
 
 
 class _Member(NamedTuple):
@@ -380,9 +383,9 @@ def test_only_the_named_members_of_a_pinned_wheel_are_kept(
     assert (folder / "_vendor/bin/tool").stat().st_mode & 0o777 == 0o700
     assert (folder / "_vendor/lib/libruntime.so.7").stat().st_mode & 0o777 == 0o600
     # The distribution itself is not kept beside what was taken from it.
-    assert sorted(entry.name for entry in (installed.root / "requirements").iterdir()) == [
-        "vendor-runtime"
-    ]
+    assert sorted(
+        entry.name for entry in (installed.root / "requirements").iterdir()
+    ) == ["vendor-runtime"]
     assert verify_installed_engine(installed.root).digest == built.package.digest
 
 
@@ -412,7 +415,10 @@ def test_a_changed_unpacked_member_is_noticed(
         (WHEEL_MEMBERS, _unpack([*NAMED_MEMBERS, "_vendor/lib/libmissing.so"], 10**6)),
         # A named member that is a link.
         (
-            (*WHEEL_MEMBERS, _Member("_vendor/lib/link.so", b"libruntime.so.7", 0o120777)),
+            (
+                *WHEEL_MEMBERS,
+                _Member("_vendor/lib/link.so", b"libruntime.so.7", 0o120777),
+            ),
             _unpack(["_vendor/lib/link.so"], 10**6),
         ),
         # The named members are larger than the manifest declared.
@@ -457,7 +463,9 @@ def test_the_free_space_check_counts_what_will_be_unpacked(
         del path
         return _Usage(total=10**13, used=0, free=declared)
 
-    monkeypatch.setattr(engine_install.shutil, "disk_usage", room_for_the_kept_file_only)
+    monkeypatch.setattr(
+        engine_install.shutil, "disk_usage", room_for_the_kept_file_only
+    )
 
     assert _refused(unpacked, packages) == "insufficient_space"
     install_engine_package(
@@ -751,3 +759,121 @@ def test_a_bad_answer_over_https_installs_nothing(
 def test_the_package_host_must_be_https() -> None:
     with pytest.raises(ValueError, match="HTTPS"):
         HttpPackageSource("http://packages.example.invalid/engines/")
+
+
+def _build_v2(
+    root: Path,
+    key: Ed25519PrivateKey,
+    *,
+    raw_descriptor: bytes | None = None,
+    generation: int = 2,
+) -> _Built:
+    import json
+
+    from skulk.extensions.runtime_artifacts import canonical_json
+
+    content = _tar(GOOD_MEMBERS)
+    descriptor_bytes = (
+        canonical_json(engine_descriptor_v2())
+        if raw_descriptor is None
+        else raw_descriptor
+    )
+    files = root / f"import-v2-{generation}"
+    files.mkdir(parents=True, exist_ok=True)
+    (files / "engine.tar.gz").write_bytes(content)
+    (files / "adapter.py").write_bytes(ADAPTER)
+    (files / "descriptor.json").write_bytes(descriptor_bytes)
+    (files / "vendor_runtime-1.0-py3-none-any.whl").write_bytes(REQUIREMENT)
+    claims = engine_claims()
+    claims["schema_version"] = 2
+    claims["generation"] = generation
+    claims["skulk_versions"] = ">=2.5.0,<3"
+    claims["control_protocol"] = {"minimum": 2, "maximum": 2}
+    claims["archive"] = {
+        "filename": "engine.tar.gz",
+        "size": len(content),
+        "sha256": _sha256(content),
+        "unpacked_size": 1_000_000,
+        "executable": "bin/engine",
+    }
+    claims["adapter"] = {
+        "filename": "adapter.py",
+        "size": len(ADAPTER),
+        "sha256": _sha256(ADAPTER),
+        "kind": "python",
+        "python_requires": ">=3.12",
+    }
+    claims["descriptor"] = {
+        "filename": "descriptor.json",
+        "size": len(descriptor_bytes),
+        "sha256": _sha256(descriptor_bytes),
+    }
+    claims["external_requirements"] = [
+        {
+            "name": "vendor-runtime",
+            "version": "1.0",
+            "filename": "vendor_runtime-1.0-py3-none-any.whl",
+            "size": len(REQUIREMENT),
+            "sha256": _sha256(REQUIREMENT),
+            "url": REQUIREMENT_URL,
+        }
+    ]
+    _ = json.dumps(claims)
+    trust = RuntimeTrust(
+        revision=1, expires_at=NOW + 86_400, publishers={PUBLISHER: public_hex(key)}
+    )
+    package = verify_engine_manifest(sign_engine_claims(key, claims), trust, now=NOW)
+    return _Built(package, files)
+
+
+def test_schema_2_install_verifies_and_retains_descriptor_alongside_manifest(
+    tmp_path: Path, key: Ed25519PrivateKey, packages: Path
+) -> None:
+    """VE2: Schema 2 installs descriptor.json beside manifest.json; Schema 1 has None."""
+    v1_built = _build(tmp_path, key, generation=1)
+    v1_installed = install_engine_package(
+        v1_built.package, DirectoryPackageSource(v1_built.files), root=packages
+    )
+    assert v1_installed.descriptor is None
+    assert not (v1_installed.root / "descriptor.json").exists()
+
+    v2_built = _build_v2(tmp_path, key, generation=2)
+    v2_installed = install_engine_package(
+        v2_built.package, DirectoryPackageSource(v2_built.files), root=packages
+    )
+    assert v2_installed.descriptor is not None
+    assert v2_installed.descriptor.schema_version == 2
+    assert v2_installed.descriptor.artifact_formats == ("safetensors",)
+    assert (v2_installed.root / "descriptor.json").is_file()
+    rechecked = verify_installed_engine(v2_installed.root, deep=True)
+    assert rechecked.descriptor == v2_installed.descriptor
+
+    # Altering or deleting descriptor.json is caught even on the quick (deep=False) check.
+    descriptor_file = v2_installed.root / "descriptor.json"
+    original = descriptor_file.read_bytes()
+    descriptor_file.write_bytes(original[:-1] + b" ")
+    with pytest.raises(EnginePackageRefusedError) as altered:
+        verify_installed_engine(v2_installed.root, deep=False)
+    assert altered.value.code == "installation_damaged"
+
+    descriptor_file.unlink()
+    with pytest.raises(EnginePackageRefusedError) as missing:
+        verify_installed_engine(v2_installed.root, deep=False)
+    assert missing.value.code == "installation_damaged"
+
+    # Planting an unsigned descriptor.json in a Schema 1 generation is also refused.
+    (v1_installed.root / "descriptor.json").write_bytes(original)
+    with pytest.raises(EnginePackageRefusedError) as planted:
+        verify_installed_engine(v1_installed.root, deep=False)
+    assert planted.value.code == "installation_damaged"
+
+
+def test_schema_2_invalid_descriptor_fails_before_committing_installation(
+    tmp_path: Path, key: Ed25519PrivateKey, packages: Path
+) -> None:
+    """A signed descriptor whose contents violate Schema 2 never commits to disk."""
+    bad_bytes = b'{"schema_version": 2, "allowed_models": ["org/model"]}'
+    built = _build_v2(tmp_path, key, raw_descriptor=bad_bytes, generation=3)
+
+    assert _refused(built, packages) == "descriptor_invalid"
+    assert _leftovers(packages) == ["install.lock"]

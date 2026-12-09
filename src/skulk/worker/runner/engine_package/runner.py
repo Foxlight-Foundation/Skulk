@@ -61,13 +61,16 @@ from skulk.engines.adapter import (
     AdapterRefusedError,
     AdapterSession,
 )
+from skulk.engines.descriptor import EngineOptionsError, negotiate_operation
 from skulk.engines.dialect import unsupported_request_reason
+from skulk.engines.estimate import bind_descriptor_load_settings
 from skulk.engines.launch import (
     ENGINE_STATE_DIR,
     adapter_session,
     engine_state_directory,
     plan_adapter_launch,
 )
+from skulk.engines.protocol import verify_applied_settings
 from skulk.provisioning.engine_install import InstalledEngine
 from skulk.shared.backends import (
     ENGINE_UNAVAILABLE_FAILURE_MARKER,
@@ -450,9 +453,25 @@ class Runner(ServedConcurrentDispatch):
         self.update_status(RunnerLoading())
         self.acknowledge_task(task)
         installed, state_directory = self._package()
-        model, settings = package_load_request(
-            self.shard_metadata, self.context_token_limit, installed.claims.drafting
-        )
+        if installed.descriptor is not None:
+            chat_op = negotiate_operation(installed.descriptor, "chat")
+            if not chat_op.supported:
+                raise RuntimeError(
+                    engine_load_refusal(
+                        chat_op.refusal_code or "feature_unsupported",
+                        chat_op.reason
+                        or "the package does not support chat on this host",
+                    )
+                )
+        try:
+            model, raw_settings = package_load_request(
+                self.shard_metadata,
+                self.context_token_limit,
+                installed.claims.drafting,
+            )
+            settings = bind_descriptor_load_settings(raw_settings, installed.descriptor)
+        except EngineOptionsError as error:
+            raise RuntimeError(engine_load_refusal(error.code, error.message)) from None
         try:
             with runner_phase(
                 "load_model",
@@ -466,6 +485,13 @@ class Runner(ServedConcurrentDispatch):
                 launch = plan_adapter_launch(installed, state_directory=state_directory)
                 session = self._stack.enter_context(adapter_session(launch))
                 self._session = session
+                if settings.options and (session.version or 1) < 2:
+                    raise RuntimeError(
+                        engine_load_refusal(
+                            "settings_invalid",
+                            "adapter negotiated control protocol 1, which cannot apply engine options",
+                        )
+                    )
                 try:
                     loaded = session.load(
                         instance_id=self._instance_key, model=model, settings=settings
@@ -474,16 +500,15 @@ class Runner(ServedConcurrentDispatch):
                     raise RuntimeError(
                         engine_load_refusal(refused.code, refused.reason)
                     ) from None
-                if loaded.applied != settings:
+                drift = verify_applied_settings(
+                    settings,
+                    loaded.applied,
+                    protocol_version=session.version or 1,
+                )
+                if drift is not None:
                     # The engine sized itself differently from what admission
                     # counted. Serving on would overbook or under-serve.
-                    raise RuntimeError(
-                        engine_load_refusal(
-                            "settings_changed",
-                            f"the engine took {loaded.applied.model_dump()} where "
-                            f"{settings.model_dump()} was admitted",
-                        )
-                    )
+                    raise RuntimeError(engine_load_refusal("settings_changed", drift))
         except Exception:
             self._teardown_server()
             raise

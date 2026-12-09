@@ -38,6 +38,10 @@ import httpx
 from filelock import BaseFileLock, FileLock
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from skulk.engines.descriptor import (
+    EnginePackageDescriptor,
+    parse_engine_descriptor,
+)
 from skulk.extensions.runtime_artifacts import Digest
 from skulk.provisioning.engine_packages import (
     EngineLane,
@@ -66,6 +70,7 @@ _MAX_TREE_ENTRIES: Final = 50_000
 _INVENTORY_BYTES: Final = 16 * 1024 * 1024
 _LOCK_SECONDS: Final = 600.0
 _MANIFEST_NAME: Final = "manifest.json"
+_DESCRIPTOR_NAME: Final = "descriptor.json"
 _INVENTORY_NAME: Final = "installed.json"
 _POINTER_NAME: Final = "active.json"
 _ENGINE_DIR: Final = "engine"
@@ -268,6 +273,7 @@ class InstalledEngine:
         adapter: The adapter program.
         requirements: Each pinned requirement by its file name: the kept
             file, or the folder its named members were unpacked into.
+        descriptor: Verified Schema 2 package descriptor, or ``None`` for Schema 1.
     """
 
     root: Path
@@ -276,6 +282,7 @@ class InstalledEngine:
     executable: Path
     adapter: Path
     requirements: dict[str, Path]
+    descriptor: EnginePackageDescriptor | None = None
 
 
 def _lane_directory(root: Path, engine_id: str, lane: EngineLane) -> Path:
@@ -363,9 +370,7 @@ def _tree(generation: Path, *, hashes: bool) -> tuple[_InventoryEntry, ...]:
                         f"{relative} is not a regular file or a link",
                     )
                 if len(entries) > _MAX_TREE_ENTRIES:
-                    raise _refuse(
-                        "archive_corrupt", "the package holds too many files"
-                    )
+                    raise _refuse("archive_corrupt", "the package holds too many files")
     return tuple(sorted(entries, key=lambda entry: entry.path))
 
 
@@ -401,7 +406,8 @@ def _unpack_tar(
                 archive.extract(member, destination, filter="data")
     except (tarfile.TarError, OSError) as error:
         raise _refuse(
-            "archive_corrupt", f"the archive could not be unpacked ({type(error).__name__})"
+            "archive_corrupt",
+            f"the archive could not be unpacked ({type(error).__name__})",
         ) from None
 
 
@@ -434,7 +440,8 @@ def _unpack_zip(
                 _write_zip_member(archive, member, target)
     except (zipfile.BadZipFile, OSError) as error:
         raise _refuse(
-            "archive_corrupt", f"the archive could not be unpacked ({type(error).__name__})"
+            "archive_corrupt",
+            f"the archive could not be unpacked ({type(error).__name__})",
         ) from None
 
 
@@ -448,9 +455,7 @@ def _write_zip_member(
         while block := reader.read(_BLOCK_BYTES):
             written += len(block)
             if written > member.file_size:
-                raise _refuse(
-                    "archive_corrupt", "a zip member exceeds its stated size"
-                )
+                raise _refuse("archive_corrupt", "a zip member exceeds its stated size")
             writer.write(block)
     target.chmod(0o700 if (member.external_attr >> 16) & stat.S_IXUSR else 0o600)
 
@@ -493,7 +498,9 @@ def _unpack_members(
                         f"the members named in {distribution.name} unpack to "
                         "more than the manifest declared",
                     )
-                _write_zip_member(archive, member, destination.joinpath(*relative.parts))
+                _write_zip_member(
+                    archive, member, destination.joinpath(*relative.parts)
+                )
     except (zipfile.BadZipFile, OSError) as error:
         raise _refuse(
             "archive_corrupt",
@@ -501,7 +508,12 @@ def _unpack_members(
         ) from None
 
 
-def _installed(generation: Path, claims: EnginePackageClaims, digest: str) -> InstalledEngine:
+def _installed(
+    generation: Path,
+    claims: EnginePackageClaims,
+    digest: str,
+    descriptor: EnginePackageDescriptor | None = None,
+) -> InstalledEngine:
     return InstalledEngine(
         root=generation,
         claims=claims,
@@ -514,6 +526,7 @@ def _installed(generation: Path, claims: EnginePackageClaims, digest: str) -> In
             / (requirement.filename if requirement.unpack is None else requirement.name)
             for requirement in claims.external_requirements
         },
+        descriptor=descriptor,
     )
 
 
@@ -563,15 +576,65 @@ def verify_installed_engine(generation: Path, *, deep: bool = True) -> Installed
         recorded = tuple(
             entry.model_copy(update={"sha256": None}) for entry in inventory.files
         )
-    if inventory.manifest_digest != digest or _tree(generation, hashes=deep) != recorded:
+    if (
+        inventory.manifest_digest != digest
+        or _tree(generation, hashes=deep) != recorded
+    ):
         raise _refuse(
             "installation_damaged",
             "the generation's files differ from what was installed",
         )
-    return _installed(generation, claims, digest)
+    descriptor_path = generation / _DESCRIPTOR_NAME
+    descriptor: EnginePackageDescriptor | None = None
+    if claims.descriptor is None:
+        if descriptor_path.exists() or descriptor_path.is_symlink():
+            raise _refuse(
+                "installation_damaged",
+                "the generation holds an unexpected descriptor file",
+            )
+    else:
+        if descriptor_path.is_symlink() or not descriptor_path.is_file():
+            raise _refuse(
+                "installation_damaged",
+                "the generation has lost its descriptor",
+            )
+        try:
+            raw_descriptor = descriptor_path.read_bytes()
+        except OSError:
+            raise _refuse(
+                "installation_damaged",
+                "the generation's descriptor could not be read",
+            ) from None
+        if (
+            len(raw_descriptor) != claims.descriptor.size
+            or hashlib.sha256(raw_descriptor).hexdigest() != claims.descriptor.sha256
+        ):
+            raise _refuse(
+                "installation_damaged",
+                "the generation's descriptor does not match its signed manifest",
+            )
+        try:
+            descriptor = parse_engine_descriptor(raw_descriptor)
+        except EnginePackageRefusedError:
+            raise _refuse(
+                "installation_damaged",
+                "the generation's descriptor is not readable",
+            ) from None
+    return _installed(generation, claims, digest, descriptor)
 
 
 def _requests(claims: EnginePackageClaims) -> tuple[EngineFileRequest, ...]:
+    descriptor_requests = (
+        ()
+        if claims.descriptor is None
+        else (
+            EngineFileRequest(
+                claims.descriptor.filename,
+                claims.descriptor.size,
+                claims.descriptor.sha256,
+            ),
+        )
+    )
     return (
         EngineFileRequest(
             claims.archive.filename, claims.archive.size, claims.archive.sha256
@@ -579,6 +642,7 @@ def _requests(claims: EnginePackageClaims) -> tuple[EngineFileRequest, ...]:
         EngineFileRequest(
             claims.adapter.filename, claims.adapter.size, claims.adapter.sha256
         ),
+        *descriptor_requests,
         *(
             EngineFileRequest(
                 requirement.filename,
@@ -612,6 +676,16 @@ def _stage(
         source.fetch(request, path, stop)
         verify_engine_file(path, size=request.size, sha256=request.sha256)
         fetched[request.filename] = path
+    raw_descriptor: bytes | None = None
+    if claims.descriptor is not None:
+        try:
+            raw_descriptor = fetched[claims.descriptor.filename].read_bytes()
+        except OSError as error:
+            raise _refuse(
+                "archive_corrupt",
+                f"{claims.descriptor.filename} could not be read ({error.strerror})",
+            ) from None
+        _ = parse_engine_descriptor(raw_descriptor)
     archive_path = fetched[claims.archive.filename]
     engine = staging / _ENGINE_DIR
     if claims.archive.filename.endswith(".zip"):
@@ -632,8 +706,10 @@ def _stage(
     os.replace(fetched[claims.adapter.filename], adapter)
     adapter.chmod(0o700 if claims.adapter.kind == "native" else 0o600)
     for requirement in claims.external_requirements:
-        kept = staging / _REQUIREMENTS_DIR / (
-            requirement.filename if requirement.unpack is None else requirement.name
+        kept = (
+            staging
+            / _REQUIREMENTS_DIR
+            / (requirement.filename if requirement.unpack is None else requirement.name)
         )
         if kept.exists() or kept.is_symlink():
             raise _refuse(
@@ -651,6 +727,10 @@ def _stage(
             )
     shutil.rmtree(downloads)
     _write_atomic(staging / _MANIFEST_NAME, package.document)
+    if raw_descriptor is not None:
+        descriptor_target = staging / _DESCRIPTOR_NAME
+        _write_atomic(descriptor_target, raw_descriptor)
+        descriptor_target.chmod(0o600)
     inventory = _Inventory(
         schema_version=1,
         manifest_digest=package.digest,
@@ -902,7 +982,9 @@ def rollback_engine(
         installed = verify_installed_engine(lane_directory / pointer.previous)
         _write_pointer(
             lane_directory,
-            _Pointer(schema_version=1, active=pointer.previous, previous=pointer.active),
+            _Pointer(
+                schema_version=1, active=pointer.previous, previous=pointer.active
+            ),
         )
         return installed
 

@@ -274,9 +274,7 @@ def test_a_build_named_after_a_built_in_engine_is_never_offered(
     assert _offers(key, _entry(engine_id="foxlight.llama_server")) == {}
 
 
-def _client(
-    tmp_path: Path, served: list[bytes | int | Exception]
-) -> EngineIndexClient:
+def _client(tmp_path: Path, served: list[bytes | int | Exception]) -> EngineIndexClient:
     """A client whose store answers with the next item each time it is asked."""
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -377,7 +375,10 @@ def test_a_damaged_kept_copy_is_not_used_and_does_not_block_renewal(
 ) -> None:
     client = _client(
         tmp_path,
-        [_signed(key, _claims(_entry(), revision=5)), _signed(key, _claims(revision=2))],
+        [
+            _signed(key, _claims(_entry(), revision=5)),
+            _signed(key, _claims(revision=2)),
+        ],
     )
     client.load(_trust(key), offline=False, now=NOW)
     kept = client.retained_path.read_text()
@@ -391,3 +392,32 @@ def test_a_damaged_kept_copy_is_not_used_and_does_not_block_renewal(
 def test_the_store_address_must_be_https(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="HTTPS"):
         EngineIndexClient(tmp_path, base_url="http://store.invalid/engines")
+
+
+def test_index_v1_wire_shape_coexists_across_v1_and_v2_hosts(
+    key: Ed25519PrivateKey,
+) -> None:
+    """VE3, AC11: index-v1.json keeps one wire shape while filtering v1 vs v2 builds per host."""
+    v1_build = _entry(
+        generation=1,
+        skulk_versions=">=2.0.3,<3",
+        control_protocol={"minimum": 1, "maximum": 1},
+        manifest_digest="1" * 64,
+        directory="foxlight.tensorfold/rocm/" + "1" * 64,
+    )
+    v2_build = _entry(
+        generation=2,
+        skulk_versions=">=2.5.0,<3",
+        control_protocol={"minimum": 2, "maximum": 2},
+        manifest_digest="2" * 64,
+        directory="foxlight.tensorfold/rocm/" + "2" * 64,
+    )
+    v1_host = dataclasses.replace(HOST, skulk_version="2.0.3", control_protocols=(1, 1))
+    v2_host = dataclasses.replace(HOST, skulk_version="2.5.0", control_protocols=(1, 2))
+
+    assert _offers(key, v1_build, v2_build, host=v1_host) == {
+        "tensorfold-rocm": "1" * 64
+    }
+    assert _offers(key, v1_build, v2_build, host=v2_host) == {
+        "tensorfold-rocm": "2" * 64
+    }

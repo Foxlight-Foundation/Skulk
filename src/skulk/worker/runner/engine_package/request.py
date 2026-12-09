@@ -9,6 +9,7 @@ receives.
 from typing import Final
 
 from skulk.download.download_utils import build_model_path
+from skulk.engines.descriptor import verify_stamped_engine_options
 from skulk.engines.protocol import LoadSettings, ModelIdentity
 from skulk.shared.types.common import ModelId
 from skulk.shared.types.worker.shards import ShardMetadata
@@ -53,6 +54,9 @@ def package_load_request(
         settings the engine must be launched with.
     """
     card = shard.model_card
+    options_digest = verify_stamped_engine_options(
+        shard.engine_options, shard.engine_options_digest
+    )
     directory = build_model_path(
         ModelId(card.model_id),
         card.source_revision,
@@ -69,5 +73,7 @@ def package_load_request(
             parallel_streams=PARALLEL_STREAMS,
             cache_precision=DEFAULT_CACHE_PRECISION,
             drafting=drafting,
+            options=dict(shard.engine_options),
+            options_digest=options_digest,
         ),
     )

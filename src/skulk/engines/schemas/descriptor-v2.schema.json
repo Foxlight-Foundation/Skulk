@@ -1,0 +1,370 @@
+{
+  "$defs": {
+    "InspectDescriptor": {
+      "additionalProperties": false,
+      "description": "Declaration of optional metadata-only ``inspect`` support on the adapter.",
+      "properties": {
+        "supported": {
+          "default": false,
+          "description": "Whether the adapter answers protocol 2 inspect requests.",
+          "title": "Supported",
+          "type": "boolean"
+        },
+        "timeout_seconds": {
+          "default": 10,
+          "description": "Bounded timeout for one inspect call; timeout degrades to unknown.",
+          "maximum": 60,
+          "minimum": 1,
+          "title": "Timeout Seconds",
+          "type": "integer"
+        }
+      },
+      "title": "InspectDescriptor",
+      "type": "object"
+    },
+    "JsonValue": {},
+    "OperationDescriptor": {
+      "additionalProperties": false,
+      "description": "One operation an engine build serves, with negotiable feature declarations.",
+      "properties": {
+        "extensions": {
+          "description": "Namespaced extension fields ignored when unrecognized.",
+          "maxProperties": 32,
+          "patternProperties": {
+            "^[a-z0-9_]+\\.[a-z0-9_.-]+$": {
+              "$ref": "#/$defs/JsonValue"
+            }
+          },
+          "propertyNames": {
+            "maxLength": 128,
+            "minLength": 3
+          },
+          "title": "Extensions",
+          "type": "object"
+        },
+        "features": {
+          "description": "Features this package implements for the operation.",
+          "items": {
+            "maxLength": 96,
+            "minLength": 1,
+            "pattern": "^[a-z0-9_]+(?:\\.[a-z0-9_.-]+)?$",
+            "type": "string"
+          },
+          "maxItems": 64,
+          "title": "Features",
+          "type": "array",
+          "uniqueItems": true
+        },
+        "interface_version": {
+          "default": 2,
+          "description": "Data-plane dialect/interface version for this operation.",
+          "maximum": 65535,
+          "minimum": 1,
+          "title": "Interface Version",
+          "type": "integer"
+        },
+        "max_parallel_streams": {
+          "anyOf": [
+            {
+              "maximum": 256,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Upper bound on concurrent streams per loaded instance, when bounded.",
+          "title": "Max Parallel Streams"
+        },
+        "required_features": {
+          "description": "Features the host must understand to use this operation. An unknown required feature marks only this operation unsupported.",
+          "items": {
+            "maxLength": 96,
+            "minLength": 1,
+            "pattern": "^[a-z0-9_]+(?:\\.[a-z0-9_.-]+)?$",
+            "type": "string"
+          },
+          "maxItems": 64,
+          "title": "Required Features",
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "title": "OperationDescriptor",
+      "type": "object"
+    },
+    "PrepareDescriptor": {
+      "additionalProperties": false,
+      "description": "Declaration of optional load-time artifact preparation support on the adapter.",
+      "properties": {
+        "max_bytes": {
+          "default": 2147483648,
+          "description": "Maximum workspace bytes one prepared artifact cache may occupy.",
+          "maximum": 68719476736,
+          "minimum": 1,
+          "title": "Max Bytes",
+          "type": "integer"
+        },
+        "supported": {
+          "default": false,
+          "description": "Whether the adapter answers protocol 2 prepare requests.",
+          "title": "Supported",
+          "type": "boolean"
+        },
+        "timeout_seconds": {
+          "default": 300,
+          "description": "Bounded timeout in seconds for one prepare call.",
+          "maximum": 1800,
+          "minimum": 1,
+          "title": "Timeout Seconds",
+          "type": "integer"
+        }
+      },
+      "title": "PrepareDescriptor",
+      "type": "object"
+    },
+    "RuntimeTechnicalRequirements": {
+      "additionalProperties": false,
+      "description": "Technical host requirements beyond OS, accelerator lane and compiled targets.",
+      "properties": {
+        "instruction_sets": {
+          "default": [],
+          "description": "Required CPU instruction sets (for example 'avx2' or 'neon').",
+          "items": {
+            "maxLength": 32,
+            "minLength": 1,
+            "pattern": "^[a-z0-9][a-z0-9_.-]*$",
+            "type": "string"
+          },
+          "maxItems": 32,
+          "title": "Instruction Sets",
+          "type": "array"
+        },
+        "min_device_memory_bytes": {
+          "anyOf": [
+            {
+              "maximum": 17592186044416,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Technical minimum accelerator/pool memory needed to initialize.",
+          "title": "Min Device Memory Bytes"
+        },
+        "min_driver_version": {
+          "anyOf": [
+            {
+              "maxLength": 64,
+              "minLength": 1,
+              "pattern": "^[0-9]+(?:\\.[0-9A-Za-z_+-]+)*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Minimum accelerator driver version required by the build, if any.",
+          "title": "Min Driver Version"
+        },
+        "requires_unified_memory": {
+          "default": false,
+          "description": "Whether the build requires unified host/GPU memory.",
+          "title": "Requires Unified Memory",
+          "type": "boolean"
+        }
+      },
+      "title": "RuntimeTechnicalRequirements",
+      "type": "object"
+    }
+  },
+  "$id": "https://schemas.foxlight.ai/skulk/engine-package/descriptor-v2.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Signed bounded capability, compatibility and options descriptor (Schema 2).",
+  "properties": {
+    "allow_unlisted_architectures": {
+      "default": false,
+      "description": "True for general format loaders that can inspect or attempt architectures not enumerated in architectures.",
+      "title": "Allow Unlisted Architectures",
+      "type": "boolean"
+    },
+    "architectures": {
+      "default": [],
+      "description": "Model architectures this build implements (e.g. 'llama', 'qwen2'). Derivatives sharing an architecture match automatically; repository allowlists are forbidden.",
+      "items": {
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
+        "type": "string"
+      },
+      "maxItems": 512,
+      "title": "Architectures",
+      "type": "array"
+    },
+    "artifact_formats": {
+      "description": "Checkpoint container formats this build reads (e.g. 'safetensors', 'gguf').",
+      "items": {
+        "maxLength": 64,
+        "minLength": 1,
+        "pattern": "^[a-z0-9][a-z0-9_.-]*$",
+        "type": "string"
+      },
+      "maxItems": 16,
+      "minItems": 1,
+      "title": "Artifact Formats",
+      "type": "array"
+    },
+    "encodings": {
+      "default": [],
+      "description": "Supported weight/quantization encodings. Empty admits any encoding not listed in excluded_encodings.",
+      "items": {
+        "maxLength": 64,
+        "minLength": 1,
+        "pattern": "^[a-z0-9][a-z0-9_.-]*$",
+        "type": "string"
+      },
+      "maxItems": 128,
+      "title": "Encodings",
+      "type": "array"
+    },
+    "excluded_encodings": {
+      "default": [],
+      "description": "Weight/quantization encodings this build cannot execute.",
+      "items": {
+        "maxLength": 64,
+        "minLength": 1,
+        "pattern": "^[a-z0-9][a-z0-9_.-]*$",
+        "type": "string"
+      },
+      "maxItems": 128,
+      "title": "Excluded Encodings",
+      "type": "array"
+    },
+    "excluded_structural_features": {
+      "default": [],
+      "description": "Structural checkpoint features this implementation cannot execute.",
+      "items": {
+        "maxLength": 64,
+        "minLength": 1,
+        "pattern": "^[a-z0-9][a-z0-9_.-]*$",
+        "type": "string"
+      },
+      "maxItems": 64,
+      "title": "Excluded Structural Features",
+      "type": "array"
+    },
+    "extensions": {
+      "description": "Namespaced vendor or experimental fields ignored when unrecognized.",
+      "maxProperties": 32,
+      "patternProperties": {
+        "^[a-z0-9_]+\\.[a-z0-9_.-]+$": {
+          "$ref": "#/$defs/JsonValue"
+        }
+      },
+      "propertyNames": {
+        "maxLength": 128,
+        "minLength": 3
+      },
+      "title": "Extensions",
+      "type": "object"
+    },
+    "inspect": {
+      "$ref": "#/$defs/InspectDescriptor",
+      "description": "Optional metadata-only inspect capability and timeout bound."
+    },
+    "operations": {
+      "description": "Operations this package build exposes, keyed by operation name.",
+      "maxProperties": 16,
+      "minProperties": 1,
+      "patternProperties": {
+        "^[a-z0-9_]+(?:\\.[a-z0-9_.-]+)?$": {
+          "$ref": "#/$defs/OperationDescriptor"
+        }
+      },
+      "propertyNames": {
+        "maxLength": 64,
+        "minLength": 1
+      },
+      "title": "Operations",
+      "type": "object"
+    },
+    "option_defaults": {
+      "additionalProperties": {
+        "$ref": "#/$defs/JsonValue"
+      },
+      "description": "Default option values validated against options_schema.",
+      "title": "Option Defaults",
+      "type": "object"
+    },
+    "options_schema": {
+      "anyOf": [
+        {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Bounded declarative JSON Schema (<= 16 KiB, max depth 4) for package-specific configuration options.",
+      "title": "Options Schema"
+    },
+    "prepare": {
+      "$ref": "#/$defs/PrepareDescriptor",
+      "description": "Optional bounded load-time cache preparation capability."
+    },
+    "required_components": {
+      "default": [],
+      "description": "Checkpoint components that must be present (e.g. 'tokenizer').",
+      "items": {
+        "maxLength": 64,
+        "minLength": 1,
+        "pattern": "^[a-z0-9][a-z0-9_.-]*$",
+        "type": "string"
+      },
+      "maxItems": 32,
+      "title": "Required Components",
+      "type": "array"
+    },
+    "runtime_requirements": {
+      "$ref": "#/$defs/RuntimeTechnicalRequirements",
+      "description": "Technical driver, ISA, or memory requirements of the binary."
+    },
+    "schema_version": {
+      "const": 2,
+      "description": "Descriptor schema version.",
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "structural_requirements": {
+      "default": [],
+      "description": "Structural checkpoint properties required by this implementation.",
+      "items": {
+        "maxLength": 64,
+        "minLength": 1,
+        "pattern": "^[a-z0-9][a-z0-9_.-]*$",
+        "type": "string"
+      },
+      "maxItems": 64,
+      "title": "Structural Requirements",
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema_version",
+    "operations",
+    "artifact_formats"
+  ],
+  "title": "EnginePackageDescriptor",
+  "type": "object"
+}
