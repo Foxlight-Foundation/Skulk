@@ -703,3 +703,37 @@ def test_parse_chat_completion_response_handles_non_streamed_tools_and_reasoning
     assert terminal.tool_calls[0].name == "get_time"
     assert terminal.usage is not None
     assert terminal.usage.completion_tokens_details.reasoning_tokens == 2
+
+
+def test_dialect_v2_gates_usage_and_reasoning_controls_by_declared_features() -> None:
+    params = _params(enable_thinking=False, reasoning_effort="high")
+
+    text_only_v2 = chat_request_body(
+        params,
+        _MODEL,
+        declared_features=frozenset({"text"}),
+        dialect_version=2,
+    )
+    assert "stream_options" not in text_only_v2
+    assert "chat_template_kwargs" not in text_only_v2
+    assert "reasoning_effort" not in text_only_v2
+
+    usage_and_reasoning_v2 = chat_request_body(
+        params,
+        _MODEL,
+        declared_features=frozenset({"text", "usage", "reasoning"}),
+        dialect_version=2,
+    )
+    assert usage_and_reasoning_v2["stream_options"] == {"include_usage": True}
+    assert usage_and_reasoning_v2["chat_template_kwargs"] == {"enable_thinking": False}
+    assert usage_and_reasoning_v2["reasoning_effort"] == "high"
+
+    frozen_v1 = chat_request_body(
+        params,
+        _MODEL,
+        declared_features=V1_CHAT_OPERATION_FEATURES,
+        dialect_version=1,
+    )
+    assert frozen_v1["stream_options"] == {"include_usage": True}
+    assert frozen_v1["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "reasoning_effort" not in frozen_v1

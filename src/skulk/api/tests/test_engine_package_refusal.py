@@ -27,7 +27,15 @@ from skulk.shared.types.memory import Memory
 from skulk.shared.types.state import State
 from skulk.shared.types.text_generation import InputMessage, TextGenerationTaskParams
 from skulk.shared.types.worker.instances import InstanceId, MlxRingInstance
-from skulk.shared.types.worker.runners import RunnerId, ShardAssignments
+from skulk.shared.types.worker.runners import (
+    RunnerFailed,
+    RunnerId,
+    RunnerReady,
+    RunnerShutdown,
+    RunnerShuttingDown,
+    RunnerStatus,
+    ShardAssignments,
+)
 from skulk.shared.types.worker.shards import PipelineShardMetadata
 from skulk.utils.channels import Receiver, channel
 
@@ -38,7 +46,12 @@ _TOOL: dict[str, Any] = {
 }
 
 
-def _instance(name: str, backend: str | None) -> MlxRingInstance:
+def _instance(
+    name: str,
+    backend: str | None,
+    *,
+    engine_chat_features: tuple[str, ...] | None = None,
+) -> MlxRingInstance:
     card = ModelCard(
         model_id=_MODEL,
         storage_size=Memory.from_bytes(1024),
@@ -62,6 +75,7 @@ def _instance(name: str, backend: str | None) -> MlxRingInstance:
                     end_layer=1,
                     n_layers=1,
                     resolved_backend=backend,
+                    engine_chat_features=engine_chat_features,
                 )
             },
         ),
@@ -175,3 +189,51 @@ async def test_a_request_aimed_at_one_instance_is_judged_by_that_instance() -> N
     (sent,) = commands.collect()
     assert isinstance(sent.command, TextGeneration)
     assert sent.command.target_instance_id == InstanceId("built-in")
+
+
+@pytest.mark.parametrize(
+    "bad_status",
+    [
+        RunnerFailed(error_message="boom"),
+        RunnerShuttingDown(),
+        RunnerShutdown(),
+        None,
+    ],
+)
+async def test_unhealthy_or_unreported_capable_replica_cannot_mask_early_400(
+    bad_status: RunnerStatus | None,
+) -> None:
+    text_only = _instance(
+        "text-only",
+        "tensorfold-rocm",
+        engine_chat_features=("text", "usage", "reasoning"),
+    )
+    tools_capable = _instance(
+        "tools-capable",
+        "tensorfold-rocm",
+        engine_chat_features=("text", "usage", "reasoning", "tools"),
+    )
+    api, commands = _api(text_only, tools_capable)
+    runners: dict[RunnerId, RunnerStatus] = {RunnerId("text-only"): RunnerReady()}
+    if bad_status is not None:
+        runners[RunnerId("tools-capable")] = bad_status
+    api.state = api.state.model_copy(update={"runners": runners})
+
+    with pytest.raises(HTTPException) as refusal:
+        await api._send_text_generation_with_images(_params(tools=[_TOOL]))
+    assert refusal.value.status_code == 400
+    assert "tool calls" in str(refusal.value.detail)
+    assert commands.collect() == []
+
+    # Once the tools-capable replica is ready, dispatch proceeds.
+    api.state = api.state.model_copy(
+        update={
+            "runners": {
+                RunnerId("text-only"): RunnerReady(),
+                RunnerId("tools-capable"): RunnerReady(),
+            }
+        }
+    )
+    await api._send_text_generation_with_images(_params(tools=[_TOOL]))
+    (sent,) = commands.collect()
+    assert isinstance(sent.command, TextGeneration)

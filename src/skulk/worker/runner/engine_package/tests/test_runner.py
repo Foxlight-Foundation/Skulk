@@ -2389,6 +2389,31 @@ def test_logprobs_preserved_across_scaffolding_scrub_holdback_and_flush(
         ("<", -0.5, top_tail)
     ]
 
+    # Whole-token preservation: a token ending with '<' must NOT be split into
+    # duplicate logprob entries when held back and later released.
+    buf2 = runner_module._LogprobScaffoldingScrub()
+    top_a_lt = [TopLogprobItem(token="a<", logprob=-0.3)]
+    top_3_b = [TopLogprobItem(token="3", logprob=-0.4)]
+    assert buf2.feed("a<", -0.3, top_a_lt) == []
+    released2 = buf2.feed("3", -0.4, top_3_b)
+    assert [(p.text, p.logprob, p.top_logprobs) for p in released2] == [
+        ("a<", -0.3, top_a_lt),
+        ("3", -0.4, top_3_b),
+    ]
+
+    # Complete marker spanning a token that also ends in another prefix strips
+    # cleanly without separating its fragments across emissions.
+    buf3 = runner_module._LogprobScaffoldingScrub()
+    assert buf3.feed("a<", -0.1, None) == []
+    emitted_mid = buf3.feed("tool_call>b<", -0.2, None)
+    assert [(p.text, p.logprob) for p in emitted_mid] == [("a", -0.1)]
+    emitted_end = buf3.feed("!", -0.3, None)
+    assert [(p.text, p.logprob) for p in emitted_end] == [
+        ("b<", -0.2),
+        ("!", -0.3),
+    ]
+    assert buf3.flush() == []
+
     # End-to-end through the real Protocol 2 runner stream.
     runner, events, _, _, _, _, close = _p2_harness(
         tmp_path,
@@ -2420,5 +2445,100 @@ def test_logprobs_preserved_across_scaffolding_scrub_holdback_and_flush(
         assert [t.token for t in lp_chunks[1].top_logprobs] == ["3", "4"]
         assert lp_chunks[2].top_logprobs is not None
         assert [t.token for t in lp_chunks[2].top_logprobs] == ["<"]
+    finally:
+        close()
+
+
+def test_json_completion_scrubs_no_tools_scaffolding_and_preserves_logprobs() -> None:
+    """Non-streamed JSON completions scrub no-tools control markers while keeping thinking and logprobs."""
+    from skulk.api.types import TopLogprobItem
+
+    thinking = TokenChunk(
+        model=MODEL, text="thinking<tool_call>", token_id=-1, usage=None, is_thinking=True
+    )
+    plain = TokenChunk(
+        model=MODEL, text="<tool_call>payload</tool_call>", token_id=-1, usage=None
+    )
+    scrubbed_plain = runner_module._scrub_json_content_chunks(
+        [thinking, plain],
+        model_id=MODEL,
+        allow_logprobs=False,
+    )
+    assert [(c.text, c.is_thinking) for c in scrubbed_plain] == [
+        ("thinking<tool_call>", True),
+        ("payload", False),
+    ]
+
+    top_p = [TopLogprobItem(token="payload", logprob=-0.25)]
+    lp_chunks = [
+        thinking,
+        TokenChunk(
+            model=MODEL, text="<tool_call>", token_id=-1, usage=None, logprob=-0.05
+        ),
+        TokenChunk(
+            model=MODEL,
+            text="payload",
+            token_id=-1,
+            usage=None,
+            logprob=-0.25,
+            top_logprobs=top_p,
+        ),
+        TokenChunk(
+            model=MODEL, text="</tool_call>", token_id=-1, usage=None, logprob=-0.05
+        ),
+    ]
+    scrubbed_lp = runner_module._scrub_json_content_chunks(
+        lp_chunks,
+        model_id=MODEL,
+        allow_logprobs=True,
+    )
+    assert [(c.text, c.is_thinking, c.logprob, c.top_logprobs) for c in scrubbed_lp] == [
+        ("thinking<tool_call>", True, None, None),
+        ("payload", False, -0.25, top_p),
+    ]
+
+
+def test_protocol1_downgrade_refuses_schema2_build_declaring_v2_features(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Schema 2 build declaring v2 chat features fails before readiness if its adapter negotiates protocol 1."""
+    runner, events, _, _, _, _, close = _p2_harness(
+        tmp_path,
+        monkeypatch,
+        features=["text", "usage", "tools"],
+        max_parallel_streams=1,
+    )
+
+    class _V1OnlySession:
+        version = 1
+        alive = True
+
+        def __enter__(self) -> "_V1OnlySession":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def close(self) -> None:
+            return None
+
+        def unload(self, **_kwargs: object) -> None:
+            return None
+
+    def _open_v1_session(_launch: object) -> _V1OnlySession:
+        return _V1OnlySession()
+
+    monkeypatch.setattr(runner_module, "adapter_session", _open_v1_session)
+    try:
+        from skulk.shared.types.events import RunnerStatusUpdated
+
+        with pytest.raises(RuntimeError, match="feature_unsupported"):
+            runner.handle_task(LoadModel(instance_id=INSTANCE))
+        assert not isinstance(runner.current_status, RunnerReady)
+        assert not any(
+            isinstance(event, RunnerStatusUpdated)
+            and isinstance(event.runner_status, RunnerReady)
+            for event in events
+        )
     finally:
         close()

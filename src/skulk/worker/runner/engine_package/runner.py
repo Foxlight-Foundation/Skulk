@@ -177,44 +177,46 @@ def _strip_marker_spans(
     """Remove complete scaffolding markers from ``segments`` while keeping per-token logprobs."""
     if not segments:
         return []
-    combined = "".join(seg.text for seg in segments)
-    if not any(marker in combined for marker in _SCAFFOLDING_MARKERS_LONGEST_FIRST):
-        return segments
     current = list(segments)
-    for marker in _SCAFFOLDING_MARKERS_LONGEST_FIRST:
-        marker_len = len(marker)
-        while current:
-            text = "".join(seg.text for seg in current)
-            idx = text.find(marker)
-            if idx == -1:
-                break
-            end = idx + marker_len
-            next_segments: list[_HeldLogprobToken] = []
-            pos = 0
-            for seg in current:
-                seg_end = pos + len(seg.text)
-                if seg_end <= idx or pos >= end:
-                    next_segments.append(seg)
-                else:
-                    left = seg.text[: max(0, idx - pos)]
-                    right = seg.text[max(0, end - pos) :]
-                    remaining = left + right
-                    if remaining:
-                        next_segments.append(
-                            _HeldLogprobToken(
-                                text=remaining,
-                                logprob=seg.logprob,
-                                top_logprobs=seg.top_logprobs,
+    while current:
+        changed = False
+        for marker in _SCAFFOLDING_MARKERS_LONGEST_FIRST:
+            marker_len = len(marker)
+            while current:
+                text = "".join(seg.text for seg in current)
+                idx = text.find(marker)
+                if idx == -1:
+                    break
+                changed = True
+                end = idx + marker_len
+                next_segments: list[_HeldLogprobToken] = []
+                pos = 0
+                for seg in current:
+                    seg_end = pos + len(seg.text)
+                    if seg_end <= idx or pos >= end:
+                        next_segments.append(seg)
+                    else:
+                        left = seg.text[: max(0, idx - pos)]
+                        right = seg.text[max(0, end - pos) :]
+                        remaining = left + right
+                        if remaining:
+                            next_segments.append(
+                                _HeldLogprobToken(
+                                    text=remaining,
+                                    logprob=seg.logprob,
+                                    top_logprobs=seg.top_logprobs,
+                                )
                             )
-                        )
-                pos = seg_end
-            current = next_segments
+                    pos = seg_end
+                current = next_segments
+        if not changed:
+            break
     return current
 
 
 @final
 class _LogprobScaffoldingScrub:
-    """Scaffolding scrub that preserves per-token logprobs across hold-back and flush."""
+    """Scaffolding scrub that preserves per-token logprobs without splitting tokens."""
 
     def __init__(self) -> None:
         self._pending: deque[_HeldLogprobToken] = deque()
@@ -230,6 +232,11 @@ class _LogprobScaffoldingScrub:
         self._pending.append(
             _HeldLogprobToken(text=text, logprob=logprob, top_logprobs=top_logprobs)
         )
+        # Remove complete markers across the whole pending buffer first so
+        # marker fragments are never separated across emissions.
+        self._pending = deque(_strip_marker_spans(list(self._pending)))
+        if not self._pending:
+            return []
         combined = "".join(seg.text for seg in self._pending)
         keep = _partial_scaffolding_suffix_length(combined)
         emit_len = len(combined) - keep
@@ -237,35 +244,78 @@ class _LogprobScaffoldingScrub:
             return []
         emittable: list[_HeldLogprobToken] = []
         remaining = emit_len
-        while remaining > 0 and self._pending:
+        while self._pending and len(self._pending[0].text) <= remaining:
             head = self._pending.popleft()
-            if len(head.text) <= remaining:
-                emittable.append(head)
-                remaining -= len(head.text)
-            else:
-                emittable.append(
-                    _HeldLogprobToken(
-                        text=head.text[:remaining],
-                        logprob=head.logprob,
-                        top_logprobs=head.top_logprobs,
-                    )
-                )
-                self._pending.appendleft(
-                    _HeldLogprobToken(
-                        text=head.text[remaining:],
-                        logprob=head.logprob,
-                        top_logprobs=head.top_logprobs,
-                    )
-                )
-                remaining = 0
-        return _strip_marker_spans(emittable)
+            emittable.append(head)
+            remaining -= len(head.text)
+        return emittable
 
     def flush(self) -> list[_HeldLogprobToken]:
         if not self._pending:
             return []
-        emittable = list(self._pending)
+        emittable = _strip_marker_spans(list(self._pending))
         self._pending.clear()
-        return _strip_marker_spans(emittable)
+        return emittable
+
+
+def _scrub_json_content_chunks(
+    chunks: list[TokenChunk],
+    *,
+    model_id: ModelId,
+    allow_logprobs: bool,
+) -> list[TokenChunk]:
+    """Apply the no-tools scaffolding scrub to non-thinking JSON completion chunks."""
+    out: list[TokenChunk] = []
+    logprob_scrub = _LogprobScaffoldingScrub() if allow_logprobs else None
+    text_scrub = None if allow_logprobs else StreamingScaffoldingScrub()
+
+    def flush_scrub() -> None:
+        if logprob_scrub is not None:
+            for piece in logprob_scrub.flush():
+                out.append(
+                    TokenChunk(
+                        model=model_id,
+                        text=piece.text,
+                        token_id=-1,
+                        usage=None,
+                        logprob=piece.logprob,
+                        top_logprobs=piece.top_logprobs,
+                    )
+                )
+        elif text_scrub is not None:
+            tail = text_scrub.flush()
+            if tail:
+                out.append(
+                    TokenChunk(model=model_id, text=tail, token_id=-1, usage=None)
+                )
+
+    for chunk in chunks:
+        if chunk.is_thinking:
+            flush_scrub()
+            out.append(chunk)
+            continue
+        if logprob_scrub is not None:
+            for piece in logprob_scrub.feed(
+                chunk.text, chunk.logprob, chunk.top_logprobs
+            ):
+                out.append(
+                    TokenChunk(
+                        model=model_id,
+                        text=piece.text,
+                        token_id=-1,
+                        usage=None,
+                        logprob=piece.logprob,
+                        top_logprobs=piece.top_logprobs,
+                    )
+                )
+        elif text_scrub is not None:
+            clean = text_scrub.feed(chunk.text)
+            if clean:
+                out.append(
+                    TokenChunk(model=model_id, text=clean, token_id=-1, usage=None)
+                )
+    flush_scrub()
+    return out
 
 __all__ = [
     "Runner",
@@ -596,6 +646,11 @@ class Runner(ServedConcurrentDispatch):
                 session = self._stack.enter_context(adapter_session(launch))
                 self._session = session
                 protocol_version = session.version or 1
+                expected_features = (
+                    frozenset(self.shard_metadata.engine_chat_features)
+                    if self.shard_metadata.engine_chat_features is not None
+                    else negotiated_chat_features(installed.descriptor)
+                )
                 if protocol_version < 2:
                     if settings.options:
                         raise RuntimeError(
@@ -604,9 +659,23 @@ class Runner(ServedConcurrentDispatch):
                                 "adapter negotiated control protocol 1, which cannot apply engine options",
                             )
                         )
+                    v2_only = expected_features - V1_CHAT_OPERATION_FEATURES
+                    if v2_only:
+                        missing = ", ".join(sorted(v2_only))
+                        raise RuntimeError(
+                            engine_load_refusal(
+                                "feature_unsupported",
+                                "adapter negotiated control protocol 1, which cannot serve declared chat features "
+                                f"({missing})",
+                            )
+                        )
                     if settings.parallel_streams > 1:
                         settings = settings.model_copy(update={"parallel_streams": 1})
-                    declared_features = V1_CHAT_OPERATION_FEATURES
+                    declared_features = (
+                        expected_features & V1_CHAT_OPERATION_FEATURES
+                        if installed.descriptor is not None
+                        else V1_CHAT_OPERATION_FEATURES
+                    )
                     chat_dialect_version = 1
                 else:
                     declared_features = negotiated_chat_features(installed.descriptor)
@@ -1078,6 +1147,12 @@ class Runner(ServedConcurrentDispatch):
                 allow_logprobs=allow_logprobs,
                 stats=stats,
             )
+            if not allow_tools:
+                content_chunks = _scrub_json_content_chunks(
+                    content_chunks,
+                    model_id=model_id,
+                    allow_logprobs=allow_logprobs,
+                )
             for chunk in content_chunks:
                 self.event_sender.send(
                     ChunkGenerated(command_id=command_id, chunk=chunk)

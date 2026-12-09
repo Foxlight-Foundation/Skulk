@@ -461,8 +461,9 @@ def chat_request_body(
         "model": str(model_id),
         "messages": messages_for_dialect(params, allow_images=allow_images),
         "stream": True,
-        "stream_options": {"include_usage": True},
     }
+    if dialect_version < 2 or "usage" in declared_features:
+        body["stream_options"] = {"include_usage": True}
     optional: dict[str, Any] = {
         "max_tokens": params.max_output_tokens,
         "temperature": params.temperature,
@@ -474,7 +475,9 @@ def chat_request_body(
         "seed": params.seed,
     }
     body.update({name: value for name, value in optional.items() if value is not None})
-    if params.enable_thinking is not None:
+    if params.enable_thinking is not None and (
+        dialect_version < 2 or "reasoning" in declared_features
+    ):
         body["chat_template_kwargs"] = {"enable_thinking": params.enable_thinking}
     if (
         dialect_version >= 2
