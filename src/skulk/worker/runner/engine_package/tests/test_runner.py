@@ -230,7 +230,7 @@ while True:
             applied["context_tokens"] //= 2
         if config["mode"] == "drift-options":
             applied["options"] = {"kv_cache_dtype": "fp16"}
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Engine)
+        server = _LoopbackHTTPServer(("127.0.0.1", 0), Engine)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         send({**base, "endpoint_port": server.server_address[1], "applied": applied})
     elif kind == "health":
@@ -1511,8 +1511,16 @@ def test_schema_2_runner_sends_stamped_options_and_rejects_drift_or_bad_features
 
 
 PROTOCOL_2_ADAPTER = rb"""
-import json, os, struct, sys, threading, time
+import json, os, socketserver, struct, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class _LoopbackHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
 digest = os.environ["SKULK_ENGINE_BUILD_DIGEST"]
 config = {"record": None, "barrier_count": 0}
@@ -1891,7 +1899,7 @@ while True:
         with open(os.path.join(request["model"]["directory"], "mode.json")) as handle:
             config.update(json.load(handle))
         record({"load": request})
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Engine)
+        server = _LoopbackHTTPServer(("127.0.0.1", 0), Engine)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         send(
             {
@@ -2237,7 +2245,9 @@ def test_protocol_2_multi_slot_concurrent_execution_and_error_isolation(
         loop.start()
         load = LoadModel(instance_id=INSTANCE)
         task_sender.send(load)
-        assert _until(lambda: _task_has_status(events, load, TaskStatus.Complete))
+        assert _until(
+            lambda: _task_has_status(events, load, TaskStatus.Complete), timeout=30.0
+        )
         assert runner._max_concurrency == 2
         load_rec = next(
             cast("dict[str, dict[str, object]]", e["load"])
@@ -2281,8 +2291,9 @@ def test_protocol_2_multi_slot_concurrent_execution_and_error_isolation(
         )
     finally:
         task_sender.close()
-        loop.join(timeout=10)
-        close()
+        loop.join(timeout=30)
+        if not loop.is_alive():
+            close()
     assert not loop.is_alive()
 
 
@@ -2301,7 +2312,9 @@ def test_protocol_2_multi_slot_cancels_active_sibling_and_queued_waiter_independ
         loop.start()
         load = LoadModel(instance_id=INSTANCE)
         task_sender.send(load)
-        assert _until(lambda: _task_has_status(events, load, TaskStatus.Complete))
+        assert _until(
+            lambda: _task_has_status(events, load, TaskStatus.Complete), timeout=30.0
+        )
 
         # Fill both slots: slot 1 is silent-1 (will be cancelled), slot 2 is hold-1 (must survive).
         t_silent = _named("silent-1")
@@ -2355,8 +2368,9 @@ def test_protocol_2_multi_slot_cancels_active_sibling_and_queued_waiter_independ
         )
     finally:
         task_sender.close()
-        loop.join(timeout=10)
-        close()
+        loop.join(timeout=30)
+        if not loop.is_alive():
+            close()
     assert not loop.is_alive()
 
 
