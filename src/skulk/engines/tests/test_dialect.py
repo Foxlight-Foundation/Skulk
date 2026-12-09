@@ -107,12 +107,13 @@ def _descriptor_doc(
     *,
     interface_version: int = 2,
     max_parallel_streams: int | None = 4,
+    required_features: list[str] | None = None,
 ) -> dict[str, Any]:
     doc = engine_descriptor_v2()
     chat_op: dict[str, Any] = {
         "interface_version": interface_version,
         "features": features,
-        "required_features": ["text"],
+        "required_features": ["text"] if required_features is None else required_features,
     }
     if max_parallel_streams is not None:
         chat_op["max_parallel_streams"] = max_parallel_streams
@@ -813,3 +814,26 @@ def test_byte_fallback_logprobs_preserve_all_entries_and_bytes_through_chat_adap
         [152],
         [128],
     ]
+
+
+def test_negotiate_operation_enforces_v1_chat_feature_vocabulary() -> None:
+    from skulk.engines.descriptor import negotiate_operation, parse_engine_descriptor
+
+    req_doc = _descriptor_doc(
+        features=["text", "usage"],
+        interface_version=1,
+        required_features=["text", "tools"],
+    )
+    req_desc = parse_engine_descriptor(json.dumps(req_doc).encode("utf-8"))
+    negotiated_req = negotiate_operation(req_desc, "chat")
+    assert not negotiated_req.supported
+    assert negotiated_req.refusal_code == "feature_unsupported"
+    assert negotiated_req.missing_required_features == frozenset({"tools"})
+
+    # Optional v2 features on interface_version=1 are ignored harmlessly.
+    opt_doc = _descriptor_doc(features=["text", "usage", "tools"], interface_version=1)
+    opt_desc = parse_engine_descriptor(json.dumps(opt_doc).encode("utf-8"))
+    negotiated_opt = negotiate_operation(opt_desc, "chat")
+    assert negotiated_opt.supported
+    assert negotiated_opt.negotiated_features == frozenset({"text", "usage"})
+    assert negotiated_opt.ignored_features == frozenset({"tools"})

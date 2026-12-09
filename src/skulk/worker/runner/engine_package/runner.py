@@ -96,7 +96,7 @@ from skulk.shared.backends import (
 )
 from skulk.shared.constants import CONTEXT_LENGTH_EXCEEDED_PREFIX
 from skulk.shared.models.model_cards import card_serves_speech
-from skulk.shared.types.chunks import ErrorChunk, TokenChunk
+from skulk.shared.types.chunks import ErrorChunk, TokenChunk, ToolCallChunk
 from skulk.shared.types.common import CommandId, ModelId
 from skulk.shared.types.events import (
     ChunkGenerated,
@@ -945,7 +945,9 @@ class Runner(ServedConcurrentDispatch):
         declared_failure = False
         settlement_attempted = False
         stream_error: Exception | None = None
-        non_stream_payload: dict[str, Any] | None = None
+        non_stream_result: (
+            tuple[list[TokenChunk], TokenChunk | ToolCallChunk] | None
+        ) = None
         logprob_scrub = (
             _LogprobScaffoldingScrub()
             if (not task.task_params.tools and allow_logprobs)
@@ -1018,13 +1020,44 @@ class Runner(ServedConcurrentDispatch):
                                 raise RuntimeError(
                                     "the engine returned a non-object JSON chat response"
                                 )
-                            non_stream_payload = cast("dict[str, Any]", raw_json)
-                            raw_id = non_stream_payload.get("id")
+                            payload_dict = cast("dict[str, Any]", raw_json)
+                            raw_id = payload_dict.get("id")
                             if (
                                 isinstance(raw_id, str)
                                 and 0 < len(raw_id) <= _MAX_RESPONSE_ID_CHARS
                             ):
                                 engine_request = raw_id
+                            wall_seconds = time.perf_counter() - request_started
+                            raw_usage = payload_dict.get("usage")
+                            stats_base = blocking_call_stats(
+                                raw_usage, wall_seconds, None
+                            )
+                            stats = (
+                                self.stamp_runner_stats(
+                                    stats_base.model_copy(
+                                        update={"peak_memory_usage": Memory.from_bytes(0)}
+                                    ),
+                                    admission_in_flight,
+                                )
+                                if stats_base is not None
+                                else None
+                            )
+                            try:
+                                parsed_chunks, parsed_terminal, _ = (
+                                    parse_chat_completion_response(
+                                        payload_dict,
+                                        model_id=model_id,
+                                        allow_tools=allow_tools,
+                                        allow_logprobs=allow_logprobs,
+                                        stats=stats,
+                                    )
+                                )
+                            except DialectStreamError:
+                                # Declared error envelope is a terminal protocol
+                                # outcome; malformed JSON replies stay unsettled.
+                                declared_failure = True
+                                raise
+                            non_stream_result = (parsed_chunks, parsed_terminal)
                             completed = True
                         else:
                             async for line in response.aiter_lines():
@@ -1165,27 +1198,8 @@ class Runner(ServedConcurrentDispatch):
             if not completed:
                 await settle_engine_request()
             return
-        if non_stream_payload is not None:
-            wall_seconds = time.perf_counter() - request_started
-            raw_usage = non_stream_payload.get("usage")
-            stats_base = blocking_call_stats(raw_usage, wall_seconds, None)
-            stats = (
-                self.stamp_runner_stats(
-                    stats_base.model_copy(
-                        update={"peak_memory_usage": Memory.from_bytes(0)}
-                    ),
-                    admission_in_flight,
-                )
-                if stats_base is not None
-                else None
-            )
-            content_chunks, terminal, _ = parse_chat_completion_response(
-                non_stream_payload,
-                model_id=model_id,
-                allow_tools=allow_tools,
-                allow_logprobs=allow_logprobs,
-                stats=stats,
-            )
+        if non_stream_result is not None:
+            content_chunks, terminal = non_stream_result
             if not allow_tools:
                 content_chunks = _scrub_json_content_chunks(
                     content_chunks,

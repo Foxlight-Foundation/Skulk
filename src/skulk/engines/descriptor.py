@@ -77,6 +77,11 @@ FEATURE_NAME_PATTERN: Final = r"^[a-z0-9_]+(?:\.[a-z0-9_.-]+)?$"
 OPERATION_NAME_PATTERN: Final = r"^[a-z0-9_]+(?:\.[a-z0-9_.-]+)?$"
 """Operation identifier, such as ``chat`` or a namespaced operation."""
 
+V1_CHAT_OPERATION_FEATURES: Final[frozenset[str]] = frozenset(
+    {"text", "usage", "reasoning"}
+)
+"""Standard feature vocabulary for the ``chat`` operation at interface version 1."""
+
 CHAT_OPERATION_FEATURES: Final[frozenset[str]] = frozenset(
     {
         "text",
@@ -914,6 +919,7 @@ class HostOperationSpec:
     interface_versions: frozenset[int]
     supported_features: frozenset[str]
     max_parallel_streams: int | None = None
+    version_features: Mapping[int, frozenset[str]] | None = None
 
 
 DEFAULT_HOST_OPERATIONS: Final[dict[str, HostOperationSpec]] = {
@@ -921,6 +927,10 @@ DEFAULT_HOST_OPERATIONS: Final[dict[str, HostOperationSpec]] = {
         interface_versions=frozenset({1, 2}),
         supported_features=IMPLEMENTED_CHAT_OPERATION_FEATURES,
         max_parallel_streams=None,
+        version_features={
+            1: V1_CHAT_OPERATION_FEATURES,
+            2: IMPLEMENTED_CHAT_OPERATION_FEATURES,
+        },
     ),
 }
 
@@ -1040,10 +1050,17 @@ def negotiate_operation(
                 f"{sorted(host_spec.interface_versions)}"
             ),
         )
+    version_supported = (
+        host_spec.version_features.get(
+            declared.interface_version, host_spec.supported_features
+        )
+        if host_spec.version_features is not None
+        else host_spec.supported_features
+    )
     all_declared = declared.features | declared.required_features
-    negotiated = all_declared & host_spec.supported_features
-    ignored = all_declared - host_spec.supported_features
-    missing_required = declared.required_features - host_spec.supported_features
+    negotiated = all_declared & version_supported
+    ignored = all_declared - version_supported
+    missing_required = declared.required_features - version_supported
     if missing_required:
         missing_list = ", ".join(sorted(missing_required))
         return NegotiatedOperation(
