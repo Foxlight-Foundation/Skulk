@@ -125,10 +125,11 @@ Skulk is built with a mix of Rust, Python, TypeScript (React for the dashboard),
 - `dashboard-react/` — React dashboard (Skulk UI)
 - `rust/` — Rust components (networking, libp2p, PyO3 bindings)
 - `rust/vendor/libp2p-gossipsub/` — Pinned subscription-reannouncement backport; its `FOXLight-PATCH.md` records source provenance, local changes and the focused regression command
+- `rust/vendor/zenoh-link-tls/` — Pinned Zenoh TLS link with upstream's flush fix; its `FOXLight-PATCH.md` records the same, and when to remove it
 
-Native source archives must carry the pinned networking backport, not resolve an
-unmodified registry package or reach back into a checkout. CI runs the complete
-backport library suite, then builds with the reader's Maturin version and checks
+Native source archives must carry both pinned networking backports, not resolve
+unmodified registry packages or reach back into a checkout. CI runs each
+backport's library suite, then builds with the reader's Maturin version and checks
 the actual extracted archive against the source, production dependency lock and
 root typing stub required to retain PEP 561 metadata when rebuilding a wheel:
 

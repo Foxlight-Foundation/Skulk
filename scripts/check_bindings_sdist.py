@@ -1,4 +1,4 @@
-"""Verify a bindings source archive carries its networking backport and typing."""
+"""Verify a bindings source archive carries its networking backports and typing."""
 
 import argparse
 import hashlib
@@ -8,6 +8,42 @@ import tarfile
 import tempfile
 import tomllib
 from pathlib import Path
+
+# Each pinned dependency the workspace replaces through ``[patch.crates-io]``:
+# crate name, checkout directory, and one source file that must exist there.
+BACKPORTS: tuple[tuple[str, str, str], ...] = (
+    ("libp2p-gossipsub", "rust/vendor/libp2p-gossipsub", "src/behaviour.rs"),
+    ("zenoh-link-tls", "rust/vendor/zenoh-link-tls", "src/unicast.rs"),
+)
+
+
+def backport_members(vendor: Path, required: str) -> list[Path]:
+    """List the source and provenance files of one backport that must ship.
+
+    Args:
+        vendor: The backport's directory in the checkout.
+        required: A source file, relative to ``vendor``, that marks it present.
+
+    Returns:
+        Its Rust sources under ``src`` and ``tests`` and its provenance files.
+
+    Raises:
+        RuntimeError: The checkout does not contain the backport.
+    """
+    # Cargo generates Rust under target/. Only crate source and test roots belong
+    # in this inventory; compiler output must not become a shipping requirement.
+    members = sorted((vendor / "src").rglob("*.rs"))
+    members.extend(sorted((vendor / "tests").rglob("*.rs")))
+    members.extend(
+        vendor / name for name in ("FOXLight-PATCH.md", "upstream-provenance.json")
+    )
+    if not (vendor / required).is_file() or not all(
+        member.is_file() for member in members
+    ):
+        raise RuntimeError(
+            f"The source checkout does not contain the {vendor.name} backport"
+        )
+    return members
 
 
 def check_archive(archive: Path, source_root: Path) -> dict[str, str | int]:
@@ -21,25 +57,16 @@ def check_archive(archive: Path, source_root: Path) -> dict[str, str | int]:
         Archive digest, size and number of verified source/provenance members.
 
     Raises:
-        RuntimeError: The archive omits, changes or externally resolves the backport.
+        RuntimeError: The archive omits, changes or externally resolves a backport.
         subprocess.CalledProcessError: Cargo cannot resolve the extracted archive.
 
     Cargo may populate its normal dependency cache. Temporary extraction is removed
     on return; this function never builds, installs or starts the bindings.
     """
-    expected_vendor = source_root / "rust/vendor/libp2p-gossipsub"
-    # Cargo generates Rust under target/. Only crate source and test roots belong
-    # in this inventory; compiler output must not become a shipping requirement.
-    expected_files = sorted((expected_vendor / "src").rglob("*.rs"))
-    expected_files.extend(sorted((expected_vendor / "tests").rglob("*.rs")))
-    expected_files.extend(
-        expected_vendor / name
-        for name in ("FOXLight-PATCH.md", "upstream-provenance.json")
-    )
-    if not expected_files or not (expected_vendor / "src/behaviour.rs").is_file():
-        raise RuntimeError(
-            "The source checkout does not contain the networking backport"
-        )
+    expected: dict[str, tuple[Path, list[Path]]] = {}
+    for crate, directory, required in BACKPORTS:
+        vendor = source_root / directory
+        expected[crate] = (vendor, backport_members(vendor, required))
     if archive.stat().st_size > 64 * 1024**2:
         raise RuntimeError("The bindings source archive exceeds the validation bound")
 
@@ -100,30 +127,29 @@ def check_archive(archive: Path, source_root: Path) -> dict[str, str | int]:
                 timeout=180,
             )
         )
-        libraries = [
-            library
-            for library in metadata["packages"]
-            if library["name"] == "libp2p-gossipsub"
-        ]
-        if len(libraries) != 1 or libraries[0]["source"] is not None:
-            raise RuntimeError(
-                "The archive must resolve exactly one local gossipsub backport"
-            )
-        actual_vendor = Path(libraries[0]["manifest_path"]).resolve().parent
-        if not actual_vendor.is_relative_to(extraction):
-            raise RuntimeError(
-                "The backport resolved outside the extracted source archive"
-            )
-        for original in expected_files:
-            relative = original.relative_to(expected_vendor)
-            delivered = actual_vendor / relative
-            if (
-                not delivered.is_file()
-                or delivered.read_bytes() != original.read_bytes()
-            ):
+        for crate, (expected_vendor, expected_files) in expected.items():
+            libraries = [
+                library for library in metadata["packages"] if library["name"] == crate
+            ]
+            if len(libraries) != 1 or libraries[0]["source"] is not None:
                 raise RuntimeError(
-                    f"The archive omitted or changed backport member {relative}"
+                    f"The archive must resolve exactly one local {crate} backport"
                 )
+            actual_vendor = Path(libraries[0]["manifest_path"]).resolve().parent
+            if not actual_vendor.is_relative_to(extraction):
+                raise RuntimeError(
+                    f"The {crate} backport resolved outside the extracted archive"
+                )
+            for original in expected_files:
+                relative = original.relative_to(expected_vendor)
+                delivered = actual_vendor / relative
+                if (
+                    not delivered.is_file()
+                    or delivered.read_bytes() != original.read_bytes()
+                ):
+                    raise RuntimeError(
+                        f"The archive omitted or changed {crate} member {relative}"
+                    )
         if archived_lock.read_bytes() != expected_lock:
             raise RuntimeError(
                 "Archive resolution changed the production dependency lock"
@@ -135,7 +161,9 @@ def check_archive(archive: Path, source_root: Path) -> dict[str, str | int]:
         "archive": archive.name,
         "bytes": archive.stat().st_size,
         "sha256": digest,
-        "verified_source_members": len(expected_files),
+        "verified_source_members": sum(
+            len(members) for _vendor, members in expected.values()
+        ),
         "typing_stub_bytes": len(expected_stub),
     }
 

@@ -2676,8 +2676,8 @@ dependencies = [
     { name = "skulk-capability-kernel", version = "0.7.2", source = { url = "https://github.com/Foxlight-Foundation/skulk-capability-sdk/releases/download/native-v0.7.2/skulk_capability_kernel-0.7.2-cp313-abi3-manylinux_2_34_aarch64.whl" }, marker = "platform_machine != 'x86_64' and sys_platform == 'linux'" },
     { name = "skulk-capability-kernel", version = "0.7.2", source = { url = "https://github.com/Foxlight-Foundation/skulk-capability-sdk/releases/download/native-v0.7.2/skulk_capability_kernel-0.7.2-cp313-abi3-manylinux_2_34_x86_64.whl" }, marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "skulk-capability-kernel", version = "0.7.2", source = { url = "https://github.com/Foxlight-Foundation/skulk-capability-sdk/releases/download/native-v0.7.2/skulk_capability_kernel-0.7.2-cp313-abi3-win_amd64.whl" }, marker = "sys_platform == 'win32'" },
-    { name = "skulk-pyo3-bindings", version = "0.2.13", source = { registry = "https://wheels.foxlight.ai/simple/" }, marker = "sys_platform == 'win32'" },
-    { name = "skulk-pyo3-bindings", version = "0.2.13", source = { editable = "rust/skulk_pyo3_bindings" }, marker = "sys_platform != 'win32'" },
+    { name = "skulk-pyo3-bindings", version = "0.2.14", source = { registry = "https://wheels.foxlight.ai/simple/" }, marker = "sys_platform == 'win32'" },
+    { name = "skulk-pyo3-bindings", version = "0.2.14", source = { editable = "rust/skulk_pyo3_bindings" }, marker = "sys_platform != 'win32'" },
     { name = "tiktoken" },
     { name = "tomlkit" },
     { name = "torchvision", marker = "sys_platform != 'linux' and sys_platform != 'win32'" },
@@ -2752,7 +2752,7 @@ requires-dist = [
     { name = "skulk-capability-kernel", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'", url = "https://github.com/Foxlight-Foundation/skulk-capability-sdk/releases/download/native-v0.7.2/skulk_capability_kernel-0.7.2-cp313-abi3-manylinux_2_34_x86_64.whl" },
     { name = "skulk-capability-kernel", marker = "platform_machine == 'AMD64' and sys_platform == 'win32'", url = "https://github.com/Foxlight-Foundation/skulk-capability-sdk/releases/download/native-v0.7.2/skulk_capability_kernel-0.7.2-cp313-abi3-win_amd64.whl" },
     { name = "skulk-pyo3-bindings", marker = "sys_platform != 'win32'", editable = "rust/skulk_pyo3_bindings" },
-    { name = "skulk-pyo3-bindings", marker = "sys_platform == 'win32'", specifier = "==0.2.13", index = "https://wheels.foxlight.ai/simple/" },
+    { name = "skulk-pyo3-bindings", marker = "sys_platform == 'win32'", specifier = "==0.2.14", index = "https://wheels.foxlight.ai/simple/" },
     { name = "tiktoken", specifier = ">=0.12.0" },
     { name = "tomlkit", specifier = ">=0.14.0" },
     { name = "torchvision", marker = "sys_platform == 'darwin'", specifier = "==0.28.0" },
@@ -2865,18 +2865,18 @@ wheels = [
 
 [[package]]
 name = "skulk-pyo3-bindings"
-version = "0.2.13"
+version = "0.2.14"
 source = { registry = "https://wheels.foxlight.ai/simple/" }
 resolution-markers = [
     "python_full_version < '3.14' and platform_machine == 'AMD64' and sys_platform == 'win32'",
 ]
 wheels = [
-    { url = "https://wheels.foxlight.ai/wheels/skulk_pyo3_bindings-0.2.13-cp313-cp313-win_amd64.whl", hash = "sha256:95c00e59ddbc4013cffb010381074fee64290cbe9b0441a805ec070b7936b1e2" },
+    { url = "https://wheels.foxlight.ai/wheels/skulk_pyo3_bindings-0.2.14-cp313-cp313-win_amd64.whl", hash = "sha256:a5b41d11a146f8bc6de33870eef00d760cdb125840bc38a2294828b663900321" },
 ]
 
 [[package]]
 name = "skulk-pyo3-bindings"
-version = "0.2.13"
+version = "0.2.14"
 source = { editable = "rust/skulk_pyo3_bindings" }
 resolution-markers = [
     "python_full_version >= '3.14' and platform_machine == 'arm64' and sys_platform == 'darwin'",

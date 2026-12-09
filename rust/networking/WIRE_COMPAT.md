@@ -40,6 +40,23 @@ bindings while `versionStatus` reported "consistent".
 
 ## Entries (newest first)
 
+- **wire-neutral** (2026-12-09): Zenoh's TLS link is now the pinned copy in
+  `rust/vendor/zenoh-link-tls/`: the 1.9.0 source with upstream commit
+  `169d9182` (eclipse-zenoh/zenoh pull request 2910), which no release through
+  1.10.2 contains. The released link returns from a write without flushing,
+  so when the socket is full the end of a large message stays in the TLS
+  buffer until the next write on that link, which on an idle link is the
+  keep-alive 2.5 s later. Measured between two machines: the first 574 KB
+  messages on a new connection arrived 2.5 s late. The commit flushes before a
+  write returns and stops the receive and transmit tasks from entering one
+  rustls connection together. Zenoh messages, keys, QoS, framing, the TLS
+  version, certificates and the access policy are unchanged; the same bytes
+  leave sooner. One addition on the link: a closing side sends TLS
+  `close_notify` before the TCP shutdown, which a peer on the released link
+  reads as an orderly end of stream. `NETWORK_VERSION` stays v0.0.3. The
+  networking crate names the pinned crate as a direct dependency only so the
+  bindings' source archive carries it. Bindings advance to 0.2.14 so every
+  node rebuilds with it and Windows gets a new wheel.
 - **wire-neutral** (2026-11-28): no source in this crate or in the bindings
   changes. Bindings advance to 0.2.13 so that the Windows wheel can be
   published signed: Windows can refuse to load an unsigned library (Smart App

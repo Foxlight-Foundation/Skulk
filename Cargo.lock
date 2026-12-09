@@ -3228,6 +3228,7 @@ dependencies = [
  "tracing-subscriber",
  "util",
  "zenoh",
+ "zenoh-link-tls",
  "zeroize",
 ]
 
@@ -6838,8 +6839,6 @@ dependencies = [
 [[package]]
 name = "zenoh-link-tls"
 version = "1.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6f6b308ae2599f9c1344fbcd3418b2c3a3a9fe287ec39501ba834168493ba37"
 dependencies = [
  "async-trait",
  "base64",
