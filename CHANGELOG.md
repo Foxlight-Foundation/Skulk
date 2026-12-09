@@ -20,8 +20,9 @@ This project records release notes here and mirrors public-facing notes in
   its origin in that list, as it already did to read responses.
 - Security updates: a connected peer can no longer grow a node's gossipsub
   backoff state without bound by sending PRUNE for topics the node never
-  joined (a backport of libp2p-gossipsub 0.50.1's fix). Patched releases of
-  tokio, h2, quinn, rustls, rustls-webpki, snow, serde_json, url and rustix;
+  joined (a backport of libp2p-gossipsub 0.50.1's fix; bindings 0.2.15).
+  Patched releases of tokio, h2, quinn, rustls, rustls-webpki, snow,
+  serde_json, url and rustix;
   Pillow 13 for image parsing; current certificate roots (certifi); filelock,
   setuptools and uv; KaTeX 0.18 in the dashboard; and patched dashboard and
   docs-site tooling. Every node rebuilds its networking library on update.
