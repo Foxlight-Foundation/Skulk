@@ -55,9 +55,9 @@ bindings while `versionStatus` reported "consistent".
   moving alongside. These fix panics, unbounded memory and validation bugs
   on malformed input only. Protocol ids, topics, framing, behaviour
   composition, key derivation and session configuration are unchanged, so
-  `NETWORK_VERSION` remains v0.0.3. A bindings release (version bump plus the
-  Windows wheel) is still needed for auto-updating nodes to rebuild with
-  these fixes. Not covered: `hickory` 0.25 (via `libp2p-dns` and
+  `NETWORK_VERSION` remains v0.0.3. Bindings advance to 0.2.15 so every
+  updating node rebuilds with these fixes and a Windows install takes the
+  new wheel. Not covered: `hickory` 0.25 (via `libp2p-dns` and
   `libp2p-mdns`) and `lz4_flex` 0.10 (via `zenoh-transport`) still need
   their parents upgraded; `yamux` 0.12.1 remains compiled only for the
   unused legacy mode.
