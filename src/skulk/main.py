@@ -36,6 +36,10 @@ from skulk.connectivity.local_network import (
 from skulk.connectivity.tailscale import query_tailscale_status
 from skulk.download.coordinator import DownloadCoordinator
 from skulk.download.impl_shard_downloader import skulk_shard_downloader
+from skulk.engines.options_record import (
+    ModelEngineOptionsRecorder,
+    read_model_engine_options,
+)
 from skulk.engines.order_record import (
     ModelEngineOrderRecorder,
     read_model_engine_orders,
@@ -1245,8 +1249,9 @@ class Node:
                 else ()
             ),
             # This first master has no replicated view to carry, so it starts
-            # from the engine orders this node saved.
+            # from the engine orders and per-model options this node saved.
             initial_model_engine_orders=read_model_engine_orders() or {},
+            initial_model_engine_options=read_model_engine_options() or {},
             restart_recovery_record=_load_restart_recovery_record(),
             restart_recovery_enabled=RESTART_RECOVERY_ENABLED,
             restart_recovery_restores_placements=_restart_recovery_restores_placements(),
@@ -1338,6 +1343,9 @@ class Node:
             tg.start_soon(self._monitor_zenoh_isolation)
             tg.start_soon(
                 ModelEngineOrderRecorder(state_provider=self._replicated_view).run
+            )
+            tg.start_soon(
+                ModelEngineOptionsRecorder(state_provider=self._replicated_view).run
             )
             if RESTART_RECOVERY_ENABLED:
                 tg.start_soon(
@@ -2011,6 +2019,12 @@ class Node:
                             if prior_state is not None
                             and prior_state.last_event_applied_idx >= 0
                             else read_model_engine_orders() or {}
+                        ),
+                        initial_model_engine_options=(
+                            None
+                            if prior_state is not None
+                            and prior_state.last_event_applied_idx >= 0
+                            else read_model_engine_options() or {}
                         ),
                         restart_recovery_record=_load_restart_recovery_record(),
                         restart_recovery_enabled=RESTART_RECOVERY_ENABLED,

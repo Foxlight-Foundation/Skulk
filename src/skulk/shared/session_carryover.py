@@ -68,6 +68,8 @@ def seed_state_for_new_session(prior: State, now: datetime | None = None) -> Sta
       exact-command recovery paths.
     - ``model_engine_orders`` — each person-set engine order is a standing
       choice for a model, not a fact about one session.
+    - ``model_engine_options`` — per-model engine package options are standing
+      configuration, independent of signed model cards.
     - ``engine_package_needs`` — what an engine package said a carried
       placement's load takes. The placements carry with the same runners, so
       the memory reserved for them carries too; a reload states it again.
@@ -139,6 +141,7 @@ def seed_state_for_new_session(prior: State, now: datetime | None = None) -> Sta
         ),
         steward_action_proposals=prior.steward_action_proposals,
         model_engine_orders=prior.model_engine_orders,
+        model_engine_options=prior.model_engine_options,
         engine_package_needs=prior.engine_package_needs,
         # A failover in the middle of a cold-start restore hands the unfinished
         # restore to the new master instead of declaring it done.

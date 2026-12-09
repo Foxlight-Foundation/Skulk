@@ -920,7 +920,7 @@ See [Node facts, the doctor and installation](architecture/node-facts.md) for en
 
 ### Engine packages (add-on engines)
 
-See [Add-on engines](architecture/add-on-engines.md) for engine packages: their identity, trust, install, launch, control protocol, eligibility and fallback.
+See [Add-on engines](architecture/add-on-engines.md) for engine packages: their identity, trust, install, launch, control protocol, eligibility and fallback. Schema 2 packages carry signed `descriptor.json` capability and option metadata per exact build digest so placement evaluates broad structural compatibility (`compatible`, `unknown`, `incompatible`) from generic artifact facts without per-model allowlists or qualification gates, supports optional bounded metadata-only `inspect` (timeout degrades to `unknown`), caches `unsupported_model` refusals strictly per `(build, artifact_identity, operation, options_digest, node_conditions)` scope, and resolves optional per-model engine options (`State.model_engine_options`, `SetModelEngineOptions` / `ModelEngineOptionsSet`, persisted by `ModelEngineOptionsRecorder`) independently of signed model cards.
 
 ### Packaged apps and the source installer
 

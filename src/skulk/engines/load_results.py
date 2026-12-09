@@ -6,10 +6,16 @@ engine packages. The record lives in this process: it starts empty when the
 node starts and is never written to disk or replicated. As a build's last load
 result it is evidence for a person reading the engines report, nothing more.
 
-One answer is also kept per model: a build that refused a model as
-unsupported. That depends on the build and the model only, so the node keeps
-it beside the last results, where a later load of another model cannot push it
-out, and placement reads it to stop giving the model to that build.
+One negative answer is also kept per exact compatibility scope (``CM4``,
+``BC6``): a build that refused a model as ``unsupported_model`` is remembered
+under the exact tuple::
+
+    (package_digest, artifact_identity, operation, options_digest, node_conditions)
+
+so a refusal for one quantization, artifact revision, build, operation, option
+set, or node condition can never poison another. Memory pressure, OOM,
+cancellation, timeout, and transient feature/settings refusals are never cached
+as permanent model incompatibilities.
 """
 
 import threading
@@ -36,6 +42,111 @@ from skulk.shared.types.worker.runners import (
 )
 
 _LOAD_PHASES: Final = (RunnerLoading, RunnerLoaded, RunnerWarmingUp)
+
+CACHEABLE_INCOMPATIBILITY_CODES: Final[frozenset[str]] = frozenset(
+    {UNSUPPORTED_MODEL_CODE}
+)
+"""Only true permanent model incompatibility may populate the negative cache."""
+
+NON_CACHEABLE_REFUSAL_CODES: Final[frozenset[str]] = frozenset(
+    {
+        "insufficient_memory",
+        "out_of_memory",
+        "oom",
+        "load_refused",
+        "cancelled",
+        "canceled",
+        "timeout",
+        "inspect_timeout",
+        "load_timeout",
+        "busy",
+        "settings_invalid",
+        "settings_changed",
+        "feature_unsupported",
+        "prepare_failed",
+        "engine_failed",
+        "invalid_request",
+        "internal",
+    }
+)
+"""Transient, resource, cancellation, timeout and feature refusals (BC6, CM4).
+
+These codes must never be cached as permanent model incompatibilities.
+"""
+
+UnsupportedScopeKey = tuple[
+    str, str, str | None, str | None, str | None, str | None
+]
+"""Exact negative-cache scope:
+``(build, model_id, artifact_identity, operation, options_digest, node_conditions)``."""
+
+
+def is_cacheable_incompatibility_code(code: str | None) -> bool:
+    """Return whether ``code`` may be stored in the scoped negative cache."""
+    if code is None or code in NON_CACHEABLE_REFUSAL_CODES:
+        return False
+    return code in CACHEABLE_INCOMPATIBILITY_CODES
+
+
+def unsupported_scope_key(result: NodeEngineLoadResult) -> UnsupportedScopeKey:
+    """Return the exact cache scope tuple for ``result``."""
+    return (
+        result.build,
+        result.model_id,
+        result.artifact_identity,
+        result.operation,
+        result.options_digest,
+        result.node_conditions,
+    )
+
+
+def scoped_refusal_matches(
+    refusal: NodeEngineLoadResult,
+    *,
+    model_id: str,
+    build: str | None = None,
+    artifact_identity: str | None = None,
+    operation: str | None = None,
+    options_digest: str | None = None,
+    node_conditions: str | None = None,
+) -> bool:
+    """Return whether ``refusal`` applies to the requested exact scope.
+
+    Scoped fields recorded on ``refusal`` must match the query when both are
+    present. Legacy unscoped entries (where a scope field is ``None``) remain
+    backward-compatible for callers that do not stamp that axis.
+    """
+    if refusal.outcome != "refused" or not is_cacheable_incompatibility_code(
+        refusal.code
+    ):
+        return False
+    if build is not None and refusal.build != build:
+        return False
+    if refusal.model_id != model_id[:256]:
+        return False
+    if (
+        refusal.artifact_identity is not None
+        and artifact_identity is not None
+        and refusal.artifact_identity != artifact_identity
+    ):
+        return False
+    if (
+        refusal.operation is not None
+        and operation is not None
+        and refusal.operation != operation
+    ):
+        return False
+    if (
+        refusal.options_digest is not None
+        and options_digest is not None
+        and refusal.options_digest != options_digest
+    ):
+        return False
+    return not (
+        refusal.node_conditions is not None
+        and node_conditions is not None
+        and refusal.node_conditions != node_conditions
+    )
 
 
 @final
@@ -93,14 +204,14 @@ class EngineLoadResults:
     Safe to call from any thread. Bounded: at most ``MAX_NODE_ENGINE_PACKAGES``
     backend tags and ``MAX_REPORTED_ENGINE_BUILDS`` builds per tag, the oldest
     result leaving first; and at most ``MAX_REPORTED_UNSUPPORTED_MODELS``
-    unsupported models per tag, the oldest leaving first.
+    scoped unsupported entries per tag, the oldest leaving first.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._results: dict[str, dict[str, NodeEngineLoadResult]] = {}
         self._unsupported: dict[
-            str, dict[tuple[str, str], NodeEngineLoadResult]
+            str, dict[UnsupportedScopeKey, NodeEngineLoadResult]
         ] = {}
 
     def record(self, backend_tag: str, result: NodeEngineLoadResult) -> bool:
@@ -111,7 +222,7 @@ class EngineLoadResults:
 
         Args:
             backend_tag: The backend tag the load was stamped with.
-            result: The load result, which names its build.
+            result: The load result, which names its build and exact scope.
 
         Returns:
             Whether the record changed, so the caller knows there is
@@ -135,23 +246,65 @@ class EngineLoadResults:
                 del builds[oldest.build]
             return True
 
-    def _note_unsupported(self, backend_tag: str, result: NodeEngineLoadResult) -> bool:
-        """Keep or drop the per-model answer ``result`` carries. Lock held.
+    def record_inspect_refusal(
+        self, backend_tag: str, result: NodeEngineLoadResult
+    ) -> bool:
+        """Record a scoped incompatibility from optional ``inspect`` without touching last load.
 
-        An unsupported refusal is kept under its build and model. A load of
-        the same model on the same build that later succeeds is newer truth
-        and removes it. Any other result says nothing about support.
+        Non-cacheable codes (including ``inspect_timeout``, memory pressure,
+        cancellation, or transient errors) are ignored and return ``False``.
+        """
+        if result.outcome != "refused" or not is_cacheable_incompatibility_code(
+            result.code
+        ):
+            return False
+        with self._lock:
+            if (
+                backend_tag not in self._results
+                and len(self._results) >= MAX_NODE_ENGINE_PACKAGES
+            ):
+                return False
+            self._results.setdefault(backend_tag, {})
+            return self._note_unsupported(backend_tag, result)
+
+    def _note_unsupported(self, backend_tag: str, result: NodeEngineLoadResult) -> bool:
+        """Keep or drop the scoped incompatibility answer ``result`` carries. Lock held.
+
+        Only ``unsupported_model`` refusals are remembered, keyed by the exact
+        scope tuple ``(build, model_id, artifact_identity, operation,
+        options_digest, node_conditions)``. A later ``loaded`` result for the
+        same scope (or for a legacy unscoped entry of the same build and model)
+        clears it. Any other refusal (memory pressure, OOM, cancellation,
+        timeout, feature/settings refusal) says nothing permanent about model
+        compatibility and is never stored here.
         """
         models = self._unsupported.setdefault(backend_tag, {})
-        key = (result.build, result.model_id)
-        held = models.get(key)
+        key = unsupported_scope_key(result)
         if result.outcome == "loaded":
-            if held is None or held.at_unix_ms > result.at_unix_ms:
-                return False
-            del models[key]
-            return True
-        if result.outcome != "refused" or result.code != UNSUPPORTED_MODEL_CODE:
+            removed = False
+            exact = models.get(key)
+            if exact is not None and exact.at_unix_ms <= result.at_unix_ms:
+                del models[key]
+                removed = True
+            legacy_key: UnsupportedScopeKey = (
+                result.build,
+                result.model_id,
+                None,
+                None,
+                None,
+                None,
+            )
+            if legacy_key != key:
+                legacy = models.get(legacy_key)
+                if legacy is not None and legacy.at_unix_ms <= result.at_unix_ms:
+                    del models[legacy_key]
+                    removed = True
+            return removed
+        if result.outcome != "refused" or not is_cacheable_incompatibility_code(
+            result.code
+        ):
             return False
+        held = models.get(key)
         if held is not None and held.at_unix_ms >= result.at_unix_ms:
             return False
         models[key] = result
@@ -159,6 +312,33 @@ class EngineLoadResults:
             oldest = min(models, key=lambda entry: models[entry].at_unix_ms)
             del models[oldest]
         return True
+
+    def is_unsupported(
+        self,
+        backend_tag: str,
+        *,
+        build: str,
+        model_id: str,
+        artifact_identity: str | None = None,
+        operation: str | None = None,
+        options_digest: str | None = None,
+        node_conditions: str | None = None,
+    ) -> bool:
+        """Return whether an exact scoped incompatibility is held for ``backend_tag``."""
+        with self._lock:
+            entries = tuple(self._unsupported.get(backend_tag, {}).values())
+        return any(
+            scoped_refusal_matches(
+                entry,
+                model_id=model_id,
+                build=build,
+                artifact_identity=artifact_identity,
+                operation=operation,
+                options_digest=options_digest,
+                node_conditions=node_conditions,
+            )
+            for entry in entries
+        )
 
     def for_tag(self, backend_tag: str) -> tuple[NodeEngineLoadResult, ...]:
         """Return the held results for one backend tag, newest first."""
@@ -169,13 +349,21 @@ class EngineLoadResults:
         )
 
     def unsupported_for_tag(self, backend_tag: str) -> tuple[NodeEngineLoadResult, ...]:
-        """Return the models builds of one backend tag refused, newest first."""
+        """Return the scoped incompatibilities builds of one backend tag refused, newest first."""
         with self._lock:
             held = tuple(self._unsupported.get(backend_tag, {}).values())
         return tuple(
             sorted(
                 held,
-                key=lambda entry: (-entry.at_unix_ms, entry.build, entry.model_id),
+                key=lambda entry: (
+                    -entry.at_unix_ms,
+                    entry.build,
+                    entry.model_id,
+                    entry.artifact_identity or "",
+                    entry.operation or "",
+                    entry.options_digest or "",
+                    entry.node_conditions or "",
+                ),
             )
         )
 

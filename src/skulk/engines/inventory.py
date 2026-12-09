@@ -295,6 +295,11 @@ def _held_packages(
                 installed_builds=builds,
                 rollback_build=rollback,
                 overhead_bytes=claims.conservative_overhead_bytes,
+                descriptor=(
+                    installed.descriptor.model_dump(mode="json")
+                    if installed.descriptor is not None
+                    else None
+                ),
             )
         )
     for entry in inventory.unusable:

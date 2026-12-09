@@ -12,6 +12,7 @@ from uuid import UUID
 import anyio
 import yaml
 from loguru import logger
+from pydantic import JsonValue
 
 from skulk.master.placement import (
     PlacementError,
@@ -123,6 +124,7 @@ from skulk.shared.types.commands import (
     RefuseInstancePlacement,
     RequestEventLog,
     SendInputChunk,
+    SetModelEngineOptions,
     SetModelEngineOrder,
     SetModelTrustApproval,
     SetTracingEnabled,
@@ -136,6 +138,11 @@ from skulk.shared.types.commands import (
     VideoGeneration,
 )
 from skulk.shared.types.common import CommandId, NodeId, SessionId, SystemId
+from skulk.shared.types.engine_options import (
+    MAX_ENGINES_PER_MODEL_OPTIONS,
+    MAX_MODEL_ENGINE_OPTIONS_MODELS,
+    ModelEngineOptionsMap,
+)
 from skulk.shared.types.engine_orders import MAX_MODEL_ENGINE_ORDERS
 from skulk.shared.types.events import (
     AceStepPreparationCompleted,
@@ -156,6 +163,7 @@ from skulk.shared.types.events import (
     InstanceDeleted,
     InstanceFailureRecorded,
     LocalForwarderEvent,
+    ModelEngineOptionsSet,
     ModelEngineOrderChanged,
     ModelTrustApprovalChanged,
     NodeDownloadProgress,
@@ -1365,6 +1373,7 @@ class Master:
         state_sync_store_http_host: str | None = None,
         initial_model_trust_identities: tuple[str, ...] = (),
         initial_model_engine_orders: Mapping[ModelId, Sequence[str]] | None = None,
+        initial_model_engine_options: ModelEngineOptionsMap | None = None,
         restart_recovery_record: ClusterIntentRecord | None = None,
         restart_recovery_enabled: bool = False,
         restart_recovery_fetcher: RestartRecordFetcher = fetch_peer_record,
@@ -1463,6 +1472,28 @@ class Master:
             # saved orders with it so no node replaces its saved copy with none.
             initial_state = initial_state.model_copy(
                 update={"model_engine_orders": dict(self._model_engine_orders)}
+            )
+        starting_engine_options: ModelEngineOptionsMap = (
+            initial_model_engine_options
+            if initial_model_engine_options is not None
+            else initial_state.model_engine_options
+            if initial_state is not None
+            else {}
+        )
+        self._model_engine_options: dict[ModelId, dict[str, dict[str, JsonValue]]] = {
+            model_id: {
+                backend_key: copy.deepcopy(dict(entry))
+                for backend_key, entry in per_backend.items()
+                if entry
+            }
+            for model_id, per_backend in starting_engine_options.items()
+            if any(per_backend.values())
+        }
+        if initial_state is not None and initial_model_engine_options is not None:
+            initial_state = initial_state.model_copy(
+                update={
+                    "model_engine_options": copy.deepcopy(self._model_engine_options)
+                }
             )
         # Custom-card events are pass-through State events, so authoritative
         # ownership races need a master-local ordered view. Seed aliases lazily
@@ -1598,6 +1629,7 @@ class Master:
             ),
             steward_action_proposals=restored_proposals,
             model_engine_orders=dict(self._model_engine_orders),
+            model_engine_options=copy.deepcopy(self._model_engine_options),
             # Every node keeps its record untouched until this session has
             # restored from it; RestartRecoveryCompleted clears the flag.
             restart_recovery_pending=cold_start,
@@ -1615,7 +1647,12 @@ class Master:
             initial_state
             if initial_state is not None
             else self.state
-            if self._model_trust_approvals or cold_start or self._model_engine_orders
+            if (
+                self._model_trust_approvals
+                or cold_start
+                or self._model_engine_orders
+                or self._model_engine_options
+            )
             else None
         )
         self._started_monotonic = time.monotonic()
@@ -1948,6 +1985,7 @@ class Master:
             ),
             approved_remote_code_identities=self._model_trust_approvals,
             model_engine_orders=self._model_engine_orders,
+            model_engine_options=getattr(self, "_model_engine_options", {}),
             served_context_default=self._served_context_default(),
             native_music_commitments=self._native_music_placement_commitments(
                 candidate_command, after_delete
@@ -1994,6 +2032,7 @@ class Master:
             ),
             approved_remote_code_identities=self._model_trust_approvals,
             model_engine_orders=self._model_engine_orders,
+            model_engine_options=getattr(self, "_model_engine_options", {}),
             served_context_default=self._served_context_default(),
             native_music_commitments=self._native_music_placement_commitments(command, self.state.instances),
             package_needs=self.state.engine_package_needs,
@@ -2029,6 +2068,7 @@ class Master:
                 ),
                 approved_remote_code_identities=self._model_trust_approvals,
                 model_engine_orders=self._model_engine_orders,
+            model_engine_options=getattr(self, "_model_engine_options", {}),
                 node_resources=resources,
                 native_music_commitments=self._native_music_placement_commitments(command, self.state.instances),
                 package_needs=self.state.engine_package_needs,
@@ -2128,16 +2168,19 @@ class Master:
         return ordered_card
 
     def _order_engine_change(
-        self, command: SetModelEngineOrder | ChangeEnginePackage
+        self, command: SetModelEngineOrder | SetModelEngineOptions | ChangeEnginePackage
     ) -> list[Event]:
-        """Order one of the two engine commands a person can send.
+        """Order one of the engine commands a person can send.
 
         The command loop's own match is as large as the type checker can
-        follow, so both commands share one of its cases and are told apart
+        follow, so these commands share one of its cases and are told apart
         here.
         """
         if isinstance(command, ChangeEnginePackage):
             return [self._order_engine_package_change(command)]
+        if isinstance(command, SetModelEngineOptions):
+            opt_event = self._order_model_engine_options(command)
+            return [] if opt_event is None else [opt_event]
         event = self._order_model_engine_order(command)
         return [] if event is None else [event]
 
@@ -2219,6 +2262,51 @@ class Master:
         return ModelEngineOrderChanged(
             model_id=command.model_id,
             engine_order=list(order) if order is not None else None,
+            mutation_command_id=command.command_id,
+        )
+
+    def _order_model_engine_options(
+        self, command: SetModelEngineOptions
+    ) -> ModelEngineOptionsSet | None:
+        """Order one change to stored per-model engine package options (OP2)."""
+        options = (
+            copy.deepcopy(dict(command.engine_options))
+            if command.engine_options
+            else None
+        )
+        existing_model = self._model_engine_options.get(command.model_id)
+        if options is not None:
+            if (
+                existing_model is None
+                and len(self._model_engine_options) >= MAX_MODEL_ENGINE_OPTIONS_MODELS
+            ):
+                logger.warning(
+                    "Rejected engine options: the cluster already holds saved "
+                    f"options for {MAX_MODEL_ENGINE_OPTIONS_MODELS} models "
+                    f"(model_id={command.model_id})"
+                )
+                return None
+            if (
+                existing_model is not None
+                and command.backend_key not in existing_model
+                and len(existing_model) >= MAX_ENGINES_PER_MODEL_OPTIONS
+            ):
+                logger.warning(
+                    "Rejected engine options: model already holds saved "
+                    f"options for {MAX_ENGINES_PER_MODEL_OPTIONS} backends "
+                    f"(model_id={command.model_id})"
+                )
+                return None
+            per_backend = self._model_engine_options.setdefault(command.model_id, {})
+            per_backend[command.backend_key] = options
+        elif existing_model is not None:
+            existing_model.pop(command.backend_key, None)
+            if not existing_model:
+                self._model_engine_options.pop(command.model_id, None)
+        return ModelEngineOptionsSet(
+            model_id=command.model_id,
+            backend_key=command.backend_key,
+            engine_options=options,
             mutation_command_id=command.command_id,
         )
 
@@ -2690,6 +2778,7 @@ class Master:
             ),
             approved_remote_code_identities=self._model_trust_approvals,
             model_engine_orders=self._model_engine_orders,
+            model_engine_options=getattr(self, "_model_engine_options", {}),
             served_context_default=self._served_context_default(),
             native_music_commitments=self._native_music_placement_commitments(command, current_instances),
             package_needs=self.state.engine_package_needs,
@@ -4650,7 +4739,11 @@ class Master:
                                     approved=command.approved,
                                 )
                             )
-                        case SetModelEngineOrder() | ChangeEnginePackage():
+                        case (
+                            SetModelEngineOrder()
+                            | SetModelEngineOptions()
+                            | ChangeEnginePackage()
+                        ):
                             generated_events.extend(self._order_engine_change(command))
                         case ProposeStewardAction():
                             proposal = command.proposal
@@ -5510,6 +5603,7 @@ class Master:
                         ),
                         approved_remote_code_identities=self._model_trust_approvals,
                         model_engine_orders=self._model_engine_orders,
+            model_engine_options=getattr(self, "_model_engine_options", {}),
                         served_context_default=self._served_context_default(),
                         native_music_commitments=self._native_music_placement_commitments(
                             replace_command, after_delete
@@ -5645,6 +5739,7 @@ class Master:
                     ),
                     approved_remote_code_identities=self._model_trust_approvals,
                     model_engine_orders=self._model_engine_orders,
+            model_engine_options=getattr(self, "_model_engine_options", {}),
                     served_context_default=self._served_context_default(),
                     native_music_commitments=self._native_music_placement_commitments(replace_command, after_delete),
                     package_needs=self.state.engine_package_needs,
@@ -5883,6 +5978,7 @@ class Master:
             ),
             approved_remote_code_identities=self._model_trust_approvals,
             model_engine_orders=self._model_engine_orders,
+            model_engine_options=getattr(self, "_model_engine_options", {}),
             served_context_default=self._served_context_default(),
             native_music_commitments=self._native_music_placement_commitments(command, current_instances),
             package_needs=self.state.engine_package_needs,

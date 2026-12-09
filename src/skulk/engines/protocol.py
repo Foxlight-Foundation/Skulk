@@ -606,7 +606,10 @@ def verify_applied_settings(
                 f"{_v1_settings_dict(requested)} was admitted"
             )
         return None
-    if applied != requested:
+    if applied != requested or (
+        json.dumps(applied.options, sort_keys=True, separators=(",", ":"))
+        != json.dumps(requested.options, sort_keys=True, separators=(",", ":"))
+    ):
         return (
             f"the engine took {applied.model_dump()} where "
             f"{requested.model_dump()} was admitted"

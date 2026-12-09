@@ -1,7 +1,7 @@
 from typing import Literal, final
 from uuid import UUID
 
-from pydantic import ConfigDict, Field, field_validator
+from pydantic import ConfigDict, Field, JsonValue, field_validator
 
 from skulk.api.types import (
     ImageEditsTaskParams,
@@ -21,6 +21,10 @@ from skulk.shared.types.audio_separation import AudioSeparationTaskParams
 from skulk.shared.types.chunks import InputChunk
 from skulk.shared.types.common import CommandId, NodeId, SystemId
 from skulk.shared.types.embedding import TextEmbeddingTaskParams
+from skulk.shared.types.engine_options import (
+    backend_key_problem,
+    engine_options_value_problem,
+)
 from skulk.shared.types.engine_orders import engine_order_problem
 from skulk.shared.types.engine_packages import (
     ENGINE_BUILD_PATTERN,
@@ -285,6 +289,46 @@ class SetModelEngineOrder(BaseCommand):
         return value
 
 
+class SetModelEngineOptions(BaseCommand):
+    """Ask the master to set or clear per-model engine package options (OP2).
+
+    Stored independently of signed model cards and keyed by
+    ``(model_id, backend_key)``. ``engine_options=None`` (or ``{}``) clears the
+    stored entry so placement falls back to the package descriptor's defaults.
+    """
+
+    model_id: ModelId = Field(description="Name of the model these options apply to.")
+    backend_key: str = Field(
+        description=(
+            "Engine name or lane tag these options apply to, such as "
+            "``strata`` or ``strata-rocm``."
+        )
+    )
+    engine_options: dict[str, JsonValue] | None = Field(
+        default=None,
+        description=(
+            "Bounded JSON object (<= 16 KiB canonical JSON, max depth 4) of "
+            "package options. ``None`` or empty clears the stored options."
+        ),
+    )
+
+    @field_validator("backend_key")
+    @classmethod
+    def _require_well_formed_backend_key(cls, value: str) -> str:
+        if (problem := backend_key_problem(value)) is not None:
+            raise ValueError(problem)
+        return value
+
+    @field_validator("engine_options")
+    @classmethod
+    def _require_well_formed_options(
+        cls, value: dict[str, JsonValue] | None
+    ) -> dict[str, JsonValue] | None:
+        if value is not None and (problem := engine_options_value_problem(value)) is not None:
+            raise ValueError(problem)
+        return value
+
+
 class PlaceInstance(BaseCommand):
     model_card: ModelCard
     sharding: Sharding
@@ -338,6 +382,23 @@ class PlaceInstance(BaseCommand):
     ) -> list[str] | None:
         """Refuse a malformed order where the command is built."""
         if value is not None and (problem := engine_order_problem(value)) is not None:
+            raise ValueError(problem)
+        return value
+
+    engine_options: dict[str, JsonValue] | None = Field(
+        default=None,
+        description=(
+            "Optional per-launch engine package option overrides merged over "
+            "package defaults and stored per-model engine options."
+        ),
+    )
+
+    @field_validator("engine_options")
+    @classmethod
+    def _require_well_formed_launch_options(
+        cls, value: dict[str, JsonValue] | None
+    ) -> dict[str, JsonValue] | None:
+        if value is not None and (problem := engine_options_value_problem(value)) is not None:
             raise ValueError(problem)
         return value
 
@@ -569,6 +630,7 @@ Command = (
     | SetTracingEnabled
     | SetModelTrustApproval
     | SetModelEngineOrder
+    | SetModelEngineOptions
     | PlaceInstance
     | CreateInstance
     | DeleteInstance

@@ -26,6 +26,7 @@ from skulk.shared.types.events import (
     InstanceCreated,
     InstanceDeleted,
     InstanceFailureRecorded,
+    ModelEngineOptionsSet,
     ModelEngineOrderChanged,
     ModelTrustApprovalChanged,
     NodeDownloadProgress,
@@ -149,6 +150,8 @@ def event_apply(event: Event, state: State) -> State:
             return state.model_copy(update={"tracing_enabled": event.enabled})
         case ModelEngineOrderChanged():
             return apply_model_engine_order_changed(event, state)
+        case ModelEngineOptionsSet():
+            return apply_model_engine_options_set(event, state)
         case ModelTrustApprovalChanged():
             approvals = set(state.model_trust_approved_remote_code_identities)
             if event.approved:
@@ -515,6 +518,26 @@ def apply_model_engine_order_changed(
     else:
         orders.pop(event.model_id, None)
     return state.model_copy(update={"model_engine_orders": orders})
+
+
+def apply_model_engine_options_set(
+    event: ModelEngineOptionsSet, state: State
+) -> State:
+    """Set or clear stored engine package options for ``(model_id, backend_key)``."""
+    options = {
+        model_id: {key: copy.deepcopy(val) for key, val in per_backend.items()}
+        for model_id, per_backend in state.model_engine_options.items()
+    }
+    if event.engine_options:
+        per_backend = options.setdefault(event.model_id, {})
+        per_backend[event.backend_key] = copy.deepcopy(dict(event.engine_options))
+    else:
+        per_backend = options.get(event.model_id)
+        if per_backend is not None:
+            per_backend.pop(event.backend_key, None)
+            if not per_backend:
+                options.pop(event.model_id, None)
+    return state.model_copy(update={"model_engine_options": options})
 
 
 def apply_node_timed_out(event: NodeTimedOut, state: State) -> State:

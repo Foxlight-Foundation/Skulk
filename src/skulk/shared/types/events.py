@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal, cast, final
 
-from pydantic import ConfigDict, Field, field_validator, model_validator
+from pydantic import ConfigDict, Field, JsonValue, field_validator, model_validator
 
 from skulk.shared.models.model_cards import ModelCard
 from skulk.shared.topology import Connection
@@ -437,6 +437,24 @@ class ModelEngineOrderChanged(BaseEvent):
     )
 
 
+class ModelEngineOptionsSet(BaseEvent):
+    """Per-model engine package options for ``(model_id, backend_key)`` were set or cleared."""
+
+    model_id: ModelId = Field(description="Name of the model the options are for.")
+    backend_key: str = Field(
+        description="Engine name or backend lane tag the options apply to."
+    )
+    engine_options: dict[str, JsonValue] | None = Field(
+        default=None,
+        description=(
+            "Bounded package option map. ``None`` or empty means the entry was cleared."
+        ),
+    )
+    mutation_command_id: CommandId | None = Field(
+        default=None, description="Command this change answers, when known."
+    )
+
+
 class StagedModelEvicted(BaseEvent):
     """A store-deleted model whose staged copies every node should drop (#427).
 
@@ -613,6 +631,7 @@ Event = (
     | CustomModelCardAdded
     | CustomModelCardDeleted
     | ModelEngineOrderChanged
+    | ModelEngineOptionsSet
     | StagedModelEvicted
     | StateSnapshotHydrated
 )
@@ -650,6 +669,7 @@ _PERSISTED_CONTROL_EVENT_TYPES: tuple[type[BaseEvent], ...] = (
     CustomModelCardAdded,
     CustomModelCardDeleted,
     ModelEngineOrderChanged,
+    ModelEngineOptionsSet,
     StagedModelEvicted,
     StateSnapshotHydrated,
 )
