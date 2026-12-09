@@ -1189,7 +1189,10 @@ def classify_model_compatibility(
             detail="model artifact format is not stated in metadata",
         )
 
-    declared_archs = {arch.lower() for arch in descriptor.architectures}
+    declared_archs = {
+        arch.lower().replace("-", "_").replace(".", "_")
+        for arch in descriptor.architectures
+    }
     arch_known = architecture is not None and not architecture.lower().startswith(
         "unknown:"
     )
@@ -1200,7 +1203,8 @@ def classify_model_compatibility(
             detail="model architecture is not curated in metadata",
         )
     assert architecture is not None
-    if architecture.lower() not in declared_archs:
+    normalized_arch = architecture.lower().replace("-", "_").replace(".", "_")
+    if normalized_arch not in declared_archs:
         if descriptor.allow_unlisted_architectures:
             return ModelCompatibilityVerdict(
                 result="unknown",

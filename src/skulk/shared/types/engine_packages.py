@@ -1,9 +1,10 @@
 """What a node reports about engine packages: the ones it holds and the ones it may install."""
 
+import json
 from collections.abc import Iterable
 from typing import Final, Literal, cast
 
-from pydantic import ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 from skulk.utils.pydantic_ext import CamelCaseModel
 
@@ -72,12 +73,19 @@ EnginePinAction = Literal["keep", "pin_target", "clear"]
 """How a guarded activation or rollback interacts with the lane's pin."""
 
 
+def _is_none(value: object) -> bool:
+    """Omit absent optional fields on the wire so Schema 1/unscoped payloads stay unchanged."""
+    return value is None
+
+
 class NodeEngineLoadResult(CamelCaseModel):
     """How the last model load on one engine package build ended on one node.
 
     Evidence about one build and one model, kept by the node since it
     started. As a lane's last load result it never makes a node more or less
-    eligible for anything; the same record under ``unsupported_models`` does.
+    eligible for anything; the same record under ``unsupported_models`` does,
+    scoped to its exact build, artifact identity, operation, resolved options,
+    and relevant node conditions.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -103,6 +111,43 @@ class NodeEngineLoadResult(CamelCaseModel):
     )
     at_unix_ms: int = Field(
         ge=0, description="When the load ended, by the node's own clock."
+    )
+    artifact_identity: str | None = Field(
+        default=None,
+        max_length=128,
+        exclude_if=_is_none,
+        description=(
+            "Exact artifact fingerprint (source revision, selected file, bundle "
+            "identity and quantization) so updated artifact bytes behind the same "
+            "model_id alias are never poisoned by an earlier refusal."
+        ),
+    )
+    operation: str | None = Field(
+        default=None,
+        max_length=64,
+        exclude_if=_is_none,
+        description=(
+            "Requested operation (for example 'chat') this result applies to, so a "
+            "refusal for one operation never poisons another working operation."
+        ),
+    )
+    options_digest: str | None = Field(
+        default=None,
+        pattern=_DIGEST,
+        exclude_if=_is_none,
+        description=(
+            "SHA-256 of canonical resolved engine options used for the attempt, "
+            "so changing relevant settings invalidates a remembered refusal."
+        ),
+    )
+    node_conditions: str | None = Field(
+        default=None,
+        max_length=256,
+        exclude_if=_is_none,
+        description=(
+            "Canonical fingerprint of relevant node conditions (platform, lane, "
+            "architecture, compute targets) for this observation."
+        ),
     )
 
 
@@ -263,12 +308,46 @@ class NodeEnginePackage(CamelCaseModel):
         description=(
             "Models a build of the lane refused to load as unsupported since "
             "the node started, newest first. Placement reads this: a build "
-            "that refused a model is not given that model again, on any "
-            "node, so the next engine in the model's order serves it. An "
-            "entry leaves when the node restarts, when the build leaves the "
-            "node, or when the build later loads the model."
+            "that refused an exact model/artifact/operation/options/condition "
+            "scope is not given that exact scope again, so the next engine "
+            "serves it. An entry leaves when the node restarts, when the build "
+            "leaves the node, or when the build later loads that scope."
         ),
     )
+    descriptor: dict[str, JsonValue] | None = Field(
+        default=None,
+        exclude_if=_is_none,
+        description=(
+            "Verified Schema 2 package descriptor JSON strictly bound to ``build``. "
+            "Present for active or offered Schema 2 builds so placement can "
+            "evaluate broad compatibility and declarative options locally."
+        ),
+    )
+
+    @field_validator("descriptor", mode="before")
+    @classmethod
+    def _coerce_descriptor(cls, value: object) -> object:
+        """Validate and normalize a Schema 2 descriptor into canonical JSON form."""
+        if value is None:
+            return None
+        from skulk.engines.descriptor import parse_engine_descriptor
+        from skulk.provisioning.engine_packages import EnginePackageRefusedError
+
+        raw_obj: object
+        if isinstance(value, BaseModel):
+            raw_obj = value.model_dump(mode="json")
+        else:
+            raw_obj = value
+        if not isinstance(raw_obj, dict):
+            return raw_obj
+        try:
+            encoded = json.dumps(
+                raw_obj, sort_keys=True, separators=(",", ":"), allow_nan=False
+            ).encode("utf-8")
+            parsed = parse_engine_descriptor(encoded)
+        except (EnginePackageRefusedError, TypeError, ValueError) as error:
+            raise ValueError(str(error)) from None
+        return cast("dict[str, JsonValue]", parsed.model_dump(mode="json"))
 
     @field_validator(
         "installed_builds",

@@ -61,6 +61,7 @@ from skulk.engines.adapter import (
     AdapterRefusedError,
     AdapterSession,
 )
+from skulk.engines.compatibility import evaluate_card_descriptor_compatibility
 from skulk.engines.descriptor import EngineOptionsError, negotiate_operation
 from skulk.engines.dialect import unsupported_request_reason
 from skulk.engines.estimate import bind_descriptor_load_settings
@@ -492,6 +493,51 @@ class Runner(ServedConcurrentDispatch):
                             "adapter negotiated control protocol 1, which cannot apply engine options",
                         )
                     )
+                if (
+                    installed.descriptor is not None
+                    and installed.descriptor.inspect.supported
+                    and (session.version or 1) >= 2
+                ):
+                    static_verdict = evaluate_card_descriptor_compatibility(
+                        self.shard_metadata.model_card,
+                        installed.descriptor,
+                        operation="chat",
+                    )
+                    if static_verdict.result == "unknown":
+                        try:
+                            inspected = session.inspect(
+                                model=model,
+                                options=settings.options,
+                                deadline_seconds=float(
+                                    installed.descriptor.inspect.timeout_seconds
+                                ),
+                            )
+                        except AdapterRefusedError as refused:
+                            if refused.code == "unsupported_model":
+                                raise RuntimeError(
+                                    engine_load_refusal(refused.code, refused.reason)
+                                ) from None
+                            inspected = None
+                        except AdapterFailedError:
+                            inspected = None
+                        if inspected is not None and inspected.result == "incompatible":
+                            raise RuntimeError(
+                                engine_load_refusal(
+                                    "unsupported_model",
+                                    inspected.detail
+                                    or inspected.reason_code
+                                    or "model checkpoint is incompatible with this build",
+                                )
+                            )
+                        if not session.alive:
+                            # An inspect timeout terminates the hung adapter
+                            # process group and degrades compatibility to
+                            # unknown rather than inventing incompatible (CM3).
+                            # Open a fresh session to proceed with admitted load.
+                            self._stack.close()
+                            self._stack = contextlib.ExitStack()
+                            session = self._stack.enter_context(adapter_session(launch))
+                            self._session = session
                 try:
                     loaded = session.load(
                         instance_id=self._instance_key, model=model, settings=settings

@@ -4734,6 +4734,7 @@ class API:
                     ),
                     approved_remote_code_identities=self._cluster_remote_code_approvals(),
                     model_engine_orders=self.state.model_engine_orders,
+                    model_engine_options=getattr(self.state, "model_engine_options", {}),
                     shared_gpu_memory=self._shared_gpu_memory_for_placement(
                         placement_resources, dry_run_vram
                     ),
@@ -5228,6 +5229,7 @@ class API:
                     unified_memory_gpu_nodes=placement_unified_memory_gpu_nodes,
                     approved_remote_code_identities=self._cluster_remote_code_approvals(),
                     model_engine_orders=self.state.model_engine_orders,
+                    model_engine_options=getattr(self.state, "model_engine_options", {}),
                     shared_gpu_memory=self._shared_gpu_memory_for_placement(
                         self._telemetry_view.node_resources, placement_node_vram
                     ),
@@ -5393,6 +5395,7 @@ class API:
                             unified_memory_gpu_nodes=placement_unified_memory_gpu_nodes,
                             approved_remote_code_identities=self._cluster_remote_code_approvals(),
                             model_engine_orders=self.state.model_engine_orders,
+                    model_engine_options=getattr(self.state, "model_engine_options", {}),
                             shared_gpu_memory=self._shared_gpu_memory_for_placement(
                                 self._telemetry_view.node_resources,
                                 placement_node_vram,

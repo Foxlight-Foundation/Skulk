@@ -15,7 +15,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Final, Literal, final
+from typing import Final, Literal, cast, final
 
 import anyio
 from anyio import (
@@ -29,6 +29,7 @@ from anyio.lowlevel import checkpoint, checkpoint_if_cancelled
 from loguru import logger
 from packaging.tags import platform_tags
 from PIL import Image
+from pydantic import JsonValue
 
 from skulk.download.download_utils import (
     MODEL_FILES_INCOMPLETE_MARKER,
@@ -37,6 +38,12 @@ from skulk.download.download_utils import (
     installed_artifact_in_path,
     resolve_native_music_source_directory,
 )
+from skulk.engines.compatibility import (
+    model_artifact_identity,
+    model_primary_operation,
+    node_conditions_for_backend,
+)
+from skulk.engines.descriptor import EngineOptionsError, canonical_options_digest
 from skulk.engines.estimate import NormalizedEngineEstimate
 from skulk.engines.load_results import (
     PROCESS_ENGINE_LOAD_RESULTS,
@@ -147,6 +154,7 @@ from skulk.shared.types.diagnostics import (
     VisionMediaIngressDiagnostics,
 )
 from skulk.shared.types.engine_packages import (
+    UNSUPPORTED_MODEL_CODE,
     EnginePackageOperation,
     NodeEngineLoadResult,
 )
@@ -724,6 +732,8 @@ def engine_load_refused_live_instances(
 
 def engine_package_load_results(
     runners: Mapping[RunnerId, "RunnerSupervisor"],
+    *,
+    node_resources: NodeResources | None = None,
 ) -> list[tuple[str, NodeEngineLoadResult]]:
     """Return how each engine package runner's model load ended, by backend tag.
 
@@ -745,6 +755,52 @@ def engine_package_load_results(
             or not set(build) <= set("0123456789abcdef")
         ):
             continue
+        include_scope = node_resources is not None or (
+            observed.outcome == "refused" and observed.code == UNSUPPORTED_MODEL_CODE
+        )
+        raw_card: object = getattr(shard, "model_card", None)
+        artifact_identity = (
+            model_artifact_identity(raw_card)
+            if include_scope and isinstance(raw_card, ModelCard)
+            else None
+        )
+        operation = (
+            (model_primary_operation(raw_card) or "chat")
+            if include_scope and isinstance(raw_card, ModelCard)
+            else None
+        )
+        options_digest: str | None = None
+        if include_scope:
+            raw_digest = getattr(shard, "engine_options_digest", None)
+            options_digest = raw_digest if isinstance(raw_digest, str) else None
+            if options_digest is None:
+                raw_options = getattr(shard, "engine_options", None)
+                if isinstance(raw_options, dict):
+                    try:
+                        options_digest = canonical_options_digest(
+                            cast("dict[str, JsonValue]", raw_options)
+                        )
+                    except EngineOptionsError:
+                        options_digest = None
+        conditions: str | None = None
+        if node_resources is not None:
+            conditions = node_conditions_for_backend(node_resources, tag)
+        elif include_scope:
+            from skulk.engines.compatibility import node_conditions_fingerprint
+            from skulk.facts import hardware_class_inventory, known_node_facts
+            from skulk.utils.info_gatherer.system_info import host_architecture
+
+            facts = known_node_facts()
+            lane = tag.rsplit("-", 1)[-1] if "-" in tag else None
+            conditions = node_conditions_fingerprint(
+                lane=lane,
+                architecture=host_architecture(),
+                hardware_classes=(
+                    hardware_class_inventory(facts)
+                    if facts is not None
+                    else frozenset()
+                ),
+            )
         results.append(
             (
                 tag,
@@ -754,6 +810,10 @@ def engine_package_load_results(
                     code=observed.code,
                     model_id=str(shard.model_card.model_id)[:256],
                     at_unix_ms=observed.at_unix_ms,
+                    artifact_identity=artifact_identity,
+                    operation=operation,
+                    options_digest=options_digest,
+                    node_conditions=conditions,
                 ),
             )
         )
@@ -1780,6 +1840,7 @@ class Worker:
         # Process-wide, so what this node learned about its engine package
         # builds survives the worker being replaced at an election change.
         self._engine_load_results: EngineLoadResults = PROCESS_ENGINE_LOAD_RESULTS
+        self._last_node_resources: NodeResources | None = None
         self._engine_updates: EngineUpdateService = PROCESS_ENGINE_UPDATES
         self._engine_packages_root: Path | None = None
         self._stopped: anyio.Event = anyio.Event()
@@ -1796,14 +1857,23 @@ class Worker:
         except AttributeError:
             return None
 
-    def _note_engine_package_loads(self) -> bool:
+    def _note_engine_package_loads(
+        self, node_resources: NodeResources | None = None
+    ) -> bool:
         """Record how the engine package loads this worker can see ended.
 
         Returns:
             Whether a load ended that this node has not reported yet.
         """
+        effective_resources = (
+            node_resources
+            if node_resources is not None
+            else getattr(self, "_last_node_resources", None)
+        )
         changed = False
-        for tag, result in engine_package_load_results(self.runners):
+        for tag, result in engine_package_load_results(
+            self.runners, node_resources=effective_resources
+        ):
             changed = self._engine_load_results.record(tag, result) or changed
         return changed
 
@@ -1837,7 +1907,8 @@ class Worker:
             data_transport=self._data_transport,
             zenoh_connected_peers=peers,
         )
-        self._note_engine_package_loads()
+        self._last_node_resources = resources
+        self._note_engine_package_loads(resources)
         ready = self._demucs_preparation.engine_builds()
         # Derive builds from one locked probe snapshot. Separate build/probe
         # reads could straddle a concurrent withdrawal or successful prepare.
