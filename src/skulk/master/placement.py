@@ -1171,9 +1171,14 @@ def _stamp_engine_package_options(
             and shard.resolved_engine_build is not None
             else None
         )
+        explicit_shard_options = bool(
+            shard.engine_options or shard.engine_options_digest is not None
+        )
         resolved_model_options = (
             model_options
             if model_options is not None
+            else None
+            if explicit_shard_options and launch_overrides is None
             else model_engine_options_for_backend(
                 model_engine_options, shard.model_card.model_id, backend
             )
@@ -1452,6 +1457,8 @@ def without_scoped_unsupporting_builds(
                 model_engine_options=model_engine_options,
                 launch_overrides=launch_overrides,
             )
+            if options_digest is None:
+                continue
             conditions = node_conditions_for_backend(resources, tag)
             if any(
                 scoped_refusal_matches(
