@@ -8,10 +8,14 @@ import pytest
 
 import skulk.engines.inventory as inventory_module
 import skulk.facts as facts_module
+import skulk.worker.main as worker_main
+from skulk.engines.on_demand import constrain_resources_to_pins
 from skulk.engines.tests.package_fixtures import install_test_package
 from skulk.engines.updates import EngineUpdateService
 from skulk.facts.derive import BackendDerivation
 from skulk.facts.testing import make_facts
+from skulk.shared.models.engine_memory_settings import engine_package_memory_settings
+from skulk.shared.models.tests.test_engine_memory_settings import memory_card
 from skulk.shared.types.commands import (
     ForwarderCommand,
     ForwarderDownloadCommand,
@@ -27,8 +31,10 @@ from skulk.shared.types.events import (
     Event,
     IndexedEvent,
 )
+from skulk.shared.types.memory import Memory
 from skulk.shared.types.profiling import NodeResources
 from skulk.shared.types.state import State
+from skulk.shared.types.worker.shards import PipelineShardMetadata
 from skulk.store.config import StagingNodeConfig
 from skulk.store.model_store_client import ModelStoreClient
 from skulk.utils.channels import Receiver, channel
@@ -161,3 +167,95 @@ async def test_worker_runs_guarded_activate_and_enforces_pin_and_active_build(
     assert after_cancel is not None
     assert after_cancel.phase == "completed"
     assert after_cancel.committed_active_build == second.digest
+
+
+def test_local_shard_fit_error_uses_pinned_build_overhead_instead_of_active_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When active build A and pinned installed build P have different overheads, fit check uses P."""
+    packages = tmp_path / "packages"
+    active_overhead = 512 * 1024**2
+    pinned_overhead = 2 * 1024**3
+
+    active_build = install_test_package(
+        tmp_path,
+        packages,
+        generation=1,
+        overhead_bytes=active_overhead,
+        activate=True,
+    )
+    pinned_build = install_test_package(
+        tmp_path,
+        packages,
+        generation=2,
+        overhead_bytes=pinned_overhead,
+        activate=False,
+    )
+
+    facts = make_facts(platform="linux").model_copy(
+        update={
+            "engine_package_builds": {TAG: active_build.digest},
+            "engine_package_overhead_bytes": {TAG: active_overhead},
+        }
+    )
+
+    def _known_facts() -> object:
+        return facts
+
+    def _usable_vram() -> Memory:
+        return Memory.from_gb(64)
+
+    def _not_unified() -> bool:
+        return False
+
+    monkeypatch.setattr(facts_module, "known_node_facts", _known_facts)
+    monkeypatch.setattr(worker_main, "_local_usable_vram", _usable_vram)
+    monkeypatch.setattr(worker_main, "_local_unified_memory_gpu", _not_unified)
+
+    report = inventory_module.node_engine_package_report(root=packages)
+    base_resources = NodeResources(
+        backends=frozenset({TAG}),
+        engine_builds=report.builds,
+        engine_memory_settings={
+            TAG: engine_package_memory_settings(active_overhead),
+        },
+        engine_packages=report.packages,
+    )
+    pin = EnginePackagePin(
+        node_id=NodeId("node-worker"),
+        engine_id=ENGINE_ID,
+        lane=LANE,
+        revision=1,
+        pinned_build=pinned_build.digest,
+    )
+    constrained = constrain_resources_to_pins(
+        base_resources, {pin.slot: pin}, root=packages
+    )
+    assert constrained.engine_builds[TAG] == pinned_build.digest
+    assert constrained.engine_memory_settings[TAG] == engine_package_memory_settings(
+        pinned_overhead
+    )
+
+    worker, _ = _worker(tmp_path)
+    worker._engine_packages_root = packages
+    worker.state = State(engine_package_pins={worker.node_id: {pin.slot: pin}})
+
+    pinned_shard = PipelineShardMetadata(
+        model_card=memory_card(),
+        device_rank=0,
+        world_size=1,
+        start_layer=0,
+        end_layer=32,
+        n_layers=32,
+        resolved_backend=TAG,
+        resolved_engine_build=pinned_build.digest,
+        memory_settings=constrained.engine_memory_settings[TAG],
+    )
+    assert worker._local_shard_fit_error(pinned_shard) is None
+
+    mismatched_shard = pinned_shard.model_copy(
+        update={"memory_settings": engine_package_memory_settings(active_overhead)}
+    )
+    mismatch_error = worker._local_shard_fit_error(mismatched_shard)
+    assert mismatch_error is not None
+    assert "Engine/cache settings changed since placement" in mismatch_error

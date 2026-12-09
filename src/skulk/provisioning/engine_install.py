@@ -967,6 +967,7 @@ def rollback_engine(
     *,
     root: Path = ENGINE_PACKAGES_DIR,
     before_commit: PointerCommitHook | None = None,
+    already_active_target: str | None = None,
 ) -> InstalledEngine:
     """Return to the generation that was active before the current one.
 
@@ -980,6 +981,17 @@ def rollback_engine(
     lane_directory = _lane_directory(root, engine_id, lane)
     with _lock(lane_directory):
         pointer = _read_pointer(lane_directory)
+        if (
+            already_active_target is not None
+            and pointer is not None
+            and pointer.active == already_active_target
+        ):
+            installed = verify_installed_engine(
+                lane_directory / pointer.active, deep=False
+            )
+            if before_commit is not None:
+                before_commit(pointer.active, pointer.active)
+            return installed
         if pointer is None or pointer.previous is None:
             raise _refuse(
                 "generation_missing", "there is no earlier generation to return to"

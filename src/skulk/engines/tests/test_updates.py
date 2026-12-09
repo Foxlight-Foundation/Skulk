@@ -40,11 +40,13 @@ from skulk.provisioning.engine_index import (
     EngineIndexEntry,
 )
 from skulk.provisioning.engine_install import (
+    InstalledEngine,
     active_engine_generation,
     installed_engine_generations,
     reconcile_engine_installations,
     rollback_engine_generation,
 )
+from skulk.provisioning.engine_packages import EngineLane
 from skulk.provisioning.engine_trust import ENGINE_TRUST_TARGET, engine_trust_client
 from skulk.provisioning.tests.engine_package_fixtures import (
     PUBLISHER,
@@ -1006,3 +1008,72 @@ def test_constrain_resources_to_pins_for_offered_and_active_lanes(
     assert pkg.pin_revision == 1
     assert pkg.available_build == build_2
     assert pkg.update_available is True
+
+
+def test_concurrent_change_engine_package_enforces_expected_active_build_atomically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two concurrent change_engine_package calls with expected_active_build=A serialize under the lane lock."""
+    import skulk.engines.actions as actions_module
+
+    packages = tmp_path / "packages"
+    build_a = install_test_package(tmp_path, packages, generation=1, activate=True)
+    build_b = install_test_package(tmp_path, packages, generation=2, activate=False)
+    build_c = install_test_package(tmp_path, packages, generation=3, activate=False)
+
+    real_require_runnable = actions_module._require_runnable  # pyright: ignore[reportPrivateUsage]
+    precheck_barrier = threading.Barrier(2)
+
+    def _synchronized_require_runnable(
+        installed: InstalledEngine,
+        engine_id: str,
+        lane: EngineLane,
+        *,
+        trust_client: StoreTrustClient | None = None,
+    ) -> None:
+        real_require_runnable(installed, engine_id, lane, trust_client=trust_client)
+        # Release both threads only AFTER both passed any pre-lock checks while A is active!
+        precheck_barrier.wait(timeout=5.0)
+
+    monkeypatch.setattr(
+        actions_module, "_require_runnable", _synchronized_require_runnable
+    )
+
+    outcomes: list[tuple[str, str | None, str | None]] = []
+    outcomes_lock = threading.Lock()
+
+    def _attempt(target_digest: str) -> None:
+        try:
+            committed = change_engine_package(
+                ENGINE_ID,
+                LANE,
+                "activate",
+                target_digest,
+                builds_in_use=frozenset(),
+                root=packages,
+                expected_active_build=build_a.digest,
+            )
+            with outcomes_lock:
+                outcomes.append((target_digest, committed, None))
+        except EngineActionRefusedError as refused:
+            with outcomes_lock:
+                outcomes.append((target_digest, None, refused.code))
+
+    t1 = threading.Thread(target=_attempt, args=(build_b.digest,))
+    t2 = threading.Thread(target=_attempt, args=(build_c.digest,))
+    t1.start()
+    t2.start()
+    t1.join(timeout=10.0)
+    t2.join(timeout=10.0)
+
+    assert len(outcomes) == 2
+    succeeded = [item for item in outcomes if item[2] is None]
+    refused = [item for item in outcomes if item[2] is not None]
+    assert len(succeeded) == 1
+    assert len(refused) == 1
+    winner_target, winner_committed, _ = succeeded[0]
+    _, _, refusal_code = refused[0]
+    assert winner_committed == winner_target
+    assert refusal_code == "active_build_changed"
+    assert active_engine_generation(ENGINE_ID, LANE, root=packages) == winner_target
+    assert rollback_engine_generation(ENGINE_ID, LANE, root=packages) == build_a.digest

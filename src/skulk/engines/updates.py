@@ -1078,6 +1078,11 @@ class EngineUpdateService:
                     "active_build_changed",
                     "the active engine build changed before rollback committed",
                 )
+            if target_build is not None and new_active != target_build:
+                raise EnginePackageRefusedError(
+                    "generation_missing",
+                    "there is no such earlier build to return to",
+                )
             if effective_pin is not None and new_active != effective_pin:
                 raise EngineActionRefusedError(
                     "pin_conflict",

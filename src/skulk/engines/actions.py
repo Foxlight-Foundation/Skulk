@@ -147,8 +147,27 @@ def change_engine_package(
             lane,
             trust_client=trust_client,
         )
-        activate_engine_generation(engine_id, lane, build, root=root)
-        return build
+
+        def _activate_guard(current_active: str | None, new_active: str) -> None:
+            if check_expected and current_active != expected_active_build:
+                raise EngineActionRefusedError(
+                    "active_build_changed",
+                    "the active engine build changed before activation",
+                )
+            if pinned_build is not None and new_active != pinned_build:
+                raise EngineActionRefusedError(
+                    "pin_conflict",
+                    "this engine lane is pinned to another build",
+                )
+
+        committed = activate_engine_generation(
+            engine_id,
+            lane,
+            build,
+            root=root,
+            before_commit=_activate_guard,
+        )
+        return committed.digest
     if action == "rollback":
         current_active = active_engine_generation(engine_id, lane, root=root)
         if check_expected and current_active != expected_active_build:
@@ -179,8 +198,41 @@ def change_engine_package(
             lane,
             trust_client=trust_client,
         )
-        rollback_engine(engine_id, lane, root=root)
-        return earlier
+
+        def _rollback_guard(current_active: str | None, new_active: str) -> None:
+            if check_expected and current_active != expected_active_build:
+                raise EngineActionRefusedError(
+                    "active_build_changed",
+                    "the active engine build changed before rollback",
+                )
+            if build is not None and new_active != build:
+                raise EnginePackageRefusedError(
+                    "generation_missing",
+                    "there is no such earlier build to return to",
+                )
+            if pinned_build is not None and new_active != pinned_build:
+                raise EngineActionRefusedError(
+                    "pin_conflict",
+                    "this engine lane is pinned to another build",
+                )
+            if new_active != earlier:
+                _require_runnable(
+                    installed_engine_generation(
+                        engine_id, lane, new_active, root=root
+                    ),
+                    engine_id,
+                    lane,
+                    trust_client=trust_client,
+                )
+
+        committed = rollback_engine(
+            engine_id,
+            lane,
+            root=root,
+            before_commit=_rollback_guard,
+            already_active_target=None if check_expected else build,
+        )
+        return committed.digest
     if build is not None:
         if build in builds_in_use:
             raise in_use

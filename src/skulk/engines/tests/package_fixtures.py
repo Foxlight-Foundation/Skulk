@@ -92,6 +92,7 @@ def install_test_package(
     python_requires: str = ">=3.12",
     activate: bool = True,
     drafting: bool = False,
+    overhead_bytes: int | None = None,
 ) -> InstalledEngine:
     """Sign a manifest for real files, install it under ``root`` and activate it.
 
@@ -134,6 +135,8 @@ def install_test_package(
         "python_requires": python_requires,
     }
     claims["external_requirements"] = []
+    if overhead_bytes is not None:
+        claims["conservative_overhead_bytes"] = overhead_bytes
     if drafting:
         claims["drafting"] = True
     key = Ed25519PrivateKey.generate()

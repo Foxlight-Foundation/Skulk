@@ -1933,7 +1933,14 @@ class Worker:
         if pins_for_node:
             from skulk.engines.on_demand import constrain_resources_to_pins
 
-            assembled = constrain_resources_to_pins(assembled, pins_for_node)
+            assembled = constrain_resources_to_pins(
+                assembled,
+                pins_for_node,
+                root=(
+                    self._worker_engine_packages_root()
+                    or (SKULK_ENGINES_DIR / "packages")
+                ),
+            )
         self._on_demand_backends = assembled.on_demand_backends
         return assembled
 
@@ -2497,16 +2504,33 @@ class Worker:
                 return "Native separation policy differs from placement; refresh resources and replan this configuration"
         if shard.memory_settings is not None and shard.resolved_backend is not None:
             if package_engine_of(shard.resolved_backend) is not None:
+                from skulk.engines.on_demand import (
+                    engine_package_overhead_bytes_for_build,
+                )
                 from skulk.facts import known_node_facts
 
-                # The same figure this node advertised: the memory the
-                # package build it holds (or was offered) declares. With no
-                # facts gathered yet nothing vouches for the stamped figure,
-                # so the comparison below refuses.
+                # The same figure this node advertised for the stamped build
+                # (which can be a pinned side-by-side generation whose overhead
+                # differs from the active generation in facts). With no facts
+                # gathered yet nothing vouches for the stamped figure, so the
+                # comparison below refuses.
                 facts = known_node_facts()
+                overheads: dict[str, int] = {}
+                if facts is not None:
+                    resolved_overhead = engine_package_overhead_bytes_for_build(
+                        shard.resolved_backend,
+                        shard.resolved_engine_build,
+                        fallback_overheads=facts.engine_package_overhead_bytes,
+                        root=(
+                            self._worker_engine_packages_root()
+                            or (SKULK_ENGINES_DIR / "packages")
+                        ),
+                    )
+                    if resolved_overhead is not None:
+                        overheads = {shard.resolved_backend: resolved_overhead}
                 actual = backend_engine_memory_settings(
                     shard.resolved_backend,
-                    facts.engine_package_overhead_bytes if facts is not None else {},
+                    overheads,
                     os.environ,
                 )
             else:

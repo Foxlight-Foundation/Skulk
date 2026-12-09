@@ -1366,7 +1366,8 @@ kept index), `launch.py` (the adapter's environment is built from nothing; the
 generation is never written), `protocol.py` and `adapter.py` (strict framed
 control protocol version 1; a channel failure ends the session and its process
 group; calls are never replayed), `estimate.py`, `actions.py`,
-`load_results.py`, `order_record.py` and `cli.py` (`skulk engines`). One generic
+`load_results.py`, `order_record.py`, `pin_record.py`, `updates.py` and `cli.py`
+(`skulk engines`). One generic
 runner, `worker/runner/engine_package/`, serves every package: lifecycle on the
 control channel, tokens on the loopback port a load returns. The engine is
 loaded for one stream, so the runner uses the queueing dispatch loop
@@ -1440,7 +1441,25 @@ that names its engine explicitly keeps it.
 
 Changing a package is a command to the node that holds it (`ChangeEnginePackage`
 -> `EnginePackageChangeRequested` -> `EnginePackageChangeCompleted`), reachable
-from `/v1/engines`, `skulk engines` and the dashboard (Settings, Add-on engines).
+from `/v1/engines`, `skulk engines` and the dashboard (Settings, Add-on engines);
+discovery `refresh`, side-by-side `stage` (including local signed bundles and
+withdrawn-from-index manifest fetches within validity unless revoked),
+stage-and-activate `update`, and guarded lifecycle operations with bounded
+progress and cancellation run through `EngineUpdateService` (`engines/updates.py`,
+dispatched via `StartEnginePackageOperation` / `CancelEnginePackageOperation` ->
+`EnginePackageOperationRequested` / `EnginePackageOperationCancelRequested` /
+`EnginePackageOperationCompleted`), enforcing `expected_active_build` and pin
+guards atomically inside the lane commit lock and reconciling interrupted
+staging directories on worker startup (`reconcile_engine_installations`).
+`NodeEnginePackage` independently reports active/staged builds alongside
+recommended updates from the kept index (`update_available`, `available_build`)
+and per-node/engine/lane pins (`State.engine_package_pins`, ordered via
+`SetEnginePackagePin` -> `EnginePackagePinSet` / `EnginePackagePinRefused` with
+`expected_revision` and `pinned_build = None` unpin tombstones persisted by
+`EnginePackagePinRecorder` in `engines/pin_record.py` and reconciled by highest
+revision on startup). Placement, on-demand offers, and
+`Worker._local_shard_fit_error` resolve to the pinned build and its declared
+`conservative_overhead_bytes`.
 A model that is running keeps its build, and nothing a model runs on is removed.
 `skulk doctor` reports an unusable package and `--fix` only switches new launches
 to another intact build; it deletes nothing, and its check must stay hash-free

@@ -34,6 +34,7 @@ import yaml
 from loguru import logger
 from pydantic import ValidationError
 
+from skulk.engines.inventory import installed_engine_for_backend
 from skulk.engines.protocol import PROTOCOL_VERSIONS_SUPPORTED
 from skulk.extensions.capability_store import (
     StoreTrustClient,
@@ -558,6 +559,8 @@ def with_available_engine_updates(
 def constrain_resources_to_pins(
     resources: NodeResources,
     pins_for_node: Mapping[str, EnginePackagePin] | None,
+    *,
+    root: Path = ENGINE_PACKAGES_DIR,
 ) -> NodeResources:
     """Overlay ``pins_for_node`` onto ``resources`` and constrain effective builds."""
     if not pins_for_node:
@@ -593,14 +596,12 @@ def constrain_resources_to_pins(
                 continue
             if on_disk:
                 engine_builds[tag] = pinned
-                published = published_engine_package(pinned)
-                if (
-                    published is not None
-                    and published.engine_id == pin.engine_id
-                    and published.lane == pin.lane
-                ):
+                pinned_overhead = engine_package_overhead_bytes_for_build(
+                    tag, pinned, root=root
+                )
+                if pinned_overhead is not None:
                     memory_settings[tag] = engine_package_memory_settings(
-                        published.conservative_overhead_bytes
+                        pinned_overhead
                     )
                 changed = True
             else:
@@ -621,9 +622,16 @@ def constrain_resources_to_pins(
                     backends.add(tag)
                     on_demand.add(tag)
                     installable[tag] = pinned
-                    if in_index and published is not None:
+                    pinned_overhead = (
+                        published.conservative_overhead_bytes
+                        if in_index and published is not None
+                        else engine_package_overhead_bytes_for_build(
+                            tag, pinned, root=root
+                        )
+                    )
+                    if pinned_overhead is not None:
                         memory_settings[tag] = engine_package_memory_settings(
-                            published.conservative_overhead_bytes
+                            pinned_overhead
                         )
                     elif (
                         package_row is not None
@@ -722,6 +730,87 @@ def published_engine_package(
         ),
         None,
     )
+
+
+def engine_package_overhead_bytes_for_build(
+    backend_tag: str,
+    build_digest: str | None,
+    *,
+    fallback_overheads: Mapping[str, int] | None = None,
+    root: Path = ENGINE_PACKAGES_DIR,
+    trust_client: StoreTrustClient | None = None,
+    index_client: EngineIndexClient | None = None,
+    now: int | None = None,
+) -> int | None:
+    """Resolve ``conservative_overhead_bytes`` for ``(backend_tag, build_digest)``.
+
+    Reads the installed generation's verified manifest on disk first (including
+    side-by-side non-active or staged generations), then the kept verified index
+    entry for ``build_digest``, and finally falls back to ``fallback_overheads``
+    when ``build_digest`` is ``None`` or cannot be found on disk or in the kept
+    index.
+    """
+    if package_engine_of(backend_tag) is None:
+        return None
+    if (
+        build_digest is not None
+        and len(build_digest) == 64
+        and set(build_digest) <= set("0123456789abcdef")
+    ):
+        try:
+            installed = installed_engine_for_backend(
+                backend_tag, build_digest, root=root
+            )
+        except EnginePackageRefusedError:
+            installed = None
+        if installed is not None and installed.digest == build_digest:
+            return installed.claims.conservative_overhead_bytes
+        if not engine_packages_disabled() and root.is_dir() and not root.is_symlink():
+            try:
+                engine_dirs = sorted(root.iterdir())
+            except OSError:
+                engine_dirs = []
+            for engine_dir in engine_dirs:
+                if (
+                    not engine_dir.is_dir()
+                    or engine_dir.is_symlink()
+                    or "." not in engine_dir.name
+                ):
+                    continue
+                try:
+                    lane_dirs = sorted(engine_dir.iterdir())
+                except OSError:
+                    continue
+                for lane_dir in lane_dirs:
+                    candidate = lane_dir / build_digest
+                    if (
+                        lane_dir.name not in ("metal", "cuda", "rocm", "vulkan", "cpu")
+                        or f"{engine_dir.name.split('.', 1)[1]}-{lane_dir.name}"
+                        != backend_tag
+                        or not candidate.is_dir()
+                        or candidate.is_symlink()
+                    ):
+                        continue
+                    try:
+                        staged = verify_installed_engine(candidate, deep=False)
+                    except EnginePackageRefusedError:
+                        continue
+                    if (
+                        staged.digest == build_digest
+                        and staged.claims.backend_tag == backend_tag
+                    ):
+                        return staged.claims.conservative_overhead_bytes
+        published = published_engine_package(
+            build_digest,
+            trust_client=trust_client,
+            index_client=index_client,
+            now=now,
+        )
+        if published is not None and published.backend_tag == backend_tag:
+            return published.conservative_overhead_bytes
+    if fallback_overheads is not None:
+        return fallback_overheads.get(backend_tag)
+    return None
 
 
 _KNOWN_DOWNLOAD_BYTES: Final[dict[str, int]] = {}
