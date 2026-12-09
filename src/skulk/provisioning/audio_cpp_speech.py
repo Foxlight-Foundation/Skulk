@@ -210,6 +210,36 @@ AUDIO_CPP_SPEECH_WHEELS: Final[
         ),
         cuda_targets=frozenset({"nvidia:sm-12.1"}),
     ),
+    ("cpu", "win32", "x86_64"): AudioCppSpeechWheel(
+        filename="skulk_audio_cpp_speech_cpu-0.9.7.post1-py3-none-win_amd64.whl",
+        sha256="48b21bb1bdb34c4bc0e467ef93aa87a4d93ad515a5a7f438ad70c8bca288fb4e",
+        binary_sha256=(
+            "a65001d7a49e342f932b588359a8e1617ced600ad755194e4e351f85de233a7c"
+        ),
+    ),
+    ("vulkan", "win32", "x86_64"): AudioCppSpeechWheel(
+        filename="skulk_audio_cpp_speech_vulkan-0.9.7.post1-py3-none-win_amd64.whl",
+        sha256="7fd33eccb1395214a4ec1c80735eafff0ffdb5b7141d80cfc9ba9609b33274db",
+        binary_sha256=(
+            "2830e68da41238cd74f9dece8983b7f9de102b4f66f88e202128921cd0ed6ee0"
+        ),
+    ),
+    ("cuda", "win32", "x86_64"): AudioCppSpeechWheel(
+        filename="skulk_audio_cpp_speech_cuda-0.9.7.post1-py3-none-win_amd64.whl",
+        sha256="78b6786dd0b32b3dd7ab4bd39ef212af38cfcc34c1e0eb0d643c4f7d1b682874",
+        binary_sha256=(
+            "cceb13ee09d6d4bcd7078cf735885f0440fa57b634bf93c4ed63ab00ec4b81ab"
+        ),
+        cuda_targets=frozenset(
+            {
+                "nvidia:sm-7.5",
+                "nvidia:sm-8.0",
+                "nvidia:sm-8.6",
+                "nvidia:sm-8.9",
+                "nvidia:sm-12.0",
+            }
+        ),
+    ),
 }
 
 
@@ -388,12 +418,10 @@ def _sha256(path: Path) -> str:
 
 
 def _cache_root(wheel: AudioCppSpeechWheel) -> Path:
-    return (
-        SKULK_ENGINES_DIR
-        / "audio_cpp_speech"
-        / AUDIO_CPP_SPEECH_SOURCE_REVISION
-        / wheel.sha256
-    )
+    # Keyed by full wheel SHA-256 directly under audio_cpp_speech/ (omitting a
+    # redundant 40-char git SHA directory) so every extracted path stays well
+    # under Windows' default 259-char MAX_PATH when LongPathsEnabled is 0.
+    return SKULK_ENGINES_DIR / "audio_cpp_speech" / wheel.sha256
 
 
 def _cached_binary(root: Path, wheel: AudioCppSpeechWheel) -> Path | None:

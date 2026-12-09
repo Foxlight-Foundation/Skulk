@@ -142,7 +142,7 @@ def probe_audio_cpp_speech(binary: str) -> AudioCppProbe:
             "audio.cpp source revision differs from the pinned "
             f"{AUDIO_CPP_SPEECH_SOURCE_RELEASE} speech build"
         ),
-        environment=speech_server_environment(),
+        environment=speech_server_environment(binary=Path(binary)),
     )
 
 
@@ -162,10 +162,18 @@ def _probe_audio_cpp_server(
             env["PATH"] = f"{lib_dir}{os.pathsep}{existing}" if existing else str(lib_dir)
     try:
         version = subprocess.run(  # noqa: S603 - configured executable
-            [binary, "--version"], capture_output=True, text=True, timeout=20, env=env
+            [binary, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=_LIST_DEVICES_TIMEOUT_SECONDS,
+            env=env,
         )
         devices = subprocess.run(  # noqa: S603 - configured executable
-            [binary, "--list-devices"], capture_output=True, text=True, timeout=30, env=env
+            [binary, "--list-devices"],
+            capture_output=True,
+            text=True,
+            timeout=max(30.0, _LIST_DEVICES_TIMEOUT_SECONDS),
+            env=env,
         )
     except (OSError, subprocess.SubprocessError) as error:
         return AudioCppProbe(outcome="failed", detail=str(error)[:400])

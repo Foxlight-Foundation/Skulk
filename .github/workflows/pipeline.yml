@@ -249,7 +249,9 @@ jobs:
           src/skulk/recovery/tests/test_recorder.py
           src/skulk/api/tests/test_gateway_signer_platforms.py
           src/skulk/shared/tests/test_audio_cpp_speech_package.py
+          src/skulk/facts/tests/test_audio_cpp_speech.py
           src/skulk/provisioning/tests/test_audio_cpp_speech.py
+          src/skulk/worker/runner/audio_cpp_speech/tests/test_audio_cpp_speech_client.py
           src/skulk/worker/runner/audio_cpp_speech/tests/test_audio_cpp_speech_runner.py
 
       - name: Run the plugin installer tests as an ordinary user

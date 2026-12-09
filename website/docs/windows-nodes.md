@@ -3,12 +3,15 @@
 A Windows 11 (`x86_64`) PC can join a Skulk cluster as a **full inference node**
 or as a **management node**. By default it serves GGUF text, vision, and
 embedding models through the pinned `llama-server` build (CUDA on NVIDIA GPUs,
-Vulkan on AMD and Intel GPUs, or CPU), music models through pinned `audio.cpp`
-packages (`cpu`, `vulkan`, `cuda`), and native image models through pinned
-`stable-diffusion.cpp` packages (`vulkan`, `cuda`), hosts signed
-`windows-x86_64` capabilities from the built-in store, serves the dashboard and
-the API, and takes part in model placement and master election like a Linux or
-macOS node.
+Vulkan on AMD and Intel GPUs, or CPU), speech synthesis and transcription
+models through pinned `audio.cpp` `v0.9.7` speech packages (`cpu`, `vulkan`,
+`cuda`), music and stem-separation models through pinned `audio.cpp` (`cpu`,
+`vulkan`, `cuda`), native `ace_step` (`cpu`, `cuda`), and native `demucs`
+(`cpu`) packages, native image models through pinned `stable-diffusion.cpp`
+packages (`vulkan`, `cuda`), and ComfyUI LTX video models on NVIDIA CUDA GPUs,
+hosts signed `windows-x86_64` capabilities from the built-in store, serves the
+dashboard and the API, and takes part in model placement and master election
+like a Linux or macOS node.
 
 This page covers what a Windows node does, how to install and start one (through
 the signed per-user `.msi` app or a source checkout), how its plugin service
@@ -27,12 +30,15 @@ works, and what has and has not been tested.
   usable GPU backend is present). Pass `--no-worker` or set
   `SKULK_NODE_PARTICIPATION=management` to run as a coordinator/API-only
   management node instead.
-- **Serves music and native image models on demand.** When a music model or a
-  native image model is placed on the Windows node, Skulk fetches and verifies
-  the pinned `win_amd64` `audio.cpp` (`cpu`, `vulkan`, or `cuda`) or
-  `stable-diffusion.cpp` (`vulkan` or `cuda`) engine package from the Foxlight
-  engine channel and binds each sidecar server to a kill-on-close Win32 Job
-  Object so no orphan server survives an abrupt runner exit.
+- **Serves speech, music, stem-separation, native image, and CUDA video models
+  on demand.** When a supported media model is placed on the Windows node, Skulk
+  fetches and verifies the pinned `win_amd64` engine package (`audio.cpp`
+  `v0.9.7` speech for `cpu`, `vulkan`, or `cuda`; `audio.cpp` music for `cpu`,
+  `vulkan`, or `cuda`; `skulk-ace-step` for `cpu` or `cuda`; `skulk-demucs` for
+  `cpu`; `stable-diffusion.cpp` for `vulkan` or `cuda`; or managed ComfyUI CUDA
+  video runtime on NVIDIA GPUs) from the Foxlight engine channel and binds each
+  sidecar server to a kill-on-close Win32 Job Object so no orphan server
+  survives an abrupt runner exit.
 - **Serves the dashboard and the API** on port 52415, for this machine and for
   others on the network.
 - **Takes part in choosing the master.** A default (`full`) Windows node is an
@@ -45,7 +51,7 @@ works, and what has and has not been tested.
 ## What it does not do
 
 - **Platform-specific macOS/Linux engines stay on macOS or Linux.** Apple
-  Silicon `mlx` / `mlx_audio`, Linux `vllm`, and `comfy` video engines run on
+  Silicon `mlx` / `mlx_audio` / `mlx_video` and Linux `vllm` engines run on
   macOS or Linux nodes; a Windows node in the same cluster still routes requests
   to and from those nodes transparently.
 - **Local Model Preservation byte-worker jobs run on a macOS or Linux model-store
@@ -66,12 +72,10 @@ works, and what has and has not been tested.
 For most Windows 11 (`x86_64`) PCs, install the signed per-user **Skulk for
 Windows** `.msi` from [Install Skulk](install.md#windows). Every executable and
 native DLL in `%LOCALAPPDATA%\Programs\Skulk` is Authenticode-signed by
-FoxlightAI Inc., so you do not need Git, `uv`, Node.js, or Smart App Control
-workarounds for unsigned virtual-environment launchers. On a clean Windows
-installation that does not yet have the
-**[Microsoft Visual C++ 2015–2022 Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)**
-installed (`MSVCP140.dll` and `VCOMP140.DLL`), install it once so managed
-`llama-server.exe` and `audiocpp_server.exe` sidecars can load.
+FoxlightAI Inc. (with Microsoft's signed Visual C++ and OpenMP runtime DLLs
+bundled directly inside the packaged runtime), so you do not need Git, `uv`,
+Node.js, a separate VC++ Redistributable download, or Smart App Control
+workarounds for unsigned virtual-environment launchers.
 
 ### Source checkout (for contributors and custom branches)
 

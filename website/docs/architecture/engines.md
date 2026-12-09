@@ -730,11 +730,11 @@ the `/v1/music` jobs are on [Music and source separation](./music-and-separation
 
 ### audio.cpp speech (`audio_cpp_speech`)
 
-Speech on Linux AMD, NVIDIA and CPU nodes is also a supervised audio.cpp
-server (`worker/runner/audio_cpp_speech/`), but it is a second engine with
-its own package and pin, not a mode of the music engine. The music server is
-built from release 0.8.2 with two music families and carried patches; the
-speech server is built from release 0.9.7
+Speech on Linux and Windows AMD, Intel, NVIDIA and CPU nodes is also a
+supervised audio.cpp server (`worker/runner/audio_cpp_speech/`), but it is a
+second engine with its own package and pin, not a mode of the music engine. The
+music server is built from release 0.8.2 with two music families and carried
+patches; the speech server is built from release 0.9.7
 (`AUDIO_CPP_SPEECH_SOURCE_REVISION`) with five speech families: Qwen3-TTS,
 Fish Audio, Parakeet TDT, Canary and Voxtral Realtime. Keeping them apart
 means a speech pin can move without requalifying music, and installing one
@@ -743,9 +743,9 @@ the Macs.
 
 | Package | Hosts built |
 |---|---|
-| `skulk-audio-cpp-speech-cpu` | Linux x86_64 and aarch64 |
-| `skulk-audio-cpp-speech-vulkan` | Linux x86_64 |
-| `skulk-audio-cpp-speech-cuda` | Linux x86_64 (SM 7.5, 8.0, 8.6, 8.9, 12.0), Linux aarch64 (SM 12.1, GB10) |
+| `skulk-audio-cpp-speech-cpu` | Linux x86_64 and aarch64, Windows x86_64 (`win_amd64`) |
+| `skulk-audio-cpp-speech-vulkan` | Linux x86_64, Windows x86_64 (`win_amd64`) |
+| `skulk-audio-cpp-speech-cuda` | Linux x86_64 and Windows x86_64 (SM 7.5, 8.0, 8.6, 8.9, 12.0), Linux aarch64 (SM 12.1, GB10) |
 
 `packaging/skulk-audio-cpp-speech/pin.json` is the one build input, and the
 `audio-cpp-speech-engine-wheel` workflow builds the wheels and promotes exact
@@ -754,22 +754,25 @@ executable's digest, only after those bytes have run the models on the
 hardware they are built for. A node with a listed wheel for a lane it can
 drive offers that lane on demand, and the worker installs it with the model
 (`InstallEngine`), the way the video and vLLM engines install. Listed today:
-the CPU wheels for x86_64 and aarch64, the Vulkan wheel for x86_64, the
-CUDA wheel for aarch64 (GB10), and the CUDA wheel for x86_64, which carries
-code for compute capabilities 7.5, 8.0, 8.6, 8.9 and 12.0. An NVIDIA GPU of
-another generation serves speech on the CPU lane. On any platform an operator can
-name a server with `SKULK_AUDIO_CPP_SPEECH_BIN`, or
+the CPU wheels for Linux (`x86_64`, `aarch64`) and Windows (`win_amd64`), the
+Vulkan wheels for Linux and Windows (`x86_64`), the CUDA wheel for Linux
+`aarch64` (GB10), and the CUDA wheels for Linux and Windows `x86_64`, which
+carry code for compute capabilities 7.5, 8.0, 8.6, 8.9 and 12.0. An NVIDIA GPU
+of another generation serves speech on the CPU lane. On any platform an operator
+can name a server with `SKULK_AUDIO_CPP_SPEECH_BIN`, or
 `SKULK_AUDIO_CPP_SPEECH_VULKAN_BIN` or `SKULK_AUDIO_CPP_SPEECH_CUDA_BIN` for
 one lane.
 
 A wheel is offered only to a host that can run it: its platform tag
-(`manylinux_2_35`, so glibc 2.35 or newer, and never musl) must be among the
-tags the host's Python reports, the same check an installer makes. Skulk
-unpacks the wheel itself, so it makes that check before offering the lane.
-The CUDA server needs NVIDIA's CUDA runtime, cuBLAS and NCCL libraries. A
-host without the CUDA toolkit gets them from Skulk's CUDA llama.cpp engine:
-from Skulk's Python environment, or, on a read-only install, from the copy of
-that engine installed for the user.
+(`manylinux_2_35` on Linux, so glibc 2.35 or newer and never musl, or
+`win_amd64` on Windows) must be among the tags the host's Python reports, the
+same check an installer makes. Skulk unpacks the wheel itself, so it makes that
+check before offering the lane. On Windows the CUDA wheel bundles the non-driver
+CUDA runtime and cuBLAS DLLs (`cudart64_12.dll`, `cublas64_12.dll`,
+`cublasLt64_12.dll`) under `lib/`; on Linux the CUDA server gets NVIDIA's CUDA
+runtime, cuBLAS and NCCL libraries from the host toolkit or from Skulk's CUDA
+llama.cpp engine (from Skulk's Python environment, or, on a read-only install,
+from the copy of that engine installed for the user).
 
 A server is advertised when it reports the pinned revision, enumerates the
 lane's device, and has the five pinned model specs beside it. Its build
@@ -812,10 +815,11 @@ These two engines run model code Skulk does not import: each is a fixed
 Foxlight package carrying a standalone Python 3.12.13 interpreter and a
 hash-locked set of dependencies, built reproducibly from pinned adapter and
 upstream sources and listed in `provisioning/ace_step_inventory.py` and
-`demucs_inventory.py`. ACE-Step has CPU packages for macOS arm64 and Linux
-x86_64 and aarch64 (the macOS one also provides Metal), CUDA packages for
-Linux x86_64 and aarch64, and a ROCm package for Linux x86_64. Demucs has CPU
-packages for the same three platforms, with Metal on macOS.
+`demucs_inventory.py`. ACE-Step has CPU packages for macOS arm64, Linux
+x86_64 and aarch64, and Windows x86_64 (the macOS one also provides Metal),
+CUDA packages for Linux x86_64 and aarch64 and Windows x86_64, and a ROCm
+package for Linux x86_64. Demucs has CPU packages for the same four platforms,
+with Metal on macOS.
 
 Preparation (`AceStepRuntimeManager`, `DemucsRuntimeManager`, sharing
 `NativeRuntimeManager`) verifies every cached byte, installs into a stable
@@ -863,8 +867,9 @@ serving node. Operator steps are in [NVIDIA / CUDA nodes](../nvidia-cuda-nodes.m
 Every engine is pinned to exact bytes in code: `LLAMA_SERVER_PIN`,
 `COMFY_PIN` and `COMFY_TORCH_WHEELS` in `provisioning/manifest.py`;
 `PUBLISHED_RECIPES` (from `vllm_manifest.json`); the published wheel lists in
-`stable_diffusion_cpp.py`, `mlx_video.py`, `comfy_extension.py` and
-`audio_cpp.py`; and the fixed ACE-Step and Demucs inventories. Pins advance
+`stable_diffusion_cpp.py`, `mlx_video.py`, `comfy_extension.py`,
+`audio_cpp.py` and `audio_cpp_speech.py`; and the fixed ACE-Step and Demucs
+inventories. Pins advance
 only deliberately, because an upstream change (a server flag default, an RPC
 protocol, a kernel) otherwise arrives as a silent behavior change.
 
