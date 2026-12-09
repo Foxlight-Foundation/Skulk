@@ -1,4 +1,8 @@
-import type { EnginePackage } from '../../types/engines';
+import type {
+  EngineOperationPhase,
+  EnginePackage,
+  EnginePackageOperation,
+} from '../../types/engines';
 import type { Translate } from './remotePairingMessages';
 
 /** One build of an engine on a machine's disk, and what it is to the machine. */
@@ -7,14 +11,57 @@ export interface EngineBuildRow {
   /**
    * `inUse`: new launches use it. `unusable`: the build the machine holds and
    * cannot use. `earlier`: the build that was in use before, which the machine
-   * keeps. `other`: on disk and none of these.
+   * keeps. `staged`: on disk for a lane that has no active build yet.
+   * `other`: on disk and none of these.
    */
-  role: 'inUse' | 'unusable' | 'earlier' | 'other';
+  role: 'inUse' | 'unusable' | 'earlier' | 'staged' | 'other';
 }
 
 /** First characters of a build identity, enough to tell two builds apart. */
 export function shortBuild(build: string): string {
   return build.slice(0, 12);
+}
+
+/** Whether an engine package operation is still running (not terminal). */
+export function isEngineOperationActive(operation: EnginePackageOperation): boolean {
+  return operation.phase !== 'completed'
+    && operation.phase !== 'cancelled'
+    && operation.phase !== 'failed';
+}
+
+/** Operations belonging to one `(nodeId, engineId, lane)`. */
+export function laneEngineOperations(
+  operations: EnginePackageOperation[] | undefined,
+  nodeId: string,
+  engineId: string,
+  lane: string,
+): EnginePackageOperation[] {
+  if (!operations?.length) return [];
+  return operations.filter(
+    op => op.nodeId === nodeId && op.engineId === engineId && op.lane === lane,
+  );
+}
+
+/** Download percentage (0-100) when total bytes are known, otherwise null. */
+export function operationProgressPercent(operation: EnginePackageOperation): number | null {
+  const total = operation.bytesTotal;
+  if (typeof total !== 'number' || total <= 0) return null;
+  const downloaded = Math.max(0, operation.bytesDownloaded ?? 0);
+  return Math.min(100, Math.round((downloaded / total) * 100));
+}
+
+/** Human-readable label for an operation phase. */
+export function operationPhaseLabel(phase: EngineOperationPhase, t: Translate): string {
+  switch (phase) {
+    case 'queued': return t('engines.op.queued', 'Queued');
+    case 'verifying_metadata': return t('engines.op.verifying', 'Verifying signature');
+    case 'downloading': return t('engines.op.downloading', 'Downloading');
+    case 'unpacking': return t('engines.op.unpacking', 'Unpacking');
+    case 'activating': return t('engines.op.activating', 'Activating');
+    case 'completed': return t('engines.op.completed', 'Completed');
+    case 'cancelled': return t('engines.op.cancelled', 'Cancelled');
+    case 'failed': return t('engines.op.failed', 'Failed');
+  }
 }
 
 /**
@@ -31,9 +78,10 @@ export function engineBuildRows(enginePackage: EnginePackage): EngineBuildRow[] 
   if (reported) onDisk.add(reported);
   const role = (build: string): EngineBuildRow['role'] => {
     if (build === reported) return enginePackage.status === 'active' ? 'inUse' : 'unusable';
+    if (enginePackage.status === 'staged') return 'staged';
     return build === earlier ? 'earlier' : 'other';
   };
-  const rank = { inUse: 0, unusable: 0, earlier: 1, other: 2 } as const;
+  const rank = { inUse: 0, unusable: 0, earlier: 1, staged: 2, other: 2 } as const;
   return [...onDisk]
     .map(build => ({ build, role: role(build) }))
     .sort((left, right) => rank[left.role] - rank[right.role] || left.build.localeCompare(right.build));

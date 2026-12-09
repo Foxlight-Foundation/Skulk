@@ -177,9 +177,16 @@ The Ollama group also serves alias paths (`/ollama/api/api/...`,
 - `DELETE /instance/{instance_id}`
 - `GET /state`
 - `GET /v1/engines`
+- `POST /v1/engines/refresh`
+- `GET /v1/engines/operations/{operation_id}`
+- `DELETE /v1/engines/operations/{operation_id}`
+- `POST /v1/engines/{engine_id}/install`
+- `POST /v1/engines/{engine_id}/update`
 - `POST /v1/engines/{engine_id}/activate`
 - `POST /v1/engines/{engine_id}/rollback`
 - `POST /v1/engines/{engine_id}/remove`
+- `PUT /v1/engines/{engine_id}/pin`
+- `DELETE /v1/engines/{engine_id}/pin`
 - `GET /events`
 - `POST /download/start`
 - `DELETE /download/{node_id}/{model_id}`
@@ -2871,6 +2878,7 @@ curl http://localhost:52415/v1/engines
 | `engines[].engineId` | The `publisher.engine` identity, such as `foxlight.tensorfold`. |
 | `engines[].name` | The engine's name in backend tags and engine orders, such as `tensorfold`. |
 | `engines[].nodes[]` | One entry per node and lane, sorted by node then lane. Each has `nodeId` and `package`. |
+| `operations[]` | Active and recent engine package operations reported across nodes, newest update first. |
 
 Each `package` describes one lane (one engine on one accelerator class) on one
 node:
@@ -2879,13 +2887,18 @@ node:
 |---|---|
 | `lane` | `metal`, `cuda`, `rocm`, `vulkan` or `cpu`. |
 | `backendTag` | The backend tag placements are stamped with, such as `tensorfold-rocm`. |
-| `status` | `active`: the node holds a usable build and new launches use it. `unusable`: the node holds a build it cannot offer; `problem` says why. `offered`: the node holds none and may install this build the first time a model placed there needs it. |
-| `build` | Manifest digest of the active or offered build. This is the build identity stamped on a placement. Null when the node cannot tell which build is active. |
+| `status` | `active`: the node holds a usable build and new launches use it. `staged`: the node holds verified build(s) on disk without an active selection yet. `unusable`: the node holds a build it cannot offer; `problem` says why. `offered`: the node holds none and may install this build the first time a model placed there needs it. |
+| `build` | Manifest digest of the active or offered build. This is the build identity stamped on a placement. Null when the node cannot tell which build is active or when builds are only staged. |
 | `engineVersion`, `generation` | Version of the engine inside the build, and the package generation. |
 | `publisher` | Trust ID of the publisher that signed the active build. Null for an offered or unusable build. |
 | `channel` | `stable` or `candidate` for an offered build. Null for a held build. |
 | `installedBuilds` | Manifest digests of every build of the lane on the node's disk, at most 16. |
 | `rollbackBuild` | The build a rollback would return to, or null when none is kept. |
+| `pinnedBuild` | Manifest digest pinned for this node, engine and lane, or null when unpinned. |
+| `pinRevision` | Monotonic pin policy revision for this node, engine and lane (0 when never pinned; advances on every pin or unpin tombstone). |
+| `availableBuild` | Recommended manifest digest for this host in the followed channel from the node's kept verified index. |
+| `availableEngineVersion`, `availableGeneration`, `availableChannel`, `availableDownloadBytes` | Version, generation, channel and declared download bytes for `availableBuild`. |
+| `updateAvailable` | True when the node's kept verified index offers a compatible build in the followed channel with a newer generation or distinct preferred digest than the active build (reported independently of whether the lane is pinned). |
 | `problem` | For an unusable build, a short refusal code such as `installation_damaged` or `skulk_version_unsupported`. |
 | `downloadBytes` | For an offered build, the bytes an install downloads. |
 | `overheadBytes` | Memory the build declares beyond a model's weight bytes, which admission counts for a launch. |
@@ -2924,6 +2937,93 @@ can run. It does not promise that a given model loads on it; only a launch
 answers that. With no engine package anywhere in the cluster, `engines` is
 empty.
 
+### Refresh discovery, stage, update, cancel and pin engine packages
+
+All write routes under `/v1/engines` require the `operations:write` scope
+through the operator gateway; read routes (`GET /v1/engines` and
+`GET /v1/engines/operations/{operation_id}`) require `cluster:read`.
+
+Ordinary `GET /v1/engines` is strictly cache-backed and performs zero network
+I/O. Updates are explicit: Skulk follows `engines.package_channel` (`stable` by
+default) and never silently replaces an active engine build or alters a model's
+engine order.
+
+**POST** `/v1/engines/refresh`
+
+Triggers a bounded discovery refresh on one named node (`nodeId`) or every live
+node in the cluster without downloading or activating any build. Accepts an
+optional JSON body with `nodeId`, `offline` (re-verify retained caches only),
+`operationId` (single-node only) and `wait`. Returns `202` with `operations`
+and the latest `engines` snapshot.
+
+```bash
+curl -X POST http://localhost:52415/v1/engines/refresh \
+  -H 'Content-Type: application/json' \
+  -d '{}'
+```
+
+**POST** `/v1/engines/{engine_id}/install`
+
+Stages one verified build on `(nodeId, lane)` into a side-by-side generation
+folder without changing the active selection used by new launches. When `build`
+is omitted, the API resolves the node's advertised recommended digest for the
+followed channel to one exact manifest digest before dispatching. Supports
+idempotent `operationId`, `offline`, and local signed `bundlePath` imports.
+Returns `202` with an `EnginePackageOperation` handle.
+
+```bash
+curl -X POST http://localhost:52415/v1/engines/foxlight.tensorfold/install \
+  -H 'Content-Type: application/json' \
+  -d '{"nodeId": "<node id>", "lane": "rocm"}'
+```
+
+**POST** `/v1/engines/{engine_id}/update`
+
+Stages one verified build on `(nodeId, lane)` and atomically activates it while
+retaining the previous verified build for rollback. Running models keep the
+build they started on. Resolves the node's channel recommendation to one exact
+digest when `build` is omitted. Accepts optional `expectedActiveBuild`,
+`requireExpectedActiveBuild`, `pinAction` (`keep`, `pin_target`, or
+`clear_pin` / `clear`), `expectedPinRevision`, `operationId`, `bundlePath` and
+`offline`. Returns `202` with an `EnginePackageOperation` handle, or `409` with
+typed `code` (`active_build_changed`, `pin_conflict`, `pin_revision_conflict`,
+`operation_id_conflict`).
+
+**GET** `/v1/engines/operations/{operation_id}`
+
+Returns the current or terminal `EnginePackageOperation` progress record across
+nodes (`phase`, `bytesDownloaded`, `bytesTotal`, `targetBuild`,
+`committedActiveBuild`, `errorCode`, `message`). Returns `404` when unknown.
+
+**DELETE** `/v1/engines/operations/{operation_id}`
+
+Requests cancellation of an in-flight engine package operation on its target
+node. Cancellation before the atomic activation pointer flip cleans up partial
+files and leaves the active build unchanged; if activation already committed,
+`committedActiveBuild` is preserved and surfaced. Returns `404` when unknown.
+
+**PUT** `/v1/engines/{engine_id}/pin`
+
+Sets a durable revisioned pin binding `(nodeId, engine_id, lane)` to an exact
+`build` digest. Requires `expectedRevision` (`0` when never pinned). Returns
+the new `EnginePackagePin` (`revision`, `pinnedBuild`) or `409 Conflict` with
+typed `code` (`pin_revision_conflict`, `pin_operation_in_progress`,
+`pin_limit_reached`), `currentRevision` and `currentPinnedBuild`.
+
+```bash
+curl -X PUT http://localhost:52415/v1/engines/foxlight.tensorfold/pin \
+  -H 'Content-Type: application/json' \
+  -d '{"nodeId": "<node id>", "lane": "rocm", "build": "<manifest digest>", "expectedRevision": 0}'
+```
+
+**DELETE** `/v1/engines/{engine_id}/pin`
+
+Clears the pin for `(nodeId, engine_id, lane)` by writing an explicit unpin
+tombstone (`pinnedBuild: null` at `revision + 1`) so an older pin can never
+resurrect across failovers or restarts. Accepts `nodeId`, `lane` and
+`expectedRevision` as query parameters or a JSON body. Returns the tombstone
+`EnginePackagePin`, or `409 Conflict` on stale revision.
+
 ### Change an engine package on a node
 
 Three routes change a package a node already holds. Each names the engine in
@@ -2940,7 +3040,9 @@ files are never touched.
 
 Makes one build that is already on the node's disk the build new launches
 there use. The build is hashed in full first. The build that was active
-becomes the one a rollback returns to.
+becomes the one a rollback returns to. Optional `expectedActiveBuild`,
+`requireExpectedActiveBuild`, `pinAction` (`keep`, `pin_target`, `clear_pin`)
+and `expectedPinRevision` guard against concurrent changes and lane pins.
 
 ```bash
 curl -X POST http://localhost:52415/v1/engines/foxlight.tensorfold/activate \
@@ -2952,7 +3054,8 @@ curl -X POST http://localhost:52415/v1/engines/foxlight.tensorfold/activate \
 
 Makes the build that was active before the current one the build new launches
 use again. The two swap places, so a second rollback undoes the first. The
-body has `nodeId` and `lane`.
+body has `nodeId` and `lane`, plus optional `expectedActiveBuild`,
+`requireExpectedActiveBuild`, `pinAction` and `expectedPinRevision`.
 
 **POST** `/v1/engines/{engine_id}/remove`
 
@@ -2968,6 +3071,8 @@ packages off in Settings.
 | `nodeId` | The node whose package is changed, as `GET /v1/engines` names it. |
 | `lane` | `metal`, `cuda`, `rocm`, `vulkan` or `cpu`. |
 | `build` | Manifest digest of a build on the node's disk. Required to activate, optional to remove, not used to roll back. |
+| `expectedActiveBuild`, `requireExpectedActiveBuild` | Optional active-build precondition for activate or rollback. |
+| `pinAction`, `expectedPinRevision` | Optional pin policy handling (`keep`, `pin_target`, `clear_pin`) and revision guard for activate or rollback. |
 
 The answer has `nodeId`, `engineId`, `lane`, `action` and `package`, which is
 the lane in the same shape `GET /v1/engines` gives, or null when the node no
@@ -2976,20 +3081,26 @@ longer holds or is offered the package.
 | Status | When |
 |---|---|
 | 404 | The node reports no installed package for that engine and lane, the build is not on its disk, there is no earlier build to return to, or the node has left the cluster. |
-| 409 | The build's files are not intact; the node's Skulk version cannot run the build; the build is the active one and was asked to be removed alone; a model on the node is running on a build that would be deleted; or engine packages are turned off on the node. Nothing was changed. |
+| 409 | The build's files are not intact; the node's Skulk version cannot run the build; the build is the active one and was asked to be removed alone; a model on the node is running on a build that would be deleted; `active_build_changed`, `pin_conflict`, `pin_revision_conflict` or `pin_operation_in_progress`; or engine packages are turned off on the node. Nothing was changed. |
 | 500 | The node did not confirm the change. Read `GET /v1/engines` to see what it holds now. |
 | 503 | The change was sent and the node did not answer in time. Read `GET /v1/engines` before trying again. |
 
-The same four routes are available from a terminal on any machine that runs a
+The same routes are available from a terminal on any machine that runs a
 Skulk node. Each command asks the node on that machine, which passes a change
 on to the node that holds the package:
 
 ```bash
 skulk engines list
+skulk engines check
+skulk engines install foxlight.tensorfold --node <node id> --lane rocm
+skulk engines update foxlight.tensorfold --node <node id> --lane rocm
+skulk engines pin foxlight.tensorfold --node <node id> --lane rocm --build <manifest digest>
+skulk engines unpin foxlight.tensorfold --node <node id> --lane rocm
 skulk engines activate foxlight.tensorfold <manifest digest> --node <node id> --lane rocm
 skulk engines rollback foxlight.tensorfold
 skulk engines remove foxlight.tensorfold <manifest digest>
 skulk engines remove foxlight.tensorfold
+skulk engines cancel <operation id>
 ```
 
 Without `--node` the node on this machine is meant. Without `--lane` the
