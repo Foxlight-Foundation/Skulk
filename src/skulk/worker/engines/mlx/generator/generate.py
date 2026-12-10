@@ -1357,6 +1357,13 @@ def _get_trunk_and_head(
     head_fn applies the final norm itself, so main-path logits are unchanged.
     head_fn(hidden) → (1, seq, vocab_size) logits.
     """
+    # Qwen4 carries several hyper-connection streams and PLE state. Its native
+    # hidden-state interface must run before the generic Qwen3.5 trunk wrapper.
+    from skulk.worker.engines.mlx.drafters.qwen4_sidecar import qwen4_trunk_and_head
+
+    qwen4 = qwen4_trunk_and_head(model)
+    if qwen4 is not None:
+        return qwen4
     # Qwen3.5-style: model.language_model wraps a TextModel with .model and .lm_head
     lm: object | None = getattr(model, "language_model", None)
     if lm is not None:
