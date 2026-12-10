@@ -213,14 +213,16 @@ from skulk.api.preservation_forwarding import (
 )
 from skulk.api.provider_diagnostics import ProviderObserver
 from skulk.api.realtime import (
-    REALTIME_WEBSOCKET_MAX_MESSAGE_BYTES,
     ConversationMessage,
     RealtimeResponseConfig,
     RealtimeTranscriptionBridge,
 )
 from skulk.api.remote_pairing import RelayLink, RemotePairingController
 from skulk.api.separation_api import SeparationAPI
-from skulk.api.server_config import create_local_api_server_config
+from skulk.api.server_config import (
+    create_local_api_server_config,
+    create_operator_relay_server_config,
+)
 from skulk.api.steward import (
     MAX_TOOL_RESULT_CHARS,
     STEWARD_NOT_READY_MESSAGES,
@@ -491,7 +493,6 @@ from skulk.shared.constants import (
 from skulk.shared.data_plane_health import zenoh_isolated_nodes
 from skulk.shared.election import ElectionMessage
 from skulk.shared.experimental import experimental_mode_enabled
-from skulk.shared.logging import InterceptLogger
 from skulk.shared.models.capabilities import resolve_model_capability_profile
 from skulk.shared.models.image import validate_reference_images
 from skulk.shared.models.inference_assessment import (
@@ -13217,15 +13218,11 @@ class API:
         # Validate protected TLS material before opening a listener or carrier
         # lane. Hypercorn loads the same exact certificate and key paths below.
         configuration.server_ssl_context()
-        cfg = Config()
-        cfg.bind = [f"127.0.0.1:{configuration.operator_api_port}"]
-        cfg.certfile = str(configuration.certificate_path)
-        cfg.keyfile = str(configuration.private_key_path)
-        cfg.accesslog = None
-        cfg.errorlog = "-"
-        cfg.logger_class = InterceptLogger
-        cfg.websocket_max_message_size = REALTIME_WEBSOCKET_MAX_MESSAGE_BYTES
-        cfg.websocket_ping_interval = 20.0
+        cfg = create_operator_relay_server_config(
+            configuration.operator_api_port,
+            configuration.certificate_path,
+            configuration.private_key_path,
+        )
         protected_app = OperatorGatewayAuthorization(
             self.app,
             service,
