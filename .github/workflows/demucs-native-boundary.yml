@@ -292,6 +292,9 @@ jobs:
             ${{ env.PACKAGE_ROOT }}/cache-proof/cache/**/diagnostics/**/*.log
 
   publish-index:
+    # The wheel index keys live in this environment, which admits dev, main,
+    # initiative/* and release/* only (security initiative, F-011).
+    environment: wheel-index
     if: github.repository == 'Foxlight-Foundation/Skulk' && github.event_name == 'workflow_dispatch' && inputs.mode == 'publish-inventory'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -303,10 +306,10 @@ jobs:
       group: foxlight-engine-wheel-index-publication
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
       - name: Require reviewed initiative source and a successful same-source candidate
         env:
           GH_TOKEN: ${{ github.token }}
@@ -332,7 +335,7 @@ jobs:
         run: |
           test "$ACE_CI_RUNNER_ENVIRONMENT" = github-hosted
           python3 -c 'import os,shutil; assert shutil.disk_usage(os.environ["RUNNER_TEMP"]).free >= 4*1024**3'
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: demucs-candidate-*
           merge-multiple: false

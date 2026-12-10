@@ -219,23 +219,37 @@ jobs:
   # PyTorch/download.pytorch.org pattern; the CUDA wheel's ~450MB is over
   # PyPI's per-file limit). Wheels carry sigstore build provenance from the
   # build job (gh attestation verify <wheel> --owner Foxlight-Foundation).
-  # Requires repository secrets R2_ACCOUNT_ID / R2_ACCESS_KEY_ID /
-  # R2_SECRET_ACCESS_KEY / R2_BUCKET.
+  # Requires R2_ACCOUNT_ID / R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY /
+  # R2_BUCKET in the `wheel-index` environment.
   publish-index:
+    # The wheel index keys live in this environment, which admits dev, main,
+    # initiative/* and release/* only (security initiative, F-011).
+    environment: wheel-index
     needs: build
     if: github.event_name == 'workflow_dispatch' && inputs.publish
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      attestations: read
     concurrency:
       group: foxlight-engine-wheel-index-publication
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: "*-wheel"
           merge-multiple: true
           path: dist
-      - uses: astral-sh/setup-uv@v6
+      - name: Verify the wheels' build attestations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for wheel in dist/*.whl; do
+            gh attestation verify "$wheel" --repo "$GITHUB_REPOSITORY" > /dev/null
+          done
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
       - name: Publish wheels to the Foxlight index
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}

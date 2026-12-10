@@ -585,7 +585,11 @@ unified memory; `SKULK_LLAMA_SERVER_BIN` overrides, `SKULK_NO_ENGINE_AUTOPROVISI
 tarball provisioning on NVIDIA nodes. Engine wheels publish to the Foxlight
 PEP 503 index on Cloudflare R2 (`wheels.foxlight.ai`, source of
 truth; `scripts/publish_wheel_index.py`; CUDA wheel exceeds PyPI's size
-limit). The R2 index is the sole channel for new wheel versions: the Vulkan
+limit). Every `publish-index` job (and the read-only `wheel-index-check`
+workflow) takes the index keys from the `wheel-index` GitHub environment,
+which admits only `dev`, `main`, `initiative/*` and `release/*`: a publish
+dispatched from a feature or fix branch is refused, so merge or move to an
+initiative branch first. The R2 index is the sole channel for new wheel versions: the Vulkan
 PyPI mirror was retired 2026-08-30 and existing PyPI versions stay up
 unchanged. Skulk's Python forks (mflux, mlx-lm) ship there too:
 `.github/workflows/fork-wheel.yml` builds each pinned fork commit as an
