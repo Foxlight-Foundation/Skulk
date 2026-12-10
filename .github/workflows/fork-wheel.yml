@@ -224,6 +224,9 @@ jobs:
           PY
 
       - name: Attest build provenance
+        # Pull requests (forks, Dependabot) get no id-token or attestation
+        # write; only dispatch runs publish, and those always attest.
+        if: github.event_name != 'pull_request'
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: dist/*.whl
