@@ -5260,6 +5260,9 @@ class API:
         model_id: ModelId,
         node_ids: Annotated[list[NodeId] | None, Query()] = None,
         excluded_node_ids: Annotated[list[NodeId] | None, Query()] = None,
+        registry_card_id: Annotated[
+            str | None, Query(pattern=r"^card_[a-z2-7]{52}$")
+        ] = None,
     ) -> PlacementPreviewResponse:
         seen: set[tuple[ModelId, Sharding, InstanceMeta, int]] = set()
         previews: list[PlacementPreview] = []
@@ -5275,7 +5278,24 @@ class API:
         # at most five seconds old, and one second of waiting at most.
         await self._cached_store_installed_records()
         try:
-            model_card = await self._load_authorized_model_card(model_id)
+            if registry_card_id is None:
+                model_card = await self._load_authorized_model_card(model_id)
+            else:
+                # A qualification or adoption preview must describe the exact
+                # current signed card, even when the store still holds an older
+                # artifact under the same alias. Ordinary launch previews keep
+                # their installed-card semantics.
+                await get_model_cards()
+                current_card = get_current_registry_card(model_id)
+                if (
+                    current_card is None
+                    or current_card.registry_card_id != registry_card_id
+                ):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Requested immutable card is not current for this alias",
+                    )
+                model_card = current_card
         except HTTPException:
             raise
         except Exception as exc:

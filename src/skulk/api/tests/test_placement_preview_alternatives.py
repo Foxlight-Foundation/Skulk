@@ -193,6 +193,64 @@ async def test_preview_preserves_unknown_model_not_found_response(
     assert "Unknown model attacker/repository" in response.json()["error"]["message"]
 
 
+@pytest.mark.parametrize("exact", [False, True])
+async def test_preview_can_select_current_signed_card_over_installed_revision(
+    monkeypatch: pytest.MonkeyPatch, exact: bool,
+) -> None:
+    """An exact qualification preview bypasses only the stale installed alias."""
+    api = _build_api()
+    node = NodeId("preview-node")
+    api.state.topology.add_node(node)
+    old = _card().model_copy(update={"source_revision": "a" * 40})
+    current = _card().model_copy(update={
+        "source_revision": "b" * 40,
+        "registry_card_id": "card_" + "c" * 52,
+    })
+    monkeypatch.setattr(ModelCard, "load", AsyncMock(return_value=old))
+    monkeypatch.setattr(api_main, "get_model_cards", AsyncMock(return_value=[current]))
+    def current_card(_model_id: ModelId) -> ModelCard:
+        return current
+
+    monkeypatch.setattr(api_main, "get_current_registry_card", current_card)
+    selected: list[ModelCard] = []
+
+    def placements(command: PlaceInstance, **_kwargs: object) -> dict[InstanceId, MlxRingInstance]:
+        selected.append(command.model_card)
+        instance = _single_node_instance(str(node), model_card=command.model_card)
+        return {instance.instance_id: instance}
+
+    monkeypatch.setattr(api_main, "get_instance_placements", placements)
+    params = {"model_id": str(_MODEL_ID)}
+    if exact:
+        params["registry_card_id"] = current.registry_card_id or ""
+    response = TestClient(api.app).get("/instance/previews", params=params)
+    assert response.status_code == 200, response.text
+    assert selected
+    assert all(card == (current if exact else old) for card in selected)
+
+
+@pytest.mark.parametrize("identity", [None, "card_" + "d" * 52])
+async def test_exact_signed_preview_refuses_missing_or_replaced_card(
+    monkeypatch: pytest.MonkeyPatch, identity: str | None,
+) -> None:
+    """An exact selector never falls back to another card under the alias."""
+    api = _build_api()
+    api.state.topology.add_node(NodeId("preview-node"))
+    current = _card().model_copy(update={"registry_card_id": identity})
+    monkeypatch.setattr(api_main, "get_model_cards", AsyncMock(return_value=[current]))
+    def current_card(_model_id: ModelId) -> ModelCard:
+        return current
+
+    monkeypatch.setattr(api_main, "get_current_registry_card", current_card)
+    load = AsyncMock(return_value=_card())
+    monkeypatch.setattr(ModelCard, "load", load)
+    response = TestClient(api.app).get("/instance/previews", params={
+        "model_id": str(_MODEL_ID), "registry_card_id": "card_" + "c" * 52,
+    })
+    assert response.status_code == 409
+    load.assert_not_awaited()
+
+
 async def test_assessment_reads_authorized_artifact_without_commands(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

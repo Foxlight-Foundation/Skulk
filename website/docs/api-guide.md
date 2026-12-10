@@ -3704,8 +3704,17 @@ access requires an intact cache. Engine availability and hardware qualification 
 | Query parameter | Meaning |
 |-----------------|---------|
 | `model_id` | Required. Hugging Face-style model ID. |
+| `registry_card_id` | Optional. Immutable signed-card ID: `card_` followed by 52 lowercase Base32 characters (`a`–`z`, `2`–`7`). Selects the current signed card for `model_id`, including when an older card is installed under that alias. |
 | `node_ids` | Optional, repeatable. Restricts previews to candidate cycles that contain *all* of these node IDs (subset matching). |
 | `excluded_node_ids` | Optional, repeatable. Excludes the listed node IDs from candidate cycles for every previewed combination. Mirrors the `excluded_nodes` field on `POST /place_instance` so dashboards can render an accurate preview against the post-exclusion topology. |
+
+When `registry_card_id` is supplied, the alias must currently resolve to that
+exact signed card. With placement topology available, a missing or replaced
+signed identity returns `409`; the preview does not fall back to an installed
+or historical card. Before topology is available, the endpoint returns empty
+previews without resolving either kind of selector. Omitting the
+selector preserves the ordinary installed-card resolution. Selecting a signed
+card for a preview does not download it, mount it, or adopt it into the store.
 
 ```bash
 # Preview with one node excluded:
@@ -3781,8 +3790,9 @@ Deletion interrupts work on the instance and is not a model-file deletion.
 
 ### Bind a placement preview to model requirements
 
-`GET /instance/previews` retains its existing `model_id`, `node_ids` and
-`excluded_node_ids` query parameters. Each preview with an instance now includes
+`GET /instance/previews` accepts `model_id`, `node_ids`, `excluded_node_ids` and
+the optional current-signed-card selector `registry_card_id` described above.
+Each preview with an instance includes
 `card_digest`, using the same canonical complete-card digest as
 `GET /models/requirements`; previews without an instance return null. Before
 submitting `POST /instance`, compare that digest to approved requirements and
