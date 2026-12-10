@@ -971,6 +971,14 @@ Most of that cache came from speculative decoding on sliding-window models such 
 
 ### Per-model runtime knobs
 
+Qwen4 native MLX drafting uses the issued MLX-VLM language model's pre-mixer
+hyper-connection streams and native MTP head. The target's final mixer and output
+projection preserve its ordinary logits. The head loads an exact floating-point
+sidecar through its own strict sanitizer, resets its private QSA cache per request,
+and trims every speculative suffix before returning drafts; target recurrent and
+PLE state remain owned by the verification loop. Qwen4 cards set
+`runtime.speculative_multi_node = false` to keep speculation on a single host.
+
 The model card's `runtime` section carries Skulk-specific behavior overrides, the most operationally significant being `metal_fast_synch`. Gemma 4 cards explicitly disable Metal FAST_SYNCH because it deadlocks the GPU command queue under multimodal pipeline-parallel load. Cards that declare any speculative-decoding mechanism (`mtp_heads`, `mtp_sidecar_repo`, or `assistant_model_repo`) also default FAST_SYNCH off: the flag collapses the speculative loop's per-round small-eval pattern by ~46x while leaving vanilla decode unaffected. All other models use the cluster default. Operator overrides (`--fast-synch` / `--no-fast-synch`) and explicit card pins beat both defaults.
 
 The `runtime` section also carries `speculative_multi_node` (default unset, meaning no restriction, since only an explicit `false` gates): set `false` on cards where multi-node speculation measures slower than plain sharded decode. Fast-decoding MoE models are the known case (gemma-4-26B-A4B measured −7% on a 2-node pipeline while keeping ~2.2× single-node). The gate is evaluated rank-symmetrically from the card and world size, so every rank makes the identical speculate-or-not choice and the distributed collective schedule stays aligned. See [Model Cards](model-cards) for the full set of runtime knobs.

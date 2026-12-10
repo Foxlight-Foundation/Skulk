@@ -984,7 +984,12 @@ mounted runner. This metadata addition is not a replicated execution-task union.
 A model card's `placement.compatible_backends` selects which engine serves it
 (`bootstrap._resolve_text_engine`, backend tags in `src/skulk/shared/backends.py`):
 - **`mlx`** (`worker/engines/mlx/`): in-process MLX on Apple Silicon; owns the
-  generation loop, the multi-node ring, and MTP/speculative decoding. Tool-call
+  generation loop, the multi-node ring, and MTP/speculative decoding. Native
+  Qwen4 sidecars use `drafters/qwen4_sidecar.py`: the issued MLX-VLM head,
+  native pre-mixer hyper-connection streams and target final mixer/projection,
+  with strict floating-point head loading and request-private QSA cache rollback.
+  Qwen4 cards keep `speculative_multi_node = false`; target recurrent and PLE
+  state remain owned by the verification loop. Tool-call
   recovery wires per-dialect parsers onto the tokenizer by template truth
   (generic `<tool_call>`, Llama's unmarked form, gemma4, and Mistral
   `[TOOL_CALLS]`, which replaces mlx-lm's preinstalled family parser and falls
