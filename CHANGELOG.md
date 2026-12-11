@@ -338,11 +338,14 @@ This project records release notes here and mirrors public-facing notes in
   is replaced.
 - The publisher of an add-on engine build can say that the build drafts. Skulk then loads
   models on it with drafting on, so a model that ships with a draft head uses it.
-- An add-on engine answers one request at a time. Further requests wait their turn, and a
-  request whose caller has gone while it waited is no longer generated.
-- A request an add-on engine cannot carry (tools, an image, or per-token log probabilities)
-  is refused with a 400 and a message that says what to leave out. Add-on engines serve
-  text only.
+- An add-on engine build declares what it supports. A Protocol 1 build serves text and
+  answers one request at a time. A Protocol 2 build can also declare tool calls, images and
+  per-token log probabilities, and can answer several requests at once (up to its declared
+  limit, at most 256). Further requests wait their turn, and a request whose caller has gone
+  while it waited is no longer generated.
+- A request goes only to an instance whose engine supports what it asks for. A request no
+  running instance can carry (tools, an image, or per-token log probabilities) is refused
+  with a 400 and a message that says what to leave out.
 - The usage figures of a reply from an add-on engine are the engine's own: how many of the
   reply's tokens were thinking, and how many prompt tokens it reused from the reply before.
 - **Settings** has a new **Add-on engines** section: **Use add-on engines** (on by default),
