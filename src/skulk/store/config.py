@@ -560,6 +560,9 @@ class SkulkConfig(FrozenModel):
         model_trust: Deprecated persisted compatibility state from the retired
             secondary repository-code approval ceremony. Current execution
             authorization does not consult it.
+        verified_weights: Optional Verify-Before-Load v1 cryptographic model
+            admission policy (``disabled``, ``observe``, or ``enforce``).
+            ``None`` preserves legacy disabled behavior.
         hf_token: HuggingFace API token.  Stripped from ``GET /config``
             responses for security.
     """
@@ -575,6 +578,7 @@ class SkulkConfig(FrozenModel):
     restart_recovery: "RestartRecoveryConfig | None" = None
     engines: "EnginesConfig | None" = None
     model_trust: "ModelTrustConfig | None" = None
+    verified_weights: "VerifiedWeightsConfig | None" = None
     hf_token: str | None = None
 
 
@@ -603,6 +607,39 @@ class ModelTrustConfig(FrozenModel):
         if invalid:
             raise ValueError("model trust identities must be immutable card_ or local_ ids")
         return sorted(set(values))
+
+
+@final
+class VerifiedWeightsConfig(FrozenModel):
+    """Durable cluster policy for Verify-Before-Load v1 model admission.
+
+    Skulk Core owns enforcement so stopping, crashing, or uninstalling any
+    management capability cannot silently weaken ``enforce`` mode.
+
+    Attributes:
+        mode: ``disabled`` (default, no check), ``observe`` (verify and log
+            findings without blocking loads), or ``enforce`` (fail closed
+            before any runner loads unverified, tampered, or untrusted weights).
+        policy_path: Path to an operator-owned ``pmf.runtime-policy.v1`` JSON
+            document enrolling trusted publisher/converter public keys.
+        policy_version: Monotonic minimum policy version expected by the cluster
+            so a stale policy file cannot silently roll back enrolled roots.
+    """
+
+    mode: Literal["disabled", "observe", "enforce"] = "disabled"
+    policy_path: str | None = None
+    policy_version: int = Field(default=1, ge=1)
+
+    @model_validator(mode="after")
+    def require_policy_path_when_active(self) -> "VerifiedWeightsConfig":
+        """Refuse active observe/enforce modes without an explicit policy file."""
+        if self.mode != "disabled" and (
+            self.policy_path is None or not self.policy_path.strip()
+        ):
+            raise ValueError(
+                "verified_weights.policy_path is required when mode is observe or enforce"
+            )
+        return self
 
 
 @final

@@ -128,6 +128,10 @@ from skulk.shared.models.remote_code_approval import (
     MODEL_TRUST_FAILURE_MARKER,
     require_remote_code_approval,
 )
+from skulk.shared.models.verified_weights import (
+    VerifiedWeightsError,
+    verify_model_directory_for_load,
+)
 from skulk.shared.types.audio import RealtimeAudioInputFrame
 from skulk.shared.types.capability_nodes import CapabilityNodeSummary
 from skulk.shared.types.chunks import (
@@ -955,6 +959,8 @@ def _model_files_incomplete_message(error: FileNotFoundError) -> str:
 
 def _model_load_trust_failure_message(error: Exception) -> str:
     """Return a terminal runner failure for a pre-load trust rejection."""
+    if isinstance(error, VerifiedWeightsError):
+        return str(error)
     return (
         f"{MODEL_TRUST_FAILURE_MARKER}: Model load refused before repository "
         f"code execution: {error}. Re-download the exact signed artifact so "
@@ -6456,6 +6462,12 @@ class Worker:
                     await _require_installed_artifact_for_load(
                         model_directory,
                         shard.model_card,
+                    )
+                    await to_thread.run_sync(
+                        lambda: verify_model_directory_for_load(
+                            model_directory,
+                            model_id=str(shard.model_card.model_id),
+                        )
                     )
                 except (FileNotFoundError, PermissionError) as error:
                     message = (
