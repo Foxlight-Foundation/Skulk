@@ -369,7 +369,7 @@ This project records release notes here and mirrors public-facing notes in
   models stay on macOS and Linux nodes.
 - A Windows node serves the dashboard and the API and takes part in master election like any
   other node. It runs its own plugin service, which installs capabilities published for
-  `windows-x86_64`; the store has none yet. Local preservation byte jobs still need a macOS or
+  `windows-x86_64`. Local preservation byte jobs still need a macOS or
   Linux model-store host. Ctrl-Break requests the same orderly shutdown that SIGTERM does on
   macOS and Linux. There is no machine-wide Windows service.
 - No compiler is needed: the Rust networking bindings install as a published, signed wheel
