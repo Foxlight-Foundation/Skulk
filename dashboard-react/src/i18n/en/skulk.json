@@ -1161,7 +1161,7 @@
   "plugins.failureOwnerExited": "The plugin process stopped. Check its setup, then refresh.",
   "plugins.failureOwnershipBusy": "Another process is using this plugin. Wait a moment, then refresh.",
   "plugins.failureService": "The plugin service could not start.",
-  "plugins.failureVerification": "This release was built for a different Skulk build, platform or dependency set, so it cannot run here. Install a release built for this host.",
+  "plugins.failureVerification": "Skulk could not verify this release on this host. Its files may have changed, its publisher may have revoked it, or it may not support this Skulk version or platform. Install a current release from its publisher.",
   "plugins.filters": "Filter plugins",
   "plugins.healthUnknown": "Status unavailable",
   "plugins.healthy": "Healthy",

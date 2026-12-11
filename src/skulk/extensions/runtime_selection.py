@@ -433,6 +433,18 @@ class RuntimeSelector:
             return None
         return RuntimeSelection.model_validate_json(raw)
 
+    def introduces(self, runtime_digest: str) -> bool:
+        """Whether selecting this generation would put a different release in place.
+
+        Trust and release dates gate a release entering use, so they apply to
+        a first activation, an update or a rollback. Re-enabling or reinstalling
+        the generation already selected does not introduce anything: it stays
+        governed by revocation alone, like a running owner. A selection that
+        changes after this read fails the revision check under ownership.
+        """
+        current = self.current()
+        return current is None or current.runtime_digest != runtime_digest
+
     def operation(self, operation_id: str) -> SelectionOperation:
         """Read retained progress; never launch or replay a local operation."""
         identifier = TypeAdapter(str).validate_python(operation_id, strict=True)
@@ -611,7 +623,9 @@ class RuntimeSelector:
         repeats these checks under stopped-owner ownership before publication.
         Set enabled=False to preview a verified selection that keeps the owner stopped.
         """
-        async with self.installer.locked_generation(runtime_digest) as (runtime, host):
+        async with self.installer.locked_generation(
+            runtime_digest, check_dates=self.introduces(runtime_digest)
+        ) as (runtime, host):
             current = self.current()
             if (current.revision if current else 0) != expected_revision:
                 raise ValueError("selection revision conflict")
@@ -643,7 +657,9 @@ class RuntimeSelector:
         generation for offline setup without permitting owner startup. Interrupted
         selection still revalidates trust. This does not approve paid proposals.
         """
-        async with self.installer.locked_generation(runtime_digest) as (runtime, host):
+        async with self.installer.locked_generation(
+            runtime_digest, check_dates=self.introduces(runtime_digest)
+        ) as (runtime, host):
             owner = RuntimeLock(self.root, "supervisor.lock")
             try:
                 selection = self._candidate(

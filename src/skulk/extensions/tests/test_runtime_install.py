@@ -11,6 +11,7 @@ import time
 import zipfile
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -1005,3 +1006,71 @@ def test_v3_admits_independent_multilevel_application_and_launcher_graphs(
     orphaned = verify_runtime(signed_graph(), trust, host, now=int(time.time()))
     with pytest.raises(ValueError, match="undeclared dependency"):
         verified_artifacts(orphaned, tmp_path)
+
+
+def _later_than_every_date(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Move the installer's clock past the fixture's trust and release expiry."""
+    later = time.time() + 7200
+    monkeypatch.setattr(
+        "skulk.extensions.runtime_install.time", SimpleNamespace(time=lambda: later)
+    )
+
+
+@pytest.mark.parametrize("fault", ["none", "artifact", "publisher", "signature"])
+def test_an_installed_release_answers_to_revocation_not_dates(
+    tmp_path: Path, fault: str
+) -> None:
+    """Without date checks an expired release verifies; revocation still refuses it."""
+    metadata, trust, host = artifacts(tmp_path)
+    later = int(time.time()) + 7200
+    with pytest.raises(ValueError, match="trust refused"):
+        verify_runtime(metadata, trust, host, now=later)
+    if fault == "artifact":
+        digest = verify_runtime(
+            metadata, trust, host, now=later, check_dates=False
+        ).digest
+        trust = trust.model_copy(update={"revoked_artifacts": (digest,)})
+    elif fault == "publisher":
+        trust = trust.model_copy(update={"revoked_publishers": ("fixture",)})
+    elif fault == "signature":
+        metadata = metadata.replace(
+            b"local synthetic operation", b"other synthetic operation"
+        )
+    if fault == "none":
+        assert verify_runtime(metadata, trust, host, now=later, check_dates=False)
+    else:
+        with pytest.raises(ValueError):
+            verify_runtime(metadata, trust, host, now=later, check_dates=False)
+
+
+async def test_an_installed_generation_keeps_verifying_after_its_dates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dates gate admission only; the installed generation stops only on revocation."""
+    source = tmp_path / "source"
+    metadata, trust, host = artifacts(source)
+    monkeypatch.setattr("skulk.extensions.runtime_install.measure_host", lambda: host)
+    root = tmp_path / "installation"
+    installer = RuntimeInstaller(root)
+    write_private(root / "publisher-trust.json", trust.model_dump_json().encode())
+    staged = await installer.stage(metadata, source)
+    _later_than_every_date(monkeypatch)
+
+    async with installer.locked_generation(staged.runtime_digest) as (runtime, _):
+        assert runtime.digest == staged.runtime_digest
+    assert (await installer.inspect_metadata(metadata, check_dates=False)).digest
+    with pytest.raises(ValueError, match="trust refused"):
+        await installer.inspect_metadata(metadata)
+    with pytest.raises(ValueError, match="trust refused"):
+        async with installer.locked_generation(staged.runtime_digest, check_dates=True):
+            pass
+    with pytest.raises(ValueError, match="trust refused"):
+        await installer.stage(metadata, source)
+
+    revoked = trust.model_copy(
+        update={"revision": 2, "revoked_artifacts": (staged.runtime_digest,)}
+    )
+    write_private(root / "publisher-trust.json", revoked.model_dump_json().encode())
+    with pytest.raises(ValueError, match="revocation"):
+        async with installer.locked_generation(staged.runtime_digest):
+            pass

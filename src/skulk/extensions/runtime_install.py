@@ -352,7 +352,9 @@ class RuntimeInstaller:
             raise ValueError("runtime operation journal is inconsistent")
         return operation
 
-    def _verify(self, metadata: bytes, host: QualifiedHost) -> VerifiedRuntime:
+    def _verify(
+        self, metadata: bytes, host: QualifiedHost, *, check_dates: bool
+    ) -> VerifiedRuntime:
         trust = RuntimeTrust.model_validate_json(
             read_private(self.root / "publisher-trust.json")
         )
@@ -380,7 +382,9 @@ class RuntimeInstaller:
                 "INSERT INTO trust_floor VALUES (1,?,?) ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision,digest=excluded.digest",
                 (trust.revision, trust_digest),
             )
-        runtime = verify_runtime(metadata, trust, host, now=int(time.time()))
+        runtime = verify_runtime(
+            metadata, trust, host, now=int(time.time()), check_dates=check_dates
+        )
         with self._connect() as connection:
             release = runtime.claims.release
             previous = _DIGEST_ROW.validate_python(
@@ -408,6 +412,7 @@ class RuntimeInstaller:
         *,
         inherit_on_exec: bool = False,
         wait_for_ownership: bool = False,
+        check_dates: bool = False,
     ) -> AsyncIterator[tuple[VerifiedRuntime, QualifiedHost]]:
         """Hold installation ownership around a fully verified staged generation.
 
@@ -422,6 +427,11 @@ class RuntimeInstaller:
         of the same Python minor version is re-pointed at the running interpreter
         and resealed when verification fails, so an application update keeps
         installed plugins.
+        A staged generation was admitted inside its dates, so by default its
+        trust and release dates no longer apply: an installed capability keeps
+        running and restarting after them and only revocation stops it. Pass
+        check_dates=True where a generation is being newly introduced, such as
+        activating one that is not the current selection.
         """
         digest = _RUNTIME_DIGEST.validate_python(runtime_digest, strict=True)
         lock = await self._ownership_lock(wait_for_ownership)
@@ -440,6 +450,7 @@ class RuntimeInstaller:
                         generation / "staged.json", MAX_RUNTIME_METADATA_BYTES
                     ),
                     host,
+                    check_dates=check_dates,
                 )
                 if runtime.digest != digest:
                     raise ValueError("staged runtime identity differs")
@@ -451,7 +462,7 @@ class RuntimeInstaller:
                     verify_or_adopt_installed_runtime, generation, digest
                 )
                 current_host = await asyncio.to_thread(measure_host)
-                self._verify(runtime.metadata, current_host)
+                self._verify(runtime.metadata, current_host, check_dates=check_dates)
                 return runtime, current_host
 
             verified = await finish_runtime_work(asyncio.create_task(inspect()))
@@ -461,20 +472,25 @@ class RuntimeInstaller:
         finally:
             lock.close()
 
-    async def inspect_metadata(self, metadata: bytes) -> VerifiedRuntime:
+    async def inspect_metadata(
+        self, metadata: bytes, *, check_dates: bool = True
+    ) -> VerifiedRuntime:
         """Verify signed metadata and trust floors without downloading or executing code.
 
         Inspection has no effects, so it waits briefly for the fence that an
         owner start's verification holds moments after an activation rather
         than refusing the read that follows one; past that it is the same
         refusal as before, since a long-held fence means real work.
+        Release review and download keep the default check_dates=True. Reading
+        the selected installed generation passes False, so its dates no longer
+        apply and only revocation refuses it (see ``locked_generation``).
         """
         lock = await acquire_runtime_lock(
             self.installer, wait_seconds=2.0, poll_seconds=0.1
         )
         try:
             host = await asyncio.to_thread(measure_host)
-            return self._verify(metadata, host)
+            return self._verify(metadata, host, check_dates=check_dates)
         finally:
             lock.close()
 
@@ -557,7 +573,7 @@ class RuntimeInstaller:
         record_started = False
         try:
             host = await asyncio.to_thread(measure_host)
-            runtime = self._verify(metadata, host)
+            runtime = self._verify(metadata, host, check_dates=True)
             operation = RuntimeOperation(
                 operation_id=operation_id or uuid4().hex,
                 runtime_digest=runtime.digest,
@@ -603,7 +619,7 @@ class RuntimeInstaller:
             staged_operation = operation.model_copy(update={"state": "staged"})
 
             async def prepare() -> RuntimeOperation:
-                self._verify(metadata, host)
+                self._verify(metadata, host, check_dates=True)
                 if generation.exists():
                     private_directory(generation)
                     if (
@@ -735,7 +751,9 @@ class RuntimeInstaller:
                         != expected
                     ):
                         raise ValueError("installed native reader identity differs")
-                self._verify(metadata, await asyncio.to_thread(measure_host))
+                self._verify(
+                    metadata, await asyncio.to_thread(measure_host), check_dates=True
+                )
                 if not (generation / "staged.json").exists():
                     await asyncio.to_thread(seal_runtime, generation, runtime.digest)
                 write_private(generation / "staged.json", runtime.metadata)

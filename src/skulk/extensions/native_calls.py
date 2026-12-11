@@ -491,7 +491,10 @@ class NativeCalls:
         if work is None:
             if len(self._inspections) >= _MAX_INSTALLATIONS:
                 raise ValueError("native metadata inspection capacity unavailable")
-            task = asyncio.create_task(selector.installer.inspect_metadata(metadata))
+            # The selected generation is installed: its dates no longer apply.
+            task = asyncio.create_task(
+                selector.installer.inspect_metadata(metadata, check_dates=False)
+            )
             work = _Inspection(binding, fingerprint, task)
             self._inspections[binding.plugin_id] = work
             task.add_done_callback(

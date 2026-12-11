@@ -170,6 +170,8 @@ async def test_call_selection_requires_explicit_state_migration(
     @asynccontextmanager
     async def verified_candidate(
         _digest: str,
+        *,
+        check_dates: bool = False,
     ) -> AsyncIterator[tuple[VerifiedRuntime, QualifiedHost]]:
         yield candidate, new_host
 
