@@ -7,6 +7,8 @@ card authorization records and model-store index, in one directory rename.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import os
 import re
 import shutil
@@ -17,6 +19,7 @@ from typing import Literal, final
 
 import anyio
 from foxlight_model_preservation.assurance import (
+    MemberEvidence,
     inspect_member_evidence,
     load_retained_card,
 )
@@ -24,6 +27,7 @@ from foxlight_model_preservation.cards import identity_json
 from foxlight_model_preservation.models import (
     MAX_METADATA_BYTES,
     Manifest,
+    ManifestMember,
     PreservationError,
     TrustProfile,
     canonical_path,
@@ -43,7 +47,10 @@ from skulk.shared.models.model_cards import (
     ModelTask,
     card_requires_newer_skulk,
 )
-from skulk.shared.models.registry import EMBEDDED_REGISTRY_ROOT
+from skulk.shared.models.registry import (
+    REGISTRY_PROOF_ANCHOR,
+    check_root_chain_against_shipped,
+)
 from skulk.shared.types.worker.downloads import ModelSafetensorsIndex
 from skulk.store.config import (
     DownloadStoreConfig,
@@ -176,6 +183,42 @@ def recovery_card(manifest: Manifest) -> ModelCard:
     return card
 
 
+def inspect_registry_evidence(
+    member: ManifestMember, *, mode: ProofMode
+) -> MemberEvidence:
+    """Inspect one member's retained card against the shipped registry roots.
+
+    Registry proofs are anchored at the registry's first root, so captures made
+    by any release verify here. A proof's root chain may not substitute a root
+    version this release ships: a retired root key could otherwise vouch for an
+    alternative successor that the first root alone accepts.
+
+    Args:
+        member: Manifest member whose retained card and proof are inspected.
+        mode: Fresh or historical proof verification.
+
+    Returns:
+        The library's evidence report for the member.
+
+    Raises:
+        PreservationError: The proof fails verification or carries a root that
+            differs from the shipped root of the same version.
+    """
+    if member.retained_card is not None:
+        proof = load_retained_card(identity_json(member.retained_card)).registry_proof
+        if proof is not None:
+            try:
+                check_root_chain_against_shipped(
+                    base64.b64decode(encoded, validate=True)
+                    for encoded in proof.root_chain
+                )
+            except (binascii.Error, ValueError) as error:
+                raise PreservationError(str(error)) from None
+    return inspect_member_evidence(
+        member, trusted_root=REGISTRY_PROOF_ANCHOR.read_bytes(), mode=mode
+    )
+
+
 def inspect_verified_manifest(
     manifest: Manifest, manifest_id: str, mode: ProofMode
 ) -> tuple[RecoveryInspection, ModelCard]:
@@ -189,14 +232,10 @@ def inspect_verified_manifest(
         item for item in manifest.members if item.member_id == manifest.root_member
     )
     closure = map_recovery_members(manifest, card)
-    evidence = inspect_member_evidence(
-        root, trusted_root=EMBEDDED_REGISTRY_ROOT.read_bytes(), mode=mode
-    )
+    evidence = inspect_registry_evidence(root, mode=mode)
     for item in closure[1:]:
         if item.member.retained_card is not None:
-            inspect_member_evidence(
-                item.member, trusted_root=EMBEDDED_REGISTRY_ROOT.read_bytes(), mode=mode
-            )
+            inspect_registry_evidence(item.member, mode=mode)
     owner_acceptance = (
         evidence.publication != "registry-fresh"
         or evidence.file_coverage != "complete-sha256"

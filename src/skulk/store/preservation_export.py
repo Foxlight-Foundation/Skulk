@@ -14,7 +14,6 @@ from typing import Literal, cast, final
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from foxlight_model_preservation.assurance import (
     RetainedCard,
-    inspect_member_evidence,
     retain_card,
 )
 from foxlight_model_preservation.cards import create_card, identity_json
@@ -35,7 +34,7 @@ from foxlight_model_preservation.storage import copy_exact, directory, open_file
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 
 from skulk.shared.models.model_cards import ModelCard
-from skulk.shared.models.registry import EMBEDDED_REGISTRY_ROOT
+from skulk.shared.models.registry import REGISTRY_PROOF_ANCHOR
 from skulk.store.installed_cards import PRESERVATION_CAPTURE_NOTICE as CAPTURE_NOTICE
 from skulk.store.installed_cards import (
     InstalledCardRecord,
@@ -43,7 +42,11 @@ from skulk.store.installed_cards import (
     read_installed_card,
 )
 from skulk.store.model_store import StoreModelEntry, StoreRegistryIndex
-from skulk.store.preservation import recovery_card, validate_recovery_layout
+from skulk.store.preservation import (
+    inspect_registry_evidence,
+    recovery_card,
+    validate_recovery_layout,
+)
 from skulk.store.preservation_closure import companion_selections, map_recovery_members
 
 
@@ -481,8 +484,9 @@ def preserve_installed(
             if retained.registry_proof is not None or registry_source is not None:
                 # Transport this public anchor as evidence only. A receiver must
                 # still independently recognize it before granting registry trust.
+                # It is the root registry proofs are anchored at, not the newest.
                 (evidence / "registry-root.json").write_bytes(
-                    EMBEDDED_REGISTRY_ROOT.read_bytes()
+                    REGISTRY_PROOF_ANCHOR.read_bytes()
                 )
                 evidence_names.append("registry-root.json")
             root = sources[0].record
@@ -535,11 +539,7 @@ def preserve_installed(
                 {**recipe.model_dump(exclude={"members"}), "members": tuple(observed)}
             )
             card = recovery_card(manifest)
-            inspect_member_evidence(
-                observed[0],
-                trusted_root=EMBEDDED_REGISTRY_ROOT.read_bytes(),
-                mode="historical",
-            )
+            inspect_registry_evidence(observed[0], mode="historical")
             for item in map_recovery_members(manifest, card):
                 validate_recovery_layout(
                     source_paths[item.member.member_id], item, card

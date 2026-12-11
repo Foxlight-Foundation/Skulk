@@ -1,8 +1,9 @@
 """TUF-verified external model-card catalog with bounded offline fallback."""
 
 import hashlib
+import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, Self, cast
@@ -26,7 +27,88 @@ from tuf.ngclient.urllib3_fetcher import Urllib3Fetcher
 from skulk.shared.models.registry_gguf_metadata import RegistryGgufMetadata
 
 EMBEDDED_REGISTRY_ROOT = Path(__file__).with_name("model_registry_root.json")
-"""Public TUF trust root shipped inside the Skulk Python package."""
+"""Newest public TUF trust root shipped in the package; every refresh starts here.
+
+Starting from the newest root means a fresh install never has to trust an older
+root key: a key retired by a rotation cannot forge an alternative successor
+for this release.
+"""
+
+EMBEDDED_REGISTRY_ROOT_HISTORY: tuple[Path, ...] = (
+    Path(__file__).with_name("model_registry_root_v1.json"),
+    EMBEDDED_REGISTRY_ROOT,
+)
+"""Every registry root version this release ships, oldest first and consecutive."""
+
+REGISTRY_PROOF_ANCHOR = EMBEDDED_REGISTRY_ROOT_HISTORY[0]
+"""Root that preservation registry proofs are anchored at.
+
+Proofs keep anchoring at root version 1 so that releases embedding only that
+root still verify them. Later shipped roots travel in each proof's root chain,
+and :func:`check_root_chain_against_shipped` holds them to the shipped bytes.
+"""
+
+
+def registry_root_version(data: bytes) -> int:
+    """Read the TUF version of one signed registry root document.
+
+    Args:
+        data: Signed root metadata bytes.
+
+    Returns:
+        The root's ``signed.version``.
+
+    Raises:
+        ValueError: The bytes are not a signed root document with an integer version.
+    """
+    document = cast(object, json.loads(data))
+    signed = (
+        cast(dict[str, object], document).get("signed")
+        if isinstance(document, dict)
+        else None
+    )
+    version = (
+        cast(dict[str, object], signed).get("version")
+        if isinstance(signed, dict)
+        else None
+    )
+    if type(version) is not int:
+        raise ValueError("registry root has no integer version")
+    return version
+
+
+def shipped_registry_roots() -> dict[int, bytes]:
+    """Return the shipped registry root documents keyed by TUF version."""
+    roots: dict[int, bytes] = {}
+    for path in EMBEDDED_REGISTRY_ROOT_HISTORY:
+        data = path.read_bytes()
+        roots[registry_root_version(data)] = data
+    return roots
+
+
+def check_root_chain_against_shipped(chain: Iterable[bytes]) -> None:
+    """Refuse a root chain that carries a shipped version with different bytes.
+
+    A retired root key can still sign an alternative successor that verifies
+    against the older root alone. Holding every version this release ships to
+    its exact bytes closes that path; versions newer than the shipped history
+    are left to ordinary signature verification.
+
+    Args:
+        chain: Signed root documents, in any order.
+
+    Raises:
+        ValueError: A root is malformed, or differs from the shipped root of
+            the same version.
+    """
+    shipped = shipped_registry_roots()
+    for data in chain:
+        version = registry_root_version(data)
+        expected = shipped.get(version)
+        if expected is not None and data != expected:
+            raise ValueError(
+                f"registry root version {version} differs from the root this release ships"
+            )
 
 
 class RegistryUnavailableError(RuntimeError):

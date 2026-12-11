@@ -137,10 +137,16 @@ registry once, copy a model directory together with its
 `foxlight_model_preservation.tuf_client.TufUpdater`, which writes the trusted
 root as a copy rather than a symbolic link so Windows accounts can use it).
 
-- **Trust anchor.** The client starts from the public TUF root shipped inside
-  the package (`shared/models/model_registry_root.json`) on every refresh, and
-  replays its verified local root history, so legitimate key rotations are
-  kept but an arbitrary cached root is ignored.
+- **Trust anchor.** The client starts from the newest public TUF root shipped
+  inside the package (`shared/models/model_registry_root.json`, root version
+  2, whose root key is held offline) on every refresh, and replays its verified
+  local root history, so legitimate key rotations are kept but an arbitrary
+  cached root is ignored. Starting from the newest root means a retired root
+  key cannot vouch for an alternative successor on a fresh install. Root
+  version 1 (`model_registry_root_v1.json`) still ships: preservation proofs
+  are anchored at it so that releases embedding only version 1 can verify
+  them, and every later shipped root travels in a proof's root chain, held to
+  the shipped bytes (`check_root_chain_against_shipped`).
 - **The catalog target.** It downloads the complete `v1/catalog.json` target.
   The catalog is checked as a whole (`registry_model_cards`): the metadata must
   cover exactly the card set, aliases must be unique, and each envelope's
@@ -523,7 +529,8 @@ a placement, a running instance or any workload.
 | `shared/models/model_cards.py` | `ModelCard` and its sections; the catalog cache and its rebuild (`_refresh_card_cache`); registry conversion (`registry_model_cards`); the version floor; installed and store precedence (`record_store_installed_cards`); exact-card comparison and digest; Hugging Face card generation (`fetch_from_hf`); custom-card persistence and deletion; engine-support and capability-claim lookups |
 | `shared/models/registry.py` | `TufRegistryClient`, the signed catalog, bundle, metadata, advisory and engine-support schemas, and the hash-bound last-known-good caches |
 | `shared/models/registry_gguf_metadata.py` | The signed GGUF header evidence contract |
-| `shared/models/model_registry_root.json` | The embedded TUF root |
+| `shared/models/model_registry_root.json` | The newest embedded TUF root, where every refresh starts |
+| `shared/models/model_registry_root_v1.json` | Root version 1, the anchor of preservation registry proofs |
 | `shared/models/gguf_memory.py` | Turns header facts into `GgufCacheGeometry` |
 | `shared/models/remote_code_approval.py` | Repository-code authorization and immutable-identity checks; the trusted-fabric and loopback request rules; the inert legacy approval helpers |
 | `shared/models/capabilities.py` | `ResolvedCapabilityProfile` and `resolve_model_capability_profile` |
