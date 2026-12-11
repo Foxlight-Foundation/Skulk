@@ -876,16 +876,30 @@ Ollama, and Responses wire formats too, which share the same dispatch path.)
 The mounted model must also declare `TextGeneration`; speech-only cards return
 **400 Bad Request** without affecting their speech runner.
 
-A model running on an add-on engine (an engine package) answers one request at
-a time: further requests wait and are answered in the order they arrived, and
-a request whose client disconnects while waiting is not generated. It takes
-text only. A
-request with `tools`, an image, `logprobs` or `top_logprobs` returns
+A model running on an add-on engine (an engine package) supports what its
+build declares in its signed descriptor:
+
+- A Protocol 1 build (Schema 1) serves text, with thinking and usage counts,
+  and answers one request at a time.
+- A Protocol 2 build (Schema 2) declares its `chat` features, any of `text`,
+  `usage`, `reasoning`, `tools`, `images`, `logprobs` and `multi_stream`.
+  With `multi_stream` and a `max_parallel_streams` above 1, it answers that
+  many requests at once, up to 256. The host can lower that ceiling with
+  `SKULK_ENGINE_PACKAGE_MAX_PARALLEL_STREAMS` (1 to 256).
+
+Requests beyond the build's concurrency wait in a queue per model instance and
+are answered in the order they arrived. A request whose client disconnects
+while waiting is not generated. When 256 requests are already waiting, a
+further one fails at once with a message saying so; retry shortly.
+
+A request that needs a feature the build does not declare (`tools` or a
+`tool_choice` other than `none`, an image, or `logprobs` or `top_logprobs`)
+is never routed to that instance. When every running instance of the model is
+on an add-on engine build that cannot carry it, the request returns
 **400 Bad Request** with a message naming what to leave out, on every wire
-format, when every running instance of the model is on an add-on engine. If
-the model also runs on a built-in engine, the request is dispatched as usual;
-one that then lands on the add-on engine's instance is answered with an error
-object in the response body.
+format, before any streaming response starts. A model that also runs on a
+built-in engine is dispatched as usual, and that engine applies its own
+checks; a build that declares the feature serves it.
 The `usage` object of a reply from an add-on engine carries the engine's own
 counts: `completion_tokens_details.reasoning_tokens` is the number of thinking
 tokens in the reply, and `prompt_tokens_details.cached_tokens` is the number of
