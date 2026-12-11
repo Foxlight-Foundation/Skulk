@@ -24,7 +24,7 @@ from foxlight_model_preservation.signing import (
 )
 
 from skulk.shared.constants import SKULK_MODEL_REGISTRY_CACHE_DIR
-from skulk.shared.models.registry import EMBEDDED_REGISTRY_ROOT
+from skulk.shared.models.registry import REGISTRY_PROOF_ANCHOR, shipped_registry_roots
 from skulk.store.installed_cards import InstalledCardRecord
 from skulk.store.preservation import read_recovery_metadata
 from skulk.store.preservation_pmf import read_recovered_capture
@@ -65,9 +65,15 @@ def cached_registry_card(
     Cache labels are not authority: every returned proof is independently checked
     against the packaged receiver root. Missing/stale/mismatched cache evidence
     cannot prevent owner-only preservation or be promoted to registry provenance.
+
+    With the default anchor, the proof is anchored at the registry's first root
+    so that releases shipping only that root can verify it. The chain carries
+    every later root this release ships, then any newer root the catalog cache
+    verified; a cached root that differs from a shipped one yields no proof.
     """
     cache = cache or Path(str(SKULK_MODEL_REGISTRY_CACHE_DIR))
-    root = root or EMBEDDED_REGISTRY_ROOT
+    shipped = shipped_registry_roots() if root is None else {}
+    root = root or REGISTRY_PROOF_ANCHOR
     if not cache.is_dir():
         return None
     try:
@@ -83,20 +89,30 @@ def cached_registry_card(
             if not isinstance(version, int):
                 return None
             metadata = cache / "metadata"
-            roots: list[tuple[int, Path]] = []
+            chain = {
+                number: data for number, data in shipped.items() if number > version
+            }
             history = metadata / "root_history"
             if history.is_dir():
                 for path in history.iterdir():
                     match = re.fullmatch(r"([0-9]+)\.root\.json", path.name)
-                    if match and int(match[1]) > version:
-                        roots.append((int(match[1]), path))
-            if len(roots) > 32:
+                    if not match or int(match[1]) <= version:
+                        continue
+                    if len(chain) > 32:
+                        return None
+                    data = read_recovery_metadata(path)
+                    number = int(match[1])
+                    if number in chain:
+                        if chain[number] != data:
+                            # Never mix a cached root into the shipped history.
+                            return None
+                        continue
+                    chain[number] = data
+            if len(chain) > 32:
                 return None
             proof = create_registry_proof(
                 trusted_root=anchor,
-                root_chain=tuple(
-                    read_recovery_metadata(path) for _, path in sorted(roots)
-                ),
+                root_chain=tuple(chain[number] for number in sorted(chain)),
                 timestamp=read_recovery_metadata(metadata / "timestamp.json"),
                 snapshot=read_recovery_metadata(metadata / "snapshot.json"),
                 targets=read_recovery_metadata(metadata / "targets.json"),

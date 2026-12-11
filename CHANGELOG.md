@@ -7,6 +7,14 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- The model registry's trust root moved to root version 2, whose root key is
+  held offline; version 1's key was kept on the registry server. Skulk now
+  starts every catalog refresh from version 2, so a stolen copy of the retired
+  key cannot vouch for a forged successor on a new install. Earlier releases
+  follow the chain to version 2 by themselves. Preservation proofs stay
+  anchored at version 1, so kits move between this release and earlier ones in
+  both directions, and a proof that carries a version 2 other than the real one
+  is refused.
 - A web page can no longer make a node act on its behalf. The API listens on
   the LAN, and CORS only kept other sites from reading its answers: a page in
   a browser on the same network could still restart a node, stop models or

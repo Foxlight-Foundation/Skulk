@@ -2113,7 +2113,7 @@ deployment/             # observability stack docker-compose
 bench/                  # benchmark + repro harnesses
 docs/                   # operator guides (this file in website/docs/)
 website/                # Docusaurus site
-src/skulk/resources/model_registry/           # embedded TUF root for the signed card registry
+src/skulk/resources/model_registry/           # embedded TUF roots for the signed card registry (root.json newest, 1.root.json proof anchor)
 src/skulk/resources/speech_reference_voices/  # packaged reference voice profiles (no model cards ship)
 src/skulk/shared/tests/fixtures/model_cards/  # copies of registry cards, for tests only
 # curated model cards live in the foxlight-model-registry repo, seed/cards/

@@ -1199,11 +1199,63 @@ def test_client_retains_hash_bound_engine_support_for_offline_clusters(
 
 def test_embedded_roots_match_release_resources() -> None:
     """Package and frozen-app trust anchors cannot drift independently."""
-    package_root = registry_module.EMBEDDED_REGISTRY_ROOT.read_bytes()
-    release_root = (
-        Path(__file__).parents[5] / "resources/model_registry/root.json"
-    ).read_bytes()
-    assert package_root == release_root
+    resources = Path(__file__).parents[5] / "resources/model_registry"
+    assert (
+        registry_module.EMBEDDED_REGISTRY_ROOT.read_bytes()
+        == (resources / "root.json").read_bytes()
+    )
+    assert (
+        registry_module.REGISTRY_PROOF_ANCHOR.read_bytes()
+        == (resources / "1.root.json").read_bytes()
+    )
+
+
+def test_shipped_root_history_is_a_consecutive_signed_chain() -> None:
+    """Every shipped root is signed by its predecessor and itself; the newest starts refreshes."""
+    from tuf.api.metadata import (
+        Metadata,
+        Root,  # pyright: ignore[reportPrivateImportUsage]
+    )
+
+    history = [
+        Metadata[Root].from_bytes(path.read_bytes())
+        for path in registry_module.EMBEDDED_REGISTRY_ROOT_HISTORY
+    ]
+    assert [item.signed.version for item in history] == list(range(1, len(history) + 1))
+    for previous, successor in zip(history, history[1:], strict=False):
+        previous.signed.verify_delegate(
+            "root", successor.signed_bytes, successor.signatures
+        )
+        successor.signed.verify_delegate(
+            "root", successor.signed_bytes, successor.signatures
+        )
+    assert (
+        registry_module.EMBEDDED_REGISTRY_ROOT_HISTORY[-1]
+        is registry_module.EMBEDDED_REGISTRY_ROOT
+    )
+    assert (
+        registry_module.EMBEDDED_REGISTRY_ROOT_HISTORY[0]
+        is registry_module.REGISTRY_PROOF_ANCHOR
+    )
+    assert sorted(registry_module.shipped_registry_roots()) == list(
+        range(1, len(history) + 1)
+    )
+
+
+def test_a_root_chain_cannot_substitute_a_shipped_root() -> None:
+    """A retired root key's alternative successor is refused; newer roots pass."""
+    shipped = registry_module.shipped_registry_roots()
+    newest = max(shipped)
+    registry_module.check_root_chain_against_shipped(shipped.values())
+    document = cast(dict[str, dict[str, object]], json.loads(shipped[newest]))
+    document["signed"]["expires"] = "2099-01-01T00:00:00Z"
+    forged = json.dumps(document).encode()
+    with pytest.raises(ValueError, match="differs from the root this release ships"):
+        registry_module.check_root_chain_against_shipped((forged,))
+    document["signed"]["version"] = newest + 1
+    registry_module.check_root_chain_against_shipped((json.dumps(document).encode(),))
+    with pytest.raises(ValueError, match="integer version"):
+        registry_module.check_root_chain_against_shipped((b'{"signed": {}}',))
 
 
 @pytest.mark.asyncio

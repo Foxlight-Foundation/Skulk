@@ -47,7 +47,7 @@ from pydantic import JsonValue
 
 import skulk.download.download_utils as download_utils
 import skulk.store.preservation as preservation
-from skulk.shared.models.registry import EMBEDDED_REGISTRY_ROOT
+from skulk.shared.models.registry import REGISTRY_PROOF_ANCHOR
 from skulk.shared.types.worker.downloads import FileListEntry
 from skulk.store.installed_cards import build_installed_card_record, read_installed_card
 from skulk.store.model_store import ModelStore
@@ -260,7 +260,7 @@ def _capture(
     if registry:
         root_path = temporary / "root.json"
         proof = _registry_proof(card, root_path, expired=expired)
-        monkeypatch.setattr(preservation, "EMBEDDED_REGISTRY_ROOT", root_path)
+        monkeypatch.setattr(preservation, "REGISTRY_PROOF_ANCHOR", root_path)
         if invalid_proof:
             proof = proof.model_copy(update={"anchor_sha256": "0" * 64})
     retained = retain_card(card, registry_proof=proof)
@@ -429,7 +429,7 @@ def test_bundle_cannot_enroll_its_own_registry_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     capture = _capture(tmp_path, monkeypatch, registry=True)
-    monkeypatch.setattr(preservation, "EMBEDDED_REGISTRY_ROOT", EMBEDDED_REGISTRY_ROOT)
+    monkeypatch.setattr(preservation, "REGISTRY_PROOF_ANCHOR", REGISTRY_PROOF_ANCHOR)
     with pytest.raises(PreservationError):
         preservation.recover_home(
             capture.store,
@@ -854,7 +854,7 @@ def test_preserve_retains_explicit_original_registry_proof(
     assert original is not None
     retained = load_retained_card(identity_json(original))
     monkeypatch.setattr(
-        exporter, "EMBEDDED_REGISTRY_ROOT", preservation.EMBEDDED_REGISTRY_ROOT
+        exporter, "REGISTRY_PROOF_ANCHOR", preservation.REGISTRY_PROOF_ANCHOR
     )
     archive = tmp_path / "second-archive"
     archive.mkdir()
@@ -980,7 +980,7 @@ def test_derived_runtime_view_keeps_original_signed_source_across_recapture(
         ),
     )
     monkeypatch.setattr(
-        exporter, "EMBEDDED_REGISTRY_ROOT", preservation.EMBEDDED_REGISTRY_ROOT
+        exporter, "REGISTRY_PROOF_ANCHOR", preservation.REGISTRY_PROOF_ANCHOR
     )
 
     def no_cached_card(card_id: str) -> None:
@@ -1123,3 +1123,102 @@ def test_pmf_cannot_change_registry_or_code_admission(
     document.write_bytes(document.read_bytes() + b" ")
     with pytest.raises(PreservationError):
         read_recovered_capture(home / "preservation", identity, capture.trust)
+
+
+def test_a_proof_cannot_substitute_a_shipped_registry_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Restore refuses a proof whose root chain carries a different shipped root."""
+    import base64
+
+    from foxlight_model_preservation.assurance import load_retained_card
+    from foxlight_model_preservation.storage import verify_store
+
+    from skulk.shared.models.registry import shipped_registry_roots
+
+    capture = _capture(tmp_path, monkeypatch, registry=True)
+    manifest = verify_store(capture.store, capture.manifest_id, capture.trust)
+    member = manifest.members[0]
+    assert member.retained_card is not None
+    evidence = preservation.inspect_registry_evidence(member, mode="historical")
+    assert evidence.publication == "registry-historical"
+    retained = load_retained_card(identity_json(member.retained_card))
+    assert retained.registry_proof is not None
+    shipped = shipped_registry_roots()
+    document = cast(dict[str, dict[str, object]], json.loads(shipped[max(shipped)]))
+    document["signed"]["expires"] = "2099-01-01T00:00:00Z"
+    forged = base64.b64encode(json.dumps(document).encode()).decode()
+    altered = retain_card(
+        retained.envelope,
+        registry_proof=retained.registry_proof.model_copy(
+            update={"root_chain": (forged,)}
+        ),
+    )
+    forged_member = member.model_copy(
+        update={
+            "retained_card": cast(dict[str, JsonValue], altered.model_dump(mode="json"))
+        }
+    )
+    with pytest.raises(
+        PreservationError, match="differs from the root this release ships"
+    ):
+        preservation.inspect_registry_evidence(forged_member, mode="historical")
+
+
+def test_cached_registry_proofs_anchor_at_the_first_root_and_carry_shipped_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """New proofs stay verifiable by releases that ship only the first root."""
+    from types import SimpleNamespace
+
+    import skulk.store.preservation_provenance as provenance
+    from skulk.shared.models.registry import shipped_registry_roots
+
+    shipped = shipped_registry_roots()
+    newest = max(shipped)
+    cache = tmp_path / "cache"
+    metadata = cache / "metadata"
+    history = metadata / "root_history"
+    history.mkdir(parents=True)
+    for name in ("timestamp.json", "snapshot.json", "targets.json"):
+        (metadata / name).write_text("{}")
+    (cache / "last-known-good-catalog.json").write_text("{}")
+    for version, data in shipped.items():
+        (history / f"{version}.root.json").write_bytes(data)
+    successor = cast(dict[str, dict[str, object]], json.loads(shipped[newest]))
+    successor["signed"]["version"] = newest + 1
+    successor_bytes = json.dumps(successor).encode()
+    (history / f"{newest + 1}.root.json").write_bytes(successor_bytes)
+    created: list[tuple[bytes, tuple[bytes, ...]]] = []
+
+    def create(
+        *, trusted_root: bytes, root_chain: tuple[bytes, ...], **_: object
+    ) -> str:
+        created.append((trusted_root, root_chain))
+        return "proof"
+
+    def verify(*_: object, **__: object) -> SimpleNamespace:
+        return SimpleNamespace(card="card")
+
+    def encode(_: object) -> bytes:
+        return b"{}"
+
+    def retain(card: object, *, registry_proof: object) -> tuple[object, object]:
+        return card, registry_proof
+
+    monkeypatch.setattr(provenance, "create_registry_proof", create)
+    monkeypatch.setattr(provenance, "verify_registry_proof", verify)
+    monkeypatch.setattr(provenance, "encode_record", encode)
+    monkeypatch.setattr(provenance, "retain_card", retain)
+    assert provenance.cached_registry_card("card", cache=cache) == ("card", "proof")
+    anchor, chain = created[0]
+    assert anchor == REGISTRY_PROOF_ANCHOR.read_bytes()
+    assert chain == (
+        *(shipped[version] for version in sorted(shipped) if version > 1),
+        successor_bytes,
+    )
+    # A cached root that differs from the shipped root of its version is not evidence.
+    substituted = cast(dict[str, dict[str, object]], json.loads(shipped[newest]))
+    substituted["signed"]["expires"] = "2099-01-01T00:00:00Z"
+    (history / f"{newest}.root.json").write_bytes(json.dumps(substituted).encode())
+    assert provenance.cached_registry_card("card", cache=cache) is None

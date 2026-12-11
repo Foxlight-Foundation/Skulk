@@ -144,7 +144,7 @@ verifies packaging and dependency resolution; native wheel builds and live
 cluster qualification remain separate checks.
 
 - `Foxlight-Foundation/foxlight-model-registry/seed/cards/`: curated model cards, in the model registry repository; Skulk ships no model cards
-- `resources/model_registry/`: the embedded TUF root for the signed model-card registry
+- `resources/model_registry/`: the embedded TUF roots for the signed model-card registry (`root.json` is the newest, `1.root.json` anchors preservation proofs)
 - `src/skulk/worker/runner/test_video/foxlight--test-video.toml`: the synthetic test video engine's card, beside the engine; it names no artifact, so the registry can never supply it
 - `resources/speech_reference_voices/` — Checksummed bundled TTS conditioning audio and exact transcripts
 - `deployment/logging/` — VictoriaLogs + Grafana stack and Vector config
