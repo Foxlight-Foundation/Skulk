@@ -622,12 +622,37 @@ def _check_protocol_window(runtime: dict[str, JsonValue]) -> None:
 
 
 def verify_runtime(
-    metadata: bytes, trust: RuntimeTrust, host: QualifiedHost, *, now: int
+    metadata: bytes,
+    trust: RuntimeTrust,
+    host: QualifiedHost,
+    *,
+    now: int,
+    check_dates: bool = True,
 ) -> VerifiedRuntime:
     """Authenticate legacy/native metadata before enforcing local compatibility.
 
     Plugin-specific manifest fields are signed opaque data. No plugin package,
     provider policy or private dependency is imported to inspect a release.
+
+    Args:
+        metadata: Signed runtime metadata exactly as the publisher served it.
+        trust: The installation's publisher trust and revocations.
+        host: The measured host the runtime must fit.
+        now: Current UTC Unix time.
+        check_dates: Whether the trust and release validity windows apply.
+            They do when a release is admitted to the host (review, download,
+            staging, first activation). An installed release that keeps
+            running, restarts or is re-enabled passes ``False``: a calendar
+            date must not stop software already on the host. Signatures,
+            revoked publishers and artifacts, and host compatibility are
+            checked either way, so revocation remains the way to stop it.
+
+    Returns:
+        The verified runtime.
+
+    Raises:
+        ValueError: The metadata is malformed, unsigned by trusted authority,
+            outside its dates when they apply, revoked, or incompatible.
     """
     if len(metadata) > MAX_RUNTIME_METADATA_BYTES:
         raise ValueError("runtime metadata exceeds bound")
@@ -657,7 +682,7 @@ def verify_runtime(
         publisher is None
         or public is None
         or publisher in trust.revoked_publishers
-        or now >= trust.expires_at
+        or (check_dates and now >= trust.expires_at)
     ):
         raise ValueError("runtime publisher trust refused")
     try:
@@ -723,9 +748,10 @@ def verify_runtime(
     # release declares the Skulk versions it runs on, and the protocol windows
     # above refuse an incompatible host by name. The build the publisher
     # qualified against is recorded, never required, so a Skulk update does not
-    # break the capabilities already installed.
+    # break the capabilities already installed. Dates follow the same rule: they
+    # gate admission, while an installed release answers only to revocation.
     if (
-        not release.created_at <= now < release.expires_at
+        (check_dates and not release.created_at <= now < release.expires_at)
         or not platform_matches(claims.platform, host.platform)
         or expected_os not in release.platforms
         or host.python_version not in SpecifierSet(release.python_requires)

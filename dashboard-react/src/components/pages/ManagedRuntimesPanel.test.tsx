@@ -218,7 +218,7 @@ it('names the signed release and says why a stopped plugin cannot run', async ()
     service: { state: 'failed', active_digest: null, observed_at: 1, error_code: 'verification_failed' } };
   await act(async () => { store.dispatch(apiSlice.util.invalidateTags(['Plugins'])); });
   await contains('Skulk Video Studio');
-  await contains('built for a different Skulk build');
+  await contains('could not verify this release');
   await contains('Needs attention');
   await contains('Not running');
   expect(host.textContent).not.toContain('Status unavailable');

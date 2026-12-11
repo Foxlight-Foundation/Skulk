@@ -2250,7 +2250,10 @@ core compatibility and runtime integrity before executing private code.
 `runtime_service.py` provides that separate nonroot launcher. Keep its entrypoints
 fixed (the archive's `__owner__` shim, or the `owner` launcher a signed wheel
 declares under `skulk.capability_runtime`; never a caller-supplied module), inherit a lifetime pipe and service fence, discard private owner output,
-and revalidate current trust and installed integrity while running. Process health
+and revalidate current trust and installed integrity while running. Those running
+checks ignore trust and release expiry dates; dates gate review, download, staging
+and activating a generation other than the current selection, and revocation is
+what stops an installed release. Process health
 is distinct from capability readiness. Never report fully stopped while a surviving
 child still holds the supervisor fence, or couple independent cleanup to this service.
 `runtime_controller.py` owns durable local lifecycle intent; preview before stopping

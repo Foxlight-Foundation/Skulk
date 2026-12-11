@@ -204,7 +204,7 @@ function RuntimeControls({ runtime, installations, unavailable, nodes, details, 
   } as Record<string, string>)[installOperation.error_code ?? ''] ?? t('plugins.retryInterrupted', 'Installing release {sequence} was interrupted before it finished. Retry picks it up and finishes the install.', { sequence: installOperation.review.sequence }) : null;
   const failure = runtime.uninstalled || !runtime.enabled ? null : recordedServiceFailure(runtime);
   const failureReason = failure === null ? null : ({
-    verification_failed: t('plugins.failureVerification', 'This release was built for a different Skulk build, platform or dependency set, so it cannot run here. Install a release built for this host.'),
+    verification_failed: t('plugins.failureVerification', 'Skulk could not verify this release on this host. Its files may have changed, its publisher may have revoked it, or it may not support this Skulk version or platform. Install a current release from its publisher.'),
     owner_exited: t('plugins.failureOwnerExited', 'The plugin process stopped. Check its setup, then refresh.'),
     ownership_busy: t('plugins.failureOwnershipBusy', 'Another process is using this plugin. Wait a moment, then refresh.'),
     service_failed: t('plugins.failureService', 'The plugin service could not start.'),

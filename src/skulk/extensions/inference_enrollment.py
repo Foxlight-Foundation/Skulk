@@ -72,7 +72,10 @@ class InferenceEnrollment:
         metadata = read_private(metadata_path, MAX_RUNTIME_METADATA_BYTES)
         trust = read_private(root / "publisher-trust.json")
         runtime = await finish_runtime_work(
-            asyncio.create_task(selector.installer.inspect_metadata(metadata))
+            asyncio.create_task(
+                # The selected generation is installed: its dates no longer apply.
+                selector.installer.inspect_metadata(metadata, check_dates=False)
+            )
         )
         manifest = runtime.native_manifest
         if (
