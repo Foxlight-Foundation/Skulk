@@ -599,6 +599,9 @@ jobs:
           if-no-files-found: error
 
   publish-index:
+    # The wheel index keys live in this environment, which admits dev, main,
+    # initiative/* and release/* only (security initiative, F-011).
+    environment: wheel-index
     needs: [build, build-cuda, build-windows]
     if: github.event_name == 'workflow_dispatch' && inputs.publish
     runs-on: ubuntu-latest
@@ -610,8 +613,8 @@ jobs:
       group: foxlight-engine-wheel-index-publication
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: audio-cpp-*
           merge-multiple: true
@@ -631,7 +634,7 @@ jobs:
           while IFS= read -r wheel; do
             gh attestation verify "$wheel" --repo "$GITHUB_REPOSITORY" > /dev/null
           done < verified-wheels.txt
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
       - name: Publish exact wheels to the Foxlight index
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}

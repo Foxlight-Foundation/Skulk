@@ -444,6 +444,9 @@ jobs:
           retention-days: 30
 
   publish-index:
+    # The wheel index keys live in this environment, which admits dev, main,
+    # initiative/* and release/* only (security initiative, F-011).
+    environment: wheel-index
     needs: candidate
     if: github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.sign
     runs-on: ubuntu-latest
@@ -457,8 +460,8 @@ jobs:
       group: foxlight-engine-wheel-index-publication
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: ${{ inputs.publish_unsigned && 'bindings-wheel-win_amd64' || 'bindings-wheel-win_amd64-signed' }}
           path: dist
@@ -488,7 +491,7 @@ jobs:
           else
             python3 scripts/sign_bindings_wheel.py check --wheel "dist/$expected"
           fi
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
       - name: Publish the wheel to the Foxlight index
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
