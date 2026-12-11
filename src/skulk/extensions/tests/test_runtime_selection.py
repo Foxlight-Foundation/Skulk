@@ -1,6 +1,8 @@
 """Stopped-owner activation, explicit rollback and interrupted local recovery."""
 
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -484,3 +486,38 @@ async def test_a_compatible_settings_schema_upgrades_in_place_at_protocol_3(
     assert upgraded.selection.configuration_schema == reworded
     with pytest.raises(ValueError, match="configuration schema requires migration"):
         await selector.activate(staged["retyped"].runtime_digest, expected_revision=2)
+
+
+async def test_dates_gate_a_new_release_but_never_re_enabling_the_selected_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After every date passes, the selected release re-enables; an update is refused."""
+    key = Ed25519PrivateKey.generate()
+    first, trust, host = artifacts(tmp_path / "first", signing_key=key)
+    second, _, _ = artifacts(tmp_path / "second", signing_key=key, sequence=2)
+    monkeypatch.setattr("skulk.extensions.runtime_install.measure_host", lambda: host)
+    selector = RuntimeSelector(tmp_path / "installed")
+    write_private(
+        selector.root / "publisher-trust.json", trust.model_dump_json().encode()
+    )
+    stage_one = await selector.installer.stage(first, tmp_path / "first")
+    stage_two = await selector.installer.stage(second, tmp_path / "second")
+    await selector.activate(stage_one.runtime_digest, expected_revision=0)
+    selector.disable(expected_revision=1)
+    assert not selector.introduces(stage_one.runtime_digest)
+    assert selector.introduces(stage_two.runtime_digest)
+
+    later = time.time() + 7200
+    monkeypatch.setattr(
+        "skulk.extensions.runtime_install.time", SimpleNamespace(time=lambda: later)
+    )
+    with pytest.raises(ValueError, match="trust refused"):
+        await selector.preview(
+            stage_two.runtime_digest, expected_revision=2, operation_id="b" * 32
+        )
+    with pytest.raises(ValueError, match="trust refused"):
+        await selector.activate(stage_two.runtime_digest, expected_revision=2)
+    re_enabled = await selector.activate(stage_one.runtime_digest, expected_revision=2)
+    assert re_enabled.state == "complete"
+    assert re_enabled.selection.enabled
+    assert selector.current() == re_enabled.selection

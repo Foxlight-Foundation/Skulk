@@ -396,6 +396,8 @@ async def test_normal_selection_refuses_implicit_profile_migration(
     @asynccontextmanager
     async def verified_candidate(
         _digest: str,
+        *,
+        check_dates: bool = False,
     ) -> AsyncIterator[tuple[VerifiedRuntime, QualifiedHost]]:
         # Only installation I/O is injected. Both interpretation records above
         # were admitted by their real signature/native readers.

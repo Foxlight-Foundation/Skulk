@@ -336,10 +336,10 @@ async def test_a_running_store_installation_follows_renewal_and_revocation(
         assert not host.manager.downloads["managed.private"].follows_store()
 
 
-async def test_an_offline_store_installation_runs_on_its_held_trust_until_expiry(
+async def test_an_offline_store_installation_keeps_running_past_its_held_trust(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Offline, nothing reaches the store; the held trust serves until it expires."""
+    """Offline, nothing reaches the store, and the held trust's date never stops it."""
     async with _store_host(tmp_path, monkeypatch) as host:
         host.publish(1)
         await host.bind("managed.store")
@@ -353,8 +353,15 @@ async def test_an_offline_store_installation_runs_on_its_held_trust_until_expiry
         await asyncio.sleep(0.3)
         root = host.manager.controllers["managed.store"].root
         assert status(root).state == "running"
+        service = host.manager.controllers["managed.store"].service
+        assert service is not None and service.process is not None
+        # Twenty minutes on, past the held trust's expiry and with no renewal:
+        # dates gate new installs, not a running release, so it keeps running.
         host.clock.offset = 1200
-        await _state(host, "managed.store", "verification_failed")
+        await asyncio.sleep(0.5)
+        assert status(root).state == "running"
+        assert status(root).error_code is None
+        assert service.process.returncode is None
 
 
 async def test_only_a_binding_from_the_store_follows_it(

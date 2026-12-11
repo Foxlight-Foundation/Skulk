@@ -7,6 +7,16 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- Installed capabilities no longer stop when a date passes. Skulk re-checks a
+  running capability every 30 seconds, and until now that check included the
+  expiry dates on the store's publisher trust and on the capability's own
+  release: once either passed, the capability shut down and could not start
+  again, and the dashboard blamed a build mismatch. Dates now apply when a
+  release is reviewed, downloaded, installed, updated or rolled back to. An
+  installed release keeps running, restarting and re-enabling after them, the
+  way installed engines already did; a revoked publisher or release still stops
+  it. The dashboard's message for a release that fails verification now names
+  the real causes.
 - A web page can no longer make a node act on its behalf. The API listens on
   the LAN, and CORS only kept other sites from reading its answers: a page in
   a browser on the same network could still restart a node, stop models or

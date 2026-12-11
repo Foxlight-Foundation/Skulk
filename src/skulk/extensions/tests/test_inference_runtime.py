@@ -371,6 +371,8 @@ async def test_inference_update_preview_preserves_retained_identity_and_state(
     @asynccontextmanager
     async def verified_candidate(
         _digest: str,
+        *,
+        check_dates: bool = False,
     ) -> AsyncIterator[tuple[VerifiedRuntime, QualifiedHost]]:
         yield candidate, host
 

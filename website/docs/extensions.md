@@ -806,8 +806,13 @@ the same range, so the catalog marks a release as fitting by this host's version
 a protocol 1 listing, which predates the range, fits only the exact build it was
 published for. Plugin-specific manifest policy stays
 opaque but is covered by the signature. Trust comes from owner-provisioned
-protected local storage, not the release. Revoked or expired artifacts and
-incompatible hosts are refused. Compatibility across releases is a window, not a pin: the release
+protected local storage, not the release. Revoked artifacts and publishers
+and incompatible hosts are always refused. Trust and release expiry dates gate
+admission only: reviewing, downloading and staging a release, and activating a
+generation other than the one already selected (a first install, an update or
+a rollback). An installed release keeps running, restarting and re-enabling
+after its dates pass, the way an installed application keeps working after its
+publisher's certificate expires; revocation is how a publisher stops it. Compatibility across releases is a window, not a pin: the release
 record and the isolated runtime envelope each carry a protocol number, and the
 host accepts the current protocol and, once there is one, the previous, so a
 capability published against the previous protocol keeps installing for one
