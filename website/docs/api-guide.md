@@ -894,11 +894,12 @@ further one fails at once with a message saying so; retry shortly.
 
 A request that needs a feature the build does not declare (`tools` or a
 `tool_choice` other than `none`, an image, or `logprobs` or `top_logprobs`)
-is never routed to that instance. When no running instance of the model can
-carry it, built-in or add-on, it returns **400 Bad Request** with a message
-naming what to leave out, on every wire format, before any streaming
-response starts. A model that also runs on a built-in engine, or on a build
-that declares the feature, is served there.
+is never routed to that instance. When every running instance of the model is
+on an add-on engine build that cannot carry it, the request returns
+**400 Bad Request** with a message naming what to leave out, on every wire
+format, before any streaming response starts. A model that also runs on a
+built-in engine is dispatched as usual, and that engine applies its own
+checks; a build that declares the feature serves it.
 The `usage` object of a reply from an add-on engine carries the engine's own
 counts: `completion_tokens_details.reasoning_tokens` is the number of thinking
 tokens in the reply, and `prompt_tokens_details.cached_tokens` is the number of

@@ -343,9 +343,10 @@ This project records release notes here and mirrors public-facing notes in
   per-token log probabilities, and can answer several requests at once (up to its declared
   limit, at most 256). Further requests wait their turn, and a request whose caller has gone
   while it waited is no longer generated.
-- A request goes only to an instance whose engine supports what it asks for. A request no
-  running instance can carry (tools, an image, or per-token log probabilities) is refused
-  with a 400 and a message that says what to leave out.
+- A request goes to an add-on engine instance only when its build supports what the request
+  asks for. When every running instance of the model is on an add-on engine that cannot
+  carry the request (tools, an image, or per-token log probabilities), it is refused with a
+  400 and a message that says what to leave out. Built-in engines keep their own checks.
 - The usage figures of a reply from an add-on engine are the engine's own: how many of the
   reply's tokens were thinking, and how many prompt tokens it reused from the reply before.
 - **Settings** has a new **Add-on engines** section: **Use add-on engines** (on by default),
