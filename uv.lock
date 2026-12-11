@@ -532,7 +532,7 @@ wheels = [
 [[package]]
 name = "foxlight-model-preservation"
 version = "0.41.0"
-source = { git = "https://github.com/Foxlight-Foundation/foxlight-model-preservation.git?rev=43f1401e59e9ecc66a4a80df349d6cf372cd9d7d#43f1401e59e9ecc66a4a80df349d6cf372cd9d7d" }
+source = { git = "https://github.com/Foxlight-Foundation/foxlight-model-preservation.git?rev=057256bedc170329abb639a62f334343e8068475#057256bedc170329abb639a62f334343e8068475" }
 dependencies = [
     { name = "cryptography" },
     { name = "jsonschema" },
@@ -2607,7 +2607,7 @@ requires-dist = [
     { name = "ddgs", specifier = ">=9.6.1" },
     { name = "fastapi", specifier = ">=0.116.1" },
     { name = "filelock", specifier = ">=3.18.0" },
-    { name = "foxlight-model-preservation", extras = ["peer"], git = "https://github.com/Foxlight-Foundation/foxlight-model-preservation.git?rev=43f1401e59e9ecc66a4a80df349d6cf372cd9d7d" },
+    { name = "foxlight-model-preservation", extras = ["peer"], git = "https://github.com/Foxlight-Foundation/foxlight-model-preservation.git?rev=057256bedc170329abb639a62f334343e8068475" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "huggingface-hub", specifier = ">=1.8.0" },
     { name = "hypercorn", specifier = ">=0.18.0" },
