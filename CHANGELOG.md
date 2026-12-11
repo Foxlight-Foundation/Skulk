@@ -650,8 +650,9 @@ This project records release notes here and mirrors public-facing notes in
   (CUDA 12.9, `x86_64` and `aarch64`) or an AMD GPU (ROCm 7.2.3, `x86_64`) advertises vLLM
   as installable. Placing a vLLM model there installs a pinned vLLM 0.32.0 runtime, with its
   own Python 3.12, in a separate environment beside the model download, then loads the
-  model. Every package in that runtime is hash-pinned and comes from Foxlight's wheel index.
-  `install.sh --with-vllm` prepares the same runtime ahead of time. vLLM 0.32 runs newer
+  model. Every package in that runtime is hash-pinned. vLLM itself and the runtime recipe
+  come from Foxlight's wheel index; other dependencies download from their recorded upstream
+  indexes, so first use needs access to those too. `install.sh --with-vllm` prepares the same runtime ahead of time. vLLM 0.32 runs newer
   families such as Qwen3.8-Flash-Next and GLM-5.3-Flash once their model cards are
   published. A node where an earlier `install.sh --with-vllm` wrote `SKULK_VLLM_BIN` to
   `~/.skulk/skulk.env` keeps that vLLM 0.28.0, because an explicit `SKULK_VLLM_BIN` always
