@@ -24,9 +24,9 @@ Choose the path that matches the machine:
 
 ## macOS
 
-Download the pinned Skulk 2.0.2 signed and notarized app directly:
+Download the pinned Skulk 2.5.0 signed and notarized app directly:
 
-**[Download Skulk 2.0.2 for Apple Silicon (.dmg)](https://releases.foxlight.ai/desktop/macos/2.0.2/1/Skulk-2.0.2-1-macOS-arm64.dmg)**
+**[Download Skulk 2.5.0 for Apple Silicon (.dmg)](https://releases.foxlight.ai/desktop/macos/2.5.0/1/Skulk-2.5.0-1-macOS-arm64.dmg)**
 
 Open the DMG, drag **Skulk** to **Applications**, eject the DMG, and open Skulk
 from Applications. macOS verifies the Developer ID signature and stapled
@@ -163,15 +163,19 @@ sudo loginctl enable-linger "$USER"
 
 ## Windows
 
-Download the signed per-user **Skulk for Windows** `.msi` installer from the
-[Skulk download page](https://foxlight.ai/skulk#install) (or follow
-[Windows nodes](windows-nodes.md) for a source checkout). Every executable and
-native library inside the bundle is Authenticode-signed by FoxlightAI Inc., and
+Download the signed per-user **Skulk for Windows** installer:
+
+**[Download Skulk 2.5.0 for Windows 11 x64 (.msi)](https://releases.foxlight.ai/desktop/windows/2.5.0/1/Skulk-2.5.0-build1-windows-x64.msi)**
+
+Every executable and
+native library inside the installer is Authenticode-signed by FoxlightAI Inc., and
 the MSI installs under `%LOCALAPPDATA%\Programs\Skulk` without requiring
 administrator privileges. On a clean Windows installation without the
 **[Microsoft Visual C++ 2015–2022 Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)**,
 install it once so managed `llama-server.exe` and `audiocpp_server.exe` sidecars
 can load `MSVCP140.dll` and `VCOMP140.DLL`.
+
+To run from a source checkout instead, follow [Windows nodes](windows-nodes.md).
 
 ### First run on Windows
 
