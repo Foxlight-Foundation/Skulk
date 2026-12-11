@@ -356,15 +356,24 @@ This project records release notes here and mirrors public-facing notes in
 - A cluster that uses no add-on engine behaves as before. See
   [Add-on engines](website/docs/add-on-engines.md).
 
-### Windows management node
+### Windows nodes
 
-- A Skulk node now starts on Windows from a source checkout, as a management node only. It
-  joins a cluster by discovery, syncs state, connects the data transport and leaves cleanly;
-  it never runs an inference engine. Windows always declares management participation, and
-  asking for `full` or `ffn_only` there is refused at startup. Ctrl-Break requests the same
-  orderly shutdown that SIGTERM does on macOS and Linux. No compiler is needed: the Rust
-  networking bindings install as a published wheel (CPython 3.13). Not built yet on Windows:
-  an installer, signed installs, an unattended service and capability hosting.
+- A Windows 11 (`x86_64`) PC can join a cluster as a full inference node, or as a management
+  node with `--no-worker` or `SKULK_NODE_PARTICIPATION=management`. A full node serves GGUF
+  text, vision and embedding models through the pinned `llama-server` build (CUDA on NVIDIA
+  GPUs, Vulkan on AMD and Intel GPUs, or CPU). When a media model is placed on it, it fetches
+  and verifies the pinned `win_amd64` engine package: `audio.cpp` 0.9.7 for speech,
+  `audio.cpp`, ACE-Step and Demucs for music and stem separation, `stable-diffusion.cpp`
+  (Vulkan or CUDA) for images, and ComfyUI for LTX video on NVIDIA GPUs. Every engine server
+  is bound to a kill-on-close Windows Job Object, so none outlives its runner. MLX and vLLM
+  models stay on macOS and Linux nodes.
+- A Windows node serves the dashboard and the API and takes part in master election like any
+  other node. It runs its own plugin service, which installs capabilities published for
+  `windows-x86_64`. Local preservation byte jobs still need a macOS or
+  Linux model-store host. Ctrl-Break requests the same orderly shutdown that SIGTERM does on
+  macOS and Linux. There is no machine-wide Windows service.
+- No compiler is needed: the Rust networking bindings install as a published, signed wheel
+  (CPython 3.13). See [Windows nodes](website/docs/windows-nodes.md).
 - Installs on macOS and Linux resolve the same packages as before, with one exception: the
   `foxlight-model-preservation` pin moves from 0.29.0 to 0.38.0 on every platform, because
   0.38.0 is the first release that imports on Windows.
@@ -637,12 +646,18 @@ This project records release notes here and mirrors public-facing notes in
   instead of the build machine's CPU, so it no longer risks an
   illegal-instruction crash on processors without AVX-512.
 
-- The vLLM engine that `install.sh --with-vllm` installs advances from 0.28.0
-  to 0.31.0 (still the CUDA 12.9 build, for x86_64 and aarch64), which runs
-  every model on vLLM's newer model runner. This release can run newer
-  families such as Qwen3.8-Flash-Next and GLM-5.3-Flash; Skulk serves them
-  once their model cards are published. Existing vLLM nodes keep 0.28.0 until
-  `install.sh --with-vllm` is run again.
+- vLLM now installs itself the first time a model needs it. A Linux node with an NVIDIA GPU
+  (CUDA 12.9, `x86_64` and `aarch64`) or an AMD GPU (ROCm 7.2.3, `x86_64`) advertises vLLM
+  as installable. Placing a vLLM model there installs a pinned vLLM 0.32.0 runtime, with its
+  own Python 3.12, in a separate environment beside the model download, then loads the
+  model. Every package in that runtime is hash-pinned. vLLM itself and the runtime recipe
+  come from Foxlight's wheel index; other dependencies download from their recorded upstream
+  indexes, so first use needs access to those too. `install.sh --with-vllm` prepares the same runtime ahead of time. vLLM 0.32 runs newer
+  families such as Qwen3.8-Flash-Next and GLM-5.3-Flash once their model cards are
+  published. A node where an earlier `install.sh --with-vllm` wrote `SKULK_VLLM_BIN` to
+  `~/.skulk/skulk.env` keeps that vLLM 0.28.0, because an explicit `SKULK_VLLM_BIN` always
+  wins; remove that line to move to the managed runtime. See
+  [The vLLM engine](website/docs/vllm-engine.md).
 
 - The Apple Silicon (MLX) engine stack moves forward: mlx 0.32.4, mlx-lm
   0.32.2 (Foxlight's build, which keeps the fix for a decode-time memory leak
