@@ -669,6 +669,14 @@ This project records release notes here and mirrors public-facing notes in
 
 ### Fixed
 
+- A Windows node records the same file manifest for a model as macOS and
+  Linux do. Windows ordered a model's files without regard to case, so the
+  same files had another digest there: the model store's import of a node's
+  copy failed every five minutes with "peer export manifest digest mismatch",
+  and Windows copies never matched the records of macOS and Linux nodes.
+  Serving was not affected. Model copies a Windows node recorded before this
+  fix keep their old digest; no released Skulk for Windows wrote any.
+
 - `install.sh --with-vllm` now builds the vLLM environment on uv's own Python
   3.12. It used to take an installed system Python first, and on GPU-cloud
   images that ship one without its development headers, vLLM failed at

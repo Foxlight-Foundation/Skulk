@@ -434,7 +434,15 @@ def build_file_manifest(
 
     resolved_root = model_directory.resolve()
     entries: list[InstalledFileManifestEntry] = []
-    for candidate in sorted(model_directory.rglob("*")):
+    # The manifest digest is compared across machines, so the order must not
+    # depend on the operating system. Windows orders native paths without
+    # regard to case, which put ``config.json`` before ``Llama-...gguf`` and
+    # gave the same files another digest there. Ordering by the POSIX form of
+    # the relative path keeps the order macOS and Linux have always produced.
+    for candidate in sorted(
+        model_directory.rglob("*"),
+        key=lambda path: PurePosixPath(path.relative_to(model_directory).as_posix()),
+    ):
         if candidate.is_symlink():
             raise ValueError(f"installed artifact contains symlink: {candidate}")
         if not candidate.is_file():
