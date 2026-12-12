@@ -2343,12 +2343,14 @@ def main():
     warn_about_deprecated_offline(args)
 
     # Engine auto-provisioning (#614 Phase 3): before any serving decision,
-    # ensure a Linux node without an explicit llama-server override has the
-    # pinned managed build (fetch + checksum-verify on first run), then
-    # re-derive capability facts so the advertised backends include it. macOS
-    # and opted-out nodes return immediately. A node without internet access
-    # fails the fetch and still wires an already-provisioned managed install
-    # from disk, so its restart keeps its served capability.
+    # ensure a node without an explicit llama-server override has the pinned
+    # managed build (fetch + checksum-verify on first run; Apple Silicon gets
+    # the Metal embedding lane), then re-derive capability facts so the
+    # advertised backends include it. Opted-out nodes return immediately. The
+    # API starts only after this, so the fetch has a whole-transfer deadline;
+    # a node without internet access, or on a stalled transfer, fails the
+    # fetch and still wires an already-provisioned managed install from disk,
+    # so its restart keeps its served capability.
     # Management-only launches skip entirely (whether via --no-worker or the
     # declared SKULK_NODE_PARTICIPATION=management): they are never placement
     # candidates and must stay side-effect free.

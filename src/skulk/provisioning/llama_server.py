@@ -36,6 +36,7 @@ import sys
 import sysconfig
 import tarfile
 import tempfile
+import time
 import zipfile
 from importlib.metadata import distributions
 from importlib.util import find_spec
@@ -70,6 +71,14 @@ AUTOPROVISION_OPT_OUT_ENV = "SKULK_NO_ENGINE_AUTOPROVISION"
 """Set to ``1`` to disable engine auto-provisioning on this node."""
 
 _DOWNLOAD_TIMEOUT_SECONDS = 300.0
+
+# httpx's timeout bounds each read, not the transfer: a server trickling a few
+# kilobytes a second never trips it. Node startup provisions before the API
+# starts, so an unbounded transfer kept a fresh node's dashboard down for 16
+# minutes over a 17 MB archive. A transfer past this budget fails like any
+# other download error: startup continues without the engine and the next
+# start (or ``skulk doctor --fix``) retries.
+_DOWNLOAD_DEADLINE_SECONDS = 300.0
 
 # The CUDA engine wheel is large (hundreds of MB) and pip resolution adds
 # overhead on slow pipes; give its one-time install a generous budget before
@@ -814,7 +823,14 @@ def _verify_sha256(path: Path, expected: str) -> None:
 
 
 def _download(artifact: EngineArtifact, destination: Path) -> None:
-    """Stream one release artifact to disk."""
+    """Stream one release artifact to disk within the transfer deadline.
+
+    Raises:
+        TimeoutError: When the whole transfer outlasts
+            ``_DOWNLOAD_DEADLINE_SECONDS``, however steadily bytes arrive.
+        httpx.HTTPError: On a connection, read, or HTTP status failure.
+    """
+    deadline = time.monotonic() + _DOWNLOAD_DEADLINE_SECONDS
     with httpx.stream(
         "GET",
         artifact.url(),
@@ -823,8 +839,17 @@ def _download(artifact: EngineArtifact, destination: Path) -> None:
     ) as response:
         response.raise_for_status()
         with destination.open("wb") as handle:
-            for chunk in response.iter_bytes(1 << 20):
+            # No fixed chunk size: a sized iterator buffers a whole chunk
+            # before yielding, so a trickle would reach the deadline check
+            # only once per megabyte.
+            for chunk in response.iter_bytes():
                 handle.write(chunk)
+                if time.monotonic() > deadline:
+                    raise TimeoutError(
+                        f"{artifact.asset_name} did not finish downloading "
+                        f"within {_DOWNLOAD_DEADLINE_SECONDS:.0f} s; continuing "
+                        "without this engine (the next start retries)"
+                    )
 
 
 def _safe_extract_zip(archive: Path, destination: Path) -> None:
