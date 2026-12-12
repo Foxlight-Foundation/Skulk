@@ -91,6 +91,17 @@ class _ActiveBatchTask:
 class InferenceGenerator(ABC):
     group: mx.distributed.Group | None
     _cancelled_tasks: set[TaskId]
+    _all_tasks: dict[TaskId, TextGeneration]
+    _maybe_cancel: list[TextGeneration]
+
+    def _release_request(self, task_id: TaskId) -> None:
+        # Cancellation agreement needs the request only until it terminates.
+        # Even a cancellation seen on just one rank can pin a full prompt.
+        self._all_tasks.pop(task_id, None)
+        if self._maybe_cancel:
+            self._maybe_cancel = [
+                task for task in self._maybe_cancel if task.task_id != task_id
+            ]
 
     def should_cancel(self, task_id: TaskId) -> bool:
         return (
@@ -332,7 +343,7 @@ class SequentialGenerator(InferenceGenerator):
                 )
 
         except (StopIteration, PrefillCancelled):
-            self._record_decode_span(task.task_id)
+            self._retire_task(task.task_id)
             record_runner_phase(
                 "completion",
                 event="decode_complete",
@@ -350,7 +361,7 @@ class SequentialGenerator(InferenceGenerator):
             # this in lockstep before any collective, so the task terminates
             # cleanly (error chunk + Finished) and the runner stays alive —
             # unlike the generic arm below, which escalates to a runner crash.
-            self._record_decode_span(task.task_id)
+            self._retire_task(task.task_id)
             self._send_error(task, e)
             record_runner_phase(
                 "completion",
@@ -370,7 +381,7 @@ class SequentialGenerator(InferenceGenerator):
             # same install, so terminating just this task keeps the ring in
             # lockstep, and the node goes on serving text and other vision
             # requests instead of crash-looping on one bad one.
-            self._record_decode_span(task.task_id)
+            self._retire_task(task.task_id)
             self._send_error(task, e)
             record_runner_phase(
                 "completion",
@@ -385,7 +396,7 @@ class SequentialGenerator(InferenceGenerator):
                 self._start_next()
 
         except Exception as e:
-            self._record_decode_span(task.task_id)
+            self._retire_task(task.task_id)
             self._send_error(task, e)
             self._active = None
             raise
@@ -557,7 +568,8 @@ class SequentialGenerator(InferenceGenerator):
     def close(self) -> None:
         del self.model, self.tokenizer, self.group
 
-    def _record_decode_span(self, task_id: TaskId) -> None:
+    def _retire_task(self, task_id: TaskId) -> None:
+        self._release_request(task_id)
         start_us = self._decode_started_us.pop(task_id, None)
         self._first_token_seen.discard(task_id)
         if start_us is None:
@@ -744,8 +756,10 @@ class BatchGenerator(InferenceGenerator):
             try:
                 uid = self._start_task(task)
             except PrefillCancelled:
+                self._release_request(task.task_id)
                 continue
             except ContextLengthExceededError as e:
+                self._release_request(task.task_id)
                 # Deterministic pre-prefill rejection: all ranks agree (same
                 # tokens, same static limit), so finishing the task here keeps
                 # the batch engine in lockstep across the ring.
@@ -760,6 +774,7 @@ class BatchGenerator(InferenceGenerator):
                 rejected.append((task.task_id, Finished()))
                 continue
             except VisionPreprocessingError as e:
+                self._release_request(task.task_id)
                 # Same lockstep argument as the admission arm above: the images
                 # and the install are identical on every rank, so rejecting the
                 # one request leaves the batch engine consistent.
@@ -863,7 +878,7 @@ class BatchGenerator(InferenceGenerator):
 
             # check if original response was terminal and append a Finished()
             if response.finish_reason is not None:
-                self._record_decode_span(task.task_id)
+                self._retire_task(task.task_id)
                 record_runner_phase(
                     "completion",
                     event="batch_decode_complete",
@@ -899,7 +914,7 @@ class BatchGenerator(InferenceGenerator):
                     command_id=str(task.command_id),
                     include_memory=True,
                 )
-                self._record_decode_span(task.task_id)
+                self._retire_task(task.task_id)
                 del self._active_tasks[uid]
 
         if uids_to_cancel:
@@ -1014,7 +1029,8 @@ class BatchGenerator(InferenceGenerator):
         self._mlx_gen.close()
         del self.model, self.tokenizer, self.group
 
-    def _record_decode_span(self, task_id: TaskId) -> None:
+    def _retire_task(self, task_id: TaskId) -> None:
+        self._release_request(task_id)
         start_us = self._decode_started_us.pop(task_id, None)
         self._first_token_seen.discard(task_id)
         if start_us is None:
@@ -1127,7 +1143,7 @@ class DualModeGenerator(InferenceGenerator):
             if not isinstance(result, (Cancelled, Finished)):
                 continue
             self._active_task_ids.discard(task_id)
-            self._all_tasks.pop(task_id, None)
+            self._release_request(task_id)
             self._completed_task_ids.add(task_id)
 
         if not self._active_task_ids:
@@ -1240,7 +1256,7 @@ class DualModeGenerator(InferenceGenerator):
             task for task in self._maybe_queue if task.task_id not in queued_ids
         ]
         for task_id in queued_ids:
-            self._all_tasks.pop(task_id, None)
+            self._release_request(task_id)
             self._task_modes.pop(task_id, None)
         record_runner_phase(
             "cancel_observed",
