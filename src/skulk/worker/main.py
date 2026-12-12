@@ -241,6 +241,7 @@ from skulk.shared.types.worker.instances import (
     InstanceFailureCode,
     InstanceId,
     LlamaRpcInstance,
+    MlxRingInstance,
 )
 from skulk.shared.types.worker.runners import (
     RunnerFailed,
@@ -5075,6 +5076,33 @@ class Worker:
             self.node_id, task.shard_metadata, first_for_instance=first_request
         )
 
+    async def _cancel_single_text(self, task: CancelTask) -> bool:
+        """Resolve local cancellation without publishing a second durable task."""
+        target = task.cancelled_task_id
+        original = self.state.tasks.get(target)
+        if (
+            not isinstance(original, TextGeneration)
+            or original.task_status != TaskStatus.Cancelled
+        ):
+            return False
+        runner = self.runners[task.runner_id]
+        instance = runner.bound_instance.instance
+        if (
+            not isinstance(instance, MlxRingInstance)
+            or instance.instance_id != original.instance_id
+            or len(instance.shard_assignments.runner_to_shard) != 1
+            or task.runner_id not in instance.shard_assignments.runner_to_shard
+        ):
+            return False
+        if target in runner.pending or target in runner.in_progress:
+            await runner.cancel_task(target)
+        else:
+            # This worker serializes plan and dispatch. There is no future
+            # runner acknowledgement if the task never crossed the pipe.
+            runner.cancelled.add(target)
+            await self.event_sender.send(TaskDeleted(task_id=target))
+        return True
+
     async def plan_step(self):
         while True:
             await anyio.sleep(0.1)
@@ -5242,6 +5270,8 @@ class Worker:
                     continue
 
             logger.info(f"Worker plan: {_summarize_worker_task(task)}")
+            if isinstance(task, CancelTask) and await self._cancel_single_text(task):
+                continue
             assert task.task_status
             await self.event_sender.send(TaskCreated(task_id=task.task_id, task=task))
 
