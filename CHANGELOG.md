@@ -669,6 +669,15 @@ This project records release notes here and mirrors public-facing notes in
 
 ### Fixed
 
+- Skulk processes start with far less memory. Every message, command and state
+  type built its validation code when Skulk started, each class with its own
+  copy of every nested type, so loading the event definitions alone took about
+  500 MB in each model's runner process and the node took about 750 MB. They
+  now build on first use: measured on an Apple Silicon Mac, a runner starts at
+  about 120 MB instead of 500 MB and the node at about 200 MB instead of
+  750 MB (2.0.2 used about 350 and 475). Startup is also about twice as fast;
+  the first use of a type takes a few milliseconds more, once.
+
 - A Windows node records the same file manifest for a model as macOS and
   Linux do. Windows ordered a model's files without regard to case, so the
   same files had another digest there: the model store's import of a node's
