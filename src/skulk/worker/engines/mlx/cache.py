@@ -580,6 +580,15 @@ class KVPrefixCache:
         # Find best cache match
         for i, cached_prompt in enumerate(self.prompts):
             length = get_prefix_length(prompt_tokens, cached_prompt)
+            # Batched prefill reserves the tail for decoding. Its prompt key
+            # includes those tokens, but the saved KV layers do not. Compare
+            # usable lengths before picking a winner or taking the exact hit.
+            # Ranks must agree on the same suffix; keep distributed selection
+            # and the snapshot rules for specialized caches unchanged.
+            if self._group is None and length > best_length:
+                layers = self.caches[i]
+                if layers and all(type(layer) is KVCache for layer in layers):
+                    length = min(length, min(_entry_length(layer) for layer in layers))
             if length > 0:
                 length = self._validate_media_match(
                     length,

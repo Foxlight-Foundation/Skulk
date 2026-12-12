@@ -736,6 +736,8 @@ This project records release notes here and mirrors public-facing notes in
   and a section written as null loads as unset. A section someone actually
   set that the build does not know still fails loudly, since ignoring it
   would silently drop that setting.
+- Repeated or edited chats on a single Mac no longer skip prompt tokens when MLX reuses earlier work.
+
 - Gemma 4 models on the MLX engine no longer end every tool-calling reply with
   a stray `<|tool_response>` in the text. That token is how Gemma 4 hands its
   turn to the tool, and Google's own configuration stops on it; Skulk now does
