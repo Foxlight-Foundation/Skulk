@@ -1,0 +1,83 @@
+"""Prefix reuse must preserve the parent without inheriting its unused capacity."""
+
+from collections.abc import Callable
+from typing import cast
+
+import mlx.core as mx
+import pytest
+from mlx_lm.models.cache import KVCache
+
+from skulk.shared.types.mlx import Model
+from skulk.worker.engines.mlx.cache import KVPrefixCache
+
+
+def _write(cache: KVCache, tokens: mx.array, heads: int) -> None:
+    # Give keys and values different widths to catch slicing the wrong axis.
+    keys = mx.broadcast_to(tokens.reshape(1, 1, -1, 1), (1, heads, len(tokens), 2))
+    values = -keys[..., :1]
+    update = cast(Callable[[mx.array, mx.array], object], cache.update_and_fetch)
+    update(keys, values)
+    mx.eval(cache.keys, cache.values)
+
+
+def _check(cache: KVCache, tokens: mx.array, capacity: int) -> None:
+    keys, values, offset = cache.state
+    assert offset == len(tokens)
+    assert keys is not None and keys.shape[2] == capacity
+    assert values is not None and values.shape[2] == capacity
+    live_keys, live_values = cache.keys_and_values()
+    assert mx.array_equal(
+        live_keys, mx.broadcast_to(tokens[None, None, :, None], live_keys.shape)
+    )
+    assert mx.array_equal(
+        live_values, mx.broadcast_to(-tokens[None, None, :, None], live_values.shape)
+    )
+
+
+@pytest.mark.parametrize("heads", [1, 4])
+@pytest.mark.parametrize(("length", "capacity"), [(256, 256), (257, 512)])
+def test_short_branches_only_keep_needed_blocks(
+    heads: int, length: int, capacity: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Diverging continuations keep independent values and grow past a block boundary."""
+    prefixes = KVPrefixCache(None)
+    # Keep the parent resident even on a test host under memory pressure.
+    monkeypatch.setattr(prefixes, "get_memory_used_percentage", lambda: 0.0)
+    original = mx.arange(8192)
+    parent = KVCache()
+    _write(parent, original, heads)
+    prefixes.add_kv_cache(original, [parent])
+    for start in (10000, 20000):
+        branch = mx.concatenate([original[:32], mx.arange(start, start + length - 32)])
+        restored, suffix, index = prefixes.get_kv_cache(Model(), branch)
+        assert index == 0 and mx.array_equal(suffix, branch[32:])
+        layer = restored[0]
+        assert isinstance(layer, KVCache)
+        _check(layer, branch[:32], capacity)
+        _write(layer, suffix, heads)
+        _check(layer, branch, capacity)
+        prefixes.add_kv_cache(branch, restored)
+        _write(layer, mx.array([12345]), heads)
+        _check(layer, mx.concatenate([branch, mx.array([12345])]), 512)
+
+    assert len(prefixes.caches) == 3
+    for prompt, stored in zip(prefixes.prompts, prefixes.caches, strict=True):
+        layer = stored[0]
+        assert isinstance(layer, KVCache)
+        _check(layer, prompt, 8192 if len(prompt) == 8192 else capacity)
+
+
+def test_cache_subclass_keeps_its_own_storage_policy() -> None:
+    """Custom caches can implement different backing layouts and growth rules."""
+
+    class CustomCache(KVCache):
+        pass
+
+    original = mx.arange(1024)
+    parent = CustomCache()
+    _write(parent, original, 1)
+    prefixes = KVPrefixCache(None)
+    prefixes.add_kv_cache(original, [parent])
+    restored, _, _ = prefixes.get_kv_cache(Model(), original[:33])
+    assert isinstance(restored[0], CustomCache)
+    _check(restored[0], original[:32], 1024)
