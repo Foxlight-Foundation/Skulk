@@ -383,3 +383,83 @@ async def test_upgrade_walk_passes_over_an_unservable_better_brain(
 
     assert master._steward_upgrade_model is None
     assert download_receiver.collect() == []
+
+
+@pytest.mark.asyncio
+async def test_steward_waits_until_restart_recovery_completes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cold restart brings the recorded models back before the steward.
+
+    The steward is not in the restart-recovery record; the invariant places
+    it. Placing it during recovery let it take the memory a recorded model
+    needed, so the invariant waits while recovery is pending and places the
+    steward on the first tick after recovery completes, with no extra pacing.
+    """
+    master, _, _ = _master()
+    monkeypatch.setattr(
+        "skulk.master.main.load_skulk_config",
+        lambda: SimpleNamespace(
+            intelligent_fabric=SimpleNamespace(
+                enabled=True, steward_models=["org/brain"]
+            )
+        ),
+    )
+    monkeypatch.setattr("skulk.master.main.get_model_cards", _no_card_refresh)
+    brain = _candidate("org/brain")
+
+    def lookup_card(model_id: ModelId) -> ModelCard | None:
+        return brain if str(model_id) == "org/brain" else None
+
+    monkeypatch.setattr("skulk.master.main.get_card", lookup_card)
+    monkeypatch.setattr("skulk.master.main.time.monotonic", lambda: 1000.0)
+    attempted: list[str] = []
+
+    def record_placement(
+        command: PlaceInstance, *args: object, **kwargs: object
+    ) -> dict[InstanceId, Instance]:
+        attempted.append(str(command.model_card.model_id))
+        return {}
+
+    monkeypatch.setattr("skulk.master.main.place_instance", record_placement)
+
+    master.state = State(restart_recovery_pending=True)
+    await master._maintain_steward_placement()
+    await master._maintain_steward_placement()
+    assert attempted == []
+
+    master.state = State()
+    await master._maintain_steward_placement()
+    assert attempted == ["org/brain"]
+
+
+@pytest.mark.asyncio
+async def test_steward_upgrade_waits_for_restart_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A running steward does not stage a better brain during recovery."""
+    master, _, _ = _master()
+    monkeypatch.setattr(
+        "skulk.master.main.load_skulk_config",
+        lambda: SimpleNamespace(
+            intelligent_fabric=SimpleNamespace(
+                enabled=True, steward_models=["org/better", "org/current"]
+            )
+        ),
+    )
+    upgrades: list[InstanceId] = []
+
+    async def record_upgrade(instance_id: InstanceId, _models: object) -> None:
+        upgrades.append(instance_id)
+
+    monkeypatch.setattr(master, "_maintain_steward_upgrade", record_upgrade)
+    steward, _ = _instance(master.node_id, "org/current")
+    master.state = State(
+        instances={steward.instance_id: steward}, restart_recovery_pending=True
+    )
+    await master._maintain_steward_placement()
+    assert upgrades == []
+
+    master.state = master.state.model_copy(update={"restart_recovery_pending": False})
+    await master._maintain_steward_placement()
+    assert upgrades == [steward.instance_id]

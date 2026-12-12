@@ -52,7 +52,9 @@ The record (`ClusterIntentRecord` in `recovery/record.py`) holds:
   content was last confirmed current.
 
 `derive_cluster_intent` leaves the steward's own placement out, because the
-steward's placement rule brings it back by itself. It also leaves out, with a
+steward's placement rule brings it back by itself. That rule places and
+upgrades nothing while `restart_recovery_pending` is set, so the recorded
+models get their machines' memory first and the steward fits around them. It also leaves out, with a
 warning, a placement that cannot be expressed as an intent (one with no shards
 or on no node), so one malformed instance never stops the record. A machine
 whose install ID is unknown cannot be named across a restart; it is left out
