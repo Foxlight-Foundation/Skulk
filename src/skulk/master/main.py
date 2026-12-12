@@ -1819,6 +1819,9 @@ class Master:
         # so an unplaceable steward (no eligible node yet) logs and retries
         # calmly instead of hammering the planner every 10s tick.
         self._steward_last_attempt_monotonic: float = 0.0
+        # Logged once per wait, not on every 10s tick while restart recovery
+        # holds the steward back.
+        self._steward_waiting_for_restart_recovery: bool = False
         self._steward_upgrade_model: ModelId | None = None
         self._steward_upgrade_stable_since: float | None = None
         self._steward_upgrade_prestaged_model: ModelId | None = None
@@ -6294,7 +6297,9 @@ class Master:
         Node loss needs no special handling here: the dead steward's
         instance is torn down by the liveness pass and this invariant
         re-places it on the next tick. Attempts are paced to one per minute
-        so an unplaceable steward logs calmly instead of spamming.
+        so an unplaceable steward logs calmly instead of spamming. While a
+        cold restart's recovery is pending, nothing is placed or upgraded:
+        the operator's recorded models come back first.
         """
         try:
             config = load_skulk_config()
@@ -6335,6 +6340,23 @@ class Master:
             )
             await self._teardown_steward_instances(extras)
             return
+        if self.state.restart_recovery_pending:
+            # A cold restart is bringing the operator's own models back. The
+            # steward is not in that record (it has this rule), so placing it
+            # now would let it take the memory a recorded model needs: a
+            # recovered 31B model once found its machine already holding the
+            # steward and failed to return. Recovery is bounded (advert wait,
+            # per-intent deadlines), so the steward only waits, and is placed
+            # around whatever recovery brought back. An upgrade waits too: its
+            # staged successor would claim the same memory.
+            if not self._steward_waiting_for_restart_recovery:
+                self._steward_waiting_for_restart_recovery = True
+                logger.info(
+                    "Steward placement waits for restart recovery to bring "
+                    "the recorded models back first"
+                )
+            return
+        self._steward_waiting_for_restart_recovery = False
         if stewards:
             await self._maintain_steward_upgrade(
                 stewards[0], tuple(fabric.steward_models)

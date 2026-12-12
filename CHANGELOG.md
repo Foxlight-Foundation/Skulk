@@ -678,6 +678,13 @@ This project records release notes here and mirrors public-facing notes in
   750 MB (2.0.2 used about 350 and 475). Startup is also about twice as fast;
   the first use of a type takes a few milliseconds more, once.
 
+- After a cold restart, the steward waits for restart recovery to bring the
+  cluster's models back before it is placed. It used to be placed during
+  recovery's settling minute, and could take the memory a recorded model
+  needed on the same machine, so that model failed to return ("Could not
+  bring back ... after the restart"). This affected only clusters with the
+  steward turned on.
+
 - A Windows node records the same file manifest for a model as macOS and
   Linux do. Windows ordered a model's files without regard to case, so the
   same files had another digest there: the model store's import of a node's
