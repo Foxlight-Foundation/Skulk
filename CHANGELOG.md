@@ -685,6 +685,13 @@ This project records release notes here and mirrors public-facing notes in
   bring back ... after the restart"). This affected only clusters with the
   steward turned on.
 
+- A slow download of the llama.cpp engine no longer keeps a node's dashboard
+  down. Startup fetches the engine before the API starts, and the download's
+  timeout covered only pauses between bytes, so a connection trickling a few
+  kilobytes a second held a new Mac's dashboard down for 16 minutes. The whole
+  transfer now stops after five minutes: the node starts without that engine
+  and the next start, or `skulk doctor --fix`, retries.
+
 - A Windows node records the same file manifest for a model as macOS and
   Linux do. Windows ordered a model's files without regard to case, so the
   same files had another digest there: the model store's import of a node's

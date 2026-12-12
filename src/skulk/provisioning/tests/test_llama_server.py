@@ -6,6 +6,7 @@ import importlib.metadata
 import io
 import os
 import tarfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import cast
 
@@ -230,6 +231,68 @@ def test_ensure_swallows_download_failure(
     monkeypatch.setattr(provisioning, "_download", _fail)
     monkeypatch.delenv(provisioning.AUTOPROVISION_OPT_OUT_ENV, raising=False)
     assert ensure_llama_server(make_facts(gpus=(NVIDIA_A40,))) is None
+
+
+class _TricklingResponse:
+    """Streaming response that delivers bytes steadily but slowly."""
+
+    def __init__(self, clock: list[float], chunks: int) -> None:
+        self.clock = clock
+        self.chunks = chunks
+
+    def raise_for_status(self) -> None:
+        return None
+
+    def iter_bytes(self) -> Iterator[bytes]:
+        for _ in range(self.chunks):
+            # Each chunk arrives well inside httpx's per-read timeout, so only
+            # a whole-transfer deadline can end this.
+            self.clock[0] += 60.0
+            yield b"x" * 1024
+
+    def __enter__(self) -> "_TricklingResponse":
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        return None
+
+
+def test_download_gives_up_on_a_trickling_transfer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A 17 MB archive trickled for 16 minutes during startup and kept the
+    # node's API down the whole time; the transfer must stop at the deadline.
+    clock = [0.0]
+    monkeypatch.setattr(provisioning.time, "monotonic", lambda: clock[0])
+
+    def _stream(*args: object, **kwargs: object) -> _TricklingResponse:
+        return _TricklingResponse(clock, chunks=100)
+
+    monkeypatch.setattr(provisioning.httpx, "stream", _stream)
+    artifact = LLAMA_SERVER_ARTIFACTS[("arm64", "metal")]
+
+    with pytest.raises(TimeoutError):
+        provisioning._download(artifact, tmp_path / "archive")
+
+    assert clock[0] <= provisioning._DOWNLOAD_DEADLINE_SECONDS + 60.0
+
+
+def test_download_completes_a_transfer_inside_the_deadline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    clock = [0.0]
+    monkeypatch.setattr(provisioning.time, "monotonic", lambda: clock[0])
+
+    def _stream(*args: object, **kwargs: object) -> _TricklingResponse:
+        return _TricklingResponse(clock, chunks=3)
+
+    monkeypatch.setattr(provisioning.httpx, "stream", _stream)
+    artifact = LLAMA_SERVER_ARTIFACTS[("arm64", "metal")]
+    destination = tmp_path / "archive"
+
+    provisioning._download(artifact, destination)
+
+    assert destination.stat().st_size == 3 * 1024
 
 
 def test_ensure_wires_existing_managed_install_without_downloading(
