@@ -301,6 +301,59 @@ def test_sidecar_is_not_part_of_its_own_manifest(tmp_path: Path) -> None:
     assert first.manifest_sha256 == second.manifest_sha256
 
 
+def test_manifest_order_is_the_same_on_every_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows' case-insensitive path order must not change the manifest.
+
+    The same files once had another digest on Windows, so the store's peer
+    imports failed there and Windows copies never matched macOS or Linux
+    records. The walk is handed the files in Windows' order here.
+    """
+    artifact = tmp_path / "artifact"
+    (artifact / "sub").mkdir(parents=True)
+    for relative in (
+        "config.json",
+        "Llama.gguf",
+        "README.md",
+        "sub/a.bin",
+        "sub-b.txt",
+    ):
+        (artifact / relative).write_bytes(relative.encode())
+    windows_order = [
+        artifact / relative
+        for relative in (
+            "config.json",
+            "Llama.gguf",
+            "README.md",
+            "sub",
+            "sub-b.txt",
+            "sub/a.bin",
+        )
+    ]
+    original_rglob = Path.rglob
+
+    def rglob(self: Path, pattern: str) -> list[Path]:
+        if self == artifact:
+            return list(windows_order)
+        return list(original_rglob(self, pattern))
+
+    monkeypatch.setattr(Path, "rglob", rglob)
+    files = installed_cards.build_file_manifest(artifact)
+
+    assert [entry.path for entry in files] == [
+        "Llama.gguf",
+        "README.md",
+        "config.json",
+        "sub/a.bin",
+        "sub-b.txt",
+    ]
+    # The digest is the one ordering by path components gives, as on macOS and Linux.
+    assert installed_cards.manifest_sha256(files) == installed_cards.manifest_sha256(
+        tuple(sorted(files, key=lambda entry: entry.path.split("/")))
+    )
+
+
 def test_record_rejects_unknown_fields(tmp_path: Path) -> None:
     artifact = _artifact(tmp_path)
     record = build_installed_card_record(artifact, _card())
