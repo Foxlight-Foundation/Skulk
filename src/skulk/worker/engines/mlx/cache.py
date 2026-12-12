@@ -410,6 +410,26 @@ def _copy_for_prefix_cache(cache: KVCacheType) -> list[object]:
     return [plain_rotating_cache(entry) for entry in deepcopy(list(cache))]
 
 
+def _compact_prefix_branch(entry: KVCache, prompt_length: int) -> None:
+    """Keep enough whole MLX allocation blocks to prefill the new prompt."""
+    keys, values, offset = entry.state
+    if keys is None or values is None:
+        return
+
+    step = cast(int, entry.step)
+    capacity = ((prompt_length + step - 1) // step) * step
+    if capacity >= keys.shape[2]:
+        return
+
+    # KVCache.trim only moves the offset. A slice alone can keep the entire
+    # parent's storage alive, even when contiguous (e.g. one KV head).
+    entry.state = (
+        mx.array(keys[..., :capacity, :]),
+        mx.array(values[..., :capacity, :]),
+        offset,
+    )
+
+
 def snapshot_ssm_states(cache: KVCacheType) -> CacheSnapshot:
     states: list[
         ArraysCache
@@ -600,6 +620,8 @@ class KVPrefixCache:
             for c in prompt_cache:
                 if hasattr(c, "offset"):
                     c.offset = restore_pos  # pyright: ignore[reportAttributeAccessIssue]
+                if type(c) is KVCache:
+                    _compact_prefix_branch(c, max_length)
 
         self._access_counter += 1
         self._last_used[best_index] = self._access_counter
