@@ -283,6 +283,7 @@ from skulk.shared.types.worker.instances import (
     InstanceFailureCode,
     InstanceId,
     InstanceMeta,
+    MlxRingInstance,
 )
 from skulk.shared.types.worker.runners import (
     RunnerFailed,
@@ -1393,6 +1394,36 @@ def ace_step_preparation_event(
         owner_node=command.owner_node, package_sha256=command.package_sha256,
         device=command.device, expires_at=min(command.expires_at, now_unix + 30 * 60),
     )
+
+
+def _order_text_cancellation(state: State, event: Event) -> Event | None:
+    """Keep cancellation visible until the sole runner has stopped."""
+    if not isinstance(event, (TaskCreated, TaskStatusUpdated, TaskFailed)):
+        return event
+    current = state.tasks.get(event.task_id)
+    if (
+        not isinstance(current, TextGenerationTask)
+        or current.task_status != TaskStatus.Cancelled
+    ):
+        return event
+    instance = state.instances.get(current.instance_id)
+    if (
+        not isinstance(instance, MlxRingInstance)
+        or len(instance.shard_assignments.runner_to_shard) != 1
+    ):
+        return event
+    # A worker can echo the task or report start after the master has
+    # indexed cancellation. Neither is permission to resume generation.
+    if isinstance(event, TaskCreated):
+        return None
+    if isinstance(event, TaskStatusUpdated):
+        if event.task_status in (TaskStatus.Pending, TaskStatus.Running):
+            return None
+        if event.task_status == TaskStatus.Cancelled:
+            return event  # The supervisor follows this with TaskDeleted.
+    # Natural completion or failure won the race with cancellation.
+    # The disconnected API will never send TaskFinished.
+    return TaskDeleted(task_id=event.task_id)
 
 
 class Master:
@@ -6811,7 +6842,10 @@ class Master:
                         local_event.event,
                         local_event.origin,
                     )
-                for event in self._multi_buffer.drain():
+                for incoming in self._multi_buffer.drain():
+                    event = _order_text_cancellation(self.state, incoming)
+                    if event is None:
+                        continue
                     if isinstance(event, TaskDeleted):
                         for command_id, task_id in list(
                             self.command_task_mapping.items()

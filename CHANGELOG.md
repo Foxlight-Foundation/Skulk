@@ -789,6 +789,8 @@ This project records release notes here and mirrors public-facing notes in
   name was set but blank, which is just as public but derives a different key;
   it now says "without a private namespace". The Node tab shows the cluster
   name as private or public instead of custom or default.
+- Cancelling a chat before the only runner starts it now clears the task from the cluster.
+
 - After a model download fails, each replacement now avoids every node whose
   download already failed for that placement, not only the latest one, so
   recovery ends after at most one failure per node. A failure that happens on
