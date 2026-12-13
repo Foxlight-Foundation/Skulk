@@ -221,13 +221,18 @@ Three filters then apply:
   every package tag off offer for a placement with a `system_role` (today the
   [steward](./steward.md)), whichever way the package became eligible
   (`without_engine_packages`).
-- **Only text generation for Schema 1 builds.** A card that serves music,
-  images, video, speech, embeddings or source separation keeps a package tag
-  only when a Schema 2 descriptor covers that build; the descriptor's
-  operation check above governs it. Schema 1 builds declare no operations and
-  serve text generation only. A text card that also has a vision section
-  stays eligible: the package serves its text, and a request that carries an
-  image is refused when it arrives.
+- **Only text generation.** Placement's filter drops a package tag from a
+  card that serves music, images, video, speech, embeddings or source
+  separation when the build is Schema 1, which declares no operations; a
+  build covered by a Schema 2 descriptor is judged by the descriptor's
+  operation check above instead. In this release, though, the host serves
+  only text generation through an add-on engine for both schemas: it
+  negotiates only the `chat` operation (`DEFAULT_HOST_OPERATIONS` in
+  `engines/descriptor.py`), and the package runner accepts only
+  `TextGeneration` tasks (`worker/runner/engine_package/runner.py`). A
+  descriptor that declares other operations does not make them usable. A
+  text card that also has a vision section stays eligible: the package serves
+  its text, and a request that carries an image is refused when it arrives.
 - **A build that refused the model is off offer** (below).
 
 ### Which engine runs a model
