@@ -165,15 +165,14 @@ sudo loginctl enable-linger "$USER"
 
 Download the signed per-user **Skulk for Windows** installer:
 
-**[Download Skulk 2.5.0 for Windows 11 x64 (.msi)](https://releases.foxlight.ai/desktop/windows/2.5.0/1/Skulk-2.5.0-build1-windows-x64.msi)**
+**[Download Skulk 2.5.0 for Windows 11 x64 (.msi)](https://releases.foxlight.ai/desktop/windows/2.5.0/2/Skulk-2.5.0-build2-windows-x64.msi)**
 
 Every executable and
 native library inside the installer is Authenticode-signed by FoxlightAI Inc., and
 the MSI installs under `%LOCALAPPDATA%\Programs\Skulk` without requiring
-administrator privileges. On a clean Windows installation without the
-**[Microsoft Visual C++ 2015–2022 Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe)**,
-install it once so managed `llama-server.exe` and `audiocpp_server.exe` sidecars
-can load `MSVCP140.dll` and `VCOMP140.DLL`.
+administrator privileges. It needs no separate Visual C++ Redistributable: the
+app bundles the Visual C++ and OpenMP runtime libraries, and the engines Skulk
+downloads use them.
 
 To run from a source checkout instead, follow [Windows nodes](windows-nodes.md).
 
