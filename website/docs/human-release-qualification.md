@@ -31,8 +31,13 @@ curl -fsSL \
   | bash -s -- --ref "${CANDIDATE_COMMIT}"
 ```
 
-Both the installer script and the checkout therefore come from the same exact
-candidate. Fetching the script from `main` would leave candidate installer
+The Windows machine is the exception, because `install.sh` does not run on
+Windows: it begins from an empty Skulk home, installs the signed `.msi` built
+from the recorded candidate commit, and launches the packaged app with
+**Start Skulk**. It does not use `install.sh` or `uv`.
+
+On every other machine, both the installer script and the checkout therefore
+come from the same exact candidate. Fetching the script from `main` would leave candidate installer
 changes untested; the literal `main/install.sh | bash` command belongs to the
 harness shipping profile (`skulk-harness fresh-install qualify --profile
 shipping`), an optional post-promotion sanity check that the public installer
