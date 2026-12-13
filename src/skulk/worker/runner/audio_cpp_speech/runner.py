@@ -101,11 +101,12 @@ _GREEDY_TEMPERATURE_FLOOR: Final = 1e-5
 """Temperature sent for a greedy request to a family that has no greedy switch.
 
 A temperature of zero asks for greedy decoding, which the MLX speech engine
-honours. audio.cpp families refuse zero while they sample: Qwen3 TTS has a
-``do_sample`` switch to turn sampling off, but Fish Audio only accepts a
-temperature above zero. This value is the floor Fish Audio's sampler divides
-by, so its distribution collapses onto the most likely token, as greedy
-decoding would.
+honours. audio.cpp families refuse zero while they sample: Qwen3 TTS has
+``do_sample`` switches to turn sampling off, but Fish Audio only accepts a
+temperature above zero. Its request gets this floor, which its sampler divides
+by, plus ``top_k`` 1: the fallback sampler Fish Audio switches to for repeated
+tokens uses a fixed temperature, so only the top-k limit makes both samplers
+pick the most likely token.
 """
 
 _STREAM_POLL_SECONDS: Final = 0.1
@@ -264,8 +265,9 @@ def synthesis_body(
     path. Model controls go in ``options`` only when the family's spec
     declares them, so a control a model does not have is left out instead of
     failing the request. A temperature of zero or below asks for greedy
-    decoding: it turns ``do_sample`` off where the family declares that
-    switch, and otherwise becomes the smallest temperature the family accepts.
+    decoding: it turns ``do_sample`` (and ``subtalker_do_sample``) off where
+    the family declares that switch, and otherwise becomes the smallest
+    temperature the family accepts with ``top_k`` 1.
     """
     body: dict[str, object] = {"model": PRIMARY_MODEL_ID, "input": params.input_text}
     if reference_path is not None:
@@ -287,8 +289,13 @@ def synthesis_body(
         if "do_sample" in option_names:
             del options["temperature"]
             options["do_sample"] = False
+            # Qwen3 TTS samples its remaining codebooks separately.
+            if "subtalker_do_sample" in option_names:
+                options["subtalker_do_sample"] = False
         else:
             options["temperature"] = _GREEDY_TEMPERATURE_FLOOR
+            if "top_k" in option_names:
+                options["top_k"] = 1
     if options:
         body["options"] = options
     return body

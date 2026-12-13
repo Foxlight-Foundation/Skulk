@@ -316,35 +316,40 @@ def test_zero_temperature_turns_sampling_off_where_the_family_can() -> None:
     """Qwen3 TTS refuses temperature 0 while sampling; greedy is do_sample off."""
     body = synthesis_body(
         SpeechSynthesisTaskParams(model=_MODEL, input_text="Hi.", temperature=0.0),
-        option_names=frozenset({"temperature", "do_sample", "top_k"}),
+        option_names=frozenset(
+            {"temperature", "do_sample", "subtalker_do_sample", "top_k"}
+        ),
         reference_path=None,
         reference_text=None,
     )
 
-    assert body["options"] == {"do_sample": False}
+    assert body["options"] == {"do_sample": False, "subtalker_do_sample": False}
 
 
 def test_zero_temperature_becomes_the_smallest_positive_one_otherwise() -> None:
     """Fish Audio has no greedy switch and accepts only temperatures above 0."""
     body = synthesis_body(
         SpeechSynthesisTaskParams(model=_MODEL, input_text="Hi.", temperature=0.0),
-        option_names=frozenset({"temperature"}),
+        option_names=frozenset({"temperature", "top_k"}),
         reference_path=None,
         reference_text=None,
     )
 
     options = body["options"]
     assert isinstance(options, dict)
-    temperature = cast("dict[str, object]", options)["temperature"]
+    declared = cast("dict[str, object]", options)
+    temperature = declared["temperature"]
     assert isinstance(temperature, float)
     assert 0 < temperature <= 1e-5
+    # Fish Audio's repetition fallback ignores temperature; top_k 1 is greedy.
+    assert declared["top_k"] == 1
 
 
 def test_positive_temperature_keeps_sampling() -> None:
     """Only a greedy request touches do_sample; the family default stays."""
     body = synthesis_body(
         SpeechSynthesisTaskParams(model=_MODEL, input_text="Hi.", temperature=0.4),
-        option_names=frozenset({"temperature", "do_sample"}),
+        option_names=frozenset({"temperature", "do_sample", "subtalker_do_sample"}),
         reference_path=None,
         reference_text=None,
     )
