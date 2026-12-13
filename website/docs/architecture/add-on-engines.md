@@ -232,7 +232,9 @@ Three filters then apply:
   `TextGeneration` tasks (`worker/runner/engine_package/runner.py`). A
   descriptor that declares other operations does not make them usable. A
   text card that also has a vision section stays eligible: the package serves
-  its text, and a request that carries an image is refused when it arrives.
+  its text, and a request that carries an image is refused when it arrives
+  unless the serving build declares image support (`images`, a Protocol 2
+  capability; see [Requests the dialect cannot carry](#requests-the-dialect-cannot-carry)).
 - **A build that refused the model is off offer** (below).
 
 ### Which engine runs a model
@@ -891,7 +893,8 @@ Related parts:
 - **An order only ranks.** It can never make a model impossible to launch, and
   packages rank after built-in engines unless someone chose them.
 - **A system placement never runs on a package.** The steward needs tools,
-  which the package dialect does not carry.
+  which a Protocol 1 build does not carry; placement keeps system roles off
+  every package, including Protocol 2 builds that declare `tools`.
 - **Only `unsupported_model` is remembered.** Other refusals can depend on
   settings or memory at the time, so remembering them would wrongly withhold a
   build.
