@@ -1188,7 +1188,7 @@ wheels = [
 
 [[package]]
 name = "mflux"
-version = "0.22.0"
+version = "0.24.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -1217,9 +1217,9 @@ dependencies = [
     { name = "transformers" },
     { name = "urllib3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/14/eb/4b735bf57dfcf0aea6ff0ad95d81852759b76f64a0b641422d279e36b74c/mflux-0.22.0.tar.gz", hash = "sha256:8a9a9c92c47ed4a35d8e7e962ca684ef6c81c1350b943044962aa0b9cd4e5790", size = 1104393, upload-time = "2026-10-08T11:03:59.509Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a9/2e/73cb280107503c36e3b654e47aaa8c2491cbb8b78e067f17d84d10488a47/mflux-0.24.0.tar.gz", hash = "sha256:febb16b91a7f0aa2eb5f0d715d320ebed4d0c12f2a7eba9ad724d5180aede671", size = 1271389, upload-time = "2026-10-27T02:53:48.246Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b3/32/0f6d908fa4c0baa2c40ef883b5d9b9519718338c82660d7444b3b9c59cb8/mflux-0.22.0-py3-none-any.whl", hash = "sha256:b3c863f1e64718f1fed657448307d00a5702870b9e8fce18c547f5a16f9851dd", size = 1487763, upload-time = "2026-10-08T11:03:57.988Z" },
+    { url = "https://files.pythonhosted.org/packages/91/5e/f8d84990ca4d800409605d58728176def19d1c8506fe931dd7ee33fb6566/mflux-0.24.0-py3-none-any.whl", hash = "sha256:682368f04a1b2b0871144a8d57b7f7866e84dd0fd2bc3a765d1d57918e21237e", size = 1735010, upload-time = "2026-10-27T02:53:46.39Z" },
 ]
 
 [[package]]
@@ -2616,7 +2616,7 @@ requires-dist = [
     { name = "libtorrent", marker = "python_full_version < '3.14'", specifier = "==2.0.14" },
     { name = "llama-cpp-python", marker = "extra == 'llama-cpp'", specifier = ">=0.3.3" },
     { name = "loguru", specifier = ">=0.7.3" },
-    { name = "mflux", marker = "sys_platform == 'darwin'", specifier = "==0.22.0" },
+    { name = "mflux", marker = "sys_platform == 'darwin'", specifier = "==0.24.0" },
     { name = "mlx", marker = "sys_platform == 'darwin'", specifier = "==0.32.5" },
     { name = "mlx", extras = ["cpu"], marker = "sys_platform == 'linux'", specifier = "==0.32.5" },
     { name = "mlx-audio", marker = "sys_platform == 'darwin'", specifier = "==0.6.9" },
