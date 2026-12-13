@@ -55,8 +55,11 @@ dependencies = [
   # carried no other change. Darwin-only because mflux pins Linux to
   # mlx[cuda13]==0.32.2, which would conflict with the Linux mlx[cpu] pin, and
   # its image engine only runs on the `mlx` backend, which only macOS nodes
-  # advertise.
-  "mflux==0.22.0; sys_platform == 'darwin'",
+  # advertise. 0.24.0 is the first release that works with Pillow 13 on
+  # Python 3.13: earlier releases import Pillow's private PIL._typing, which
+  # Pillow 13 only makes importable on Python 3.15+, so the image runner
+  # failed to start.
+  "mflux==0.24.0; sys_platform == 'darwin'",
   "python-multipart>=0.0.32",
   "msgspec>=0.19.0",
   "zstandard>=0.23.0",
