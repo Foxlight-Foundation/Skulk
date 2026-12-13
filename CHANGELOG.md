@@ -85,7 +85,8 @@ This project records release notes here and mirrors public-facing notes in
   or 12.0). An NVIDIA GPU of another generation serves speech on the CPU. An
   operator can also point `SKULK_AUDIO_CPP_SPEECH_BIN` (or the `_VULKAN_BIN` /
   `_CUDA_BIN` form) at a server built from audio.cpp v0.9.7. Translation is not
-  available on this engine.
+  available on this engine. A speech request with `temperature` 0 decodes
+  greedily, as it does on Macs, instead of being refused.
 - Linux and Windows installs now include `imageio-ffmpeg`, which the new speech
   engine uses to convert audio when the node has no `ffmpeg` of its own.
 - On an NVIDIA GB10, placement now lets models use the machine's memory less

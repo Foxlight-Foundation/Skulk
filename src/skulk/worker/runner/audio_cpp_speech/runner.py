@@ -97,6 +97,17 @@ _SYNTHESIS_OPTIONS: Final[tuple[tuple[str, str], ...]] = (
 """Skulk synthesis parameter, and the audio.cpp request option it becomes when
 the model family's spec declares that option."""
 
+_GREEDY_TEMPERATURE_FLOOR: Final = 1e-5
+"""Temperature sent for a greedy request to a family that has no greedy switch.
+
+A temperature of zero asks for greedy decoding, which the MLX speech engine
+honours. audio.cpp families refuse zero while they sample: Qwen3 TTS has a
+``do_sample`` switch to turn sampling off, but Fish Audio only accepts a
+temperature above zero. This value is the floor Fish Audio's sampler divides
+by, so its distribution collapses onto the most likely token, as greedy
+decoding would.
+"""
+
 _STREAM_POLL_SECONDS: Final = 0.1
 _STREAM_QUEUE_ITEMS: Final = 32
 """Pieces of a server stream held for a caller that has not taken them yet."""
@@ -252,7 +263,9 @@ def synthesis_body(
     A reference recording, when there is one, is named by its server-local
     path. Model controls go in ``options`` only when the family's spec
     declares them, so a control a model does not have is left out instead of
-    failing the request.
+    failing the request. A temperature of zero or below asks for greedy
+    decoding: it turns ``do_sample`` off where the family declares that
+    switch, and otherwise becomes the smallest temperature the family accepts.
     """
     body: dict[str, object] = {"model": PRIMARY_MODEL_ID, "input": params.input_text}
     if reference_path is not None:
@@ -269,6 +282,13 @@ def synthesis_body(
         if value is not None and option in option_names:
             # The server reads large integer seeds exactly only from a string.
             options[option] = str(value) if option == "seed" else value
+    temperature = options.get("temperature")
+    if isinstance(temperature, (int, float)) and temperature <= 0:
+        if "do_sample" in option_names:
+            del options["temperature"]
+            options["do_sample"] = False
+        else:
+            options["temperature"] = _GREEDY_TEMPERATURE_FLOOR
     if options:
         body["options"] = options
     return body
