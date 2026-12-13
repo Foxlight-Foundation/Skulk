@@ -187,7 +187,7 @@ and the models a build refused) in `engine_packages`, which backs
 
 ### Which models a package may run
 
-A package is **eligible** for a model in one of two ways
+A package is **eligible** for a model in one of three ways
 (`_card_platform_backends` in `master/placement.py`):
 
 - The card names it in `placement.compatible_backends`, as a bare engine name
@@ -201,6 +201,19 @@ A package is **eligible** for a model in one of two ways
   card nobody on the cluster can edit. A signed card without a curated
   architecture carries the architecture `unknown:<card id>` from the registry,
   so an entry for it covers that card and no other.
+- The node's selected build for that tag is a Schema 2 build with a signed
+  descriptor, and `evaluate_card_descriptor_compatibility`
+  (`engines/compatibility.py`) classifies the card against it. The evaluator
+  reads the card's verified artifact facts (artifact format, architecture,
+  encoding, structural features and available components) and the operation
+  the placement asks for (the card's primary operation by default). A
+  `compatible` or `unknown` verdict admits the build directly, with no curated
+  registry entry, card edit or qualification record.
+
+An `incompatible` verdict is a scoped technical contradiction, and it works the
+other way: that build's tag, and its bare engine name, are removed even when
+the card or the registry named the engine. A card that declares no operation a
+package serves is classified `incompatible`.
 
 Three filters then apply:
 
@@ -208,10 +221,13 @@ Three filters then apply:
   every package tag off offer for a placement with a `system_role` (today the
   [steward](./steward.md)), whichever way the package became eligible
   (`without_engine_packages`).
-- **Only text generation.** A card that serves music, images, video, speech,
-  embeddings or source separation never keeps a package tag. A text card that
-  also has a vision section stays eligible: the package serves its text, and a
-  request that carries an image is refused when it arrives.
+- **Only text generation for Schema 1 builds.** A card that serves music,
+  images, video, speech, embeddings or source separation keeps a package tag
+  only when a Schema 2 descriptor covers that build; the descriptor's
+  operation check above governs it. Schema 1 builds declare no operations and
+  serve text generation only. A text card that also has a vision section
+  stays eligible: the package serves its text, and a request that carries an
+  image is refused when it arrives.
 - **A build that refused the model is off offer** (below).
 
 ### Which engine runs a model
