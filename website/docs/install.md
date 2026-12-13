@@ -26,7 +26,7 @@ Choose the path that matches the machine:
 
 Download the pinned Skulk 2.5.0 signed and notarized app directly:
 
-**[Download Skulk 2.5.0 for Apple Silicon (.dmg)](https://releases.foxlight.ai/desktop/macos/2.5.0/1/Skulk-2.5.0-1-macOS-arm64.dmg)**
+**[Download Skulk 2.5.0 for Apple Silicon (.dmg)](https://releases.foxlight.ai/desktop/macos/2.5.0/3/Skulk-2.5.0-3-macOS-arm64.dmg)**
 
 Open the DMG, drag **Skulk** to **Applications**, eject the DMG, and open Skulk
 from Applications. macOS verifies the Developer ID signature and stapled

@@ -157,10 +157,11 @@ This project records release notes here and mirrors public-facing notes in
   show the model card's maximum, which for Qwen 4 read "1024K ctx" while the
   loaded instance served 32K.
 
-- The MLX stack on Macs moves to mlx 0.32.5, mlx-vlm 0.8.3 and mlx-audio
-  0.6.9 (from 0.32.4, 0.7.8 and 0.5.9). mlx-lm stays on the Foxlight build
-  of 0.32.2, which is still upstream's latest release, and mflux stays at
-  0.22.0. Linux nodes move to the matching `mlx[cpu]` 0.32.5.
+- MLX image generation works with Pillow 13. mflux 0.22.0 imported a
+  private Pillow module that Pillow 13 no longer provides on Python 3.13, so
+  every MLX image runner failed at start (and the worker reported it as a
+  memory crash). Macs now use mflux 0.24.0. The full Mac stack is listed
+  under **Changed** below.
 
 - The dashboard chat follows each model's own reasoning controls. A model
   that accepts only part of the effort scale (Qwen 4: low, high and max)
@@ -359,6 +360,13 @@ This project records release notes here and mirrors public-facing notes in
 
 ### Windows nodes
 
+- **Skulk for Windows**, a signed per-user installer (`.msi`) for Windows 11
+  (`x86_64`). It installs under `%LOCALAPPDATA%\Programs\Skulk` without
+  administrator rights, and every executable and native library in it is
+  Authenticode-signed by FoxlightAI Inc. Skulk runs as a notification-area app with
+  **Start Skulk**, **Open Dashboard**, **Check for Updates**, **Cluster
+  Settings** and an optional **Start Skulk When I Sign In**, and needs no Git,
+  Python, Node.js or compiler. See [Install Skulk](website/docs/install.md#windows).
 - A Windows 11 (`x86_64`) PC can join a cluster as a full inference node, or as a management
   node with `--no-worker` or `SKULK_NODE_PARTICIPATION=management`. A full node serves GGUF
   text, vision and embedding models through the pinned `llama-server` build (CUDA on NVIDIA
@@ -660,13 +668,14 @@ This project records release notes here and mirrors public-facing notes in
   wins; remove that line to move to the managed runtime. See
   [The vLLM engine](website/docs/vllm-engine.md).
 
-- The Apple Silicon (MLX) engine stack moves forward: mlx 0.32.4, mlx-lm
-  0.32.2 (Foxlight's build, which keeps the fix for a decode-time memory leak
-  that upstream still has: about 55 MB per 20,000 generated tokens in
-  batched decoding), mlx-vlm 0.7.8, mlx-audio 0.5.9 and mflux 0.24.0. mflux
-  now comes from its regular release instead of a Foxlight copy, and Linux
-  nodes no longer install it, which also drops several gigabytes of CUDA
-  libraries it pulled in there.
+- The Apple Silicon (MLX) engine stack moves forward: mlx 0.32.5 (from
+  0.32.2), mlx-lm 0.32.2 (Foxlight's build, from 0.32.0, which keeps the fix
+  for a decode-time memory leak that upstream still has: about 55 MB per
+  20,000 generated tokens in batched decoding), mlx-vlm 0.8.3 (from 0.6.17),
+  mlx-audio 0.6.9 (from 0.5.1) and mflux 0.24.0 (from 0.19.1). mflux now comes
+  from its regular release instead of a Foxlight copy, and Linux nodes no
+  longer install it, which also drops several gigabytes of CUDA libraries it
+  pulled in there. Linux nodes move to the matching `mlx[cpu]` 0.32.5.
 
 ### Fixed
 
