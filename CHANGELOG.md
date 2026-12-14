@@ -7,6 +7,8 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-14
+
 - The model registry's trust root moved to root version 2, whose root key is
   held offline; version 1's key was kept on the registry server. Skulk now
   starts every catalog refresh from version 2, so a stolen copy of the retired
