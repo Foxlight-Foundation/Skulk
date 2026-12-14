@@ -2,6 +2,7 @@
 """Installed model cards remain bound to local artifact bytes."""
 
 import asyncio
+import os
 from pathlib import Path
 
 import pytest
@@ -298,6 +299,59 @@ def test_sidecar_is_not_part_of_its_own_manifest(tmp_path: Path) -> None:
     second = build_installed_card_record(artifact, _card())
 
     assert first.manifest_sha256 == second.manifest_sha256
+
+
+def test_manifest_order_is_the_same_on_every_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows' case-insensitive path order must not change the manifest.
+
+    The same files once had another digest on Windows, so the store's peer
+    imports failed there and Windows copies never matched macOS or Linux
+    records. The walk is handed the files in Windows' order here.
+    """
+    artifact = tmp_path / "artifact"
+    (artifact / "sub").mkdir(parents=True)
+    for relative in (
+        "config.json",
+        "Llama.gguf",
+        "README.md",
+        "sub/a.bin",
+        "sub-b.txt",
+    ):
+        (artifact / relative).write_bytes(relative.encode())
+    windows_order = [
+        artifact / relative
+        for relative in (
+            "config.json",
+            "Llama.gguf",
+            "README.md",
+            "sub",
+            "sub-b.txt",
+            "sub/a.bin",
+        )
+    ]
+    original_rglob = Path.rglob
+
+    def rglob(self: Path, pattern: str) -> list[Path]:
+        if self == artifact:
+            return list(windows_order)
+        return list(original_rglob(self, pattern))
+
+    monkeypatch.setattr(Path, "rglob", rglob)
+    files = installed_cards.build_file_manifest(artifact)
+
+    assert [entry.path for entry in files] == [
+        "Llama.gguf",
+        "README.md",
+        "config.json",
+        "sub/a.bin",
+        "sub-b.txt",
+    ]
+    # The digest is the one ordering by path components gives, as on macOS and Linux.
+    assert installed_cards.manifest_sha256(files) == installed_cards.manifest_sha256(
+        tuple(sorted(files, key=lambda entry: entry.path.split("/")))
+    )
 
 
 def test_record_rejects_unknown_fields(tmp_path: Path) -> None:
@@ -1098,6 +1152,111 @@ async def test_completed_legacy_import_with_matching_revision_becomes_verified(
     assert refreshed.installed_card.manifest_sha256 == legacy.manifest_sha256
 
 
+def _store_holding(tmp_path: Path, card: ModelCard) -> ModelStore:
+    """Return a store whose ``org/model`` entry holds ``card`` for marked bytes."""
+    store = ModelStore(tmp_path / "store")
+    artifact = tmp_path / "store" / "org--model"
+    artifact.mkdir(parents=True)
+    (artifact / "config.json").write_text("{}")
+    (artifact / "model.safetensors").write_bytes(b"weights")
+    (artifact / ".skulk-source-revision").write_text(f"{card.source_revision}\n")
+    record = build_installed_card_record(artifact, card)
+    write_installed_card(artifact, record)
+    store.register_model(
+        "org/model",
+        artifact,
+        [entry.path for entry in record.files],
+        sum(entry.size_bytes for entry in record.files),
+        source_revision=card.source_revision,
+        source_repository=str(card.artifact_repository),
+        installed_card=record,
+    )
+    return store
+
+
+def _held_card_id(store: ModelStore) -> str | None:
+    entry = store.get_entry("org/model")
+    assert entry is not None and entry.installed_card is not None
+    return entry.installed_card.model_card.registry_card_id
+
+
+async def _request(
+    store: ModelStore, card: ModelCard, current: ModelCard
+) -> StoreDownloadStatus:
+    return await store.request_download(
+        "org/model",
+        source_revision=card.source_revision,
+        source_repository=str(card.artifact_repository),
+        model_card=card,
+        current_card_id=current.registry_card_id,
+    )
+
+
+async def test_store_takes_an_update_and_does_not_go_back_to_the_older_card(
+    tmp_path: Path,
+) -> None:
+    """A launch that still names the older card cannot undo an update.
+
+    The store adopts the card a request names for bytes it already holds.
+    Nodes read the store's card up to a minute late, so without this a launch
+    made just after an update put the older card back.
+    """
+    current = _card()
+    older = current.model_copy(update={"registry_card_id": f"card_{'z' * 52}"})
+    store = _store_holding(tmp_path, older)
+
+    # A launch of the generation the store holds, while an update is on offer.
+    assert (await _request(store, older, current)).status == "complete"
+    assert _held_card_id(store) == older.registry_card_id
+
+    # The update: same bytes, the current card.
+    assert (await _request(store, current, current)).status == "complete"
+    assert _held_card_id(store) == current.registry_card_id
+
+    with pytest.raises(ValueError, match="already holds the current signed card"):
+        await _request(store, older, current)
+    assert _held_card_id(store) == current.registry_card_id
+
+    # A request with no signed card, and a caller that knows no current card,
+    # are not compared.
+    unsigned = _card(registry=False)
+    store._refuse_a_card_the_store_has_moved_past(
+        "org/model", unsigned, "base", current.registry_card_id
+    )
+    store._refuse_a_card_the_store_has_moved_past("org/model", older, "base", None)
+    # A companion request names its owner's card, not a generation of the alias.
+    store._refuse_a_card_the_store_has_moved_past(
+        "org/model", older, "mtp_sidecar", current.registry_card_id
+    )
+
+
+async def test_an_older_request_that_waited_through_an_update_is_refused(
+    tmp_path: Path,
+) -> None:
+    """The store decides under its lock, after the wait, not when asked.
+
+    The older request arrives while the store still holds the older card and
+    waits for the store's lock. The update commits before the lock is free. A
+    check made on arrival would have passed, and the request would then have
+    put the older card back.
+    """
+    current = _card()
+    older = current.model_copy(update={"registry_card_id": f"card_{'z' * 52}"})
+    store = _store_holding(tmp_path, older)
+
+    async with store._download_lock:
+        waiting = asyncio.create_task(_request(store, older, current))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not waiting.done()
+        store._ensure_installed_card("org/model", current, "base", None, None, None)
+        assert _held_card_id(store) == current.registry_card_id
+
+    with pytest.raises(ValueError, match="already holds the current signed card"):
+        await waiting
+    assert _held_card_id(store) == current.registry_card_id
+
+
 def test_association_returns_the_records_it_writes(tmp_path: Path) -> None:
     """The async caller registers exactly what a scan wrote, once."""
 
@@ -1331,3 +1490,40 @@ def test_association_keeps_a_record_written_while_it_was_hashing(
         root, [card], fallback_root=tmp_path / "records"
     ) == ()
     assert read_installed_card(artifact) == stored
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory symlink test")
+def test_register_model_accepts_resolved_child_under_symlinked_store_root(
+    tmp_path: Path,
+) -> None:
+    """Peer imports resolve child paths before calling register_model on a symlinked root."""
+    from skulk.store.model_store import (
+        ModelStore,
+        _resolve_store_child_path,
+    )
+
+    real_store = tmp_path / "real_store"
+    real_store.mkdir()
+    symlink_store = tmp_path / "linked_store"
+    symlink_store.symlink_to(real_store, target_is_directory=True)
+
+    child = _resolve_store_child_path(symlink_store, "org--model--installed-abcd1234")
+    assert child is not None
+    child.mkdir(parents=True)
+    (child / "config.json").write_text("{}")
+
+    store = ModelStore(symlink_store, recover_installed_cards=False)
+    card = _card()
+    record = build_installed_card_record(child, card)
+    store.register_model(
+        str(card.model_id),
+        child,
+        ["config.json"],
+        2,
+        source_revision=card.source_revision,
+        installed_card=record,
+    )
+    entry = store.get_entry(str(card.model_id))
+    assert entry is not None
+    assert entry.store_path == "org--model--installed-abcd1234"
+    assert read_installed_card(child) == record

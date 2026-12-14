@@ -4,23 +4,42 @@ from datetime import datetime
 
 from loguru import logger
 
+from skulk.shared.backends import package_engine_of
 from skulk.shared.types.common import NodeId
+from skulk.shared.types.engine_pins import put_engine_package_pin
 from skulk.shared.types.events import (
+    AceStepPreparationCompleted,
+    AceStepPreparationRequested,
     AudioCppPreparationCompleted,
     AudioCppPreparationRequested,
     ChunkGenerated,
     CustomModelCardAdded,
     CustomModelCardDeleted,
+    DemucsPreparationCompleted,
+    DemucsPreparationRequested,
+    DepartedPlacementsChanged,
+    EnginePackageChangeCompleted,
+    EnginePackageChangeRequested,
+    EnginePackageNeedStated,
+    EnginePackageOperationCancelRequested,
+    EnginePackageOperationCompleted,
+    EnginePackageOperationRequested,
+    EnginePackagePinRefused,
+    EnginePackagePinSet,
     Event,
     IndexedEvent,
     InputChunkReceived,
     InstanceCreated,
     InstanceDeleted,
     InstanceFailureRecorded,
+    ModelEngineOptionsSet,
+    ModelEngineOrderChanged,
     ModelTrustApprovalChanged,
     NodeDownloadProgress,
     NodeGatheredInfo,
     NodeTimedOut,
+    RestartRecoveryCompleted,
+    RestartRecoveryStarted,
     RunnerStatusUpdated,
     StagedModelEvicted,
     StateSnapshotHydrated,
@@ -88,6 +107,16 @@ def event_apply(event: Event, state: State) -> State:
             TestEvent()
             | AudioCppPreparationRequested()
             | AudioCppPreparationCompleted()
+            | DemucsPreparationRequested()
+            | DemucsPreparationCompleted()
+            | AceStepPreparationRequested()
+            | AceStepPreparationCompleted()
+            | EnginePackageChangeRequested()
+            | EnginePackageChangeCompleted()
+            | EnginePackagePinRefused()
+            | EnginePackageOperationRequested()
+            | EnginePackageOperationCancelRequested()
+            | EnginePackageOperationCompleted()
             | ChunkGenerated()
             | TaskAcknowledged()
             | InputChunkReceived()
@@ -113,6 +142,8 @@ def event_apply(event: Event, state: State) -> State:
             return apply_node_gathered_info(event, state)
         case RunnerStatusUpdated():
             return apply_runner_status_updated(event, state)
+        case EnginePackageNeedStated():
+            return apply_engine_package_need_stated(event, state)
         case TaskCreated():
             return apply_task_created(event, state)
         case TaskDeleted():
@@ -127,6 +158,12 @@ def event_apply(event: Event, state: State) -> State:
             return apply_topology_edge_deleted(event, state)
         case TracingStateChanged():
             return state.model_copy(update={"tracing_enabled": event.enabled})
+        case ModelEngineOrderChanged():
+            return apply_model_engine_order_changed(event, state)
+        case ModelEngineOptionsSet():
+            return apply_model_engine_options_set(event, state)
+        case EnginePackagePinSet():
+            return apply_engine_package_pin_set(event, state)
         case ModelTrustApprovalChanged():
             approvals = set(state.model_trust_approved_remote_code_identities)
             if event.approved:
@@ -162,6 +199,23 @@ def event_apply(event: Event, state: State) -> State:
                 for proposal in terminal[: len(proposals) - 128]:
                     proposals.pop(proposal.proposal_id, None)
             return state.model_copy(update={"steward_action_proposals": proposals})
+        case RestartRecoveryStarted():
+            update: dict[str, object] = {
+                "restart_recovery_placements": event.placements
+            }
+            if event.intents is not None:
+                update["restart_recovery_intents"] = event.intents
+            return state.model_copy(update=update)
+        case DepartedPlacementsChanged():
+            return state.model_copy(update={"departed_placements": event.departed})
+        case RestartRecoveryCompleted():
+            return state.model_copy(
+                update={
+                    "restart_recovery_pending": False,
+                    "restart_recovery_placements": None,
+                    "restart_recovery_intents": None,
+                }
+            )
         case StateSnapshotHydrated():
             return _sanitize_snapshot_downloads(event.state)
 
@@ -392,6 +446,12 @@ def apply_instance_deleted(event: InstanceDeleted, state: State) -> State:
                 for rid, rs in state.runners.items()
                 if rid not in doomed_runner_ids
             }
+            if not doomed_runner_ids.isdisjoint(state.engine_package_needs):
+                update["engine_package_needs"] = {
+                    rid: need
+                    for rid, need in state.engine_package_needs.items()
+                    if rid not in doomed_runner_ids
+                }
     return state.model_copy(update=update)
 
 
@@ -423,6 +483,85 @@ def apply_runner_status_updated(event: RunnerStatusUpdated, state: State) -> Sta
     return state.model_copy(update={"runners": new_runners})
 
 
+def apply_engine_package_need_stated(
+    event: EnginePackageNeedStated, state: State
+) -> State:
+    """Record what an engine package said one placed load takes.
+
+    The figure is kept only for a runner that belongs to a current placement
+    and is served by an engine package. A figure that arrives after its
+    placement was removed, or names a built-in engine's runner, is dropped,
+    so memory accounting for built-in engines can never be changed this way.
+    A later figure for the same runner replaces the earlier one.
+    """
+    shard = next(
+        (
+            instance.shard_assignments.runner_to_shard[event.runner_id]
+            for instance in state.instances.values()
+            if event.runner_id in instance.shard_assignments.runner_to_shard
+        ),
+        None,
+    )
+    if shard is None or package_engine_of(shard.resolved_backend or "") is None:
+        return state
+    if state.engine_package_needs.get(event.runner_id) == event.need_bytes:
+        return state
+    return state.model_copy(
+        update={
+            "engine_package_needs": {
+                **state.engine_package_needs,
+                event.runner_id: event.need_bytes,
+            }
+        }
+    )
+
+
+def apply_model_engine_order_changed(
+    event: ModelEngineOrderChanged, state: State
+) -> State:
+    """Set or clear one model's person-set engine order.
+
+    An empty order is treated as a clear, so State never holds a model with
+    an order that ranks nothing.
+    """
+    orders = dict(state.model_engine_orders)
+    if event.engine_order:
+        orders[event.model_id] = tuple(event.engine_order)
+    else:
+        orders.pop(event.model_id, None)
+    return state.model_copy(update={"model_engine_orders": orders})
+
+
+def apply_model_engine_options_set(
+    event: ModelEngineOptionsSet, state: State
+) -> State:
+    """Set or clear stored engine package options for ``(model_id, backend_key)``."""
+    options = {
+        model_id: {key: copy.deepcopy(val) for key, val in per_backend.items()}
+        for model_id, per_backend in state.model_engine_options.items()
+    }
+    if event.engine_options:
+        per_backend = options.setdefault(event.model_id, {})
+        per_backend[event.backend_key] = copy.deepcopy(dict(event.engine_options))
+    else:
+        per_backend = options.get(event.model_id)
+        if per_backend is not None:
+            per_backend.pop(event.backend_key, None)
+            if not per_backend:
+                options.pop(event.model_id, None)
+    return state.model_copy(update={"model_engine_options": options})
+
+
+def apply_engine_package_pin_set(
+    event: EnginePackagePinSet, state: State
+) -> State:
+    """Apply a revisioned pin or explicit unpin tombstone monotonically."""
+    pins = put_engine_package_pin(state.engine_package_pins, event.pin)
+    if pins == state.engine_package_pins:
+        return state
+    return state.model_copy(update={"engine_package_pins": pins})
+
+
 def apply_node_timed_out(event: NodeTimedOut, state: State) -> State:
     topology = copy.deepcopy(state.topology)
     topology.remove_node(event.node_id)
@@ -444,6 +583,11 @@ def apply_node_timed_out(event: NodeTimedOut, state: State) -> State:
     runners = {
         runner_id: runner_status
         for runner_id, runner_status in state.runners.items()
+        if runner_id not in affected_runner_ids
+    }
+    engine_package_needs = {
+        runner_id: need
+        for runner_id, need in state.engine_package_needs.items()
         if runner_id not in affected_runner_ids
     }
     tasks = {
@@ -488,6 +632,7 @@ def apply_node_timed_out(event: NodeTimedOut, state: State) -> State:
         update={
             "instances": instances,
             "runners": runners,
+            "engine_package_needs": engine_package_needs,
             "tasks": tasks,
             "downloads": downloads,
             "topology": topology,

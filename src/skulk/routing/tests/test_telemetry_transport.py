@@ -473,3 +473,48 @@ async def test_multi_peer_lifecycle_stays_converged_under_telemetry_pressure() -
                     break
                 await anyio.sleep(0)
         task_group.cancel_scope.cancel()
+
+
+async def test_telemetry_shutdown_suppresses_broken_wakeup_channel() -> None:
+    """Task-group teardown and late offers must not fail after wakeup close."""
+
+    network = _BlockingTelemetryNetwork(latest_marker=b"unused")
+    router = Router(
+        handle=cast(NetworkingHandle, cast(object, network)),
+        node_id="test-node",
+    )
+    await router.register_topic(TELEMETRY)
+    telemetry_router = router.topic_routers[TELEMETRY.topic]
+    telemetry_sender = router.telemetry_sender()
+
+    async with anyio.create_task_group() as task_group:
+        task_group.start_soon(telemetry_router.run)
+        task_group.start_soon(
+            router._telemetry_networking_publish  # pyright: ignore[reportPrivateUsage]
+        )
+        telemetry_sender.send_nowait(
+            NodeTelemetry(
+                node_id=NodeId("producer-0"),
+                info=MiscData(friendly_name="inflight"),
+            )
+        )
+        with anyio.fail_after(1):
+            await network.telemetry_started.wait()
+        task_group.cancel_scope.cancel()
+
+    # After run() exits its receive context, late producer offers and post-shutdown
+    # offers must stay lossy instead of raising BrokenResourceError/ClosedResourceError.
+    telemetry_sender.send_nowait(
+        NodeTelemetry(
+            node_id=NodeId("producer-0"),
+            info=MiscData(friendly_name="late-before-router-shutdown"),
+        )
+    )
+    await telemetry_router.shutdown()
+    telemetry_sender.send_nowait(
+        NodeTelemetry(
+            node_id=NodeId("producer-0"),
+            info=MiscData(friendly_name="late-after-router-shutdown"),
+        )
+    )
+

@@ -55,7 +55,6 @@ export function remotePairingFailureMessage(
   const seconds = failure.retryAfterSeconds;
   switch (failure.code) {
     case 'disabled':
-    case 'offline':
     case 'not_configured':
       return blockedReasonMessage(failure.code, t);
     case 'rate_limited':
@@ -139,11 +138,6 @@ export function blockedReasonMessage(reason: RegistrationBlockedReason, t: Trans
       return t(
         'settings.pairing.remote.blocked.disabled',
         'Phone pairing through the relay is turned off on this node (connectivity.relay.enabled in skulk.yaml).',
-      );
-    case 'offline':
-      return t(
-        'settings.pairing.remote.blocked.offline',
-        'This node runs offline, so it cannot reach the relay to pair a phone.',
       );
     case 'not_configured':
       return t(

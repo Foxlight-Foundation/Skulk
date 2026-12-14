@@ -52,14 +52,22 @@ class NvmlLike(Protocol):
 
 
 #: Mixed-GPU hosts (e.g. AMD iGPU + NVIDIA dGPU): single-adapter telemetry
-#: must pick one. Default order is AMD sysfs first (fleet-stable), then
-#: NVML; operators on mixed hosts steer with SKULK_GPU_TELEMETRY_VENDOR.
+#: must pick one. Linux chooses in ``linux_accelerator`` (a discrete NVIDIA
+#: card ahead of AMD integrated graphics) and Windows in
+#: ``select_primary_dxgi_adapter``; neither needs this variable. It remains
+#: as an operator's pin for a machine where the automatic choice is not the
+#: one wanted.
 GPU_TELEMETRY_VENDOR_ENV = "SKULK_GPU_TELEMETRY_VENDOR"
+
+
+def preferred_telemetry_vendor() -> str | None:
+    """Return the operator's ``SKULK_GPU_TELEMETRY_VENDOR`` pin, lowercase, if set."""
+    return os.environ.get(GPU_TELEMETRY_VENDOR_ENV, "").strip().lower() or None
 
 
 def prefer_nvidia_telemetry() -> bool:
     """True when the operator pins GPU telemetry to the NVIDIA adapter."""
-    return os.environ.get(GPU_TELEMETRY_VENDOR_ENV, "").strip().lower() == "nvidia"
+    return preferred_telemetry_vendor() == "nvidia"
 
 
 #: NVML constants used below (values fixed by the NVML ABI; duplicated so the

@@ -81,7 +81,7 @@ import yaml
 from loguru import logger
 from pydantic import Field, field_validator, model_validator
 
-from skulk.shared.constants import SKULK_DATA_HOME
+from skulk.shared.constants import SKULK_DATA_HOME, SKULK_HOME_IS_SET
 from skulk.shared.models.memory_estimate import (
     MAX_REQUESTED_CONTEXT_TOKENS,
     MIN_REQUESTED_CONTEXT_TOKENS,
@@ -213,6 +213,35 @@ def node_matches_store_host(
     )
 
 
+DEFAULT_NODE_CACHE_PATH: Final = "~/.skulk/staging"
+"""Where a node stages models when nothing says otherwise.
+
+It is ``~/.skulk`` on every platform, Linux included, where Skulk's data
+folder is an XDG one: nodes there have staged under ``~/.skulk`` since staging
+existed, and moving the default would strand every copy they hold."""
+
+STAGING_DIRECTORY_NAME: Final = "staging"
+"""Folder inside a moved home that holds that node's staged models."""
+
+
+def default_node_cache_path() -> str:
+    """Return the staging folder for a node whose settings name none.
+
+    A node whose home was moved with ``SKULK_HOME`` stages inside that home.
+    Without this, a second node on one machine staged into the first node's
+    folder: a fresh second node's own model store then imported every model
+    the first had staged, and either node's cleanup could delete the other's
+    copies. Every other node keeps ``~/.skulk/staging``, exactly as before.
+
+    Returns:
+        The default ``node_cache_path``. A path written in ``skulk.yaml``
+        always takes its place.
+    """
+    if SKULK_HOME_IS_SET:
+        return str(SKULK_DATA_HOME / STAGING_DIRECTORY_NAME)
+    return DEFAULT_NODE_CACHE_PATH
+
+
 @final
 class StagingNodeConfig(FrozenModel):
     """Per-node staging configuration.
@@ -229,7 +258,9 @@ class StagingNodeConfig(FrozenModel):
             where staged model files are written.  Each model occupies a
             subdirectory named ``<org>--<model>`` (e.g.
             ``mlx-community--Qwen3-30B-A3B-4bit``).  Defaults to
-            ``~/.skulk/staging``.
+            ``~/.skulk/staging``, or to ``staging`` inside the node's home
+            when ``SKULK_HOME`` moved it (see
+            :func:`default_node_cache_path`).
         cleanup_on_deactivate: When ``True`` (the default), staged copies
             become eviction candidates when their model instance is shut
             down, and the staging directory is held to the
@@ -251,7 +282,7 @@ class StagingNodeConfig(FrozenModel):
     """
 
     enabled: bool = True
-    node_cache_path: str = "~/.skulk/staging"
+    node_cache_path: str = Field(default_factory=default_node_cache_path)
     cleanup_on_deactivate: bool = True
     staging_keep_recent_gb: float = Field(default=40.0, ge=0)
 
@@ -344,7 +375,7 @@ class ModelStoreConfig(FrozenModel):
     store_port: int = DEFAULT_MODEL_STORE_PORT
     store_path: str
     download: DownloadStoreConfig = DownloadStoreConfig()
-    staging: StagingNodeConfig = StagingNodeConfig()
+    staging: StagingNodeConfig = Field(default_factory=StagingNodeConfig)
     reconciliation: ReconciliationStoreConfig = ReconciliationStoreConfig()
     node_overrides: dict[str, NodeOverrideConfig] = {}
 
@@ -522,6 +553,10 @@ class SkulkConfig(FrozenModel):
             operator has never been asked (nothing is queued or sent).
         intelligent_fabric: Intelligent-fabric (resident steward) settings.
             ``None`` means the mode is off.
+        restart_recovery: Restart recovery settings. ``None`` means the
+            defaults: models come back after a restart.
+        engines: Engine package settings. ``None`` means the defaults: nodes
+            install released engine builds only.
         model_trust: Deprecated persisted compatibility state from the retired
             secondary repository-code approval ceremony. Current execution
             authorization does not consult it.
@@ -537,6 +572,8 @@ class SkulkConfig(FrozenModel):
     experiments: ExperimentsConfig | None = None
     telemetry: "TelemetryConfig | None" = None
     intelligent_fabric: "IntelligentFabricConfig | None" = None
+    restart_recovery: "RestartRecoveryConfig | None" = None
+    engines: "EnginesConfig | None" = None
     model_trust: "ModelTrustConfig | None" = None
     hf_token: str | None = None
 
@@ -615,6 +652,89 @@ class IntelligentFabricConfig(FrozenModel):
             "unsloth/Qwen3.5-0.8B-GGUF",
         ]
     )
+
+
+@final
+class RestartRecoveryConfig(FrozenModel):
+    """Restart recovery settings (cluster-synced).
+
+    Attributes:
+        enabled: Whether a cluster that restarts brings its placed models back
+            on its own, and whether a model is placed again when the one
+            machine it ran on restarts. On by default. Turned off, a restart
+            places nothing;
+            steward proposal history (made terminal) still comes back, and
+            nodes keep recording what runs, so turning it on again applies
+            from the next restart. ``SKULK_NO_RESTART_RECOVERY=1`` turns the
+            whole feature off at launch instead.
+    """
+
+    enabled: bool = True
+
+
+EnginePackageChannel = Literal["stable", "candidate"]
+"""Which published engine builds a cluster installs: released builds only, or
+also builds still being tested."""
+
+
+@final
+class EnginesConfig(FrozenModel):
+    """Engine package settings (cluster-synced).
+
+    Attributes:
+        package_channel: Which published builds of an engine package the
+            cluster's nodes install when a model needs one. ``stable`` (the
+            default) means released builds only. ``candidate`` means a node
+            also installs builds that are still being tested. It is a setting
+            and not a launch switch because a packaged Skulk has no launch
+            environment a person can change. A node applies a change within
+            about a minute, and a package a node already holds is never
+            replaced by this setting.
+        packages_enabled: Whether nodes use engine packages at all. On by
+            default.
+    """
+
+    package_channel: EnginePackageChannel = "stable"
+    packages_enabled: bool = Field(
+        default=True,
+        description=(
+            "Whether the cluster's nodes use engine packages at all. Turned "
+            "off, every node ignores the packages it holds: it offers none, "
+            "installs none and loads no model on one. Packages already on "
+            "disk stay there and come back when this is turned on again. A "
+            "model already running on a packaged engine keeps running until "
+            "it is stopped. SKULK_ENGINE_PACKAGES_DISABLE=1 turns packages "
+            "off on one node at launch, whatever this says."
+        ),
+    )
+
+
+def engine_package_channel(config: "SkulkConfig | None") -> EnginePackageChannel:
+    """Return the engine package channel from a loaded config.
+
+    Args:
+        config: The loaded ``skulk.yaml``, or ``None`` when none exists.
+
+    Returns:
+        ``engines.package_channel``, or ``stable`` when the section is absent.
+    """
+    if config is None or config.engines is None:
+        return "stable"
+    return config.engines.package_channel
+
+
+def engine_packages_enabled(config: "SkulkConfig | None") -> bool:
+    """Return whether a loaded config leaves engine packages turned on.
+
+    Args:
+        config: The loaded ``skulk.yaml``, or ``None`` when none exists.
+
+    Returns:
+        ``engines.packages_enabled``, or ``True`` when the section is absent.
+    """
+    if config is None or config.engines is None:
+        return True
+    return config.engines.packages_enabled
 
 
 @final
@@ -786,8 +906,6 @@ def bootstrap_model_store_config() -> ModelStoreConfig:
 
 def write_bootstrap_config_if_absent(
     path: Path | None = None,
-    *,
-    offline: bool = False,
 ) -> ModelStoreConfig | None:
     """Give a node that starts without ``skulk.yaml`` the single-node store.
 
@@ -796,20 +914,14 @@ def write_bootstrap_config_if_absent(
     this default, but the packaged apps never run it, so the runtime writes
     the same file when none exists. An existing config is never touched, and
     neither is a node that still has a legacy ``exo.yaml`` awaiting its rename
-    (loading refuses that case loudly). An offline node gets no store: the
-    store's own downloader would fetch from Hugging Face, and offline means no
-    model downloads at all.
+    (loading refuses that case loudly).
 
     Args:
         path: Config path override; defaults to :func:`resolve_config_path`.
-        offline: Whether the node runs with ``--offline`` or ``SKULK_OFFLINE``.
 
     Returns:
-        The store written, or ``None`` when a config file already exists or
-        the node is offline.
+        The store written, or ``None`` when a config file already exists.
     """
-    if offline:
-        return None
     if path is None:
         path = resolve_config_path()
     if path.exists() or path.with_name("exo.yaml").exists():
@@ -863,6 +975,31 @@ def fill_model_store_defaults(raw_store: Mapping[str, object]) -> dict[str, obje
     return store
 
 
+def without_unset_sections(config: object) -> object:
+    """Drop top-level sections whose value is null; they mean "unset".
+
+    Every top-level section defaults to unset, so ``section: null`` and an
+    absent section load the same. Writing nulls, and refusing them, made any
+    new section fatal to an older build: a file a newer node had written with
+    ``new_section: null`` stopped the older one at startup with
+    ``extra_forbidden`` (a rollback or a bisect took a whole fleet down this
+    way). Writers leave unset sections out, and loading ignores null ones, so
+    only a section someone actually set can be unknown to an older build, and
+    that still fails loudly.
+
+    Args:
+        config: A decoded YAML object; anything but a mapping is returned
+            unchanged for validation to reject.
+
+    Returns:
+        The mapping without null top-level values.
+    """
+    if not isinstance(config, dict):
+        return config
+    mapping = cast("dict[object, object]", config)
+    return {key: value for key, value in mapping.items() if value is not None}
+
+
 def write_skulk_config_atomic(path: Path, config_yaml: str) -> None:
     """Atomically replace a cluster config with owner-only permissions.
 
@@ -909,13 +1046,17 @@ def update_skulk_config_atomic(
                     for key, value in decoded_mapping.items()
                 }
         updated = update(current)
+        # Leave unset sections out of the file (see without_unset_sections).
+        written = cast("dict[str, object]", without_unset_sections(updated))
         config_yaml = yaml.safe_dump(
-            updated,
+            written,
             default_flow_style=False,
             sort_keys=False,
         )
         _write_skulk_config_atomic_unlocked(path, config_yaml)
-        return updated
+        # Callers broadcast this, so it must be what was written: returning
+        # the unfiltered mapping would send unset sections back out as null.
+        return written
 
 
 def persist_model_trust_config(
@@ -1022,7 +1163,44 @@ def load_skulk_config(
     # it the same as a missing file to preserve zero-config compatibility.
     if raw is None:
         return None
-    return SkulkConfig.model_validate(raw)
+    return SkulkConfig.model_validate(without_unset_sections(raw))
+
+
+def omit_unwritten_staging_paths(
+    model_store: ModelStoreConfig, shared: dict[str, object]
+) -> None:
+    """Take out of a store section about to be shared what nobody wrote in it.
+
+    The store host sends its settings to every node, and every node writes
+    them to its own file. A staging folder nobody wrote is this node's own
+    default, which another node must not inherit: a host whose home was moved
+    with ``SKULK_HOME`` would hand its folder to every node, including a
+    second node on the same machine, the exact sharing the default exists to
+    prevent. A node override is sent with only the fields a person set, so a
+    partial override stays partial and goes on inheriting the rest from the
+    base section, as :func:`resolve_node_staging` intends. Anything a person
+    wrote is sent as written.
+
+    Args:
+        model_store: The store section as loaded, which remembers which
+            fields its file named.
+        shared: That section's serialized form, changed in place.
+    """
+    staging = shared.get("staging")
+    if (
+        isinstance(staging, dict)
+        and "node_cache_path" not in model_store.staging.model_fields_set
+    ):
+        cast(dict[str, object], staging).pop("node_cache_path", None)
+    overrides = shared.get("node_overrides")
+    if not isinstance(overrides, dict):
+        return
+    for name, override in model_store.node_overrides.items():
+        entry = cast(dict[str, object], overrides).get(name)
+        if override.staging is not None and isinstance(entry, dict):
+            cast(dict[str, object], entry)["staging"] = override.staging.model_dump(
+                exclude_unset=True
+            )
 
 
 def resolve_node_staging(

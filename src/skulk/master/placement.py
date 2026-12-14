@@ -1,10 +1,33 @@
 import random
+import re
+import time
 from collections.abc import Mapping
 from collections.abc import Set as AbstractSet
 from copy import deepcopy
 from typing import ClassVar, Final, Literal, Sequence, TypeAlias
+from uuid import UUID
 
+from pydantic import JsonValue
+
+from skulk.engines.compatibility import (
+    evaluate_card_descriptor_compatibility,
+    model_artifact_identity,
+    model_primary_operation,
+    node_conditions_for_backend,
+    node_descriptors_by_build,
+    selected_package_build_for_tag,
+)
+from skulk.engines.descriptor import (
+    EngineOptionsError,
+    EnginePackageDescriptor,
+    canonical_options_digest,
+    resolve_engine_options,
+    verify_stamped_engine_options,
+)
+from skulk.engines.dialect import negotiated_chat_features
+from skulk.engines.load_results import scoped_refusal_matches
 from skulk.master.placement_utils import (
+    SPEECH_CPU_LANE,
     Cycle,
     CycleMemoryDiagnostics,
     filter_cycles_by_memory,
@@ -14,22 +37,32 @@ from skulk.master.placement_utils import (
     get_mlx_ring_hosts_by_node,
     get_shard_assignments,
     get_shard_assignments_for_llama_rpc,
+    get_single_host_native_music_shard_assignments,
+    get_single_host_separation_shard_assignments,
+    get_single_host_video_shard_assignments,
     get_smallest_cycles,
 )
+from skulk.provisioning.ace_step_inventory import ACE_STEP_PACKAGES
 from skulk.shared.backends import (
+    ACE_STEP_COMPUTE_BACKENDS,
     EngineType,
     backend_hardware_present,
     describe_backend_hardware,
     engine_of,
     engine_supports_multi_node,
+    expand_engine_backends,
+    memory_settings_key,
+    package_engine_of,
     platform_compatible_backends,
     resolve_node_backend,
+    runtime_backends_for_builds,
 )
 from skulk.shared.data_plane_health import zenoh_isolated_nodes
 from skulk.shared.models.capabilities import (
     family_predates_in_process_llama_cpp,
     resolve_model_capability_profile,
 )
+from skulk.shared.models.engine_memory_settings import EngineMemorySettings
 from skulk.shared.models.memory_estimate import (
     KV_CONTEXT_BUDGET_TOKENS,
     MAX_REQUESTED_CONTEXT_TOKENS,
@@ -44,9 +77,15 @@ from skulk.shared.models.memory_estimate import (
 from skulk.shared.models.model_cards import (
     ModelCard,
     ModelId,
+    card_serves_embeddings,
     card_serves_speech,
-    registry_supported_backends_for_node,
+    model_engine_requirements,
+    registry_compatible_backends_for_node,
     same_authorized_model_card,
+)
+from skulk.shared.models.native_music_admission import (
+    NativeMusicPlacementAssessment,
+    assess_native_music_placement,
 )
 from skulk.shared.models.remote_code_approval import (
     remote_code_approval_required,
@@ -61,6 +100,15 @@ from skulk.shared.types.commands import (
     PlaceInstance,
 )
 from skulk.shared.types.common import NodeId
+from skulk.shared.types.engine_options import (
+    ModelEngineOptionsMap,
+    model_engine_options_for_backend,
+)
+from skulk.shared.types.engine_orders import (
+    layered_engine_order,
+    model_engine_order,
+)
+from skulk.shared.types.engine_pins import EnginePackagePinMap
 from skulk.shared.types.events import (
     Event,
     InstanceCreated,
@@ -90,10 +138,11 @@ from skulk.shared.types.worker.instances import (
     MlxRingInstance,
     instance_meta_of,
 )
-from skulk.shared.types.worker.runners import ShardAssignments
+from skulk.shared.types.worker.runners import RunnerId, ShardAssignments
 from skulk.shared.types.worker.shards import (
     RpcDonorShardMetadata,
     Sharding,
+    ShardMetadata,
     TensorShardMetadata,
 )
 
@@ -201,6 +250,123 @@ def served_context_window(
     return ceiling
 
 
+def _vllm_placement_build(backend: str, resources: NodeResources) -> str | None:
+    """Bind either public placement path to the advertised installed/first-use recipe."""
+    build = resources.engine_builds.get(
+        backend
+    ) or resources.installable_engine_builds.get(backend)
+    if build is None and backend in resources.on_demand_backends:
+        raise PlacementError("vLLM placement lacks its installable runtime recipe")
+    return build
+
+
+def _speech_placement_build(backend: str, resources: NodeResources) -> str | None:
+    """Return the audio.cpp speech build a lane runs, or would install."""
+    return resources.engine_builds.get(backend) or (
+        resources.installable_engine_builds.get(backend)
+        if backend in resources.on_demand_backends
+        else None
+    )
+
+
+def _resolve_bare_speech_shard(
+    shard: ShardMetadata,
+    resources: NodeResources | None,
+    engine_order: tuple[str, ...],
+) -> ShardMetadata:
+    """Give an exact speech shard that names only the engine a lane and build.
+
+    The bare engine names no compute lane, so nothing could bind a build to
+    it or admit its memory, while the runner would start the best lane the
+    node has. It is resolved here the way an unstamped shard is, among the
+    speech lanes only, so the later footprint check sees the lane that runs.
+
+    Raises:
+        PlacementError: The node has no speech lane for the card, or the
+            shard names a build other than that lane's.
+    """
+    lane = (
+        None
+        if resources is None
+        else resolve_node_backend(
+            frozenset(
+                tag
+                for tag in _card_platform_backends(shard.model_card, resources)
+                if engine_of(tag) == "audio_cpp_speech"
+            ),
+            engine_order,
+            resources.backends,
+        )
+    )
+    if resources is None or lane is None or lane == "audio_cpp_speech":
+        raise PlacementError(
+            "Exact speech placement names no compute lane this node has"
+        )
+    build = _speech_placement_build(lane, resources)
+    if build is None or shard.resolved_engine_build not in (None, build):
+        raise PlacementError(
+            "Exact speech placement lacks a verified engine build for its lane"
+        )
+    return shard.model_copy(
+        update={"resolved_backend": lane, "resolved_engine_build": build}
+    )
+
+
+def _comfy_placement_build(
+    card: ModelCard, backend: str, resources: NodeResources
+) -> str | None:
+    """Bind new LTX instances to an issued overlay while retaining ordinary base use."""
+    from skulk.provisioning.comfy_extension import extension_for_build
+
+    installed = resources.engine_builds.get(backend) or resources.engine_builds.get(
+        "comfy"
+    )
+    offered = resources.installable_engine_builds.get(backend)
+    if card.family == "ltx-2.5":
+        if extension_for_build(offered) is not None:
+            return offered
+        return installed or offered
+    # A base-only family has no reason to acquire the LTX node wheel merely
+    # because another instance installed it on the same physical node.
+    return (
+        installed.partition("/extension@sha256:")[0] if installed is not None else None
+    )
+
+
+def _effective_vram_for_resolved_backends(
+    node_vram: Mapping[NodeId, Memory] | None,
+    shared_gpu_memory: Mapping[NodeId, Memory] | None,
+    resolved_backends: Mapping[NodeId, str | None],
+) -> Mapping[NodeId, Memory] | None:
+    # A node placed on the speech engine's CPU lane loads into system RAM,
+    # whatever GPU its other engines use, so it leaves the VRAM map here as
+    # it does in the cycle filter.
+    host_lanes = {
+        node_id
+        for node_id, backend in resolved_backends.items()
+        if backend == SPEECH_CPU_LANE
+    }
+    if host_lanes and node_vram:
+        node_vram = {
+            node_id: memory
+            for node_id, memory in node_vram.items()
+            if node_id not in host_lanes
+        }
+    if not shared_gpu_memory:
+        return node_vram
+    merged: dict[NodeId, Memory] = dict(node_vram or {})
+    added = False
+    for node_id, backend in resolved_backends.items():
+        if (
+            node_id not in merged
+            and node_id in shared_gpu_memory
+            and backend_offloads_to_vram(backend)
+        ):
+            merged[node_id] = shared_gpu_memory[node_id]
+            added = True
+    return merged if added else node_vram
+
+
 def add_instance_to_placements(
     command: CreateInstance,
     topology: Topology,
@@ -210,6 +376,15 @@ def add_instance_to_placements(
     unified_memory_gpu_nodes: AbstractSet[NodeId] | None = None,
     approved_remote_code_identities: AbstractSet[str] | None = None,
     node_resources: Mapping[NodeId, NodeResources] | None = None,
+    native_music_commitments: Mapping[InstanceId, Instance] | None = None,
+    model_engine_orders: Mapping[ModelId, Sequence[str]] | None = None,
+    package_needs: Mapping[RunnerId, int] | None = None,
+    shared_gpu_memory: Mapping[NodeId, Memory] | None = None,
+    engine_package_pins: EnginePackagePinMap | None = None,
+    *,
+    model_engine_options: ModelEngineOptionsMap | None = None,
+    engine_options: Mapping[str, JsonValue] | None = None,
+    engine_descriptors: Mapping[str, EnginePackageDescriptor] | None = None,
 ) -> Mapping[InstanceId, Instance]:
     """Validate and add one caller-specified exact instance placement.
 
@@ -223,6 +398,14 @@ def add_instance_to_placements(
         approved_remote_code_identities: Deprecated legacy approval set retained
             for compatibility with older call sites.
         node_resources: Advertised engines used to resolve unstamped exact shards.
+        native_music_commitments: Complete deduplicated pending and committed
+            native-admission owners; generic node_memory is already reserved.
+        package_needs: What an engine package said a placed load takes, by
+            runner (``State.engine_package_needs``). Native music admission
+            reads raw observations, so it charges these itself.
+        model_engine_orders: Each person-set engine order by model name. It
+            ranks the engine for a shard that names none; a stamped shard
+            keeps the engine it names.
 
     Returns:
         Existing placements plus the validated, memory-stamped instance.
@@ -244,49 +427,250 @@ def add_instance_to_placements(
     # still unknown, so a transient missing reading yields the card guard rather
     # than None (review catch on #292).
     assignments = command.instance.shard_assignments
+    launch_order = command.instance.engine_order or None
     require_instance_model_card_identity(command.instance)
     music_instance = any(
         shard.model_card.music is not None
         for shard in assignments.runner_to_shard.values()
     )
-    if (
+    native_music_instance = any(
+        shard.model_card.music is not None and shard.model_card.music.native is not None
+        for shard in assignments.runner_to_shard.values()
+    )
+    separation_instance = any(
+        shard.model_card.separation is not None
+        for shard in assignments.runner_to_shard.values()
+    )
+    if separation_instance and (
         len(assignments.node_to_runner) != 1
-        and music_instance
+        or len(assignments.runner_to_shard) != 1
+        or isinstance(command.instance, LlamaRpcInstance)
     ):
+        raise PlacementError(
+            "Source separation requires one complete single-host model runner"
+        )
+    if separation_instance and any(
+        shard.world_size != 1
+        or shard.device_rank != 0
+        or shard.start_layer != 0
+        or shard.end_layer != shard.model_card.n_layers
+        or shard.n_layers != shard.model_card.n_layers
+        for shard in assignments.runner_to_shard.values()
+    ):
+        raise PlacementError("Source separation cannot load a partial model shard")
+    if len(assignments.node_to_runner) != 1 and music_instance:
         raise PlacementError("Music instances require exactly one node")
     if music_instance and isinstance(command.instance, LlamaRpcInstance):
         raise PlacementError("Music instances cannot use llama.cpp RPC placement")
     if music_instance and len(assignments.runner_to_shard) != 1:
         raise PlacementError("Music instances require exactly one runner shard")
+    if native_music_instance and any(
+        shard.world_size != 1
+        or shard.device_rank != 0
+        or shard.start_layer != 0
+        or shard.end_layer != shard.model_card.n_layers
+        or shard.n_layers != shard.model_card.n_layers
+        for shard in assignments.runner_to_shard.values()
+    ):
+        raise PlacementError("Native music requires one complete model shard")
     require_instance_model_code_approval(
         command.instance,
         approved_remote_code_identities,
     )
+    if node_resources is not None and engine_package_pins:
+        node_resources = with_engine_package_pins(
+            node_resources, engine_package_pins
+        )
     if not isinstance(command.instance, LlamaRpcInstance):
         resolved_shards = dict(assignments.runner_to_shard)
         for node_id, runner_id in assignments.node_to_runner.items():
             shard = resolved_shards[runner_id]
             resources = (node_resources or {}).get(node_id)
+            if (
+                shard.model_card.music is not None
+                and shard.model_card.music.native is not None
+            ):
+                assessment = _assess_native_music_node(
+                    shard.model_card,
+                    node_id,
+                    resources,
+                    current_instances
+                    if native_music_commitments is None
+                    else native_music_commitments,
+                    explicit_backend=shard.resolved_backend,
+                    node_is_unified=node_id in (unified_memory_gpu_nodes or ()) or None,
+                    engine_order=_engine_order(
+                        shard.model_card, model_engine_orders, launch_order
+                    ),
+                    package_needs=package_needs,
+                )
+                build = "ace_step@sha256:" + assessment.policy.payload_sha256
+                if (
+                    shard.resolved_engine_build is not None
+                    and shard.resolved_engine_build != build
+                ):
+                    raise PlacementError(
+                        "Explicit native music build differs from live verified resources"
+                    )
+                if (
+                    shard.native_music_policy is not None
+                    and shard.native_music_policy != assessment.policy
+                ):
+                    raise PlacementError(
+                        "Explicit native music policy differs from the current card/library"
+                    )
+                resolved_shards[runner_id] = shard.model_copy(
+                    update={
+                        "resolved_backend": assessment.policy.backend,
+                        "resolved_engine_build": build,
+                        "native_music_policy": assessment.policy,
+                    }
+                )
+                continue
+            if shard.model_card.separation is not None:
+                if resources is None:
+                    raise PlacementInfoPendingError(
+                        "Verified native separation backend telemetry is required before placement"
+                    )
+                ready = _card_platform_backends(shard.model_card, resources)
+                backend = shard.resolved_backend or resolve_node_backend(
+                    ready,
+                    _engine_order(shard.model_card, model_engine_orders, launch_order),
+                    resources.backends,
+                )
+                if backend is None or backend not in ready:
+                    raise PlacementInfoPendingError(
+                        "Prepare a compatible native separation package before placement"
+                    )
+                build = resources.engine_builds.get(backend)
+                assert build is not None
+                if (
+                    shard.resolved_engine_build is not None
+                    and shard.resolved_engine_build != build
+                ):
+                    raise PlacementError(
+                        "Explicit native separation build differs from live verified resources"
+                    )
+                resolved_shards[runner_id] = shard.model_copy(
+                    update={
+                        "resolved_backend": backend,
+                        "resolved_engine_build": build,
+                    }
+                )
+                continue
             if shard.model_card.music is not None:
                 if resources is None:
-                    raise PlacementError("Ready audio.cpp backend telemetry is required for exact music placement")
+                    raise PlacementError(
+                        "Ready audio.cpp backend telemetry is required for exact music placement"
+                    )
                 supported = _card_platform_backends(shard.model_card, resources)
                 if not supported or (
                     shard.resolved_backend is not None
                     and shard.resolved_backend not in supported
                 ):
                     raise PlacementError(
-                        "Exact music placement requires a ready audio.cpp build and matching signed support claim"
+                        "Exact music placement requires a ready audio.cpp build for the requested lane"
                     )
+            if shard.resolved_backend == "audio_cpp_speech":
+                resolved_shards[runner_id] = _resolve_bare_speech_shard(
+                    shard,
+                    resources,
+                    _engine_order(shard.model_card, model_engine_orders, launch_order),
+                )
+                continue
             if shard.resolved_backend is not None:
                 if shard.model_card.music is not None:
                     assert resources is not None
                     build = resources.engine_builds.get(shard.resolved_backend)
                     if build is None:
-                        raise PlacementError("Exact music placement lacks a verified engine build")
+                        raise PlacementError(
+                            "Exact music placement lacks a verified engine build"
+                        )
                     resolved_shards[runner_id] = shard.model_copy(
                         update={"resolved_engine_build": build}
                     )
+                elif (
+                    engine_of(shard.resolved_backend) == "vllm"
+                    and shard.resolved_engine_build is None
+                ):
+                    # An exact backend chosen by the client still needs the
+                    # same immutable first-use binding as automatic placement.
+                    if resources is None:
+                        raise PlacementError(
+                            "Backend telemetry is required for exact vLLM placement"
+                        )
+                    build = _vllm_placement_build(shard.resolved_backend, resources)
+                    if build is not None:
+                        resolved_shards[runner_id] = shard.model_copy(
+                            update={"resolved_engine_build": build}
+                        )
+                elif (
+                    engine_of(shard.resolved_backend) == "audio_cpp_speech"
+                    and shard.resolved_engine_build is None
+                ):
+                    # The runner starts only the build its shard names, and an
+                    # on-demand install needs it to pick the wheel.
+                    build = (
+                        _speech_placement_build(shard.resolved_backend, resources)
+                        if resources is not None
+                        else None
+                    )
+                    if build is None:
+                        raise PlacementError(
+                            "Exact speech placement lacks a verified engine build "
+                            "for the requested lane"
+                        )
+                    resolved_shards[runner_id] = shard.model_copy(
+                        update={"resolved_engine_build": build}
+                    )
+                elif (
+                    engine_of(shard.resolved_backend) == "comfy"
+                    and shard.resolved_engine_build is None
+                ):
+                    if resources is None:
+                        raise PlacementError(
+                            "Backend telemetry is required for exact Comfy placement"
+                        )
+                    build = _comfy_placement_build(
+                        shard.model_card, shard.resolved_backend, resources
+                    )
+                    if build is not None:
+                        resolved_shards[runner_id] = shard.model_copy(
+                            update={"resolved_engine_build": build}
+                        )
+                elif package_engine_of(shard.resolved_backend) is not None:
+                    if resources is None:
+                        raise PlacementError(
+                            "Backend telemetry is required for exact engine package placement"
+                        )
+                    build = resources.engine_builds.get(shard.resolved_backend) or (
+                        resources.installable_engine_builds.get(shard.resolved_backend)
+                        if shard.resolved_backend in resources.on_demand_backends
+                        else None
+                    )
+                    if build is None:
+                        raise PlacementError(
+                            "Exact engine package placement lacks a usable or pinned build on the target node"
+                        )
+                    if (
+                        shard.resolved_engine_build is not None
+                        and shard.resolved_engine_build != build
+                        and any(
+                            pin.backend_tag == shard.resolved_backend
+                            and pin.pinned_build == build
+                            for pin in (engine_package_pins or {})
+                            .get(node_id, {})
+                            .values()
+                        )
+                    ):
+                        raise PlacementError(
+                            f"Engine package {shard.resolved_backend} on {node_id} "
+                            f"is pinned to build {build[:12]}"
+                        )
+                    if shard.resolved_engine_build is None:
+                        resolved_shards[runner_id] = shard.model_copy(
+                            update={"resolved_engine_build": build}
+                        )
                 continue
             if resources is None:
                 # Production callers always supply resources. Retain the legacy
@@ -297,9 +681,27 @@ def add_instance_to_placements(
                         "Backend telemetry is required for unresolved exact placement"
                     )
                 continue
+            # A shard that names no engine is not given a build that refused
+            # its model/artifact/operation/options/conditions scope as
+            # unsupported. One that names its engine keeps it.
+            filtered_for_node, _ = without_scoped_unsupporting_builds(
+                {node_id: resources},
+                shard.model_card,
+                all_node_resources=node_resources or {},
+                model_engine_options=model_engine_options,
+                launch_overrides=engine_options,
+                engine_descriptors=engine_descriptors,
+            )
+            resources = filtered_for_node[node_id]
             backend = resolve_node_backend(
-                _card_platform_backends(shard.model_card, resources),
-                shard.model_card.placement.backend_preference,
+                _card_platform_backends(shard.model_card, resources)
+                if engine_descriptors is None
+                else _card_platform_backends(
+                    shard.model_card,
+                    resources,
+                    engine_descriptors=engine_descriptors,
+                ),
+                _engine_order(shard.model_card, model_engine_orders, launch_order),
                 resources.backends,
             )
             if backend is None:
@@ -310,20 +712,61 @@ def add_instance_to_placements(
             if shard.model_card.music is not None:
                 build = resources.engine_builds.get(backend)
                 if build is None:
-                    raise PlacementError("Exact music placement lacks a verified engine build")
+                    raise PlacementError(
+                        "Exact music placement lacks a verified engine build"
+                    )
+                updates["resolved_engine_build"] = build
+            if engine_of(backend) == "vllm" and shard.resolved_engine_build is None:
+                build = _vllm_placement_build(backend, resources)
+                if build is not None:
+                    updates["resolved_engine_build"] = build
+            if (
+                engine_of(backend) == "audio_cpp_speech"
+                and shard.resolved_engine_build is None
+            ):
+                build = _speech_placement_build(backend, resources)
+                if build is None:
+                    raise PlacementError(
+                        "Exact speech placement lacks a verified engine build"
+                    )
+                updates["resolved_engine_build"] = build
+            if engine_of(backend) == "comfy" and shard.resolved_engine_build is None:
+                build = _comfy_placement_build(shard.model_card, backend, resources)
+                if build is not None:
+                    updates["resolved_engine_build"] = build
+            if (
+                package_engine_of(backend) is not None
+                and shard.resolved_engine_build is None
+            ):
+                build = resources.engine_builds.get(backend) or (
+                    resources.installable_engine_builds.get(backend)
+                    if backend in resources.on_demand_backends
+                    else None
+                )
+                if build is None:
+                    raise PlacementError(
+                        "Engine package placement lacks its exact package build"
+                    )
                 updates["resolved_engine_build"] = build
             resolved_shards[runner_id] = shard.model_copy(update=updates)
         assignments = assignments.model_copy(
             update={"runner_to_shard": resolved_shards}
         )
     assignments = _stamp_llama_server_settings(assignments, node_resources or {})
+    assignments = _stamp_separation_policy(assignments)
+    assignments = _stamp_engine_package_options(
+        assignments,
+        model_engine_options=model_engine_options,
+        launch_overrides=engine_options,
+        descriptors_by_build=_collect_cluster_descriptors(
+            node_resources, engine_descriptors
+        ),
+    )
     fixed_memory_by_node: dict[NodeId, Memory] = {}
     first_shard = next(iter(assignments.runner_to_shard.values()), None)
     if first_shard is not None:
         card = first_shard.model_card
-        projector_size = (
-            card.vision.projector_size if card.vision is not None else None
-        )
+        projector_size = card.vision.projector_size if card.vision is not None else None
         if projector_size is not None:
             projector_memory = Memory.from_bytes(projector_size)
             if isinstance(command.instance, LlamaRpcInstance):
@@ -339,7 +782,14 @@ def add_instance_to_placements(
             for node_id in assignments.node_to_runner
             if node_id in node_memory
         },
-        node_vram=node_vram,
+        node_vram=_effective_vram_for_resolved_backends(
+            node_vram,
+            shared_gpu_memory,
+            {
+                node_id: assignments.runner_to_shard[runner_id].resolved_backend
+                for node_id, runner_id in assignments.node_to_runner.items()
+            },
+        ),
         unified_memory_gpu_nodes=unified_memory_gpu_nodes,
         fixed_memory_by_node=fixed_memory_by_node,
         node_ram_available={
@@ -378,15 +828,44 @@ def add_instance_to_placements(
     if not isinstance(instance, LlamaRpcInstance):
         for node_id, runner_id in assignments.node_to_runner.items():
             shard = assignments.runner_to_shard[runner_id]
+            if (
+                shard.model_card.music is not None
+                and shard.model_card.music.native is not None
+            ):
+                # The raw actual three-pool assessment above already admitted
+                # the full model and future workspace. Generic RAM/VRAM inputs
+                # are reserved and must not charge that same footprint again.
+                continue
             fraction = shard_fraction_of_model(shard)
             uses_vram = backend_offloads_to_vram(shard.resolved_backend)
-            if not uses_vram and not music_instance:
+            # A served speech model on its CPU lane carries a working reserve
+            # beyond its weights, like a music model, so it is checked against
+            # system memory here too.
+            speech_host_lane = shard.resolved_backend == SPEECH_CPU_LANE
+            if (
+                not uses_vram
+                and not music_instance
+                and not separation_instance
+                and not speech_host_lane
+            ):
                 continue
             available = (
-                (node_vram or {}).get(node_id)
+                (
+                    vram
+                    if (vram := (node_vram or {}).get(node_id)) is not None
+                    else (shared_gpu_memory or {}).get(node_id)
+                )
                 if uses_vram
                 else (
-                    min(memory.ram_available, gpu_working_set_ceiling(memory.ram_total))
+                    (
+                        memory.ram_available
+                        if separation_instance
+                        and shard.resolved_backend == "demucs-cpu"
+                        else min(
+                            memory.ram_available,
+                            gpu_working_set_ceiling(memory.ram_total),
+                        )
+                    )
                     if (memory := node_memory.get(node_id)) is not None
                     else None
                 )
@@ -407,11 +886,112 @@ def add_instance_to_placements(
                 else KV_CONTEXT_BUDGET_TOKENS,
                 resolved_backend=shard.resolved_backend,
                 llama_server_settings=shard.llama_server_settings,
+                memory_settings=shard.memory_settings,
+                cache_layer_count=shard.end_layer - shard.start_layer,
             )
             if ceiling == 0 or footprint > available:
                 pool = "GPU memory" if uses_vram else "system memory"
                 raise PlacementError(f"Insufficient {pool} for the exact placement")
     return {**current_instances, instance.instance_id: instance}
+
+
+def _assess_native_music_node(
+    card: ModelCard,
+    node: NodeId,
+    resources: NodeResources | None,
+    commitments: Mapping[InstanceId, Instance],
+    *,
+    explicit_backend: str | None = None,
+    node_is_unified: bool | None = None,
+    engine_order: tuple[str, ...] | None = None,
+    package_needs: Mapping[RunnerId, int] | None = None,
+) -> NativeMusicPlacementAssessment:
+    """Choose a genuinely ready native lane with complete shared fit policy.
+
+    Installed package and actual memory are technical requirements; empirical
+    qualification is never a hardware permission list. All candidates use the
+    raw native observation rather than generic already-reserved pool inputs.
+    ``engine_order`` ranks the ready lanes; without one the card's order does.
+    """
+    preference = _engine_order(card) if engine_order is None else engine_order
+    if resources is None or resources.participation != "full":
+        raise PlacementInfoPendingError(
+            "Prepare and publish native music resources before placement"
+        )
+    ready = (
+        _card_platform_backends(card, resources)
+        & resources.backends - resources.on_demand_backends
+    )
+    if explicit_backend is not None:
+        if explicit_backend not in ready:
+            raise PlacementError(
+                "Explicit native music backend is not ready or compatible"
+            )
+        ready = frozenset({explicit_backend})
+    reasons: list[str] = []
+    refresh_needed = False
+    while ready:
+        backend = resolve_node_backend(ready, preference, ready)
+        assert backend is not None
+        try:
+            assessed = assess_native_music_placement(
+                card,
+                backend,
+                node,
+                resources,
+                commitments,
+                now_unix_ms=int(time.time() * 1000),
+                node_is_unified=node_is_unified,
+                package_needs=package_needs,
+            )
+        except ValueError as error:
+            reasons.append(str(error))
+        else:
+            if assessed.refusal is None:
+                return assessed
+            reasons.append(assessed.refusal)
+            sampled_age = int(time.time() * 1000) - assessed.capacity.sampled_at_unix_ms
+            refresh_needed |= (
+                assessed.capacity.sampled_at_unix_ms <= 0
+                or sampled_age > 120_000
+                or sampled_age < -30_000
+            )
+        ready = ready - {backend}
+    if reasons:
+        if refresh_needed:
+            raise PlacementInfoPendingError(
+                "Native music resources need refresh through mount preparation before placement/repair: "
+                + "; ".join(dict.fromkeys(reasons))
+            )
+        raise PlacementError(
+            "Native music cannot fit this configuration: "
+            + "; ".join(dict.fromkeys(reasons))
+        )
+    raise PlacementInfoPendingError(
+        "Prepare a compatible native music package before placement"
+    )
+
+
+def _stamp_separation_policy(assignments: ShardAssignments) -> ShardAssignments:
+    """Bind actual native execution policy; explicit stale policy needs replanning."""
+    from skulk.shared.models.separation_runtime import resolve_demucs_policy
+
+    shards = dict(assignments.runner_to_shard)
+    for runner_id, shard in shards.items():
+        if shard.model_card.separation is None:
+            continue
+        if shard.resolved_backend is None:
+            raise PlacementError("Native separation needs an explicit prepared backend")
+        try:
+            policy = resolve_demucs_policy(shard.model_card, shard.resolved_backend)
+        except ValueError as error:
+            raise PlacementError(str(error)) from error
+        if shard.separation_policy is not None and shard.separation_policy != policy:
+            raise PlacementError(
+                "Native separation policy changed; replan before loading"
+            )
+        shards[runner_id] = shard.model_copy(update={"separation_policy": policy})
+    return assignments.model_copy(update={"runner_to_shard": shards})
 
 
 def _stamp_llama_server_settings(
@@ -423,6 +1003,26 @@ def _stamp_llama_server_settings(
     )
     for node_id, runner_id in assignments.node_to_runner.items():
         shard = shards[runner_id]
+        resources = resources_by_node.get(node_id)
+        backend = shard.resolved_backend or ""
+        # A package shard is stamped too, so reservations and the worker's
+        # load guard count the memory its build declares.
+        if engine_of(backend) is not None or package_engine_of(backend) is not None:
+            settings = (
+                resources.engine_memory_settings.get(
+                    memory_settings_key(backend), EngineMemorySettings()
+                )
+                if resources is not None
+                else EngineMemorySettings()
+            )
+            if "TextGeneration" not in shard.model_card.tasks:
+                settings = EngineMemorySettings()
+            if shard.memory_settings is not None and shard.memory_settings != settings:
+                raise PlacementError(
+                    "Engine/cache settings changed since this exact placement; refresh resources and retry"
+                )
+            shard = shard.model_copy(update={"memory_settings": settings})
+            shards[runner_id] = shard
         if isinstance(shard, RpcDonorShardMetadata):
             # Donors provide memory to the driver's one context; they do not
             # launch a served instance with their own parallel-slot controls.
@@ -452,6 +1052,155 @@ def _stamp_llama_server_settings(
         # Exact requests cannot substitute client-supplied slot settings for the
         # node's observation. The worker verifies this stamp before spawning.
         shards[runner_id] = shard.model_copy(update={"llama_server_settings": settings})
+    return assignments.model_copy(update={"runner_to_shard": shards})
+
+
+def stamp_shard_engine_options(
+    shard: ShardMetadata,
+    *,
+    descriptor: EnginePackageDescriptor | None = None,
+    model_options: Mapping[str, JsonValue] | None = None,
+    launch_overrides: Mapping[str, JsonValue] | None = None,
+) -> ShardMetadata:
+    """Resolve, validate, and stamp engine package options + digest onto ``shard``."""
+    try:
+        existing_digest = verify_stamped_engine_options(
+            shard.engine_options, shard.engine_options_digest
+        )
+    except EngineOptionsError as error:
+        raise PlacementSettingsInvalidError(
+            f"Invalid stamped engine options ({error.code}): {error.message}"
+        ) from None
+
+    if descriptor is not None:
+        base_model_options = (
+            model_options
+            if model_options is not None
+            else (shard.engine_options if shard.engine_options else None)
+        )
+        try:
+            resolved = resolve_engine_options(
+                descriptor,
+                model_options=base_model_options,
+                launch_overrides=launch_overrides,
+            )
+        except EngineOptionsError as error:
+            raise PlacementSettingsInvalidError(
+                f"Invalid engine package options ({error.code}): {error.message}"
+            ) from None
+        if (
+            shard.engine_options_digest is not None
+            and model_options is None
+            and launch_overrides is None
+            and shard.engine_options_digest != resolved.options_digest
+        ):
+            raise PlacementError(
+                "Explicit engine_options_digest differs from resolved descriptor options"
+            )
+        return shard.model_copy(
+            update={
+                "engine_options": resolved.options,
+                "engine_options_digest": resolved.options_digest,
+            }
+        )
+
+    if model_options is not None or launch_overrides is not None:
+        merged: dict[str, JsonValue] = deepcopy(dict(shard.engine_options))
+        if model_options is not None:
+            merged.update(deepcopy(dict(model_options)))
+        if launch_overrides is not None:
+            merged.update(deepcopy(dict(launch_overrides)))
+        try:
+            digest = canonical_options_digest(merged)
+        except EngineOptionsError as error:
+            raise PlacementSettingsInvalidError(
+                f"Invalid engine package options ({error.code}): {error.message}"
+            ) from None
+        return shard.model_copy(
+            update={
+                "engine_options": merged,
+                "engine_options_digest": digest,
+            }
+        )
+
+    if existing_digest is not None and shard.engine_options_digest != existing_digest:
+        return shard.model_copy(update={"engine_options_digest": existing_digest})
+    return shard
+
+
+def _collect_cluster_descriptors(
+    node_resources: Mapping[NodeId, NodeResources] | None,
+    explicit: Mapping[str, EnginePackageDescriptor] | None = None,
+) -> dict[str, EnginePackageDescriptor]:
+    """Merge verified per-build descriptors from cluster telemetry and explicit args."""
+    descriptors: dict[str, EnginePackageDescriptor] = {}
+    if node_resources:
+        for resources in node_resources.values():
+            descriptors.update(node_descriptors_by_build(resources))
+    if explicit:
+        descriptors.update(explicit)
+    return descriptors
+
+
+def _stamp_engine_package_options(
+    assignments: ShardAssignments,
+    *,
+    model_engine_options: ModelEngineOptionsMap | None = None,
+    model_options: Mapping[str, JsonValue] | None = None,
+    launch_overrides: Mapping[str, JsonValue] | None = None,
+    descriptors_by_build: Mapping[str, EnginePackageDescriptor] | None = None,
+) -> ShardAssignments:
+    shards = dict(assignments.runner_to_shard)
+    changed = False
+    for runner_id, shard in list(shards.items()):
+        backend = shard.resolved_backend or ""
+        is_package = package_engine_of(backend) is not None
+        if not is_package:
+            if shard.engine_options or shard.engine_options_digest is not None:
+                try:
+                    _ = verify_stamped_engine_options(
+                        shard.engine_options, shard.engine_options_digest
+                    )
+                except EngineOptionsError as error:
+                    raise PlacementSettingsInvalidError(
+                        f"Invalid stamped engine options ({error.code}): {error.message}"
+                    ) from None
+            continue
+        descriptor = (
+            descriptors_by_build.get(shard.resolved_engine_build)
+            if descriptors_by_build is not None
+            and shard.resolved_engine_build is not None
+            else None
+        )
+        explicit_shard_options = bool(
+            shard.engine_options or shard.engine_options_digest is not None
+        )
+        resolved_model_options = (
+            model_options
+            if model_options is not None
+            else None
+            if explicit_shard_options and launch_overrides is None
+            else model_engine_options_for_backend(
+                model_engine_options, shard.model_card.model_id, backend
+            )
+        )
+        stamped = stamp_shard_engine_options(
+            shard,
+            descriptor=descriptor,
+            model_options=resolved_model_options,
+            launch_overrides=launch_overrides,
+        )
+        if descriptor is not None:
+            chat_features = tuple(sorted(negotiated_chat_features(descriptor)))
+            if stamped.engine_chat_features != chat_features:
+                stamped = stamped.model_copy(
+                    update={"engine_chat_features": chat_features}
+                )
+        if stamped != shard:
+            shards[runner_id] = stamped
+            changed = True
+    if not changed:
+        return assignments
     return assignments.model_copy(update={"runner_to_shard": shards})
 
 
@@ -506,9 +1255,18 @@ def _cycle_engine_ready_score(
     engine ready wins when nothing more important separates them. Nodes
     without a resources entry are not counted against the cycle.
     """
+
+    def ready(resources: NodeResources) -> bool:
+        installed = resources.backends - resources.on_demand_backends
+        # A card may name an engine package by its bare name, which a node
+        # advertises only as a lane tag.
+        return bool(installed & compatible_backends) or any(
+            package_engine_of(tag) in compatible_backends for tag in installed
+        )
+
     return int(
         all(
-            bool((resources.backends - resources.on_demand_backends) & compatible_backends)
+            ready(resources)
             for node_id in cycle
             if (resources := node_resources.get(node_id)) is not None
         )
@@ -534,10 +1292,20 @@ def _cycle_backend_preference_score(
     candidates, so every cycle here is runnable; this only orders them. Nodes
     without a resources entry yet (gossip warming up) are not counted against a
     preference, matching the optimistic eligibility default elsewhere.
+
+    A built-in engine is advertised under its bare name as well as its
+    compute tags, so a preference for the bare name matches by membership. An
+    engine package is advertised only under its compute tags, so a preference
+    for a package's bare name matches a node that holds any lane of it.
     """
     for index, tag in enumerate(backend_preference):
+        names_package = package_engine_of(tag) == tag
         if all(
-            tag in node_resources[node_id].backends
+            tag in (backends := node_resources[node_id].backends)
+            or (
+                names_package
+                and any(package_engine_of(held) == tag for held in backends)
+            )
             for node_id in cycle
             if node_id in node_resources
         ):
@@ -545,39 +1313,393 @@ def _cycle_backend_preference_score(
     return 0
 
 
+def _engine_order(
+    card: ModelCard,
+    model_engine_orders: Mapping[ModelId, Sequence[str]] | None = None,
+    launch_order: Sequence[str] | None = None,
+) -> tuple[str, ...]:
+    """The order that ranks a card's engines for one placement.
+
+    An order given for this launch comes first, then the person's order for
+    the model, then the card's own default. Every placement read of the
+    card's preference goes through here, so eligibility scoring, memory
+    admission and the backend stamped on each shard rank engines the same
+    way. With no order given this is exactly the card's preference.
+    """
+    return layered_engine_order(
+        card.placement.backend_preference,
+        model_engine_order(model_engine_orders, card.model_id),
+        launch_order,
+    )
+
+
+UNSUPPORTED_BY_ENGINE_BUILD_REFUSAL: Final = (
+    "An add-on engine refused to load this model as unsupported, and no "
+    "other engine on a machine that could take it can run it. The engine is "
+    "asked again after that machine restarts or the engine is updated."
+)
+"""Start of the refusal for a model whose remaining engines all said no."""
+
+
+def engine_builds_unsupporting(
+    node_resources: Mapping[NodeId, NodeResources],
+    model_id: ModelId,
+    *,
+    artifact_identity: str | None = None,
+    operation: str | None = None,
+    options_digest: str | None = None,
+    node_conditions: str | None = None,
+) -> frozenset[str]:
+    """The engine package builds that refused ``model_id`` as unsupported.
+
+    When scoped fields are present on the refusal and supplied by the caller,
+    only refusals matching the exact ``(build, artifact_identity, operation,
+    options_digest, node_conditions)`` scope are returned (``CM4``).
+    """
+    named = str(model_id)[:256]
+    return frozenset(
+        refusal.build
+        for resources in node_resources.values()
+        for package in resources.engine_packages
+        for refusal in package.unsupported_models
+        if scoped_refusal_matches(
+            refusal,
+            model_id=named,
+            artifact_identity=artifact_identity,
+            operation=operation,
+            options_digest=options_digest,
+            node_conditions=node_conditions,
+        )
+    )
+
+
+def _effective_options_digest_for_scope(
+    card: ModelCard,
+    backend_tag: str,
+    descriptor: EnginePackageDescriptor | None,
+    *,
+    model_engine_options: ModelEngineOptionsMap | None,
+    launch_overrides: Mapping[str, JsonValue] | None,
+) -> str | None:
+    """Compute canonical resolved options digest for negative-cache lookup.
+
+    Returns ``None`` when options violate schema bounds so placement proceeds
+    to the authoritative ``settings_invalid`` refusal instead of silently
+    treating invalid options as a cached incompatibility.
+    """
+    per_model = model_engine_options_for_backend(
+        model_engine_options, card.model_id, backend_tag
+    )
+    if descriptor is not None:
+        try:
+            return resolve_engine_options(
+                descriptor,
+                model_options=per_model,
+                launch_overrides=launch_overrides,
+            ).options_digest
+        except EngineOptionsError:
+            return None
+    merged: dict[str, JsonValue] = {}
+    if per_model:
+        merged.update(deepcopy(per_model))
+    if launch_overrides:
+        merged.update(deepcopy(dict(launch_overrides)))
+    try:
+        return canonical_options_digest(merged)
+    except EngineOptionsError:
+        return None
+
+
+def without_scoped_unsupporting_builds(
+    target_node_resources: Mapping[NodeId, NodeResources],
+    card: ModelCard,
+    *,
+    all_node_resources: Mapping[NodeId, NodeResources] | None = None,
+    operation: str | None = None,
+    model_engine_options: ModelEngineOptionsMap | None = None,
+    launch_overrides: Mapping[str, JsonValue] | None = None,
+    engine_descriptors: Mapping[str, EnginePackageDescriptor] | None = None,
+) -> tuple[Mapping[NodeId, NodeResources], frozenset[str]]:
+    """Drop only engine package tags whose exact scope was refused as unsupported.
+
+    Evaluates the full ``CM4`` tuple ``(build, artifact_identity, operation,
+    options_digest, node_conditions)`` per node and lane, so a refusal for one
+    artifact revision, quantization, build, operation, option set, or node
+    condition never poisons another.
+    """
+    source_resources = (
+        all_node_resources if all_node_resources is not None else target_node_resources
+    )
+    all_refusals = tuple(
+        refusal
+        for resources in source_resources.values()
+        for package in resources.engine_packages
+        for refusal in package.unsupported_models
+    )
+    if not all_refusals:
+        return target_node_resources, frozenset()
+    artifact_identity = model_artifact_identity(card)
+    resolved_op = (
+        operation if operation is not None else (model_primary_operation(card) or "chat")
+    )
+    cluster_descriptors = _collect_cluster_descriptors(
+        source_resources, engine_descriptors
+    )
+    named = str(card.model_id)[:256]
+    changed: dict[NodeId, NodeResources] = {}
+    dropped_builds: set[str] = set()
+    for node_id, resources in target_node_resources.items():
+        dropped_tags: set[str] = set()
+        for tag in resources.backends | resources.on_demand_backends:
+            if package_engine_of(tag) is None:
+                continue
+            build = selected_package_build_for_tag(resources, tag)
+            if build is None:
+                continue
+            descriptor = cluster_descriptors.get(build)
+            options_digest = _effective_options_digest_for_scope(
+                card,
+                tag,
+                descriptor,
+                model_engine_options=model_engine_options,
+                launch_overrides=launch_overrides,
+            )
+            if options_digest is None:
+                continue
+            conditions = node_conditions_for_backend(resources, tag)
+            if any(
+                scoped_refusal_matches(
+                    refusal,
+                    model_id=named,
+                    build=build,
+                    artifact_identity=artifact_identity,
+                    operation=resolved_op,
+                    options_digest=options_digest,
+                    node_conditions=conditions,
+                )
+                for refusal in all_refusals
+            ):
+                dropped_tags.add(tag)
+                dropped_builds.add(build)
+        if dropped_tags:
+            changed[node_id] = resources.model_copy(
+                update={
+                    "backends": resources.backends - dropped_tags,
+                    "on_demand_backends": resources.on_demand_backends - dropped_tags,
+                }
+            )
+    if not changed:
+        return target_node_resources, frozenset()
+    return {**target_node_resources, **changed}, frozenset(dropped_builds)
+
+
+def without_engine_builds(
+    node_resources: Mapping[NodeId, NodeResources], builds: AbstractSet[str]
+) -> Mapping[NodeId, NodeResources]:
+    """Return ``node_resources`` with the named engine package builds not on offer.
+
+    A node's backend tag for one of ``builds``, held or installable, is taken
+    out of the backends it advertises, so every placement read (eligibility,
+    engine ranking, admission, the backend stamped on a shard) sees the node
+    as it is without that build. Built-in engines are never touched. With no
+    build named, or none of them on any node, the mapping is returned as it
+    came.
+    """
+    if not builds:
+        return node_resources
+    changed: dict[NodeId, NodeResources] = {}
+    for node_id, resources in node_resources.items():
+        dropped = {
+            tag
+            for known in (resources.engine_builds, resources.installable_engine_builds)
+            for tag, build in known.items()
+            if build in builds and package_engine_of(tag) is not None
+        } & (resources.backends | resources.on_demand_backends)
+        if dropped:
+            changed[node_id] = resources.model_copy(
+                update={
+                    "backends": resources.backends - dropped,
+                    "on_demand_backends": resources.on_demand_backends - dropped,
+                }
+            )
+    return {**node_resources, **changed} if changed else node_resources
+
+
+def without_engine_packages(
+    node_resources: Mapping[NodeId, NodeResources],
+) -> Mapping[NodeId, NodeResources]:
+    """Return ``node_resources`` with no engine package on offer.
+
+    Every engine package tag, held or installable, is taken out of the
+    backends each node advertises. Built-in engines are never touched, and a
+    cluster with no package gets back the mapping it passed.
+    """
+    changed: dict[NodeId, NodeResources] = {}
+    for node_id, resources in node_resources.items():
+        dropped = {
+            tag
+            for tag in resources.backends | resources.on_demand_backends
+            if package_engine_of(tag) is not None
+        }
+        if dropped:
+            changed[node_id] = resources.model_copy(
+                update={
+                    "backends": resources.backends - dropped,
+                    "on_demand_backends": resources.on_demand_backends - dropped,
+                }
+            )
+    return {**node_resources, **changed} if changed else node_resources
+
+
+def with_engine_package_pins(
+    node_resources: Mapping[NodeId, NodeResources],
+    engine_package_pins: EnginePackagePinMap | None,
+) -> Mapping[NodeId, NodeResources]:
+    """Constrain advertised engine package builds on each node to active pins."""
+    if not engine_package_pins:
+        return node_resources
+    from skulk.engines.on_demand import constrain_resources_to_pins
+
+    changed: dict[NodeId, NodeResources] = {}
+    for node_id, resources in node_resources.items():
+        pins_for_node = engine_package_pins.get(node_id)
+        if not pins_for_node:
+            continue
+        constrained = constrain_resources_to_pins(resources, pins_for_node)
+        if constrained is not resources:
+            changed[node_id] = constrained
+    return {**node_resources, **changed} if changed else node_resources
+
+
+def _cycle_built_in_engine_score(
+    cycle: Cycle,
+    card: ModelCard,
+    node_resources: Mapping[NodeId, NodeResources],
+    preference: tuple[str, ...],
+    *,
+    engine_descriptors: Mapping[str, EnginePackageDescriptor] | None = None,
+) -> int:
+    """Prefer a cycle that does not fall back to an installed engine package.
+
+    With no preference that applies, a node serves a model on a built-in
+    engine when it has a compatible one. A node whose only compatible engine
+    is an installed package resolves to that package, and nobody chose it.
+    Such a cycle scores ``0`` and every other cycle ``1``, so a model goes to
+    a package-only node when no node with a built-in engine can take it, and
+    installing a package never draws a model away from one that can. A
+    package that ``preference`` names was chosen, by the person or by the
+    card's author, and scores ``1``. A cluster with no package scores every
+    cycle ``1``, which leaves the ranking as it was.
+    """
+    for node_id in cycle:
+        resources = node_resources.get(node_id)
+        if resources is None:
+            continue
+        resolved = resolve_node_backend(
+            _card_platform_backends(card, resources)
+            if engine_descriptors is None
+            else _card_platform_backends(
+                card, resources, engine_descriptors=engine_descriptors
+            ),
+            preference,
+            resources.backends,
+        )
+        if resolved is None or package_engine_of(resolved) is None:
+            continue
+        if resolved in preference or package_engine_of(resolved) in preference:
+            continue
+        return 0
+    return 1
+
+
+def _descriptor_incompatibilities_for_node(
+    card: ModelCard,
+    node_resources: NodeResources,
+    *,
+    engine_descriptors: Mapping[str, EnginePackageDescriptor] | None = None,
+    operation: str | None = None,
+) -> list[str]:
+    """Return human-readable scoped incompatibility explanations for Schema 2 packages."""
+    descriptors = node_descriptors_by_build(node_resources, engine_descriptors)
+    reasons: list[str] = []
+    for tag in sorted(node_resources.backends):
+        if package_engine_of(tag) is None:
+            continue
+        build = selected_package_build_for_tag(node_resources, tag)
+        descriptor = descriptors.get(build) if build is not None else None
+        if descriptor is None:
+            continue
+        verdict = evaluate_card_descriptor_compatibility(
+            card, descriptor, operation=operation
+        )
+        if verdict.result == "incompatible":
+            code = verdict.reason_code or "incompatible"
+            detail = verdict.detail or code
+            reasons.append(f"{tag}: {code} ({detail})")
+    return reasons
+
+
 def _card_platform_backends(
     card: ModelCard,
     node_resources: NodeResources | None = None,
+    *,
+    engine_descriptors: Mapping[str, EnginePackageDescriptor] | None = None,
+    operation: str | None = None,
 ) -> frozenset[str]:
     """The card's compatible backends minus current platform limitations.
 
     Cards declare MODEL truth (what the model and its artifacts can do); which
     of those capabilities our runner implementations can currently exploit is
     PLATFORM truth and lives in code (``platform_compatible_backends``), so a
-    platform gap is never encoded on a card. Every placement-side read of
-    ``compatible_backends`` goes through this helper so eligibility, the
-    common-engine cycle rule, and backend stamping all agree.
+    platform gap is never encoded on a card. For Schema 2 engine packages,
+    broad package-descriptor matching (``BC1``–``BC5``, ``CM1``–``CM3``) admits
+    ``compatible`` and ``unknown`` verdicts directly from verified artifact
+    facts without requiring any curated registry row or qualification record,
+    while rejecting scoped technical ``incompatible`` contradictions.
     """
-    # Music is admitted only by an exact signed build/hardware claim, even if
-    # an old embedded card carries a legacy compatible_backends declaration.
-    compatible: set[str] = (
-        set() if card.music is not None else set(card.placement.compatible_backends)
-    )
+    compatible = set(expand_engine_backends(model_engine_requirements(card)))
+    descriptor_covered_tags: set[str] = set()
+    descriptor_incompatible_tags: set[str] = set()
     if node_resources is not None:
         compatible.update(
-            registry_supported_backends_for_node(
+            registry_compatible_backends_for_node(
                 card,
                 node_backends=node_resources.backends,
-                engine_builds=node_resources.engine_builds,
-                hardware_classes=node_resources.hardware_classes,
             )
         )
+        descriptors = node_descriptors_by_build(node_resources, engine_descriptors)
+        for tag in sorted(node_resources.backends):
+            pkg_engine = package_engine_of(tag)
+            if pkg_engine is None:
+                continue
+            build = selected_package_build_for_tag(node_resources, tag)
+            descriptor = descriptors.get(build) if build is not None else None
+            if descriptor is None:
+                continue
+            descriptor_covered_tags.add(tag)
+            verdict = evaluate_card_descriptor_compatibility(
+                card, descriptor, operation=operation
+            )
+            if verdict.result in ("compatible", "unknown"):
+                compatible.add(tag)
+            else:
+                descriptor_incompatible_tags.add(tag)
+                compatible.discard(tag)
+                # Drop any bare package-engine tag so resolve_node_backend does
+                # not re-expand it back onto this incompatible build lane.
+                compatible.discard(pkg_engine)
     profile = resolve_model_capability_profile(card.model_id, model_card=card)
-    return platform_compatible_backends(
+    filtered = platform_compatible_backends(
         frozenset(compatible),
         card_serves_vision=card.vision is not None,
         card_serves_speech=card_serves_speech(card),
         card_serves_music=card.music is not None,
+        card_has_native_music_profile=(
+            card.music is not None and card.music.native is not None
+        ),
+        card_serves_separation=card.separation is not None,
+        card_serves_embeddings=card_serves_embeddings(card),
+        card_has_native_image_profile=card.image is not None,
         card_has_pinned_projector=(
             card.vision is not None and card.vision.has_pinned_projector
         ),
@@ -589,6 +1711,101 @@ def _card_platform_backends(
             family_predates_in_process_llama_cpp(card)
         ),
     )
+    if descriptor_incompatible_tags:
+        filtered = frozenset(
+            tag for tag in filtered if tag not in descriptor_incompatible_tags
+        )
+    if node_resources is not None:
+        if (
+            card.music is not None
+            or card.separation is not None
+            or card.image is not None
+            or card.video is not None
+            or card_serves_speech(card)
+            or card_serves_embeddings(card)
+        ):
+            # Schema 1 engine packages declare no operation vocabulary and serve
+            # text generation only; Schema 2 packages are governed by their
+            # negotiated descriptor operation above.
+            filtered = frozenset(
+                tag
+                for tag in filtered
+                if package_engine_of(tag) is None
+                or tag not in node_resources.backends
+                or tag in descriptor_covered_tags
+            )
+        filtered = frozenset(
+            tag
+            for tag in filtered
+            if "TextGeneration" not in card.tasks
+            or (
+                policy := node_resources.engine_memory_settings.get(
+                    engine_of(tag) or ""
+                )
+            )
+            is None
+            or policy.configuration_error is None
+        )
+        if card.separation is not None:
+            # Installable package pins are preparation candidates, not ready
+            # engines. Only the node's verified live inventory admits placement.
+            filtered = frozenset(
+                tag
+                for tag in filtered
+                if tag in node_resources.backends
+                and tag not in node_resources.on_demand_backends
+                and re.fullmatch(
+                    r"demucs@sha256:[a-f0-9]{64}",
+                    node_resources.engine_builds.get(tag, ""),
+                )
+                is not None
+            )
+        if card.music is not None and card.music.native is not None:
+            filtered = frozenset(
+                tag
+                for tag in filtered
+                if tag in ACE_STEP_COMPUTE_BACKENDS
+                and tag in node_resources.backends
+                and tag not in node_resources.on_demand_backends
+                and (probe := node_resources.native_music_probes.get(tag)) is not None
+                and node_resources.engine_builds.get(tag)
+                == "ace_step@sha256:" + probe.payload_sha256
+                and any(
+                    package.payload_sha256 == probe.payload_sha256
+                    and (
+                        package.variant == probe.device
+                        or package.variant == "cpu"
+                        and probe.device == "mps"
+                        and package.platform_tag.startswith("macosx_")
+                    )
+                    for package in ACE_STEP_PACKAGES
+                )
+            )
+    return (
+        filtered
+        if node_resources is None
+        else runtime_backends_for_builds(
+            filtered,
+            {
+                **node_resources.installable_engine_builds,
+                **node_resources.engine_builds,
+            },
+            node_resources.hardware_classes,
+            image_family=card.image.family if card.image is not None else None,
+            native_image_families=node_resources.native_image_families,
+        )
+    )
+
+
+def model_platform_backends(
+    card: ModelCard, resources: NodeResources
+) -> frozenset[str]:
+    """Return runtime-compatible backends for this artifact on a node.
+
+    Shares normal placement's engine, package and implemented-runner requirements
+    with read-only workload consumers. This grants no placement authority.
+    """
+    return _card_platform_backends(card, resources) & resources.backends
 
 
 def _cycle_common_multi_node_engines(
@@ -612,12 +1829,14 @@ def _cycle_common_multi_node_engines(
     warmup, while engine-specific multi-node shapes (llama_server RPC) wait
     until the node's real advertisement arrives.
     """
+    # Every embedding runner is single-node: the transformers runner and the
+    # dedicated llama-server --embeddings (which takes no RPC donors).
+    if card_serves_embeddings(card):
+        return set()
     common: set[EngineType] | None = None
     for node_id in cycle.node_ids:
         resources = node_resources.get(node_id)
-        backends = (
-            resources.backends if resources is not None else frozenset({"mlx"})
-        )
+        backends = resources.backends if resources is not None else frozenset({"mlx"})
         card_backends = _card_platform_backends(card, resources)
         node_engines: set[EngineType] = {
             engine
@@ -685,6 +1904,7 @@ PlacementFailureCode: TypeAlias = Literal[
     "placement_info_pending",
     "model_code_approval_required",
     "model_card_identity_mismatch",
+    "settings_invalid",
 ]
 
 
@@ -733,6 +1953,12 @@ class PlacementModelCardIdentityError(PlacementError):
     """A caller-specified shard embeds a card for a different model alias."""
 
     code: ClassVar[PlacementFailureCode] = "model_card_identity_mismatch"
+
+
+class PlacementSettingsInvalidError(PlacementError):
+    """Engine package options violated the build's declarative options schema."""
+
+    code: ClassVar[PlacementFailureCode] = "settings_invalid"
 
 
 def require_instance_model_card_identity(
@@ -838,9 +2064,68 @@ def place_instance(
     stamped_exclusions: set[NodeId] | None = None,
     approved_remote_code_identities: AbstractSet[str] | None = None,
     served_context_default: int | None = None,
+    node_install_ids: Mapping[NodeId, UUID] | None = None,
+    native_music_commitments: Mapping[InstanceId, Instance] | None = None,
+    model_engine_orders: Mapping[ModelId, Sequence[str]] | None = None,
+    package_needs: Mapping[RunnerId, int] | None = None,
+    shared_gpu_memory: Mapping[NodeId, Memory] | None = None,
+    engine_package_pins: EnginePackagePinMap | None = None,
+    *,
+    model_engine_options: ModelEngineOptionsMap | None = None,
+    engine_options: Mapping[str, JsonValue] | None = None,
+    engine_descriptors: Mapping[str, EnginePackageDescriptor] | None = None,
 ) -> dict[InstanceId, Instance]:
+    # One order ranks this placement's engines everywhere below: an order given
+    # for this launch, then the person's order for the model, then the card's
+    # default.
+    backend_preference = _engine_order(
+        command.model_card, model_engine_orders, command.engine_order
+    )
+    effective_launch_options = (
+        engine_options if engine_options is not None else command.engine_options
+    )
+    unsupporting_builds: frozenset[str] = frozenset()
+    if node_resources is not None:
+        if engine_package_pins:
+            node_resources = with_engine_package_pins(
+                node_resources, engine_package_pins
+            )
+        # An engine package build that refused this exact model/artifact/
+        # operation/options/conditions scope as unsupported is not on offer
+        # for it, so the next engine in the order is chosen (CM4).
+        node_resources, unsupporting_builds = without_scoped_unsupporting_builds(
+            node_resources,
+            command.model_card,
+            model_engine_options=model_engine_options,
+            launch_overrides=effective_launch_options,
+            engine_descriptors=engine_descriptors,
+        )
+        if command.system_role is not None:
+            # A system placement runs every turn with tools, and the chat
+            # dialect of an engine package carries none. A card, an order or
+            # a signed registry entry may make a package eligible for the
+            # model; none of them makes it able to serve this role.
+            node_resources = without_engine_packages(node_resources)
+    native_music = (
+        command.model_card.music is not None
+        and command.model_card.music.native is not None
+    )
+    if native_music and command.sharding != Sharding.Pipeline:
+        raise PlacementError("Native music requires single-host pipeline placement")
+    if command.model_card.image is not None and (
+        command.min_nodes != 1 or command.sharding != Sharding.Pipeline
+    ):
+        raise PlacementError(
+            "Native image instances require single-node pipeline sharding"
+        )
     if command.model_card.music is not None and command.min_nodes != 1:
         raise PlacementError("Music instances require exactly one node")
+    if command.model_card.separation is not None and (
+        command.min_nodes != 1 or command.sharding != Sharding.Pipeline
+    ):
+        raise PlacementError(
+            "Source separation requires single-host pipeline placement"
+        )
     if remote_code_approval_required(
         command.model_card, approved_remote_code_identities
     ):
@@ -848,13 +2133,43 @@ def place_instance(
 
     cycles = topology.get_cycles()
     candidate_cycles = list(filter(lambda it: len(it) >= command.min_nodes, cycles))
-    if command.model_card.music is not None:
+    if (
+        command.model_card.music is not None
+        or command.model_card.image is not None
+        or command.model_card.separation is not None
+    ):
         # audio.cpp runs one complete model on one host; a larger cycle could
         # otherwise be selected when no single node passes memory admission.
         candidate_cycles = [cycle for cycle in candidate_cycles if len(cycle) == 1]
+    if command.model_card.separation is not None:
+        observations = node_resources or {}
+        candidate_cycles = [
+            cycle
+            for cycle in candidate_cycles
+            if (resources := observations.get(cycle.node_ids[0])) is not None
+            and _card_platform_backends(command.model_card, resources)
+        ]
+        if not candidate_cycles:
+            raise PlacementInfoPendingError(
+                "Prepare and publish verified native separation resources before placement"
+            )
+    if native_music:
+        observations = node_resources or {}
+        candidate_cycles = [
+            cycle
+            for cycle in candidate_cycles
+            if (resources := observations.get(cycle.node_ids[0])) is not None
+            and _card_platform_backends(command.model_card, resources)
+        ]
+        if not candidate_cycles:
+            raise PlacementInfoPendingError(
+                "Native ACE placement/repair requires mount preparation and published verified library resources; an installable package is not ready"
+            )
     if not candidate_cycles:
         if command.model_card.music is not None:
-            raise PlacementError("No single-node placement is available for this music model")
+            raise PlacementError(
+                "No single-node placement is available for this music model"
+            )
         known_nodes = sum(1 for _ in topology.list_nodes())
         if known_nodes >= command.min_nodes:
             # Enough nodes exist for this placement — they just aren't
@@ -881,16 +2196,28 @@ def place_instance(
     # current_instances, which this function never mutates), but the planner
     # treats the excluded node as if it were absent from the topology when
     # scoring fresh placements.
-    if excluded_nodes:
+    #
+    # Machines excluded by install ID (absent when the exclusion was made) are
+    # excluded under whatever node ID they run as now. They only narrow the
+    # search: the instance records them as install IDs, never as node IDs.
+    search_exclusions = set(excluded_nodes or ())
+    if command.excluded_install_ids and node_install_ids:
+        excluded_machines = set(command.excluded_install_ids)
+        search_exclusions |= {
+            node_id
+            for node_id, install_id in node_install_ids.items()
+            if install_id in excluded_machines
+        }
+    if search_exclusions:
         candidate_cycles = [
             cycle
             for cycle in candidate_cycles
-            if not (set(cycle.node_ids) & excluded_nodes)
+            if not (set(cycle.node_ids) & search_exclusions)
         ]
         if not candidate_cycles:
             raise PlacementError(
                 f"All cycles of at least {command.min_nodes} node(s) touch an "
-                f"excluded node ({len(excluded_nodes)} node(s) excluded). "
+                f"excluded node ({len(search_exclusions)} node(s) excluded). "
                 "Check the excluded_nodes list — node IDs change when a "
                 "cluster session restarts."
             )
@@ -928,8 +2255,8 @@ def place_instance(
     # advertised backends do not intersect the card's compatible_backends.
     # Nodes with no resources entry yet (gossip still warming up) retain the
     # legacy optimistic behavior only when the card has a static projection.
-    # A matrix-only card needs exact build/hardware evidence and therefore waits
-    # rather than falling through to an unproven default engine.
+    # A card without a declared engine needs node resources to resolve its
+    # upstream compatibility mapping instead of guessing a default engine.
     resolved_node_resources = node_resources or {}
     matrix_only = not command.model_card.placement.compatible_backends
     pending_matrix_nodes: set[NodeId] = set()
@@ -942,6 +2269,7 @@ def place_instance(
     # advertise no engines at all), or one whose hardware classes show the
     # machine the model needs. Any of them keeps the detailed message.
     unjudged_nodes: set[NodeId] = set()
+    descriptor_incompatibilities: list[str] = []
     for node_id in topology.list_nodes():
         resources = resolved_node_resources.get(node_id)
         if resources is None:
@@ -949,10 +2277,24 @@ def place_instance(
             if matrix_only:
                 pending_matrix_nodes.add(node_id)
             continue
-        compatible_backends = _card_platform_backends(command.model_card, resources)
+        compatible_backends = (
+            _card_platform_backends(command.model_card, resources)
+            if engine_descriptors is None
+            else _card_platform_backends(
+                command.model_card, resources, engine_descriptors=engine_descriptors
+            )
+        )
         compatible_backend_summary.update(compatible_backends)
         if resources.backends & compatible_backends:
             backend_capable_nodes.add(node_id)
+        else:
+            descriptor_incompatibilities.extend(
+                _descriptor_incompatibilities_for_node(
+                    command.model_card,
+                    resources,
+                    engine_descriptors=engine_descriptors,
+                )
+            )
         if resources.participation != "full" or backend_hardware_present(
             command.model_card.placement.compatible_backends,
             resources.hardware_classes,
@@ -972,8 +2314,20 @@ def place_instance(
         if not candidate_cycles:
             if pending_matrix_nodes:
                 raise PlacementInfoPendingError(
-                    "Exact engine-build and hardware info has not been gossiped "
-                    "for a matrix-only model. Retry shortly."
+                    "Runtime availability has not been gossiped for a model "
+                    "without a declared engine. Retry shortly."
+                )
+            if unsupporting_builds:
+                # Saying the cluster lacks the hardware would be wrong: a node
+                # has an engine for this model, and that engine said no.
+                raise PlacementError(
+                    UNSUPPORTED_BY_ENGINE_BUILD_REFUSAL
+                    + f" Engines this model can use: {sorted(compatible_backend_summary)}."
+                )
+            if descriptor_incompatibilities:
+                reasons = "; ".join(sorted(set(descriptor_incompatibilities)))
+                raise PlacementError(
+                    f"No compatible engine package can serve this model: {reasons}."
                 )
             # Name the hardware only when every node has reported and none
             # could be the machine the model needs.
@@ -1086,9 +2440,7 @@ def place_instance(
         vision_rpc_candidates = [
             cycle
             for cycle in candidate_cycles
-            if _is_llama_rpc_cycle(
-                cycle, command.model_card, resolved_node_resources
-            )
+            if _is_llama_rpc_cycle(cycle, command.model_card, resolved_node_resources)
         ]
         candidate_cycles = [
             cycle
@@ -1129,9 +2481,7 @@ def place_instance(
     standard_candidates = [
         cycle
         for cycle in candidate_cycles
-        if not _is_llama_rpc_cycle(
-            cycle, command.model_card, resolved_node_resources
-        )
+        if not _is_llama_rpc_cycle(cycle, command.model_card, resolved_node_resources)
     ]
     rpc_candidates = [
         cycle
@@ -1139,28 +2489,71 @@ def place_instance(
         if _is_llama_rpc_cycle(cycle, command.model_card, resolved_node_resources)
     ]
     cycles_with_sufficient_memory: list[Cycle] = []
+    cycle_resource_overrides: dict[
+        tuple[NodeId, ...], Mapping[NodeId, NodeResources]
+    ] = {}
+    native_assessments: dict[NodeId, NativeMusicPlacementAssessment] = {}
+    native_pending_reasons: list[str] = []
     memory_diagnostics = CycleMemoryDiagnostics()
+    # Filter with the requested workload before ranking. A fixed 8k floor can
+    # pick a small host that later refuses a larger window while another fits,
+    # or reject a valid smaller requested window before it is considered.
     for standard_cycle in standard_candidates:
+        if native_music:
+            node = standard_cycle.node_ids[0]
+            try:
+                native_assessments[node] = _assess_native_music_node(
+                    command.model_card,
+                    node,
+                    resolved_node_resources.get(node),
+                    current_instances
+                    if native_music_commitments is None
+                    else native_music_commitments,
+                    node_is_unified=node in (unified_memory_gpu_nodes or ()) or None,
+                    engine_order=backend_preference,
+                    package_needs=package_needs,
+                )
+            except PlacementInfoPendingError as error:
+                memory_diagnostics.pending_info_node_ids.append(node)
+                native_pending_reasons.append(str(error))
+            except PlacementError as error:
+                memory_diagnostics.rejection_reasons.append(str(error))
+            else:
+                cycles_with_sufficient_memory.append(standard_cycle)
+            continue
         standard_fixed = (
             {standard_cycle.node_ids[0]: projector_memory}
             if len(standard_cycle) == 1 and projector_memory.in_bytes > 0
             else {}
         )
+        cycle_resolved_backends = {
+            node_id: resolve_node_backend(
+                _card_platform_backends(command.model_card, resources)
+                if engine_descriptors is None
+                else _card_platform_backends(
+                    command.model_card,
+                    resources,
+                    engine_descriptors=engine_descriptors,
+                ),
+                backend_preference,
+                resources.backends,
+            )
+            for node_id in standard_cycle.node_ids
+            if (resources := resolved_node_resources.get(node_id)) is not None
+        }
         standard_fit, standard_diagnostics = filter_cycles_by_memory(
             [standard_cycle],
             node_memory,
             command.model_card,
             command.sharding,
+            context_budget=command.requested_context_tokens or KV_CONTEXT_BUDGET_TOKENS,
             node_vram=node_vram,
+            shared_gpu_memory=shared_gpu_memory,
             fixed_memory_by_node=standard_fixed,
-            resolved_backends={
-                node_id: resolve_node_backend(
-                    _card_platform_backends(command.model_card, resources),
-                    command.model_card.placement.backend_preference,
-                    resources.backends,
-                )
-                for node_id in standard_cycle.node_ids
-                if (resources := resolved_node_resources.get(node_id)) is not None
+            resolved_backends=cycle_resolved_backends,
+            engine_memory_settings={
+                node_id: resources.engine_memory_settings
+                for node_id, resources in resolved_node_resources.items()
             },
             llama_server_settings={
                 node_id: resources.llama_server_settings
@@ -1168,6 +2561,91 @@ def place_instance(
                 if (resources := resolved_node_resources.get(node_id)) is not None
             },
         )
+        if not standard_fit and shared_gpu_memory:
+            cpu_fallback_resources: dict[NodeId, NodeResources] = {}
+            for node_id in standard_cycle.node_ids:
+                resources = resolved_node_resources.get(node_id)
+                chosen = cycle_resolved_backends.get(node_id)
+                if (
+                    resources is not None
+                    and chosen is not None
+                    and backend_offloads_to_vram(chosen)
+                    and node_id not in (node_vram or {})
+                    and node_id in shared_gpu_memory
+                ):
+                    non_gpu_backends = frozenset(
+                        tag
+                        for tag in resources.backends
+                        if not backend_offloads_to_vram(tag)
+                    )
+                    if (
+                        (
+                            _card_platform_backends(
+                                command.model_card,
+                                resources.model_copy(
+                                    update={"backends": non_gpu_backends}
+                                ),
+                            )
+                            if engine_descriptors is None
+                            else _card_platform_backends(
+                                command.model_card,
+                                resources.model_copy(
+                                    update={"backends": non_gpu_backends}
+                                ),
+                                engine_descriptors=engine_descriptors,
+                            )
+                        )
+                        & non_gpu_backends
+                    ):
+                        cpu_fallback_resources[node_id] = resources.model_copy(
+                            update={"backends": non_gpu_backends}
+                        )
+            if cpu_fallback_resources:
+                merged_resources = {
+                    **resolved_node_resources,
+                    **cpu_fallback_resources,
+                }
+                fallback_fit, _ = filter_cycles_by_memory(
+                    [standard_cycle],
+                    node_memory,
+                    command.model_card,
+                    command.sharding,
+                    context_budget=(
+                        command.requested_context_tokens or KV_CONTEXT_BUDGET_TOKENS
+                    ),
+                    node_vram=node_vram,
+                    shared_gpu_memory=shared_gpu_memory,
+                    fixed_memory_by_node=standard_fixed,
+                    resolved_backends={
+                        node_id: resolve_node_backend(
+                            _card_platform_backends(command.model_card, resources)
+                            if engine_descriptors is None
+                            else _card_platform_backends(
+                                command.model_card,
+                                resources,
+                                engine_descriptors=engine_descriptors,
+                            ),
+                            backend_preference,
+                            resources.backends,
+                        )
+                        for node_id in standard_cycle.node_ids
+                        if (resources := merged_resources.get(node_id)) is not None
+                    },
+                    engine_memory_settings={
+                        node_id: resources.engine_memory_settings
+                        for node_id, resources in merged_resources.items()
+                    },
+                    llama_server_settings={
+                        node_id: resources.llama_server_settings
+                        for node_id in standard_cycle.node_ids
+                        if (resources := merged_resources.get(node_id)) is not None
+                    },
+                )
+                if fallback_fit:
+                    cycle_resource_overrides[tuple(standard_cycle.node_ids)] = (
+                        merged_resources
+                    )
+                    standard_fit = fallback_fit
         cycles_with_sufficient_memory.extend(standard_fit)
         memory_diagnostics.pending_info_node_ids.extend(
             node_id
@@ -1180,7 +2658,10 @@ def place_instance(
     rpc_driver_by_cycle: dict[tuple[NodeId, ...], NodeId] = {}
     resolved_download_status = download_status or {}
     if rpc_candidates:
-        rpc_vram_map: Mapping[NodeId, Memory] = node_vram or {}
+        rpc_vram_map: Mapping[NodeId, Memory] = {
+            **(shared_gpu_memory or {}),
+            **(node_vram or {}),
+        }
         # A cycle node missing from the usable-GPU map (telemetry warm-up:
         # NodeResources arrived, node_system's accelerator reading not yet)
         # must surface as info-pending, NOT fall back to system RAM inside
@@ -1213,20 +2694,24 @@ def place_instance(
                 ),
             )
             rpc_fixed = (
-                {driver: projector_memory}
-                if projector_memory.in_bytes > 0
-                else {}
+                {driver: projector_memory} if projector_memory.in_bytes > 0 else {}
             )
             rpc_fit, rpc_diagnostics = filter_cycles_by_memory(
                 [rpc_cycle],
                 node_memory,
                 command.model_card,
                 Sharding.Pipeline,
+                context_budget=command.requested_context_tokens
+                or KV_CONTEXT_BUDGET_TOKENS,
                 node_vram=rpc_vram_map,
                 exact_pipeline_layers=False,
                 fixed_memory_by_node=rpc_fixed,
                 resolved_backends={
                     node_id: "llama_server" for node_id in rpc_cycle.node_ids
+                },
+                engine_memory_settings={
+                    node_id: resources.engine_memory_settings
+                    for node_id, resources in resolved_node_resources.items()
                 },
                 llama_server_settings={
                     node_id: (
@@ -1256,6 +2741,10 @@ def place_instance(
         )
     if len(cycles_with_sufficient_memory) == 0:
         if memory_diagnostics.pending_info_node_ids:
+            if native_music and native_pending_reasons:
+                raise PlacementInfoPendingError(
+                    "; ".join(dict.fromkeys(native_pending_reasons))[:2048]
+                )
             raise PlacementInfoPendingError(
                 "Memory info has not been gathered yet for node(s) "
                 f"[{', '.join(str(n) for n in memory_diagnostics.pending_info_node_ids)}] "
@@ -1325,21 +2814,37 @@ def place_instance(
     # compatible_backends has already hard-filtered, so this only ranks). This
     # dominates the download/memory tie-breakers because serving a model on its
     # faster backend is the whole point of the preference; among cycles with the
-    # same preference rank, download locality, then an engine that is already
-    # installed (rather than installed on demand), then free memory decide.
-    backend_preference = command.model_card.placement.backend_preference
+    # same preference rank, a built-in engine ahead of an installed engine
+    # package nobody chose, then download locality, then an engine that is
+    # already installed (rather than installed on demand), then free memory
+    # decide.
     selected_cycle = max(
         candidate_cycles,
         key=lambda cycle: (
             _cycle_backend_preference_score(
-                cycle, resolved_node_resources, backend_preference
+                cycle,
+                cycle_resource_overrides.get(
+                    tuple(cycle.node_ids), resolved_node_resources
+                ),
+                backend_preference,
+            ),
+            _cycle_built_in_engine_score(
+                cycle,
+                command.model_card,
+                cycle_resource_overrides.get(
+                    tuple(cycle.node_ids), resolved_node_resources
+                ),
+                backend_preference,
+                engine_descriptors=engine_descriptors,
             ),
             _cycle_download_score(
                 cycle, command.model_card.model_id, resolved_download_status
             ),
             _cycle_engine_ready_score(
                 cycle,
-                resolved_node_resources,
+                cycle_resource_overrides.get(
+                    tuple(cycle.node_ids), resolved_node_resources
+                ),
                 command.model_card.placement.compatible_backends,
             ),
             sum(
@@ -1348,6 +2853,12 @@ def place_instance(
             ),
         ),
     )
+    if (
+        selected_override := cycle_resource_overrides.get(
+            tuple(selected_cycle.node_ids)
+        )
+    ) is not None:
+        resolved_node_resources = dict(selected_override)
 
     # Single-node: force Pipeline/Ring (Tensor and Jaccl require multi-node)
     if len(selected_cycle) == 1:
@@ -1362,6 +2873,29 @@ def place_instance(
     selected_is_rpc = _is_llama_rpc_cycle(
         selected_cycle, command.model_card, resolved_node_resources
     )
+    single_node_backend: str | None = None
+    if (
+        len(selected_cycle) == 1
+        and (
+            single_resources := resolved_node_resources.get(selected_cycle.node_ids[0])
+        )
+        is not None
+    ):
+        single_node_backend = resolve_node_backend(
+            _card_platform_backends(command.model_card, single_resources)
+            if engine_descriptors is None
+            else _card_platform_backends(
+                command.model_card,
+                single_resources,
+                engine_descriptors=engine_descriptors,
+            ),
+            backend_preference,
+            single_resources.backends,
+        )
+    if native_music:
+        single_node_backend = native_assessments[
+            selected_cycle.node_ids[0]
+        ].policy.backend
     if command.instance_meta == InstanceMeta.LlamaRpc and not selected_is_rpc:
         raise PlacementError(
             "Requested a multi-node llama.cpp (RPC) placement, but the "
@@ -1395,9 +2929,49 @@ def place_instance(
         shard_assignments = get_shard_assignments_for_llama_rpc(
             command.model_card, selected_cycle, driver_node
         )
+    elif native_music:
+        shard_assignments = get_single_host_native_music_shard_assignments(
+            command.model_card, selected_cycle.node_ids[0]
+        )
+    elif command.model_card.separation is not None:
+        # The cycle filter admitted the complete native workload on the actual
+        # backend's memory pool. Generic text layer allocation would reinterpret
+        # a CPU placement through an unrelated (possibly exhausted) GPU pool.
+        shard_assignments = get_single_host_separation_shard_assignments(
+            command.model_card, selected_cycle.node_ids[0]
+        )
+    elif single_node_backend == "mlx_video-metal":
+        shard_assignments = get_single_host_video_shard_assignments(
+            command.model_card, selected_cycle.node_ids[0]
+        )
     else:
+        selected_resolved_backends = {
+            node_id: resolve_node_backend(
+                _card_platform_backends(command.model_card, resources)
+                if engine_descriptors is None
+                else _card_platform_backends(
+                    command.model_card,
+                    resources,
+                    engine_descriptors=engine_descriptors,
+                ),
+                backend_preference,
+                resources.backends,
+            )
+            for node_id in selected_cycle.node_ids
+            if (resources := resolved_node_resources.get(node_id)) is not None
+        }
         shard_assignments = get_shard_assignments(
-            command.model_card, selected_cycle, command.sharding, node_memory, node_vram
+            command.model_card,
+            selected_cycle,
+            command.sharding,
+            node_memory,
+            _effective_vram_for_resolved_backends(
+                node_vram, shared_gpu_memory, selected_resolved_backends
+            ),
+            # The lane each node will be stamped with below, resolved the same
+            # way the cycle filter resolved it, so both memory checks count
+            # the same resident weights.
+            resolved_backends=selected_resolved_backends,
         )
 
     # Persist the per-node resolved backend tag on each shard (#330). The worker
@@ -1415,7 +2989,13 @@ def place_instance(
     stamped_runner_to_shard = dict(shard_assignments.runner_to_shard)
     for node_id, runner_id in shard_assignments.node_to_runner.items():
         resources = resolved_node_resources.get(node_id)
-        compatible_backends = _card_platform_backends(command.model_card, resources)
+        compatible_backends = (
+            _card_platform_backends(command.model_card, resources)
+            if engine_descriptors is None
+            else _card_platform_backends(
+                command.model_card, resources, engine_descriptors=engine_descriptors
+            )
+        )
         if selected_is_rpc:
             compatible_backends = (
                 frozenset({selected_rpc_backend})
@@ -1433,18 +3013,59 @@ def place_instance(
             if resources is not None
             else None
         )
+        if native_music:
+            resolved_backend = native_assessments[node_id].policy.backend
         if resolved_backend is not None:
             shard = stamped_runner_to_shard[runner_id]
-            updates: dict[str, str] = {"resolved_backend": resolved_backend}
-            if command.model_card.music is not None:
+            updates: dict[str, object] = {"resolved_backend": resolved_backend}
+            if native_music:
+                updates["native_music_policy"] = native_assessments[node_id].policy
+            if (
+                command.model_card.music is not None
+                or command.model_card.separation is not None
+                or engine_of(resolved_backend)
+                in {"stable_diffusion_cpp", "mlx_video", "audio_cpp_speech"}
+            ):
                 assert resources is not None
-                build = resources.engine_builds.get(resolved_backend)
+                build = resources.engine_builds.get(resolved_backend) or (
+                    resources.installable_engine_builds.get(resolved_backend)
+                    if resolved_backend in resources.on_demand_backends
+                    else None
+                )
                 if build is None:
-                    raise PlacementError("Music placement lacks a verified engine build")
+                    raise PlacementError(
+                        "Native placement lacks its exact engine build"
+                    )
                 updates["resolved_engine_build"] = build
-            stamped_runner_to_shard[runner_id] = shard.model_copy(
-                update=updates
-            )
+            if package_engine_of(resolved_backend) is not None:
+                # The runner finds an engine package's generation by its
+                # manifest digest. Without it a later activation could move
+                # this placement onto a build it was never admitted for.
+                assert resources is not None
+                # A package the node will install first is stamped with the
+                # build its package list offers; the worker installs exactly
+                # that build or gives the instance up.
+                build = resources.engine_builds.get(resolved_backend) or (
+                    resources.installable_engine_builds.get(resolved_backend)
+                    if resolved_backend in resources.on_demand_backends
+                    else None
+                )
+                if build is None:
+                    raise PlacementError(
+                        "Engine package placement lacks its exact package build"
+                    )
+                updates["resolved_engine_build"] = build
+            if engine_of(resolved_backend) == "vllm" and resources is not None:
+                build = _vllm_placement_build(resolved_backend, resources)
+                if build is not None:
+                    updates["resolved_engine_build"] = build
+            if engine_of(resolved_backend) == "comfy" and resources is not None:
+                build = _comfy_placement_build(
+                    command.model_card, resolved_backend, resources
+                )
+                if build is not None:
+                    updates["resolved_engine_build"] = build
+            stamped_runner_to_shard[runner_id] = shard.model_copy(update=updates)
     shard_assignments = ShardAssignments(
         model_id=shard_assignments.model_id,
         runner_to_shard=stamped_runner_to_shard,
@@ -1453,6 +3074,15 @@ def place_instance(
 
     shard_assignments = _stamp_llama_server_settings(
         shard_assignments, resolved_node_resources
+    )
+    shard_assignments = _stamp_separation_policy(shard_assignments)
+    shard_assignments = _stamp_engine_package_options(
+        shard_assignments,
+        model_engine_options=model_engine_options,
+        launch_overrides=effective_launch_options,
+        descriptors_by_build=_collect_cluster_descriptors(
+            resolved_node_resources, engine_descriptors
+        ),
     )
 
     # Stamp the context-admission ceiling into the placement decision (#279
@@ -1469,7 +3099,14 @@ def place_instance(
             node_id: node_memory[node_id].ram_total
             for node_id in selected_cycle.node_ids
         },
-        node_vram=node_vram,
+        node_vram=_effective_vram_for_resolved_backends(
+            node_vram,
+            shared_gpu_memory,
+            {
+                node_id: shard_assignments.runner_to_shard[runner_id].resolved_backend
+                for node_id, runner_id in shard_assignments.node_to_runner.items()
+            },
+        ),
         unified_memory_gpu_nodes=unified_memory_gpu_nodes,
         node_ram_available={
             node_id: node_memory[node_id].ram_available
@@ -1512,6 +3149,13 @@ def place_instance(
         stamped_exclusions if stamped_exclusions is not None else excluded_nodes
     )
     stamped_exclusions_list = sorted(stamp_source) if stamp_source else []
+    # Which machine each node is, so a later master can recognize one that
+    # comes back under a new node ID.
+    host_install_ids = {
+        node_id: node_install_ids[node_id]
+        for node_id in shard_assignments.node_to_runner
+        if node_install_ids is not None and node_id in node_install_ids
+    }
     target_instances = dict(deepcopy(current_instances))
 
     if selected_is_rpc:
@@ -1541,7 +3185,10 @@ def place_instance(
             context_token_limit=context_token_limit,
             requested_context_tokens=command.requested_context_tokens,
             excluded_nodes=stamped_exclusions_list,
+            excluded_install_ids=sorted(command.excluded_install_ids),
+            host_install_ids=host_install_ids,
             system_role=command.system_role,
+            engine_order=list(command.engine_order or ()),
             driver_node=driver_node,
             donor_endpoints=donor_endpoints,
         )
@@ -1590,7 +3237,10 @@ def place_instance(
                 context_token_limit=context_token_limit,
                 requested_context_tokens=command.requested_context_tokens,
                 excluded_nodes=stamped_exclusions_list,
+                excluded_install_ids=sorted(command.excluded_install_ids),
+                host_install_ids=host_install_ids,
                 system_role=command.system_role,
+                engine_order=list(command.engine_order or ()),
                 jaccl_devices=mlx_jaccl_devices,
                 jaccl_coordinators=mlx_jaccl_coordinators,
             )
@@ -1610,7 +3260,10 @@ def place_instance(
                 context_token_limit=context_token_limit,
                 requested_context_tokens=command.requested_context_tokens,
                 excluded_nodes=stamped_exclusions_list,
+                excluded_install_ids=sorted(command.excluded_install_ids),
+                host_install_ids=host_install_ids,
                 system_role=command.system_role,
+                engine_order=list(command.engine_order or ()),
                 hosts_by_node=hosts_by_node,
                 ephemeral_port=ephemeral_port,
             )
@@ -1675,10 +3328,13 @@ def fallback_command_for_refused_instance(
         # exclusions (#658): the anywhere-fallback still may not land on
         # nodes the caller excluded.
         excluded_nodes=sorted({*instance.excluded_nodes, refusing_node}),
+        excluded_install_ids=sorted(instance.excluded_install_ids),
         # System-role marker (intelligent-fabric steward): repair
         # re-placements re-stamp it so the flag survives node loss.
         system_role=instance.system_role,
         requested_context_tokens=instance.requested_context_tokens,
+        # A launch that picked its engine keeps the pick through a repair.
+        engine_order=list(instance.engine_order) or None,
     )
 
 
@@ -1711,10 +3367,51 @@ def replacement_command_for_refused_instance(instance: Instance) -> PlaceInstanc
         # The instance's original per-placement exclusions (#658); the wider
         # re-placement keeps honoring the caller's intent.
         excluded_nodes=sorted(instance.excluded_nodes),
+        excluded_install_ids=sorted(instance.excluded_install_ids),
         # System-role marker (intelligent-fabric steward): repair
         # re-placements re-stamp it so the flag survives node loss.
         system_role=instance.system_role,
         requested_context_tokens=instance.requested_context_tokens,
+        # A launch that picked its engine keeps the pick through a repair.
+        engine_order=list(instance.engine_order) or None,
+        engine_options=_instance_engine_options(instance),
+    )
+
+
+def _instance_engine_options(instance: Instance) -> dict[str, JsonValue] | None:
+    """Return stamped non-empty package options from an instance's shards, if any."""
+    for shard in instance.shard_assignments.runner_to_shard.values():
+        if shard.engine_options:
+            return dict(shard.engine_options)
+    return None
+
+
+def replacement_command_for_engine_refused_instance(
+    instance: Instance,
+) -> PlaceInstance:
+    """Build a *same-width* re-placement for a model an engine package refused.
+
+    The engine's refusal says nothing about the node or its memory, so the
+    width, the exclusions and the engine order are the instance's own. What
+    changes is which engines are on offer: the caller passes
+    :func:`place_instance` node resources without the build that refused
+    (:func:`without_engine_builds`), and the order then picks the next engine.
+
+    Raises :class:`PlacementError` if the instance carries no shards.
+    """
+    model_card, sharding, instance_meta, width = _placement_intent_from_instance(
+        instance
+    )
+    return PlaceInstance(
+        model_card=model_card,
+        sharding=sharding,
+        instance_meta=instance_meta,
+        min_nodes=width,
+        excluded_nodes=sorted(instance.excluded_nodes),
+        excluded_install_ids=sorted(instance.excluded_install_ids),
+        system_role=instance.system_role,
+        requested_context_tokens=instance.requested_context_tokens,
+        engine_order=list(instance.engine_order) or None,
     )
 
 
@@ -1748,10 +3445,14 @@ def replacement_command_for_download_failed_instance(
         # (#658) and the newly failed node(s): repair must not land on
         # nodes the caller excluded, nor on the nodes that just failed.
         excluded_nodes=sorted({*instance.excluded_nodes, *excluded_nodes}),
+        excluded_install_ids=sorted(instance.excluded_install_ids),
         # System-role marker (intelligent-fabric steward): repair
         # re-placements re-stamp it so the flag survives node loss.
         system_role=instance.system_role,
         requested_context_tokens=instance.requested_context_tokens,
+        # A launch that picked its engine keeps the pick through a repair.
+        engine_order=list(instance.engine_order) or None,
+        engine_options=_instance_engine_options(instance),
     )
 
 

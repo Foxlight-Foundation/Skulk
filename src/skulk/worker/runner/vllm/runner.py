@@ -8,7 +8,7 @@ path: its continuous batching and paged attention hold latency flat and grow
 aggregate throughput under concurrent load, where the single-stream engines
 (``llama_cpp`` / ``llama_server``) collapse. It coexists with those engines and
 is selected per model by the card's ``compatible_backends`` on a node that set
-``SKULK_VLLM_BIN``.
+``SKULK_VLLM_BIN`` or can install the managed runtime.
 
 Single-node only in this first slice (no ring / warmup / RPC), mirroring the
 in-process runners. Linux-oriented: the subprocess is reaped on parent death via
@@ -16,19 +16,11 @@ in-process runners. Linux-oriented: the subprocess is reaped on parent death via
 holding GPU memory. Per-request cancellation aborts the proxied HTTP connection
 (stopping server-side generation); ``SIGTERM`` is for whole-server teardown.
 
-Scope of this slice: streamed chat completions only. Tool calling and per-token
-logprobs are rejected loudly rather than silently mismeasured (the OpenAI SSE
-proxy does not surface logprobs, and tool-call round-tripping is a follow-up).
-
-Reasoning is best-effort in this slice. Thinking control (``enable_thinking`` /
-``reasoning_effort``) is forwarded so the model thinks, and both ``reasoning_content``
-and ``reasoning`` SSE deltas are parsed into ``is_thinking`` chunks. But vLLM only
-SPLITS reasoning from content when the server is launched with a family-specific
-``--reasoning-parser`` (e.g. ``qwen3`` / ``deepseek_r1`` / ``openai_gptoss``); this
-slice does not yet map the card to that flag, so on a reasoning model the thinking
-text arrives inline in ``content`` (raw markers) rather than as a separated
-reasoning stream. Threading the card's reasoning family into ``--reasoning-parser``
-is a follow-up (alongside tool calling and logprobs).
+The runner serves single-node text, card-pinned tool calls and reasoning parsers.
+Tool requests use the assembled non-streamed response; ordinary chat streams
+through the existing bounded proxy. Per-token logprobs remain unsupported.
+Managed first-use environments are discovered from completed on-disk receipts,
+including when this child process started before the worker installed vLLM.
 
 Concurrent dispatch: unlike the in-process runners (which serialize one task at a
 time), ``main()`` keeps up to N ``TextGeneration`` requests in flight at once,
@@ -66,12 +58,21 @@ from typing import Any, Final, Literal, NamedTuple, cast
 import httpx
 import psutil
 
-from skulk.api.types import GenerationStats
+from skulk.api.types import GenerationStats, Usage
 from skulk.download.download_utils import build_model_path
 from skulk.shared.backends import VLLM_BIN_ENV
+from skulk.shared.models.engine_memory_settings import (
+    VLLM_DEFAULT_MAX_CONCURRENT_REQUESTS,
+    VLLM_MAX_CONCURRENT_REQUESTS_ENV,
+    EngineMemorySettings,
+    observe_engine_memory_settings,
+)
 from skulk.shared.models.memory_estimate import (
     VLLM_MAX_MODEL_LEN,
+    VLLM_RUNTIME_ALLOWANCE,
+    amd_unified_memory_limit,
     estimate_shard_footprint,
+    estimate_vllm_mtp_workspace,
     is_gb10_accelerator,
     per_token_kv_bytes,
 )
@@ -86,6 +87,7 @@ from skulk.shared.types.events import (
     TaskStatusUpdated,
 )
 from skulk.shared.types.memory import Memory
+from skulk.shared.types.profiling import MemoryUsage
 from skulk.shared.types.tasks import (
     LoadModel,
     Task,
@@ -108,6 +110,7 @@ from skulk.worker.runner.diagnostics import record_runner_phase, runner_phase
 from skulk.worker.runner.generation_stats import (
     StreamStatsClock,
     blocking_call_stats,
+    engine_usage,
     subprocess_peak_memory,
 )
 from skulk.worker.runner.llama_cpp.runner import (
@@ -119,12 +122,14 @@ from skulk.worker.runner.llama_cpp.runner import (
 )
 from skulk.worker.runner.llm_inference.reasoning_controls import (
     muse_glimmer_strength_kwargs,
+    served_reasoning_effort,
 )
 from skulk.worker.runner.llm_inference.scaffolding_scrub import (
     StreamingScaffoldingScrub,
 )
 from skulk.worker.runner.served_concurrency import ServedConcurrentDispatch
 from skulk.worker.runner.vllm.orphan_sweep import sweep_orphaned_vllm_engines
+from skulk.worker.runner.vllm.server_errors import raise_for_vllm_status
 
 # vLLM startup can be slow: weight load + torch.compile + CUDA-graph capture on a
 # large model runs to minutes, and 0.28.0's torch-2.13 AOT compile chain pushed a
@@ -156,38 +161,34 @@ _ADDRESS_IN_USE_MARKER: Final = "Address already in use"
 _GPU_MEMORY_UTILIZATION_ENV: Final = "SKULK_VLLM_GPU_MEMORY_UTILIZATION"
 _DEFAULT_GPU_MEMORY_UTILIZATION: Final = 0.90
 
-_VLLM_RUNTIME_ALLOWANCE: Final = Memory.from_bytes(1024**3)
-"""Memory vLLM holds beyond weights and KV cache whatever the model's size:
-CUDA context, cuBLAS workspace and peak activations, measured at 0.63 GiB for a
-0.6B and 1.0 GiB for a 7B model on vLLM 0.28. The placement estimate's overhead
-scales with weights, so on the smallest models it can fall short of this."""
-
 # Upper bound on concurrent in-flight generations the runner streams to the one
-# ``vllm serve`` at once. This is a client-side admission bound (the thread-pool
-# width), NOT vLLM's batch width -- the server batches up to its own
-# ``--max-num-seqs`` (a version- and hardware-band-dependent default, 256 at
-# minimum on the validated matrix). Kept below every such default so queued
-# requests wait in the runner's bounded pool rather than piling unbounded
-# threads against the server.
-_MAX_CONCURRENT_REQUESTS_ENV: Final = "SKULK_VLLM_MAX_CONCURRENT_REQUESTS"
-_DEFAULT_MAX_CONCURRENT_REQUESTS: Final = 32
+# ``vllm serve`` at once: the thread-pool width, and also the server's
+# ``--max-num-seqs``. vLLM can never see more sequences than the runner admits,
+# so its own default (256 to 1024 depending on version and hardware) only cost
+# memory and capture time. On vLLM 0.31 it also stopped hybrid models from
+# starting: the default model runner refuses CUDA graph capture when
+# max-num-seqs exceeds the Mamba cache blocks, one per decode sequence
+# ("max_num_seqs (256) exceeds available Mamba cache blocks (161)" for
+# Qwen3.6-27B-FP8 on an A100-80GB at its placement-sized memory share).
+_MAX_CONCURRENT_REQUESTS_ENV: Final = VLLM_MAX_CONCURRENT_REQUESTS_ENV
+_DEFAULT_MAX_CONCURRENT_REQUESTS: Final = VLLM_DEFAULT_MAX_CONCURRENT_REQUESTS
 
-# Deep-speculation scheduler budget. vLLM reserves draft slots per sequence
-# out of --max-num-batched-tokens, so a deep drafter needs
-# batched >= seqs * (depth - 1) or engine init fails with a negative
-# max_num_scheduled_tokens ("set to -1536" observed live with the Laguna
-# depth-15 card on vLLM 0.25.1, whose effective defaults were 2048/256).
-# Both sides of that arithmetic are version- and hardware-band-dependent
-# (0.28.0 raises serve-time defaults as high as 16384/1024 on large GPUs),
-# so at deep depths the runner pins BOTH flags explicitly rather than
-# raising one against an assumed default: max-num-seqs is pinned to the
-# 0.25.1-validated 256 and the batched budget derives from it. Depth 9 is
-# where the historical default budget went non-positive (2048 - 256 * 8);
-# the sizing kicks in at 8 because depth 8 leaves a degenerate 256-token
-# budget. 8192 is the fresh-box-validated floor (Laguna depth-15 card,
-# A100-80GB).
+# Deep-speculation scheduler budget. A DFlash sequence costs 1 + depth slots
+# of --max-num-batched-tokens per decode step (one bonus query plus depth mask
+# queries; vllm/config/speculative.py max_num_new_slots_for_drafting at 0.31,
+# where MTP adds none), so a deep DFlash drafter needs
+# batched >= seqs * (1 + depth) for every admitted sequence to keep decoding
+# each step. On vLLM 0.25.1 a shortfall
+# failed engine init outright ("max_num_scheduled_tokens is set to -1536",
+# observed live with the Laguna depth-15 card at the 2048/256 defaults); from
+# 0.28 the engine starts but decodes fewer sequences per step than it admits
+# (2048 / 16 = 128 on an A100 at depth 15). The serve-time batched default is
+# version- and hardware-band-dependent (2048 to 16384, unchanged through 0.31),
+# so at deep depths the runner pins it against the pinned sequence cap:
+# max(8192, 2048 + seqs * (depth - 1), seqs * (1 + depth)). The sizing starts
+# at depth 8 (the historical default budget went non-positive at depth 9), and
+# 8192 is the fresh-box-validated floor (Laguna depth-15 card, A100-80GB).
 _SPEC_PINNED_BATCH_BASE_TOKENS: Final = 2048
-_SPEC_PINNED_MAX_NUM_SEQS: Final = 256
 _SPEC_DEPTH_NEEDING_BATCH_SIZING: Final = 8
 _SPEC_BATCHED_TOKENS_FLOOR: Final = 8192
 
@@ -215,7 +216,7 @@ def _max_concurrent_requests() -> int:
             f"using {_DEFAULT_MAX_CONCURRENT_REQUESTS}"
         )
         return _DEFAULT_MAX_CONCURRENT_REQUESTS
-    return value
+    return observe_engine_memory_settings(os.environ, engine="vllm").vllm_max_concurrent_requests
 
 
 class _StreamDelta(NamedTuple):
@@ -335,6 +336,8 @@ def resolve_gpu_memory_utilization(
     device_total_bytes: int | None,
     pinned: float | None,
     artifact_kv_per_token: int | None,
+    *,
+    memory_settings: EngineMemorySettings | None = None,
 ) -> GpuMemoryShare:
     """Choose vLLM's memory share for one placement. Pure, so it is unit-testable.
 
@@ -346,7 +349,7 @@ def resolve_gpu_memory_utilization(
 
     The share never drops below weights, the served window's KV cache at the
     artifact's own geometry (``artifact_kv_bytes_per_token``, an upper bound)
-    and vLLM's fixed runtime memory (``_VLLM_RUNTIME_ALLOWANCE``). The card's
+    and vLLM's fixed runtime memory (``VLLM_RUNTIME_ALLOWANCE``). The card's
     estimate assumes 128-wide attention heads and a proportional overhead, so
     wide-head models and the smallest models would otherwise leave vLLM short
     of its window, and it would refuse to start. The share is rounded up to the
@@ -366,6 +369,7 @@ def resolve_gpu_memory_utilization(
         pinned: A valid ``SKULK_VLLM_GPU_MEMORY_UTILIZATION``, or ``None``.
         artifact_kv_per_token: The artifact's KV bound, or ``None`` when its
             config could not be read.
+        memory_settings: Stamped engine policy, including the admitted sequence cap.
 
     Returns:
         The share to pass to vLLM and the basis it was chosen on.
@@ -383,6 +387,7 @@ def resolve_gpu_memory_utilization(
         1.0,
         context_budget=context_tokens,
         resolved_backend=resolved_backend,
+        memory_settings=memory_settings,
     )
     kv_per_token = max(
         artifact_kv_per_token,
@@ -391,7 +396,7 @@ def resolve_gpu_memory_utilization(
     window_kv = Memory.from_bytes(kv_per_token * context_tokens)
     share_bytes = max(
         footprint.in_bytes,
-        (model_card.storage_size + window_kv + _VLLM_RUNTIME_ALLOWANCE).in_bytes,
+        (model_card.storage_size + window_kv + VLLM_RUNTIME_ALLOWANCE + estimate_vllm_mtp_workspace(model_card, memory_settings)).in_bytes,
     )
     units = math.ceil(share_bytes * _SHARE_RESOLUTION / device_total_bytes)
     return GpuMemoryShare(
@@ -452,11 +457,11 @@ def _device_memory_total(resolved_backend: str | None) -> int | None:
         total = amd.vram_total_bytes
         if total is None or total <= 0:
             return None
-        gtt_total = amd.gtt_total_bytes
+        # An APU's memory is the host RAM it maps, so there is no device total
+        # to size a share against; same classifier as placement.
         if (
-            gtt_total is not None
-            and gtt_total > total
-            and gtt_total >= psutil.virtual_memory().total
+            amd_unified_memory_limit(amd, MemoryUsage.from_psutil(override_memory=None))
+            is not None
         ):
             return None
         return total
@@ -493,6 +498,7 @@ def build_vllm_serve_args(
     max_model_len: int,
     gpu_memory_utilization: float,
     trust_remote_code: bool,
+    max_num_seqs: int,
     spec_method: str | None = None,
     spec_num_tokens: int | None = None,
     spec_draft_repo: str | None = None,
@@ -509,6 +515,8 @@ def build_vllm_serve_args(
     decoupled from the on-disk directory path. ``--trust-remote-code`` is added when
     the card permits it (the ModelCard default; required by custom-code HF repos)
     since vLLM's flag defaults off and those models would otherwise fail at startup.
+    ``--max-num-seqs`` is always ``max_num_seqs``, the runner's own admission
+    bound, because the server never sees more concurrent sequences than that.
     """
     args = [
         binary,
@@ -520,16 +528,26 @@ def build_vllm_serve_args(
         host,
         "--port",
         str(port),
+        "--kv-cache-dtype",
+        "auto",
         "--max-model-len",
         str(max_model_len),
         "--gpu-memory-utilization",
         f"{gpu_memory_utilization:.4f}",
         "--tensor-parallel-size",
         "1",
+        # The runner's admission bound (see _MAX_CONCURRENT_REQUESTS_ENV): a
+        # larger value is never used, and on hybrid models vLLM 0.31 refuses
+        # to start when it exceeds the Mamba cache blocks.
+        "--max-num-seqs",
+        str(max_num_seqs),
         # Off by default in vLLM; without it the include_usage final chunk
         # carries no prompt_tokens_details, so the cache-honest prompt rate
         # (#631) would silently never subtract cached prefix tokens.
         "--enable-prompt-tokens-details",
+        # This runner accepts text only. Profiling unused encoders otherwise
+        # consumes the placement's text/cache reservation on multimodal cards.
+        "--language-model-only",
     ]
     if trust_remote_code:
         args.append("--trust-remote-code")
@@ -570,24 +588,17 @@ def build_vllm_serve_args(
             and spec_num_tokens >= _SPEC_DEPTH_NEEDING_BATCH_SIZING
         ):
             # Deep block-parallel drafters need the scheduler budget sized
-            # to the depth, and BOTH flags pinned so the arithmetic cannot
-            # be broken by a vLLM default change underneath us (see the
-            # constant block above). Shallow MTP depths keep vLLM's
-            # defaults untouched (the shape the #649 cards validated
-            # under).
+            # to the depth against the pinned sequence cap, so a vLLM
+            # default change cannot break the arithmetic underneath us (see
+            # the constant block above). Shallow MTP depths keep vLLM's
+            # batched default (the shape the #649 cards validated under).
             batched = max(
                 _SPEC_BATCHED_TOKENS_FLOOR,
                 _SPEC_PINNED_BATCH_BASE_TOKENS
-                + _SPEC_PINNED_MAX_NUM_SEQS * (spec_num_tokens - 1),
+                + max_num_seqs * (spec_num_tokens - 1),
+                max_num_seqs * (1 + spec_num_tokens),
             )
-            args.extend(
-                [
-                    "--max-num-batched-tokens",
-                    str(batched),
-                    "--max-num-seqs",
-                    str(_SPEC_PINNED_MAX_NUM_SEQS),
-                ]
-            )
+            args.extend(["--max-num-batched-tokens", str(batched)])
     return args
 
 
@@ -686,7 +697,9 @@ def vllm_reasoning_overrides(
     not a valid server value (disabling goes through ``enable_thinking=False``), so
     it is dropped. A Muse Glimmer card (resolved from ``card``) reads neither
     lever: its template takes a ``reasoning_strength`` kwarg, which the effort
-    is translated onto instead.
+    is translated onto instead. A model whose template accepts only some
+    efforts (Qwen 4) gets the nearest accepted one; see
+    ``served_reasoning_effort``.
     """
     overrides: dict[str, Any] = {}
     effort = getattr(task_params, "reasoning_effort", None)
@@ -695,6 +708,7 @@ def vllm_reasoning_overrides(
         overrides["chat_template_kwargs"] = strength_kwargs
         return overrides
     enable_thinking = getattr(task_params, "enable_thinking", None)
+    effort = served_reasoning_effort(card, effort, enable_thinking)
     if enable_thinking is not None:
         overrides["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
     if effort is not None and effort != "none":
@@ -800,6 +814,8 @@ class Runner(ServedConcurrentDispatch):
     (``_generate``, server spawn/liveness/teardown, ``handle_task``).
     """
 
+    _teardown_before_pool_drain = True
+
     def __init__(
         self,
         bound_instance: BoundInstance,
@@ -831,8 +847,10 @@ class Runner(ServedConcurrentDispatch):
         # Concurrent-dispatch state lives in ServedConcurrentDispatch (shared with
         # the llama_server runner): the bounded pool, the SUBMITTED-job backpressure
         # semaphore, the lock-guarded in-flight/status accounting, and the dispatch
-        # loop. This runner supplies only the vLLM-specific hooks below.
-        self._init_concurrent_dispatch(_max_concurrent_requests(), "vllm-gen")
+        # loop. This runner supplies only the vLLM-specific hooks below. The
+        # same bound is the server's --max-num-seqs, so the two cannot drift.
+        self._admission_bound = _max_concurrent_requests()
+        self._init_concurrent_dispatch(self._admission_bound, "vllm-gen")
         self.server_proc: subprocess.Popen[bytes] | None = None
         self.server_log: Any = None
         self.server_log_path: Path | None = None
@@ -991,7 +1009,15 @@ class Runner(ServedConcurrentDispatch):
     def _spawn_server(
         self, model_dir: Path, served_model_name: str, n_ctx: int
     ) -> None:
-        binary = os.environ.get(VLLM_BIN_ENV, "").strip()
+        from skulk.provisioning.vllm_runtime import resolve_vllm_runtime
+
+        # The child may predate installation, or inherit a newer managed default
+        # after restart. Neither may replace its immutable placement stamp.
+        binary = resolve_vllm_runtime(
+            os.environ.get(VLLM_BIN_ENV, "").strip() or None,
+            self.shard_metadata.resolved_backend,
+            self.shard_metadata.resolved_engine_build,
+        ) or ""
         if not binary or not (os.path.isfile(binary) and os.access(binary, os.X_OK)):
             # Validate up front (like the llama_server runner) so a misconfigured or
             # vanished-since-probe binary surfaces as a clear runner error rather
@@ -1017,6 +1043,7 @@ class Runner(ServedConcurrentDispatch):
             n_ctx,
             self._gpu_memory_share(model_dir, n_ctx),
             self.shard_metadata.model_card.trust_remote_code,
+            self._admission_bound,
             spec_method=(
                 card_runtime.vllm_spec_method if card_runtime is not None else None
             ),
@@ -1083,6 +1110,7 @@ class Runner(ServedConcurrentDispatch):
             None if pinned is not None else _device_memory_total(shard.resolved_backend),
             pinned,
             None if pinned is not None else _read_artifact_kv_bytes_per_token(model_dir),
+            memory_settings=shard.memory_settings,
         )
         match share.basis:
             case "pinned":
@@ -1170,9 +1198,12 @@ class Runner(ServedConcurrentDispatch):
                     self._signal_server_group(proc, signal.SIGTERM)
                     try:
                         proc.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
+                    except (subprocess.TimeoutExpired, InterruptedError):
                         self._signal_server_group(proc, signal.SIGKILL)
-                        proc.wait(timeout=5)
+                        with contextlib.suppress(
+                            subprocess.TimeoutExpired, InterruptedError
+                        ):
+                            proc.wait(timeout=5)
                 # The leader being gone (whether it exited just now or died
                 # BEFORE teardown ran: a startup crash observed by
                 # _await_health, an unexpected server exit) does not prove
@@ -1327,7 +1358,7 @@ class Runner(ServedConcurrentDispatch):
         request_started = time.perf_counter()
         with httpx.Client(timeout=timeout) as client:
             resp = client.post(f"{self.base_url}/v1/chat/completions", json=body)
-            resp.raise_for_status()
+            raise_for_vllm_status(resp)
             result = cast("dict[str, Any]", resp.json())
         request_seconds = time.perf_counter() - request_started
         # A cancel that landed while the blocking POST was in flight: drain it
@@ -1340,9 +1371,15 @@ class Runner(ServedConcurrentDispatch):
         message = cast("dict[str, Any]", choice.get("message") or {})
         # vLLM responses carry OpenAI usage but no llama-server-style engine
         # timings, so usage-derived whole-request wall rates are the honest
-        # stats here; cached-prefix subtraction does not apply to the
-        # blocking path (no prompt_tokens_details outside include_usage).
-        stats = blocking_call_stats(result.get("usage"), request_seconds, None)
+        # stats here. The blocking usage does include prompt_tokens_details
+        # (the server runs with --enable-prompt-tokens-details), but these
+        # stats do not yet subtract its cached prefix.
+        raw_usage = result.get("usage")
+        # vLLM's own usage, with its thinking-token count, is passed on.
+        usage = engine_usage(
+            cast("dict[str, Any]", raw_usage) if isinstance(raw_usage, dict) else None
+        )
+        stats = blocking_call_stats(raw_usage, request_seconds, None)
         if stats is not None:
             stats = stats.model_copy(
                 update={"peak_memory_usage": self._server_peak_memory()}
@@ -1359,7 +1396,7 @@ class Runner(ServedConcurrentDispatch):
                     chunk=ToolCallChunk(
                         model=model_id,
                         tool_calls=tool_calls,
-                        usage=None,
+                        usage=usage,
                         stats=stats,
                     ),
                 )
@@ -1371,7 +1408,12 @@ class Runner(ServedConcurrentDispatch):
         # chunk carries the server's real finish reason. content_filter is
         # preserved exactly like the streaming parser does; everything else
         # maps through the shared finish mapping.
-        reasoning = str(message.get("reasoning_content") or "")
+        # vLLM's non-streamed message names the field `reasoning` (it never
+        # serializes `reasoning_content`); reading only the latter silently
+        # dropped the thinking of a prose answer on this path.
+        reasoning = str(
+            message.get("reasoning") or message.get("reasoning_content") or ""
+        )
         content = str(message.get("content") or "")
         if reasoning:
             self._send_token(command_id, model_id, reasoning, is_thinking=True)
@@ -1382,7 +1424,9 @@ class Runner(ServedConcurrentDispatch):
             if raw_finish == "content_filter"
             else map_finish_reason(raw_finish)
         ) or "stop"
-        self._send_token(command_id, model_id, "", finish_reason=finish, stats=stats)
+        self._send_token(
+            command_id, model_id, "", finish_reason=finish, stats=stats, usage=usage
+        )
 
     def _generate_streaming(
         self,
@@ -1460,7 +1504,7 @@ class Runner(ServedConcurrentDispatch):
                 "POST", f"{self.base_url}/v1/chat/completions", json=body
             ) as resp,
         ):
-            resp.raise_for_status()
+            raise_for_vllm_status(resp)
             for line in resp.iter_lines():
                 if self._is_cancelled(task.task_id):
                     logger.info(f"vllm generation cancelled: {task.task_id}")
@@ -1500,12 +1544,16 @@ class Runner(ServedConcurrentDispatch):
                 tail = scrub.flush()
                 if tail:
                     self._send_token(command_id, model_id, tail)
+            # vLLM counts the reply's thinking tokens itself when the model
+            # has a reasoning parser, and the reused part of the prompt; its
+            # usage is passed on as it stands.
             self._send_token(
                 command_id,
                 model_id,
                 "",
                 finish_reason=finish_reason or "stop",
                 stats=final_stats(),
+                usage=engine_usage(last_usage),
             )
 
     def _server_peak_memory(self) -> Memory:
@@ -1529,6 +1577,7 @@ class Runner(ServedConcurrentDispatch):
         is_thinking: bool = False,
         finish_reason: Any = None,
         stats: GenerationStats | None = None,
+        usage: Usage | None = None,
     ) -> None:
         """Emit one TokenChunk; skip empty non-terminal chunks."""
         if not text and finish_reason is None:
@@ -1540,7 +1589,7 @@ class Runner(ServedConcurrentDispatch):
                     model=model_id,
                     text=text,
                     token_id=-1,  # the OpenAI proxy stream does not expose ids
-                    usage=None,
+                    usage=usage,
                     finish_reason=finish_reason,
                     is_thinking=is_thinking,
                     stats=stats,

@@ -169,6 +169,7 @@ Common things to change:
 | Setting | What it does | Default |
 | --- | --- | --- |
 | `SKULK_AUTO_UPDATE` | `1` = auto-update on every boot, `0` = run whatever's already on disk | `1` |
+| `SKULK_LLAMA_WHEEL_REBUILD_MAX_SECONDS` | Linux GPU nodes only. Total seconds the boot-time prep allows for rebuilding the llama.cpp Python binding when it is missing or CPU-only. A slow early download is started over and a rebuild that stops making progress is ended; when the time runs out the node starts without the in-process GGUF engine and tries again at its next start | `2700` |
 | `SKULK_VERBOSITY` | Verbosity flag passed to skulk. Empty (the default) is info-only, `-v` is verbose, `-vv` is debug. Debug logs the libp2p transport at a high rate, so leave it empty unless you are actively debugging | empty (info) |
 | `SKULK_CAPTURE_KEEP_BYTES` | How much of the previous run's captured stdout/stderr to keep (as `*.log.1`) when the service restarts. The live capture file is truncated on each launch so it cannot grow without bound | `5242880` (5 MB) |
 | `SKULK_LLAMA_SERVER_PARALLEL` | Concurrent request-slot ceiling for served llama.cpp models. Above one slot Skulk uses a unified KV cache so each slot retains the full advertised window, then queues exact prompt-plus-output reservations FIFO when their aggregate would exceed that shared pool. Set `1` only for serial isolation | `16` |

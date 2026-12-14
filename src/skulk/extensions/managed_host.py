@@ -12,7 +12,9 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 
 from skulk.extensions.capabilities import CapabilityDescriptor, descriptor_revision
 from skulk.extensions.configuration import ConfigurationNodeId
+from skulk.extensions.managed_limits import MAX_MANAGED_OWNER_DESCRIPTORS
 from skulk.extensions.types import ExtensionContext
+from skulk.utils.local_transport import connect
 
 
 class _Wire(BaseModel):
@@ -67,7 +69,7 @@ class HostCallbacks:
         if request.operation == "actions":
             return self.context.steward_actions_allowed()
         owned = self.capabilities()
-        if len(owned) > 128:
+        if len(owned) > MAX_MANAGED_OWNER_DESCRIPTORS:
             raise ValueError("too many installed callback capabilities")
         if request.operation == "revisions":
             described = await self.context.describe_node(self.context.node_id)
@@ -110,7 +112,7 @@ class HostCallbacks:
 
     async def serve(self, socket: Path) -> None:
         """Serve one verified local connection; the adapter owns reconnection."""
-        reader, writer = await asyncio.open_unix_connection(socket, limit=65537)
+        reader, writer = await connect(socket, limit=65537)
         try:
             async with asyncio.timeout(3):
                 writer.write(

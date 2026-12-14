@@ -1,7 +1,7 @@
 from datetime import datetime
-from typing import Literal, final
+from typing import Literal, cast, final
 
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, JsonValue, field_validator, model_validator
 
 from skulk.shared.models.model_cards import ModelCard
 from skulk.shared.topology import Connection
@@ -14,7 +14,20 @@ from skulk.shared.types.common import (
     SessionId,
     SystemId,
 )
+from skulk.shared.types.engine_packages import (
+    ENGINE_BUILD_PATTERN,
+    ENGINE_ID_PATTERN,
+    ENGINE_OPERATION_ID_PATTERN,
+    EnginePackageAction,
+    EnginePackageLane,
+    EnginePackageOperation,
+    EnginePackageOperationKind,
+    EnginePinAction,
+)
+from skulk.shared.types.engine_pins import EnginePackagePin, EnginePinRefusalCode
+from skulk.shared.types.native_music import NativeMusicDevice
 from skulk.shared.types.profiling import NodeResources
+from skulk.shared.types.restart_recovery import DepartedPlacement, PlacementIntent
 from skulk.shared.types.state import State
 from skulk.shared.types.steward_actions import StewardActionProposal
 from skulk.shared.types.tasks import Task, TaskId, TaskStatus
@@ -113,6 +126,114 @@ class AudioCppPreparationCompleted(BaseEvent):
         return self
 
 
+@final
+class DemucsPreparationRequested(BaseEvent):
+    """Ordered exact-package preparation request; no installable lane is ready yet."""
+
+    model_config = ConfigDict(frozen=True, strict=True)
+
+    request_id: CommandId = Field(description="Correlated preparation request.")
+    target_node: NodeId = Field(description="Selected live worker.")
+    owner_node: NodeId = Field(description="Accepting API node.")
+    package_sha256: str = Field(
+        pattern=r"^[a-f0-9]{64}$",
+        description="Fixed whole-package digest.",
+    )
+    device: Literal["cpu", "mps"] = Field(description="Explicit native compute lane.")
+    expires_at: float = Field(
+        description="Absolute Unix deadline including queued work."
+    )
+
+
+@final
+class DemucsPreparationCompleted(BaseEvent):
+    """Ordered verified-library snapshot; loaded-model readiness remains separate."""
+
+    model_config = ConfigDict(frozen=True, strict=True)
+
+    request_id: CommandId = Field(description="Correlated preparation request.")
+    target_node: NodeId = Field(description="Worker that verified this package/device.")
+    owner_node: NodeId = Field(description="Accepting API node.")
+    success: bool = Field(
+        description="Whether exact package/device verification succeeded."
+    )
+    error: str | None = Field(
+        default=None, max_length=1024, description="Bounded preparation failure."
+    )
+    resources: NodeResources | None = Field(
+        default=None, description="Fresh worker-owned resource snapshot on success."
+    )
+
+    @model_validator(mode="after")
+    def require_verified_resources(self) -> "DemucsPreparationCompleted":
+        """Require a resource snapshot exactly when verification succeeded."""
+        if self.success and self.resources is None:
+            raise ValueError(
+                "successful native preparation requires verified resources"
+            )
+        if not self.success and self.resources is not None:
+            raise ValueError(
+                "failed native preparation cannot publish resource evidence"
+            )
+        return self
+
+
+@final
+class AceStepPreparationRequested(BaseEvent):
+    """Order an exact native music library request without advertising readiness."""
+
+    model_config = ConfigDict(frozen=True, strict=True)
+
+    request_id: CommandId = Field(description="Correlated preparation command.")
+    target_node: NodeId = Field(description="Selected live worker.")
+    owner_node: NodeId = Field(description="Accepting API node.")
+    package_sha256: str = Field(
+        pattern=r"^[a-f0-9]{64}$", description="Fixed complete package digest."
+    )
+    device: NativeMusicDevice = Field(description="Explicit native compute lane.")
+    expires_at: float = Field(
+        gt=0, allow_inf_nan=False,
+        description="Absolute Unix deadline covering queue, verification and execution."
+    )
+
+
+@final
+class AceStepPreparationCompleted(BaseEvent):
+    """Publish one ordered verified library snapshot, separate from model loading."""
+
+    model_config = ConfigDict(frozen=True, strict=True)
+
+    request_id: CommandId = Field(description="Correlated preparation command.")
+    target_node: NodeId = Field(description="Worker owning the library observation.")
+    owner_node: NodeId = Field(description="Accepting API node.")
+    package_sha256: str = Field(
+        pattern=r"^[a-f0-9]{64}$", description="Requested complete package digest."
+    )
+    device: NativeMusicDevice = Field(description="Requested explicit compute lane.")
+    success: bool = Field(description="Exact package/device verification succeeded.")
+    error: str | None = Field(
+        default=None, min_length=1, max_length=1024,
+        description="Bounded diagnostic on failed preparation only."
+    )
+    resources: NodeResources | None = Field(
+        default=None, description="Fresh worker-owned verified snapshot on success only."
+    )
+
+    @model_validator(mode="after")
+    def require_verification_outcome(self) -> "AceStepPreparationCompleted":
+        """Bind successful evidence and unsuccessful diagnostics without ambiguity."""
+        if self.success:
+            if self.resources is None or self.error is not None:
+                raise ValueError("native music verification needs resources and no error")
+            backend = "ace_step-metal" if self.device == "mps" else f"ace_step-{self.device}"
+            probe = self.resources.native_music_probes.get(backend)
+            if probe is None or probe.device != self.device:
+                raise ValueError("native music success needs its executed library lane")
+        elif self.resources is not None or self.error is None:
+            raise ValueError("native music failure needs a diagnostic without resources")
+        return self
+
+
 class InstanceCreated(BaseEvent):
     instance: Instance
 
@@ -138,6 +259,195 @@ class InstanceFailureRecorded(BaseEvent):
 class RunnerStatusUpdated(BaseEvent):
     runner_id: RunnerId
     runner_status: RunnerStatus
+
+
+class EnginePackageNeedStated(BaseEvent):
+    """An engine package said what one placed load takes on its node.
+
+    The worker asks the package's adapter just before it dispatches the load
+    and sends this once its own live memory check has passed. The master
+    reserves the larger of this figure and its own estimate for that runner,
+    so a later placement on the node is not admitted against memory the
+    engine is about to take.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    runner_id: RunnerId = Field(
+        description="The runner of the placement the engine was asked about."
+    )
+    need_bytes: int = Field(
+        ge=0,
+        description=(
+            "Bytes the engine said this load takes, in the memory pool the "
+            "runner's backend is admitted against."
+        ),
+    )
+
+
+class EnginePackageChangeRequested(BaseEvent):
+    """Master-ordered request for one worker to change an engine package it holds."""
+
+    model_config = ConfigDict(frozen=True)
+
+    request_id: CommandId = Field(description="The command this request answers.")
+    target_node: NodeId = Field(description="The node whose package is changed.")
+    owner_node: NodeId = Field(description="The API node waiting for the answer.")
+    engine_id: str = Field(max_length=64, pattern=ENGINE_ID_PATTERN)
+    lane: EnginePackageLane
+    action: EnginePackageAction
+    build: str | None = Field(default=None, pattern=ENGINE_BUILD_PATTERN)
+    expected_active_build: str | None = Field(
+        default=None, pattern=ENGINE_BUILD_PATTERN
+    )
+    require_expected_active_build: bool = False
+    effective_pinned_build: str | None = Field(
+        default=None, pattern=ENGINE_BUILD_PATTERN
+    )
+    pin_action: EnginePinAction = "keep"
+    expected_pin_revision: int | None = Field(default=None, ge=0)
+    expires_at: float = Field(
+        description="Unix deadline after which a replayed request changes nothing."
+    )
+
+
+class EnginePackageChangeCompleted(BaseEvent):
+    """How a requested engine package change ended on its node.
+
+    A refusal carries only a short code. The node's own words can name local
+    paths and stay in its log.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    request_id: CommandId = Field(description="The command this answers.")
+    target_node: NodeId = Field(description="The node that was asked.")
+    owner_node: NodeId = Field(description="The API node waiting for the answer.")
+    success: bool = Field(description="Whether the change was made.")
+    code: str | None = Field(
+        default=None,
+        pattern=r"^[a-z_]{1,64}$",
+        description="Why the change was not made. Present only for a refusal.",
+    )
+    resources: NodeResources | None = Field(
+        default=None,
+        description=(
+            "What the node reports about itself after the change, so the next "
+            "launch is stamped with the build that is now active."
+        ),
+    )
+    committed_active_build: str | None = Field(
+        default=None,
+        pattern=ENGINE_BUILD_PATTERN,
+        description="Active build committed by this change, when applicable.",
+    )
+    engine_id: str | None = Field(
+        default=None, max_length=64, pattern=ENGINE_ID_PATTERN
+    )
+    lane: EnginePackageLane | None = None
+    pin_action: EnginePinAction = "keep"
+    expected_pin_revision: int | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def _require_matching_outcome(self) -> "EnginePackageChangeCompleted":
+        """A change made carries the node's facts; a refusal carries its code."""
+        if self.success and (self.resources is None or self.code is not None):
+            raise ValueError("A completed engine package change requires resources")
+        if not self.success and (self.code is None or self.resources is not None):
+            raise ValueError("A refused engine package change requires its code")
+        return self
+
+
+class EnginePackagePinSet(BaseEvent):
+    """Master-ordered revisioned pin or explicit unpin tombstone mutation."""
+
+    model_config = ConfigDict(frozen=True)
+
+    pin: EnginePackagePin = Field(
+        description="New revisioned pin or explicit unpin tombstone."
+    )
+    mutation_command_id: CommandId | None = Field(
+        default=None, description="Command this pin mutation answers, when direct."
+    )
+
+
+class EnginePackagePinRefused(BaseEvent):
+    """Master-ordered typed refusal of a stale or over-limit pin mutation."""
+
+    model_config = ConfigDict(frozen=True)
+
+    mutation_command_id: CommandId = Field(description="Command being refused.")
+    node_id: NodeId
+    engine_id: str = Field(max_length=64, pattern=ENGINE_ID_PATTERN)
+    lane: EnginePackageLane
+    code: EnginePinRefusalCode
+    expected_revision: int = Field(ge=0)
+    current_revision: int = Field(ge=0)
+    current_pinned_build: str | None = Field(
+        default=None, pattern=ENGINE_BUILD_PATTERN
+    )
+
+
+class EnginePackageOperationRequested(BaseEvent):
+    """Master-ordered request for one worker to run an engine package operation."""
+
+    model_config = ConfigDict(frozen=True)
+
+    request_id: CommandId = Field(description="Correlated command ID.")
+    operation_id: str = Field(pattern=ENGINE_OPERATION_ID_PATTERN)
+    target_node: NodeId
+    owner_node: NodeId
+    kind: EnginePackageOperationKind
+    engine_id: str | None = Field(
+        default=None, max_length=64, pattern=ENGINE_ID_PATTERN
+    )
+    lane: EnginePackageLane | None = None
+    target_build: str | None = Field(default=None, pattern=ENGINE_BUILD_PATTERN)
+    bundle_path: str | None = Field(default=None, min_length=1, max_length=1024)
+    offline: bool = False
+    expected_active_build: str | None = Field(
+        default=None, pattern=ENGINE_BUILD_PATTERN
+    )
+    require_expected_active_build: bool = False
+    effective_pinned_build: str | None = Field(
+        default=None, pattern=ENGINE_BUILD_PATTERN
+    )
+    pin_action: EnginePinAction = "keep"
+    expected_pin_revision: int | None = Field(default=None, ge=0)
+    expires_at: float = Field(
+        description="Unix deadline after which a replayed request starts nothing."
+    )
+
+
+class EnginePackageOperationCancelRequested(BaseEvent):
+    """Master-ordered request to cancel an engine package operation on a worker."""
+
+    model_config = ConfigDict(frozen=True)
+
+    request_id: CommandId = Field(description="Correlated cancel command ID.")
+    operation_id: str = Field(pattern=ENGINE_OPERATION_ID_PATTERN)
+    target_node: NodeId
+    owner_node: NodeId
+    expires_at: float = Field(
+        description="Unix deadline after which a replayed cancel is ignored."
+    )
+
+
+class EnginePackageOperationCompleted(BaseEvent):
+    """Terminal result of one engine package operation on a worker node."""
+
+    model_config = ConfigDict(frozen=True)
+
+    request_id: CommandId = Field(description="Correlated command ID.")
+    target_node: NodeId
+    owner_node: NodeId
+    operation: EnginePackageOperation
+    resources: NodeResources | None = Field(
+        default=None,
+        description="Fresh worker-reported node resources when inventory may have changed.",
+    )
+    pin_action: EnginePinAction = "keep"
+    expected_pin_revision: int | None = Field(default=None, ge=0)
 
 
 class NodeTimeoutEvidence(FrozenModel):
@@ -228,6 +538,40 @@ class CustomModelCardDeleted(BaseEvent):
     """Command acknowledged by this applied card mutation, when available."""
 
 
+class ModelEngineOrderChanged(BaseEvent):
+    """A person's engine order for one model was set or cleared."""
+
+    model_id: ModelId = Field(description="Name of the model the order is for.")
+    engine_order: list[str] | None = Field(
+        default=None,
+        description=(
+            "Backend tags, most preferred first. ``None`` means the model no "
+            "longer has an order of its own."
+        ),
+    )
+    mutation_command_id: CommandId | None = Field(
+        default=None, description="Command this change answers, when known."
+    )
+
+
+class ModelEngineOptionsSet(BaseEvent):
+    """Per-model engine package options for ``(model_id, backend_key)`` were set or cleared."""
+
+    model_id: ModelId = Field(description="Name of the model the options are for.")
+    backend_key: str = Field(
+        description="Engine name or backend lane tag the options apply to."
+    )
+    engine_options: dict[str, JsonValue] | None = Field(
+        default=None,
+        description=(
+            "Bounded package option map. ``None`` or empty means the entry was cleared."
+        ),
+    )
+    mutation_command_id: CommandId | None = Field(
+        default=None, description="Command this change answers, when known."
+    )
+
+
 class StagedModelEvicted(BaseEvent):
     """A store-deleted model whose staged copies every node should drop (#427).
 
@@ -299,6 +643,73 @@ class StewardActionProposalChanged(BaseEvent):
     proposal: StewardActionProposal
 
 
+class RestartRecoveryStarted(BaseEvent):
+    """What a restore is bringing back was settled or changed.
+
+    Sets ``State.restart_recovery_placements`` and, when present,
+    ``State.restart_recovery_intents``. The cold-start seed already carries
+    the count from the master's own record; this is ordered when the master
+    chooses a record and when it reconciles that record with what is running,
+    so a master promoted mid-restore can finish the same plan.
+    """
+
+    placements: int = Field(
+        ge=0, description="Placements the master is about to request from the record."
+    )
+    intents: tuple[PlacementIntent, ...] | None = Field(
+        default=None,
+        description=(
+            "The placements themselves, in order; None when only the count is "
+            "known."
+        ),
+    )
+
+    @field_validator("intents", mode="before")
+    @classmethod
+    def _coerce_intents(cls, value: object) -> object:
+        """Restore the immutable plan from JSON array wire values."""
+        if isinstance(value, list):
+            return tuple(cast("list[object]", value))
+        return value
+
+
+class DepartedPlacementsChanged(BaseEvent):
+    """The placements waiting for their machine to come back changed.
+
+    Replaces ``State.departed_placements`` with the master's current list. It
+    is ordered when a placement is torn down because a machine went away, and
+    again when such a placement is brought back, given up on, or outlives its
+    wait.
+    """
+
+    departed: tuple[DepartedPlacement, ...] = Field(
+        description="Every placement still waiting for its machine, oldest first."
+    )
+
+    @field_validator("departed", mode="before")
+    @classmethod
+    def _coerce_departed(cls, value: object) -> object:
+        """Restore the immutable list from JSON array wire values."""
+        if isinstance(value, list):
+            return tuple(cast("list[object]", value))
+        return value
+
+
+class RestartRecoveryCompleted(BaseEvent):
+    """The master finished restoring a cold-started cluster from its record.
+
+    Clears ``State.restart_recovery_pending`` so nodes resume keeping their
+    restart recovery records current, and clears the placement count.
+    """
+
+    restored_placements: int = Field(
+        ge=0, description="Placements re-requested from the record."
+    )
+    restored_proposals: int = Field(
+        ge=0, description="Steward proposals carried back from the record."
+    )
+
+
 Event = (
     TestEvent
     | TaskCreated
@@ -306,12 +717,24 @@ Event = (
     | TaskFailed
     | AudioCppPreparationRequested
     | AudioCppPreparationCompleted
+    | DemucsPreparationRequested
+    | DemucsPreparationCompleted
+    | AceStepPreparationRequested
+    | AceStepPreparationCompleted
     | TaskDeleted
     | TaskAcknowledged
     | InstanceCreated
     | InstanceFailureRecorded
     | InstanceDeleted
     | RunnerStatusUpdated
+    | EnginePackageNeedStated
+    | EnginePackageChangeRequested
+    | EnginePackageChangeCompleted
+    | EnginePackagePinSet
+    | EnginePackagePinRefused
+    | EnginePackageOperationRequested
+    | EnginePackageOperationCancelRequested
+    | EnginePackageOperationCompleted
     | NodeTimedOut
     | NodeGatheredInfo
     | NodeDownloadProgress
@@ -324,8 +747,13 @@ Event = (
     | TracingStateChanged
     | ModelTrustApprovalChanged
     | StewardActionProposalChanged
+    | RestartRecoveryStarted
+    | DepartedPlacementsChanged
+    | RestartRecoveryCompleted
     | CustomModelCardAdded
     | CustomModelCardDeleted
+    | ModelEngineOrderChanged
+    | ModelEngineOptionsSet
     | StagedModelEvicted
     | StateSnapshotHydrated
 )
@@ -335,6 +763,10 @@ _PERSISTED_CONTROL_EVENT_TYPES: tuple[type[BaseEvent], ...] = (
     TestEvent,
     AudioCppPreparationRequested,
     AudioCppPreparationCompleted,
+    DemucsPreparationRequested,
+    DemucsPreparationCompleted,
+    AceStepPreparationRequested,
+    AceStepPreparationCompleted,
     TaskCreated,
     TaskStatusUpdated,
     TaskFailed,
@@ -344,14 +776,27 @@ _PERSISTED_CONTROL_EVENT_TYPES: tuple[type[BaseEvent], ...] = (
     InstanceFailureRecorded,
     InstanceDeleted,
     RunnerStatusUpdated,
+    EnginePackageNeedStated,
+    EnginePackageChangeRequested,
+    EnginePackageChangeCompleted,
+    EnginePackagePinSet,
+    EnginePackagePinRefused,
+    EnginePackageOperationRequested,
+    EnginePackageOperationCancelRequested,
+    EnginePackageOperationCompleted,
     NodeTimedOut,
     TopologyEdgeCreated,
     TopologyEdgeDeleted,
     TracingStateChanged,
     ModelTrustApprovalChanged,
     StewardActionProposalChanged,
+    RestartRecoveryStarted,
+    RestartRecoveryCompleted,
+    DepartedPlacementsChanged,
     CustomModelCardAdded,
     CustomModelCardDeleted,
+    ModelEngineOrderChanged,
+    ModelEngineOptionsSet,
     StagedModelEvicted,
     StateSnapshotHydrated,
 )

@@ -352,9 +352,11 @@ async def test_stale_generated_card_is_superseded_by_curated(
     builtin_dir.mkdir()
     custom_dir.mkdir()
     (builtin_dir / "override-model.toml").write_text(
-        _MINIMAL_CARD.format(quantization="fp16")
+        "attention_head_dim = 256\n" + _MINIMAL_CARD.format(quantization="fp16")
     )
-    stale_revision = model_cards_module.CARD_GENERATOR_REVISION - 1
+    # Revision 3 predates published head widths and must not override the
+    # corrected cache geometry after an upgrade.
+    stale_revision = 3
     (custom_dir / "testorg--override-model.toml").write_text(
         _STAMPED_CARD.format(quantization="int4", generator_revision=stale_revision)
     )
@@ -363,6 +365,7 @@ async def test_stale_generated_card_is_superseded_by_curated(
 
     assert not card.is_custom, "the curated card must supersede a stale one"
     assert card.quantization == "fp16"
+    assert card.attention_head_dim == 256
 
 
 @pytest.mark.anyio
@@ -627,28 +630,6 @@ async def test_an_empty_catalog_does_not_refresh_on_every_read(
     assert len(refreshes) == 2
 
 
-def test_offline_flag_keeps_the_registry_out_of_reach(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``skulk --offline`` alone keeps the catalog off the network.
-
-    ``SKULK_OFFLINE`` is read once at import; the flag is set after that, so
-    the registry check asks ``offline_mode()`` each time.
-    """
-    from skulk.shared import constants
-
-    monkeypatch.setenv("SKULK_TESTS", "0")
-    monkeypatch.setattr(model_cards_module, "SKULK_MODEL_REGISTRY_ENABLED", True)
-    monkeypatch.setattr(constants, "SKULK_OFFLINE", False)
-    monkeypatch.setattr(constants, "_offline_flag", False)
-    assert model_cards_module._registry_enabled()
-
-    constants.set_offline_mode()
-
-    assert constants.offline_mode()
-    assert not model_cards_module._registry_enabled()
-
-
 @pytest.mark.anyio
 async def test_reloaded_generated_card_keeps_a_signed_alias_limit(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
@@ -725,8 +706,6 @@ def test_empty_catalog_names_a_disabled_registry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A disabled registry is its own cause, with its own remedy."""
-    from skulk.shared import constants
-
     warnings: list[str] = []
 
     class _Recorder:
@@ -737,8 +716,6 @@ def test_empty_catalog_names_a_disabled_registry(
     monkeypatch.setattr(model_cards_module, "_card_cache", {})
     monkeypatch.setattr(model_cards_module, "_empty_catalog_explained", False)
     monkeypatch.setattr(model_cards_module, "SKULK_MODEL_REGISTRY_ENABLED", False)
-    monkeypatch.setattr(constants, "SKULK_OFFLINE", False)
-    monkeypatch.setattr(constants, "_offline_flag", False)
 
     model_cards_module._explain_an_empty_catalog(registry_loaded=False)
 

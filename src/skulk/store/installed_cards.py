@@ -31,11 +31,18 @@ from pydantic import (
 )
 
 from skulk.shared.constants import SKULK_INSTALLED_CARD_RECORDS_DIR, SKULK_MODELS_DIR
-from skulk.shared.models.model_cards import ModelCard, ModelId
+from skulk.shared.models.model_cards import (
+    ModelCard,
+    ModelId,
+    same_authorized_model_card,
+)
 from skulk.shared.models.remote_code_approval import MODEL_TRUST_FAILURE_MARKER
 
 INSTALLED_CARD_RELATIVE_PATH = Path(".skulk") / "installed-card.json"
 """Reserved sidecar path copied with canonical and staged artifacts."""
+
+PRESERVATION_CAPTURE_NOTICE = b"Private owner capture. Original license/attribution may be incomplete. No redistribution rights, upstream authorship or runtime qualification are granted.\n"
+"""Exact receiver-owned notice allowed beside a preserved native data selection."""
 
 
 def installed_artifact_directory(model_id: ModelId, downloaded_path: Path) -> Path:
@@ -75,6 +82,8 @@ InstalledArtifactRole = Literal[
     "served_draft",
     "vllm_draft",
     "video_companion",
+    "image_component",
+    "music_component",
 ]
 
 
@@ -109,6 +118,37 @@ class InstalledFileManifestEntry(BaseModel):
 
 
 @final
+class PreservationEvidence(BaseModel):
+    """Receiver observations for an offline recovery, never a portable grant.
+
+    The original signed envelope is retained in the recovery home. A copied
+    observation does not enroll its signer or authorize another import.
+    """
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+
+    manifest_id: str = Field(
+        pattern=r"^[0-9a-f]{64}$", description="Verified owner manifest digest."
+    )
+    card_id: str = Field(
+        pattern=r"^card_[a-z2-7]{52}$", description="Original public card identity."
+    )
+    publication: Literal["owner-only", "registry-fresh", "registry-historical"] = Field(
+        description="Publication evidence checked independently of the owner signature."
+    )
+    file_coverage: Literal["complete-sha256", "partial-or-missing"] = Field(
+        description="Whether the original card binds every recovered file by SHA-256."
+    )
+    repository_code_authorized: bool = Field(
+        description="Separate local recovery decision about repository code."
+    )
+
+
+def _absent_preservation(value: PreservationEvidence | None) -> bool:
+    return value is None
+
+
+@final
 class InstalledCardRecord(BaseModel):
     """Complete local card and byte identity for one installed artifact.
 
@@ -120,7 +160,7 @@ class InstalledCardRecord(BaseModel):
 
     model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
 
-    schema_version: Literal[1, 2] = Field(
+    schema_version: Literal[1, 2, 3] = Field(
         default=1,
         description="Installed-card sidecar schema version.",
     )
@@ -139,6 +179,11 @@ class InstalledCardRecord(BaseModel):
     model_card: ModelCard = Field(
         description="Complete effective model card retained for offline operation."
     )
+    preservation: PreservationEvidence | None = Field(
+        default=None,
+        exclude_if=_absent_preservation,
+        description="Optional receiver recovery observations, not transferable trust or execution authority.",
+    )
     verification: InstalledCardVerification = Field(
         description=(
             "Evidence class binding the retained card to these bytes: signed "
@@ -153,7 +198,7 @@ class InstalledCardRecord(BaseModel):
         default=None,
         min_length=3,
         max_length=512,
-        description="Owning base-model alias for a companion artifact.",
+        description="Owning base-model alias; historical provenance, not exclusive ownership, for a shared native music data source.",
     )
     owner_card_id: str | None = Field(
         default=None,
@@ -210,6 +255,14 @@ class InstalledCardRecord(BaseModel):
 
         ModelId(self.artifact_model_id)
         ModelId(self.artifact_repository)
+        if (self.schema_version == 3) != (self.preservation is not None):
+            raise ValueError("preservation observations require installed-card schema 3")
+        if self.preservation is not None and self.verification == "registry_verified" and (
+            self.preservation.publication != "registry-fresh"
+            or self.preservation.file_coverage != "complete-sha256"
+            or self.preservation.card_id != self.model_card.registry_card_id
+        ):
+            raise ValueError("recovered registry verification requires fresh publication and complete original SHA-256 evidence")
         if self.owner_model_id is not None:
             ModelId(self.owner_model_id)
         if self.artifact_role == "base" and (
@@ -381,7 +434,15 @@ def build_file_manifest(
 
     resolved_root = model_directory.resolve()
     entries: list[InstalledFileManifestEntry] = []
-    for candidate in sorted(model_directory.rglob("*")):
+    # The manifest digest is compared across machines, so the order must not
+    # depend on the operating system. Windows orders native paths without
+    # regard to case, which put ``config.json`` before ``Llama-...gguf`` and
+    # gave the same files another digest there. Ordering by the POSIX form of
+    # the relative path keeps the order macOS and Linux have always produced.
+    for candidate in sorted(
+        model_directory.rglob("*"),
+        key=lambda path: PurePosixPath(path.relative_to(model_directory).as_posix()),
+    ):
         if candidate.is_symlink():
             raise ValueError(f"installed artifact contains symlink: {candidate}")
         if not candidate.is_file():
@@ -468,6 +529,14 @@ def companion_artifact_role(
 
     if owner_card.vision is not None and owner_card.vision.weights_repo == repository:
         return "vision_weights"
+    if owner_card.image is not None and repository != str(owner_card.artifact_repository) and any(
+        component.repository == repository for component in owner_card.image.components
+    ):
+        return "image_component"
+    if repository != str(owner_card.artifact_repository) and any(
+        source.repository == repository for source in owner_card.native_music_artifact_sources()
+    ):
+        return "music_component"
     runtime = owner_card.runtime
     if runtime is not None:
         if runtime.mtp_sidecar_repo == repository:
@@ -488,6 +557,50 @@ def companion_artifact_role(
     )
 
 
+def _native_manifest_matches(
+    files: tuple[InstalledFileManifestEntry, ...],
+    card: ModelCard,
+    repository: str,
+    revision: str | None,
+) -> bool:
+    """Require the complete exact source selection, including original tensor pins."""
+    if not card.native_music_artifact_sources():
+        return True
+    expected = card.native_music_files_for_source(repository, revision)
+    observed = {item.path: item for item in files}
+    # Recovery adds this one fixed receiver-owned notice. It must not broaden
+    # the native selection to arbitrary repository files or executable code.
+    notice = observed.pop(".foxlight-capture-notice.txt", None)
+    if notice is not None and (
+        notice.size_bytes != len(PRESERVATION_CAPTURE_NOTICE)
+        or notice.sha256 != hashlib.sha256(PRESERVATION_CAPTURE_NOTICE).hexdigest()
+    ):
+        return False
+    return bool(expected) and set(observed) == {item.path for item in expected} and all(
+        observed[item.path].size_bytes == item.size_bytes
+        and (item.object_id is None or not item.object_id.startswith("sha256:")
+            or item.object_id == "sha256:" + observed[item.path].sha256)
+        for item in expected
+    )
+
+
+def _native_git_objects_match(
+    directory: Path, card: ModelCard, repository: str, revision: str | None
+) -> bool:
+    """Bind small Hub Git blobs when first capturing or independently receiving bytes."""
+    for item in card.native_music_files_for_source(repository, revision):
+        if item.object_id is None or not item.object_id.startswith("git-sha1:"):
+            continue
+        digest = hashlib.sha1(usedforsecurity=False)
+        digest.update(f"blob {item.size_bytes}\0".encode())
+        with (directory / item.path).open("rb") as handle:
+            while chunk := handle.read(1024 * 1024):
+                digest.update(chunk)
+        if item.object_id != "git-sha1:" + digest.hexdigest():
+            return False
+    return True
+
+
 def build_installed_card_record(
     model_directory: Path,
     model_card: ModelCard,
@@ -503,12 +616,17 @@ def build_installed_card_record(
     artifact_file: str | None = None,
     artifact_format: str | None = None,
     file_manifest: tuple[InstalledFileManifestEntry, ...] | None = None,
+    previous_record: InstalledCardRecord | None = None,
 ) -> InstalledCardRecord:
     """Create an honest installed-card record from local bytes and card truth.
 
     ``file_manifest`` may reuse a previously verified size-complete manifest
     during a metadata-only card refresh. New downloads and imports omit it and
     hash the artifact bytes before first publication.
+
+    ``previous_record`` may retain observations from this receiver's installed
+    state during an unchanged metadata refresh. Never supply an archive or
+    peer's record here as a substitute for independent receiving verification.
     """
 
     files = file_manifest or build_file_manifest(model_directory)
@@ -519,6 +637,14 @@ def build_installed_card_record(
         if artifact_revision is _ArtifactRevisionDefault.OMITTED
         else artifact_revision
     )
+    if model_card.native_music_artifact_sources():
+        expected_role = "base" if effective_repository == str(model_card.artifact_repository) else "music_component"
+        if artifact_role != expected_role:
+            raise ValueError("native music installed artifact role disagrees with its owning card")
+    if not _native_manifest_matches(files, model_card, effective_repository, effective_revision) or not _native_git_objects_match(
+        model_directory, model_card, effective_repository, effective_revision
+    ):
+        raise ValueError("native music installed artifact lacks its complete exact source selection")
     revision_verified = (
         model_card.registry_card_id is not None
         and effective_revision is not None
@@ -544,7 +670,7 @@ def build_installed_card_record(
             effective_artifact_file = model_card.gguf_file
         elif artifact_role == "served_draft" and model_card.runtime is not None:
             effective_artifact_file = model_card.runtime.served_spec_draft_file
-    return InstalledCardRecord(
+    record = InstalledCardRecord(
         schema_version=2 if model_card.artifact_bundle is not None else 1,
         installed_identity=installed_identity,
         artifact_model_id=artifact_model_id or str(model_card.model_id),
@@ -567,6 +693,40 @@ def build_installed_card_record(
         files=files,
         captured_at=datetime.now(UTC),
     )
+    metadata = {"schema_version", "captured_at", "preservation", "model_card"}
+    if (
+        previous_record is not None
+        and previous_record.preservation is not None
+        and same_authorized_model_card(previous_record.model_card, record.model_card)
+        and previous_record.model_dump(exclude=metadata) == record.model_dump(exclude=metadata)
+    ):
+        # This remains the original capture observation, not a new proof or a
+        # new repository-code grant from a metadata-only refresh.
+        return record.model_copy(update={
+            "schema_version": 3,
+            "preservation": previous_record.preservation,
+            "captured_at": previous_record.captured_at,
+        })
+    return record
+
+
+def _fs_path(path: Path) -> Path:
+    """Return a Win32 extended-length ``Path`` when ``path`` approaches ``MAX_PATH``.
+
+    Model store and staging directories embed the repository name, a 40-hex
+    revision, and a bundle identifier, so sidecar paths under a default Windows
+    profile routinely cross 259 characters when ``LongPathsEnabled`` is off.
+    Prefixing normalized absolute Win32 paths with ``\\\\?\\`` lifts the Win32
+    file API limit to 32,767 characters without administrator policy changes.
+    """
+    if os.name != "nt":
+        return path
+    raw = os.path.abspath(os.fspath(path))
+    if raw.startswith("\\\\?\\") or len(raw) < 230:
+        return path
+    if raw.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + raw[2:])
+    return Path("\\\\?\\" + raw)
 
 
 def installed_card_path(model_directory: Path) -> Path:
@@ -581,16 +741,18 @@ def _replace_text_atomically(destination: Path, text: str) -> None:
     Two writers in one process, such as a model store finishing a download
     while the artifact inventory associates the same directory, once shared a
     PID-named temporary file, so the second rename found it already consumed
-    and failed the download. A per-write name keeps concurrent writers
-    independent; the last rename wins with a complete record either way.
+    and failed the download. A compact per-write name keeps concurrent writers
+    independent without pushing deep Windows model directories past ``MAX_PATH``.
     """
 
-    temporary = destination.with_name(
-        f".{destination.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    stem = destination.name[:16]
+    temporary = _fs_path(
+        destination.with_name(f".{stem}.{uuid.uuid4().hex[:12]}.tmp")
     )
+    target = _fs_path(destination)
     try:
-        temporary.write_text(text)
-        temporary.replace(destination)
+        temporary.write_text(text, encoding="utf-8")
+        temporary.replace(target)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -599,7 +761,7 @@ def write_installed_card(model_directory: Path, record: InstalledCardRecord) -> 
     """Atomically persist ``record`` beside its artifact files."""
 
     destination = installed_card_path(model_directory)
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    _fs_path(destination.parent).mkdir(parents=True, exist_ok=True)
     _replace_text_atomically(destination, record.model_dump_json(indent=2))
     return destination
 
@@ -645,7 +807,7 @@ def write_installed_card_with_fallback(
 def read_installed_card(model_directory: Path) -> InstalledCardRecord | None:
     """Load a local installed-card record, returning ``None`` when absent."""
 
-    path = installed_card_path(model_directory)
+    path = _fs_path(installed_card_path(model_directory))
     if not path.is_file():
         return None
     return InstalledCardRecord.model_validate_json(path.read_bytes(), strict=False)
@@ -857,6 +1019,25 @@ def require_registry_installed_artifact(
         )
 
 
+def installed_artifact_deleted(record: InstalledCardRecord, deleted: frozenset[str]) -> bool:
+    """Apply deletion intent without revoking independently shared native data.
+
+    Args:
+        record: Complete retained source/card association.
+        deleted: Durable aliases explicitly removed by the operator.
+
+    Native source records retain a historical owner for provenance. Deleting
+    that model does not delete a data-only source serving other exact owners;
+    deleting the source alias itself still prevents automatic resurrection.
+    """
+    shared_native = record.artifact_role == "music_component" and bool(
+        record.model_card.native_music_files_for_source(record.artifact_repository, record.artifact_revision)
+    )
+    return record.artifact_model_id in deleted or (
+        record.owner_model_id in deleted and not shared_native
+    )
+
+
 def companion_owner_matches(record: InstalledCardRecord, owner_card: ModelCard) -> bool:
     """Whether an installed companion record serves ``owner_card``.
 
@@ -872,6 +1053,13 @@ def companion_owner_matches(record: InstalledCardRecord, owner_card: ModelCard) 
             record.artifact_repository,
             record.artifact_revision,
         ) in owner_card.external_video_companions()
+    if record.artifact_role == "music_component":
+        expected = owner_card.native_music_files_for_source(record.artifact_repository, record.artifact_revision)
+        return (
+            bool(expected)
+            and record.artifact_repository != str(owner_card.artifact_repository)
+            and expected == record.model_card.native_music_files_for_source(record.artifact_repository, record.artifact_revision)
+        )
     if owner_card.registry_card_id is not None:
         return record.owner_card_id == owner_card.registry_card_id
     return record.model_card == owner_card
@@ -921,6 +1109,18 @@ def verify_installed_card(
 ) -> bool:
     """Verify path boundaries, sizes and optionally hashes for one sidecar."""
 
+    if not _native_manifest_matches(record.files, record.model_card, record.artifact_repository, record.artifact_revision):
+        return False
+    if record.model_card.native_music_artifact_sources():
+        expected_role = "base" if record.artifact_repository == str(record.model_card.artifact_repository) else "music_component"
+        if record.artifact_role != expected_role:
+            return False
+        aliases = {str(record.model_card.model_id)} if expected_role == "base" else {
+            record.artifact_repository, *(str(source.model_id()) for source in record.model_card.native_music_artifact_sources()
+                if (source.repository, source.revision) == (record.artifact_repository, record.artifact_revision))
+        }
+        if record.artifact_model_id not in aliases:
+            return False
     resolved_root = model_directory.resolve()
     for entry in record.files:
         candidate = (resolved_root / entry.path).resolve()
@@ -930,6 +1130,12 @@ def verify_installed_card(
             if candidate.stat().st_size != entry.size_bytes:
                 return False
             if verify_hashes and _sha256_file(candidate) != entry.sha256:
+                return False
+        except OSError:
+            return False
+    if verify_hashes:
+        try:
+            if not _native_git_objects_match(resolved_root, record.model_card, record.artifact_repository, record.artifact_revision):
                 return False
         except OSError:
             return False
@@ -997,6 +1203,9 @@ def refresh_registry_installed_card_if_same_artifact(
         required_files.extend(
             (item.path, item.size_bytes) for item in model_card.artifact_bundle.files
         )
+    if model_card.image is not None:
+        required_files.extend((item.path, item.size_bytes) for item in model_card.image.files_for_source(str(model_card.artifact_repository), model_card.source_revision))
+    required_files.extend((item.path, item.size_bytes) for item in model_card.native_music_files_for_source(str(model_card.artifact_repository), model_card.source_revision))
     if model_card.gguf_file is not None:
         required_files.append((model_card.gguf_file, None))
     if model_card.vision is not None and model_card.vision.projector_file is not None:
@@ -1025,6 +1234,7 @@ def refresh_registry_installed_card_if_same_artifact(
         artifact_revision=model_card.source_revision,
         artifact_file=model_card.gguf_file,
         file_manifest=retained.files,
+        previous_record=retained,
     )
     write_installed_card_with_fallback(model_directory, refreshed)
     return refreshed
@@ -1070,6 +1280,52 @@ def verify_installed_file(
         return False
 
 
+def indexed_recovery_artifact(root: Path, model_id: ModelId) -> Path | None:
+    """Resolve only a complete recovery artifact referenced by the local index.
+
+    Reads local state without constructing another store owner or discovering
+    unindexed staging. The ordinary loader still checks its selected revision,
+    card identity and layout before use.
+    """
+    from skulk.store.model_store import (
+        StoreRegistryIndex,
+        read_reconciliation_tombstones,
+    )
+
+    try:
+        index = StoreRegistryIndex.model_validate_json(
+            (root / "registry.json").read_bytes()
+        )
+        entry = index.entries.get(str(model_id))
+        if entry is None or entry.installed_card is None:
+            return None
+        parts = Path(entry.store_path).parts
+        if (
+            len(parts) != 4
+            or parts[0] != ".recoveries"
+            or len(parts[1]) != 64
+            or any(c not in "0123456789abcdef" for c in parts[1])
+            or parts[2] != "model-store"
+            or parts[3] != model_id.normalize()
+        ):
+            return None
+        record = entry.installed_card
+        deleted = read_reconciliation_tombstones(root)
+        path = root / entry.store_path
+        if (
+            record.artifact_model_id != str(model_id)
+            or record.preservation is None
+            or installed_artifact_deleted(record, deleted)
+            or not path.resolve().is_relative_to(root.resolve())
+            or read_installed_card(path) != record
+            or not verify_installed_card(path, record)
+        ):
+            return None
+        return path
+    except (OSError, ValueError):
+        return None
+
+
 def discover_installed_cards(roots: Iterable[Path]) -> list[InstalledCardRecord]:
     """Discover complete installed records below model-search roots.
 
@@ -1081,7 +1337,29 @@ def discover_installed_cards(roots: Iterable[Path]) -> list[InstalledCardRecord]
     for root in roots:
         if not root.is_dir():
             continue
-        for model_directory in root.iterdir():
+        # Recovery commits one nested closure through the authoritative index;
+        # its hidden staging/generation directories are never scanned blindly.
+        from skulk.store.model_store import (
+            StoreRegistryIndex,
+            read_reconciliation_tombstones,
+        )
+
+        candidates = list(root.iterdir())
+        tombstones = read_reconciliation_tombstones(root)
+        index_path = root / "registry.json"
+        if index_path.is_file():
+            try:
+                index = StoreRegistryIndex.model_validate_json(index_path.read_bytes())
+                for entry in index.entries.values():
+                    candidate = root / entry.store_path
+                    if (
+                        candidate.resolve().is_relative_to(root.resolve())
+                        and candidate.resolve() != root.resolve()
+                    ):
+                        candidates.append(candidate)
+            except (OSError, ValueError):
+                pass
+        for model_directory in candidates:
             if not model_directory.is_dir() or model_directory.name.startswith("."):
                 continue
             try:
@@ -1089,6 +1367,8 @@ def discover_installed_cards(roots: Iterable[Path]) -> list[InstalledCardRecord]
             except (OSError, ValueError):
                 continue
             if record is None or not verify_installed_card(model_directory, record):
+                continue
+            if installed_artifact_deleted(record, tombstones):
                 continue
             records_by_identity.setdefault(record.installed_identity, record)
     return list(records_by_identity.values())
@@ -1152,6 +1432,11 @@ def associate_installed_card(
                 ]
             )
         companion_candidates.extend(card.external_video_companions())
+        companion_candidates.extend(
+            (source.repository, source.revision)
+            for source in card.native_music_artifact_sources()
+            if source.repository != str(card.artifact_repository)
+        )
         for repository, revision in companion_candidates:
             if repository is None or not _artifact_directory_matches(
                 directory_name, ModelId(repository), revision
@@ -1254,6 +1539,16 @@ def _legacy_companion_artifact_is_complete(
             candidate.is_file() and candidate.stat().st_size > 0
             for candidate in model_directory.rglob("*.safetensors")
         )
+    if artifact_role == "image_component":
+        expected = [item for component in (card.image.components if card.image is not None else ())
+            if _artifact_directory_matches(model_directory.name, ModelId(component.repository), component.revision)
+            for item in component.files]
+        return bool(expected) and all((model_directory / item.path).is_file() and (model_directory / item.path).stat().st_size == item.size_bytes for item in expected)
+    if artifact_role == "music_component":
+        expected = [item for source in card.native_music_artifact_sources()
+            if _artifact_directory_matches(model_directory.name, ModelId(source.repository), source.revision)
+            for item in source.files]
+        return bool(expected) and all((model_directory / item.path).is_file() and (model_directory / item.path).stat().st_size == item.size_bytes for item in expected)
     if artifact_role == "video_companion":
         # A video companion repository is staged as exactly the files the
         # card names from it, not as a model directory.

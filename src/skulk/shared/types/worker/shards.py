@@ -1,11 +1,19 @@
+from collections.abc import Iterable
 from enum import Enum
-from typing import TypeAlias, final
+from typing import TypeAlias, cast, final
 
-from pydantic import Field
+from pydantic import Field, JsonValue, field_validator
 
+from skulk.shared.models.engine_memory_settings import EngineMemorySettings
 from skulk.shared.models.llama_server_settings import LlamaServerSettings
 from skulk.shared.models.model_cards import ModelCard
+from skulk.shared.models.native_music_runtime import NativeMusicModelPolicy
+from skulk.shared.models.separation_runtime import DemucsModelPolicy
 from skulk.utils.pydantic_ext import TaggedModel
+
+
+def _is_none(value: object) -> bool:
+    return value is None
 
 
 class Sharding(str, Enum):
@@ -34,11 +42,48 @@ class BaseShardMetadata(TaggedModel):
     resolved_backend: str | None = None
     resolved_engine_build: str | None = Field(
         default=None,
-        description="Exact music engine build observed by placement and required at sidecar launch.",
+        description="Exact native engine build selected by placement and required at sidecar launch.",
+    )
+    engine_options: dict[str, JsonValue] = Field(
+        default_factory=dict,
+        description="Resolved engine package options stamped by placement for both memory estimation and load.",
+    )
+    engine_options_digest: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{64}$",
+        description="SHA-256 of canonical resolved engine_options JSON, verified against drift before estimate and load.",
+    )
+    engine_chat_features: tuple[str, ...] | None = Field(
+        default=None,
+        exclude_if=_is_none,
+        description=(
+            "Negotiated chat dialect features stamped by placement for the "
+            "selected Schema 2 engine package build so running instances retain "
+            "their exact feature contract across later lane activations or rollbacks."
+        ),
+    )
+
+    @field_validator("engine_chat_features", mode="before")
+    @classmethod
+    def _coerce_engine_chat_features(cls, value: object) -> object:
+        if isinstance(value, list):
+            return tuple(cast("Iterable[object]", value))
+        return value
+    memory_settings: EngineMemorySettings | None = Field(
+        default=None,
+        description="Effective engine/cache settings captured for shared memory admission and verified before allocation.",
     )
     llama_server_settings: LlamaServerSettings | None = Field(
         default=None,
         description="Node serving settings captured by placement for memory admission.",
+    )
+    separation_policy: DemucsModelPolicy | None = Field(
+        default=None,
+        description="Exact native separator device, artifact, FP32, thread and forward-window policy assessed at placement and rechecked before load.",
+    )
+    native_music_policy: NativeMusicModelPolicy | None = Field(
+        default=None,
+        description="Exact native music data, runtime payload, component precision and target-workload ceiling assessed at placement and reverified against observed selected files before load.",
     )
 
     # Error handling; equivalent to monkey-patch, but we can't monkey-patch runner.py

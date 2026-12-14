@@ -46,7 +46,9 @@ from skulk.worker.engines.mlx.generator.generate import (
     set_native_vision_inputs,
     slice_native_pixel_values_for_uncached_suffix,
 )
+from skulk.worker.engines.mlx.generator.reasoning_count import ReasoningTokenCount
 from skulk.worker.engines.mlx.utils_mlx import (
+    detect_thinking_prompt_suffix,
     fix_unmatched_think_end_tokens,
     system_prompt_token_count,
 )
@@ -108,6 +110,7 @@ def resolve_request_vision(
             task_id=task_id,
             enable_thinking=task_params.enable_thinking,
             reasoning_effort=task_params.reasoning_effort,
+            tools=task_params.tools,
         )
     except VisionPreprocessingError:
         raise
@@ -126,6 +129,35 @@ def _stop_sequences(task_params: TextGenerationTaskParams) -> list[str]:
     return task_params.stop
 
 
+# mlx-lm's BatchGenerator exposes no public cumulative counters, so these two
+# readers are the only places Skulk touches its private bookkeeping. mlx-lm
+# 0.32.2 moved the loose ``_prompt_time_counter`` / ``_steps_counter`` fields
+# into one never-decreasing ``_counters`` record; the next rename must fail
+# test_upstream_batch_counters, not every generation on the fleet.
+def upstream_prompt_seconds(generator: MlxBatchGenerator) -> float:
+    """Seconds the upstream generator has spent in prompt processing, cumulatively.
+
+    Args:
+        generator: The mlx-lm ``BatchGenerator`` driving generation.
+
+    Returns:
+        The never-decreasing prompt-processing time upstream has counted.
+    """
+    return generator._counters.prompt_time
+
+
+def upstream_decode_steps(generator: MlxBatchGenerator) -> int:
+    """Decode steps the upstream generator has taken, cumulatively.
+
+    Args:
+        generator: The mlx-lm ``BatchGenerator`` driving generation.
+
+    Returns:
+        The never-decreasing count of decoding steps upstream has taken.
+    """
+    return generator._counters.generation_steps
+
+
 @dataclass
 class _EngineTask:
     uid: int
@@ -141,8 +173,11 @@ class _EngineTask:
     completion_tokens: int = 0
     generation_start_time: float = 0.0
     generation_time_at_start: float = 0.0
-    in_thinking: bool = False
-    reasoning_tokens: int = 0
+    reasoning: ReasoningTokenCount = field(
+        default_factory=lambda: ReasoningTokenCount(
+            think_start_id=None, think_end_id=None
+        )
+    )
     prefill_tps: float = 0.0
     media_regions: list[MediaRegion] = field(default_factory=list)
 
@@ -161,8 +196,8 @@ class SkulkBatchGenerator:
     _mlx_gen: MlxBatchGenerator = field(init=False)
     _active_tasks: dict[int, _EngineTask] = field(default_factory=dict, init=False)
     # Cumulative wall time spent inside _mlx_gen.next(). Generation time is
-    # derived as (this - upstream's _prompt_time_counter), mirroring how
-    # mlx-lm 0.31.3's own stats() context manager computes it — the split
+    # derived as (this - upstream's cumulative prompt time), mirroring how
+    # mlx-lm's own stats() context manager computes it — the split
     # BatchGenerator no longer keeps a continuously-updated
     # _stats.generation_time field.
     _next_time_total: float = field(default=0.0, init=False)
@@ -181,7 +216,7 @@ class SkulkBatchGenerator:
 
     def _generation_time(self) -> float:
         """Total generation seconds so far (next() wall time minus prompt time)."""
-        return self._next_time_total - self._mlx_gen._prompt_time_counter
+        return self._next_time_total - upstream_prompt_seconds(self._mlx_gen)
 
     @property
     def has_work(self) -> bool:
@@ -406,6 +441,12 @@ class SkulkBatchGenerator:
             matched_index=matched_index,
             cache_snapshots=cache_snapshots or None,
             detokenizer=self.tokenizer.detokenizer,
+            reasoning=ReasoningTokenCount.for_tokenizer(
+                self.tokenizer,
+                starts_in_thinking=detect_thinking_prompt_suffix(
+                    prompt, self.tokenizer
+                ),
+            ),
             on_generation_token=on_generation_token,
             generation_start_time=time.perf_counter(),
             prefill_tps=_prefill_tps,
@@ -451,14 +492,7 @@ class SkulkBatchGenerator:
             state.generated_text_parts.append(text)
             state.potential_stop_sequence_text += text
 
-            think_start = self.tokenizer.think_start
-            think_end = self.tokenizer.think_end
-            if think_start is not None and text == think_start:
-                state.in_thinking = True
-            elif think_end is not None and text == think_end:
-                state.in_thinking = False
-            if state.in_thinking:
-                state.reasoning_tokens += 1
+            state.reasoning.add(int(response.token))
 
             finish_reason: FinishReason | None = cast(
                 FinishReason | None, response.finish_reason
@@ -527,7 +561,7 @@ class SkulkBatchGenerator:
                         cached_tokens=state.prefix_hit_length
                     ),
                     completion_tokens_details=CompletionTokensDetails(
-                        reasoning_tokens=state.reasoning_tokens
+                        reasoning_tokens=state.reasoning.tokens
                     ),
                 )
 
@@ -547,6 +581,11 @@ class SkulkBatchGenerator:
             )
 
             if is_done:
+                if response.finish_reason is None:
+                    # A user-supplied stop sequence ended this task before MLX
+                    # hit EOS or max_tokens; remove the UID from BatchGenerator
+                    # so its Metal KV cache and decode slot are released now.
+                    self._mlx_gen.remove([response.uid])
                 del self._active_tasks[response.uid]
             elif (
                 max_stop_len > 0
@@ -558,7 +597,7 @@ class SkulkBatchGenerator:
 
         _step_elapsed = time.perf_counter() - _step_tic
         _overhead = _step_elapsed - _next_elapsed
-        if self._mlx_gen._steps_counter % 64 == 0 and responses:
+        if upstream_decode_steps(self._mlx_gen) % 64 == 0 and responses:
             logger.debug(
                 f"step overhead: {_overhead * 1000:.2f}ms (next={_next_elapsed * 1000:.2f}ms total={_step_elapsed * 1000:.2f}ms)"
             )

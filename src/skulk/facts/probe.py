@@ -13,7 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal, cast, final
 
@@ -21,17 +21,25 @@ from loguru import logger
 
 from skulk.shared.types.node_facts import (
     AudioCppProbe,
+    AudioCppSpeechLane,
     EngineBinaryFact,
     EngineBinaryState,
     GpuDeviceFact,
     LlamaServerDeviceProbe,
     NodeFacts,
+    StableDiffusionCppProbe,
 )
 
 # Import lazily-safe helpers from the existing collectors rather than growing
 # sibling probe logic (#614: nobody probes ad hoc; existing gatherers become
 # sources for this one record).
 from skulk.utils.info_gatherer.nvidia_gpu import NvmlLike, load_nvml
+from skulk.utils.info_gatherer.system_info import observe_apple_chip
+from skulk.utils.info_gatherer.windows_gpu import (
+    DxgiAdapterReading,
+    dxgi_gpu_facts,
+    read_dxgi_adapters,
+)
 
 
 @final
@@ -42,6 +50,7 @@ class _MemoryInfoLike:
 
 
 _DRM_ROOT = Path("/sys/class/drm")
+_KFD_ROOT = Path("/sys/class/kfd/kfd/topology/nodes")
 
 # Filesystem markers that an NVIDIA device is present even when NVML is not
 # importable: the kernel driver's proc node, the device nodes udev creates, and
@@ -53,9 +62,10 @@ _NVIDIA_PRESENCE_PATHS = (
 )
 
 # How long `llama-server --list-devices` may take before we call the probe
-# failed. CUDA context initialization on a cold driver can take several
-# seconds; a hung binary must not stall node startup indefinitely.
-_LIST_DEVICES_TIMEOUT_SECONDS = 20.0
+# failed. CUDA context initialization on a cold driver takes several seconds,
+# and on Windows a cold Smart App Control / Defender scan of ggml-vulkan.dll
+# or ggml-cuda.dll plus ICD initialization was measured at ~18.5s on first run.
+_LIST_DEVICES_TIMEOUT_SECONDS = 45.0 if sys.platform == "win32" else 20.0
 
 # Device lines look like "  CUDA0: NVIDIA A100 80GB PCIe (81037 MiB, ...)" /
 # "  Vulkan0: AMD Radeon Graphics (RADV GFX1151) ...". The backend prefix maps
@@ -66,6 +76,9 @@ _DEVICE_PREFIX_TO_COMPUTE = {
     "vulkan": "vulkan",
     "rocm": "rocm",
     "hip": "rocm",
+    # llama.cpp's Metal backend names its devices "MTL0"; the macOS build's
+    # Metal lane serves embeddings (derivation advertises it on macOS only).
+    "mtl": "metal",
 }
 
 _AUDIO_CPP_DEVICE_COMPUTES = {
@@ -85,12 +98,82 @@ def probe_audio_cpp(binary: str) -> AudioCppProbe:
     A compiled backend is advertised only when its device actually enumerates.
     A loader error, bad source revision, or timeout leaves the engine absent.
     """
+    from skulk.provisioning.audio_cpp import (
+        AUDIO_CPP_SOURCE_REVISION,
+        verified_cached_audio_cpp_binary,
+    )
+
+    # Upstream's v0.8.2 CLI prints a short git revision. Trust that abbreviated
+    # output only for a binary reverified against our immutable wheel pin.
+    return _probe_audio_cpp_server(
+        binary,
+        revision_matches=lambda printed: printed == AUDIO_CPP_SOURCE_REVISION
+        or (
+            AUDIO_CPP_SOURCE_REVISION.startswith(printed)
+            and verified_cached_audio_cpp_binary(Path(binary))
+        ),
+        revision_mismatch_detail=(
+            "audio.cpp source revision differs from the pinned v0.8.2 build"
+        ),
+    )
+
+
+def probe_audio_cpp_speech(binary: str) -> AudioCppProbe:
+    """Verify an audio.cpp speech server answers version and device probes.
+
+    The speech server is a separate pinned build from the music server. Its
+    CLI prints an abbreviated commit, so a printed revision of at least seven
+    characters that prefixes the pin is accepted. That is a check against a
+    server of another release, not an integrity check: a managed install is
+    bound to its wheel's digest, and an executable an operator names is the
+    operator's to vouch for.
+    """
+    from skulk.provisioning.audio_cpp_speech import (
+        AUDIO_CPP_SPEECH_SOURCE_RELEASE,
+        AUDIO_CPP_SPEECH_SOURCE_REVISION,
+        speech_server_environment,
+    )
+
+    return _probe_audio_cpp_server(
+        binary,
+        revision_matches=lambda printed: len(printed) >= 7
+        and AUDIO_CPP_SPEECH_SOURCE_REVISION.startswith(printed),
+        revision_mismatch_detail=(
+            "audio.cpp source revision differs from the pinned "
+            f"{AUDIO_CPP_SPEECH_SOURCE_RELEASE} speech build"
+        ),
+        environment=speech_server_environment(binary=Path(binary)),
+    )
+
+
+def _probe_audio_cpp_server(
+    binary: str,
+    *,
+    revision_matches: Callable[[str], bool],
+    revision_mismatch_detail: str,
+    environment: Mapping[str, str] | None = None,
+) -> AudioCppProbe:
+    """Run one audio.cpp server's version and device probes against a pin."""
+    env = dict(os.environ if environment is None else environment)
+    if sys.platform == "win32":
+        lib_dir = Path(binary).parent.parent / "lib"
+        if lib_dir.is_dir():
+            existing = env.get("PATH", "")
+            env["PATH"] = f"{lib_dir}{os.pathsep}{existing}" if existing else str(lib_dir)
     try:
         version = subprocess.run(  # noqa: S603 - configured executable
-            [binary, "--version"], capture_output=True, text=True, timeout=20
+            [binary, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=_LIST_DEVICES_TIMEOUT_SECONDS,
+            env=env,
         )
         devices = subprocess.run(  # noqa: S603 - configured executable
-            [binary, "--list-devices"], capture_output=True, text=True, timeout=30
+            [binary, "--list-devices"],
+            capture_output=True,
+            text=True,
+            timeout=max(30.0, _LIST_DEVICES_TIMEOUT_SECONDS),
+            env=env,
         )
     except (OSError, subprocess.SubprocessError) as error:
         return AudioCppProbe(outcome="failed", detail=str(error)[:400])
@@ -111,22 +194,9 @@ def probe_audio_cpp(binary: str) -> AudioCppProbe:
                 "cuBLAS, and NCCL libraries: " + detail
             )
         return AudioCppProbe(outcome="failed", detail=detail[:400])
-    from skulk.provisioning.audio_cpp import (
-        AUDIO_CPP_SOURCE_REVISION,
-        verified_cached_audio_cpp_binary,
-    )
-
     revision = re.search(r"(?m)^git: ([0-9a-f]+)(?:\s|$)", version.stdout)
-    # Upstream's v0.8.2 CLI prints a short git revision. Trust that abbreviated
-    # output only for a binary reverified against our immutable wheel pin.
-    if revision is None or (
-        revision.group(1) != AUDIO_CPP_SOURCE_REVISION
-        and not (
-            AUDIO_CPP_SOURCE_REVISION.startswith(revision.group(1))
-            and verified_cached_audio_cpp_binary(Path(binary))
-        )
-    ):
-        return AudioCppProbe(outcome="failed", detail="audio.cpp source revision differs from the pinned v0.8.2 build")
+    if revision is None or not revision_matches(revision.group(1)):
+        return AudioCppProbe(outcome="failed", detail=revision_mismatch_detail)
     compiled = {
         token.strip().lower()
         for line in version.stdout.splitlines()
@@ -146,8 +216,38 @@ def probe_audio_cpp(binary: str) -> AudioCppProbe:
         if compute in observed and (compute if compute != "rocm" else "hip") in compiled
     )
     if not computes:
-        return AudioCppProbe(outcome="failed", detail="audio.cpp reported no usable compute device")
+        return AudioCppProbe(
+            outcome="failed", detail="audio.cpp reported no usable compute device"
+        )
     return AudioCppProbe(outcome="ready", computes=computes)
+
+
+def _audio_cpp_speech_lanes(env: Mapping[str, str]) -> tuple[AudioCppSpeechLane, ...]:
+    """Probe each configured audio.cpp speech server; none configured, none listed."""
+    from skulk.provisioning.audio_cpp_speech import (
+        AUDIO_CPP_SPEECH_VARIANTS,
+        audio_cpp_speech_model_specs,
+        bin_env_var_for_variant,
+    )
+
+    lanes: list[AudioCppSpeechLane] = []
+    for variant in AUDIO_CPP_SPEECH_VARIANTS:
+        binary = _binary_fact(bin_env_var_for_variant(variant), env)
+        if binary.state == "not_configured":
+            continue
+        probe = AudioCppProbe()
+        if binary.state == "ok":
+            assert binary.configured_path is not None
+            probe = probe_audio_cpp_speech(binary.configured_path)
+            if probe.outcome == "ready":
+                try:
+                    audio_cpp_speech_model_specs(
+                        Path(binary.configured_path), environ=env
+                    )
+                except (OSError, RuntimeError) as error:
+                    probe = AudioCppProbe(outcome="failed", detail=str(error)[:400])
+        lanes.append(AudioCppSpeechLane(variant=variant, binary=binary, probe=probe))
+    return tuple(lanes)
 
 
 def _nvidia_gpu_facts(nvml: NvmlLike | None) -> tuple[GpuDeviceFact, ...]:
@@ -243,7 +343,47 @@ def _amd_pci_device_id(device: Path) -> str | None:
     return f"{vendor:04x}:{chip:04x}"
 
 
-def _amd_gpu_facts(drm_root: Path) -> tuple[GpuDeviceFact, ...]:
+def _amd_gpu_architecture(device: Path, kfd_root: Path) -> str | None:
+    """Read an unambiguous kernel ISA target for this PCI chip without a vendor SDK.
+
+    KFD's gfx_target_version describes instruction compatibility; graphics IP
+    revision and marketing names do not. Missing/ambiguous facts stay unknown.
+    """
+    identity = _amd_pci_device_id(device)
+    if identity is None:
+        return None
+    chip = int(identity.split(":")[1], 16)
+    targets: set[str] = set()
+    try:
+        properties_paths = sorted(kfd_root.glob("[0-9]*/properties"))
+    except OSError:
+        return None
+    for properties in properties_paths:
+        try:
+            values = {
+                parts[0]: int(parts[1], 0)
+                for line in properties.read_text().splitlines()
+                if len(parts := line.split()) == 2
+            }
+        except (OSError, ValueError):
+            continue
+        version = values.get("gfx_target_version", 0)
+        if (
+            values.get("vendor_id") != 0x1002
+            or values.get("device_id") != chip
+            or version <= 0
+        ):
+            continue
+        major, remainder = divmod(version, 10000)
+        minor, stepping = divmod(remainder, 100)
+        if 0 < major < 100 and minor < 16 and stepping < 16:
+            targets.add(f"gfx{major}{minor:x}{stepping:x}")
+    return next(iter(targets)) if len(targets) == 1 else None
+
+
+def _amd_gpu_facts(
+    drm_root: Path, kfd_root: Path = _KFD_ROOT
+) -> tuple[GpuDeviceFact, ...]:
     """Observe every amdgpu render device under ``drm_root`` (passive sysfs)."""
     try:
         candidates = sorted(drm_root.glob("card[0-9]*/device"))
@@ -264,9 +404,52 @@ def _amd_gpu_facts(drm_root: Path) -> tuple[GpuDeviceFact, ...]:
                 vram_total_bytes=_read_sysfs_int(device / "mem_info_vram_total"),
                 gtt_total_bytes=_read_sysfs_int(device / "mem_info_gtt_total"),
                 pci_device_id=_amd_pci_device_id(device),
+                gpu_architecture=_amd_gpu_architecture(device, kfd_root),
             )
         )
     return tuple(facts)
+
+
+def _intel_gpu_facts(drm_root: Path) -> tuple[GpuDeviceFact, ...]:
+    """Observe Intel DRM devices without inferring unmeasured GPU memory.
+
+    Both discrete and integrated GPUs enumerate here. Actual package requirements
+    and the native Vulkan device probe determine engine availability.
+    """
+    facts: list[GpuDeviceFact] = []
+    for device in sorted(drm_root.glob("card[0-9]*/device")):
+        try:
+            vendor = (device / "vendor").read_text().strip().lower()
+            chip = int((device / "device").read_text().strip(), 16)
+        except (OSError, ValueError):
+            continue
+        if vendor != "0x8086" or not 0 <= chip <= 0xFFFF:
+            continue
+        facts.append(
+            GpuDeviceFact(
+                vendor="intel",
+                name="Intel GPU",
+                index=len(facts),
+                detection_source="intel_drm_sysfs",
+                pci_device_id=f"8086:{chip:04x}",
+            )
+        )
+    return tuple(facts)
+
+
+_WINDOWS_EXECUTABLE_SUFFIXES = (".exe", ".cmd", ".bat", ".com")
+
+
+def _is_host_executable(path: str) -> bool:
+    """Return whether ``path`` is executable by ``subprocess`` on this host OS.
+
+    Windows' ``os.access(..., os.X_OK)`` returns ``True`` for every existing
+    file regardless of extension, so non-executable files are distinguished by
+    ``PATHEXT`` executable suffixes there.
+    """
+    if os.name == "nt":
+        return Path(path).suffix.lower() in _WINDOWS_EXECUTABLE_SUFFIXES
+    return os.access(path, os.X_OK)
 
 
 def _binary_fact(env_var: str, env: Mapping[str, str]) -> EngineBinaryFact:
@@ -277,7 +460,7 @@ def _binary_fact(env_var: str, env: Mapping[str, str]) -> EngineBinaryFact:
     state: EngineBinaryState
     if not os.path.isfile(configured):
         state = "missing"
-    elif not os.access(configured, os.X_OK):
+    elif not _is_host_executable(configured):
         state = "not_executable"
     else:
         state = "ok"
@@ -287,10 +470,10 @@ def _binary_fact(env_var: str, env: Mapping[str, str]) -> EngineBinaryFact:
 def parse_list_devices_output(output: str) -> tuple[str, ...]:
     """Parse ``llama-server --list-devices`` output into compute backends.
 
-    Returns the deduplicated compute backends (``cuda``/``vulkan``/``rocm``)
-    that the binary reported at least one device for, in first-seen order.
-    Metal and CPU device lines are deliberately not mapped: Metal serving is
-    MLX's domain in our vocabulary, and CPU is the implicit floor.
+    Returns the deduplicated compute backends (``cuda``/``vulkan``/``rocm``,
+    and ``metal`` from the macOS build's ``MTL`` devices) that the binary
+    reported at least one device for, in first-seen order. CPU device lines
+    are deliberately not mapped: CPU is the implicit floor.
     """
     computes: list[str] = []
     for line in output.splitlines():
@@ -314,12 +497,20 @@ def probe_llama_server_devices(binary: str) -> LlamaServerDeviceProbe:
     loud ``invalid_engine_binary`` conflict rather than advertising capability
     the binary cannot deliver.
     """
+    probe_env = os.environ.copy()
+    if sys.platform == "win32":
+        bin_dir = str(Path(binary).resolve().parent)
+        existing_path = probe_env.get("PATH", "")
+        probe_env["PATH"] = (
+            f"{bin_dir}{os.pathsep}{existing_path}" if existing_path else bin_dir
+        )
     try:
         completed = subprocess.run(  # noqa: S603 - operator-configured binary
             [binary, "--list-devices"],
             capture_output=True,
             text=True,
             timeout=_LIST_DEVICES_TIMEOUT_SECONDS,
+            env=probe_env,
         )
     except subprocess.TimeoutExpired:
         return LlamaServerDeviceProbe(
@@ -355,6 +546,8 @@ def gather_node_facts(
     env: Mapping[str, str] | None = None,
     nvml: NvmlLike | None = None,
     drm_root: Path = _DRM_ROOT,
+    kfd_root: Path = _KFD_ROOT,
+    dxgi_adapters: Sequence[DxgiAdapterReading] | None = None,
     platform: str | None = None,
     nvidia_presence: bool | None = None,
 ) -> NodeFacts:
@@ -365,6 +558,9 @@ def gather_node_facts(
             defaults to the process environment).
         nvml: An initialized NVML surface, or ``None`` to load the real one.
         drm_root: The drm sysfs root to scan for amdgpu devices.
+        kfd_root: Passive KFD topology root for observed AMD ISA requirements.
+        dxgi_adapters: Enumerated Windows DXGI adapters (injected in tests;
+            defaults to querying ``dxgi.dll`` on Windows).
         platform: ``sys.platform`` override for tests.
         nvidia_presence: Override for the NVML-less NVIDIA presence check
             (injected in tests; defaults to probing the real filesystem).
@@ -410,9 +606,26 @@ def gather_node_facts(
     if platform == "darwin":
         gpus.append(
             GpuDeviceFact(
-                vendor="apple", name="Apple GPU", detection_source="apple_platform"
+                vendor="apple",
+                name=observe_apple_chip() or "Apple GPU",
+                detection_source="apple_platform",
             )
         )
+    elif platform == "win32":
+        nvml_surface = nvml if nvml is not None else load_nvml()
+        nvidia = _nvidia_gpu_facts(nvml_surface)
+        adapters = dxgi_adapters if dxgi_adapters is not None else read_dxgi_adapters()
+        combined = dxgi_gpu_facts(adapters, nvidia_from_nvml=nvidia)
+        visibly_present = (
+            nvidia_presence
+            if nvidia_presence is not None
+            else nvidia_device_visibly_present()
+        )
+        if not any(gpu.vendor == "nvidia" for gpu in combined) and visibly_present:
+            gpus.append(
+                GpuDeviceFact(vendor="nvidia", detection_source="nvidia_device_node")
+            )
+        gpus.extend(combined)
     else:
         nvml_surface = nvml if nvml is not None else load_nvml()
         nvidia = _nvidia_gpu_facts(nvml_surface)
@@ -428,7 +641,8 @@ def gather_node_facts(
                 GpuDeviceFact(vendor="nvidia", detection_source="nvidia_device_node"),
             )
         gpus.extend(nvidia)
-        gpus.extend(_amd_gpu_facts(drm_root))
+        gpus.extend(_amd_gpu_facts(drm_root, kfd_root))
+        gpus.extend(_intel_gpu_facts(drm_root))
 
     llama_cpp_importable = False
     llama_cpp_gpu_offload: bool | None = None
@@ -462,6 +676,35 @@ def gather_node_facts(
     declared_llama_server = env.get(LLAMA_SERVER_BACKENDS_ENV)
     declared_vllm = env.get(VLLM_BACKENDS_ENV)
     comfy_binary = _binary_fact(COMFY_BIN_ENV, env)
+    from skulk.provisioning.mlx_video import installed_video_runtime
+
+    video_build: str | None = None
+    if platform == "darwin":
+        try:
+            installed_video = installed_video_runtime()
+            if installed_video is not None:
+                video_build = installed_video[1]
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            logger.debug(f"native video runtime is unavailable: {error}")
+    from skulk.provisioning.stable_diffusion_cpp import BINARY_ENV, probe_native_image
+
+    native_image_binary = _binary_fact(BINARY_ENV, env)
+    native_image_probe = StableDiffusionCppProbe()
+    if native_image_binary.state == "ok":
+        assert native_image_binary.configured_path is not None
+        try:
+            observed = probe_native_image(Path(native_image_binary.configured_path))
+            native_image_probe = StableDiffusionCppProbe(
+                outcome="ready",
+                build_identity=observed.build_identity,
+                model_families=observed.model_families,
+                devices=observed.devices,
+                computes=observed.computes,
+            )
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            native_image_probe = StableDiffusionCppProbe(
+                outcome="failed", detail=str(error)[:400]
+            )
     comfy_root = env.get(COMFY_ROOT_ENV, "").strip() or None
     comfy_root_state: Literal["not_configured", "missing", "ok"] = "not_configured"
     if comfy_root is not None:
@@ -478,14 +721,20 @@ def gather_node_facts(
             from skulk.provisioning.audio_cpp import audio_cpp_model_specs
 
             try:
-                audio_cpp_model_specs(Path(audio_cpp_binary.configured_path), environ=env)
+                audio_cpp_model_specs(
+                    Path(audio_cpp_binary.configured_path), environ=env
+                )
             except (OSError, RuntimeError) as error:
-                audio_cpp_probe = AudioCppProbe(outcome="failed", detail=str(error)[:400])
+                audio_cpp_probe = AudioCppProbe(
+                    outcome="failed", detail=str(error)[:400]
+                )
     audio_cpp_vulkan_binary = _binary_fact(AUDIO_CPP_VULKAN_BIN_ENV, env)
     audio_cpp_vulkan_probe = AudioCppProbe()
     if audio_cpp_vulkan_binary.state == "ok":
         assert audio_cpp_vulkan_binary.configured_path is not None
-        audio_cpp_vulkan_probe = probe_audio_cpp(audio_cpp_vulkan_binary.configured_path)
+        audio_cpp_vulkan_probe = probe_audio_cpp(
+            audio_cpp_vulkan_binary.configured_path
+        )
         if audio_cpp_vulkan_probe.outcome == "ready":
             from skulk.provisioning.audio_cpp import audio_cpp_model_specs
 
@@ -513,7 +762,13 @@ def gather_node_facts(
                 audio_cpp_cuda_probe = AudioCppProbe(
                     outcome="failed", detail=str(error)[:400]
                 )
-    test_video_engine = (env.get(TEST_VIDEO_ENGINE_ENV, "").strip().lower() in ("1", "true", "yes", "on"))
+    audio_cpp_speech_lanes = _audio_cpp_speech_lanes(env)
+    test_video_engine = env.get(TEST_VIDEO_ENGINE_ENV, "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
 
     # Probe the binary's own device list only when there is a usable binary
     # and no SERVER-specific declaration answers the question. A llama.cpp
@@ -543,6 +798,9 @@ def gather_node_facts(
         declared_vllm_backends=declared_vllm,
         test_video_engine=test_video_engine,
         comfy_binary=comfy_binary,
+        mlx_video_build_identity=video_build,
+        stable_diffusion_cpp_binary=native_image_binary,
+        stable_diffusion_cpp_probe=native_image_probe,
         comfy_root=comfy_root,
         comfy_root_state=comfy_root_state,
         declared_comfy_backends=declared_comfy,
@@ -553,4 +811,5 @@ def gather_node_facts(
         audio_cpp_cuda_binary=audio_cpp_cuda_binary,
         audio_cpp_cuda_probe=audio_cpp_cuda_probe,
         declared_audio_cpp_backends=env.get(AUDIO_CPP_BACKENDS_ENV),
+        audio_cpp_speech_lanes=audio_cpp_speech_lanes,
     )

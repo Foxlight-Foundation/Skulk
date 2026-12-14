@@ -8,12 +8,14 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from pydantic import JsonValue, TypeAdapter
 
+import skulk.extensions.runtime_manager as runtime_manager_module
 from skulk.extensions.capability_store import (
     CAPABILITY_STORE_CATALOG_DOCUMENT,
     CAPABILITY_STORE_CATALOG_URL,
@@ -334,10 +336,10 @@ async def test_a_running_store_installation_follows_renewal_and_revocation(
         assert not host.manager.downloads["managed.private"].follows_store()
 
 
-async def test_an_offline_store_installation_runs_on_its_held_trust_until_expiry(
+async def test_an_offline_store_installation_keeps_running_past_its_held_trust(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Offline, nothing reaches the store; the held trust serves until it expires."""
+    """Offline, nothing reaches the store, and the held trust's date never stops it."""
     async with _store_host(tmp_path, monkeypatch) as host:
         host.publish(1)
         await host.bind("managed.store")
@@ -351,8 +353,15 @@ async def test_an_offline_store_installation_runs_on_its_held_trust_until_expiry
         await asyncio.sleep(0.3)
         root = host.manager.controllers["managed.store"].root
         assert status(root).state == "running"
+        service = host.manager.controllers["managed.store"].service
+        assert service is not None and service.process is not None
+        # Twenty minutes on, past the held trust's expiry and with no renewal:
+        # dates gate new installs, not a running release, so it keeps running.
         host.clock.offset = 1200
-        await _state(host, "managed.store", "verification_failed")
+        await asyncio.sleep(0.5)
+        assert status(root).state == "running"
+        assert status(root).error_code is None
+        assert service.process.returncode is None
 
 
 async def test_only_a_binding_from_the_store_follows_it(
@@ -473,7 +482,7 @@ async def test_a_refused_store_binding_restores_the_private_trust(
 async def test_the_node_renews_store_trust_hourly_and_retries_busy_installations(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The node states its offline mode; a deferred installation is retried soon."""
+    """The node asks for a renewal; a deferred installation is retried soon."""
     from skulk.extensions import managed_services
     from skulk.extensions.managed_services import ManagedServices
 
@@ -490,11 +499,10 @@ async def test_the_node_renews_store_trust_hourly_and_retries_busy_installations
         return replies.pop(0)
 
     monkeypatch.setattr(managed_services, "manager_request", request)
-    monkeypatch.setattr(managed_services, "offline_mode", lambda: True)
     services = ManagedServices(tmp_path / "connection.json")
     services._schedule_store_trust(tmp_path)  # pyright: ignore[reportPrivateUsage]
     await services._settle_store_trust()  # pyright: ignore[reportPrivateUsage]
-    assert sent == [StoreTrustRequest(offline=True)]
+    assert sent == [StoreTrustRequest()]
     due = services.store_trust_due
     assert due is not None and due - time.monotonic() <= 300
     # Not due yet: nothing is sent.
@@ -708,10 +716,30 @@ async def test_busy_followers_share_one_deadline(
             RuntimeLock(host.manager.downloads[plugin_id].installer.installer)
             for plugin_id in ("managed.first", "managed.second", "managed.third")
         ]
+        clock_seconds = 100.0
+        observed_waits: list[float] = []
+        original_follow_trust = RuntimeDownloads.follow_trust
+
+        async def follow_trust(
+            self: RuntimeDownloads, trust: RuntimeTrust, *, wait_seconds: float = 2.0
+        ) -> bool:
+            nonlocal clock_seconds
+            observed_waits.append(wait_seconds)
+            # Exhaust the common budget after the first follower. Real locks
+            # still refuse all three; catalog/fsync latency is not the fence
+            # budget and must not determine this assertion on slower storage.
+            clock_seconds += 0.6
+            return await original_follow_trust(self, trust, wait_seconds=wait_seconds)
+
         try:
-            started = time.monotonic()
-            refreshed = await host.refresh()
-            elapsed = time.monotonic() - started
+            with monkeypatch.context() as controlled:
+                controlled.setattr(
+                    runtime_manager_module,
+                    "time",
+                    SimpleNamespace(monotonic=lambda: clock_seconds, time=time.time),
+                )
+                controlled.setattr(RuntimeDownloads, "follow_trust", follow_trust)
+                refreshed = await host.refresh()
         finally:
             for lock in held:
                 lock.close()
@@ -720,7 +748,7 @@ async def test_busy_followers_share_one_deadline(
             "managed.second",
             "managed.third",
         }
-        assert elapsed < 1.5
+        assert observed_waits == pytest.approx([0.5, 0.0, 0.0])
         assert set((await host.refresh()).followed) == {
             "managed.first",
             "managed.second",

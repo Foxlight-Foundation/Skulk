@@ -1,5 +1,7 @@
 import asyncio
+import base64
 import hashlib
+import json
 import os
 import shutil
 import socket
@@ -35,7 +37,12 @@ from skulk.download.huggingface_utils import (
     resolve_hf_token_source,
 )
 from skulk.shared.constants import SKULK_MODELS_DIR
-from skulk.shared.models.model_cards import ModelCard, ModelTask
+from skulk.shared.models.model_cards import (
+    ArtifactBundleConfig,
+    ArtifactBundleFile,
+    ModelCard,
+    ModelTask,
+)
 from skulk.shared.models.remote_code_approval import require_remote_code_approval
 from skulk.shared.types.common import ModelId
 from skulk.shared.types.memory import Memory
@@ -49,7 +56,10 @@ from skulk.shared.types.worker.downloads import (
 from skulk.shared.types.worker.shards import PipelineShardMetadata, ShardMetadata
 
 if TYPE_CHECKING:
-    from skulk.store.installed_cards import VerifiedDetachedInstalledCardCache
+    from skulk.store.installed_cards import (
+        InstalledCardRecord,
+        VerifiedDetachedInstalledCardCache,
+    )
 
 _SOURCE_REVISION_MARKER = ".skulk-source-revision"
 
@@ -351,17 +361,77 @@ def _commit_replacement_model_dir(replacement_dir: Path, target_dir: Path) -> No
         )
 
 
+def _artifact_candidates(
+    root: Path,
+    model_id: ModelId,
+    source_revision: str | None,
+    *,
+    expected_card: ModelCard | None = None,
+    include_store_index: bool = False,
+) -> list[Path]:
+    from skulk.store.installed_cards import (
+        indexed_recovery_artifact,
+        installed_card_matches,
+    )
+    from skulk.store.model_store import (
+        StoreRegistryIndex,
+        read_reconciliation_tombstones,
+    )
+
+    recovered = indexed_recovery_artifact(root, model_id)
+    result = [recovered] if recovered is not None else []
+    if expected_card is not None:
+        try:
+            if str(model_id) in read_reconciliation_tombstones(root):
+                return []
+        except (OSError, ValueError):
+            return []
+        try:
+            index = StoreRegistryIndex.model_validate_json(
+                (root / "registry.json").read_bytes()
+            )
+            entry = index.entries.get(str(model_id)) if include_store_index else None
+            if (
+                entry is not None
+                and entry.model_id == str(model_id)
+                and entry.source_revision == source_revision
+                and (entry.source_repository or entry.model_id)
+                == str(expected_card.artifact_repository)
+            ):
+                candidate = (root / entry.store_path).resolve()
+                resolved_root = root.resolve()
+                # The index is a location hint, not authority to select another
+                # card, escape the Store, or skip installed-artifact checks.
+                if (
+                    candidate != resolved_root
+                    and candidate.is_relative_to(resolved_root)
+                    and installed_card_matches(candidate, expected_card)
+                ):
+                    result.append(candidate)
+        except (OSError, ValueError):
+            # An absent/damaged index cannot grant a new candidate. Existing
+            # revision-qualified and staged locations remain independent.
+            pass
+    result.append(root / model_id.normalize())
+    if source_revision is not None:
+        result.append(root / f"{model_id.normalize()}--revision-{source_revision}")
+    return result
+
+
 def resolve_model_in_path(
     model_id: ModelId,
     source_revision: str | None = None,
     *,
     expected_card: ModelCard | None = None,
     artifact_root: str | None = None,
+    include_store_index: bool = False,
 ) -> Path | None:
     """Search SKULK_MODELS_PATH directories for a pre-existing model.
 
     Checks each directory for the normalized name (org--model) and, for pinned
-    artifacts, the store's revision-qualified sibling name. A candidate is only
+    artifacts, the store's revision-qualified sibling name. An exact card with
+    explicit index access also permits a contained location with matching identity,
+    including bundle-qualified names when staging is disabled. A candidate is only
     returned if ``is_model_directory_complete`` confirms all weight files are
     present and its revision marker matches. When ``expected_card`` is a signed
     registry card, the installed-card sidecar must also prove that exact card
@@ -376,6 +446,9 @@ def resolve_model_in_path(
             must match the resolved directory.
         artifact_root: Optional repository-relative loader root whose contents
             determine runtime completeness for a directory-scoped bundle.
+        include_store_index: Explicit loader or Store-direct separator permission
+            to consider canonical index hints. Defaults to false so completion
+            probes cannot bypass the configured staging transaction.
 
     Returns:
         The first complete matching model directory, or ``None``.
@@ -386,13 +459,14 @@ def resolve_model_in_path(
     import skulk.shared.constants as _constants
 
     search_path: tuple[Path, ...] = _constants.SKULK_MODELS_PATH or ()
-    normalized = model_id.normalize()
-    candidate_names = [normalized]
-    if source_revision is not None:
-        candidate_names.append(f"{normalized}--revision-{source_revision}")
     for search_dir in search_path:
-        for candidate_name in candidate_names:
-            candidate = search_dir / candidate_name
+        for candidate in _artifact_candidates(
+            search_dir,
+            model_id,
+            source_revision,
+            expected_card=expected_card,
+            include_store_index=include_store_index,
+        ):
             load_candidate = (
                 candidate / artifact_root if artifact_root is not None else candidate
             )
@@ -440,14 +514,9 @@ def build_sidecar_path(
     """
     import skulk.shared.constants as _constants
 
-    normalized = model_id.normalize()
-    candidate_names = [normalized]
-    if source_revision is not None:
-        candidate_names.append(f"{normalized}--revision-{source_revision}")
     search_dirs = [*(_constants.SKULK_MODELS_PATH or ()), SKULK_MODELS_DIR]
     for search_dir in search_dirs:
-        for candidate_name in candidate_names:
-            directory = search_dir / candidate_name
+        for directory in _artifact_candidates(search_dir, model_id, source_revision):
             candidate = directory / sidecar_filename
             if candidate.exists() and _source_revision_matches(
                 directory, source_revision
@@ -471,14 +540,9 @@ def build_companion_model_path(
     """
     import skulk.shared.constants as _constants
 
-    normalized = model_id.normalize()
-    candidate_names = [normalized]
-    if source_revision is not None:
-        candidate_names.append(f"{normalized}--revision-{source_revision}")
     search_dirs = [*(_constants.SKULK_MODELS_PATH or ()), SKULK_MODELS_DIR]
     for search_dir in search_dirs:
-        for candidate_name in candidate_names:
-            candidate = search_dir / candidate_name
+        for candidate in _artifact_candidates(search_dir, model_id, source_revision):
             if (
                 (candidate / "config.json").is_file()
                 and (candidate / "model.safetensors").is_file()
@@ -496,6 +560,9 @@ def companion_artifact_location(
     """Resolve a companion repo to its staged identity and immutable revision."""
     if repository == str(model_card.artifact_repository):
         return model_card.model_id, model_card.source_revision
+    for source in model_card.native_music_artifact_sources():
+        if (source.repository, source.revision) == (repository, companion_revision):
+            return source.model_id(), source.revision
     return ModelId(repository), companion_revision
 
 
@@ -524,10 +591,12 @@ def companion_download_specs(
     run-without-speculation (best-effort).
     """
 
+
     def _bare_shard(
         repo: str,
         source_revision: str | None,
         gguf_file: str | None = None,
+        artifact_bundle: ArtifactBundleConfig | None = None,
     ) -> PipelineShardMetadata:
         companion_model_id, effective_revision = companion_artifact_location(
             model_card,
@@ -540,6 +609,7 @@ def companion_download_specs(
                 source_repository=ModelId(repo),
                 source_revision=effective_revision,
                 gguf_file=gguf_file,
+                artifact_bundle=artifact_bundle,
                 storage_size=Memory.from_bytes(0),
                 n_layers=1,
                 hidden_size=1,
@@ -554,6 +624,61 @@ def companion_download_specs(
         )
 
     specs: list[tuple[PipelineShardMetadata, list[str], bool]] = []
+    for source in model_card.native_music_artifact_sources():
+        if source.repository != str(model_card.artifact_repository):
+            specs.append((
+                _bare_shard(source.repository, source.revision, artifact_bundle=source.download_bundle()),
+                [item.path for item in source.files],
+                True,
+            ))
+    if model_card.image is not None:
+        groups: dict[tuple[str, str], list[str]] = {}
+        for component in model_card.image.components:
+            paths = groups.setdefault((component.repository, component.revision), [])
+            for item in component.files:
+                if item.path not in paths:
+                    paths.append(item.path)
+        for (repository, revision), paths in groups.items():
+            if repository != str(model_card.artifact_repository):
+                # The owning image manifest selects the whole repository group,
+                # including direct-Hub fallback when a model store is unavailable.
+                files = tuple(
+                    ArtifactBundleFile(
+                        path=item.path,
+                        size_bytes=item.size_bytes,
+                        object_id=item.object_id,
+                    )
+                    for item in sorted(
+                        model_card.image.files_for_source(repository, revision),
+                        key=lambda item: item.path,
+                    )
+                )
+                manifest = [
+                    {
+                        "relative_path": item.path,
+                        "size_bytes": item.size_bytes,
+                        "object_id": item.object_id,
+                    }
+                    for item in files
+                ]
+                digest = hashlib.sha256(
+                    json.dumps(
+                        manifest, allow_nan=False, sort_keys=True, separators=(",", ":")
+                    ).encode()
+                ).digest()
+                bundle = ArtifactBundleConfig(
+                    bundle_id="bundle_"
+                    + base64.b32encode(digest).decode().rstrip("=").lower(),
+                    files=files,
+                    download_size=sum(item.size_bytes for item in files),
+                )
+                specs.append(
+                    (
+                        _bare_shard(repository, revision, artifact_bundle=bundle),
+                        paths,
+                        True,
+                    )
+                )
     if model_card.vision and model_card.vision.weights_repo != str(
         model_card.artifact_repository
     ):
@@ -658,7 +783,9 @@ def same_repo_served_draft_files(model_card: ModelCard) -> list[str]:
     return []
 
 
-def installed_artifact_in_path(model_card: ModelCard) -> Path | None:
+def installed_artifact_in_path(
+    model_card: ModelCard, *, include_store_index: bool = False
+) -> Path | None:
     """The card's artifact on ``SKULK_MODELS_PATH`` when nothing is left to fetch.
 
     A base found on the search path is installed only if every companion the
@@ -667,10 +794,16 @@ def installed_artifact_in_path(model_card: ModelCard) -> Path | None:
     complete; answering with it would skip the download that fetches the
     companion and the runner would then refuse the card. ``None`` sends the
     caller down the download path, where the coordinator fetches what is
-    missing and, offline, decides which companions are load-bearing.
+    missing.
+
+    Canonical Store-index hints require explicit loader support with staging
+    disabled. Otherwise the configured downloader must stage those bytes
+    before declaring the download complete.
 
     Args:
         model_card: The card whose artifact and companions must be present.
+        include_store_index: Whether the caller can load a canonical Store copy
+            directly without staging, including without network access.
 
     Returns:
         The complete matching model directory, or ``None``.
@@ -679,6 +812,7 @@ def installed_artifact_in_path(model_card: ModelCard) -> Path | None:
         ModelId(model_card.model_id),
         model_card.source_revision,
         expected_card=model_card,
+        include_store_index=include_store_index,
         artifact_root=(
             model_card.artifact_bundle.root
             if model_card.artifact_bundle is not None
@@ -690,15 +824,8 @@ def installed_artifact_in_path(model_card: ModelCard) -> Path | None:
     return found
 
 
-def model_companions_present_on_disk(
-    model_card: ModelCard, required_only: bool = False
-) -> bool:
+def model_companions_present_on_disk(model_card: ModelCard) -> bool:
     """True when every *checkable* companion the card declares is on disk.
-
-    ``required_only`` restricts the check to load-bearing companions (split
-    vision weights) — used in offline mode, where optional companions can
-    never arrive (run-without-speculation is fine) but a vision model
-    without its weights is broken and must not be advertised complete.
 
     Used to decide whether an already-on-disk base model can be treated as
     download-complete: a staged base with a missing MTP sidecar or assistant
@@ -712,6 +839,18 @@ def model_companions_present_on_disk(
     model complete after ensure_shard returns, so the gate cannot loop
     within a session.
     """
+    for source in model_card.native_music_artifact_sources():
+        if resolve_native_music_source_directory(model_card, source.repository, source.revision) is None:
+            return False
+    if model_card.image is not None:
+        for component in model_card.image.components:
+            identifier, revision = companion_artifact_location(
+                model_card, component.repository, component.revision
+            )
+            for item in component.files:
+                path = build_sidecar_path(identifier, item.path, revision)
+                if path is None or path.stat().st_size != item.size_bytes:
+                    return False
     if model_card.vision and model_card.vision.weights_repo != str(
         model_card.artifact_repository
     ):
@@ -753,12 +892,12 @@ def model_companions_present_on_disk(
         # Preprocessor weights are load-bearing: a card that advertises a
         # guide it cannot derive would fail the render, not degrade it.
         for item in model_card.video.companions:
-            if item.repo is None or str(item.repo) == str(model_card.artifact_repository):
+            if item.repo is None or str(item.repo) == str(
+                model_card.artifact_repository
+            ):
                 continue
             if build_sidecar_path(ModelId(item.repo), item.path, item.revision) is None:
                 return False
-    if required_only:
-        return True
     runtime = model_card.runtime
     if runtime is None:
         return True
@@ -817,16 +956,109 @@ def _apply_artifact_root(model_directory: Path, artifact_root: str | None) -> Pa
         return model_directory
     resolved_directory = model_directory.resolve()
     resolved_root = (resolved_directory / artifact_root).resolve()
-    if not resolved_root.is_relative_to(resolved_directory) or not resolved_root.is_dir():
+    if (
+        not resolved_root.is_relative_to(resolved_directory)
+        or not resolved_root.is_dir()
+    ):
         raise FileNotFoundError(
             f"Artifact root {artifact_root!r} is absent beneath {model_directory}"
         )
     return resolved_root
 
 
-def artifact_install_directory(
-    load_directory: Path, artifact_root: str | None
-) -> Path:
+def resolve_native_music_source_directory(
+    model_card: ModelCard, repository: str, revision: str,
+    *, require_card_identity: bool = False,
+) -> Path | None:
+    """Resolve one complete recorded native source, without downloading bytes.
+
+    Each selected path may be found in a different cache generation. Accept
+    only one directory whose installed record covers the entire exact source;
+    never assemble an apparent model from unrelated partial cache directories.
+    Returns ``None`` for an undeclared, absent or incomplete source.
+    ``require_card_identity`` additionally requires a primary installation of
+    this exact card, including its signed identity when present. This prevents
+    data-equivalent companion records or stale custom policy from becoming a
+    completed model download.
+    """
+    import skulk.shared.constants as _constants
+    from skulk.store.installed_cards import (
+        installed_card_matches,
+        read_installed_card_with_fallback,
+        require_registry_installed_artifact,
+        verify_installed_card,
+    )
+    from skulk.store.model_store import (
+        StoreRegistryIndex,
+        read_reconciliation_tombstones,
+    )
+
+    expected = model_card.native_music_files_for_source(repository, revision)
+    if not expected:
+        return None
+    identifier, effective_revision = companion_artifact_location(model_card, repository, revision)
+    directories: list[Path] = []
+    # A first-match file lookup can hide a later verified generation when an
+    # interrupted earlier copy has all names but lacks an installed record.
+    # Enumerate locations independently of individual files, then verify each
+    # complete source. A store index is only a bounded-path location hint.
+    identifiers = (identifier,) if identifier == model_card.model_id else tuple(dict.fromkeys((identifier, ModelId(repository))))
+    for search_root in dict.fromkeys([*(_constants.SKULK_MODELS_PATH or ()), SKULK_MODELS_DIR]):
+        try:
+            deleted = read_reconciliation_tombstones(search_root)
+        except (OSError, ValueError):
+            # A damaged store cannot override deletion intent. Other roots
+            # remain independent candidates and the shared coordinator lives.
+            continue
+        if str(identifier) in deleted or str(model_card.model_id) in deleted:
+            continue
+        candidates = [candidate for alias in identifiers
+            if str(alias) not in deleted
+            for candidate in _artifact_candidates(search_root, alias, effective_revision)]
+        try:
+            index = StoreRegistryIndex.model_validate_json((search_root / "registry.json").read_bytes())
+            for alias in identifiers:
+                entry = index.entries.get(str(alias))
+                if entry is not None and (
+                    entry.model_id == str(alias)
+                    and (entry.source_repository or entry.model_id) == repository
+                    and entry.source_revision == revision
+                    and str(alias) not in deleted
+                    and str(identifier) not in deleted
+                    and str(model_card.model_id) not in deleted
+                ):
+                    candidate = (search_root / entry.store_path).resolve()
+                    resolved_root = search_root.resolve()
+                    if candidate != resolved_root and candidate.is_relative_to(resolved_root):
+                        candidates.insert(0, candidate)
+        except (OSError, ValueError):
+            pass
+        directories.extend(candidates)
+    for directory in dict.fromkeys(directories):
+        try:
+            record = read_installed_card_with_fallback(directory)
+            if record is not None and (
+                record.artifact_repository == repository
+                and record.artifact_revision == revision
+                and _source_revision_matches(directory, revision)
+                and record.model_card.native_music_files_for_source(repository, revision) == expected
+                and verify_installed_card(directory, record)
+            ):
+                if require_card_identity:
+                    if (
+                        record.artifact_role != "base"
+                        or record.artifact_model_id != str(model_card.model_id)
+                        or not installed_card_matches(directory, model_card)
+                    ):
+                        continue
+                    require_registry_installed_artifact(directory, model_card)
+                return directory
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def artifact_install_directory(load_directory: Path, artifact_root: str | None) -> Path:
     """Recover the staged generation root from its bundle loader directory.
 
     Args:
@@ -883,10 +1115,27 @@ def resolve_artifact_file(
     return candidate
 
 
+def _matches_requested_registry_card(
+    directory: Path, expected_card: ModelCard | None
+) -> bool:
+    """Keep every fallback behind the requested signed installed-card identity."""
+    if expected_card is None or expected_card.registry_card_id is None:
+        return True
+    from skulk.store.installed_cards import require_registry_installed_artifact
+
+    try:
+        require_registry_installed_artifact(directory, expected_card)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def build_model_path(
     model_id: ModelId,
     source_revision: str | None = None,
     artifact_root: str | None = None,
+    *,
+    expected_card: ModelCard | None = None,
 ) -> Path:
     """Resolve a local filesystem path for *model_id*.
 
@@ -901,6 +1150,8 @@ def build_model_path(
             or ``None`` for an unpinned mutable-main cache.
         artifact_root: Optional repository-relative working directory declared
             by a bundle-aware card.
+        expected_card: Optional exact card permitting an authenticated canonical
+            Store index location, including bundle-qualified directory names.
 
     Returns:
         The complete local model directory.
@@ -908,13 +1159,22 @@ def build_model_path(
     Raises:
         FileNotFoundError: If no complete revision-matching directory exists.
     """
-    found = (
-        resolve_model_in_path(model_id, source_revision)
-        if artifact_root is None
-        else resolve_model_in_path(
-            model_id, source_revision, artifact_root=artifact_root
+    if expected_card is not None:
+        found = resolve_model_in_path(
+            model_id,
+            source_revision,
+            artifact_root=artifact_root,
+            expected_card=expected_card,
+            include_store_index=True,
         )
-    )
+    else:
+        found = (
+            resolve_model_in_path(model_id, source_revision)
+            if artifact_root is None
+            else resolve_model_in_path(
+                model_id, source_revision, artifact_root=artifact_root
+            )
+        )
     if found is not None:
         return _apply_artifact_root(found, artifact_root)
     # A safetensors/MLX repo is identified by its config.json; a bare GGUF repo
@@ -922,12 +1182,15 @@ def build_model_path(
     # must be accepted here or a bare GGUF model that downloaded fine would fail
     # to load with FileNotFoundError (#327).
     default = SKULK_MODELS_DIR / model_id.normalize()
-    default_load_root = default / artifact_root if artifact_root is not None else default
+    default_load_root = (
+        default / artifact_root if artifact_root is not None else default
+    )
     if (
         default.is_dir()
         and default_load_root.is_dir()
         and _rooted_bundle_is_complete(default, default_load_root)
         and _source_revision_matches(default, source_revision)
+        and _matches_requested_registry_card(default, expected_card)
     ):
         return _apply_artifact_root(default, artifact_root)
     # Fallback: check the default staging directory directly.
@@ -944,6 +1207,7 @@ def build_model_path(
         and staging_load_root.is_dir()
         and _rooted_bundle_is_complete(staging_fallback, staging_load_root)
         and _source_revision_matches(staging_fallback, source_revision)
+        and _matches_requested_registry_card(staging_fallback, expected_card)
     ):
         return _apply_artifact_root(staging_fallback, artifact_root)
     raise FileNotFoundError(
@@ -1107,6 +1371,36 @@ def _gguf_shard_info(name: str) -> "tuple[str, int] | None":
     return None
 
 
+def selected_gguf_group_complete(directory: Path, selected: str | None) -> bool:
+    """Check the exact selected GGUF and all sibling shards, independently of other quants.
+
+    Args:
+        directory: Artifact installation root, before applying a loader root.
+        selected: Card's repository-relative GGUF entrypoint, or None for a
+            model without a GGUF selection.
+
+    Returns:
+        Whether the selected file and its complete split group exist safely.
+        Another complete quant cannot mask missing files from this selection.
+    """
+    if not selected:
+        return True
+    relative = Path(selected)
+    if relative.is_absolute() or ".." in relative.parts:
+        return False
+    chosen = directory.joinpath(*relative.parts)
+    if not chosen.is_file():
+        return False
+    parts = chosen.stem.rsplit("-", 3)
+    if not (len(parts) == 4 and parts[1].isdigit() and parts[2] == "of" and parts[3].isdigit()):
+        return True
+    base, index_token, _, total_token = parts
+    return all(
+        (chosen.parent / f"{base}-{index:0{len(index_token)}d}-of-{total_token}.gguf").is_file()
+        for index in range(1, int(total_token) + 1)
+    )
+
+
 def is_model_directory_complete(model_dir: Path) -> bool:
     """Check if a model directory contains all required weight files."""
     # A bundle's installed manifest is the store-verified file list and
@@ -1151,7 +1445,26 @@ def _detached_record_cache() -> "VerifiedDetachedInstalledCardCache":
     return _verified_detached_records
 
 
-def _installed_bundle_verdict(model_dir: Path) -> bool | None:
+def _installed_bundle_record(model_dir: Path) -> "InstalledCardRecord | None":
+    """Read the retained bundle inventory without inventing repository members."""
+    from skulk.store import installed_cards
+
+    try:
+        record = installed_cards.read_installed_card_with_fallback(
+            model_dir,
+            fallback_root=installed_cards.SKULK_INSTALLED_CARD_RECORDS_DIR,
+            verified_detached_cache=_detached_record_cache(),
+        )
+    except (OSError, ValueError):
+        return None
+    if record is None or record.schema_version not in {2, 3} or not record.files:
+        return None
+    return record
+
+
+def _installed_bundle_verdict(
+    model_dir: Path, *, record: "InstalledCardRecord | None" = None
+) -> bool | None:
     """Completeness by the installed bundle manifest, or ``None`` without one.
 
     A bundle-scoped artifact (a diffusion stack laid out by model folder, for
@@ -1161,22 +1474,10 @@ def _installed_bundle_verdict(model_dir: Path) -> bool | None:
     manifest is the completeness truth: every listed file present at its
     recorded size. A legacy sidecar without a manifest proves nothing here.
     """
-    from skulk.store import installed_cards
-
-    try:
-        # The adjacent sidecar, or the path-bound detached record a read-only
-        # model root keeps under the Skulk data directory. A detached record
-        # is trusted only after a full hash pass; the process-lifetime cache
-        # keeps that pass to once per unchanged artifact (file-stat changes
-        # invalidate it), since completeness is probed on every resolution.
-        record = installed_cards.read_installed_card_with_fallback(
-            model_dir,
-            fallback_root=installed_cards.SKULK_INSTALLED_CARD_RECORDS_DIR,
-            verified_detached_cache=_detached_record_cache(),
-        )
-    except (OSError, ValueError):
-        return None
-    if record is None or record.schema_version != 2 or not record.files:
+    # Detached inventories still require their path-bound full hash pass;
+    # the shared stat-invalidated cache avoids repeating it on every probe.
+    record = record or _installed_bundle_record(model_dir)
+    if record is None:
         return None
     # Same containment rule as verify_installed_file: a manifest entry must
     # resolve to a regular file beneath the artifact root, so an equal-sized
@@ -1196,22 +1497,96 @@ def _installed_bundle_verdict(model_dir: Path) -> bool | None:
     return True
 
 
+def _installed_bundle_covers_card(
+    record: "InstalledCardRecord", model_dir: Path, card: ModelCard
+) -> bool:
+    """Bind local fallback to the requested repository, revision and selected files."""
+    if (
+        record.artifact_repository != str(card.artifact_repository)
+        or card.source_revision is not None
+        and record.artifact_revision != card.source_revision
+        or not _source_revision_matches(model_dir, card.source_revision)
+    ):
+        return False
+    requested: list[tuple[str, int, str | None]] = [
+        (entry.path, entry.size_bytes, entry.object_id)
+        for entry in card.artifact_bundle.files
+    ] if card.artifact_bundle is not None else []
+    identities: dict[str, str | None] = {
+        entry.path: entry.object_id
+        for entry in record.model_card.artifact_bundle.files
+    } if record.model_card.artifact_bundle is not None else {}
+    requested.extend(
+        (entry.path, entry.size_bytes, entry.object_id)
+        for entry in card.native_music_files_for_source(str(card.artifact_repository), card.source_revision)
+    )
+    identities.update(
+        (entry.path, entry.object_id)
+        for entry in record.model_card.native_music_files_for_source(record.artifact_repository, record.artifact_revision)
+    )
+    if card.image is not None:
+        requested.extend(
+            (entry.path, entry.size_bytes, entry.object_id)
+            for entry in card.image.files_for_source(str(card.artifact_repository), card.source_revision or "main")
+        )
+    if record.model_card.image is not None:
+        identities.update(
+            (entry.path, entry.object_id)
+            for entry in record.model_card.image.files_for_source(record.artifact_repository, record.artifact_revision or "main")
+        )
+    inventory = {entry.path: entry for entry in record.files}
+    for path, size, object_id in requested:
+        entry = inventory.get(path)
+        if entry is None or entry.size_bytes != size:
+            return False
+        if object_id is None:
+            continue
+        if object_id.startswith("sha256:"):
+            if object_id != "sha256:" + entry.sha256:
+                return False
+        elif identities.get(path) != object_id:
+            return False
+    return True
+
+
 async def _build_file_list_from_local_directory(
     model_id: ModelId,
     recursive: bool = False,
+    *,
+    card: ModelCard | None = None,
+    revision: str | None = None,
 ) -> list[FileListEntry] | None:
     """Build a file list from locally existing model files.
 
-    Safetensors repos are resolved from their ``*.safetensors.index.json``. GGUF
+    Installed bundles are resolved from their verified manifest. Safetensors
+    repos are otherwise resolved from their ``*.safetensors.index.json``. GGUF
     repos have no index, so when the scanner finds none we fall back to listing
-    the files on disk directly, which lets a pre-staged GGUF serve under
-    ``--offline`` (no cached HF file-list), where the remote fetch would
-    otherwise report ``not_started``.
+    the files on disk directly, which lets a pre-staged GGUF serve when no
+    cached HF file-list exists and the remote fetch would otherwise report
+    ``not_started``.
     """
     model_dir = (await ensure_models_dir()) / model_id.normalize()
     if not await aios.path.exists(model_dir):
         return None
 
+    # A tensor bundle need not carry an MLX shard index or a GGUF. Use the
+    # same complete-manifest rule as path resolution before legacy layout
+    # probes, so a missing bundle member cannot hide behind an old index.
+    record = await asyncio.to_thread(_installed_bundle_record, model_dir)
+    if record is not None:
+        if not await asyncio.to_thread(_installed_bundle_verdict, model_dir, record=record):
+            return None
+        if revision not in (None, "main") and record.artifact_revision != revision:
+            return None
+        if card is not None and not await asyncio.to_thread(_installed_bundle_covers_card, record, model_dir, card):
+            return None
+        # A retained manifest proves only its members. Walking the directory
+        # could admit a different selection or fail on an unrelated symlink.
+        return [
+            FileListEntry(type="file", path=entry.path, size=entry.size_bytes)
+            for entry in record.files
+            if recursive or "/" not in entry.path
+        ]
     file_list = await asyncio.to_thread(_scan_model_directory, model_dir, recursive)
     if file_list:
         return file_list
@@ -1255,7 +1630,19 @@ async def fetch_file_list_with_cache(
     recursive: bool = False,
     skip_internet: bool = False,
     on_connection_lost: Callable[[], None] = lambda: None,
+    *,
+    local_model_id: ModelId | None = None,
+    local_model_card: ModelCard | None = None,
 ) -> list[FileListEntry]:
+    """Read an upstream listing, or a complete local inventory when unreachable.
+
+    ``model_id`` and ``revision`` identify the upstream listing/cache. An
+    explicit ``local_model_id`` identifies the installed alias directory when
+    a card selects artifacts from a differently named upstream repository.
+    ``local_model_card`` binds a retained inventory to the requested artifact
+    revision, selected sizes and object identities before reporting availability.
+    Neither local fallback downloads files or replaces source/card validation.
+    """
     target_dir = (await ensure_models_dir()) / "caches" / model_id.normalize()
     await aios.makedirs(target_dir, exist_ok=True)
     cache_file = target_dir / f"{model_id.normalize()}--{revision}--file_list.json"
@@ -1272,7 +1659,7 @@ async def fetch_file_list_with_cache(
             async with aiofiles.open(cache_file, "r") as f:
                 return TypeAdapter(list[FileListEntry]).validate_json(await f.read())
         local_file_list = await _build_file_list_from_local_directory(
-            model_id, recursive
+            local_model_id or model_id, recursive, card=local_model_card, revision=revision
         )
         if local_file_list is not None:
             logger.warning(
@@ -1308,7 +1695,7 @@ async def fetch_file_list_with_cache(
             async with aiofiles.open(cache_file, "r") as f:
                 return TypeAdapter(list[FileListEntry]).validate_json(await f.read())
         local_file_list = await _build_file_list_from_local_directory(
-            model_id, recursive
+            local_model_id or model_id, recursive, card=local_model_card, revision=revision
         )
         if local_file_list is not None:
             logger.warning(
@@ -1434,9 +1821,29 @@ async def calc_hash(path: Path, hash_type: Literal["sha1", "sha256"] = "sha1") -
     return hasher.hexdigest()
 
 
+def _file_metadata_length(value: str | None, url: str) -> int:
+    """Distinguish an explicit empty object from absent or invalid HTTP metadata."""
+    if value is None:
+        raise ValueError(f"No content length for {url}")
+    try:
+        length = int(value)
+    except ValueError:
+        raise ValueError(f"Invalid content length for {url}") from None
+    if length < 0:
+        raise ValueError(f"Invalid content length for {url}")
+    return length
+
+
 async def file_meta(
     model_id: ModelId, revision: str, path: str, redirected_location: str | None = None
 ) -> tuple[int, str]:
+    """Fetch an explicit nonnegative byte length and immutable object hash.
+
+    Read HEAD metadata for the repository/revision/path, preferring Hub linked
+    headers and following its relative redirect when needed. Zero is a valid
+    declared object length. Missing/invalid size metadata and missing hashes
+    fail before a caller can accept or download the selected object.
+    """
     url = (
         urljoin(f"{get_hf_endpoint()}/{model_id}/resolve/{revision}/", path)
         if redirected_location is None
@@ -1452,7 +1859,7 @@ async def file_meta(
             x_linked_size = r.headers.get("x-linked-size")
             x_linked_etag = r.headers.get("x-linked-etag")
             if x_linked_size and x_linked_etag:
-                content_length = int(x_linked_size)
+                content_length = _file_metadata_length(x_linked_size, url)
                 etag = trim_etag(x_linked_etag)
                 return content_length, etag
             # Otherwise, follow the redirect to get authoritative size/hash
@@ -1461,11 +1868,10 @@ async def file_meta(
         if r.status in [401, 403]:
             msg = await build_auth_error_message(r.status, model_id)
             raise HuggingFaceAuthenticationError(msg)
-        content_length = int(
-            r.headers.get("x-linked-size") or r.headers.get("content-length") or 0
+        content_length = _file_metadata_length(
+            r.headers.get("x-linked-size") or r.headers.get("content-length"), url
         )
         etag = r.headers.get("x-linked-etag") or r.headers.get("etag")
-        assert content_length > 0, f"No content length for {url}"
         assert etag is not None, f"No remote hash for {url}"
         etag = trim_etag(etag)
         return content_length, etag
@@ -1589,10 +1995,13 @@ async def _download_file(
     target_path = target_dir / path
 
     if await aios.path.exists(target_path):
-        if skip_internet:
-            return target_path
-
         local_size = (await aios.stat(target_path)).st_size
+        if skip_internet:
+            if not await _cached_file_matches_pin(
+                target_path, local_size, expected_size, expected_object_id
+            ):
+                raise ValueError(f"Cached file {path} object mismatch in offline mode")
+            return target_path
 
         # Transport failure may use a complete cached file for offline operation.
         # A successful metadata lookup followed by a signed identity mismatch is
@@ -1601,7 +2010,14 @@ async def _download_file(
         try:
             remote_size, remote_etag = await file_meta(model_id, revision, path)
         except Exception as e:
-            # Offline or network error - trust local file
+            # Different metadata algorithms cannot make a same-size local file
+            # authoritative. Signed pins remain enforceable without the Hub.
+            if not await _cached_file_matches_pin(
+                target_path, local_size, expected_size, expected_object_id
+            ):
+                raise ValueError(
+                    f"Cached file {path} object mismatch while remote metadata is unavailable"
+                ) from e
             logger.debug(
                 f"Could not verify {path} against remote (offline?): {e}, using local file"
             )
@@ -1613,9 +2029,11 @@ async def _download_file(
             expected_size=expected_size,
             expected_object_id=expected_object_id,
         )
-        if local_size != remote_size:
+        if local_size != remote_size or not await _cached_file_matches_pin(
+            target_path, local_size, expected_size, expected_object_id
+        ):
             logger.info(
-                f"File {path} size mismatch (local={local_size}, remote={remote_size}), re-downloading"
+                f"File {path} size or pinned identity mismatch, re-downloading"
             )
             await aios.remove(target_path)
         else:
@@ -1628,7 +2046,7 @@ async def _download_file(
 
     await aios.makedirs((target_dir / path).parent, exist_ok=True)
     length, etag = await file_meta(model_id, revision, path)
-    _require_expected_remote_identity(
+    check_signed_content = _require_expected_remote_identity(
         path,
         length,
         etag,
@@ -1690,9 +2108,44 @@ async def _download_file(
         raise Exception(
             f"Downloaded file {target_dir / path} has hash {final_hash} but remote hash is {remote_hash}"
         )
+    # A regular Hub file has a Git blob ETag even when the signed manifest
+    # identifies its raw SHA-256. Verify both identities before publication.
+    # Same-algorithm pins already passed the metadata and payload hash checks,
+    # so large LFS weights do not acquire a second full-file hashing pass.
+    if check_signed_content and not await _cached_file_matches_pin(
+        partial_path,
+        (await aios.stat(partial_path)).st_size,
+        expected_size,
+        expected_object_id,
+    ):
+        await aios.remove(partial_path)
+        raise ValueError(
+            f"Downloaded file {path} does not match the signed artifact bundle identity"
+        )
     await aios.rename(partial_path, target_dir / path)
     on_progress(length, length, True)
     return target_dir / path
+
+
+async def _cached_file_matches_pin(
+    path: Path, size: int, expected_size: int | None, expected_object_id: str | None
+) -> bool:
+    """Verify signed size and content identity before accepting cached bytes.
+
+    Git blob identities include the length-prefixed object header; SHA-256
+    identities cover raw content. Legacy unpinned files retain their existing
+    offline behavior, without imposing a new full-file hash scan.
+    """
+    if expected_size is not None and size != expected_size:
+        return False
+    if expected_object_id is None:
+        return True
+    algorithm, separator, digest = expected_object_id.partition(":")
+    if not separator or algorithm not in {"sha256", "git-sha1"}:
+        raise ValueError("Cached file object mismatch: invalid immutable identity")
+    return await calc_hash(
+        path, hash_type="sha256" if algorithm == "sha256" else "sha1"
+    ) == digest
 
 
 def _require_expected_remote_identity(
@@ -1702,8 +2155,15 @@ def _require_expected_remote_identity(
     *,
     expected_size: int | None,
     expected_object_id: str | None,
-) -> None:
-    """Fail closed when immutable Hub metadata differs from signed card truth."""
+) -> bool:
+    """Reject comparable mismatches and report when another content hash is needed.
+
+    Hub ETags identify Git blobs or LFS SHA-256 objects. A signed raw SHA-256
+    and a regular file's Git blob hash are distinct identities of the same
+    bytes, so only matching algorithms can be compared before downloading.
+    The caller must independently check the signed content identity when this
+    returns true, in addition to verifying the Hub payload checksum.
+    """
 
     if expected_size is not None and remote_size != expected_size:
         raise ValueError(
@@ -1711,14 +2171,34 @@ def _require_expected_remote_identity(
             f"expected {expected_size}, Hub reports {remote_size}"
         )
     if expected_object_id is None:
-        return
-    _, _, expected_digest = expected_object_id.partition(":")
+        return False
+    expected_algorithm, separator, expected_digest = expected_object_id.partition(":")
     observed_digest = trim_etag(remote_etag.removesuffix("-gzip"))
-    if observed_digest != expected_digest:
+    observed_algorithm = (
+        "sha256"
+        if len(observed_digest) == 64
+        else "git-sha1"
+        if len(observed_digest) == 40
+        else None
+    )
+    expected_length = 64 if expected_algorithm == "sha256" else 40
+    if (
+        not separator
+        or expected_algorithm not in {"sha256", "git-sha1"}
+        or len(expected_digest) != expected_length
+        or any(character not in "0123456789abcdef" for character in expected_digest)
+        or observed_algorithm is None
+        or any(character not in "0123456789abcdef" for character in observed_digest)
+        or (
+            expected_algorithm == observed_algorithm
+            and observed_digest != expected_digest
+        )
+    ):
         raise ValueError(
             f"Signed artifact bundle object mismatch for {path}: "
             f"expected {expected_object_id}, Hub reports {observed_digest}"
         )
+    return expected_algorithm != observed_algorithm
 
 
 def calculate_repo_progress(
@@ -1803,7 +2283,24 @@ async def get_weight_map(model_id: ModelId, revision: str = "main") -> dict[str,
 
 
 async def resolve_allow_patterns(shard: ShardMetadata) -> list[str]:
+    """Select download paths, refusing component layouts not yet supported."""
     bundle = shard.model_card.artifact_bundle
+    native_files = shard.model_card.native_music_files_for_source(
+        str(shard.model_card.artifact_repository), shard.model_card.source_revision
+    )
+    if native_files:
+        return [item.path for item in native_files]
+    if shard.model_card.image is not None:
+        # Primary-repository companions belong to the base transaction; the
+        # companion downloader handles only the other pinned repositories.
+        paths = [item.path for item in bundle.files] if bundle is not None else []
+        paths.extend(
+            item.path
+            for component in shard.model_card.image.components
+            if component.repository == str(shard.model_card.artifact_repository)
+            for item in component.files
+        )
+        return list(dict.fromkeys(paths))
     if bundle is not None:
         # A v2 signed card is an exact immutable file transaction. Broad config
         # or tokenizer globs would recreate the repository-wide ambiguity this
@@ -1869,6 +2366,11 @@ async def download_shard(
     capacity_preflight: DownloadCapacityPreflight | None = None,
     replacement_identity: str | None = None,
 ) -> tuple[Path, RepoDownloadProgress]:
+    """Download or inspect selected shard bytes and return their progress.
+
+    Unsupported artifact layouts raise before cache mutation or network access,
+    including requests that supply explicit patterns or skip the transfer.
+    """
     if not skip_download:
         require_remote_code_approval(shard.model_card)
         logger.debug(f"Downloading {shard.model_card.model_id=}")
@@ -1930,6 +2432,8 @@ async def download_shard(
             recursive=True,
             skip_internet=skip_internet,
             on_connection_lost=on_connection_lost,
+            local_model_id=shard.model_card.model_id,
+            local_model_card=shard.model_card,
         )
     except FileNotFoundError:
         not_started_progress = RepoDownloadProgress(
@@ -1951,31 +2455,45 @@ async def download_shard(
         filter_repo_objects(
             file_list,
             allow_patterns=allow_patterns,
-            ignore_patterns=["original/*", "metal/*"],
+            ignore_patterns=[] if shard.model_card.artifact_bundle is not None or shard.model_card.image is not None or shard.model_card.native_music_artifact_sources() else ["original/*", "metal/*"],
             key=lambda x: x.path,
         )
     )
     bundle = shard.model_card.artifact_bundle
-    if bundle is not None:
+    expected_files = {item.path: (item.size_bytes, item.object_id) for item in bundle.files} if bundle is not None else {}
+    expected_files.update(
+        (item.path, (item.size_bytes, item.object_id))
+        for item in shard.model_card.native_music_files_for_source(str(shard.model_card.artifact_repository), revision)
+    )
+    if shard.model_card.image is not None:
+        # A primary bundle does not replace same-repository component sources.
+        # Their exact manifest outranks the legacy MLX layout exclusions.
+        for item in shard.model_card.image.files_for_source(str(shard.model_card.artifact_repository), revision):
+            previous = expected_files.get(item.path)
+            if previous is not None and (previous[0] != item.size_bytes or (previous[1] is not None and previous[1] != item.object_id)):
+                raise ValueError(f"Image component conflicts with artifact bundle: {item.path}")
+            expected_files[item.path] = (item.size_bytes, item.object_id)
+    if expected_files:
+        manifest_label = "Image component" if shard.model_card.image is not None else "Signed artifact bundle"
         listed_by_path = {item.path: item for item in filtered_file_list}
         exact_files: list[FileListEntry] = []
-        for expected in bundle.files:
-            observed = listed_by_path.get(expected.path)
+        for path, (size, _object_id) in expected_files.items():
+            observed = listed_by_path.get(path)
             if observed is None:
                 raise FileNotFoundError(
-                    f"Signed artifact bundle file is absent: {expected.path}"
+                    f"{manifest_label} file is absent: {path}"
                 )
-            if observed.size != expected.size_bytes:
+            if observed.size != size:
                 raise ValueError(
-                    f"Signed artifact bundle size mismatch for {expected.path}: "
-                    f"expected {expected.size_bytes}, listing reports {observed.size}"
+                    f"{manifest_label} size mismatch for {path}: "
+                    f"expected {size}, listing reports {observed.size}"
                 )
             exact_files.append(observed)
         filtered_file_list = exact_files
 
     # For image models, skip root-level safetensors files since weights
     # are stored in component subdirectories (e.g., transformer/, vae/)
-    if bundle is None and is_image_model(shard):
+    if bundle is None and shard.model_card.image is None and is_image_model(shard):
         filtered_file_list = [
             f
             for f in filtered_file_list
@@ -2094,12 +2612,11 @@ async def download_shard(
 
     async def download_with_semaphore(file: FileListEntry) -> None:
         async with semaphore:
-            def progress(
-                curr_bytes: int, total_bytes: int, is_renamed: bool
-            ) -> None:
+
+            def progress(curr_bytes: int, total_bytes: int, is_renamed: bool) -> None:
                 schedule_progress(file, curr_bytes, total_bytes, is_renamed)
 
-            if bundle is None:
+            if not expected_files:
                 await download_file_with_retry(
                     shard.model_card.artifact_repository,
                     revision,
@@ -2110,7 +2627,7 @@ async def download_shard(
                     skip_internet=skip_internet,
                 )
                 return
-            expected = next(item for item in bundle.files if item.path == file.path)
+            expected_size, expected_object_id = expected_files[file.path]
             await download_file_with_retry(
                 shard.model_card.artifact_repository,
                 revision,
@@ -2119,8 +2636,8 @@ async def download_shard(
                 progress,
                 on_connection_lost=on_connection_lost,
                 skip_internet=skip_internet,
-                expected_size=expected.size_bytes,
-                expected_object_id=expected.object_id,
+                expected_size=expected_size,
+                expected_object_id=expected_object_id,
             )
 
     download_cancelled = False

@@ -218,7 +218,7 @@ it('names the signed release and says why a stopped plugin cannot run', async ()
     service: { state: 'failed', active_digest: null, observed_at: 1, error_code: 'verification_failed' } };
   await act(async () => { store.dispatch(apiSlice.util.invalidateTags(['Plugins'])); });
   await contains('Skulk Video Studio');
-  await contains('built for a different Skulk build');
+  await contains('could not verify this release');
   await contains('Needs attention');
   await contains('Not running');
   expect(host.textContent).not.toContain('Status unavailable');
@@ -349,6 +349,25 @@ it('names a stopped first install by its catalog title and offers its retry on t
   expect(retried).toEqual([{ pluginId: strayId, title: 'Skulk Video Studio', publisher: 'foxlight', sequence: 49, transferBytes: 900_000_000, updating: false }]);
   // A retry is a choice the owner makes: nothing was sent to the host from here.
   expect(posts).toEqual([]);
+});
+
+it('says what to change when the host found the install path too long for Windows', async () => {
+  strayInstall();
+  installOperation = { ...installOperation!, error_code: 'runtime_path_too_long', path_excess: 9 };
+  await act(async () => { store.dispatch(apiSlice.util.invalidateTags(['Plugins'])); });
+  await contains('Install needs a retry');
+  await contains("Release 49 downloaded, but its files need a path 9 characters longer than Windows allows on this machine. Switch on long paths in Windows, or keep Skulk's files in a folder with a shorter path, then retry.");
+  expect(host.textContent).not.toContain('preparing its runtime failed');
+});
+
+it('counts one character as one, and falls back to the general failure when the host gave no count', async () => {
+  strayInstall();
+  installOperation = { ...installOperation!, error_code: 'runtime_path_too_long', path_excess: 1 };
+  await act(async () => { store.dispatch(apiSlice.util.invalidateTags(['Plugins'])); });
+  await contains('need a path 1 character longer than Windows allows');
+  installOperation = { ...installOperation!, error_code: 'runtime_path_too_long', path_excess: null };
+  await act(async () => { store.dispatch(apiSlice.util.invalidateTags(['Plugins'])); });
+  await contains('Release 49 downloaded, but preparing its runtime failed. Retry prepares it again and finishes the install.');
 });
 
 it('names a stopped first install by its bundle id when this browser never saw its catalog title', async () => {

@@ -32,12 +32,15 @@ from skulk.worker.main import Worker
     ],
 )
 async def test_prepared_gpu_only_lane_requires_matching_build(
-    monkeypatch: pytest.MonkeyPatch, variant: Literal["cpu", "vulkan", "cuda"], lane: str,
-    builds: dict[str, str], expected_success: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    variant: Literal["cpu", "vulkan", "cuda"],
+    lane: str,
+    builds: dict[str, str],
+    expected_success: bool,
 ) -> None:
     """A GPU-only override can mount, while an unverified lane cannot."""
-    def prepared(*, allow_download: bool, variant: Literal["cpu", "vulkan", "cuda"]) -> None:
-        assert allow_download
+
+    def prepared(*, variant: Literal["cpu", "vulkan", "cuda"]) -> None:
         assert variant == requested_variant
 
     requested_variant = variant
@@ -51,12 +54,12 @@ async def test_prepared_gpu_only_lane_requires_matching_build(
     monkeypatch.setattr(NodeResources, "gather", AsyncMock(return_value=resources))
     worker: Any = object.__new__(Worker)
     worker.node_id = NodeId("worker-node")
-    worker._offline = False
     worker._zenoh_peer_sampler = None
     worker._api_available = True
     worker._data_transport = "gossipsub"
     worker._telemetry_sender = SimpleNamespace(send=AsyncMock())
     worker.event_sender = SimpleNamespace(send=AsyncMock())
+    worker._gather_node_resources = AsyncMock(return_value=resources)
     request = AudioCppPreparationRequested(
         request_id=CommandId("prepare-music"),
         target_node=worker.node_id,

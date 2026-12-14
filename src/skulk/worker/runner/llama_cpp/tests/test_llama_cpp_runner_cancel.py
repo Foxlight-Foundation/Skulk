@@ -10,6 +10,7 @@ cancelled still emits exactly one terminal chunk and completes.
 """
 
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
@@ -17,7 +18,9 @@ from typing import Any, cast
 import pytest
 from anyio import EndOfStream, WouldBlock
 
+from skulk.api.types import Usage
 from skulk.shared.models.model_cards import ModelCard, ModelTask
+from skulk.shared.types.chunks import TokenChunk, ToolCallChunk
 from skulk.shared.types.common import CommandId, ModelId, NodeId
 from skulk.shared.types.events import ChunkGenerated, Event, TaskStatusUpdated
 from skulk.shared.types.memory import Memory
@@ -26,6 +29,7 @@ from skulk.shared.types.text_generation import InputMessage, TextGenerationTaskP
 from skulk.shared.types.worker.instances import InstanceId
 from skulk.shared.types.worker.runners import RunnerId, RunnerReady
 from skulk.worker.runner.llama_cpp.runner import Runner
+from skulk.worker.runner.llm_inference.think_text_parser import ThinkTextParser
 
 
 class _CaptureSender:
@@ -252,3 +256,107 @@ def test_tool_request_not_cancelled_emits_one_tool_chunk() -> None:
     chunks = [e for e in sender.events if isinstance(e, ChunkGenerated)]
     assert len(chunks) == 1
     assert terminal == TaskStatus.Complete
+
+
+# -- thinking tokens in usage -------------------------------------------------
+# The binding reports one completion count; the runner counts the thinking
+# text with the model's own tokenizer when the reply ends.
+
+
+def _word_tokenizer(data: bytes, **options: object) -> list[int]:
+    # Counts words, and holds the runner to the plain-text tokenizer call.
+    assert options == {"add_bos": False, "special": False}
+    return list(range(len(data.decode("utf-8").split())))
+
+
+def _terminal_usage(sender: _CaptureSender) -> Usage | None:
+    chunks = [
+        e.chunk
+        for e in sender.events
+        if isinstance(e, ChunkGenerated)
+        and isinstance(e.chunk, (TokenChunk, ToolCallChunk))
+    ]
+    return chunks[-1].usage
+
+
+def _think_parser(**_options: object) -> ThinkTextParser:
+    return ThinkTextParser()
+
+
+def test_tool_path_prose_answer_reports_its_thinking_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner, sender = _make_runner(_CancelReceiver())
+    task = _tool_task()
+
+    def fake_ccc(**_kw: object) -> dict[str, Any]:
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": "no tool is needed here</think>It is sunny."
+                    },
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 40, "completion_tokens": 11},
+        }
+
+    runner.model = SimpleNamespace(
+        create_chat_completion=fake_ccc, tokenize=_word_tokenizer
+    )
+    monkeypatch.setattr(runner, "_reasoning_text_parser", _think_parser)
+
+    assert _run_one(runner, sender, task) == TaskStatus.Complete
+
+    usage = _terminal_usage(sender)
+    assert usage is not None
+    assert usage.prompt_tokens == 40
+    assert usage.completion_tokens == 11
+    assert usage.completion_tokens_details.reasoning_tokens == 5
+
+
+def test_streamed_reply_reports_its_thinking_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner, sender = _make_runner(_CancelReceiver())
+    task = TextGeneration(
+        instance_id=InstanceId("i1"),
+        command_id=CommandId("c1"),
+        task_params=TextGenerationTaskParams.model_validate(
+            {
+                "model": ModelId("some/gguf-model"),
+                "input": [InputMessage(role="user", content="17 times 23?")],
+            }
+        ),
+    )
+
+    def piece(text: str | None, finish: str | None = None) -> dict[str, Any]:
+        delta = {} if text is None else {"content": text}
+        return {"choices": [{"delta": delta, "finish_reason": finish}]}
+
+    # The binding's context position: the prompt's 30 tokens when the first
+    # piece arrives, one short of prompt plus reply once the reply is done.
+    model = SimpleNamespace(tokenize=_word_tokenizer, n_tokens=30)
+
+    def fake_ccc(**_kw: object) -> Iterator[dict[str, Any]]:
+        def stream() -> Iterator[dict[str, Any]]:
+            yield piece("seventeen times twenty")
+            model.n_tokens = 39
+            yield piece(" is three forty</think>")
+            yield piece("391")
+            yield piece(None, "stop")
+
+        return stream()
+
+    model.create_chat_completion = fake_ccc
+    runner.model = model
+    monkeypatch.setattr(runner, "_reasoning_text_parser", _think_parser)
+
+    assert _run_one(runner, sender, task) == TaskStatus.Complete
+
+    usage = _terminal_usage(sender)
+    assert usage is not None
+    assert usage.prompt_tokens == 30
+    assert usage.completion_tokens == 10
+    assert usage.completion_tokens_details.reasoning_tokens == 6

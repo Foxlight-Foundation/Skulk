@@ -28,16 +28,22 @@ from typing import Final, Literal, final
 
 from pydantic import ConfigDict, Field
 
+from skulk.shared.types.engine_packages import (
+    MAX_NODE_ENGINE_PACKAGES,
+    NodeEnginePackage,
+)
 from skulk.utils.pydantic_ext import CamelCaseModel
 
-GpuVendor = Literal["nvidia", "amd", "apple"]
+GpuVendor = Literal["nvidia", "amd", "apple", "intel"]
 """Vendor of an observed GPU device."""
 
 GpuDetectionSource = Literal[
     "nvml",
     "nvidia_device_node",
     "amdgpu_sysfs",
+    "intel_drm_sysfs",
     "apple_platform",
+    "dxgi",
 ]
 """How a GPU was observed.
 
@@ -45,8 +51,9 @@ GpuDetectionSource = Literal[
 ``nvidia_device_node`` means an NVIDIA device is visibly present (driver proc
 node, ``/dev/nvidia*``, or ``nvidia-smi`` on PATH) but NVML is not importable,
 so everything beyond presence is unknown -- the #612 degraded state.
-``amdgpu_sysfs`` is the passive AMD path; ``apple_platform`` is implied by
-running on Darwin (Apple Silicon unified memory).
+``amdgpu_sysfs`` is the passive AMD path; ``dxgi`` is the passive Windows DXGI
+adapter inventory; ``apple_platform`` is implied by running on Darwin (Apple
+Silicon unified memory).
 """
 
 
@@ -77,7 +84,12 @@ class GpuDeviceFact(CamelCaseModel):
     compute_capability: str | None = None
     """NVIDIA SM level as ``"<major>.<minor>"``; ``None`` for other vendors."""
 
-    pci_device_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{4}:[0-9a-f]{4}$")
+    gpu_architecture: str | None = Field(default=None, pattern=r"^gfx[0-9a-f]+$")
+    """AMD ISA target reported by KFD topology, independent of PCI/marketing names."""
+
+    pci_device_id: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{4}:[0-9a-f]{4}$"
+    )
     """Observed PCI vendor and device IDs, when sysfs exposes both values."""
 
 
@@ -150,6 +162,46 @@ class AudioCppProbe(CamelCaseModel):
     outcome: Literal["not_run", "ready", "failed"] = "not_run"
     computes: tuple[str, ...] = ()
     detail: str = ""
+
+
+@final
+class AudioCppSpeechLane(CamelCaseModel):
+    """One configured audio.cpp speech server and what its own probe reported.
+
+    The ``cpu`` variant is the primary executable: it serves every compute
+    lane its probe lists. A ``vulkan`` or ``cuda`` variant is a separately
+    installed executable that serves only that lane.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    variant: Literal["cpu", "vulkan", "cuda"]
+    """Which of the three executables this is."""
+
+    binary: EngineBinaryFact
+    """State of the configured executable."""
+
+    probe: AudioCppProbe = AudioCppProbe()
+    """The executable's verified revision and usable compute lanes."""
+
+
+@final
+class StableDiffusionCppProbe(CamelCaseModel):
+    """Verified native image executable identity and observed GPU devices."""
+
+    model_config = ConfigDict(frozen=True)
+    outcome: Literal["not_run", "ready", "failed"] = "not_run"
+    """Whether the executable answered its source and GPU probe."""
+    build_identity: str | None = None
+    """Measured executable digest, never an operator-supplied build declaration."""
+    model_families: tuple[str, ...] = ()
+    """Implemented model families bound to the measured executable identity."""
+    devices: tuple[str, ...] = ()
+    """Exact device names accepted by the native backend selector."""
+    computes: tuple[str, ...] = ()
+    """GPU compute lanes the binary reports; CPU is deliberately excluded."""
+    detail: str = ""
+    """Bounded private probe diagnostics for an unusable executable."""
 
 
 CapabilityConflictCode = Literal[
@@ -275,6 +327,16 @@ class NodeFacts(CamelCaseModel):
     declared_comfy_backends: str | None = None
     """Raw ``SKULK_COMFY_BACKENDS`` value, verbatim, or ``None`` when unset."""
 
+    vllm_installable_builds: dict[str, str] = Field(
+        default_factory=dict,
+        description="Exact immutable vLLM runtime recipe available on first use; absent when installed, offline, overridden or ineligible.",
+    )
+
+    vllm_managed_variant: Literal["cuda", "rocm"] | None = Field(
+        default=None,
+        description="Compute variant proven by the configured managed runtime receipt; limits installed tags on mixed-vendor hosts, without changing explicit external-runtime declarations.",
+    )
+
     comfy_on_demand_variants: tuple[Literal["cuda", "rocm"], ...] = ()
     """ComfyUI variants this node may install when a video model is placed on it.
 
@@ -283,10 +345,67 @@ class NodeFacts(CamelCaseModel):
     missing). Non-empty makes the node advertise the video engine before it is
     installed."""
 
+    comfy_extension_installable_builds: dict[str, str] = Field(
+        default_factory=dict,
+        description="Exact issued Comfy overlays installable on first use, including upgrades while the base remains installed.",
+    )
+    comfy_extension_installed_builds: dict[str, str] = Field(
+        default_factory=dict,
+        description="Archive-verified Comfy overlays bound to this snapshot's actual base interpreter; existing instances retain their stamped build.",
+    )
+
+    engine_package_builds: dict[str, str] = Field(
+        default_factory=dict,
+        description="Backend tag to build identity (the package manifest digest) for each installed engine package's usable active generation. Empty when none is installed or engine packages are turned off.",
+    )
+
+    engine_package_installable_builds: dict[str, str] = Field(
+        default_factory=dict,
+        description="Backend tag to build identity for each engine package this node does not hold but may install when a model needs it, from the package list it last verified. Empty when nothing fits, the node is offline, installs are turned off, or engine packages are turned off.",
+    )
+
+    engine_package_overhead_bytes: dict[str, int] = Field(
+        default_factory=dict,
+        description="Backend tag to the memory each installed or installable engine package build declares beyond a model's weight bytes, from its signed manifest or the signed package list. Admission counts it until the build has answered with its own estimate.",
+    )
+
+    engine_package_problems: tuple[str, ...] = Field(
+        default=(),
+        description="One short line per installed engine package lane whose active generation cannot be offered: engine ID, lane and the refusal code.",
+    )
+
+    engine_packages: tuple[NodeEnginePackage, ...] = Field(
+        default=(),
+        max_length=MAX_NODE_ENGINE_PACKAGES,
+        description="One entry per engine package lane this node holds or may install, for the cluster's engines report. Empty when there is none or engine packages are turned off.",
+    )
+
     audio_cpp_binary: EngineBinaryFact = Field(
         default_factory=lambda: EngineBinaryFact(env_var="SKULK_AUDIO_CPP_BIN")
     )
     """Only the prepared or explicit audio.cpp executable, never an installable wheel."""
+
+    stable_diffusion_cpp_binary: EngineBinaryFact = Field(
+        default_factory=lambda: EngineBinaryFact(
+            env_var="SKULK_STABLE_DIFFUSION_CPP_BIN"
+        )
+    )
+    """State of the prepared native image executable."""
+    stable_diffusion_cpp_probe: StableDiffusionCppProbe = StableDiffusionCppProbe()
+    """Executable-bound identity and actual GPU devices."""
+    stable_diffusion_cpp_installable_builds: dict[str, str] = Field(
+        default_factory=dict
+    )
+    """Published GPU packages this host may acquire; distinct from installed inventory."""
+
+    mlx_video_build_identity: str | None = Field(
+        default=None,
+        description="Verified published native video runtime identity after an actual Metal probe.",
+    )
+    mlx_video_installable_builds: dict[str, str] = Field(
+        default_factory=dict,
+        description="Published compatible native video builds available on demand; never installed proof.",
+    )
 
     audio_cpp_probe: AudioCppProbe = AudioCppProbe()
     """The binary's own version and device report, required for readiness."""
@@ -309,6 +428,17 @@ class NodeFacts(CamelCaseModel):
 
     declared_audio_cpp_backends: str | None = None
     """Optional operator restriction, checked against the binary's usable lanes."""
+
+    audio_cpp_speech_lanes: tuple[AudioCppSpeechLane, ...] = Field(
+        default=(),
+        max_length=3,
+        description="Configured audio.cpp speech servers, at most one per variant. Empty on a node with none; a separate build from the audio.cpp music engine.",
+    )
+
+    audio_cpp_speech_installable_builds: dict[str, str] = Field(
+        default_factory=dict,
+        description="Published audio.cpp speech builds this host may install on demand, by backend tag; never installed proof.",
+    )
 
     def gpus_of(self, vendor: GpuVendor) -> tuple[GpuDeviceFact, ...]:
         """Return the observed GPUs of one vendor, preserving device order."""

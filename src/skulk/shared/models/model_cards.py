@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -10,7 +11,16 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping
 from collections.abc import Set as AbstractSet
 from enum import Enum
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, NamedTuple, cast
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Final,
+    Literal,
+    NamedTuple,
+    cast,
+    final,
+)
 
 import aiofiles
 import aiofiles.os as aios
@@ -18,6 +28,7 @@ import tomlkit
 from anyio import Path, open_file, to_thread
 from huggingface_hub import model_info
 from loguru import logger
+from packaging.version import InvalidVersion, Version
 from pydantic import (
     AliasChoices,
     BaseModel,
@@ -32,10 +43,12 @@ from pydantic import (
 from tomlkit.exceptions import TOMLKitError
 
 from skulk.shared.backends import (
+    ACE_STEP_COMPUTE_BACKENDS,
     AUDIO_CPP_COMPUTE_BACKENDS,
     AUDIO_CPP_CUDA_TARGETS_BY_BUILD,
     audio_cpp_cuda_hardware_matches,
     engine_of,
+    expand_engine_backends,
 )
 from skulk.shared.constants import (
     SKULK_CUSTOM_MODEL_CARDS_DIR,
@@ -48,9 +61,14 @@ from skulk.shared.constants import (
     SKULK_MODEL_REGISTRY_TIMEOUT_SECONDS,
     SKULK_MODEL_REGISTRY_URL,
     SKULK_MODELS_DIRS,
-    offline_mode,
 )
-from skulk.shared.models.gguf_memory import GgufCacheGeometry, qwen35_cache_geometry
+from skulk.shared.models.gguf_memory import (
+    GgufCacheGeometry,
+    card_declares_cache_geometry,
+    gguf_cache_geometry_from_header,
+)
+from skulk.shared.models.image import ImageCardConfig
+from skulk.shared.models.native_music_layout import NativeMusicTensorLayouts
 from skulk.shared.models.registry import (
     EMBEDDED_REGISTRY_ROOT,
     RegistryAdvisory,
@@ -61,9 +79,14 @@ from skulk.shared.models.registry import (
     TufRegistryClient,
 )
 from skulk.shared.models.registry_gguf_metadata import RegistryGgufArtifactMetadata
+from skulk.shared.models.separation import SeparationCardConfig, separation_is_absent
 from skulk.shared.types.common import CommandId, ModelId
 from skulk.shared.types.memory import Memory
-from skulk.shared.types.text_generation import ReasoningEffort
+from skulk.shared.types.text_generation import (
+    REASONING_EFFORT_ORDER,
+    ReasoningEffort,
+)
+from skulk.shared.version import get_skulk_version
 from skulk.utils.pydantic_ext import CamelCaseModel, FrozenModel
 
 if TYPE_CHECKING:
@@ -80,7 +103,7 @@ if TYPE_CHECKING:
 # whatever that generator got wrong (the fresh-fleet audit found exactly that:
 # pre-#652-fix cards forcing serial in-process llama_cpp over the served
 # engine).
-CARD_GENERATOR_REVISION: Final[int] = 3
+CARD_GENERATOR_REVISION: Final[int] = 4
 
 # kinda ugly...
 # TODO: load search path from config.toml
@@ -94,13 +117,15 @@ _installed_card_mutation_versions: dict[ModelId, int] = {}
 _registry_advisories: tuple[RegistryAdvisory, ...] = ()
 _registry_engine_support: tuple[RegistryEngineSupportClaim, ...] = ()
 _registry_current_cards: dict[ModelId, "ModelCard"] = {}
-# The signed generation the cluster's model store holds for each alias, as the
-# node last read it. The store is the cluster's installed truth: once it holds
-# the current signed generation, a node's own cached copy of an older one is a
-# stale cache, not the generation to place. Kept across failed reads.
-_store_installed_identities: dict[ModelId, str] = {}
+# The card of the generation the cluster's model store holds for each alias,
+# as the node last read it. The store is the cluster's installed truth: every
+# node places an alias the store holds with the store's card, whether the node
+# has its own copy, a copy of another generation, or none. Without that, nodes
+# disagree about one model's card and the master, which compares the card in a
+# placement with its own, refuses the launch. Kept across failed reads.
+_store_installed_cards: dict[ModelId, "ModelCard"] = {}
 # Cards from the last verified catalog, loaded when the registry cannot be
-# read (offline, or unreachable past the freshness window). They are never
+# read (disabled, or unreachable past the freshness window). They are never
 # listed or placed from this map; they only let installed artifacts that
 # predate card records be associated with their signed card while the node is
 # offline. An artifact so associated gains its own installed-card record, and
@@ -168,7 +193,6 @@ def _registry_enabled() -> bool:
     """Return whether this process should contact the external registry."""
     return (
         SKULK_MODEL_REGISTRY_ENABLED
-        and not offline_mode()
         and os.environ.get("SKULK_TESTS") != "1"
     )
 
@@ -204,6 +228,56 @@ def _is_vocabulary_skew(error: ValidationError, payload: dict[str, Any]) -> bool
             continue
         return False
     return True
+
+
+def card_requires_newer_skulk(
+    card: "ModelCard", running_version: str | None = None
+) -> str | None:
+    """Why this Skulk build cannot serve ``card``, or ``None`` when it can.
+
+    A card's ``min_skulk_version`` is a floor on the running release. A
+    pre-release or development build counts as its release (``2.0.3rc1`` and
+    ``2.0.3.dev4`` satisfy ``2.0.3``): ``dev`` carries the next release's
+    version and code. A build whose own version cannot be read cannot prove
+    the floor, so it refuses the card.
+
+    Args:
+        card: The card to check.
+        running_version: This build's version; defaults to the installed
+            package version.
+
+    Returns:
+        An operator-readable reason when the build is below the floor, else
+        ``None``.
+    """
+    floor = card.min_skulk_version
+    if floor is None:
+        return None
+    running = running_version if running_version is not None else get_skulk_version()
+    try:
+        current = Version(Version(running).base_version)
+    except InvalidVersion:
+        return (
+            f"{card.model_id} requires Skulk {floor} or newer, and this build's "
+            f"version ({running!r}) cannot be read"
+        )
+    if current >= Version(floor):
+        return None
+    return f"{card.model_id} requires Skulk {floor} or newer; this node runs {running}"
+
+
+_card_floor_warnings: set[tuple[str, str]] = set()
+"""Floor skips already logged, keyed by source and card, so a periodic refresh
+reports each skipped card once instead of on every pass."""
+
+
+def _warn_card_floor_once(source: str, identity: str, message: str) -> None:
+    """Log one floor skip the first time this source reports this card."""
+    key = (source, identity)
+    if key in _card_floor_warnings:
+        return
+    _card_floor_warnings.add(key)
+    logger.warning(message)
 
 
 def _bundle_file_facts(
@@ -326,12 +400,19 @@ def registry_model_cards(catalog: RegistryCatalog) -> list["ModelCard"]:
         payload["registry_gguf_metadata"] = header_evidence
         if header_evidence is not None:
             header = header_evidence.header
-            geometry = qwen35_cache_geometry(
+            geometry = gguf_cache_geometry_from_header(
                 header.architecture,
                 header.scalars,
                 has_recurrent_layer_override=header.has_recurrent_layer_override,
             )
-            payload["gguf_cache_geometry"] = geometry
+            if geometry is not None or not card_declares_cache_geometry(
+                header.architecture
+            ):
+                # The signed header facts decide wherever they resolve a layout.
+                # Qwen 4 needs facts this evidence format does not carry (the
+                # layer vector and indexer width), so its signed card declares
+                # the geometry and that declaration stands.
+                payload["gguf_cache_geometry"] = geometry
             if geometry is not None:
                 # Repository config can omit an embedded NextN block. Exact
                 # signed header facts govern this runtime projection, while
@@ -360,8 +441,47 @@ def registry_model_cards(catalog: RegistryCatalog) -> list["ModelCard"]:
                 f"{unknown}"
             )
             continue
+        floor_reason = card_requires_newer_skulk(card)
+        if floor_reason is not None:
+            _warn_card_floor_once(
+                "registry",
+                envelope.card_id,
+                f"signed registry card {envelope.card_id} is skipped: {floor_reason}",
+            )
+            continue
         cards.append(card)
     return cards
+
+
+async def _cached_engine_support_claims() -> tuple[RegistryEngineSupportClaim, ...]:
+    """Return the last verified engine-support claims, or none.
+
+    Used when the registry cannot be read. The support matrix is what makes an
+    installed engine package eligible for an installed model whose card does
+    not name it, so dropping it on a failed refresh would stop that model from
+    launching on a node that cannot reach the registry, though both are still
+    installed. Like installed cards, the verified copy does not expire here.
+
+    Returns:
+        The active claims from the hash-bound cache, or an empty tuple when no
+        verified copy exists or it cannot be read.
+    """
+    # Tests run without a real registry cache; reading the operator's cache
+    # would make results depend on the machine.
+    if os.environ.get("SKULK_TESTS") == "1":
+        return ()
+    try:
+        support = await to_thread.run_sync(
+            _registry_client.load_cached_engine_support
+        )
+    except Exception as error:  # noqa: BLE001 - optional verified fallback
+        logger.warning(f"cached signed engine support unavailable ({error})")
+        return ()
+    logger.info(
+        "using the last verified signed engine support while the registry is "
+        "unavailable"
+    )
+    return support.active_claims()
 
 
 async def _load_cards_from_registry() -> bool:
@@ -370,17 +490,6 @@ async def _load_cards_from_registry() -> bool:
     if not _registry_enabled():
         _registry_current_cards.clear()
         _registry_engine_support = ()
-        if offline_mode() and os.environ.get("SKULK_TESTS") != "1":
-            try:
-                support = await to_thread.run_sync(
-                    _registry_client.load_cached_engine_support
-                )
-                _registry_engine_support = support.active_claims()
-                logger.info(
-                    "loaded signed engine support from the offline verified cache"
-                )
-            except Exception as error:  # noqa: BLE001 - offline optional projection
-                logger.warning(f"cached signed engine support unavailable ({error})")
         return False
     try:
         catalog = await to_thread.run_sync(
@@ -394,7 +503,7 @@ async def _load_cards_from_registry() -> bool:
             "installed and custom models until it answers"
         )
         _registry_current_cards.clear()
-        _registry_engine_support = ()
+        _registry_engine_support = await _cached_engine_support_claims()
         for model_id, card in tuple(_card_cache.items()):
             if card.registry_card_id is not None and not card.is_custom:
                 del _card_cache[model_id]
@@ -468,6 +577,14 @@ async def _load_cards_from_dir(directory: Path, *, is_custom: bool) -> None:
     async for toml_file in directory.rglob("*.toml"):
         try:
             card = await ModelCard.load_from_path(toml_file)
+            floor_reason = card_requires_newer_skulk(card)
+            if floor_reason is not None:
+                _warn_card_floor_once(
+                    "file",
+                    str(toml_file),
+                    f"ignoring model card {toml_file}: {floor_reason}",
+                )
+                continue
             if is_custom:
                 card = card.model_copy(update={"is_custom": True})
                 if card.model_id in loaded_in_this_pass:
@@ -575,9 +692,7 @@ def _explain_an_empty_catalog(registry_loaded: bool) -> None:
     if _empty_catalog_explained:
         return
     _empty_catalog_explained = True
-    if offline_mode():
-        reason, reach = "offline mode is on", "Reach the registry once"
-    elif not SKULK_MODEL_REGISTRY_ENABLED:
+    if not SKULK_MODEL_REGISTRY_ENABLED:
         reason = "the model registry is disabled (SKULK_MODEL_REGISTRY_ENABLED=false)"
         reach = "Enable the registry"
     else:
@@ -626,6 +741,16 @@ def _apply_installed_card_snapshot(
     for record in discovered:
         if record.artifact_role != "base":
             continue
+        # An installed card this build is too old for (a node rolled back
+        # under a card that needs a newer release) is absent, not served.
+        floor_reason = card_requires_newer_skulk(record.model_card)
+        if floor_reason is not None:
+            _warn_card_floor_once(
+                "installed",
+                str(record.model_card.model_id),
+                f"installed model card is skipped: {floor_reason}",
+            )
+            continue
         model_id = ModelId(record.owner_model_id or record.artifact_model_id)
         current_card = _registry_current_cards.get(model_id)
         current_card_id = (
@@ -670,9 +795,6 @@ def _apply_installed_card_snapshot(
             continue
         if existing is not None and existing.is_custom:
             continue
-        if _superseded_at_store(model_id, record):
-            _card_cache[model_id] = _registry_current_cards[model_id]
-            continue
         if (
             existing is not None
             and existing.registry_card_id is not None
@@ -680,43 +802,107 @@ def _apply_installed_card_snapshot(
         ):
             continue
         _card_cache[model_id] = record.model_card
+    # Last, so the store's generation wins over this node's own copies and
+    # also covers every alias the node holds no copy of.
+    _apply_store_generations()
 
 
-def _superseded_at_store(model_id: ModelId, record: "InstalledCardRecord") -> bool:
-    """Whether the store already holds a newer signed generation than ``record``.
+def _store_generation_card(model_id: ModelId) -> "ModelCard | None":
+    """Return the card of the generation the cluster's store holds for an alias.
 
-    True only when the store's installed generation is the current signed card
-    and ``record`` is a different one: an update the store has committed. A
-    store that still holds the old generation, or a registry the node cannot
-    read, leaves the node's own installed generation active, as before.
+    When the store holds the current signed card, the registry's own copy of
+    that card is returned, as it is for a node's own installed copy: a signed
+    card's descriptive metadata can advance without a new identity. ``None``
+    when the store holds nothing for the alias, the node has not read the
+    store yet, or this build is too old for the card the store holds.
     """
-    held = _store_installed_identities.get(model_id)
+    held = _store_installed_cards.get(model_id)
+    if held is None or card_requires_newer_skulk(held) is not None:
+        return None
     current = _registry_current_cards.get(model_id)
-    return (
-        held is not None
-        and current is not None
-        and current.registry_card_id == held
-        and record.model_card.registry_card_id != held
-    )
+    if (
+        current is not None
+        and current.registry_card_id is not None
+        and current.registry_card_id == held.registry_card_id
+    ):
+        return current
+    return held
 
 
-def record_store_installed_identities(identities: Mapping[ModelId, str]) -> None:
-    """Remember which signed generation the cluster's model store holds per alias.
+def _apply_store_generations() -> None:
+    """Make the store's generation the active card of every alias it holds.
 
-    Called with every successful read of the store's registry. After an update
-    the store holds the new generation while nodes may still hold staged
-    copies of the old one; those copies must not keep the old card active on
-    any node, because placement would carry a card the store can no longer
-    serve. The change takes effect at the next catalog read.
+    A custom card keeps its precedence: it is the operator's override and
+    reaches every node through the ordered catalog commands.
+    """
+    for model_id in _store_installed_cards:
+        existing = _card_cache.get(model_id)
+        if existing is not None and existing.is_custom:
+            continue
+        card = _store_generation_card(model_id)
+        if card is not None:
+            _card_cache[model_id] = card
+
+
+def record_store_installed_cards(
+    records: Mapping[ModelId, "InstalledCardRecord"],
+) -> None:
+    """Remember the generation the cluster's model store holds for each alias.
+
+    Called with every successful read of the store's registry. The store is
+    the cluster's installed truth, so its card for an alias is the card every
+    node places that alias with:
+
+    - a node with no copy of its own no longer uses the registry's newest card
+      while the store, and so the store host, still holds an older one;
+    - a node whose staged copy is of another generation, older or newer,
+      no longer keeps that generation's card active.
+
+    Nodes that disagree about a model's card cannot launch it through each
+    other: the master compares the card in a placement with its own and
+    refuses a difference. A newer signed card stays what it was, an update the
+    store has not taken yet.
+
+    Custom records are left out. A custom card is authorized by its custom
+    card file, which the ordered catalog commands give to every node.
 
     Args:
-        identities: Registry-verified base generation per alias at the store.
+        records: The store's valid base installed records, keyed by alias.
+
+    Side effects:
+        Applies the store's cards to the live catalog at once and marks the
+        catalog for a rebuild at its next read.
     """
     global _card_cache_dirty  # noqa: PLW0603
-    if dict(identities) == _store_installed_identities:
+    held = {
+        model_id: record.model_card
+        for model_id, record in records.items()
+        if record.verification != "custom" and not record.model_card.is_custom
+    }
+    if held == _store_installed_cards:
         return
-    _store_installed_identities.clear()
-    _store_installed_identities.update(identities)
+    for model_id, prior in tuple(_store_installed_cards.items()):
+        if held.get(model_id) == prior:
+            continue
+        # The store dropped or replaced this generation. Do not leave its card
+        # active until the rebuild: fall back to what the node would have
+        # without it, its own installed copy or the registry's card.
+        cached = _card_cache.get(model_id)
+        if cached is None or cached.is_custom or cached != prior:
+            continue
+        local = _installed_card_cache.get(model_id)
+        fallback = (
+            local.model_card
+            if local is not None and not local.model_card.is_custom
+            else _registry_current_cards.get(model_id)
+        )
+        if fallback is None:
+            del _card_cache[model_id]
+        else:
+            _card_cache[model_id] = fallback
+    _store_installed_cards.clear()
+    _store_installed_cards.update(held)
+    _apply_store_generations()
     _card_cache_dirty = True
 
 
@@ -764,12 +950,10 @@ def register_installed_card_record(record: "InstalledCardRecord") -> None:
         return
     existing = _card_cache.get(model_id)
     if existing is None or not existing.is_custom or record.verification == "custom":
-        if _superseded_at_store(model_id, record):
-            # A staged copy from before an update: keep the generation the
-            # store holds active instead of letting this cache displace it.
-            _card_cache[model_id] = _registry_current_cards[model_id]
-            return
-        _card_cache[model_id] = record.model_card
+        # A staged copy never displaces the generation the store holds: the
+        # copy may be from before an update, or of a card the store has not
+        # taken yet.
+        _card_cache[model_id] = _store_generation_card(model_id) or record.model_card
 
 
 def unregister_installed_card_record(model_id: ModelId) -> None:
@@ -910,6 +1094,47 @@ def get_model_required_capabilities(model_card: "ModelCard") -> frozenset[str]:
     )
 
 
+def model_engine_requirements(model_card: "ModelCard") -> frozenset[str]:
+    """Read engine requirements, including legacy typed native artifact profiles.
+
+    Early music/image cards left backends empty. Their validated typed component
+    profiles identify the corresponding runtime: GGUF music uses audio.cpp and
+    native ACE safetensors use ace_step. Preserve that intrinsic compatibility
+    without a hardware permission list or changing immutable signed card bytes.
+    Actual installed packages, runner limitations and memory remain separate.
+    """
+    declared = model_card.placement.compatible_backends
+    if declared:
+        return declared
+    if model_card.music is not None:
+        return frozenset({"ace_step" if model_card.music.native is not None else "audio_cpp"})
+    if model_card.separation is not None:
+        return frozenset({"demucs"})
+    if model_card.image is not None:
+        return frozenset({"stable_diffusion_cpp"})
+    return declared
+
+
+def registry_compatible_backends_for_node(
+    model_card: "ModelCard", *, node_backends: AbstractSet[str]
+) -> frozenset[str]:
+    """Resolve architecture-to-engine compatibility independently of test coverage.
+
+    Upstream compatibility identifies an engine that implements the model's
+    architecture/artifact. Build and hardware recorded with that evidence are
+    provenance, not an exclusive permission list. Empirical qualifications are
+    retained separately and cannot admit, prohibit or revoke a compute lane.
+    Local package requirements and implemented runner operations still apply.
+    """
+    engines = frozenset(
+        claim.engine
+        for claim in get_model_engine_support(model_card)
+        if claim.status == "supported"
+        and claim.evidence_kind == "upstream_compatibility"
+    )
+    return expand_engine_backends(engines) & node_backends
+
+
 def registry_supported_backends_for_node(
     model_card: "ModelCard",
     *,
@@ -917,7 +1142,11 @@ def registry_supported_backends_for_node(
     engine_builds: Mapping[str, str],
     hardware_classes: AbstractSet[str],
 ) -> frozenset[str]:
-    """Resolve signed positive support against one node's live engine inventory."""
+    """Find fully qualified node lanes for reporting, never launch eligibility.
+
+    Exact build/hardware matches preserve the scope of an observed result.
+    Their absence must not restrict independently declared engine compatibility.
+    """
     required_capabilities = get_model_required_capabilities(model_card)
     if not required_capabilities:
         return frozenset()
@@ -926,12 +1155,22 @@ def registry_supported_backends_for_node(
     for backend in node_backends:
         # A bare engine tag describes availability, not the compute lane whose
         # memory pool and device the music runner will actually use.
-        if model_card.music is not None and backend not in AUDIO_CPP_COMPUTE_BACKENDS:
-            continue
+        if model_card.music is not None:
+            music_backends = (
+                ACE_STEP_COMPUTE_BACKENDS
+                if model_card.music.native is not None else AUDIO_CPP_COMPUTE_BACKENDS
+            )
+            if backend not in music_backends:
+                continue
         supported_capabilities: set[str] = set()
         required_cuda_class = AUDIO_CPP_CUDA_TARGETS_BY_BUILD.get(
             engine_builds.get(backend, engine_builds.get("audio_cpp", ""))
         )
+        observed_cuda_sms = {
+            hardware_class
+            for hardware_class in hardware_classes
+            if hardware_class.startswith("nvidia:sm-")
+        }
         for claim in support_claims:
             if claim.status != "supported":
                 continue
@@ -939,11 +1178,13 @@ def registry_supported_backends_for_node(
                 backend == "audio_cpp-cuda"
                 and required_cuda_class is not None
                 and (
-                    not audio_cpp_cuda_hardware_matches(required_cuda_class, hardware_classes)
-                    or required_cuda_class not in claim.hardware_classes
+                    not audio_cpp_cuda_hardware_matches(
+                        required_cuda_class, hardware_classes
+                    )
+                    or not (observed_cuda_sms <= set(claim.hardware_classes))
                 )
             ):
-                # A managed CUDA wheel contains one compiled SM target. A broad
+                # A managed CUDA wheel contains fixed compiled SM targets. A broad
                 # claim must not authorize it through the CPU/override path.
                 continue
             if claim.hardware_classes and not (
@@ -1242,6 +1483,8 @@ class ModelTask(str, Enum):
     SpeechToText = "SpeechToText"
     SpeechTranslation = "SpeechTranslation"
     TextToMusic = "TextToMusic"
+    MusicEditing = "MusicEditing"
+    AudioSeparation = "AudioSeparation"
     TextToVideo = "TextToVideo"
     ImageToVideo = "ImageToVideo"
     ReferenceToVideo = "ReferenceToVideo"
@@ -1295,9 +1538,18 @@ def _music_component_matches_role(component_path: str, role: str) -> bool:
     return name.endswith(".gguf") and (stem == role or stem.startswith(f"{role}_"))
 
 
+def native_music_is_absent(value: object) -> bool:
+    """Omit absent native metadata to preserve existing signed card bytes."""
+    return value is None
+
+
 class MusicCardConfig(CamelCaseModel):
     """Model truth for bounded text-to-music generation, separate from speech."""
 
+    native: "NativeAceMusicConfig | None" = Field(
+        default=None, exclude_if=native_music_is_absent,
+        description="Exact native ACE base components and intrinsic editing modes; absent for audio.cpp GGUF cards.",
+    )
     family: MusicModelFamily
     """Architecture family used by the runner's fixed option translator."""
     lyrics: MusicLyricRequirement
@@ -1343,6 +1595,8 @@ class MusicCardConfig(CamelCaseModel):
 
     @model_validator(mode="after")
     def _validate_bounds(self) -> "MusicCardConfig":
+        if self.native is not None and self.family != MusicModelFamily.AceStep15:
+            raise ValueError("native music components require ACE-Step 1.5")
         if self.min_seconds > self.max_seconds:
             raise ValueError("music min_seconds cannot exceed max_seconds")
         if self.max_seconds > 120:
@@ -1428,6 +1682,11 @@ class AudioResponseFormat(str, Enum):
     Pcm = "pcm"
 
 
+def card_serves_embeddings(card: "ModelCard") -> bool:
+    """Return whether the card declares a text-embedding serving workload."""
+    return ModelTask.TextEmbedding in card.tasks
+
+
 def card_serves_speech(card: "ModelCard") -> bool:
     """Return whether the card declares a speech serving workload."""
     return (
@@ -1472,6 +1731,13 @@ class VideoCompanionKind(str, Enum):
     """Weights a guide preprocessor loads to derive a control video from an
     ordinary clip inside the render (a pose estimator, the person detector
     it crops with, a depth estimator); ``role`` says which."""
+
+    LatentUpscaler = "latent_upscaler"
+    """Model weights that refine video latents between generation stages."""
+    DurationHead = "duration_head"
+    """Prompt-conditioned duration predictor, pinned independently of the transformer."""
+    VideoDecoder = "video_decoder"
+    """An alternative decoder; the base video VAE remains available for conditioning."""
 
 
 class VideoPreprocessorRole(str, Enum):
@@ -1574,6 +1840,14 @@ class VideoCompanionConfig(CamelCaseModel):
     def _serialize_modes(self, value: tuple[VideoMode, ...]) -> list[str]:
         return [item.value for item in value]
 
+    def supports_mode(self, mode: VideoMode) -> bool:
+        """Return whether this selected asset permits the requested mode.
+
+        An empty mode declaration applies to every mode on the owning card.
+        This checks artifact scope, independently of hardware qualification.
+        """
+        return not self.modes or mode in self.modes
+
     @field_validator("license")
     @classmethod
     def _validate_license(cls, value: str | None) -> str | None:
@@ -1656,6 +1930,17 @@ class VideoCardConfig(CamelCaseModel):
 
     modes: tuple[VideoMode, ...]
     """Generation modes this artifact serves; each implies a ``ModelTask``."""
+    transformer_variant: Literal["distilled", "dev"] | None = None
+    """Selected transformer's training variant, when the family distinguishes
+    distilled and guided checkpoints. It does not select an execution engine."""
+    generated_keyframes: bool = False
+    """Whether the selected transformer was trained with generated keyframe tokens."""
+    audio_conditioning: bool = False
+    """Whether the complete selected audio VAE can encode frozen source-audio context."""
+    editing: tuple[Literal["retake", "extend"], ...] = ()
+    """Source-video operations provided by the selected transformer and encoder/decoder components."""
+    prompt_relay: bool = False
+    """Whether local scene prompts can be temporally gated alongside the global prompt."""
     min_seconds: PositiveInt = 4
     """Shortest output duration the model supports."""
     max_seconds: PositiveInt = 15
@@ -1690,6 +1975,30 @@ class VideoCardConfig(CamelCaseModel):
     """Reference bounds; required when ``ref2va`` is among the modes."""
     companions: tuple[VideoCompanionConfig, ...] = ()
     """Pinned adapters, patches, embeddings, and graph templates."""
+
+    @property
+    def motion_tracks(self) -> bool:
+        """Whether the selected pack contains the named Motion Track adapter."""
+        return any(item.kind is VideoCompanionKind.Lora and item.name == "motion_tracks" for item in self.companions)
+
+    @property
+    def inpainting(self) -> bool:
+        """Whether the selected pack contains the exact named inpainting adapter.
+
+        Mode applicability and issued engine execution support are checked
+        separately; this derived property adds no persisted card schema field.
+        """
+        return any(item.kind is VideoCompanionKind.Lora and item.name == "inpaint" for item in self.companions)
+
+    @property
+    def union_control(self) -> bool:
+        """Return whether a selected Union adapter provides structural guidance.
+
+        Derive this from the existing exact companion contract so historical
+        card readers and preservation schemas need no redundant persisted flag.
+        Preprocessing weights and mode applicability are validated separately.
+        """
+        return any(item.kind is VideoCompanionKind.Lora and item.name == "union_control" for item in self.companions)
 
     @field_validator("modes", mode="before")
     @classmethod
@@ -1743,6 +2052,11 @@ class VideoCardConfig(CamelCaseModel):
             for item in cast("Iterable[object]", value)
         )
 
+    @field_validator("editing", mode="before")
+    @classmethod
+    def _coerce_editing(cls, value: object) -> object:
+        return tuple(cast("list[object]", value)) if isinstance(value, list) else value
+
     @model_validator(mode="after")
     def _validate_contract(self) -> "VideoCardConfig":
         if self.min_seconds > self.max_seconds:
@@ -1762,6 +2076,20 @@ class VideoCardConfig(CamelCaseModel):
             and self.reference_limits is None
         ):
             raise ValueError("ref2va requires reference_limits")
+        if (self.audio_conditioning or self.editing) and VideoMode.ReferenceToAudioVideo not in self.modes:
+            raise ValueError("source audio and editing require the ref2va mode and reference limits")
+        if self.audio_conditioning and (not self.audio_output or self.reference_limits is None or self.reference_limits.max_audio_clips < 1):
+            raise ValueError("audio conditioning requires a complete audio VAE and at least one audio reference")
+        if self.editing and (self.reference_limits is None or self.reference_limits.max_videos < 1):
+            raise ValueError("editing requires at least one source video in the reference limits")
+        if (
+            (self.audio_conditioning or self.editing)
+            and self.reference_limits is not None
+            and self.reference_limits.max_files == 0
+        ):
+            raise ValueError("source conditioning requires max_files to permit at least one reference file")
+        if len(set(self.editing)) != len(self.editing):
+            raise ValueError("editing operations must be unique")
         keys = [(item.kind, item.name) for item in self.companions]
         if len(set(keys)) != len(keys):
             raise ValueError("companions must be unique per kind and name")
@@ -1998,6 +2326,124 @@ class ArtifactBundleConfig(CamelCaseModel):
         return self
 
 
+MusicEditMode = Literal["add_part", "repaint", "continue"]
+"""Intrinsic native editing operations, independent of installed runner support."""
+MusicPartClass = Literal[
+    "woodwinds", "brass", "fx", "synth", "strings", "percussion", "keyboard",
+    "guitar", "bass", "drums", "backing_vocals", "vocals",
+]
+"""Native ACE track classes; instrument detail belongs in the musical caption."""
+
+
+@final
+class NativeMusicArtifactConfig(FrozenModel):
+    """One separately pinned native music component and its complete file set."""
+
+    repo: Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")] = Field(
+        description="Hub repository containing this component, never a URL or local path."
+    )
+    revision: Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")] = Field(
+        description="Immutable source commit for every selected component file."
+    )
+    license: LicenseCardConfig = Field(description="License facts attributed to this component.")
+    artifact_bundle: ArtifactBundleConfig = Field(
+        description="Exact source-relative files, byte sizes, object identities and loader root."
+    )
+
+    @model_validator(mode="after")
+    def validate_objects(self) -> "NativeMusicArtifactConfig":
+        """Require positive sizes and strong identities for selected tensor weights."""
+        for item in self.artifact_bundle.files:
+            if item.size_bytes <= 0 or item.object_id is None:
+                raise ValueError("native music files require positive sizes and object identities")
+            if item.path.endswith(".safetensors") and not item.object_id.startswith("sha256:"):
+                raise ValueError("native music tensor weights require SHA-256 identities")
+        return self
+
+
+@final
+class NativeMusicArtifactSource(FrozenModel):
+    """One exact native music repository transaction, possibly holding two roles.
+
+    Loader roots and licenses remain on the owning card's component sections;
+    this grouping only selects bytes and never grants execution readiness.
+    """
+
+    repository: str = Field(description="Repository containing the selected data files.")
+    revision: str = Field(description="Immutable commit shared by this transaction.")
+    files: tuple[ArtifactBundleFile, ...] = Field(description="Complete sorted file selection, with sizes and object identities.")
+
+    def download_bundle(self) -> ArtifactBundleConfig:
+        """Derive the grouped transfer identity without replacing role loader roots."""
+        manifest = [
+            {"relative_path": item.path, "size_bytes": item.size_bytes, "object_id": item.object_id}
+            for item in self.files
+        ]
+        digest = hashlib.sha256(json.dumps(
+            manifest, allow_nan=False, sort_keys=True, separators=(",", ":")
+        ).encode()).digest()
+        return ArtifactBundleConfig(
+            bundle_id="bundle_" + base64.b32encode(digest).decode().rstrip("=").lower(),
+            files=self.files,
+            download_size=sum(item.size_bytes for item in self.files),
+        )
+
+    def model_id(self) -> ModelId:
+        """Return a data-only alias bound to the complete immutable source.
+
+        Owners, licenses and loader roots stay on their own model cards. Equal
+        sources share transfers; differing selections cannot replace each
+        other's in-flight task or independently deletable cache directory.
+        """
+        selection = (self.repository, self.revision, self.download_bundle().bundle_id)
+        digest = hashlib.sha256(json.dumps(selection, separators=(",", ":")).encode()).digest()
+        return ModelId("skulk-native/" + base64.b32encode(digest).decode().rstrip("=").lower())
+
+
+@final
+class NativeAceMusicConfig(FrozenModel):
+    """Native ACE base model truth; does not advertise ready execution capacity."""
+
+    variant: Literal["base"] = Field(description="Base checkpoint variant; Turbo does not implement native lego editing.")
+    sample_rate: Literal[48000] = Field(description="Native generated audio sampling rate in Hz.")
+    audio_channels: Literal[2] = Field(description="Native generated audio channels.")
+    editing_modes: tuple[MusicEditMode, ...] = Field(min_length=1, max_length=3, description="Intrinsic supported editing operations, not qualification or readiness.")
+    part_classes: tuple[MusicPartClass, ...] = Field(min_length=1, max_length=12, description="Closed native track classes accepted for Add a part.")
+    text_encoder: NativeMusicArtifactConfig = Field(description="Pinned Qwen text encoder and tokenizer closure.")
+    autoencoder: NativeMusicArtifactConfig = Field(description="Pinned audio autoencoder configuration and weights.")
+    tensor_layouts: NativeMusicTensorLayouts | None = Field(
+        default=None, exclude_if=native_music_is_absent,
+        description="Optional complete intrinsic header/tensor facts for the three selected objects; independent of effective runtime precision and peak memory.",
+    )
+
+    @field_validator("editing_modes", "part_classes", mode="before")
+    @classmethod
+    def coerce_arrays(cls, value: object) -> object:
+        """Accept persisted JSON/TOML arrays as immutable mode and class tuples."""
+        return tuple(cast("list[object]", value)) if isinstance(value, list) else value
+
+    @model_validator(mode="after")
+    def validate_components(self) -> "NativeAceMusicConfig":
+        """Bind the native loader's roles to complete, non-executable selections."""
+        if len(set(self.editing_modes)) != len(self.editing_modes) or len(set(self.part_classes)) != len(self.part_classes):
+            raise ValueError("native music modes and part classes must be unique")
+        required = (
+            (self.text_encoder, "text encoder", frozenset({
+                "added_tokens.json", "chat_template.jinja", "config.json", "merges.txt",
+                "model.safetensors", "special_tokens_map.json", "tokenizer.json", "tokenizer_config.json", "vocab.json",
+            })),
+            (self.autoencoder, "autoencoder", frozenset({"config.json", "diffusion_pytorch_model.safetensors"})),
+        )
+        for component, role, names in required:
+            bundle = component.artifact_bundle
+            prefix = f"{bundle.root}/" if bundle.root is not None else ""
+            if {item.path for item in bundle.files} != {f"{prefix}{name}" for name in names}:
+                raise ValueError(f"native music {role} requires its complete exact file selection")
+        if self.text_encoder.repo == self.autoencoder.repo and self.text_encoder.revision != self.autoencoder.revision:
+            raise ValueError("native music components from one repository must pin one revision")
+        return self
+
+
 class VisionCardConfig(CamelCaseModel):
     """Vision configuration attached to a model card for VLM support.
 
@@ -2151,6 +2597,13 @@ class BuiltinToolType(str, Enum):
     ExtractPage = "extract_page"
 
 
+def _omit_absent_card_field(value: object) -> bool:
+    # A card's authorization digest
+    # binds its complete serialized form, so a field added later is left out
+    # while unset and every card written before it keeps its identity.
+    return value is None
+
+
 class ReasoningCardConfig(CamelCaseModel):
     """Optional advanced reasoning capability declarations for a model card."""
 
@@ -2165,6 +2618,36 @@ class ReasoningCardConfig(CamelCaseModel):
     """Reasoning effort applied when the request does not specify one."""
     disabled_effort: ReasoningEffort | None = None
     """The effort value that means "reasoning off" for this model."""
+    effort_levels: list[ReasoningEffort] | None = Field(
+        default=None, exclude_if=_omit_absent_card_field
+    )
+    """The reasoning efforts the model's chat template accepts while thinking is
+    on, lowest first (Qwen 4: ``low``, ``high``, ``xhigh``). A request for any
+    other effort is served at the lowest accepted level at or above it, or the
+    highest accepted level when none is. ``None`` means every effort is passed
+    through unchanged."""
+    preserve_in_history: bool | None = Field(
+        default=None, exclude_if=_omit_absent_card_field
+    )
+    """Whether earlier assistant turns keep their reasoning in the rendered
+    conversation. Set it for a model trained that way (Qwen 4). ``None`` or
+    ``False`` keeps earlier reasoning out of the prompt, the default for every
+    other card. Read by the ``llama_server`` engine, which must pass one choice
+    to the server; the other engines leave the template's own default."""
+
+    @field_validator("effort_levels")
+    @classmethod
+    def _validate_effort_levels(
+        cls, value: list[ReasoningEffort] | None
+    ) -> list[ReasoningEffort] | None:
+        if value is None:
+            return None
+        order = [REASONING_EFFORT_ORDER.index(level) for level in value]
+        if not value or "none" in value or order != sorted(set(order)):
+            raise ValueError(
+                "effort_levels must list distinct enabled efforts, lowest first"
+            )
+        return value
 
     @field_validator("format", mode="before")
     @classmethod
@@ -2393,8 +2876,12 @@ class PlacementCardConfig(CamelCaseModel):
     this set. Making the implicit ``{"mlx"}`` explicit is what enables future
     heterogeneous (llama_cpp / rocm / cuda) routing."""
 
-    min_vram_gib: float | None = None
-    """Hard constraint: planner gates on node available memory when set."""
+    min_vram_gib: float | None = Field(
+        default=None,
+        deprecated=True,
+        description="Legacy reference memory figure; actual engine/workload estimates determine placement. This is not a universal hardware eligibility floor.",
+    )
+    """Legacy reference figure, not a universal configuration-independent minimum."""
 
     max_context_tokens: int | None = None
     """Soft: caps the placement-time KV budget check (see #145) when set."""
@@ -2453,8 +2940,28 @@ class PlacementCardConfig(CamelCaseModel):
         return list(value)
 
 
+def _omit_absent_video_memory_budget(value: object) -> bool:
+    # Installed-card authorization binds the complete serialized projection.
+    # Adding an unused runtime hint must preserve preexisting card identities.
+    return value is None
+
+
 class RuntimeCapabilityCardConfig(CamelCaseModel):
     """Optional runtime behavior hints for a model card."""
+
+    video_memory_budget_bytes: int | None = Field(
+        default=None,
+        ge=1,
+        le=2**63 - 1,
+        exclude_if=_omit_absent_video_memory_budget,
+        description="Optional native-video working-set reservation for larger requests. It may raise, never lower, the artifact-derived estimate; live placement capacity still applies.",
+    )
+    """Per-instance native-video memory allocation, independent of qualification.
+
+    The staged default covers the selected working weights with runtime margin.
+    Larger canvases or timelines may need a larger reservation. The runner checks
+    each request against the reservation and bounds its decoder accordingly.
+    """
 
     prompt_renderer: PromptRendererType | None = None
     """How prompts are rendered for this model (``tokenizer`` chat template,
@@ -2604,6 +3111,17 @@ class RuntimeCapabilityCardConfig(CamelCaseModel):
     ``served_spec_draft_repo``), e.g. ``"mtp-gemma-4-31B-it.gguf"``. Required when
     ``served_spec_draft_repo`` is set; selects the exact draft quant the runner
     passes to ``--model-draft``."""
+    served_lazy_weight_bytes: int | None = Field(
+        default=None, gt=0, exclude_if=_omit_absent_card_field
+    )
+    """Bytes of the selected GGUF's weights that ``llama-server`` can read from
+    disk on demand in place of keeping them in memory: a lookup table whose rows
+    are fetched by index, such as Qwen 4's n-gram embedding table. Setting it
+    makes the ``llama_server`` engine start the server with ``--lazy-mode on``
+    and leaves these bytes out of that engine's memory admission. The file's
+    download size (``storage_size``) is unchanged. Absent means every weight is
+    counted as resident, which is right for every other model: llama.cpp's own
+    default keeps such a table in memory on GPU backends."""
     vllm_spec_method: Literal["mtp", "dflash"] | None = None
     """Speculative-decoding method for the ``vllm`` served engine.
 
@@ -2772,16 +3290,20 @@ class ModelCard(CamelCaseModel):
     selected quant's shard group, not every quant the repo hosts). The planner
     uses this for memory-fit and placement-width decisions."""
     n_layers: PositiveInt
-    """Number of transformer layers. Drives pipeline sharding (how layers split
-    across nodes) and KV-cache sizing."""
+    """Backbone transformer layers, or explicit SDXL UNet module count. Text
+    models use it for pipeline sharding and KV sizing; an image module count
+    does not establish image sharding or text-cache geometry."""
     hidden_size: PositiveInt
-    """Model hidden dimension, used in memory/KV-cache estimates."""
+    """Backbone hidden width; SDXL reports maximum UNet module output channels.
+    Text models use their hidden dimension in memory/cache estimates."""
     supports_tensor: bool
     """Whether the model may be served with tensor parallelism (``Sharding.Tensor``).
     GGUF/llama.cpp cards set this ``False`` (single-node engine)."""
     num_key_value_heads: PositiveInt | None = None
     """KV-head count for grouped-query attention, used in KV-cache sizing. ``None``
     when unknown/not applicable."""
+    attention_head_dim: PositiveInt | None = None
+    """Published attention head width; absent cards retain the 128-element estimate."""
     gguf_cache_geometry: GgufCacheGeometry | None = None
     """Artifact-derived attention and recurrent cache dimensions for GGUF admission.
 
@@ -2793,7 +3315,7 @@ class ModelCard(CamelCaseModel):
     tasks: list[ModelTask]
     """The task types this model serves (``TextGeneration``, ``TextEmbedding``,
     ``TextToImage``, ``ImageToImage``, ``TextToSpeech``, ``SpeechToText``,
-    ``SpeechTranslation``, ``TextToMusic``, ``TextToVideo``, ``ImageToVideo``,
+    ``SpeechTranslation``, ``TextToMusic``, ``MusicEditing``, ``AudioSeparation``, ``TextToVideo``, ``ImageToVideo``,
     ``ReferenceToVideo``); selects which runner handles it."""
     components: list[ComponentInfo] | None = None
     """For multi-component models (e.g. a diffusion stack), the per-component
@@ -2828,7 +3350,7 @@ class ModelCard(CamelCaseModel):
 
     ``None`` preserves the historical behavior of resolving the repository's
     mutable ``main`` branch. Curated or operator-authored cards should set this
-    to a full commit hash when the exact artifact has been qualified, so an
+    to a full commit hash when selecting the exact artifact, so an
     upstream file replacement cannot silently change what the store and workers
     execute.
     """
@@ -2854,6 +3376,15 @@ class ModelCard(CamelCaseModel):
     The registry service credential may clean up only cards carrying this marker;
     ordinary operator-owned custom cards remain outside its deletion authority.
     """
+    min_skulk_version: str | None = None
+    """Oldest Skulk release that can serve this card, as a PEP 440 release
+    such as ``"2.0.3"``; ``None`` for any build that can read the card. A card
+    names it when it depends on engine or runner behavior that release added.
+    A build below the floor skips the card wherever it loads (registry,
+    installed record, custom file), and a build older than this field skips
+    it as vocabulary it does not know. A floor only: a card never stops
+    working on a newer Skulk. Pre-releases and development builds of a release
+    count as that release (see :func:`card_requires_newer_skulk`)."""
     generator_revision: int | None = None
     """Revision of the machine card generator that produced this card
     (:data:`CARD_GENERATOR_REVISION` at generation time), persisted in the card
@@ -2876,10 +3407,18 @@ class ModelCard(CamelCaseModel):
     rates); ``None`` for non-speech models."""
     music: MusicCardConfig | None = None
     """Text-to-music family, lyric requirement, and qualified target-duration bounds."""
+    separation: SeparationCardConfig | None = Field(
+        default=None,
+        exclude_if=separation_is_absent,
+        description="Native separator geometry, ordered stems and selected tensor artifact.",
+    )
     video: VideoCardConfig | None = None
     """Optional audio-video generation contract (modes, duration and frame
     grid, canvas rules, audio output, reference bounds, sampling defaults,
     pinned companions); ``None`` for models that do not generate video."""
+    image: ImageCardConfig | None = None
+    """Immutable image components, canvas, references, and checkpoint sampling truth."""
+    """Complete image components, geometry, reference limits and sampling contract."""
     license: LicenseCardConfig | None = None
     """Optional operator-facing license facts surfaced by the catalog and
     user interfaces; never enforced by download or placement."""
@@ -2922,6 +3461,52 @@ class ModelCard(CamelCaseModel):
         return self
 
     @model_validator(mode="after")
+    def _validate_image_artifact(self) -> "ModelCard":
+        """Keep native image capabilities and complete component admission coherent."""
+        profile = self.image
+        if profile is None:
+            return self
+        structure = profile.unet_structure
+        if structure is not None and (
+            self.n_layers != structure.block_count
+            or self.hidden_size != structure.maximum_channels
+        ):
+            raise ValueError("SDXL card dimensions must match its UNet modules")
+        primary_role = "model" if profile.family == "sdxl" else "diffusion"
+        primary = next(component for component in profile.components if component.role == primary_role)
+        if primary.repository != str(self.artifact_repository):
+            raise ValueError("image primary component differs from its selected artifact repository")
+        if (self.gguf_file is not None or primary.entry_file.endswith(".gguf")) and self.gguf_file != primary.entry_file:
+            raise ValueError("image primary component differs from its selected GGUF artifact")
+        if ModelTask.TextToImage not in self.tasks:
+            raise ValueError("an image profile requires the TextToImage task")
+        if (ModelTask.ImageToImage in self.tasks) != (profile.max_reference_images > 0):
+            raise ValueError("image editing task and reference-image capability disagree")
+        if self.storage_size.in_bytes < profile.storage_bytes:
+            raise ValueError("image storage must account for every required component")
+        for component in profile.components:
+            if component.repository == str(self.artifact_repository) and component.revision != self.source_revision:
+                raise ValueError("image component revision differs from its primary artifact")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_lazy_weight_bytes(self) -> "ModelCard":
+        """Keep the on-demand weight bytes inside the GGUF they belong to."""
+
+        lazy_bytes = (
+            self.runtime.served_lazy_weight_bytes if self.runtime is not None else None
+        )
+        if lazy_bytes is None:
+            return self
+        if self.gguf_file is None:
+            raise ValueError("served_lazy_weight_bytes requires gguf_file")
+        if lazy_bytes >= self.storage_size.in_bytes:
+            raise ValueError(
+                "served_lazy_weight_bytes must be smaller than the stored weights"
+            )
+        return self
+
+    @model_validator(mode="after")
     def _require_projector_artifact_pin(self) -> "ModelCard":
         """Bind a served projector to an exact GGUF and immutable revision."""
 
@@ -2935,16 +3520,36 @@ class ModelCard(CamelCaseModel):
 
     @model_validator(mode="after")
     def _require_bundle_revision_and_selected_file(self) -> "ModelCard":
-        """Bind a bundle manifest to one immutable upstream repository state."""
+        """Bind selected files and local pipeline companions to immutable bundle bytes."""
 
         bundle = self.artifact_bundle
         if bundle is None:
             return self
         if self.source_revision is None:
             raise ValueError("an artifact bundle requires source_revision")
-        paths = {item.path for item in bundle.files}
-        if self.gguf_file is not None and self.gguf_file not in paths:
+        files = {item.path: item for item in bundle.files}
+        if self.gguf_file is not None and self.gguf_file not in files:
             raise ValueError("artifact bundle must contain the selected GGUF")
+        if self.video is not None:
+            for companion in self.video.companions:
+                if companion.kind not in {
+                    VideoCompanionKind.LatentUpscaler,
+                    VideoCompanionKind.DurationHead,
+                    VideoCompanionKind.VideoDecoder,
+                } or (
+                    companion.repo is not None
+                    and companion.repo != self.artifact_repository
+                ):
+                    continue
+                # These selected local pipeline weights are fetched through the
+                # base bundle, unlike independently downloaded external packs.
+                selected = files.get(companion.path)
+                if selected is None:
+                    raise ValueError(f"artifact bundle must contain local video companion {companion.name!r}")
+                if companion.size_bytes is not None and companion.size_bytes != selected.size_bytes:
+                    raise ValueError(f"local video companion {companion.name!r} size must match the artifact bundle")
+                if companion.revision is not None and companion.revision != self.source_revision:
+                    raise ValueError(f"local video companion {companion.name!r} revision must match source_revision")
         return self
 
     registry_card_id: Annotated[str, Field(pattern=r"^card_[a-z2-7]{52}$")] | None = (
@@ -2983,16 +3588,41 @@ class ModelCard(CamelCaseModel):
             raise ValueError(
                 "registry GGUF header evidence does not match runtime artifact"
             )
-        geometry = qwen35_cache_geometry(
+        geometry = gguf_cache_geometry_from_header(
             evidence.header.architecture,
             evidence.header.scalars,
             has_recurrent_layer_override=evidence.header.has_recurrent_layer_override,
         )
+        if geometry is None and card_declares_cache_geometry(
+            evidence.header.architecture
+        ):
+            # This evidence format cannot resolve the layout, so the geometry
+            # is the signed card's own declaration, bound by the card identity.
+            return self
         if geometry != self.gguf_cache_geometry:
             raise ValueError(
                 "runtime GGUF geometry disagrees with signed header evidence"
             )
         return self
+
+    @field_validator("min_skulk_version")
+    @classmethod
+    def _validate_min_skulk_version(cls, value: str | None) -> str | None:
+        # A floor must compare against every build's version, so it is a plain
+        # release: no local segment, normalized so equal floors are equal text.
+        if value is None:
+            return None
+        try:
+            parsed = Version(value)
+        except InvalidVersion as error:
+            raise ValueError(
+                f"min_skulk_version {value!r} is not a PEP 440 version"
+            ) from error
+        if parsed.local is not None or parsed.base_version != str(parsed):
+            raise ValueError(
+                f"min_skulk_version {value!r} must be a plain release such as '2.0.3'"
+            )
+        return str(parsed)
 
     @field_validator("registry_capability_claims", mode="before")
     @classmethod
@@ -3009,6 +3639,50 @@ class ModelCard(CamelCaseModel):
             return self
         self.require_immutable_external_companions(context="signed registry cards")
         return self
+
+    def native_music_artifact_sources(self) -> tuple[NativeMusicArtifactSource, ...]:
+        """Group all native music data by exact repository/revision, without I/O.
+
+        Returns an empty tuple for other models. A shared encoder/VAE repository
+        is one transaction; duplicate paths across roles are rejected rather
+        than silently aliasing components or weakening a required object pin.
+        """
+        native = self.music.native if self.music is not None else None
+        if native is None:
+            return ()
+        if self.artifact_bundle is None or self.source_revision is None:
+            raise ValueError("native music requires its pinned base artifact bundle")
+        selections = (
+            (str(self.artifact_repository), self.source_revision, self.artifact_bundle),
+            (native.text_encoder.repo, native.text_encoder.revision, native.text_encoder.artifact_bundle),
+            (native.autoencoder.repo, native.autoencoder.revision, native.autoencoder.artifact_bundle),
+        )
+        groups: dict[tuple[str, str], dict[str, ArtifactBundleFile]] = {}
+        for repository, revision, bundle in selections:
+            files = groups.setdefault((repository, revision), {})
+            for item in bundle.files:
+                candidate = PurePosixPath(item.path.casefold())
+                if any(
+                    candidate == (existing := PurePosixPath(path.casefold()))
+                    or candidate in existing.parents or existing in candidate.parents
+                    for path in files
+                ):
+                    raise ValueError("native music component roles must not overlap repository paths")
+                files[item.path] = item
+        return tuple(
+            NativeMusicArtifactSource(
+                repository=repository, revision=revision,
+                files=tuple(files[path] for path in sorted(files)),
+            )
+            for (repository, revision), files in sorted(groups.items())
+        )
+
+    def native_music_files_for_source(
+        self, repository: str, revision: str | None
+    ) -> tuple[ArtifactBundleFile, ...]:
+        """Return exact native files for an authorized source, or no selection."""
+        return next((source.files for source in self.native_music_artifact_sources()
+            if source.repository == repository and source.revision == revision), ())
 
     def require_immutable_external_companions(self, *, context: str) -> None:
         """Reject external companion repositories without immutable revisions.
@@ -3115,17 +3789,60 @@ class ModelCard(CamelCaseModel):
         return self
 
     @model_validator(mode="after")
+    def _validate_separation_artifact(self) -> "ModelCard":
+        """Bind native separation metadata to the task, geometry and exact object."""
+        profile = self.separation
+        if (ModelTask.AudioSeparation in self.tasks) != (profile is not None):
+            raise ValueError("AudioSeparation requires a [separation] section and vice versa")
+        if profile is None:
+            return self
+        if self.tasks != [ModelTask.AudioSeparation]:
+            raise ValueError("HTDemucs cards declare only AudioSeparation")
+        if self.audio is not None or self.music is not None:
+            raise ValueError("separation, speech and music sections must remain separate")
+        if (
+            self.n_layers != profile.transformer_layers_per_branch
+            or self.hidden_size != profile.transformer_channels
+        ):
+            raise ValueError("separation dimensions must match the actual transformer geometry")
+        bundle = self.artifact_bundle
+        if bundle is None:
+            raise ValueError("separation cards require an exact artifact bundle")
+        selected = (
+            f"{bundle.root}/{profile.weights_file}"
+            if bundle.root is not None
+            else profile.weights_file
+        )
+        if self.gguf_file is not None or tuple(item.path for item in bundle.files) != (selected,):
+            raise ValueError("separation bundle must contain only its selected safetensors")
+        object_id = bundle.files[0].object_id
+        if object_id is None or not object_id.startswith("sha256:"):
+            raise ValueError("separation weights require their exact SHA-256 object identity")
+        if self.storage_size.in_bytes != bundle.download_size:
+            raise ValueError("separation storage must equal its selected artifact size")
+        return self
+
+    @model_validator(mode="after")
     def _validate_music_task(self) -> "ModelCard":
         """Require the music task and its typed section to agree."""
         has_task = ModelTask.TextToMusic in self.tasks
         if has_task != (self.music is not None):
             raise ValueError("TextToMusic requires a [music] section and vice versa")
-        if has_task and self.tasks != [ModelTask.TextToMusic]:
+        native = self.music.native if self.music is not None else None
+        if (ModelTask.MusicEditing in self.tasks) != (native is not None):
+            raise ValueError("MusicEditing requires native [music.native] metadata and vice versa")
+        if native is not None:
+            if len(self.tasks) != 2 or set(self.tasks) != {ModelTask.TextToMusic, ModelTask.MusicEditing}:
+                raise ValueError("native ACE base declares TextToMusic and MusicEditing only")
+        elif has_task and self.tasks != [ModelTask.TextToMusic]:
             raise ValueError("TextToMusic must be the sole task on a music card")
         if self.music is not None and self.audio is not None:
             raise ValueError("music and speech [audio] sections must remain separate")
         if self.music is not None and self.artifact_bundle is None:
             raise ValueError("music cards require an artifact bundle")
+        if native is not None:
+            self._validate_native_music_artifact(native)
+            return self
         if self.music is not None and self.artifact_bundle is not None:
             root_prefix = (
                 f"{self.artifact_bundle.root}/"
@@ -3194,16 +3911,65 @@ class ModelCard(CamelCaseModel):
                     )
         return self
 
+    def _validate_native_music_artifact(self, native: NativeAceMusicConfig) -> None:
+        """Bind native base weights and both companions to complete pinned bytes.
+
+        Model-repository Python is deliberately excluded. The native runtime
+        package will own the reviewed implementation, independently of weights.
+        """
+        bundle = self.artifact_bundle
+        if self.trust_remote_code:
+            raise ValueError("native music uses runtime-owned code; trust_remote_code must be false")
+        if self.gguf_file is not None or self.source_revision is None or bundle is None:
+            raise ValueError("native music requires pinned non-GGUF base artifacts")
+        prefix = f"{bundle.root}/" if bundle.root is not None else ""
+        if {item.path.removeprefix(prefix) for item in bundle.files} != {
+            "config.json", "model.safetensors", "silence_latent.pt",
+        }:
+            raise ValueError("native music base requires config, safetensors and silence latent only")
+        for item in bundle.files:
+            if item.size_bytes <= 0 or item.object_id is None:
+                raise ValueError("native music base files require positive sizes and object identities")
+            if item.path.removeprefix(prefix) != "config.json" and not item.object_id.startswith("sha256:"):
+                raise ValueError("native music base tensors require SHA-256 identities")
+        for component in (native.text_encoder, native.autoencoder):
+            if component.repo == self.artifact_repository and component.revision != self.source_revision:
+                raise ValueError("native music components from one repository must pin one revision")
+        self.native_music_artifact_sources()
+        if self.n_layers != 24 or self.hidden_size != 2048:
+            raise ValueError("native ACE base geometry must match its 24-layer 2048-wide backbone")
+        total = bundle.download_size + native.text_encoder.artifact_bundle.download_size + native.autoencoder.artifact_bundle.download_size
+        if self.storage_size.in_bytes != total:
+            raise ValueError("native music storage must equal the complete three-component selection")
+        if native.tensor_layouts is not None:
+            for selected, layout in (
+                (bundle, native.tensor_layouts.base),
+                (native.text_encoder.artifact_bundle, native.tensor_layouts.text_encoder),
+                (native.autoencoder.artifact_bundle, native.tensor_layouts.autoencoder),
+            ):
+                tensors = tuple(item for item in selected.files if item.path.endswith(".safetensors"))
+                if len(tensors) != 1 or tensors[0].size_bytes != layout.header_bytes + layout.stored_tensor_bytes:
+                    raise ValueError("native music tensor layout disagrees with selected object size")
+
     @model_validator(mode="after")
     def _validate_gguf_cache_geometry(self) -> "ModelCard":
         """Keep artifact-derived cache dimensions attached to the matching layer set."""
         geometry = self.gguf_cache_geometry
-        if geometry is not None and (
-            self.gguf_file is None
-            or geometry.attention_layers
-            + geometry.recurrent_layers
-            + geometry.nextn_layers
-            != self.n_layers
+        if geometry is None:
+            return self
+        target_layers = geometry.attention_layers + geometry.recurrent_layers
+        # An embedded MTP block is one of the artifact's own blocks. A head
+        # shipped as a separate served draft file (Qwen 4) is counted by that
+        # file, so the artifact's layer count covers the target layers alone.
+        head_is_separate = (
+            geometry.nextn_layers > 0
+            and self.runtime is not None
+            and self.runtime.served_spec_draft_file is not None
+            and target_layers == self.n_layers
+        )
+        if self.gguf_file is None or (
+            target_layers + geometry.nextn_layers != self.n_layers
+            and not head_is_separate
         ):
             raise ValueError("GGUF cache geometry must match the artifact layer count")
         return self
@@ -3354,6 +4120,7 @@ class ModelCard(CamelCaseModel):
             hidden_size=config_data.hidden_size or 0,
             supports_tensor=config_data.supports_tensor,
             num_key_value_heads=config_data.num_key_value_heads,
+            attention_head_dim=config_data.head_dim,
             context_length=config_data.max_position_embeddings or 0,
             tasks=[ModelTask.TextGeneration],
             source_revision=source_revision,
@@ -3605,6 +4372,7 @@ class ConfigData(BaseModel):
     architectures: list[str] | None = None
     hidden_size: Annotated[int, Field(ge=0)] | None = None
     num_key_value_heads: PositiveInt | None = None
+    head_dim: PositiveInt | None = None
     layer_count: int = Field(
         validation_alias=AliasChoices(
             "num_hidden_layers",
@@ -3645,6 +4413,7 @@ class ConfigData(BaseModel):
                 "architectures",
                 "hidden_size",
                 "num_key_value_heads",
+                "head_dim",
                 "num_hidden_layers",
                 "num_layers",
                 "n_layer",
@@ -4040,6 +4809,20 @@ _GGUF_KEY_BLOCK_COUNT: Final = "block_count"
 _GGUF_KEY_EMBEDDING_LENGTH: Final = "embedding_length"
 _GGUF_KEY_HEAD_COUNT_KV: Final = "attention.head_count_kv"
 _GGUF_KEY_CONTEXT_LENGTH: Final = "context_length"
+# Architectures whose cache geometry needs the hybrid fields that follow the
+# basic dimensions, so their header is read through to the tokenizer section.
+_GGUF_HYBRID_ARCHITECTURES: Final = frozenset({"qwen35", "qwen4exp"})
+# Short per-layer arrays the Qwen 4 layout is described by.
+_GGUF_KEY_RECURRENT_LAYERS: Final = "attention.recurrent_layers"
+_GGUF_KEY_COMPRESS_RATIOS: Final = "attention.compress_ratios"
+_GGUF_KEY_NGRAM_EMBEDDING_LAYERS: Final = "ple.layers"
+_GGUF_LAYOUT_ARRAY_SUFFIXES: Final = (
+    _GGUF_KEY_RECURRENT_LAYERS,
+    _GGUF_KEY_COMPRESS_RATIOS,
+    _GGUF_KEY_NGRAM_EMBEDDING_LAYERS,
+)
+# llama.cpp caps a model at 512 layers; anything longer is not a layer vector.
+_GGUF_LAYOUT_ARRAY_MAX_ITEMS: Final = 512
 _GGUF_WANTED_SUFFIXES: Final = (
     _GGUF_KEY_BLOCK_COUNT,
     _GGUF_KEY_EMBEDDING_LENGTH,
@@ -4138,9 +4921,32 @@ class _GgufHeaderReader:
             return None
         return cast(int, struct.unpack(fmt, raw)[0])
 
+    async def read_small_int_array(self) -> list[int] | None:
+        """Read a per-layer integer or boolean array, or skip one that is not.
+
+        Hybrid layouts describe their layers with short arrays (one entry per
+        block). Returns ``None`` after advancing past an array that is too long
+        to be a layer vector or whose elements are not integers or booleans.
+        """
+        element_type = await self._u32()
+        count = await self._u64()
+        fmt = _GGUF_SCALAR_FMT.get(element_type)
+        if (
+            fmt is None
+            or element_type in (6, 12)  # float32, float64
+            or count > _GGUF_LAYOUT_ARRAY_MAX_ITEMS
+        ):
+            await self._skip_array_items(element_type, count)
+            return None
+        raw = await self._take(_GGUF_SCALAR_SIZE[element_type] * count)
+        return [cast(int, item[0]) for item in struct.iter_unpack(fmt, raw)]
+
     async def _skip_array(self) -> None:
         element_type = await self._u32()
         count = await self._u64()
+        await self._skip_array_items(element_type, count)
+
+    async def _skip_array_items(self, element_type: int, count: int) -> None:
         if element_type in _GGUF_SCALAR_SIZE:
             # Bulk-skip fixed-width elements (e.g. a token-score float array).
             self.pos += _GGUF_SCALAR_SIZE[element_type] * count
@@ -4178,6 +4984,7 @@ class _GgufHeaderReader:
         architecture: str | None = None
         collected: dict[str, int] = {}
         recurrent_layer_override = False
+        layout_arrays: dict[str, list[int]] = {}
 
         def _has(suffixes: "tuple[str, ...]") -> bool:
             return architecture is not None and all(
@@ -4194,7 +5001,21 @@ class _GgufHeaderReader:
                 break
             if key.endswith(".attention.recurrent_layers"):
                 recurrent_layer_override = True
-            value = await self.read_value(await self._u32())
+            value_type = await self._u32()
+            layout_key = next(
+                (
+                    suffix
+                    for suffix in _GGUF_LAYOUT_ARRAY_SUFFIXES
+                    if architecture is not None and key == f"{architecture}.{suffix}"
+                ),
+                None,
+            )
+            if layout_key is not None and value_type == _GGUF_TYPE_ARRAY:
+                decoded = await self.read_small_int_array()
+                if decoded is not None:
+                    layout_arrays[layout_key] = decoded
+                continue
+            value = await self.read_value(value_type)
             if key == "general.architecture" and isinstance(value, str):
                 architecture = value
             elif isinstance(value, int):
@@ -4204,7 +5025,9 @@ class _GgufHeaderReader:
             # Hybrid metadata follows the basic dimensions. Stopping at the
             # first four scalars loses its fixed recurrent-state allocation and
             # can also miss an explicit layer vector overriding the interval.
-            if architecture != "qwen35" and _has(_GGUF_WANTED_SUFFIXES):
+            if architecture not in _GGUF_HYBRID_ARCHITECTURES and _has(
+                _GGUF_WANTED_SUFFIXES
+            ):
                 break
 
         if architecture is None:
@@ -4225,7 +5048,7 @@ class _GgufHeaderReader:
             hidden_size=hidden_size,
             num_key_value_heads=field(_GGUF_KEY_HEAD_COUNT_KV) or None,
             context_length=field(_GGUF_KEY_CONTEXT_LENGTH) or 0,
-            cache_geometry=qwen35_cache_geometry(
+            cache_geometry=gguf_cache_geometry_from_header(
                 architecture,
                 {
                     key.removeprefix(architecture + "."): value
@@ -4233,6 +5056,15 @@ class _GgufHeaderReader:
                     if key.startswith(architecture + ".")
                 },
                 has_recurrent_layer_override=recurrent_layer_override,
+                recurrent_layers=(
+                    [bool(flag) for flag in layout_arrays[_GGUF_KEY_RECURRENT_LAYERS]]
+                    if _GGUF_KEY_RECURRENT_LAYERS in layout_arrays
+                    else None
+                ),
+                compress_ratios=layout_arrays.get(_GGUF_KEY_COMPRESS_RATIOS),
+                ngram_embedding_layers=len(
+                    layout_arrays.get(_GGUF_KEY_NGRAM_EMBEDDING_LAYERS, ())
+                ),
             ),
         )
 

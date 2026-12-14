@@ -74,6 +74,15 @@ nmcli connection up "Wired connection 1"
 (`nmcli device reapply thunderbolt0` also works for address changes, but an
 MTU change needs the full reactivation on some NetworkManager versions.)
 
+**On a cluster that uses Skulk's model store,** set the store machine's HTTP
+address under **Settings → Model Store → HTTP host** to its address on your
+home network, then save and restart Skulk on every machine. Skulk 2.5.0 can
+otherwise advertise the Thunderbolt address for the store, which the other
+machines cannot reach, so each one downloads models directly from Hugging Face.
+Skulk 2.5.1 will choose the right address on its own. A node's data connection
+may also listen on the Thunderbolt address; to keep it on the home network, set
+`SKULK_ZENOH_LISTEN=tls/<home-network address>:7447` on that node.
+
 ### 2. Queueing discipline
 
 `fq_codel` measurably reduces TCP retransmits on thunderbolt-net links.

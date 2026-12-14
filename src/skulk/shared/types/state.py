@@ -5,18 +5,21 @@ from typing import Any, cast
 from pydantic import (
     ConfigDict,
     Field,
+    JsonValue,
     field_serializer,
     field_validator,
 )
 from pydantic.alias_generators import to_camel
 
 from skulk.shared.topology import Topology, TopologySnapshot
-from skulk.shared.types.common import NodeId
+from skulk.shared.types.common import ModelId, NodeId
+from skulk.shared.types.engine_pins import EnginePackagePin
 from skulk.shared.types.profiling import (
     NodeNetworkInfo,
     NodeThunderboltInfo,
     ThunderboltBridgeStatus,
 )
+from skulk.shared.types.restart_recovery import DepartedPlacement, PlacementIntent
 from skulk.shared.types.steward_actions import (
     StewardActionProposal,
     StewardActionProposalId,
@@ -58,6 +61,65 @@ class State(CamelCaseModel):
         default={},
         description="Bounded authoritative steward proposals keyed by identity.",
     )
+    restart_recovery_pending: bool = Field(
+        default=False,
+        description=(
+            "True from a cold-started session's first event until its master has "
+            "restored from the restart recovery record. While it is set, no node "
+            "overwrites its own record with the nearly empty view of a cluster "
+            "that is still coming back. Failover carries it, so a master that "
+            "takes over mid-recovery finishes the job."
+        ),
+    )
+
+    restart_recovery_placements: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "While a restore runs, how many placements the master is bringing "
+            "back from the restart recovery record. None outside a restore and "
+            "before the master has chosen which record to restore from."
+        ),
+    )
+
+    restart_recovery_intents: tuple[PlacementIntent, ...] | None = Field(
+        default=None,
+        description=(
+            "The placements a restore is bringing back, once the master has "
+            "settled them (chosen its record, then reconciled it with what is "
+            "running). Replicated so a master promoted in the middle of a "
+            "restore finishes the same plan even when the node that held the "
+            "chosen record is gone. None outside a restore and before the plan "
+            "is settled."
+        ),
+    )
+
+    departed_placements: tuple[DepartedPlacement, ...] = Field(
+        default=(),
+        description=(
+            "Ordinary placements the master tore down because a machine they "
+            "ran on went away, kept for a bounded time so the model is placed "
+            "again when that machine returns. Replicated, and carried by "
+            "failover, so a master promoted while the machine is away still "
+            "brings the model back. Oldest first."
+        ),
+    )
+
+    @field_validator("departed_placements", mode="before")
+    @classmethod
+    def _coerce_departed_placements(cls, value: object) -> object:
+        """Restore the immutable list from JSON array wire values."""
+        if isinstance(value, list):
+            return tuple(cast("list[object]", value))
+        return value
+
+    @field_validator("restart_recovery_intents", mode="before")
+    @classmethod
+    def _coerce_restart_recovery_intents(cls, value: object) -> object:
+        """Restore the immutable restore plan from JSON array wire values."""
+        if isinstance(value, list):
+            return tuple(cast("list[object]", value))
+        return value
 
     @field_validator("instance_failures", mode="before")
     @classmethod
@@ -68,6 +130,16 @@ class State(CamelCaseModel):
         return value
 
     runners: Mapping[RunnerId, RunnerStatus] = {}
+    engine_package_needs: Mapping[RunnerId, int] = Field(
+        default={},
+        description=(
+            "Bytes an engine package said a placed load takes, by runner. "
+            "Memory accounting reserves the larger of this and its own "
+            "estimate for that runner. Present only for runners served by an "
+            "engine package whose engine gave a figure; removed with the "
+            "placement."
+        ),
+    )
     downloads: Mapping[NodeId, Sequence[DownloadProgress]] = Field(
         default={},
         description=(
@@ -104,6 +176,45 @@ class State(CamelCaseModel):
         if isinstance(value, list):
             return tuple(cast("list[object]", value))
         return value
+
+    model_engine_orders: Mapping[ModelId, tuple[str, ...]] = Field(
+        default={},
+        description=(
+            "Each person-set engine order, by model name: backend tags, most "
+            "preferred first. Placement consults a model's order ahead of its "
+            "card's default order. A model with no entry follows its card. "
+            "Set and cleared only by an explicit request, never by a launch."
+        ),
+    )
+
+    @field_validator("model_engine_orders", mode="before")
+    @classmethod
+    def _coerce_model_engine_orders(cls, value: object) -> object:
+        """Restore each order's immutable tuple from a JSON array."""
+        if isinstance(value, Mapping):
+            return {
+                key: tuple(cast("list[object]", item)) if isinstance(item, list) else item
+                for key, item in cast("Mapping[object, object]", value).items()
+            }
+        return value
+
+    model_engine_options: Mapping[ModelId, Mapping[str, dict[str, JsonValue]]] = Field(
+        default={},
+        description=(
+            "Optional per-model engine package options keyed by model name "
+            "and backend key (engine name or lane tag), stored independently "
+            "of signed model cards (OP2)."
+        ),
+    )
+
+    engine_package_pins: Mapping[NodeId, Mapping[str, EnginePackagePin]] = Field(
+        default={},
+        description=(
+            "Durable revisioned per-node, per-engine, per-lane pin records, "
+            "including explicit unpin tombstones (pinned_build=None) that "
+            "prevent older pins from resurrecting across failover or restart."
+        ),
+    )
 
     last_event_applied_idx: int = Field(default=-1, ge=-1)
 

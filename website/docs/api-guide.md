@@ -176,6 +176,17 @@ The Ollama group also serves alias paths (`/ollama/api/api/...`,
 - `GET /instance/{instance_id}`
 - `DELETE /instance/{instance_id}`
 - `GET /state`
+- `GET /v1/engines`
+- `POST /v1/engines/refresh`
+- `GET /v1/engines/operations/{operation_id}`
+- `DELETE /v1/engines/operations/{operation_id}`
+- `POST /v1/engines/{engine_id}/install`
+- `POST /v1/engines/{engine_id}/update`
+- `POST /v1/engines/{engine_id}/activate`
+- `POST /v1/engines/{engine_id}/rollback`
+- `POST /v1/engines/{engine_id}/remove`
+- `PUT /v1/engines/{engine_id}/pin`
+- `DELETE /v1/engines/{engine_id}/pin`
 - `GET /events`
 - `POST /download/start`
 - `DELETE /download/{node_id}/{model_id}`
@@ -243,6 +254,35 @@ reports `running: false`, and `null` marks only an unexpected probe failure.
 
 For the full interactive reference with request/response schemas, see the [API Reference](/api/skulk-api).
 
+## Browser Origin Policy
+
+The API listens on every interface so the dashboard can be browsed from the
+LAN. CORS decides which browser origins may *read* responses; it does not stop
+a page from *sending* a request. Every state-changing request (`POST`, `PUT`,
+`PATCH`, `DELETE`) and every WebSocket handshake that carries an `Origin`
+header must therefore come from a trusted origin, or the node answers
+`403 Forbidden` (WebSockets close with code `1008`) before any handler runs:
+
+- a private-LAN or CGNAT IPv4 address (`10.0.0.0/8`, `172.16.0.0/12`,
+  `192.168.0.0/16`, `100.64.0.0/10`),
+- `localhost` or a loopback address, only when the request itself arrives over
+  loopback,
+- a hostname this node knows as its own (its hostname, short name, `.local`
+  name, and Tailscale MagicDNS name), or
+- an exact origin listed in `SKULK_CORS_ALLOWED_ORIGINS`.
+
+Requests without `Origin` (the CLI, SDKs, other nodes, the native app) and
+requests the authenticated operator gateway has already authorized are
+unaffected. `GET`, `HEAD` and `OPTIONS` are not inspected. A DNS-rebound
+page fails this check because its hostname is never one the node recognizes as
+its own, even though it appears in both `Origin` and `Host`. A browser UI on
+any other origin (a custom domain or reverse proxy) must be listed in
+`SKULK_CORS_ALLOWED_ORIGINS`, which it already needed to read responses.
+
+WebSocket handshakes (`/v1/realtime`, `/v1/fabric/chains/speech`) must also be
+same-origin: the `Origin` must name the same host and port as `Host`. An
+allowlisted origin therefore does not open these sockets from another origin.
+
 ## Operator Device Pairing
 
 Operator pairing is explicitly started on the host that will act as the
@@ -269,8 +309,8 @@ printing the QR code:
 
 The relay origin is `connectivity.relay.registration_url` in `skulk.yaml`
 (HTTPS, or HTTP on loopback for development), falling back to the build's
-default relay. `connectivity.relay.enabled: false` turns registration off, and
-an offline node never registers. Network failures, timeouts, and uncoded 5xx
+default relay. `connectivity.relay.enabled: false` turns registration off.
+Network failures, timeouts, and uncoded 5xx
 answers are retried twice with the same values, which the relay treats as the
 same registration; so is the relay's `unavailable` code (503), which means it
 is momentarily busy. Other coded refusals are reported, not retried:
@@ -570,7 +610,7 @@ Behavior:
   relay permanently refused the route), or `managed_elsewhere` (another node
   advertises the cluster's relay route);
 - also returns `registrationAvailable` with `registrationBlockedReason`
-  (`disabled`, `offline`, or `not_configured`), the last registration failure
+  (`disabled` or `not_configured`), the last registration failure
   code as `lastFailure`, `retryAfterSeconds` while a relay-requested delay
   lasts, `managedOnNodeId` and `managedOnNodeName` for `managed_elsewhere`, and
   `relayHost`;
@@ -595,8 +635,8 @@ Behavior:
   flight, it returns the current status without registering again;
 - checks before contacting the relay: `409` with code `managed_elsewhere`
   while another node manages pairing, `device_limit` when the cluster has its
-  maximum of paired devices, or `disabled`, `offline`, or `not_configured`
-  when this node cannot register;
+  maximum of paired devices, or `disabled` or `not_configured` when this
+  node cannot register;
 - maps relay outcomes to `429` (`rate_limited`, with `Retry-After`), `503`
   (`registration_paused` with `Retry-After`, `capacity_exhausted`,
   `relay_busy`, `unreachable`), and `502` (`invalid_request`,
@@ -836,10 +876,87 @@ Ollama, and Responses wire formats too, which share the same dispatch path.)
 The mounted model must also declare `TextGeneration`; speech-only cards return
 **400 Bad Request** without affecting their speech runner.
 
+A model running on an add-on engine (an engine package) supports what its
+build declares in its signed descriptor:
+
+- A Protocol 1 build (Schema 1) serves text, with thinking and usage counts,
+  and answers one request at a time.
+- A Protocol 2 build (Schema 2) declares its `chat` features, any of `text`,
+  `usage`, `reasoning`, `tools`, `images`, `logprobs` and `multi_stream`.
+  With `multi_stream` and a `max_parallel_streams` above 1, it answers that
+  many requests at once, up to 256. The host can lower that ceiling with
+  `SKULK_ENGINE_PACKAGE_MAX_PARALLEL_STREAMS` (1 to 256).
+
+Requests beyond the build's concurrency wait in a queue per model instance and
+are answered in the order they arrived. A request whose client disconnects
+while waiting is not generated. When 256 requests are already waiting, a
+further one fails at once with a message saying so; retry shortly.
+
+A request that needs a feature the build does not declare (`tools` or a
+`tool_choice` other than `none`, an image, or `logprobs` or `top_logprobs`)
+is never routed to that instance. When every running instance of the model is
+on an add-on engine build that cannot carry it, the request returns
+**400 Bad Request** with a message naming what to leave out, on every wire
+format, before any streaming response starts. A model that also runs on a
+built-in engine is dispatched as usual, and that engine applies its own
+checks; a build that declares the feature serves it.
+The `usage` object of a reply from an add-on engine carries the engine's own
+counts: `completion_tokens_details.reasoning_tokens` is the number of thinking
+tokens in the reply, and `prompt_tokens_details.cached_tokens` is the number of
+prompt tokens the engine reused.
+The built-in MLX engine counts `reasoning_tokens` itself, for a model that
+marks thinking with one opening and one closing token, whether the model or
+the prompt opened the block. The llama.cpp engines (`llama_server` and
+`llama_cpp`) get one completion count from llama.cpp and no thinking count, so
+Skulk counts the reply's thinking text with the model's own tokenizer when the
+reply ends; the markers around the thinking block are not counted, and a count
+that cannot be made is reported as 0. The `vllm` engine passes on vLLM's own
+`reasoning_tokens` and `cached_tokens`; vLLM counts thinking only for a model
+whose card names a reasoning parser.
+
+An already-assigned remote text request also ends with a
+`data_plane_unavailable` error when fresh resource readings positively show
+that its rank-zero output worker or this API node has no Zenoh peers. Check
+`GET /state` for `zenoh_isolated` and follow the
+[explicit peer setup](./cluster-communication.md#the-data-plane-in-detail), including
+`SKULK_ZENOH_CONNECT` when multicast cannot reach peers. The collected response carries an
+`error` object; SSE emits the error followed by `[DONE]`. Headers may already
+be HTTP 200, so clients must inspect the error envelope. This checks the
+selected return path, not unrelated nodes, and imposes no first-token deadline:
+local output, unknown or stale readings, queued work and slow prefill remain
+eligible. The check runs within one second of a waiting receive observing
+fresh isolation evidence; startup telemetry can remain unknown while the mesh
+forms. Active work is cancelled and its API queue is released; an already
+terminal task instead receives normal completion cleanup.
+
+### Chat on an exact instance
+
+**POST** `/v1/instances/{instance_id}/chat/completions` accepts the same chat
+payload plus a required, nonempty `allowed_node_install_ids` JSON array of
+persistent installation UUIDs. Every assigned rank of the selected instance
+must belong to that set. The response carries `X-Skulk-Instance-Id` and uses
+the normal JSON or SSE stream, including disconnect cancellation.
+
+Use this extension when a model has replicas in different operational pools
+and the caller must constrain which replica serves a request. The endpoint
+does not mount models or grant fleet mutation authority. A missing instance
+returns `404`; a model mismatch, unknown node identity, or rank outside the
+allowlist returns `409` before inference. A missing or empty allowlist returns
+`422`. If the instance disappears or becomes unavailable after admission,
+generation fails through the normal terminal-error path; it never falls back
+to another replica. Older Skulk versions return `404` for this route, so
+clients requiring scoped inference must retain that failure rather than retry
+the ordinary model-name endpoint.
+
 ### Context-length limits
 
 GGUF cards may include `gguf_cache_geometry`, derived from the selected artifact's
 header, to distinguish per-token attention cache from fixed recurrent state.
+Its `extra_state_width` counts recurrent state that belongs to the model as a
+whole (Qwen 4's n-gram embedding history) and is `0` for other layouts. A Qwen 4
+card from the signed registry declares this geometry itself, because the header
+evidence format below cannot hold the layer vector and indexer width that
+layout needs.
 Registry-backed runtime cards also expose `registry_gguf_metadata`, the separately
 signed exact-file header evidence used for this projection. It names the repository,
 immutable revision, selected file, architecture, scalar dimensions, inspected-prefix
@@ -1160,6 +1277,8 @@ Notes:
   - if `supports_thinking_toggle` is `true`, send `enable_thinking=true` or `false` explicitly
   - if both `enable_thinking` and `reasoning_effort` are omitted for a model with a known toggleable capability profile, Skulk disables thinking using the profile's disabled effort
   - `reasoning_effort="none"` disables thinking for toggleable models
+  - some models accept only part of the effort scale. `resolved_capabilities.reasoning_effort_levels` lists the efforts such a model accepts, lowest first; an empty list means every effort is passed through. A request for any other effort is served at the lowest accepted level at or above it, or at the highest accepted level when it asks for more than the model has. Qwen 4 accepts `low`, `high` and `xhigh`, so `minimal` is served as `low` and `medium` as `high`
+  - `resolved_capabilities.preserve_reasoning_history` is `true` for a model that keeps earlier turns' reasoning in its prompt (Qwen 4). Send back the `reasoning_content` of earlier assistant turns for such a model; for every other model Skulk leaves earlier reasoning out of the prompt
   - if a model does not support toggleable thinking, Skulk ignores explicit toggle overrides but still preserves explicit non-disabled reasoning-effort hints when the model family supports them
 
 ## Builtin Browser Tools
@@ -1322,6 +1441,26 @@ Request fields:
 
 The response is the OpenAI list shape: one `data[]` entry per input in input
 order, the resolved `model`, and `usage` with prompt and total token counts.
+
+Vectors follow the model's own recipe, read from the sentence-transformers
+metadata shipped with its weights: the pooling mode (mean, CLS, max, or last
+token), whether vectors are L2-normalized, and the length past which input is
+truncated (`max_seq_length`, for example 256 tokens for MiniLM). Vectors from
+different models are not comparable. A model whose pipeline needs a step Skulk
+does not implement, such as a Dense projection, fails at load rather than
+serving approximate vectors. Programmatic callers that omit the model (the
+extension `embed_texts` helper) get the mounted embedding model with the lowest
+model id.
+
+GGUF embedding cards are served by a dedicated llama-server (`--embeddings`) on
+any node with a llama-server engine, including Linux GPU and CPU nodes. Their
+pooling comes from the GGUF metadata and vectors are L2-normalized, as llama.cpp
+does by default. Such a card must declare `context_length`, the model's input
+length. The serving window is that length, or the smaller window placement
+stamps when the node's memory admits less; inputs longer than the window are
+truncated through the model's own tokenizer before embedding (llama.cpp itself would refuse them), matching the
+safetensors runner's truncation. A GGUF card and the safetensors card of the
+same model are different vector spaces; compare vectors only within one card.
 
 ## OpenAI Audio Speech API
 
@@ -1621,9 +1760,22 @@ Availability note: these routes are always registered, but they return
 **404 No instance found** until an instance of the requested image model is
 placed and running. Image model cards appear in the model catalog
 (`GET /v1/models`, placement previews, and the dashboard) by default; an
-operator can hide them on a node with `SKULK_ENABLE_IMAGE_MODELS=false`. The
-image engine runs on Apple Silicon Macs, so on a cluster without one the
-placement preview's `compatibility_detail` says that the model needs one.
+operator can hide them on a node with `SKULK_ENABLE_IMAGE_MODELS=false`. Legacy MLX image cards use Apple Silicon. Native image cards select
+`stable_diffusion_cpp` on compatible Metal, CUDA, Vulkan or ROCm runtimes;
+placement applies real package requirements and configuration-specific memory fit.
+Missing representative qualification does not exclude otherwise compatible hardware.
+
+MOSS Base/SFT generation uses the same endpoint. The card supplies 50-step
+Euler/CFG 3 defaults, 16-pixel canvas alignment and its required external tokenizer.
+The API forwards prose or JSON prompts literally. These cards expose generation;
+reference-image editing requires a card that explicitly advertises that task.
+
+FLUX.3 raw BF16, Diffusers, FP8 and NVFP4 artifacts use the existing image API.
+First load may prepare a verified local native cache: Diffusers preserves dense
+weights, while ModelOpt NVFP4 expands to BF16. Placement previews and worker guards
+budget effective engine precision rather than treating compressed download size
+as resident memory. There are no additional generation parameters for these
+serialization formats.
 
 ### Generate images
 
@@ -1652,16 +1804,57 @@ Request fields:
 | `model` | string | Required placed image model id |
 | `prompt` | string | Required generation prompt |
 | `n` | integer | Number of images; default `1` |
-| `size` | string | `auto` (default), `512x512`, `768x768`, `1024x768`, `768x1024`, `1024x1024`, `1024x1536`, or `1536x1024` |
+| `size` | string | `auto` (default) uses the model canvas. Native image cards accept `WIDTHxHEIGHT`, with each dimension 64–4096 and model-specific alignment and area limits; eligible cards permit 2K canvases. Legacy MLX models retain their existing size list |
 | `quality` | string | `high`, `medium` (default), or `low` |
 | `output_format` | string | `png` (default), `jpeg`, or `webp` |
 | `response_format` | string | `b64_json` (default) returns inline base64 image data; `url` stores each image on this API node and returns a fetchable URL instead |
-| `stream` | boolean | With `partial_images > 0`, returns an SSE stream of partial and final images instead of one JSON response |
+| `stream` | boolean | For native profiles, true returns SSE final-image events and `[DONE]`; positive `partial_images` additionally requests previews. Legacy models require positive previews for SSE |
 | `partial_images` | integer | Number of intermediate previews per image when streaming; default `0` |
 | `advanced_params` | object | Optional `seed`, `num_inference_steps` (1-100), `guidance` (1.0-20.0), `negative_prompt`, and `num_sync_steps` (1-100). When `seed` is omitted, Skulk assigns one so multi-node generation stays deterministic |
 
+Native image generation and editing honor `stream=true` even with
+`partial_images=0`: the response is terminal-only SSE, and closing it cancels the
+command. Legacy image models retain their positive-preview streaming contract.
+
+Native image cards admit `n` from 1 to 4 and expose geometry, reference count,
+RGBA support, and sampling defaults in `/v1/models` under `image`. Native prompts
+and negative prompts are each bounded to 32,768 UTF-8 bytes.
+Seeds must fit the signed 64-bit range, including successive seeds for `n` images.
+Blank or corrupt terminal outputs fail the task. Native benchmark memory uses
+sampled host process RSS (`memory_scope: native_process_rss`); GPU allocation
+measurements require separate hardware telemetry.
+
+Qwen Image 2.1 Turbo requires its fixed eight-step schedule, guidance 1, and an empty
+negative prompt; incompatible overrides return **400** before dispatch.
+PNG and WebP preserve native alpha output; JPEG encoding discards alpha.
+Native producers run one image at a time and retain no terminal job after
+collection. Disconnect and cancellation stop the owned task. Compatible untested
+hardware remains eligible; qualification records describe only observed results.
+FLUX.3 Klein/Base use the same image routes and forward the supplied caption unchanged;
+Skulk does not automatically run prompt expansion. Prepared full scene captions and
+textual layout instructions belong in `prompt`; there is no separate bounding-box field.
+See [Native image models](native-image-models.md) for model aliases, first-use engine
+installation, platform requirements and the supported request flow.
+
 The non-streaming response is `{ "created": ..., "data": [...] }` with one
 `b64_json` or `url` entry per image.
+
+### Generate images on an exact instance
+
+**POST** `/v1/instances/{instance_id}/images/generations` accepts the image
+generation body plus required `allowed_node_install_ids`, a nonempty array of
+persistent UUIDv4 installation identities. `instance_id` must identify an existing
+instance serving exactly the requested `model` with `TextToImage` support. Every
+assigned rank must have a known installation identity in the allowlist. Missing
+instances return 404; model, capability, or installation mismatches return 409;
+malformed/empty allowlists return 422. Refusals dispatch no inference and create
+no placement. The selected instance's card controls canvas and sampling limits.
+
+JSON and SSE responses carry `X-Skulk-Instance-Id`. A selected instance that
+disappears or becomes unavailable before master admission fails the request;
+another replica never receives it. Normal image output, cancellation, and
+streaming contracts apply. The allowlist narrows routing and grants no placement
+authority.
 
 ### Edit images
 
@@ -1684,8 +1877,13 @@ Form fields mirror the generation fields (`n`, `size`, `quality`,
 
 | Field | Type | Notes |
 |-------|------|-------|
-| `image` | file | Required input image, at most 24 MiB raw; larger uploads return **413 Request Entity Too Large** |
+| `image` | file | One input image. Supply this or `image[]`, never both |
+| `image[]` | repeated file | Ordered references for cards declaring multiple-image editing, up to the selected card limit. All inputs together are limited to 24 MiB raw (**413** when exceeded); native inputs must be valid PNG, JPEG or WebP and total at most 16,777,216 decoded pixels (**400** otherwise) |
 | `input_fidelity` | string | `low` (default) or `high`; controls how strongly the input image constrains the edit |
+
+The native SDXL runner accepts one initialization image; extra references return
+**400** before media dispatch even if the intrinsic profile declares a broader
+reference limit.
 
 The input image travels to the selected worker over the bounded vision media
 path described under chat image inputs; it is never written to the event log
@@ -1758,6 +1956,8 @@ Every route returns or lists this object. The first block matches OpenAI's
 | `output` | object or null | Container facts once rendered: `sha256`, `size_bytes`, `content_type`, `width`, `height`, `frame_count`, `fps`, `seconds`, `audio_sample_rate`, `audio_channels`, `has_thumbnail`, and when a thumbnail exists its `thumbnail_sha256` and `thumbnail_size_bytes` so a client can verify the `variant=thumbnail` bytes it fetches |
 | `stats` | object or null | Runner timing: `steps`, `seconds_per_step`, `total_generation_time`, `peak_memory_bytes`, and `engine`: what the render ran with after the request, the adapter and the card were resolved (`sampler`, `scheduler`, `steps`, `seed` (resolved when the request gave none), `video_shift`, `audio_shift`, `adapter`, `adapter_strength`, `width`, `height`, `frame_count`, `reference_fidelity` for `ref2va`, `styles`, `codec`, and when the ControlNet ran `control_inputs`, `control_strength`, `control_start`, `control_end`, and `control_kind` when a guide was derived from a control clip), null from an engine that does not report it |
 
+Native MLX video engine v0.2.1 preserves the allocator counter across encoder, sampling and decode, so `peak_memory_bytes` covers the complete render. This accelerator allocation counter is distinct from host RSS; do not add them. Earlier native engine versions may report only the final decoder phase's counter.
+
 ### Create a video job
 
 **POST** `/v1/videos`
@@ -1794,7 +1994,7 @@ Request fields (JSON keys or form fields):
 |-------|------|-------|
 | `model` | string | Required placed video model id |
 | `prompt` | string | Required; up to 8000 characters, structured prompts pass through verbatim |
-| `seconds` | integer | Clip length; any integer inside the card's supported range (MiniMax H3: 4 to 15). Omitted means the card's shortest clip. A string such as `"8"` is accepted for OpenAI SDK compatibility |
+| `seconds` | integer | Clip length; any integer inside the card's supported range (MiniMax H3: 4 to 15). Omitted means the card's shortest clip, or its maximum with `duration=auto`. A string such as `"8"` is accepted for OpenAI SDK compatibility |
 | `size` | string | `WIDTHxHEIGHT`; must be a multiple of the card's canvas grid and inside its pixel budget. Omitted lets the engine pick the trained canvas |
 | `aspect_ratio` | string | Advisory `W:H` used when `size` is omitted. With neither, a `first_frame` (else `last_frame`, else the earliest timed `keyframe`) image sets the shape: the canvas follows the keyframe, snapped to the card's grid and pixel budget, so the frame keeps its framing (`input_reference` is the OpenAI name for the first frame). The shape is the displayed one: a JPEG's EXIF orientation is honored, and PNG, JPEG, WebP, GIF, HEIC, HEIF, and AVIF are read. A plain `reference` never decides the canvas |
 | `mode` | string | `t2va`, `fl2va`, or `ref2va`; omitted derives it from the attachments |
@@ -1803,8 +2003,23 @@ Request fields (JSON keys or form fields):
 | `lora` | string | Name of a card companion adapter, for example a turbo LoRA |
 | `lora_strength` | number | 0.0 to 2.0 |
 | `audio` | boolean | Default `true`; the job fails at settlement if the render carries no audio track |
-| `sampler` | string | Engine tier. Omitted keeps `res_multistep`, the ComfyUI template's choice. Any sampler the pinned ComfyUI offers is accepted except those that cannot serve distilled H3, which are refused with the reason: `dpm_fast` and `dpm_adaptive` pick their own step count, and every `*_cfg_pp` variant plus `cfgpp_ud10_ab` needs a classifier-free guidance branch |
-| `scheduler` | string | Engine tier. `simple` (default), `normal`, `sgm_uniform`, `beta`, `kl_optimal`, `linear_quadratic`, `karras`, `exponential`, or `ddim_uniform` |
+| `pipeline` | string | LTX workflow: `motion_tracks` requires Motion Track controls and one opening image; `inpaint` requires explicit `inpainting`, source and mask; `distilled_two_stage` or `dev_two_stage`, matching the declared transformer; `retake` or `extend` requires matching `editing` controls. DFR (`dfr`) requires a distilled transformer declaring generated keyframes and an exact `dfr_spatial` IC-LoRA. HQ (`hq_two_stage`) requires a dev transformer and an exact issued Res2s extension on the placed Comfy instance; a base-only renderer is refused |
+| `audio_conditioning` | object | LTX distilled source-audio workflow: `start_seconds` (0–120, default 0) selects an uploaded `audio_source` segment covering the full aligned clip. Audio is frozen in both stages. Multipart supplies this object as JSON |
+| `inpainting` | object | Masked LTX source placement: integer `left` and `top` (0–4095, default 0) position the complete source on the explicit output `size`. Requires `source_video`, one source-sized image/video `mask`, the exact `inpaint` IC-LoRA and an issued engine advertising `inpaint`. Optional full-canvas `first_frame`. Selects `pipeline=inpaint`; multipart supplies JSON |
+| `editing` | object | Native LTX source-video workflow: `operation` is `retake` or `extend`. Retake requires inclusive `start_seconds` and exclusive `end_seconds`; `regenerate_audio` defaults true, false preserves the source waveform. The region may cover the complete aligned frame duration, which can exceed nominal `seconds` (for example 25 frames at 24 fps is 25/24 seconds). Region boundaries round outward onto the 8-frame latent grid. Extend appends to reach `seconds`, the total output length, and refuses retake-region controls. Requires `source_video` and an explicit source-matching `size` |
+| `motion_tracks` | object | LTX Motion Track strengths: `adapter_strength` (>0–2, default 1), `guide_strength` (0–1, default 1). Requires one opening `first_frame` image and one `motion_track_data` JSON attachment, a selected `motion_tracks` LoRA and an issued engine feature. Uses one full-resolution eight-step ancestral-Euler stage; incompatible workflows are refused. Multipart supplies JSON |
+| `union_control` | object | LTX Union IC-LoRA: `guide` (`edges`, `depth`, `pose`; default `edges`), `preprocessed` (default false), `adapter_strength` (>0–2, default 1), `guide_strength` (0–1, default 1). Requires one `control` video, an exact compatible `union_control` LoRA companion and an issued engine feature. Optional opening image. Uses the fixed distilled two-stage workflow; incompatible editing, relay, automatic-duration and H3 controls are refused. Output dimensions must be divisible by 128. Multipart supplies JSON |
+| `prompt_relay` | object | LTX timed local prompts, requiring an exact issued engine feature: `segments` contains 2–8 objects with `prompt` and positive relative `length` (1–120). Each scene receives at least one latent frame; remaining frames share the length ratio with deterministic rounding. Global plus local prompts total at most 8000 characters. Multipart supplies JSON |
+| `decoder` | string | LTX `convolutional` (default) or `diffusion`; the latter requires the exact `video_decoder` companion named `diffusion_decoder`. The convolutional VAE still conditions images and upscales latents |
+| `negative_prompt` | string | Up to 8000 characters, guided LTX only; encoded verbatim. Distilled generation refuses it |
+| `guidance` | object | Guided LTX base stage only: `video_cfg` (default 3), `audio_cfg` (7), `stg_scale` (0, block 28), `modality_scale` (1). CFG ranges 1–100; STG 0–10; modality 1–10. Multipart supplies this object as JSON. Refinement uses unity CFG and preserves base audio |
+| `temporal_upscalings` | integer | DFR only: `0` (default) keeps the card FPS; `1` adds a temporal x2 refinement pass using the exact `temporal_x2` companion. FPS doubles and output frames become `2 * (base_frames - 1) + 1`, preserving the endpoint timeline. DFR uses fixed Euler sampling and currently requires fixed duration |
+| `generated_keyframe_interval` | integer | LTX internal detailing keyframe spacing in pixel frames, 1–1024. Requires a transformer declaring `generated_keyframes`; these tokens are removed before upscaling and never become extra output frames |
+| `duration` | string | `fixed` (default) or LTX `auto`. Automatic prediction requires an exact `duration_head` companion and bounds the allocation before sampling. `seconds` is its maximum; omitted uses the card maximum. Actual container frames and duration are verified using PyAV from the isolated engine and recorded in the output |
+| `duration_min_seconds` | integer | LTX automatic-duration lower bound, otherwise refused. Omitted uses the card minimum; both bounds must lie within card limits and contain a complete 8n+1 grid. Timed keyframes must precede this lower bound |
+
+| `sampler` | string | Engine tier. LTX-2.5 distilled generation and extension accept only `euler_ancestral`; DFR and retake use fixed `euler`. Omitting the field selects the pipeline’s sampler. HQ selects Res2s through its pipeline and requires sampler and scheduler overrides to be omitted. H3 omitted keeps `res_multistep`, the ComfyUI template's choice. Any sampler the pinned ComfyUI offers is accepted except those that cannot serve distilled H3, which are refused with the reason: `dpm_fast` and `dpm_adaptive` pick their own step count, and every `*_cfg_pp` variant plus `cfgpp_ud10_ab` needs a classifier-free guidance branch |
+| `scheduler` | string | Engine tier. H3 accepts `simple` (default), `normal`, `sgm_uniform`, `beta`, `kl_optimal`, `linear_quadratic`, `karras`, `exponential`, or `ddim_uniform`. LTX-2.5 distilled uses fixed manual sigma tables and requires this field to be omitted |
 | `video_shift` | number | Engine tier. Video sigma shift, 0.01 to 100; omitted takes the adapter's, else the card's |
 | `audio_shift` | number | Engine tier. Audio sigma shift, 0.01 to 100; omitted takes the adapter's, else the card's. The audio schedule rides the video one scaled by `video_shift / audio_shift` |
 | `reference_fidelity` | string | `ref2va` only: `match` (default) sizes reference images to the canvas; `max` keeps them at full resolution for stronger likeness at a much higher cost. Refused for other modes |
@@ -1815,6 +2030,96 @@ Request fields (JSON keys or form fields):
 | `control_end` | number | Fraction at which it stops, above `control_start`; default 1. Any control setting without a `control` or `mask` part is refused |
 | `control_kind` | string | What the render derives from the `control` clip: `pose` (default), `depth`, or `edges`. Only with a `control` part; a kind the card has no weights for is refused with **400** naming the kinds it derives (see the card's `video.guides`) |
 
+For a card with family `ltx-2.5` and `video.transformer_variant = "distilled"`,
+the baseline distilled renderer uses two stages: eight base sampling intervals at half
+resolution, a required `spatial_x2` latent-upscaler companion, and three
+refinement intervals. A guided dev transformer uses `dev_two_stage` and requires its exact
+`distilled_refinement` LoRA. Its base stage uses the LTX Euler schedule and
+requested guidance; refinement uses three intervals with unity guidance
+and frozen base audio. Undeclared transformers and mismatched pipelines
+are refused. `steps`, when supplied, must be `8`; `stats.steps` and
+`stats.engine.steps` report the total `11`. `/v1/models` exposes
+`transformer_variant`, `sampling_stage_steps: [8, 3]`,
+`default_scheduler: "manual"`, an empty scheduler override list, and the
+effective output grid of 64 pixels with `min_short_edge: 128`. Explicit sizes
+outside those constraints are refused. Seeds must fit an unsigned 64-bit
+integer.
+
+The model video metadata additionally exposes `pipelines`, `decoders`,
+`generated_keyframes`, `temporal_upscaling`, `temporal_upscaling_modes`, `automatic_duration`, `audio_conditioning`, `editing`, `prompt_relay`, `union_control`, `union_guides`, `motion_tracks` and guided defaults.
+
+`guides` and `default_guide` describe ordinary ControlNet requests using
+`control_kind`. `union_guides` separately describes native preprocessing choices
+for explicit `union_control.guide` requests, including modes and selected weights.
+A Union-only pack never advertises its preprocessing as ordinary ControlNet.
+`pipeline_modes` and `decoder_modes` map each offered choice to its permitted
+modes; `automatic_duration_modes` lists the modes allowed by the selected
+head. Companion mode limits are enforced before graph dispatch, including
+the required spatial upscaler and dev refinement LoRA. Missing
+selected components disable their controls, independently of hardware
+qualification. Pipeline, decoder, guidance and duration choices also persist
+in `stats.engine`; its frame count is the verified actual count.
+
+LTX accepts text, first/last/timed image keyframes, and explicit supported source workflows. It rejects H3 sigma
+shifts, adapters, style embeddings and ControlNet controls. `audio=false`
+omits the output audio track while retaining joint audio/video sampling.
+Backend compatibility remains available to untested compatible GPUs;
+qualification evidence is separate. Each render runs on one GPU host;
+memory on other hosts is not pooled for video generation.
+
+Source audio is decoded in an isolated engine helper to an exact 48 kHz stereo PCM segment, then used as frozen conditioning. Audible output carries that waveform; `audio=false` produces a silent container. Editing fully decodes a constant-rate source on the 8n+1 grid before any model loads. A retake requires the requested frame count; extension requires a shorter source, with at least 25 frames for native distilled extension. Source geometry and frame rate must match the request/card. Decoding has a 60-second deadline, a 512 MiB resident-memory watchdog, a 64 MiB file ceiling, and cancellation/parent-death reaping. On Linux the watchdog uses the decoder's post-exec resident peak (`VmHWM`), retaining brief allocations while excluding the parent runner's inherited high-water counter. Source video also has a 128 MiB per-frame and 2 GiB total fp32 pixel-volume bound before encoder allocation. Invalid, truncated, non-finite, oversized or unsupported tracks fail the job with cleanup.
+
+Distilled retake uses one deterministic Euler stage with eight intervals, so its step total is eight. Comfy Dev retake and extension use one guided Euler stage (30 intervals by default), with fixed video/audio CFG 3/7, STG 1 on block 28, modality guidance 3 and rescale 0.7. Caller guidance overrides remain unavailable for editing. Distilled extension and source-audio generation use the eight-plus-three ancestral workflow. Source workflows do not combine with automatic duration, generated keyframes or prompt relay. The pinned Comfy core engine implements source-audio conditioning. Retake, extension and Comfy timed scene prompts additionally require the exact published owned extension declaring each feature. A sampler-only extension cannot execute editing. Native advanced controls also require an exact published wheel that declares the corresponding feature. Comfy editing restores original source frames outside the retake interval (or the extension prefix) and normalized stereo PCM before muxing. Preserved audio bypasses VAE decoding. Lossy H.264/AV1 and AAC encoding may change the final decoded pixels and samples. Comfy editing also bounds the complete output to 2 GiB of decoded fp32 RGB pixels. Routing chooses an instance with that build support; no capable mounted instance yields a terminal failure. DFR requires a distilled pack with its exact `dfr_spatial` adapter and generated keyframes; optional temporal refinement also requires `temporal_x2`. It uses Euler with fixed duration, preserving the endpoint timeline when frame density and FPS double. Text-only Comfy DFR additionally requires an exact placed issued build declaring `dfr` in `engine_feature_builds`; an unpublished candidate or older image-only path cannot provide that feature. The owned detailing bridge preserves upscaled samples and real image/guide masks. When all default stride candidates are anchored, it places one detail token in the largest free interior gap, choosing the earliest tied gap; a fully occupied canvas fails explicitly. Motion Track and spatial in/outpainting use the separate explicit workflows below. Engine availability and artifact completeness determine offered controls; tested hardware is not an execution allowlist.
+
+Motion Track uses a selected `motion_tracks` IC-LoRA and an exact placed engine build implementing `motion_tracks`. Its dedicated `motion_tracks` pipeline is selected automatically by the controls. Upload an opening `first_frame` image and a `motion_track_data` file with MIME type `application/json`. The attachment is a versioned object:
+
+```json
+{"version":1,"frame_count":25,"tracks":[[{"x":0.25,"y":0.5}]]}
+```
+
+The example illustrates the shape; each path must actually contain **25 positions** for this timeline. `frame_count` must equal the card's complete 8n+1 timeline for the requested seconds. One to sixteen paths are accepted; every position contains only finite `x` and `y` numbers normalized to [0,1] on the final canvas. The attachment is limited to four MiB. Coordinates travel through the bounded reference-media plane; replicated state and graph inputs retain only their verified file reference. No missing points, retiming or held-frame fallback is applied.
+
+The output canvas uses a 64-pixel grid. The rendered half-precision guide is independently limited to 512 MiB; transient raster workspace is limited to 256 MiB, accounting for the high-resolution pixels, overlap maps and resize temporaries. These limits and canvas edges are checked before dispatch and repeated before device allocation. Omitted size uses the card short edge and explicit aspect ratio, or a square if the ratio is omitted; the opening image does not change Motion Track geometry. Only one transient 1080-short-side raster frame is retained at a time. The pinned training format retains fifty-frame trails, the age-dependent colors/radii, painter ordering, bilinear downsampling and BGR channel order. The opening image is applied without JPEG preprocessing at strength 0.7. The actual adapter must declare reference downscale factor two; guides are cropped after the single full-resolution eight-step stage, before tiled decoding. There is no spatial-refinement stage. Generated audio may be included or muted normally. Union, temporal editing, prompt relay, automatic duration, DFR, diffusion decoding and H3 controls do not combine with this workflow. Candidate source creates no installation offer until an immutable wheel is published and registered.
+
+Union control requires a card selecting the exact `union_control` LoRA companion and an exact placed build advertising that feature. Upload one `control` clip matching the final canvas, frame rate and complete trained-grid frame count. Every frame is decoded and bounded before Comfy allocates its guide batch; mismatched timelines are refused rather than looped or retimed. Prepared pose/depth/edge guides bypass annotation. Otherwise the selected pack must include the native Comfy preprocessor companions: SDPose plus RT-DETR for pose, Depth Anything 3 for depth, and weight-free Canny for edges. These are explicit native Comfy recipes; the upstream example uses different optional pose/depth preprocessors. An optional opening image is pinned at strength 1 without the ordinary I2V JPEG preprocessing. The base sampler is ancestral Euler; refinement uses plain Euler, retained in `engine.stage_samplers`. The adapter applies only to the base stage, its real metadata must declare reference scale two, and guide tokens are cropped before spatial refinement. The original transformer refines with the pinned `0.909375, 0.725, 0.421875, 0.0` schedule. Source audio is not copied; joint model audio is generated normally or omitted from the mux. A candidate wheel alone does not enable this feature.
+
+Timed local prompts require a card declaring `prompt_relay` and an exact placed build advertising that feature in `engine_feature_builds`. Native and Comfy use a fixed soft Gaussian video-attention profile. Comfy measures the complete plain, unweighted prompt with its loaded Gemma4 tokenizer; unstable scene boundaries or truncated text fail before sampling. The global prompt remains available throughout the clip. Audio uses the full combined prompt without scene timing. Scene lengths are relative weights on each stage's actual latent timeline, including optional DFR temporal refinement. This control requires fixed duration and cannot combine with source-audio conditioning or temporal editing. An unpublished candidate creates no installation offer.
+
+Masked inpainting is offered only when `video.inpainting` and an exact issued
+`inpaint` entry in `engine_feature_builds` agree with the selected pack. Candidate
+code and a named adapter alone do not authorize execution. Its explicit output
+canvas uses a 64-pixel grid, from 128 through 4096 pixels per edge, within the
+card's pixel limit. Source pixels retain their dimensions and complete timeline;
+`left` and `top` must fit the entire source without cropping. White mask regions
+and the canvas outside the placed source are regenerated. A still mask broadcasts
+over all source frames; a video mask must cover the exact same timeline. An
+opening image, when supplied, describes the full output canvas. This fixed
+distilled workflow is separate from temporal editing, Union, Motion Track,
+audio-source conditioning, prompt relay, automatic duration, generated keyframes
+and diffusion decoding. Source/mask structural attachments do not consume ordinary
+reference limits. An unavailable renderer is refused without falling through to
+ordinary video generation.
+
+The worker fully decodes every source and video-mask frame before constructing
+the graph. Dimensions and frame rate must stay constant, and both clips must
+match the complete requested trained frame count; no truncation, looping,
+retiming or source resizing is performed. Masks use their red channel and mask
+videos cannot contain audio. Source audio must be finite mono/stereo; a missing
+track supplies silent context. Both sampling stages freeze the normalized causal
+audio latent, and audible output is its VAE reconstruction, not a promise of
+bit-exact original PCM. `audio=false` mutes the container without removing the
+joint audio context.
+
+The fixed recipe uses eight Euler Ancestral base intervals, native tiled decode
+and Laplacian blending, Lanczos pixel upscaling and tiled re-encoding, then two
+Euler refinement intervals and a final blend. Blending intentionally softens mask
+boundaries, so untouched regions are not a bit-exact MP4 pixel guarantee. Complete
+decoded source batches remain subject to the two-GiB input bound. Cached pixel,
+mask, audio and latent buffers plus framewise pyramid workspace have a combined
+16-GiB graph bound, checked before Comfy allocates full batches. Model weights and
+sampling require additional memory; this bound is not a hardware eligibility
+list or a model memory estimate. Reduce output size or duration on refusal.
+
 File parts (multipart only), in slot order:
 
 | Part | Role | Notes |
@@ -1822,17 +2127,19 @@ File parts (multipart only), in slot order:
 | `input_reference` | first frame | OpenAI's name for the keyframe image; `first_frame` is the same thing |
 | `last_frame` | last frame | Image |
 | `keyframe` | keyframe | Repeatable image anchored at a time into the clip; pair every part with one `keyframe_at` form value (seconds, zero or more, in the same order). At most 8, at distinct times, none past the clip's end. Alone they imply `fl2va`; beside `reference` parts they anchor a `ref2va` render. The engine snaps each to the nearest frame |
+| `audio_source` | reference | One audio file paired with explicit `audio_conditioning`; an omitted object or non-audio type is refused before staging |
 | `reference` | reference | Repeatable; images, video clips, or audio in the order given |
 | `control` | control | One ordinary clip (or a still) whose motion or structure the render follows. The render derives the guide from it (`control_kind`): whole-body pose (people detected with RT-DETR, keypoints from SDPose), depth (Depth Anything 3), or Canny edges, as ComfyUI's own H3 ControlNet template does. The engine holds the guide's last frame when it is short, cuts it when it is long, and scales and centre-crops each frame to the canvas |
 | `mask` | mask | One image or clip for the ControlNet, read from its red channel; white marks what to regenerate |
-| `source_video` | source | One clip behind the mask, read only with a `mask` part; without it the masked region is generated into an empty frame |
+| `motion_track_data` | motion_tracks | One version-one `application/json` trajectory file paired with explicit `motion_tracks` controls and an opening image; four MiB maximum |
+| `source_video` | source | One source clip paired with LTX `editing` or explicit `inpainting`, or an H3 clip behind a `mask`. LTX temporal editing counts it against reference video limits; structural inpainting and ordinary H3 inputs do not |
 
-Each part must carry an `image/*`, `video/*`, or `audio/*` content type. At
+Media parts must carry an `image/*`, `video/*`, or `audio/*` content type;
+`motion_track_data` requires `application/json`. At
 most 16 attachments and 256 MiB per request; larger uploads return
 **413**. Keyframe roles allow one first and one last frame. The card's
 `reference_limits` bound the counts per kind; `control`, `mask`, and
-`source_video` steer the ControlNet, never decide the mode, and are not
-counted against those limits. A `control` or `mask` part on a card with no
+`source_video` steer H3 ControlNet and do not count against those limits. An LTX editing source implies `ref2va` and counts against the selected artifact's video limits. A `control` or `mask` part on a card with no
 ControlNet (a `model_patch` companion) for the mode is refused with **400**. Attachments travel to the
 selected worker over the bounded vision media path; they are never written
 to the event log or replicated state.
@@ -1840,6 +2147,45 @@ to the event log or replicated state.
 The response is the video object with `status: "queued"`. One API node
 accepts 32 live jobs; beyond that the route returns **503** until one
 finishes.
+
+Native Apple LTX cards select `mlx_video-metal` and use the same video job endpoints and bounded reference/output contracts. Native `hq_two_stage` implements its pinned Res2s pipeline. Comfy HQ requires the published Res2s extension on the exact placed instance; an old instance cannot inherit support from a newer node installation. Native metadata offers no selectable Comfy samplers/schedulers and currently lists H.264 output only. Request matching excludes native placements for explicit AV1 output before dispatch; Comfy placements retain AV1 support. Other explicit incompatible controls fail the job rather than being ignored. Generated keyframe intervals are resolved after bounded automatic duration prediction, so internal positions stay inside the actual clip. Missing exact converted-pack components fail before rendering, and the engine does not fetch alternate weights. Backend compatibility remains independent of retained hardware benchmarks; ordinary resource admission still applies.
+
+Native placement charges staged working weights with runtime headroom, rather than treating all selected downloads as simultaneously resident. Each request also checks geometry, source buffers, joint sampling and decoder workspace before loading model tensors; disabling the output audio track still requires joint audio-latent sampling. A request that exceeds its placement's reservation fails with a resource explanation. Reduce duration/resolution, or raise the card's `runtime.video_memory_budget_bytes` and recreate the placement on capacity that can hold it. That setting can only raise the artifact-derived reservation. Live host pressure or excess process memory can also terminate a job, with its process group reaped. Cleanup stops remaining encoder children before releasing the session leader's process identity and removes the command-private request even if termination fails. These guards do not turn an untested GPU into an incompatible GPU and do not provide a hard Metal allocator quota.
+
+The video section of `GET /v1/models` includes `pipeline_defaults` and
+`engine_feature_builds`. The former supplies workflow-specific base intervals,
+sampler, stage interval counts and guidance. Comfy HQ defaults to 15 base intervals
+and three refinement intervals, with video/audio CFG 3/7, modality guidance 3,
+and fixed video/audio rescaling 0.45/1.0. An explicit `steps` changes only its
+base interval count. The output retains base-stage audio after joint refinement.
+`stats.engine` records Res2s, actual stage LoRA strengths (base 0.25, refine 0.5)
+in `stage_lora_strengths`, and both rescaling values in
+`guidance_video_rescale` and `guidance_audio_rescale`. Retrieval and listing
+preserve these fields. Native HQ reports its issued workflow: no base-stage
+LoRA application (`base: 0.0`) and the selected companion strength in `refine`,
+with video/audio rescaling 0.45/1.0. Backend-specific stage strengths describe
+actual execution rather than claiming numerical equivalence.
+
+`engine_feature_builds` lists issued code identities and their advanced features.
+Native identities match the full placed build. Comfy source/payload selectors
+match the full instance build after removing only its `/torch@version` segment;
+source revision and extension payload must both agree. Consumers use the
+instance's `resolvedEngineBuild`, never current node inventory as evidence that
+an older instance gained features. An unpublished candidate adds no feature or
+installation offer. Normal resource admission still applies on compatible
+untested hardware.
+
+New Comfy LTX placements select the issued `0.1.4` extension through ordinary
+on-demand engine installation. Its `union_control` feature adds aligned prepared
+guides or RGB clips processed by the selected native guide chain, using the
+selected Union IC-LoRA in the base stage. Its `prompt_relay` feature adds timed video scene
+prompts while audio uses the complete combined text. Its `dfr` feature preserves dense upscaled video
+and real image/guide masks for detailing, including text-only input and a free
+interior slot when short-clip anchors occupy every default position. Its editing
+encoder retains the complete source
+waveform instead of applying Comfy's generic spatial crop to the audio timeline.
+Existing placements retain their exact engine build; place a new instance to
+use the update.
 
 ### Poll a job
 
@@ -1930,21 +2276,65 @@ weight/runtime overhead: 10 GiB for ACE-Step and 2 GiB for MiniMax. MiniMax Meta
 reserves 5 GiB beyond weight/runtime overhead against its system-RAM ceiling.
 The same estimate governs mounting and worker admission; a matching hardware
 class with insufficient capacity cannot place the model.
-CUDA music preparation requires the package's compiled GPU class in both
-live node facts and the signed support claim: SM 8.9 for Linux amd64 and
-SM 12.1 for Linux arm64. The signed claim must name the platform's exact managed
-build. Managed packages require one observed NVIDIA device with a known matching
+Audio.cpp CUDA music preparation requires the package's compiled GPU class in
+live node facts: SM 8.9 for Linux amd64 and SM 12.1 for Linux arm64.
+Signed qualification records retain their exact tested build and hardware;
+missing qualification does not prohibit an otherwise compatible runtime.
+Managed packages require one observed NVIDIA device with a known matching
 compute class; multiple devices, mixed classes, and unknown classes cannot be
 admitted until execution and memory accounting can select the same physical
 device. Each published native build retains those restrictions when restored
 from cache. A generic NVIDIA claim cannot widen a managed package's compiled
 target, and package availability alone cannot place a model. A qualified
-operator-provided primary CUDA binary can use its own exact signed build claim.
+operator-provided primary CUDA binary uses its own verified build identity.
 When a dedicated CUDA wheel is already cached, configure
 `SKULK_AUDIO_CPP_CUDA_BIN` for that operator binary as well; startup cache
 rehydration otherwise prefers the dedicated build over a primary-only override.
 
 Music generation is an asynchronous job API for a mounted `TextToMusic` card.
+Native ACE base card metadata can also describe intrinsic editing modes in
+`music.native`. Those safetensors components cannot be loaded by the audio.cpp
+runner. This section documents generation; native editing has its separate
+contract below.
+Native-profile Download requests retain all selected primary, text-encoder and
+autoencoder files at their pinned revisions, grouping shared sources into one
+required transfer. Missing components fail the download with an actionable reason;
+the node and its download command processor remain available for other work.
+Offline reuse and preservation require the complete recorded data closure.
+Downloaded native bytes alone do not establish a mounted or ready engine.
+
+Under the Music Studio initiative, `POST /place_instance` and `POST /instance`
+prepare native ACE libraries separately from audio.cpp. The ordinary request
+uses `model_id` and `excluded_nodes`; an exact request uses its single specified
+node and optional explicit `resolved_backend`. Native lanes are `ace_step-cpu`,
+`ace_step-metal`, `ace_step-cuda` and `ace_step-rocm`; native Vulkan is not
+implemented. A bare engine requirement identifies compatibility but never a
+ready device. Native safetensors and GGUF music use distinct loaders.
+
+Preparation selects an advertised fixed package matching the worker's OS/CPU
+and generic device requirements. At most four mount preparations can wait on an
+accepting API node. One thirty-minute budget includes every candidate attempt,
+command queue, verification and device probe; another candidate does not reset
+it. Workers reuse independently verified cached bytes before downloading. The
+worker's ordered completion must match the request, accepting API, worker,
+package digest and device before the API can forward placement. That response
+must include the actual ready build, math policy and a fresh actual device-zero
+memory observation. Installable package metadata alone is insufficient.
+
+Native memory admission accounts for complete model loading and forward phases,
+all existing placements and idle future workspace across host/device/shared
+physical pools. It does not reuse generic already-reserved memory inputs or
+borrow another GPU's capacity. Explicit backend overrides cannot silently fall
+back to another lane. Preparation failures return an actionable `503`; invalid
+explicit native lanes return `400`. Other engines and worker health remain
+available. Insufficient disk reserve returns **503** with `error.message`
+identifying insufficient space on the selected worker and asking the operator
+to free storage and retry. No instance is created or unverified engine advertised
+as ready; the worker and its other engines stay running. Private exception paths
+and command details are kept in worker logs rather than the public error.
+Preparation does not itself load the model or establish qualification;
+installed acceptance and distribution remain separate from this source integration.
+
 The model's `/v1/models` `music` object identifies its family, lyric rule,
 accepted `min_seconds` and `max_seconds`, and `wav` output format. Music uses
 the existing API authentication policy. Jobs and WAV content belong to the
@@ -1990,6 +2380,10 @@ its expiration.
 If the ordered task terminates but its final music frame is lost, the API
 fails the job after a 45-second grace and the next 15-second sweep; it does
 not retain an active job indefinitely.
+For native ACE generation, execution-task cleanup after the terminal report
+does not cancel a registered WAV that is still being verified and delivered.
+The job remains in progress until both completion conditions hold; explicit
+cancellation or delivery failure still ends it without partial downloadable audio.
 
 ### Download music
 
@@ -2010,6 +2404,259 @@ whose WAV is still being delivered.
 **DELETE** `/v1/music/{music_id}` cancels a live job, removes its WAV, and
 forgets its record. It returns
 `{ "id": "...", "object": "music.deleted", "deleted": true }`.
+
+## Native music editing
+
+These routes describe the native edit service under the Music Studio initiative.
+Native ACE mounting and execution use the preparation and supervised native
+runner paths above; signed distribution and installed-platform acceptance remain
+separate initiative gates. Downloading a native card or engine package alone
+does not create an executable editing instance. Existing audio.cpp generation
+continues to use the music API above.
+
+Edits are asynchronous and local to the accepting API node. Use that same node
+for polling, cancellation and content. The existing API authentication policy
+applies; operator gateway access requires the inference (`chat:write`) scope.
+Raw source/result audio uses directed media transport and stays outside
+replicated State and event logs.
+After a verified native result is registered, ordinary execution-task cleanup
+does not cancel its pending media delivery. Explicit cancellation, failure and
+the bounded delivery deadline still apply.
+
+### Create an edit
+
+**POST** `/v1/music/edits` accepts `multipart/form-data` with exactly two fields:
+
+- `request`: one closed JSON object, at most 256 KiB.
+- `file`: the original encoded WAV, at most 64 MiB, one to 120 seconds, mono or
+  stereo, finite PCM/float samples, 8–192 kHz. The original is never overwritten.
+
+The response is **202** with a `music.edit` resource. Four edits, including
+unfinished source/return drains, may be active on one API node. One native model
+instance admits one generation or edit at a time. A prepared package alone does
+not satisfy model readiness.
+
+| Common field | Type | Contract |
+| --- | --- | --- |
+| `task` | string, required | `add_part`, `repaint`, or `continue` |
+| `model` | string, required | Selected native card alias |
+| `prompt` | string, required | Original nonblank caption, up to 8,000 characters |
+| `lyrics` | string, optional | Original nonblank lyrics, up to 20,000 characters; obeys the card's lyric rule. Omission resolves to `[Instrumental]` |
+| `source_sample_rate` | integer, required | Clock for all request frame coordinates; must equal the measured WAV sample rate |
+| `seed` | integer, optional | 0–4294967295, including zero. The API selects a missing seed once and durably records it before dispatch |
+
+Operation-specific fields are closed:
+
+| Task | Additional controls |
+| --- | --- |
+| `add_part` | Required `part_class`, limited to the card's declared classes. Optional `region_start_frame` (default 0) and `region_end_frame` (default complete source) |
+| `repaint` | Required `region_end_frame`; optional `region_start_frame` (default 0). The nonempty half-open region must be inside the original |
+| `continue` | Required `target_frames`: total extent including the complete original, strictly larger than it. Only the appended tail is reworked; region/part fields are rejected |
+
+Inputs use the source clock. The API maps starts down and ends up to the native
+48 kHz frame grid using integer arithmetic. The resource explicitly returns
+`frame_sample_rate: 48000`, resolved `target_frames`, `region_start_frame`, and
+`region_end_frame`. In-place edits preserve the original extent after that
+mapping. Continue includes the original and the extension. The selected card's
+duration maximum and the global 120-second ceiling both apply.
+
+Unknown or task-inappropriate fields, caller paths, arbitrary native options,
+blank text, invalid clocks/ranges and disallowed card controls return **422**.
+Malformed multipart requests return **400**, wrong content type **415**, a
+bounded upload exceeding its declared/streamed limit **413**, and an upload
+exceeding 180 seconds **408**. Capacity/storage admission failure returns **503**.
+An interrupted or ambiguous submission is never automatically resubmitted;
+inspect the accepting node's retained jobs before choosing to try again.
+
+```bash
+curl -X POST "$SKULK_URL/v1/music/edits" \
+  -F 'request={"task":"repaint","model":"native-model-id","prompt":"A gentle cello response","source_sample_rate":48000,"region_start_frame":480000,"region_end_frame":960000,"seed":0}' \
+  -F 'file=@context.wav;type=audio/wav'
+```
+
+### List and retrieve edits
+
+**GET** `/v1/music/edits` accepts `limit` (1–63, default 20) and optional `after`
+(the previous page's retained `last_id`). The response has `object: "list"`,
+`data`, `first_id`, `last_id`, and `has_more`, newest first. Invalid/stale cursors
+return **400**. Up to 64 records are retained; completed unexpired results are
+protected from implicit eviction to admit more work.
+
+**GET** `/v1/music/edits/{edit_id}` returns the accepted caption, lyrics, fixed
+seed, measured original, resolved native extent, status and terminal times.
+`output` remains null until native render completion, independently verified and
+synced WAV custody, and drained reverse acceptance all agree. The API
+retains its native task until that return acknowledgement has drained; render
+metadata alone cannot retire the worker's result producer. Completed output
+records exact source lineage, runtime/model identities, observed device/precision,
+conditioning gain/padding, render latency and WAV geometry/size/SHA-256/peak.
+Paths and raw audio bytes are excluded. A missing node-local job returns **404**.
+
+Failed jobs retain the available placement or native error in `error`, bounded
+to 1,024 characters, including when final task status arrives before its DATA
+error frame. When all matching native instances are busy, the job fails
+with the idle-capacity reason and `output: null`. Callers can submit a new request
+after capacity returns. A **202** response confirms the job receipt; it does not
+reserve a busy model or promise queued inference.
+
+Placement waits are bounded to 45 seconds, the full placed edit to two hours, and
+post-render return delivery to five minutes, checked by a one-second sweeper.
+The native cooperative timeout and runner hard deadline use the same two-hour
+render ceiling. This accommodates slower CPU execution; it is not a completion
+time estimate. Earlier cancellation, failure and source-transfer limits still
+apply.
+Restart or cluster-session replacement fails interrupted work without replay or
+seed changes. Previously completed results are reverified before serving.
+
+### Download, cancel and delete edits
+
+**GET** `/v1/music/edits/{edit_id}/content` returns the completed **PCM24 stereo
+48 kHz WAV**, at most 64 MiB, with `Content-Length`, attachment filename and a
+quoted SHA-256 `ETag`. Content is retained for 24 hours. Unsettled/failed/cancelled
+jobs return **409**; absent/expired content returns **404**. Eight downloads are
+admitted per API node; excess readers return **503**. Deleting a job does not
+truncate a download whose descriptor was already leased.
+Native Repaint and Continue candidates blend across a 25 ms join. Headroom
+normalization can also scale the whole candidate, as recorded in its output
+metadata. The retained original asset stays unchanged; candidate samples outside
+the requested interval are not promised to be bit-identical to that asset.
+If removing expired content fails, its storage reservation remains in place and
+later sweeps retry cleanup without interrupting unrelated API work.
+
+**POST** `/v1/music/edits/{edit_id}/cancel` records cancellation, stops native
+work and source/result delivery, and removes partial copies. Terminal jobs are
+unchanged. **POST** `/v1/cancel/{edit_id}` also cancels an active edit. Late native
+frames cannot revive cancelled work.
+Terminal status does not release a cleanup reservation: original copies,
+partial results and their admission slot remain owned until both stores drain.
+Filesystem failures are retried in the background without stopping unrelated
+API work. Completed WAVs remain available while an original-only cleanup drains.
+
+**DELETE** `/v1/music/edits/{edit_id}` cancels active work, removes only API-owned
+content and forgets the record. It returns
+`{"id":"...","object":"music.edit.deleted","deleted":true}`. Missing jobs
+return **404**. Creator originals and Studio project assets remain independently
+owned. WAV output is never silently truncated or transcoded.
+Incomplete physical cleanup returns **503** and retains the job record; retry
+delete after cleanup completes. Startup likewise refuses edit storage readiness
+while an orphan cleanup failure leaves unaccounted content behind.
+If recording a source/result transport failure encounters an uncertain index
+write, the edit service cancels its retained work and returns **503** until its
+index is reopened. Unrelated API serving continues; an unwritten terminal outcome
+is never reported as durably committed.
+
+## Source separation
+
+Source separation creates an asynchronous, **API-node-local** four-stem job for
+an already mounted `AudioSeparation` model. The initial native adapter estimates
+drums, bass, other accompaniment and vocals with HTDemucs. These are model
+estimates; the original is preserved independently and is never overwritten.
+Use the same API node for creation, status, cancellation and downloads. Jobs
+are not forwarded to another API node when it restarts or becomes unavailable.
+These routes use the existing API access policy; the authenticated operator
+gateway requires the existing inference (`chat:write`) scope.
+
+### Create a job
+
+**POST** `/v1/audio/separations` accepts `multipart/form-data` containing exactly:
+
+| Field | Type | Contract |
+| --- | --- | --- |
+| `request` | JSON encoded as a text field, at most 4 KiB | `{"model":"mounted-model-id"}`. Extra fields, native options and server-local paths are rejected. |
+| `file` | One WAV upload | 1–120 seconds, mono or stereo, 8–192 kHz. The complete original is at most 64 MiB and its decoded float32 geometry at most 128 MiB. PCM8/16/24/32 and float32/64 are accepted; samples must be finite and supported WAV structure must be valid. The supplied filename is ignored. |
+
+The body has a streaming limit of 64 MiB plus 32 KiB multipart overhead, even
+without `Content-Length`. At most four upload handlers and four active jobs are
+admitted on an API node. A slot remains reserved while its bounded reverse
+acknowledgements or cancellation terminals drain, including after cancellation.
+A model selection or ordinary mount prepares its engine
+separately; creating a separation does not install or mount a model implicitly.
+
+```bash
+curl -X POST http://localhost:52415/v1/audio/separations \
+  -F 'request={"model":"adefossez/HTDemucs"}' \
+  -F 'file=@original.wav;type=audio/wav'
+```
+
+Success returns **202** with an `audio.separation` object containing `id`,
+`model`, independently measured `source`, `status`, `created_at`, nullable
+`completed_at`, `expires_at`, `error` and `output`. Status is `queued`,
+`in_progress`, `completed`, `failed` or `cancelled`. `source` contains the complete
+encoded SHA-256 and size, sample rate, channels, frames, encoding and bit depth;
+it contains no file path or samples. `output` remains null until successful
+rendering, all four verified local files agree with the complete manifest, and
+their return-path acknowledgements have been admitted. An unavailable return
+transport or acknowledgement deadline fails the job, including when every WAV
+has already verified; it cannot silently report completion.
+Repeated completion packets also require manifest verification; arrival of the
+manifest rechecks settlement after any previously admitted acknowledgements.
+The manifest's JSON `stems` array contains `drums`, `bass`, `other`, and `vocals`
+exactly once in that order. The same complete-set, strict field and WAV geometry
+checks apply when the worker and accepting API run on different nodes.
+The native task remains owned until every stem acknowledgement drains. Render
+metadata alone cannot retire the worker's result producer. Failure or cancellation
+submits task cancellation before finalizing its metadata stream.
+
+Uploads have a three-minute deadline; a stalled body returns 408 and its partial
+spooled files are closed. Requests with invalid metadata or WAV data return 422; malformed multipart
+returns 400, an unsupported request content type 415, and byte-limit violations
+413. Capacity or unavailable storage returns 503. An unavailable model or a
+later placement/execution failure is recorded as an actionable terminal error.
+The available placement or native reason is retained in `error`, bounded to
+1,024 characters. When every matching separator is occupied, the job fails with
+the idle-capacity reason and `output: null`; callers can submit a new request
+after capacity returns. The initial `queued` receipt does not promise an inference
+queue on an occupied model.
+Submission occurs once: after an interrupted response, inspect the retained job
+before retrying. The API never automatically replays an uncertain edit.
+
+### Inspect and retrieve content
+
+**GET** `/v1/audio/separations` lists newest-first jobs. `limit` is 1–63
+(default 20); `after` is a retained last-ID cursor. The response has `object:
+"list"`, `data`, `first_id`, `last_id` and `has_more`. An unknown cursor returns
+400. At most 64 job records are retained; unexpired complete results are not
+silently evicted to admit another job.
+
+**GET** `/v1/audio/separations/{separation_id}` returns committed metadata or
+404 when this API node does not retain that ID. A completed `output` has the
+original `source`, ordered `stems`, shared `common_gain` and `pre_gain_peak`.
+Each stem reports its name, MIME type, size, SHA-256, sample rate, complete frame
+count, channels, bit depth and measured peak. All four stems share the original
+timebase, including any explicit resampling to the model's native 44.1 kHz.
+
+**GET** `/v1/audio/separations/{separation_id}/content/{stem}` downloads
+`drums`, `bass`, `other` or `vocals` as **PCM24 stereo WAV at 44.1 kHz**.
+There is no per-stem automatic normalization: one shared attenuation avoids
+clipping while preserving relationships between the stems. Increasing export
+precision does not recover details absent from the source. Each complete WAV is
+capped at 64 MiB, and the four-file set at 256 MiB. `ETag` is the quoted complete
+WAV SHA-256. Partial sets return 409; absent or expired content returns 404.
+An already opened download holds its file descriptor, so deleting the job cannot
+truncate that download. At most eight downloads run concurrently per API node.
+
+Verified content is retained for 24 hours, under a 2 GiB aggregate API media
+budget. Capacity exhaustion requires deletion or content expiry; results are
+never truncated. Complete retained sets are independently verified on API
+restart. Interrupted jobs become failed, partial files remain unservable, and
+no native generation is replayed automatically.
+
+### Cancel and delete
+
+**POST** `/v1/audio/separations/{separation_id}/cancel` requests native-task and
+media cancellation, removes partial API content and retains terminal metadata.
+An already terminal job is unchanged. The response is the current job object;
+unknown IDs return 404. Native readers and active file senders drain before
+their Worker-owned copies are reclaimed.
+
+**DELETE** `/v1/audio/separations/{separation_id}` cancels active work, removes
+owned content and forgets the record. It returns `id`, `object:
+"audio.separation.deleted"` and `deleted: true`, or 404 for an unknown ID.
+Neither route deletes the creator's original Studio asset. Admission waits at
+most 45 seconds for placement, the full placed job has a 40-minute ceiling, and
+completed-output delivery has a five-minute budget. Source transfer is bounded
+to three minutes. Bytes and local paths never enter replicated State or event
+logs.
 
 ## Benchmark Endpoints
 
@@ -2106,13 +2753,17 @@ installed. The current supported catalog comes from the external TUF-signed
 registry and refreshes at most every 60 seconds; a previously verified catalog
 may be used for up to 30 days during an outage. That age limit does not apply to
 complete installed artifacts. Skulk ships no model cards: without the registry
-or its acceptable cache (or with `SKULK_OFFLINE=true`), the catalog is the
-installed and custom cards, and a node with neither lists no models.
+or its acceptable cache, the catalog is the installed and custom cards, and a node with neither lists no models.
 Registry entries include immutable card and snapshot identities; local custom
 cards retain final override precedence.
 
 Each entry also separates discovery truth from runtime truth:
 
+- `separation`, when present, describes an explicit `AudioSeparation` model's
+  `family`, ordered `stems`, `sample_rate`, `audio_channels`, and
+  `trained_segment_seconds`. It is independent of speech's
+  `audio` and text-to-music's `music` metadata. This optional object describes
+  model truth and does not imply a mounted separator or grant execution.
 - `registry_architecture` is the trusted open architecture identifier retained
   from the signed catalog.
 - `capability_claims` reports signed model/artifact capabilities even when no
@@ -2120,15 +2771,395 @@ Each entry also separates discovery truth from runtime truth:
 - `engine_support` reports the active signed engine/build decisions matching
   that exact architecture, artifact format, quantization, capability, and any
   required immutable card identity. These may include experimental or
-  unsupported history; placement expands only from exact `supported` claims
-  whose build and hardware constraints match a node. Load and feature
-  qualification always names the exact card tested, and known-incomplete
-  artifact capability evidence blocks expansion.
+  unsupported history. Active supported `upstream_compatibility` mappings may
+  identify additional compatible engines. Empirical load/feature qualifications
+  retain their exact tested card, build, hardware and workload for reporting;
+  missing or differently scoped results do not revoke declared compatibility.
+  Known-incomplete artifact capability evidence remains distinct from test coverage.
 
 Installed sidecars retain the intrinsic architecture and capability claims for
 air-gapped use. A hash-bound support matrix that was previously TUF-verified is
 also usable offline; it never converts an experimental or negative decision
-into placement permission.
+into an upstream compatibility mapping; empirical results are reporting evidence.
+
+### Assess local fit and external capacity
+
+**GET** `/models/assessment`
+
+| Parameter | Required | Behavior |
+|---|---|---|
+| `model_id` | Yes | Exact authorized artifact alias. Unknown aliases return 404; no repository discovery occurs. |
+| `context_tokens` | No | Input plus output tokens per request, 256–1,048,576; default 8192. |
+| `concurrent_requests` | No | Simultaneous requests, 1–16; default 1. |
+| `excluded_node_ids` | No | Repeatable node IDs excluded from the local dry-run. |
+
+The camel-case response binds `cardDigest`, `sourceRepository`, immutable
+`sourceRevision`, `selectedFile`, quantization and the requested `workload`.
+`weightEvidence: card_declared` identifies the card's selected weight size;
+it does not claim a measured runtime footprint. No benchmark is required.
+`status` is `local`, `external_required`, `blocked`, or `insufficient_evidence`.
+Reasons, assumptions and uncertainty accompany every result. Missing immutable
+identity or cache sizing abstains; a known context or artifact blocker is distinct
+from insufficient memory. Observed llama-server slots share an aggregate context
+pool. Other engines use conservative serial replicas; missing concurrent-engine
+evidence prevents a claim that those replicas establish external necessity.
+Management-only nodes do not require inference-memory telemetry. External groups
+respect effective speculative-vision slots and the command's aggregate context
+maximum; fixed-window RAM hosts include production context-window headroom.
+Incomplete artifact claims restrict matrix-derived admission while independent
+legacy compatibility remains available; legacy fit does not verify completeness.
+
+Local candidates use ordinary placement, supported sharding and current
+reservations. Idle ready instances of the same artifact can be reused.
+Memory/GPU receipt ages are bounded to 60 seconds and backend observations to
+120 seconds; receipt age is not the age of the underlying measurement.
+`readiness` distinguishes `not_observed` from `loaded_not_workload_verified`.
+Neither establishes successful inference for the requested workload.
+
+`externalConfigurations` contains hypothetical, independently admitted complete
+remote allocations. Each reports backend/build/hardware constraints, replica
+count, request count, aggregate context pool, estimated usable memory, minimum
+physical memory and selected-weight disk bytes per node. Disk numbers exclude
+installation/staging overhead; discrete-GPU host RAM is unknown. These are
+single-host replicas, with no local/remote hybrid sharding or unsupported GPU
+pooling. They are alternatives, not additive resources or provider offers.
+Price, stock, startup time, latency and throughput are unverified.
+An engine-family support row alone does not identify a concrete compute lane or
+memory pool. The assessment omits that hypothetical variant and reports missing
+evidence when no concrete alternative exists. Legacy card compatibility remains
+available alongside deduplicated matrix-specific build/hardware alternatives.
+
+This read never provisions, places, reserves or downloads. `provisioning` is
+`recommendation_only`; provider discovery and spending permission remain separate.
+Steward's `assess_inference` tool reads this same contract with bounded details
+and explicit coverage. Model selection displays this assessment; the coarse
+discovery Burst chip remains only a browsing hint.
+
+### Engine order for a model
+
+Several engines can often run the same model. Placement ranks them by the
+first of these that has an answer for a node:
+
+1. the order a person set for that model, described here;
+2. the model card's default order (`placement.backend_preference`);
+3. the built-in fallback: built-in engines first, installed engine packages
+   after them.
+
+An order is a list of backend tags, most preferred first. Each entry is an
+engine name, optionally followed by its hardware, such as
+`llama_server-vulkan`; an engine name on its own accepts whichever hardware a
+node has. An order only ranks. Entries a node does not have are skipped, and
+where a person's order names nothing a node has, the card's default decides
+for that node. An order therefore never makes a model impossible to launch.
+
+An order is set only by these routes. Launching a model, on any engine, never
+sets one. It is kept by model name rather than on the model card, shared with
+every node, and saved on each node so it survives a restart. It takes effect
+at the next launch; running instances are not moved.
+
+**GET** `/models/engine-orders`
+
+Returns `orders`, one entry per model that has an order of its own, sorted by
+model name. Each entry has `modelId`, `engineOrder` and `cardEngineOrder` (the
+card's default order, empty when the card has none or the model is no longer
+in the catalog).
+
+**PUT** `/models/engine-order`
+
+| Field | Required | Behavior |
+|---|---|---|
+| `modelId` | Yes | Exact model name in the catalog, 1 to 512 characters. An unknown name returns 404. |
+| `engineOrder` | Yes | 1 to 16 distinct backend tags, most preferred first. A malformed list returns 422. |
+
+```bash
+curl -X PUT http://localhost:52415/models/engine-order \
+  -H 'Content-Type: application/json' \
+  -d '{"modelId": "organization/model", "engineOrder": ["llama_server-vulkan", "llama_cpp-vulkan"]}'
+```
+
+The new order replaces any earlier one for the model. The response is the
+model's entry as the cluster now holds it. The cluster keeps an order for at
+most 512 models; a further model returns 409 until one is cleared. If the
+change is sent but the cluster does not confirm it within ten seconds, the
+route returns 503: read `/models/engine-orders` to see what is in force before
+trying again.
+
+**DELETE** `/models/engine-order`
+
+| Parameter | Required | Behavior |
+|---|---|---|
+| `model_id` | Yes | Model name, 1 to 512 characters. It need not be in the catalog, so an order left by a removed model can be cleared. |
+
+```bash
+curl -X DELETE --get http://localhost:52415/models/engine-order \
+  --data-urlencode 'model_id=organization/model'
+```
+
+Clears the model's order, so its card's default decides again. Clearing a
+model that has no order succeeds. The response is the model's entry with a
+null `engineOrder`. An unconfirmed change returns 503, as for the PUT.
+
+### Engine packages across the cluster
+
+**GET** `/v1/engines`
+
+Lists every engine package a node holds or may install, grouped by engine ID.
+An engine package adds an engine that is not built into Skulk; built-in
+engines are not listed here and appear in each node's resources in `/state`.
+
+The route is read-only. It is assembled from what each node last advertised
+about itself, so it reads no disk, starts nothing and installs nothing. A node
+that stops reporting drops out of the list.
+
+```bash
+curl http://localhost:52415/v1/engines
+```
+
+| Field | Meaning |
+|---|---|
+| `packagesEnabled` | Whether engine packages are turned on for the node that answered. A node on which they are turned off reports none. |
+| `engines[].engineId` | The `publisher.engine` identity, such as `foxlight.tensorfold`. |
+| `engines[].name` | The engine's name in backend tags and engine orders, such as `tensorfold`. |
+| `engines[].nodes[]` | One entry per node and lane, sorted by node then lane. Each has `nodeId` and `package`. |
+| `operations[]` | Active and recent engine package operations reported across nodes, newest update first. |
+
+Each `package` describes one lane (one engine on one accelerator class) on one
+node:
+
+| Field | Meaning |
+|---|---|
+| `lane` | `metal`, `cuda`, `rocm`, `vulkan` or `cpu`. |
+| `backendTag` | The backend tag placements are stamped with, such as `tensorfold-rocm`. |
+| `status` | `active`: the node holds a usable build and new launches use it. `staged`: the node holds verified build(s) on disk without an active selection yet. `unusable`: the node holds a build it cannot offer; `problem` says why. `offered`: the node holds none and may install this build the first time a model placed there needs it. |
+| `build` | Manifest digest of the active or offered build. This is the build identity stamped on a placement. Null when the node cannot tell which build is active or when builds are only staged. |
+| `engineVersion`, `generation` | Version of the engine inside the build, and the package generation. |
+| `publisher` | Trust ID of the publisher that signed the active build. Null for an offered or unusable build. |
+| `channel` | `stable` or `candidate` for an offered build. Null for a held build. |
+| `installedBuilds` | Manifest digests of every build of the lane on the node's disk, at most 16. |
+| `rollbackBuild` | The build a rollback would return to, or null when none is kept. |
+| `pinnedBuild` | Manifest digest pinned for this node, engine and lane, or null when unpinned. |
+| `pinRevision` | Monotonic pin policy revision for this node, engine and lane (0 when never pinned; advances on every pin or unpin tombstone). |
+| `availableBuild` | Recommended manifest digest for this host in the followed channel from the node's kept verified index. |
+| `availableEngineVersion`, `availableGeneration`, `availableChannel`, `availableDownloadBytes` | Version, generation, channel and declared download bytes for `availableBuild`. |
+| `updateAvailable` | True when the node's kept verified index offers a compatible build in the followed channel with a newer generation or distinct preferred digest than the active build (reported independently of whether the lane is pinned). |
+| `problem` | For an unusable build, a short refusal code such as `installation_damaged` or `skulk_version_unsupported`. |
+| `downloadBytes` | For an offered build, the bytes an install downloads. |
+| `overheadBytes` | Memory the build declares beyond a model's weight bytes, which admission counts for a launch. |
+| `loadResults` | How the last model load on each build of the lane ended on this node since it started, newest first, at most 16. Empty until a model is loaded there. |
+| `unsupportedModels` | Models a build of the lane refused to load with the code `unsupported_model` since the node started, newest first, at most 32. Each entry has the shape of a `loadResults` entry. |
+
+Each entry of `loadResults`:
+
+| Field | Meaning |
+|---|---|
+| `build` | Manifest digest of the build that was loaded. |
+| `outcome` | `loaded`: the model became ready. `refused`: the engine answered the load with a typed refusal, named in `code`. `failed`: the runner ended while loading for another reason; the node's log holds it. |
+| `code` | The engine's refusal code, such as `load_refused` or `settings_changed`. Null unless `outcome` is `refused`. |
+| `modelId` | The model that was loaded. |
+| `atUnixMs` | When the load ended, by the node's own clock. |
+
+A load result is evidence about one build and one model. It is kept in the
+node's memory, so a restart clears it, and it never changes where a model may
+be placed.
+
+`unsupportedModels` does change placement. A build listed there for a model is
+not given that model again, on any node that holds or could install the same
+build: a launch, a repair or a preview uses the next engine in the model's
+order. An entry leaves when the node restarts, when the build leaves the node,
+or when the build later loads the model.
+
+When an engine refuses a load, Skulk places the model again on the next engine
+that can run it, on the same machine when it has one. The instance that was
+refused is deleted with a `placement_failed` record in `/state`
+`instanceFailures` that names the engine's code, and the model comes up under
+a new instance ID. A client that follows an instance ID should read that
+record and then find the model's new instance.
+
+An `active` status says the node holds an intact build that this Skulk version
+can run. It does not promise that a given model loads on it; only a launch
+answers that. With no engine package anywhere in the cluster, `engines` is
+empty.
+
+### Refresh discovery, stage, update, cancel and pin engine packages
+
+All write routes under `/v1/engines` require the `operations:write` scope
+through the operator gateway; read routes (`GET /v1/engines` and
+`GET /v1/engines/operations/{operation_id}`) require `cluster:read`.
+
+Ordinary `GET /v1/engines` is strictly cache-backed and performs zero network
+I/O. Updates are explicit: Skulk follows `engines.package_channel` (`stable` by
+default) and never silently replaces an active engine build or alters a model's
+engine order.
+
+**POST** `/v1/engines/refresh`
+
+Triggers a bounded discovery refresh on one named node (`nodeId`) or every live
+node in the cluster without downloading or activating any build. Accepts an
+optional JSON body with `nodeId`, `offline` (re-verify retained caches only),
+`operationId` (single-node only) and `wait`. Returns `202` with `operations`
+and the latest `engines` snapshot.
+
+```bash
+curl -X POST http://localhost:52415/v1/engines/refresh \
+  -H 'Content-Type: application/json' \
+  -d '{}'
+```
+
+**POST** `/v1/engines/{engine_id}/install`
+
+Stages one verified build on `(nodeId, lane)` into a side-by-side generation
+folder without changing the active selection used by new launches. When `build`
+is omitted, the API resolves the node's advertised recommended digest for the
+followed channel to one exact manifest digest before dispatching. Supports
+idempotent `operationId`, `offline`, and local signed `bundlePath` imports.
+Returns `202` with an `EnginePackageOperation` handle.
+
+```bash
+curl -X POST http://localhost:52415/v1/engines/foxlight.tensorfold/install \
+  -H 'Content-Type: application/json' \
+  -d '{"nodeId": "<node id>", "lane": "rocm"}'
+```
+
+**POST** `/v1/engines/{engine_id}/update`
+
+Stages one verified build on `(nodeId, lane)` and atomically activates it while
+retaining the previous verified build for rollback. Running models keep the
+build they started on. Resolves the node's channel recommendation to one exact
+digest when `build` is omitted. Accepts optional `expectedActiveBuild`,
+`requireExpectedActiveBuild`, `pinAction` (`keep`, `pin_target`, or
+`clear_pin` / `clear`), `expectedPinRevision`, `operationId`, `bundlePath` and
+`offline`. Returns `202` with an `EnginePackageOperation` handle, or `409` with
+typed `code` (`active_build_changed`, `pin_conflict`, `pin_revision_conflict`,
+`operation_id_conflict`).
+
+**GET** `/v1/engines/operations/{operation_id}`
+
+Returns the current or terminal `EnginePackageOperation` progress record across
+nodes (`phase`, `bytesDownloaded`, `bytesTotal`, `targetBuild`,
+`committedActiveBuild`, `errorCode`, `message`). Returns `404` when unknown.
+
+**DELETE** `/v1/engines/operations/{operation_id}`
+
+Requests cancellation of an in-flight engine package operation on its target
+node. Cancellation before the atomic activation pointer flip cleans up partial
+files and leaves the active build unchanged; if activation already committed,
+`committedActiveBuild` is preserved and surfaced. Returns `404` when unknown.
+
+**PUT** `/v1/engines/{engine_id}/pin`
+
+Sets a durable revisioned pin binding `(nodeId, engine_id, lane)` to an exact
+`build` digest. Requires `expectedRevision` (`0` when never pinned). Returns
+the new `EnginePackagePin` (`revision`, `pinnedBuild`) or `409 Conflict` with
+typed `code` (`pin_revision_conflict`, `pin_operation_in_progress`,
+`pin_limit_reached`), `currentRevision` and `currentPinnedBuild`.
+
+```bash
+curl -X PUT http://localhost:52415/v1/engines/foxlight.tensorfold/pin \
+  -H 'Content-Type: application/json' \
+  -d '{"nodeId": "<node id>", "lane": "rocm", "build": "<manifest digest>", "expectedRevision": 0}'
+```
+
+**DELETE** `/v1/engines/{engine_id}/pin`
+
+Clears the pin for `(nodeId, engine_id, lane)` by writing an explicit unpin
+tombstone (`pinnedBuild: null` at `revision + 1`) so an older pin can never
+resurrect across failovers or restarts. Accepts `nodeId`, `lane` and
+`expectedRevision` as query parameters or a JSON body. Returns the tombstone
+`EnginePackagePin`, or `409 Conflict` on stale revision.
+
+### Change an engine package on a node
+
+Three routes change a package a node already holds. Each names the engine in
+the path and the node and accelerator class in a JSON body, takes effect on
+that node only, and answers with the lane as the node reports it straight
+after the change. Through the operator gateway they need the
+`operations:write` scope.
+
+None of them downloads anything, starts an engine or touches a model that is
+running: a running model keeps the build it started on until it stops. Model
+files are never touched.
+
+**POST** `/v1/engines/{engine_id}/activate`
+
+Makes one build that is already on the node's disk the build new launches
+there use. The build is hashed in full first. The build that was active
+becomes the one a rollback returns to. Optional `expectedActiveBuild`,
+`requireExpectedActiveBuild`, `pinAction` (`keep`, `pin_target`, `clear_pin`)
+and `expectedPinRevision` guard against concurrent changes and lane pins.
+
+```bash
+curl -X POST http://localhost:52415/v1/engines/foxlight.tensorfold/activate \
+  -H 'Content-Type: application/json' \
+  -d '{"nodeId": "<node id>", "lane": "rocm", "build": "<manifest digest>"}'
+```
+
+**POST** `/v1/engines/{engine_id}/rollback`
+
+Makes the build that was active before the current one the build new launches
+use again. The two swap places, so a second rollback undoes the first. The
+body has `nodeId` and `lane`, plus optional `expectedActiveBuild`,
+`requireExpectedActiveBuild`, `pinAction` and `expectedPinRevision`.
+
+**POST** `/v1/engines/{engine_id}/remove`
+
+Deletes one build from the node's disk when the body names a `build`, or every
+build of the package when it does not. The build new launches use cannot be
+removed alone. After the whole package is removed the node may offer it again,
+and installs it again the first time a model placed there needs it; to keep an
+engine from being used, change the model's engine order or turn engine
+packages off in Settings.
+
+| Body field | Meaning |
+|---|---|
+| `nodeId` | The node whose package is changed, as `GET /v1/engines` names it. |
+| `lane` | `metal`, `cuda`, `rocm`, `vulkan` or `cpu`. |
+| `build` | Manifest digest of a build on the node's disk. Required to activate, optional to remove, not used to roll back. |
+| `expectedActiveBuild`, `requireExpectedActiveBuild` | Optional active-build precondition for activate or rollback. |
+| `pinAction`, `expectedPinRevision` | Optional pin policy handling (`keep`, `pin_target`, `clear_pin`) and revision guard for activate or rollback. |
+
+The answer has `nodeId`, `engineId`, `lane`, `action` and `package`, which is
+the lane in the same shape `GET /v1/engines` gives, or null when the node no
+longer holds or is offered the package.
+
+| Status | When |
+|---|---|
+| 404 | The node reports no installed package for that engine and lane, the build is not on its disk, there is no earlier build to return to, or the node has left the cluster. |
+| 409 | The build's files are not intact; the node's Skulk version cannot run the build; the build is the active one and was asked to be removed alone; a model on the node is running on a build that would be deleted; `active_build_changed`, `pin_conflict`, `pin_revision_conflict` or `pin_operation_in_progress`; or engine packages are turned off on the node. Nothing was changed. |
+| 500 | The node did not confirm the change. Read `GET /v1/engines` to see what it holds now. |
+| 503 | The change was sent and the node did not answer in time. Read `GET /v1/engines` before trying again. |
+
+The same routes are available from a terminal on any machine that runs a
+Skulk node. Each command asks the node on that machine, which passes a change
+on to the node that holds the package:
+
+```bash
+skulk engines list
+skulk engines check
+skulk engines install foxlight.tensorfold --node <node id> --lane rocm
+skulk engines update foxlight.tensorfold --node <node id> --lane rocm
+skulk engines pin foxlight.tensorfold --node <node id> --lane rocm --build <manifest digest>
+skulk engines unpin foxlight.tensorfold --node <node id> --lane rocm
+skulk engines activate foxlight.tensorfold <manifest digest> --node <node id> --lane rocm
+skulk engines rollback foxlight.tensorfold
+skulk engines remove foxlight.tensorfold <manifest digest>
+skulk engines remove foxlight.tensorfold
+skulk engines cancel <operation id>
+```
+
+Without `--node` the node on this machine is meant. Without `--lane` the
+node's only package for the engine is meant; a node that holds the engine for
+more than one accelerator class must be told which. `list --json` prints the
+report as JSON, and `--api-port` names the local node's port when it is not
+52415. A command exits 0 when it did what was asked and 1 when the node
+refused or did not answer.
+
+The dashboard reads the same report and makes the same changes under Settings,
+in the Add-on engines section, behind "Engines on your machines". It lists each
+engine, the machines that hold it or are offered it, and the builds on each
+machine's disk. "Use this build" activates a build, including the earlier one,
+and "Remove" deletes one build or the whole engine from a machine after a
+second click. A change there is sent at once; it is not part of the Settings
+draft and needs no Save.
 
 ### Read model capacity requirements
 
@@ -2171,9 +3202,12 @@ placement guarantee.
   usable discrete-VRAM and Apple RAM working-set fractions. Compare the
   estimated footprint to usable capacity; summing device memory does not prove
   that the engine supports the required sharding.
-- `compatible_backends` contains declared tags; `engine_support` contains matching
-  signed claims whose status, exact build and hardware restrictions still apply.
-  `incomplete_capabilities` reports artifact evidence that blocks admission.
+- `compatible_backends` contains declared artifact/engine compatibility tags.
+  `required_capabilities` reports positively evidenced intrinsic capabilities;
+  `engine_support` reports matching compatibility mappings and scoped qualification
+  evidence. Tested build/hardware provenance is not an eligibility list. Missing
+  qualification does not revoke declared compatibility.
+  `incomplete_capabilities` reports missing components for the affected operation.
 - `estimate_only` is always true. No resource reservation, spending approval,
   download or placement occurs.
 
@@ -2355,8 +3389,17 @@ true, and every supplied `registry_*` identity, provenance, architecture,
 format, or capability claim is removed. Service-bearer installs additionally
 receive `qualification_only`; operator installs do not. A full 40-character
 immutable `sourceRevision` is required.
+For an exact video bundle, local `latent_upscaler`, `duration_head` and
+`video_decoder` companions must occur in the manifest with matching declared
+sizes and local revisions. An explicit reference to the base repository is
+local too. Source-audio conditioning and editing cannot set the aggregate
+`referenceLimits.maxFiles` to zero. These inconsistent cards return 422 before
+catalog mutation; independently pinned external packs retain separate downloads.
 Every external vision, MTP, assistant, or draft repository must also declare
 its matching immutable companion revision.
+A card whose `minSkulkVersion` is above this node's release is refused with
+422 and the reason, since the node would persist it and then skip it on every
+load.
 The exact add action authorizes repository code selected by the temporary card.
 Unlike `/models/add` (which also admits direct trusted-fabric peers for the
 dashboard), this mutation accepts only direct loopback access
@@ -2486,6 +3529,7 @@ curl -X POST http://localhost:52415/place_instance \
 | `min_nodes` | Minimum nodes required for the placement |
 | `context_tokens` | Optional context window for this placement, 256 to 1,048,576 tokens. The placer honors it exactly up to the largest window the chosen nodes hold (the preview's `max_context_tokens`) and answers **400** naming that maximum for a larger request; it is never silently lowered. Repair re-placements of the instance keep the same request. When omitted, llama-server, in-process llama.cpp and vLLM placements take the fleet default `inference.served_context_tokens` (32768 unless changed in Settings), because those engines reserve the whole window's KV memory at load; MLX placements keep the full memory fit, since MLX grows its cache per request. |
 | `excluded_nodes` | Optional. Node IDs the master should treat as if absent when scoring this placement. Already-running instances on those nodes are unaffected (exclusion is per-placement, not cluster-wide), and automatic repair re-placements of this instance (memory refusal, download failure) keep honoring the same exclusions. Default: `[]`. Note: node IDs are per-session, so they change when a cluster session restarts. |
+| `engine_order` | Optional. Engines to try for this launch only: 1 to 16 backend tags, most preferred first, such as `llama_server-vulkan`. They are consulted ahead of the model's person-set engine order (see [Engine order for a model](#engine-order-for-a-model)) and the card's default. This sets no standing order; it is how a person tries an engine before settling on one. Automatic repair re-placements of the instance keep the same order. An order only ranks: a launch that cannot run on any listed engine starts on the next engine in line (the model's order, the card's default, then the built-in fallback), and the response's `engine_pick` reports it: `asked`, the `engines` the launch starts on, `used` (`false` when another engine is used, `null` when `engines` is empty) and `basis`. A launch with an order waits up to five seconds for the master's placement before it answers, because the master decides and can differ from the answering node's own plan. `basis` is `placement` when `engines` is what the master placed, `plan` when the placement had not come back in time (`engines` is then the answering node's plan and the master may still decide otherwise), and `refused` when the master refused the launch (`engines` is empty and the reason is in `/state` under `instanceFailures`). An engine that later refuses to load the model is replaced by the next one, so the instance's shards in `/state` carry the engine it is running on. A launch brought back after every node restarted, and one made by an approved Steward proposal, follow the standing order instead. |
 
 The placement is validated against the current cluster state **before** the
 command is forwarded, so an impossible placement fails at the API instead of
@@ -2605,17 +3649,25 @@ exclusions and request a fresh preview. Alternatives are omitted when
 Every preview additionally reports `compatibility_source` (`card` or
 `signed_engine_support`), the exact `support_claim_ids` used when a signed
 matrix expanded placement, and an operator-readable `compatibility_detail` on
-engine/build, hardware, or incomplete-artifact gaps. A positive matrix claim
-must match the node's advertised exact build and hardware class. Missing,
-stale, experimental, or unsupported claims do not widen placement; legacy
-`compatible_backends` remain valid for existing cards.
+engine/package, resource or incomplete-artifact gaps. The claim IDs identify
+upstream compatibility mappings used by this preview, not an empirical GPU permit
+list. Declared compatible engines remain valid without qualification. Real
+compiled-target, ABI, implemented-operation and live capacity requirements still apply.
+
+Each preview also exposes `memory_estimate_notes`, an array describing effective
+cache storage, allocation padding/workspace and conservative unknown-layout
+fallbacks. Its returned instance carries `memorySettings` in each shard
+metadata object. Preserve those settings when submitting an exact placement: a
+changed effective cache policy requires a fresh preview. Weight quantization is
+independent of cache quantization, and estimates describe this serving configuration.
 
 A preview whose placement would install an engine first carries
-`engine_install`; otherwise the field is null. Today that is the video engine:
-a Linux node with an NVIDIA GPU or an AMD Strix Halo GPU installs it the first
-time a video model is placed there, beside the model download, so that first
-placement takes longer. The object holds `engine` (`comfy`), `node_ids` (the
-nodes that would install it), `approximate_download_bytes`, and `detail`, a
+`engine_install`; otherwise the field is null. Video cards can install `comfy`,
+text cards can install `vllm`, and native image cards can install
+`stable_diffusion_cpp` on an eligible node
+before their first load. This happens beside the model download, so first use
+takes longer. The object holds `engine`, `node_ids` (the nodes that would install
+it), `approximate_download_bytes`, and `detail`, a
 sentence to show the operator before placing ("The video engine (about 7 GB)
 will be installed with this model, so placement will take longer."). Among
 otherwise equal candidates, placement prefers a node whose engine is already
@@ -2625,11 +3677,58 @@ pending or running in `GET /state` `tasks`, carrying the same
 with `engine_install_failed` in `instanceFailures`, and the message names the
 step that failed (the download, the disk-space check, or the GPU check).
 
+An engine package a node does not hold but can install is announced the same
+way. `engine` is then the package's engine name (for example `tensorfold`),
+and `approximate_download_bytes` is read from the answering node's own copy of
+the engine store's package list, so it is `0` when that node does not list the build.
+The node advertises the package's backend tag in `onDemandBackends` and the
+exact build in `installableEngineBuilds`; the placement is stamped with that
+build, and the worker installs and activates exactly that build before the
+model loads. The `InstallEngine` task's `engine` is the package's engine name
+and its `approximateDownloadBytes` is `0`. A node that has engine
+installs turned off (`SKULK_NO_ENGINE_AUTOPROVISION=1`), does not run models,
+or has engine packages turned off offers no package this way.
+
+Two cluster settings in the `engines` section of `GET /config` and
+`PUT /config` govern engine packages. They are settings and not launch
+switches, so they work the same in a packaged Skulk, and a node applies a
+change within about a minute, without a restart. The dashboard edits both
+under Settings, in the section named Add-on engines: "Use add-on engines" is
+`packages_enabled`, and "Install test builds" switches `package_channel`
+between `stable` and `candidate`.
+
+- `engines.package_channel`: `stable` (the default) installs released builds
+  only; `candidate` makes every node also install builds that are still being
+  tested. A package a node already holds is never replaced by this setting.
+- `engines.packages_enabled`: `true` by default. Set to `false`, every node
+  ignores the engine packages it holds: it offers none, installs none and
+  loads no model on one. Packages on disk stay there and come back when it is
+  turned on again. A model already running on a packaged engine keeps running
+  until it is stopped. `SKULK_ENGINE_PACKAGES_DISABLE=1` at launch turns
+  packages off on that one node, whatever the setting says.
+
+A compatible Comfy renderer update can also be prepared through this flow while
+the base engine is already installed. The notice then quotes the small published
+wheel and names a renderer update. The instance retains its exact stamped build;
+ready older instances are not changed by a new install offer. Model load waits for
+that instance's archive-backed verification, and preparation without network
+access requires an intact cache. Engine availability and hardware qualification remain separate.
+
+
 | Query parameter | Meaning |
 |-----------------|---------|
 | `model_id` | Required. Hugging Face-style model ID. |
+| `registry_card_id` | Optional. Immutable signed-card ID: `card_` followed by 52 lowercase Base32 characters (`a`–`z`, `2`–`7`). Selects the current signed card for `model_id`, including when an older card is installed under that alias. |
 | `node_ids` | Optional, repeatable. Restricts previews to candidate cycles that contain *all* of these node IDs (subset matching). |
 | `excluded_node_ids` | Optional, repeatable. Excludes the listed node IDs from candidate cycles for every previewed combination. Mirrors the `excluded_nodes` field on `POST /place_instance` so dashboards can render an accurate preview against the post-exclusion topology. |
+
+When `registry_card_id` is supplied, the alias must currently resolve to that
+exact signed card. With placement topology available, a missing or replaced
+signed identity returns `409`; the preview does not fall back to an installed
+or historical card. Before topology is available, the endpoint returns empty
+previews without resolving either kind of selector. Omitting the
+selector preserves the ordinary installed-card resolution. Selecting a signed
+card for a preview does not download it, mount it, or adopt it into the store.
 
 ```bash
 # Preview with one node excluded:
@@ -2658,6 +3757,17 @@ The API requires every embedded shard card's `modelId` to match the assignment's
 canonical `modelId` before acknowledging creation. An inconsistent shard card
 returns HTTP 400 with `X-Skulk-Placement-Failure:
 model_card_identity_mismatch`, and no instance state is created.
+The instance's optional `excludedInstallIds` accepts an array of UUID strings
+and retains these persistent machine exclusions in the placement and subsequent
+repairs. Restart recovery retains every original stable exclusion even while
+the machine is connected, so a later rejoin or a fresh recovery recorder does
+not lose the setting. Malformed UUIDs, numeric entries, and a scalar instead of an array
+return HTTP 422 before a placement command is sent.
+For vLLM, exact placement fills a missing shard `resolvedEngineBuild` from the
+node's advertised installed or first-use runtime, just like automatic placement.
+Missing backend telemetry or a missing first-use recipe prevents an unbound
+launch. An existing build binding is preserved for worker verification; a newer
+managed default cannot silently replace it.
 For a text-to-music instance, the placement must name exactly one node. The API
 prepares audio.cpp on that node and verifies a ready build and signed support
 claim before accepting the command. A matching Linux `amd64` Vulkan claim
@@ -2694,8 +3804,9 @@ Deletion interrupts work on the instance and is not a model-file deletion.
 
 ### Bind a placement preview to model requirements
 
-`GET /instance/previews` retains its existing `model_id`, `node_ids` and
-`excluded_node_ids` query parameters. Each preview with an instance now includes
+`GET /instance/previews` accepts `model_id`, `node_ids`, `excluded_node_ids` and
+the optional current-signed-card selector `registry_card_id` described above.
+Each preview with an instance includes
 `card_digest`, using the same canonical complete-card digest as
 `GET /models/requirements`; previews without an instance return null. Before
 submitting `POST /instance`, compare that digest to approved requirements and
@@ -2707,14 +3818,16 @@ or backend/build support. Controllers must obtain a fresh target-specific previe
 verify live node support before submission, and continue checking support and
 readiness afterward; an accepted command alone is not proof of usable capacity.
 
-The requirements response also includes `required_capabilities`, the complete
-positively evidenced intrinsic capability set used by core's signed-engine
-resolver. Matrix-only compatibility requires a nonempty set and supported claims
-covering every member for the proposed backend/engine, exact engine build and
-applicable hardware classes. `incomplete_capabilities` remains an independent
-artifact blocker. One positive claim alone is insufficient. Declared compatible
-backends retain their existing behavior; actual platform/runner admission still
-applies after a node joins.
+The requirements response's `required_capabilities` and scoped qualification
+claims are reporting evidence. Controllers must not require a retained benchmark,
+a complete qualification matrix, or a tested build/hardware tuple before accepting
+otherwise compatible capacity. Untested compatible hardware remains eligible.
+Use those claims to describe observed results and recommended workloads; verify
+the live advertised backend and its actual architecture, ABI, compiled-target,
+dependency and resource requirements separately. Missing artifact components or
+an unimplemented operation still block that operation. Actual platform/runner
+admission and exact selected-runtime integrity checks remain in force after a node
+joins; qualification evidence cannot substitute for live readiness.
 
 A controller also checks the preview's `contextTokenLimit` against its approved
 per-sequence context budget and verifies the live accepted instance after
@@ -2953,9 +4066,36 @@ Each response item contains:
 - `proposal_id`, `created_at`, and `expires_at`;
 - `action`: `place_model`, `stop_model`, `restart_model`, or `cancel_download`;
 - a safe `target` label, `rationale`, bounded `evidence`, and `expected_effect`;
-- `status`: `pending`, `approved`, `dispatched`, `rejected`, `expired`, or
-  `failed`; and
-- optional `decided_at`, safe actor class in `decided_by`, and `outcome`.
+- `status`: `pending`, `approved`, `dispatched`, `rejected`, `expired`,
+  `failed`, or `stale`; and
+- optional `decided_at` (when the proposal left `pending`), safe actor class in
+  `decided_by`, and `outcome`.
+
+`stale` means the target the operator would be approving changed before anyone
+decided. The master rechecks every pending proposal on each planning pass
+(about every ten seconds) with the same checks approval runs, and marks one
+`stale` as soon as it no longer fits, with `decided_by: "fabric_staleness"` and
+an `outcome` that names what changed, for example "The instance changed after
+review: it now runs on kite2 instead of kite1." A proposal becomes stale when:
+
+- a stop or restart target was removed or replaced, now serves a different
+  model, or changed its nodes, runners, layer split, context window, excluded
+  nodes, or model card;
+- another approved stop or restart already owns the same instance;
+- a restart's model card is no longer the catalog's card;
+- a cancel-download's reviewed attempt finished, failed, or was replaced by a
+  retry; or
+- a placement's model card changed or left the catalog.
+
+A cancel-download whose attempt the master simply cannot see is not marked
+stale while it waits: live download progress is node telemetry, which a change
+of master clears until the nodes report again. Approving it is still refused,
+since cancelling nothing would not do what the operator reviewed.
+
+Free capacity is not part of staleness: approving a placement recomputes it at
+that moment. `stale` is terminal; a still-needed action is proposed again
+against current state. A proposal already past its deadline is left to expiry,
+so `expired` and `stale` each keep one meaning.
 
 Proposals created by the built-in harness expire after ten minutes. The master
 refuses already-expired proposals, proposals with a lifetime over fifteen
@@ -2981,7 +4121,8 @@ The action set is intentionally narrow:
 
 System-role instances are never eligible. Targets are resolved before proposal
 creation and revalidated by the elected master at approval, so stale or
-ambiguous proposals fail without mutation.
+ambiguous proposals fail without mutation. A refusal at approval records
+`failed` with an `outcome` that names what changed, worded as for `stale`.
 
 ### POST `/v1/steward/proposals/{proposal_id}/decision`
 
@@ -2994,8 +4135,10 @@ parameter is the `proposal_id`; the JSON body is:
 
 `approved: false` rejects the proposal. This route requires trusted-fabric or
 authenticated operator-gateway authority. Decisions are single use. Missing
-proposals return `404`; proposals already decided in the local replicated view
-return `409`.
+proposals return `404`; proposals already decided, expired, or stale in the
+local replicated view return `409` whose `detail` carries the status and, when
+present, the outcome, for example `Steward proposal is already stale: The
+instance changed after review: its runners were replaced.`
 
 A successful response contains the proposal ID, the decision command ID, and an
 acceptance message. Acceptance means the decision entered the ordered command
@@ -3022,6 +4165,62 @@ dispatch recovery rather than reissuing its effect. There are no autonomous appr
 per-action grants in this release: every proposal requires a separate operator
 decision.
 
+## Restart Recovery
+
+### GET `/v1/internal/restart-recovery/record`
+
+Returns the record this node keeps so a cluster can come back after a
+single-node reboot or a whole-cluster restart. A master that starts with no
+surviving cluster state compares every node's record freshness (the
+`RestartRecoveryAdvert` telemetry reading: when the record was last confirmed
+current, how many placements it holds, and the port of the node's API) and
+fetches the freshest record from the node that holds it, trying the addresses
+in the node's replicated interface list and then the `addresses` its advert
+lists (so a node without a worker, which publishes no interface list, can still
+serve its record). Operators and clients normally have no reason to call it.
+
+Authorization: loopback, a direct trusted-fabric peer (private LAN or CGNAT
+socket without proxy-forwarding headers), or the authenticated operator gateway.
+Because peers fetch each other over every link they share, it also admits a
+direct request from a link-local IPv4 or IPv6 peer (the self-assigned addresses
+a Thunderbolt-only cluster uses) or an IPv6 unique local peer, provided the
+request carries no `Origin` header and no proxy-forwarding headers, so no
+browser page can use that path. Anything else receives `403`.
+
+The response is:
+
+- `nodeId`: the node that answered, so a caller reaching a shared address can
+  confirm it reached the node it meant;
+- `record`: the record, or `null` when the node has none. A record holds:
+  - `stamp`: `writtenAt` (UTC, when the content was last confirmed current),
+    plus the session and event index it was written in;
+  - `placements`: ordinary placements as intent: `modelId`, `sharding`,
+    `instanceMeta`, `minNodes`, `requestedContextTokens`, and the machines it ran
+    on and the machines the operator excluded, as stable install IDs;
+  - `stewardProposals`: the bounded steward proposal audit.
+
+The record never holds live node IDs, runner IDs, credentials, or model data.
+
+**Progress and settings.** `GET /state` carries `restartRecoveryPending` (true
+from a cold-started session's first event until restore finishes) and
+`restartRecoveryPlacements` (how many models the restore is bringing back,
+once the master has chosen its record; `null` outside a restore). The
+`restart_recovery.enabled` section of `GET /config` and `PUT /config` turns
+placement restore off (default on). Steward proposal history is restored
+either way, nodes keep recording what runs, and the setting applies to the
+next restart.
+
+**One machine restarts.** `GET /state` also carries `departedPlacements`: the
+ordinary placements the master removed because a machine they ran on went
+away, which it places again on the same machines when they are all connected
+again within ten minutes. Each entry holds the removed `instanceId`, the
+`intent` (model, sharding, width, requested context, and the machines by
+install ID), the launch's `engineOrder`, `departedAt`, and `otherCopies`. The
+list is empty when nothing is waiting, and the same `restart_recovery.enabled`
+setting turns it off. Every instance in `/state` carries `hostInstallIds`, the
+install ID of each machine it runs on, keyed by node ID; a machine whose
+install ID was not known when the instance was placed is left out.
+
 ## Download Management
 
 ### Start a node download
@@ -3037,9 +4236,37 @@ catalog truth apart from a snapshot-only publication stamp; unknown aliases
 return `404`, and stale or forged content returns `409` without dispatching a
 download.
 
+| Body field | Meaning |
+| --- | --- |
+| `targetNodeId` | Node that should stage this exact artifact. |
+| `shardMetadata` | Server-defined shard metadata containing the current authorized model card. |
+
+A successful response returns `commandId` after dispatch; it does not certify
+completed bytes. Inspect the node's download outcome in `/state`. Repeating this
+explicit request after a terminal failure starts a fresh attempt with a new
+attempt identity, retaining local files for the normal verifier/resume path.
+Active same-artifact downloads are not duplicated, and verified completed ones
+remain completed. If the failed task is still cleaning up, the new attempt waits
+for its existing ownership handoff. Capacity checks still apply.
+
+The target node must support the explicit-retry command; upgrade participating
+nodes before relying on this behavior. Periodic planner starts retain terminal
+failures, and ordinary placement recovery is a separate path. No retry requires
+calling the destructive delete endpoint.
+
 ### Delete a node download
 
 **DELETE** `/download/{node_id}/{model_id}`
+
+Path parameters select the target node and repository-form model ID; there is
+no request body. The response contains a `command_id` acknowledging dispatch,
+not confirmation that deletion has finished. Observe node download progress
+for the result.
+
+This removes the model's ordinary default or staging cache, including flat or
+nested GGUF files. Read-only external search roots and canonical Model Store
+artifacts are protected even if an older download status labels them writable.
+Canonical artifact removal uses the Model Store lifecycle instead.
 
 ## Model Store Endpoints
 
@@ -3086,6 +4313,24 @@ their owning base card by the dashboard. An update is applied with
 as `registry_card_id`: when the installed bundle is the signed card's bundle
 the store rewrites the sidecar and answers `complete` without transferring
 bytes, otherwise a download of the signed artifact starts.
+
+Every node places a model the store holds with the store's card, whether the
+node has a copy of its own, a copy of another generation, or none. A node
+reads the store's registry once a minute and whenever its API lists models, so
+after an update the new card takes effect on each node within a minute. A
+launch does not wait for that: `POST /place_instance` and `POST /instance`
+read the store before they resolve the model's card, and the master reads it
+again before it refuses a placement whose card differs from its own, so a
+model can be launched as soon as its store download reports `complete`. Until
+the store takes an update, the newer signed card stays an update on offer.
+
+An installed-card schema-3 record recovered through the local preservation
+tool additionally carries `preservation`: exact owner manifest/card IDs,
+independently checked publication assurance, original SHA-256 file coverage and
+the receiver's separate repository-code observation. These fields are evidence,
+not another receiver's trust enrollment or permission. Legacy schema-1/2 records
+omit this field. See [Offline model recovery](model-preservation) for admission
+rules; the store registry read endpoint does not import or authorize bundles.
 
 The top-level `cache_inventory` reports `observed_nodes`, `expected_nodes`, and a
 coverage state. Its additive `store_nodes` list identifies live nodes currently
@@ -3157,6 +4402,18 @@ reported in the same 200 response with `status` set to `error` and the
 store's operator-readable reason in `error`; callers must check the body's
 status rather than treating any 200 as an accepted transfer.
 
+One such rejection is recoverable by reading model truth again. While the
+store holds the current signed card for an alias, it refuses a base request
+that names another signed card, with the reason "the model store already
+holds the current signed card for `<model>`; refresh model truth and retry".
+The store adopts the card a request names for bytes it already holds, and a
+node reads the store up to a minute late, so without the refusal a launch made
+just after an update would put the older card back. This differs from "store
+host cannot verify the requested registry card", which means the store host
+does not know the named card at all. In both cases the caller reads
+`GET /store/registry` or `GET /v1/models` again and retries with the card the
+store holds.
+
 For signed-registry artifacts, Skulk's internal request also carries the
 immutable card ID. The store host verifies that identity against its own signed
 catalog and applies the synchronized cluster repository-code decision before
@@ -3203,8 +4460,12 @@ The optional JSON body accepts the following fields:
 - `owner_registry_card_id`: immutable signed identity of that owning base card.
   Omit it only for installed or custom owner cards without a registry identity.
 - `artifact_role`: one of `base`, `vision_weights`, `mtp_sidecar`, `assistant`,
-  `served_draft`, `vllm_draft`, or `video_companion` (a video card's externally
-  hosted companion, such as guide preprocessor weights); defaults to `base`.
+  `served_draft`, `vllm_draft`, `video_companion` (a video card's externally
+  hosted companion, such as guide preprocessor weights), `image_component`
+  (an image card's external component repository/revision group), or
+  `music_component` (a native music card's external encoder/autoencoder source
+  group); defaults to
+  `base`.
 
 A complete companion request names the companion repository and immutable
 revision, its role, and its owning card:
@@ -3244,6 +4505,53 @@ require the repository, revision, selected file, and `artifact_role` to match
 that owning card's signed companion declaration. A mismatched alias, role, or
 artifact selection returns `409 Conflict`; malformed identifiers and roles
 return `400 Bad Request`.
+
+For a typed image card, the store derives the exact component selection from
+its independently verified complete card. The base transaction includes every
+primary-repository component, including the VAE. An `image_component` request
+omits `gguf_file` and selects every declared file in its pinned external source
+group, including both text and vision encoders when declared. The store HTTP
+download endpoint accepts this role and verifies its owning card before starting
+the component transfer; an undeclared source revision returns 409. Missing files,
+listing-size conflicts, or failed object verification fail the transaction;
+unrelated quants and projectors are excluded. A cached base GGUF alone does not
+mark the group complete: missing components trigger recovery.
+
+For a native music card, a base Download also acquires every required external
+source before returning a complete transfer state. A `music_component` request
+names its owner and exact source revision, omits `gguf_file`, and selects all
+declared encoder/autoencoder files at that source. The store verifies both the
+role and revision against the owning card; mismatches return 409. Shared sources
+transfer once. Missing files, incorrect sizes or object pins fail the request.
+Completed source groups remain reusable after cancellation of the base request;
+an incomplete base is never reported complete. Reuse without a transfer requires
+all source records and files. This operation downloads model data, not an engine package,
+and does not mount or advertise native music execution capacity.
+
+Native `music_component` path aliases are `skulk-native/<digest>`, derived from
+the exact repository, immutable revision and complete grouped bundle identity;
+`source_repository` still names the upstream repository. A mismatched alias is
+rejected with 409. Existing repository-only aliases remain accepted for legacy
+caches, with the same complete-selection checks. Shared data reuse does not
+replace another owner's installed card or transfer its execution permissions.
+Different selections have independent active transfers and cache generations.
+An already completed native Download rechecks the exact owning card and every
+required source before repeating success; lost files cause a repair download,
+which fails actionably when the node has no network access. A deleted source alias is not resurrected through a
+legacy-cache fallback. Failed or cancelled replacements retain the previously
+registered complete generation.
+Completed native store-cache reuse verifies retained digests and original object
+pins before accepting success. A native source's retained `owner_model_id` is
+historical provenance: deleting that base model preserves other models' shared
+source discovery and preservation. Deleting the source alias itself still
+suppresses automatic recovery and peer import.
+Cache verification waits for the publication fence and hashes outside the short
+download-admission lock, then rechecks the selected status before returning.
+Unrelated admission and active-transfer cancellation remain available. Cancelled
+verification drains its file thread before releasing that fence. Pinned existing
+files are checked against their original object identity during download reuse:
+online retries replace corrupt bytes; offline reuse refuses them.
+Cancellation settles queued downloads even before their transfer coroutine starts.
 
 The response reports `modelId`, nullable `sourceRevision`, `status`, and
 `progress`; transport or store rejection additionally reports `error`. The
@@ -3293,12 +4601,17 @@ not a public model-download API.
 
 Asks the authoritative store to pull and atomically publish one artifact from a
 node cache. This endpoint is internal reconciliation transport and accepts only
-a direct loopback socket peer with no proxy-forwarding headers; remote or
-forwarded callers receive `403`. The JSON body contains:
+a direct loopback socket peer with no proxy-forwarding headers
+(`X-Forwarded-*`, `Forwarded`, `X-Real-IP`) and no browser cross-origin headers
+(`Origin`, `Sec-Fetch-Site`); remote, forwarded, or browser-originated callers
+receive `403`. Requests must send `Content-Type: application/json` (`415`
+otherwise). The JSON body contains:
 
 - `record`: the complete versioned `InstalledCardRecord`, including its full
   card and canonical file manifest.
-- `source_base_url`: the selected source node's internal export URL.
+- `source_base_url`: the selected source node's internal export URL, whose
+  resolved addresses must all belong to loopback or trusted-fabric networks
+  (redirects and proxy overrides are disabled).
 - `capability_token`: the short-lived token issued by that source for this
   manifest and target store node.
 - `target_node_id`: the store node identity bound into the capability.
@@ -3309,13 +4622,15 @@ sidecar, and publishes the new generation and rebuildable registry entry only
 after complete verification. A peer record claiming `registry_verified` is
 also rebound to the store host's independently TUF-verified card: its full
 immutable card payload, alias, repository, revision, selected file, artifact
-role, and companion ownership must agree before any transfer starts. A
-successful response is the resulting store registry entry. Malformed records
-or missing fields return `400`; invalid or expired capabilities, unsafe
-manifest paths, insufficient capacity, source loss, digest mismatch, or signed
-card disagreement fail the import without replacing the active generation.
-Operators do not call this endpoint directly; the reconciler uses it after
-`POST /store/internal/exports` grants a transfer.
+role, and companion ownership must agree before any transfer starts, and a
+non-`registry_verified` peer import cannot overwrite an existing
+`registry_verified` canonical store entry. A successful response is the
+resulting store registry entry. Malformed records or missing fields return
+`400`; invalid or expired capabilities, unsafe manifest paths, untrusted
+`source_base_url` targets, insufficient capacity, source loss, digest mismatch,
+or signed card disagreement fail the import without replacing the active
+generation. Operators do not call this endpoint directly; the reconciler uses
+it after `POST /store/internal/exports` grants a transfer.
 
 ### Store download status
 
@@ -3358,7 +4673,9 @@ download for that alias completes successfully.
 **POST** `/store/purge-staging`
 
 Use this to remove staged model artifacts from nodes without deleting the store
-copy itself. Each artifact directory is removed as one unit, so its model bytes,
+copy itself. A node whose staging folder is the store, lies inside it, or holds
+the store's `registry.json` index keeps those folders and logs that it skipped
+them. Each artifact directory is removed as one unit, so its model bytes,
 installed-card sidecar, revision markers, and last-use marker are evicted
 together. The optional JSON body accepts `modelId` to restrict the purge to one
 model; omit it for a general purge. The response acknowledges `commandId` and
@@ -3386,8 +4703,13 @@ The store host also runs a separate HTTP transport on `store_port` (default
 not its generated OpenAPI document. Workers and the store client use them for
 artifact transfer. Applications should use the public `/store/...` routes
 above. Keep the internal listener within the trusted cluster network; it does
-not provide paired-operator authentication. The import route additionally
-requires a direct loopback peer and refuses forwarding headers.
+not provide paired-operator authentication. Mutating internal store routes
+(`POST /models/{model_id}/download`, `DELETE /models/{model_id}/download`,
+`DELETE /models/{model_id}`, and `POST /imports`) reject proxy-forwarding
+headers (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`) and browser cross-origin
+headers (`Origin`, `Sec-Fetch-Site`) with `403`. The import route additionally
+requires a direct loopback peer (`403`) and `Content-Type: application/json`
+(`415`).
 
 For these internal paths, encode the complete repository-style `model_id` as
 one URL component (`org%2Fmodel`). The server also supplies `HEAD` counterparts
@@ -3400,14 +4722,24 @@ for its `GET` routes.
 | `GET /models` | No parameters. Returns the model-ID list present in the store. |
 | `GET /models/{model_id}/files` | Optional `source_revision` must be a full 40-character commit. Returns relative file names after revision and artifact-completeness checks; unavailable or incomplete models return `404`. |
 | `GET /models/{model_id}/{path}` | Relative artifact path, optional `source_revision`, and optional single `Range: bytes=start-end` header. Returns raw bytes (`200`) or a bounded range (`206`); invalid ranges return `400` or `416`, missing files `404`, and paths escaping the model directory `400`. |
-| `POST /models/{model_id}/download` | Optional JSON fields `gguf_file`, `extra_gguf_files`, `source_revision`, `source_repository`, `registry_card_id`, `artifact_bundle_id`, `artifact_role`, `owner_model_id`, and `owner_registry_card_id` carry the exact artifact/companion selection described under public store downloads. Starts or observes the store transfer; completion is separate. |
+| `POST /models/{model_id}/download` | Optional JSON fields `gguf_file`, `extra_gguf_files`, `source_revision`, `source_repository`, `registry_card_id`, `artifact_bundle_id`, `artifact_role`, `owner_model_id`, and `owner_registry_card_id` carry the exact artifact/companion selection described under public store downloads. Starts or observes the store transfer; completion is separate. A base request naming a signed card other than the registry's current one answers `409` while the store holds that current card; the caller reads the store's registry again before it retries. An explicit `registry_card_id` the store host cannot verify also answers `409`. |
 | `GET /models/{model_id}/download/status` | Model ID only. Returns `modelId`, `sourceRevision`, `status`, `progress`, and `error`; an unknown transfer returns `404`. |
 | `DELETE /models/{model_id}/download` | Model ID only. Cancels the transfer and returns progress plus `cancelled: true`; no cancellable transfer returns `409`. Partial files remain resumable. |
 | `GET /downloads` | No parameters. Returns pending, active, and failed transfers, including progress and actionable errors. |
 | `DELETE /models/{model_id}` | Model ID only. Removes the stored model and returns `modelId` and `deleted: true`; an absent model returns `404`. |
 | `POST /imports` | Loopback-only JSON `record`, `source_base_url`, `capability_token`, and `target_node_id`. Uses the capability-bound import and verification contract under [Internal cache export](#internal-cache-export). |
 
-## Models Endpoint
+## Models
+
+Model cards identify artifacts and compatible engines. Qualification records are
+scoped evidence, not hardware eligibility lists. Placement previews resolve the
+actual engine/cache configuration and expose `memory_estimate_notes` for storage,
+workspace and conservative unknown-layout assumptions. Their instances carry
+per-shard `memorySettings`; node resources expose `engineMemorySettings`. Weight
+and cache quantization are independent. The worker rejects settings drift before
+load so its guard, reservations and context sizing agree with placement. A memory
+refusal applies to the assessed configuration and workload, not permanent model/
+hardware compatibility. See [the compatibility contract](engine-compatibility.md).
 
 ### List models
 
@@ -3441,7 +4773,7 @@ Important fields:
 | `base_model` | string | Base family or upstream source model when known |
 | `artifact_repository` | string | Upstream repository containing the artifact bytes; may differ from `id` when several exact files or quants share one repository |
 | `artifact_file` | string or null | Exact selected file for file-addressed artifacts such as GGUF |
-| `catalog_source` | string | `registry` (signed registry card), `installed` (a card recorded with an installed model that carries no registry identity), or `custom` (operator-added card) |
+| `catalog_source` | string | `registry` (signed registry card), `installed` (a card recorded with an installed model that carries no registry identity; omitted on the operator relay listener for compatibility with released mobile clients), `bundled` (a built-in virtual service or delegated capability descriptor, without claiming installed model weights), or `custom` (operator-added card) |
 | `registry_card_id` | string or null | Immutable content-derived identity of the active installed card, or the effective catalog card when not installed |
 | `registry_snapshot_id` | string or null | Signed catalog snapshot that supplied the card |
 | `registry_provenance` | string or null | Audited signed-registry origin (`foxlight`, `agent`, or `community`); null for `installed` and `custom` entries |
@@ -3457,7 +4789,8 @@ Important fields:
 | `remote_code_approved_on_this_node` | boolean | Deprecated compatibility alias for `remote_code_approved_for_cluster` |
 | `remote_code_automatically_trusted` | boolean | Whether repository code is authorized by signed publication, explicit addition, or the earlier Skulk release that shipped an installed card, for this exact card |
 | `audio` | object | Declared speech metadata from the model card, including `kind`, audio response formats, streaming/realtime flags, built-in `voices`, `default_voice`, voice/reference-audio flags, translation support, and sample rates |
-| `music` | object or null | Text-to-music family, lyric requirement, qualified duration bounds, and WAV output format; null for non-music cards |
+| `music` | object or null | Intrinsic music family, lyric requirement, declared duration bounds and WAV output format; native ACE base additionally has `native` variant, `editing_modes`, `part_classes`, `sample_rate`, and `audio_channels`. Metadata does not imply ready execution capacity. Null for non-music cards. |
+| `image` | object or null | Native image family, immutable `components`, optional SDXL `unetStructure`, default canvas/steps/guidance, dimension and area limits, reference-image limit, alpha support and optional fixed sigma schedule; null for legacy or non-image cards |
 | `video` | object or null | Declared video generation contract from a video model card: `modes` (`t2va`, `fl2va`, `ref2va`), `min_seconds`/`max_seconds`, `fps`, frame grid (`frame_grid_multiple`, `frame_grid_offset`), `canvas_multiple`, `default_short_edge`, `max_pixels`, `aspect_ratios`, `audio_output` with `audio_sample_rate`/`audio_channels`, `default_steps`, `reference_limits`, `adapters` (named LoRAs with `modes`, `steps`, `strength`, and the `video_shift`/`audio_shift` a render with the adapter uses when the request sets none, selectable through the video job `lora` field), `styles` (the card's style embeddings with `modes`, selectable through the video job `styles` field), and every engine setting the job accepts with its default: `samplers` and `default_sampler`, `schedulers` and `default_scheduler`, the card's trained `video_shift`/`audio_shift` (null keeps the model's built-in value) with `shift_bounds`, `reference_fidelities` and `default_reference_fidelity` (empty and null unless the card serves `ref2va`), `codecs` and `default_codec`, `guides` (each guide the card derives from a `control` clip: `kind`, the `modes` it applies to, and the preprocessor `weights` it loads with their `repository` and `license`; empty without a ControlNet), `default_guide` (the guide a `control` clip gives when `control_kind` is omitted), and the ControlNet's own settings: `control_strength_bounds`, `default_control_strength` (the card's ControlNet's strength, else 1; null without a ControlNet), and `default_control_window` (the `control_start`/`control_end` a render takes when omitted). The lists are the engine's own, not a recommendation. Null for non-video cards |
 | `license` | object or null | Operator-facing license facts from the card: `name`, `url`, `spdx_id`, `notice`, and `display_name` (a product name the license requires in a UI). Informational; nothing is enforced |
 | `resolved_capabilities.supports_speech_synthesis` | boolean | Whether clients should treat the model as a text-to-speech model |
@@ -3539,7 +4872,12 @@ them. The dashboard no longer presents a Model trust editor.
 Accepts a JSON configuration object directly, or wrapped as `{"config": {...}}`.
 This is a replacement-style update with the preservation exceptions below;
 send the full desired configuration rather than assuming every omitted field
-is retained. Invalid configuration returns `422`. Important behavior:
+is retained. All `PUT /config` mutations enforce operator-mutation
+authorization: direct loopback or trusted-fabric requests (without
+proxy-forwarding or cross-origin browser headers) are accepted, while public,
+reverse-proxied, or cross-origin browser requests require authenticated
+operator-gateway credentials and otherwise return `403`. Invalid configuration
+returns `422`. Important behavior:
 
 - if you omit `hf_token`, Skulk preserves the existing value
 - if you omit `logging`, Skulk preserves the existing logging config
@@ -3679,6 +5017,16 @@ all nodes converge. Operational visibility remains available, but events,
 commands, state, and inference are not cross-version-compatible; finish the
 deployment before starting new inference work.
 
+`nodeResources[node_id].engineMemorySettings` maps engine names to observed
+cache controls: `cacheBackend`, `keyBits`, `valueBits`, `groupSize`,
+`fp16EdgeLayers`, and nullable `configurationError`. These are runtime observations,
+not a request to enable compression. Placement captures them on shard
+`memorySettings`; the worker verifies them before allocation. Invalid active
+cache controls affect that engine configuration and leave unrelated engines
+available. Missing geometry or an unknown cache layout remains visibly uncertain
+or uses the shared conservative budget. Stored artifact sizes already reflect
+weight quantization; they do not determine cache precision.
+
 The response also carries a `capabilityNodes` map (keyed by host node id)
 describing the managed capability nodes each live host runs: extension-owned
 children such as an installed plugin bundle with its own user interface. Each
@@ -3697,6 +5045,15 @@ which also covers a peer that missed the host's withdrawal reading. The
 dashboard mutes a satellite at the same age. The dashboard draws each summary
 as a satellite of its host in the topology and opens its surfaces from a
 flyout. Hosts with no capability nodes are absent from the map.
+
+On the experimental native host, a declared management proxy also becomes a
+`kind: "link"` opening action after its owner supplies an answering, isolated
+loopback facade. The URL belongs to the owner host and is intended for a browser
+on that host. It carries no credential and does not disclose the child's private
+listener port. Native health withdrawal, process retirement or owner shutdown
+withdraws that origin and its active connections. Application scripts are served
+on the separate facade origin, never below the Core dashboard origin; opening a
+management page grants no inference permission or remote operator delegation.
 
 The response carries a live `nodeResources` map as well. Each node entry includes
 its placement `backends`, declared `participation`, `apiAvailable` (whether the
@@ -4166,9 +5523,10 @@ requesting socket. Validation failures do not interrupt a healthy owner.
 The socket is owner-only and accepts eight concurrent clients, one request per
 connection, at most 16 KiB request and 256 KiB response, with a thirty-second
 request deadline. Errors contain the stable `manager_operation_refused` code, with
-two named exceptions: a host whose live Skulk build differs from the manager's answers `manager_build_differs` with the two build digests, and a verified release outside this host's protocol window answers
+three named exceptions: a host whose live Skulk build differs from the manager's answers `manager_build_differs` with the two build digests, a verified release outside this host's protocol window answers
 `release_protocol_unsupported` with `kind` (`release` or `runtime`), the integer
-`offered` and the integers `accepted`, nothing else;
+`offered` and the integers `accepted`, nothing else, and an install or retry into a folder whose path is too long for Windows answers
+`runtime_path_too_long` with the integer `excess` (how many characters too long), never the path;
 local operation records distinguish validation, ownership and local I/O failures.
 This transport is not a LAN listener or remote authorization mechanism. The HTTP lifecycle routes below enforce the existing explicit plugin operator scopes.
 
@@ -4277,6 +5635,8 @@ without restart. Missing setup returns an actionable unavailable response.
 | POST | `/v1/plugins/managed/service/setup` | Direct localhost/Tailscale owner administration only; no body. Starts the one-time per-user setup described under [Local plugin service setup](#local-plugin-service-setup) in the background and returns the status at once; poll the GET route for progress. The first setup copies the node's environment and takes a few minutes. A running setup is not restarted, and none starts while a refresh attempt for a Skulk update is copying a runtime or restarting the manager on it, including a background retry after a reported failure; the response is then the current status. A host connected to a system service is not changed: its status names the terminal repair command, because registering a system service needs local elevation, which a node never requests. |
 | GET | `/v1/plugins/managed` | Requires `plugins:read`. Returns `installations`, at most sixteen entries, with `plugin_id`, `release`, `selected_digest`, `selection_revision`, `enabled`, `service`, `stale`, `error_code`, `operation_id` and `operation_state`. `release` names the selected signed release from its staged metadata: `bundle_id`, `title` (null when the manifest declares none), `bundle_version`, `publisher` and `sequence`. It is null before a release is staged or when that metadata cannot be read, and it is display information only, never a trust or compatibility decision. `reload_runtime` is true when the manager can select a staged runtime and restart on request; a host reads it before asking, so a manager from before that request is told apart from one refusing a generation. `store_trust_retry` is true while installations following the built-in capability store were busy when its trust was last followed (by any caller, a terminal catalog read included); the host then renews that trust again within five minutes. Pending or selected operation references allow reconnect to resume observation without repeating a mutation. |
 | POST | `/v1/plugins/managed/installations` | Requires `plugins:manage`. Body: `plugin_id` in the `managed.*` namespace. Registers an empty installation and returns its observation. Does not download, stage or enable a release. |
+| GET | `/v1/plugins/managed/capabilities` | Requires `plugins:read` or direct owner authority. No parameters. Reads declarations from this API host's configured local manager without attaching, repairing setup, enabling or invoking a child. Returns `source`, `observedAt`, `scope: local_api_host`, and at most sixteen `installations`: selected metadata plus independent `reachable` (nullable) and exact `readyCapabilities`. A ready provisioning capability does not establish allocated inference capacity. `release.registration`, also additive to the existing manager inventory, contains at most eight purpose/version/operation-digest summaries, declared Skulk/Python/platform requirements, configuration requirement and required credential identifiers only. Optional registration is unavailable when malformed or outside the 8 KiB per-registration or manager response budget; the installed identity remains visible. Uninstalled retained metadata does not imply usable capacity. |
+| GET | `/v1/plugins/managed/{plugin_id}/capabilities/{qualified_id}` | Requires `plugins:read` or direct owner authority. Path: exact installed plugin and declared `id@version` (at most 256 characters). Required query: `revision`, the exact lowercase hexadecimal digest from registration (16 characters for legacy descriptors, 64 for native descriptors). Returns the selected generation digest, exact descriptor and revision, including input/output/media schemas. The current selected declaration must still match; a changed/unavailable contract is refused. Reads are bounded to 256 KiB per descriptor and work with disabled children. No operation is invoked and declaration grants no execution authority. |
 | GET | `/v1/plugins/managed/installations/{plugin_id}` | Requires `plugins:read`. Returns `installation` observation and `selection`, nullable before a release is selected. |
 | DELETE | `/v1/plugins/managed/installations/{plugin_id}` | Requires `plugins:manage`. No body. Removes one installation that is uninstalled, or that never selected a release, together with everything it retained: lifecycle records, staged generations, feed credentials and cleanup state. Returns `plugin_id` and `purged: true`; the installation leaves the inventory. A live installation, or one with an operation or a release download under way, is refused with 409 and left unchanged. The terminal equivalent is `skulk-plugin-service purge-plugin <plugin_id>`. |
 | POST | `/v1/plugins/managed/installations/{plugin_id}/operations` | Requires `plugins:manage`. Body: `operation_id` (32 lowercase hexadecimal characters), `action` (`activate`, `select`, `disable` or `uninstall`), `expected_revision` (nonnegative integer), and activation/selection-only `runtime_digest`, optional `rollback` and `accept_permissions` booleans. Returns the retained `LifecycleOperation`. Activation and stopped selection accept only an already staged, verified generation. A generation whose configuration schema differs from the selected one is refused with `configuration schema requires migration`, unless its owner speaks plugin protocol 3 or later and the new schema still accepts every stored setting: only descriptions, titles, defaults, examples or comments changed, optional settings were added to a closed object, or required settings became optional. `select` keeps its owner stopped until a later explicit `activate` request. An explicit `disable` can withdraw a stalled activation/selection, including a revoked release, using the current selection revision. Live work and a pending withdrawal cannot be superseded. `activate` and `select` revalidate the staged metadata; a runtime that a host update has moved outside the protocol window answers `409` with the sentence the guided installer prints (which protocol the host accepts, which the runtime offers, and that the fix is to update Skulk on this host or choose a release published for it). |
@@ -4319,15 +5679,42 @@ staging. It resolves no dependency versions and does not modify Skulk's environm
 | --- | --- | --- |
 | GET | `/v1/plugins/managed/installations/{plugin_id}/source` | Requires `plugins:read`. Returns `revision`, `configured`, opaque `credential_reference`, `credential_ready`, `trust_revision` and `follows_store` (whether the installation's publisher trust follows the built-in capability store: true after a binding from a store listing, false once its owner configures the source or binds it from a private catalog); no network request or stored token value. |
 | POST | `/v1/plugins/managed/installations/{plugin_id}/source` | Direct localhost/Tailscale owner only; paired bearers and relay requests are refused. Body: `expected_revision` (zero initially), optional HTTPS `base_url` ending in `/`, `metadata_filename`, `trust`, write-only `token`, and `clear_token`. Omitted directory, filename and trust retain current values; initial setup must supply any missing values. Returns source readiness. `trust` contains monotonic `revision`, Unix `expires_at`, `publishers` mapping publisher IDs to Ed25519 public-key hex, and optional `revoked_publishers`/`revoked_artifacts` arrays. New trust revisions retain all prior revocations; these cannot be removed through source configuration. Same-revision trust changes, stale source revisions and expired trust are refused. |
-| GET | `/v1/plugins/managed/catalog` | Requires `plugins:read`. Fetches and verifies the host's signed catalog (the `read_catalog` manager request) from its one source: a private catalog the owner configured, or the built-in capability store. A host with no source and no discovery trust uses the built-in store when its build includes the store's TUF root, so its first read needs no configuration. When the source is the built-in store, the store's publisher trust is verified through its TUF repository from that root before the catalog is read: a newer trust revision is applied, an older one never, and it applies exactly as the store published it, revocations included (revocations a private catalog's trust held never carry to the store, nor the store's to a private catalog). A host that cannot reach the store, or that runs with `SKULK_OFFLINE=true` or `--offline`, uses the trust it last verified until that trust expires; the catalog download itself is still made. Returns `publisher`, `revision`, `created_at`, `expires_at`, `catalog_sha256` and `entries`, each with `bundle_id`, `bundle_version`, `title`, `publisher`, `sequence`, `release_digest`, `runtime_platform` (the exact artifact family of a runtime-bearing release, else null), `artifact_sha256`, `artifact_bytes`, `transfer_bytes` (the artifact plus every wheel of a runtime-bearing release), `platforms`, `skulk_build_sha256`, `skulk_requires`, `permissions`, `descriptors`, `surfaces`, `operations`, `steward_risks`, `expires_at` and `matches_host`. `skulk_requires` is the range of Skulk versions the release runs on, from a catalog protocol 2 listing; `skulk_build_sha256` is the build its publisher qualified it against, kept for provenance. `matches_host` is true when the release's platforms fit this host and this host's Skulk version is inside `skulk_requires`, whatever build it runs, so a Skulk update keeps a release installable. A protocol 1 listing has no range (`skulk_requires` is null) and was published for one exact build, so it fits only a host running that build. A release whose served record, signed claims or executable artifact the discovery trust revokes is not listed (wheel revocations are enforced by the release path at inspection and staging). Retained catalog documents are pruned to the newest few beyond every accepted revision. The discovery trust the host accepted is recorded as a floor; a restored older trust file is refused. The accepted catalog revision only moves forward: an older revision, or a different document at the accepted revision, is refused as a rollback. A refused read answers `409` with one sentence naming why and what to do next: no catalog is configured; the catalog address cannot be reached from this host; the catalog server answered an HTTP status other than 200 (the status is named) or an encoded response; the address returned something other than a valid signed catalog; the discovery trust does not accept the publisher or has expired; the signature does not match the publisher's trusted key; the catalog is outside its validity period, or the host clock is wrong; the catalog is older than the one the host already accepted; the stored catalog credential cannot be read; the built-in store's trust could not be verified and the host holds no current verified copy; or another catalog read, install or source change is in progress. No addresses or credentials; nothing is selected, staged or installed. |
+| GET | `/v1/plugins/managed/catalog` | Requires `plugins:read`. Fetches and verifies the host's signed catalog (the `read_catalog` manager request) from its one source: a private catalog the owner configured, or the built-in capability store. A host with no source and no discovery trust uses the built-in store when its build includes the store's TUF root, so its first read needs no configuration. When the source is the built-in store, the store's publisher trust is verified through its TUF repository from that root before the catalog is read: a newer trust revision is applied, an older one never, and it applies exactly as the store published it, revocations included (revocations a private catalog's trust held never carry to the store, nor the store's to a private catalog). A host that cannot reach the store uses the trust it last verified until that trust expires; the catalog download itself is still made. Returns `publisher`, `revision`, `created_at`, `expires_at`, `catalog_sha256` and `entries`, each with `bundle_id`, `bundle_version`, `title`, `publisher`, `sequence`, `release_digest`, `runtime_platform` (the exact artifact family of a runtime-bearing release, else null), `artifact_sha256`, `artifact_bytes`, `transfer_bytes` (the artifact plus every wheel of a runtime-bearing release), `platforms`, `skulk_build_sha256`, `skulk_requires`, `permissions`, `descriptors`, `surfaces`, `operations`, `steward_risks`, `expires_at` and `matches_host`. `skulk_requires` is the range of Skulk versions the release runs on, from a catalog protocol 2 listing; `skulk_build_sha256` is the build its publisher qualified it against, kept for provenance. `matches_host` is true when the release's platforms fit this host and this host's Skulk version is inside `skulk_requires`, whatever build it runs, so a Skulk update keeps a release installable. A protocol 1 listing has no range (`skulk_requires` is null) and was published for one exact build, so it fits only a host running that build. A release whose served record, signed claims or executable artifact the discovery trust revokes is not listed (wheel revocations are enforced by the release path at inspection and staging). Retained catalog documents are pruned to the newest few beyond every accepted revision. The discovery trust the host accepted is recorded as a floor; a restored older trust file is refused. The accepted catalog revision only moves forward: an older revision, or a different document at the accepted revision, is refused as a rollback. A refused read answers `409` with one sentence naming why and what to do next: no catalog is configured; the catalog address cannot be reached from this host; the catalog server answered an HTTP status other than 200 (the status is named) or an encoded response; the address returned something other than a valid signed catalog; the discovery trust does not accept the publisher or has expired; the signature does not match the publisher's trusted key; the catalog is outside its validity period, or the host clock is wrong; the catalog is older than the one the host already accepted; the stored catalog credential cannot be read; the built-in store's trust could not be verified and the host holds no current verified copy; or another catalog read, install or source change is in progress. No addresses or credentials; nothing is selected, staged or installed. |
 | GET | `/v1/plugins/managed/catalog/source` | Requires `plugins:read`. Returns catalog source readiness: `revision`, `configured`, `credential_reference`, `credential_ready`, `trust_revision`, `builtin_store` and `builtin_store_available`. `builtin_store` is true when the source is the built-in capability store; such a host reports `configured` from the start, with `trust_revision` null until its first read verifies the store's trust. `builtin_store_available` is true when this build includes the built-in store, so the host can switch to it. `assigns_trust_revisions` is true when the host accepts `assign_trust_revision` on a source update; hosts that predate it omit the field. No network I/O. |
 | POST | `/v1/plugins/managed/catalog/source` | Direct localhost/Tailscale owner only. Body: `expected_revision` (zero initially), optional HTTPS `base_url` ending in `/`, `document_filename` (default `catalog.json`), `trust` (the publishers trusted for discovery, the same shape as release trust), write-only `token`, and `clear_token`. Initial setup requires the directory and trust; omitted fields retain current values; revocations stay with the catalog address that set them: a new trust for an address keeps every revocation the host holds for that address, including after a detour through the built-in store or another catalog, and never takes another address's or the store's. With `assign_trust_revision`, the host gives `trust` the next revision of the target address's own trust history in place of the revision supplied, so a re-added catalog is never refused as a rollback (the dashboard sets it; it requires `trust`); moving the catalog requires supplying its credential again. A private catalog replaces the built-in capability store as the source: moving from the store requires both `base_url` and `trust`, and the store's own catalog address is refused as a private catalog. Nothing is fetched or installed. A refused change answers `409` naming why: `expected_revision` is not the current revision, initial setup lacks the directory or trust, the trust is expired or older than the trust the host accepted for that catalog address (each address keeps its own trust history, so leaving the built-in store compares a private trust only with that address's earlier trust, and a round trip through the store never lowers it), the catalog moved without its credential, the address is the built-in store's own, or another catalog operation is in progress. |
-| POST | `/v1/plugins/managed/catalog/source/builtin` | Direct localhost/Tailscale owner only. Body: `expected_revision` (the current catalog source revision). Makes the built-in capability store the source again in place of a private catalog: the store's catalog address, read anonymously, and the store's publisher trust verified through its TUF repository (with `SKULK_OFFLINE=true` or `--offline`, the trust last verified), exactly as the store published it: the private catalog's revocations do not carry over. The private catalog's trust revision does not bind the store's; the store's own trust only moves forward. A host already on the store is left unchanged. Returns catalog source readiness as above. Nothing is fetched from the catalog or installed. A refused change answers `409` naming why: this build does not include the built-in store, `expected_revision` is not the current revision, the store's trust could not be verified and the host holds no current verified copy, or another catalog operation is in progress. |
+| POST | `/v1/plugins/managed/catalog/source/builtin` | Direct localhost/Tailscale owner only. Body: `expected_revision` (the current catalog source revision). Makes the built-in capability store the source again in place of a private catalog: the store's catalog address, read anonymously, and the store's publisher trust verified through its TUF repository (when the store cannot be reached, the trust last verified), exactly as the store published it: the private catalog's revocations do not carry over. The private catalog's trust revision does not bind the store's; the store's own trust only moves forward. A host already on the store is left unchanged. Returns catalog source readiness as above. Nothing is fetched from the catalog or installed. A refused change answers `409` naming why: this build does not include the built-in store, `expected_revision` is not the current revision, the store's trust could not be verified and the host holds no current verified copy, or another catalog operation is in progress. |
 | POST | `/v1/plugins/managed/catalog/install` | Direct localhost/Tailscale owner only. Body: `catalog_sha256` (the reviewed catalog's digest, from the catalog review), `bundle_id`, `sequence`, optional `runtime_platform` (the listed artifact family, matched by canonical family) and optional `plugin_id` (an existing installation to upgrade; omitted registers a new `managed.` ID). The listing is taken from the retained catalog under that digest and verified again against discovery trust; the digest must still be the newest listing the host accepted from its source for that publisher, or the request is refused as superseded. The listing must fit this host. The installation's release source becomes the listed feed with `release.json` as its record, the discovery trust becomes its publisher trust (from the built-in capability store, the store's trust as published, at the installation's next trust revision; the installation then follows the store's renewals and revocations while it runs, and stops following when its owner configures its source directly or binds it from a private catalog), and the catalog credential is presented only when the feed shares the catalog's origin (a credential the installation already holds for the listed feed address is kept; otherwise another origin is read anonymously until the installation is given its own credential). An existing installation keeps its bundle and never goes back: another bundle or a lower sequence is refused before the source is touched. The release record is then inspected through the ordinary path and must be the record the listing names (`runtime_digest`, signed publisher, bundle and sequence). Returns `plugin_id`, `listing` (the catalog entry review), `source` (source readiness) and `review` (the release review). Nothing is downloaded beyond the record, staged or activated: continue with the install and activate requests, which remain their own consents. `409` names a refusal without addresses; a listing that a later read superseded, or that this host no longer holds, is named with the remedy to read the catalog again. |
 | GET | `/v1/plugins/managed/installations/{plugin_id}/release` | Requires `plugins:read`. Downloads and verifies only metadata, returning `runtime_digest`, `source_revision`, `publisher`, `bundle_id`, `version`, `sequence`, `platform`, `python_requires`, `skulk_build_sha256`, declared `permissions`, total `artifact_bytes` and Unix `expires_at`. The exact verified metadata is retained for a later install request. A verified release outside this host's protocol window answers `409` with the sentence the guided installer prints: which protocol the host accepts, which the release offers, and that the fix is to update Skulk on this host or choose a release published for it. |
-| POST | `/v1/plugins/managed/installations/{plugin_id}/install` | Requires `plugins:manage`. Body: `operation_id` (32 lowercase hexadecimal characters), exact reviewed `runtime_digest`, `expected_source_revision`. Journals intent before returning `InstallOperation`, then downloads and stages under independent manager ownership. Reusing the ID with the same request reads its retained state; different intent is refused. Does not activate or approve spending. A verified release outside this host's protocol window answers `409` with the sentence the guided installer prints: which protocol the host accepts, which the release offers, and that the fix is to update Skulk on this host or choose a release published for it. |
-| GET | `/v1/plugins/managed/installations/{plugin_id}/install` | Requires `plugins:read`. Returns `operation`, nullable before installation. The retained operation contains exact `request`, signed `review`, `state`, `downloaded_bytes`, sanitized `error_code`, `attempt` (zero initially) and nullable `attempt_source_revision` for explicit recovery. Reconnect polls this route, never resubmits an uncertain request. |
-| POST | `/v1/plugins/managed/installations/{plugin_id}/install/{operation_id}/recover` | Requires `plugins:manage`. `operation_id` is the original 32-character lowercase hexadecimal ID. Body: `expected_source_revision` from current source readiness, including any explicit credential rotation. Revalidates the original signed metadata against current trust and host compatibility, retains prior attempt evidence, and journals another download/staging attempt for the same exact digest. Only `recovery_required` work is retried; other states return unchanged. Refuses busy installers, changed source revisions and more than eight recovery attempts. Does not activate or approve spending. A verified release outside this host's protocol window answers `409` with the sentence the guided installer prints: which protocol the host accepts, which the release offers, and that the fix is to update Skulk on this host or choose a release published for it. |
+| POST | `/v1/plugins/managed/installations/{plugin_id}/install` | Requires `plugins:manage`. Body: `operation_id` (32 lowercase hexadecimal characters), exact reviewed `runtime_digest`, `expected_source_revision`. Journals intent before returning `InstallOperation`, then downloads and stages under independent manager ownership. Reusing the ID with the same request reads its retained state; different intent is refused. Does not activate or approve spending. A verified release outside this host's protocol window answers `409` with the sentence the guided installer prints: which protocol the host accepts, which the release offers, and that the fix is to update Skulk on this host or choose a release published for it. On a Windows host without long paths switched on, an installation folder whose path is too long to hold the runtime answers `409` with the sentence the guided installer prints: how many characters too long the path is, and that the fix is to switch on long paths in Windows or keep Skulk's files in a folder with a shorter path. That refusal journals nothing and downloads nothing: no operation exists to poll, and the same request is refused again until the host changes. It counts what is known before a download. A release whose own files turn out to be too deep is refused after the download, before anything is built: its operation then reads `recovery_required` with `error_code` `runtime_path_too_long` and `path_excess`. |
+| GET | `/v1/plugins/managed/installations/{plugin_id}/install` | Requires `plugins:read`. Returns `operation`, nullable before installation. The retained operation contains exact `request`, signed `review`, `state`, `downloaded_bytes`, sanitized `error_code`, `attempt` (zero initially) and nullable `attempt_source_revision` for explicit recovery. `error_code` is `download_failed`, `installation_failed`, `installation_interrupted` or `runtime_path_too_long`. The last means the release was downloaded but its files would need a path longer than Windows allows on this host; only then the operation also carries `path_excess`, the number of characters too long, and the fix is the one the install request's refusal names (switch on long paths in Windows, or keep Skulk's files in a folder with a shorter path). `path_excess` is null on every other operation. Reconnect polls this route, never resubmits an uncertain request. |
+| POST | `/v1/plugins/managed/installations/{plugin_id}/install/{operation_id}/recover` | Requires `plugins:manage`. `operation_id` is the original 32-character lowercase hexadecimal ID. Body: `expected_source_revision` from current source readiness, including any explicit credential rotation. Revalidates the original signed metadata against current trust and host compatibility, retains prior attempt evidence, and journals another download/staging attempt for the same exact digest. Only `recovery_required` work is retried; other states return unchanged. Refuses busy installers, changed source revisions and more than eight recovery attempts. Does not activate or approve spending. A verified release outside this host's protocol window answers `409` with the sentence the guided installer prints: which protocol the host accepts, which the release offers, and that the fix is to update Skulk on this host or choose a release published for it. On a Windows host without long paths switched on, an installation folder whose path is too long to hold the runtime answers `409` with the same sentence as the install request; the operation stays `recovery_required` with its attempt count unchanged, and no attempt evidence is written. |
+
+Native-aware built-in Store readers first probe the separately signed protocol 4
+`catalog-v4.json`. Each native entry adds `native` with `runtime_protocol: 5`,
+`release_protocol: 3`, full `manifest_revision`, exact `kernel` source/version
+and ABI profiles, and sorted unique `processing_domains`. Legacy entries return
+`native: null`. Release inspection and retained install reviews carry the same
+nullable `native` binding, so retry and direct-source consent retain these facts
+without requiring the original catalog. Installation binds them to the independently
+authenticated runtime before selecting or staging anything. The native catalog
+uses a separate `skulk.catalog/4\0` signature domain. Once accepted, its version
+and revision floors survive restart and source switches; it never silently
+downgrades. A genuine initial 404 may probe the older documents.
+
+Older built-in Store catalog reads prefer the separately signed protocol 3 document
+`catalog-v3.json`, which supports sixteen capability identifiers per release.
+The original `catalog.json` retains its protocol 2 schema and eight-identifier
+bound. Only an initial HTTP 404 before v3 acceptance permits legacy fallback;
+other failures are reported normally. A successful upgrade advances the source
+revision and preserves prior trust and catalog revision floors atomically.
+Restart or a later missing v3 document does not restore fallback. Private
+catalog addresses and explicit filenames retain their configured behavior.
+
+Managed discovery permits sixteen contracts per application node and 128 total
+contracts across one owner's at most sixteen nodes, within its 512 KiB response
+bound. An aggregate overflow makes that owner unavailable and withdraws ready
+capabilities; it cannot report ready while silently omitting dispatchable
+contracts. A later valid discovery restores ordinary readiness.
 
 Installation states are `accepted`, `downloading`, `staging`, `staged` and
 `recovery_required`. Failure codes distinguish `download_failed`,
@@ -4384,8 +5771,10 @@ installations expose **Configure release source** for settings and credential
 rotation. Credential inputs are cleared before submission and excluded from Redux,
 browser storage and ordinary errors. Changed source revisions require an explicit
 status refresh before saving. **Retry this installation** recovers only the original
-failed installation after checking current source readiness; reconnect only reads
-the retained operation. Release activation still requires separate permission
+failed installation after checking current source readiness. During recovery the
+dashboard shows that retained release's identity, permissions and processing
+locations even if a different configured release has been inspected; reconnect
+only reads the retained operation. Release activation still requires separate permission
 acceptance, and paid-capacity approval remains a separate plugin operation.
 
 The dashboard's **Choose another release** controls (under **Details** in a plugin's drawer) inspect the configured release,
@@ -4426,6 +5815,17 @@ for automation, source rotation and advanced lifecycle operations.
 
 
 ### Stable local manager runtime
+
+Managed capability installation accepts runtime envelopes 2 and 3. The release
+inspection, stage and activation routes retain their existing methods, parameters,
+authentication and explicit consent flow. V3's signed metadata adds
+`application_roots`, one to eight unique canonical distribution names contained
+in the exact wheel inventory. Before installation, the host verifies the complete
+dependency graph from those roots and launcher-provider wheels; it refuses missing,
+incompatible, URL/extra-dependent or undeclared packages without contacting an
+index. Existing v2 releases retain their signed shape and behavior. A host outside
+the declared protocol window returns the authenticated update-or-select-another-
+release diagnostic; a compatible reader must be deployed before publishing v3.
 
 The local setup implementation stages a separate service copy through
 `stage_service_runtime(root)` and selects it through
@@ -4530,6 +5930,12 @@ configuration must live outside Git checkouts and remain available after boot.
 
 A user-scope definition must belong to the owner and not be writable by others;
 a system definition must belong to root.
+Both macOS scopes use launchd `Interactive` scheduling. The manager owns
+interactive inference and management; its owners, children and bounded schema
+workers must not inherit background CPU/I/O throttling. Existing macOS services
+adopt this policy when setup is rerun after upgrading Skulk.
+Setup accepts the exact previously generated `Background` definition for this
+migration; changed accounts, paths, environment or other unit fields remain refused.
 
 Setup copies the node's own Python environment, which must be dedicated to
 Skulk: a virtual environment, or a packaged runtime whose interpreter prefix
@@ -4739,6 +6145,28 @@ with a `configure_catalog` document, or the owner-only
 request (or the owner-only `POST /v1/plugins/managed/catalog/source/builtin`)
 returns the host to the built-in store.
 
+The managed release inspection, installation and recovery endpoints accept legacy
+runtime envelope 2 / release envelope 1 and native runtime envelope 3 / release
+envelope 2. Native records retain exact canonical protocol-five manifests, full
+public-kernel profile identities and pinned native binaries; their signatures and
+generation digests use `skulk.runtime/3\0`. Installation repeats native-reader
+identity checks in the fresh offline runtime before completion. Staging does not
+activate the capability or migrate its protected state.
+Runtime envelope 4 adds an explicit `control_profile: "skulk.calls/1"`, all six
+public kernel 0.6.0rc1 profile fingerprints, exact native wheel bytes, and the
+separate `skulk.runtime/4\0` signature/digest domain. The installed interpreter
+must verify all six fingerprints and the compiled call codec before completion.
+The bounded migration window accepts runtime envelopes 2, 3 and 4; existing
+signed closures and signature bytes remain unchanged. Reader compatibility never
+authorizes changing an issued generation's binary.
+Ordinary selection/activation refuses a change between legacy, native transport
+and native calls interpretations, or different profile fingerprints, even when
+state/schema labels match. Such a transition requires separately qualified
+explicit state migration. Existing disable and recovery remain available.
+Native call startup does not make native capabilities invocable or delegable.
+Catalog consent, installed inventory and exact contract reads unwrap the native
+manifest for both runtime envelopes 3 and 4 while retaining full descriptor IDs.
+
 `skulk-plugin-service install-plugin --from-catalog BUNDLE_ID [--sequence N]
 [--platform FAMILY] [MANAGED_ID]` installs a listed release. The terminal reads
 the catalog, picks the newest listing of the bundle that fits this host (or the
@@ -4816,6 +6244,15 @@ while ready. A cached descriptor does not grant continued admission: new unary
 and streaming calls to an unavailable capability return typed `not_found`.
 Readiness is rechecked after asynchronous stream admission. Already admitted
 calls retain their normal deadline and cancellation behavior.
+
+
+Cached empty-input unary metadata can declare `skulk.admission=metadata` with
+supporting managed SDK owners. One separate metadata slot remains available while
+stream media is active; the primary control wire stays serialized with health.
+Core does not queue these reads behind generation or cache old availability.
+Readiness, descriptor identity, caller deadlines and capability authorization
+still apply. Workload admission remains fail-fast. Older owners treat the
+annotation as ordinary unary admission; capabilities must pin a supporting owner.
 
 
 ### List a node's served capabilities
@@ -5288,3 +6725,1347 @@ The following routes support direct dashboard integrations:
 - [Model store guide](model-store)
 - [Architecture overview](architecture)
 - [API Reference](/api/skulk-api)
+
+
+### Native SDXL metadata
+
+`GET /v1/models` entries for native SDXL additionally expose
+`image.unetStructure`: `inputBlockChannels`, `middleBlockChannels` and
+`outputBlockChannels` arrays, plus `inputChannels` and `outputChannels`.
+They describe the selected checkpoint's nonuniform UNet module outputs and
+boundary convolutions. This is intrinsic geometry, independent of GPU test
+coverage. Generic card dimensions count those modules and use their maximum
+output width; they do not imply a uniform transformer or text-cache layout.
+
+### Native image implementation provenance
+
+`GET /state` includes `nodeResources.<node>.nativeImageFamilies`, a map from a
+measured native engine build identity to its implemented image families. Installed
+build identities remain in `engineBuilds`; on-demand candidates remain separately
+in `installableEngineBuilds`. An absent map is legacy telemetry, not a hardware
+incompatibility claim. Placement verifies recognized package/source capability,
+ABI, compiled targets and memory fit. Qualification history does not restrict
+otherwise compatible hardware. The runner re-probes its stamped executable
+before load, including explicit family declarations from custom backports.
+
+
+A custom native `--skulk-probe` response may add `model_families`: an array
+of 1–64 implemented-family identifiers, each matching
+`[a-z][a-z0-9_]{0,63}`. An omitted array inherits the recognized source's
+implemented families; an empty or malformed array rejects the probe. This
+allows an explicit backport to report its implementation while retaining the
+existing protocol/source and measured-executable checks. It does not replace
+ABI, compiled-target or resource admission.
+
+
+### vLLM engine installation in existing placement APIs
+
+`GET /instance/previews` and `POST /place_instance` use the existing placement
+request parameters. When a selected vLLM backend is installable but absent, their
+`engine_install` object names `vllm`, the affected node IDs, approximately 8 GiB
+of downloads, and the first-use notice. No new request flag or endpoint is needed.
+The worker's `InstallEngine` task proceeds alongside model downloads; model load
+waits for a verified runtime. Installation failure appears as
+`engine_install_failed` in `instanceFailures`; a later placement can retry.
+
+`GET /state` retains the existing `nodeResources` contract: `backends` describes
+compatible available or installable engines, `onDemandBackends` distinguishes
+pending installation, and `installableEngineBuilds` binds an engine recipe available for installation.
+`engineBuilds` reports completed installed runtimes. The vLLM entry in
+`engineMemorySettings` also reports `vllmMaxConcurrentRequests`, the effective
+sequence limit stamped into placements and checked again by the worker. Native
+MTP workspace estimates use this limit and the selected draft depth, independently
+of stored weight quantization. Invalid sequence overrides retain the documented
+32-request fallback.
+After installation, fresh telemetry removes the on-demand tags. A managed build
+identity includes vLLM's exact GPU build and the recipe SHA-256. Qualification
+records are evidence and do not limit compatible untested hardware. See
+[The vLLM engine](vllm-engine.md) for installation, cache and override semantics.
+
+## Model preservation jobs
+
+These operator controls run on the configured **model-store-owning host**. The
+same direct loopback/trusted-fabric or authenticated operator-gateway policy
+protects private reads and mutations. A node without the owner forwards these
+requests to the store host: it applies the same operator check to its caller,
+then sends the request directly over the cluster fabric (no browser Origin,
+cookie or credential is passed on) and streams the reply back, so Model
+Preservation works from any node. The store host is the node whose own
+telemetry reports owning the canonical store. When no other node reports that,
+the request is answered locally with `503 configure_model_store_on_this_host`;
+when the store host does not answer, `503 model_store_host_unreachable`. A
+changed store binding requires a restart. No preservation controls are exposed on the unauthenticated store file
+listener. Responses contain enrolled handles and public fingerprints, not host
+paths or signing keys.
+
+| Method | Path | Parameters and behavior |
+| --- | --- | --- |
+| GET | `/preservation/library` | Optional `offset` (default 0); up to 4 installed selections, copies and jobs (bounded for SDK wire encoding), up to 16 enrolled private destinations with availability/free space, durable `default_location_id` and `next_offset`. Installed selections may include `details` derived from public card semantics, attributed registry capability claims and the installed selected file paths; these display-only claims are not inserted into an owner-asserted public card. `copy_details` maps exact copy handles on this page to authenticated archive excerpts. Each optional description is bounded to 1,536 JSON bytes and remains a descriptive claim, separate from signed cards, byte verification, registry trust and execution permission. Missing, oversized, older-format or disconnected metadata leaves recovery available. Reads never start/replay jobs or sharing. |
+| POST | `/preservation/setup/device` | Explicitly enroll **Use this device** private storage and its protected capture identity. No arbitrary path/key input. Repeating setup retains the identity; unavailable enrolled storage is not recreated. |
+| POST | `/preservation/setup/folder/review` | Trusted-operator-only `path` (absolute Core-host folder, up to 4096 characters) and `label` (1–80 characters). Review an empty owner-only folder or one missing leaf below an existing mounted parent. Returns a ten-minute `review_id`, label, `creates_folder`, observed `free_bytes` and expiry; no archive/key writes. |
+| POST | `/preservation/setup/folder` | Exact `review_id`, `confirmed: true`. Recheck parent and root device/inode; create only the reviewed private leaf, enroll it, keep capture keys on Core and write only public `archive-trust.json` to the archive. Choose it for new copies after successful setup. Repeat confirmation identifies the same enrollment. Missing/replaced parents, foreign nonempty folders and expired reviews refuse. |
+| POST | `/preservation/setup/default` | Enrolled private `location_id`. Select available storage for future new-copy reviews; existing copies/plans/jobs remain bound to their original destination. Never silently fall back when the selected storage disappears. |
+| POST | `/preservation/plans` | `kind` (`preserve`, `check`, `kit_export`, `recover`, `publish`, `receive`, `mirror_import`, `http_share`, `torrent_share` or `peer_share`), `location_id`; Preserve requires exact `model_id` + `generation_id`; Check requires `copy_id`. Plans expand required companions and expire after ten minutes. An interrupted Preserve job ID may be selected as Check's `copy_id` to verify its recorded expected outcome. Kit export selects `copy_id`; recovery selects that copy or a completed `upload_id` with `location_id=kit`. `historical=true` explicitly permits historical proof inspection. Recovery reviews exact members, candidate key fingerprints, original publication/file assurance and separate receiver consent requirements. Existing aliases and deletion tombstones are protected. |
+| GET | `/preservation/plans/{plan_id}` | Read an exact retained safe plan without refreshing expiry or executing it. |
+| POST | `/preservation/jobs` | `plan_id`, caller-retained `operation_id`, optional `owner_id` (default `operator`) and explicit consent flags. Returns 202 with a durable job immediately. Exact repeated requests return the original job; changed input refuses. |
+| GET | `/preservation/jobs/{job_id}` | Observe one exact retained job and bounded result. Does not queue, retry or reconcile byte work. |
+| POST | `/preservation/jobs/{job_id}/cancel` | Persist cancellation intent, request stop, then bound the wait for the exclusively owned process. A committed verified result may win. Copies are retained. |
+| POST | `/preservation/jobs/{job_id}/reclaim` | Explicitly reclaim one stopped recovery job's known temporary files. No body or arbitrary paths. Requires the actual store lease, a readable canonical index and exact signed-manifest/worker identity. Returns `job_id`, `generation_removed`, `temporary_removed` and `indexed_generation_retained`. Indexed models and saved kits remain intact; no job or permission is replayed. Missing/corrupt indexes, links, changed identities and active jobs refuse cleanup. Interrupted cleanup can be retried. |
+| POST | `/preservation/kit-uploads` | Exact `size_bytes` and optional `purpose` (default `kit`, up to 8 TiB; `invitation` / `publication`, up to 8 MiB; `source`, up to 256 KiB). Observe actual free space and at most eight retained transfers; return an opaque `upload_id` and flushed offset. No publisher trust or runtime admission. |
+| GET | `/preservation/kit-uploads/{upload_id}` | Read the retained offset for explicit resume. Library inventory also lists bounded transfer handles so a new browser/capability can find them. |
+| PUT | `/preservation/kit-uploads/{upload_id}` | Required `offset` query, `application/octet-stream` body up to 4 MiB. Exact-offset append; identical completed-chunk replay works after response loss. All weights stay outside SDK/control JSON. |
+| DELETE | `/preservation/kit-uploads/{upload_id}` | Remove an unused transfer; queued/running/cancelling job references refuse removal. Frees ingress storage, preserving completed restored models. |
+| GET | `/preservation/kits/{job_id}` | Download a completed `kit_export` artifact with ordinary file/range responses. No arbitrary path or key selection. Save outside the original Core’s storage. |
+
+Preserve runs under the existing store owner's mutation fence and independently
+checks the copied complete closure. Workers use an already opened archive
+directory; missing/replaced mount paths never become substitute folders.
+Explicit folder setup is the sole host-path input exception; cards, invitations
+and ordinary copy controls still use opaque enrolled handles. Paths and custody
+remain private. Choose a dedicated owner-only folder on a local disk, removable
+volume or already mounted NAS/remote filesystem. Setup does not mount, configure
+credentials, recursively create parents or chmod shared NAS roots. Overlaps with
+Core state, Model Store and custom-card storage refuse. Public `archive-trust.json`
+plus the manifest identity allow standalone verification/kit export after Core
+loss; keep an independent fingerprint record. No private key is copied to the
+archive. Private audience does not imply encryption: protect storage access and
+encryption separately. Native object-store adapters and specific NAS/provider
+qualification are separate from mounted-folder support.
+
+If setup stops after enrollment but before its trust snapshot is complete, that
+root is unavailable to copy work and the old default remains. Review the same
+recorded folder and confirm again to finish. Unknown populated folders are not
+adopted. A crash-created empty leaf can be explicitly reviewed again. Up to 16
+private destinations are retained; unavailable roots are never recreated. These
+setup controls copy no model bytes and start no listener, swarm or model load.
+
+Mounted-destination opens, trust/manifest reads, folder setup, free-space checks
+and descriptor closes run in a two-slot owned effect lane. Availability has a
+separate pool capped at sixteen private roots plus publisher custody; stalled
+probes cannot consume effect or cleanup capacity. Library probes reuse a pending observation and wait at most 250 ms per location; a busy or
+unfinished check reports unavailable rather than blocking the node event loop
+or queueing another probe. Effects retain setup ownership through cancellation. Directory cleanup defers
+cancellation while awaiting admission as well as while its actual close runs.
+Core drains outstanding filesystem calls and directory leases before releasing
+its journal; an operating-system mount that never responds can delay shutdown.
+No timed-out operation is abandoned, restarted or allowed to finish ownerless.
+ Private
+local snapshot staging and capture custody stay outside capability generations.
+The pinned preservation reader retains new descriptive card properties in the
+original identity without requiring a library update for each capability field.
+Selected artifacts, signed file manifests and envelope versions remain strict;
+runtime installation still requires a card and dependency mapping Skulk supports.
+Capture observes free space on the private snapshot and archive filesystems
+separately, combining their requirement on a shared device. A failed capacity
+check reports `insufficient_space` before model bytes are copied. Core records
+the expected manifest durably before acknowledging publication.
+Core restart marks uncertain jobs `interrupted` and requires an explicit outcome
+check; it never automatically replays them. Closing/restarting a capability does
+not cancel Core work. These controls provide private Preserve, Check, portable kit export and complete
+live-store recovery. Recovery holds the actual owner’s mutation lease, stages the
+whole closure on the store filesystem, then publishes every member through one
+index update before creating the new receiver’s custom-card admission. The signed
+envelope, public trust snapshot and original evidence stay with that generation.
+Different existing primary captures refuse replacement. Exact matching owned
+companions are reviewed and byte-verified before the new generation is committed.
+`restore_deleted=true` separately confirms the plan’s exact operator-deletion
+records. Receiver-only consent receipts reconcile a committed whole closure after
+a crash; they cannot override a later deletion.
+Interrupted kit exports/restores need a new explicit review and retry; a source
+archive Check cannot establish their destination outcome. The retry rechecks any
+already committed exact closure before finishing admission. A Core-owned 24-hour
+worker watchdog bounds active byte work; queue/store-fence wait is separate.
+The public data workers below own publication, receiving and sharing; new-home CLI
+recovery remains independently usable.
+
+### Public bundle mirroring and bounded sharing
+
+`POST /preservation/plans` also accepts `mirror_import` with a completed
+`upload_id` and `location_id: public-kit`. Every signed member must already
+have a public audience. Start requires `accept_owner_capture` for that exact
+manifest and its bundled keys. Core verifies all bytes into a separate immutable
+public archive; it does not parse a runtime card, install a model or grant
+registry authority. Unknown additive card metadata is retained unchanged.
+Private copies require the separate publication review below; this route never
+relabels a private signed envelope.
+
+`http_share` and `torrent_share` select an exact public `copy_id` and its
+`location_id`. Review binds `public_network` (default false: loopback preview),
+`listen_port` (zero selects an available port), `duration_seconds` (up to 24 hours),
+`upload_limit_bytes` and `upload_rate_bytes` (BitTorrent only). An optional
+`advertised_url` is an operator-supplied HTTP hint, not a reachability check.
+Starting either requires fresh `public_participation: true`. File verification
+finishes before a listener opens. Two independent serving slots leave private
+preservation and recovery work available. Closing the UI leaves Core's session
+running; stopping or restarting Core ends it, with no automatic replay.
+
+Job `sharing` reports readiness, actual port and aggregate counters. HTTP charges
+reserved response bytes before sending and has no speed cap. BitTorrent reports
+observed payload bytes; its stop threshold may overshoot in flight. Neither
+includes network overhead. No peer addresses or request history are retained.
+Public mirrors and swarms expose addresses and participation; they are not
+anonymous. Public BitTorrent discovery is opt-in; UPnP, NAT-PMP and LAN discovery
+remain disabled. Python builds without a compatible native adapter retain HTTP
+sharing and refuse BitTorrent explicitly.
+
+`GET /preservation/torrents/{job_id}` downloads hash-checked standard torrent
+metadata once the owned worker has prepared it, including after a session stops.
+This download itself joins no swarm. `GET /preservation/public-copies/{copy_id}/trust`
+returns only accepted public verification keys. Both require the ordinary trusted
+operator gate. Recipients need the exact manifest ID and independently
+authenticated fingerprints; self-signatures alone establish neither publisher
+identity nor redistribution rights. Network routing, TLS and independent hosting
+remain the operator's responsibility.
+
+### Public publication and recipient invitations
+
+`POST /preservation/setup/publisher` explicitly creates a protected local
+publishing key, separate from private capture custody. Library's `publishing`
+observation is separate from private `locations`; public destinations never
+become default private Preserve locations. A disconnected or replaced enrolled
+parent is refused. No listener, key enrollment or runtime admission starts.
+
+| Method | Path | Parameters and behavior |
+| --- | --- | --- |
+| GET | `/preservation/copies/{copy_id}/publication` | Authenticate a kept private copy's metadata and return supported retained members, origins, sizes and terms/notice hints. No weight reads or registry connection. Known private capture bookkeeping is omitted; hints are not redistribution permission. |
+| GET | `/preservation/public-copies/{copy_id}/review` | Operator-only offline review of an already accepted public-copy handle. Authenticate its exact signed identity using enrolled archive trust, including both signing domains for a supported PMF source profile. Return `skulk.preservation-public-review.v1`: `copy_id`, `manifest_id`, original `archive_format`, signed name, declared `size_bytes`, workloads/runtime requirements and every member's original terms, notices, file count and size. No private-capture filtering applies. The complete response is capped at 48,000 JSON bytes; oversized or unsupported metadata refuses rather than omit members. No weights, signing key, registry, mirror hints, network, conversion, trust enrollment, sharing or deletion. This is neither a fresh byte-completion check nor redistribution permission. `Cache-Control: no-store`. |
+| GET | `/preservation/plans/{plan_id}/public-manifest` | Download the exact proposed unsigned public manifest through the metadata byte plane, outside SDK controls. It contains no capture bookkeeping, host/key paths or signing key. It is review metadata, not a completed publication. |
+| POST | `/preservation/public-copies/{copy_id}/invitation` | Body: `mirrors`, one to sixteen HTTP(S) bases. Export an at-most-8-MiB portable invitation with the original signed public manifest and candidate public keys. Credentials, queries, fragments and local sources refuse. No hosting/reachability test or network connection occurs. |
+| POST | `/preservation/public-copies/{copy_id}/handoff` | Body: exclusively `mirrors` (one to sixteen HTTP(S) bases) or `sharing_job_id` (this copy's exact owned `peer_share` job). Download one at-most-8-MiB `.foxhandoff` with the unchanged signed reference and bounded numeric peer contacts when applicable. Peer output is hash-checked against its worker receipt and remains downloadable after stop. No network, trust enrollment, serving, reachability assertion or deletion occurs. |
+| GET | `/preservation/kit-uploads/{upload_id}/invitation` | Inspect a completed `purpose: invitation` upload offline: exact identity, name, complete declared closure/size, candidate fingerprints/threshold and mirror hints. Reading self-signatures does not identify a publisher or grant registry/code authority. |
+| GET | `/preservation/jobs/{job_id}/invitation` | Inspect the original invitation retained with a receive job, even after the upload or mirrors disappear. Does not download, enroll keys or start sharing. |
+| POST | `/preservation/jobs/{job_id}/resume` | Body: fresh resume `plan_id`, new action `operation_id`, original `owner_id`, `accept_owner_capture: true`. Resume only this stopped receive under unchanged original inputs, private staging and cumulative allowance. Repeating the exact action observes the job. The returned job retains its original execution plan/operation identity; this is separate from starting a new job. |
+
+A publication plan uses `kind: publish`, the private source `location_id` and
+`copy_id`. The distinct publisher must already be configured. Supply one
+`public_request` or an uploaded `purpose: publication` metadata document selected
+by `upload_id`. The strict portable `PublicationRequest` supplies a public name,
+workloads/runtime requirements and resolved terms for every retained member.
+Optional publisher-supplied UTF-8 notices use `NOTICE.publisher.txt`: at most
+65,536 characters per member and 1 MiB in aggregate. They cannot replace/alias a
+source file or remove an original required notice and do not become original
+upstream evidence. Unknown transferable evidence profiles refuse new publication
+without damaging the saved copy. Retained additive descriptive card fields stay
+intact; runtime admission remains separate.
+
+The plan is a metadata-only transformation of an authenticated source; it proves
+neither current bytes nor redistribution rights. Start requires fresh
+`public_participation: true` for this exact public-audience publication. The worker
+checks source/output bytes, distinct keys, terms/notices and the reviewed public
+identity, then waits for durable intent acknowledgement before atomic public-copy
+publication. Publication starts no server or swarm and does not change the private
+copy. New publications and received copies include a public `bundle-trust.json`
+verification snapshot for independent filesystem recovery. Imported kits retain
+`kit-trust.json`. These files contain candidate public keys, never private keys or
+automatic enrollment authority; keep independent fingerprints/manifest references.
+Confirming or serving an already completed exact publication requires its public
+keys, without loading the now-unneeded private signing key. Known operational filenames are refused, but this is not a general secret
+scanner for intentionally selected model files or public cards. Late cancellation
+can lose to a completed verified publication.
+
+Public copies and recovered homes use atomic exclusive directory publication:
+an interrupted final move leaves either the complete verified stage or the
+complete destination, without an empty reservation. Explicit retry verifies an
+already completed exact copy. Existing entries (even empty directories or
+symlinks) are never overwritten or automatically removed. Filesystems without
+exclusive rename support refuse publication and retain the source; select a
+supported destination. Empty remnants created by older Core builds still need
+operator inspection because they have no authenticated ownership receipt.
+
+A recipient plan uses `kind: receive`, `location_id: invitation`, a completed
+invitation `upload_id` and explicitly authenticated `accepted_key_ids`. The intended
+candidate threshold also requires authentication. This creates an exact-copy
+choice, never global or registry key enrollment. Select finite
+`download_limit_bytes` (default 20 GiB), `download_deadline_seconds` (default 3,600,
+maximum 86,400) and separate `allow_http` / `allow_private` permissions. Plan
+`receiving` binds the exact mirror list and these controls. Start requires
+`accept_owner_capture: true`. It authenticates before contacting mirrors, uses
+pinned-DNS HTTPS and signed object hashes, and never seeds, admits a model or runs
+repository code. Direct mirrors see Core's connecting address and requests;
+receiving is not anonymous. A PMF invitation refuses with
+`public_pmf_transport_unavailable`; Core keeps preservation-v1 public copies.
+
+Receive plans also carry `member_terms`: each signed member's `member`,
+`license_id`, `reference` and, when known, `repository` and `revision`.
+Identical licence, reference and origin entries are listed once; a review that
+cannot fit the plan's bounded view refuses rather than omit any licence. Using
+the pinned core's licence definition, licences with use restrictions or
+conditions to pass on (responsible-AI, non-commercial and makers' own terms)
+and any unidentified licence need explicit acceptance, as Hugging Face's gated
+models do. Start then requires `accepted_terms` to list exactly those licence
+identifiers, or refuses with `terms_acceptance_required`; permissive,
+attribution and copyleft licences need none. An acceptance on a plan without
+member terms refuses with `terms_acceptance_unexpected`. Core records the
+core's `TermsAcceptance` (plan, job, licence-definition version, accepted
+licences, time) with the job in the same transaction that reserves it, before
+any byte is fetched, and the job reports `accepted_terms`. Resuming a stopped
+receive needs no second acceptance when one is on record; a job started before
+acceptance was recorded must send it. This describes licences; it is not legal
+advice.
+
+The owned worker continues after Library disconnects. A stopped receive retains
+its private working directory and conservative accounting. For a new resume
+review, submit `kind: receive`, `location_id: invitation` and `resume_job_id`; do
+not supply replacement sources, trust, upload or limits. Explicitly changed policy
+fields refuse. The new review recaps the original policy; call the dedicated
+resume route with fresh exact-copy acceptance. Work device/inode custody and
+owner binding are rechecked. The same original stage inode, transfer operation,
+trust, sources and maximum byte allowance persist across attempts, including
+charged failed reads. Each deliberate attempt has its own bounded deadline, enforced by Core's owned-process watchdog as well as portable read checkpoints.
+Neither restart nor replaying the original Start restarts a download. An already
+used resume action is observational even after completion. Busy work returns
+`store_busy_try_again`; cleared/quarantined work requires a new explicit download
+rather than silently resetting its allowance.
+
+Every received object verifies before the complete copy appears. If a crash left
+all objects locally, the included signed envelope permits a full offline recheck
+and completion with mirrors gone. Transfer receipts remain outside the immutable
+public copy, and temporary partials are not published. A complete copy supports
+Check, portable kit export and the existing separately reviewed whole-closure
+recovery. Unknown future card bodies remain opaque during receiving/kit export;
+restoration into a runtime still requires supported semantics and ordinary
+owner/historical/code consent. No registry connection or original Core is needed
+for the portable fallback.
+
+Publication/invitation metadata uses the existing binary upload routes with
+`purpose: publication` or `purpose: invitation`, each capped at 8 MiB. Default
+`purpose: kit` preserves the existing up-to-8-TiB kit contract. At most eight
+uploads and 4-MiB chunks remain; weights never enter SDK JSON. Core control
+summaries stay bounded; very large metadata/selections may need the standalone
+tools or a recovery kit. Invitations provide no hosted resolver, DNS/firewall/TLS
+configuration, verified public reachability, independent custody or protected
+transport. Public BitTorrent seeding remains separately explicit; invitations
+currently receive over HTTP(S).
+
+An unclean Core exit can leave a model-sized temporary BitTorrent export in
+Core-owned work storage. Library's bounded `temporary_work_jobs` list hints at
+known stopped jobs with remaining work; it does not scan their contents.
+
+| Method | Path | Behavior |
+| --- | --- | --- |
+| GET | `/preservation/jobs/{job_id}/temporary-files` | Inspect one stopped `mirror_import`, `publish`, `receive`, `http_share`, `torrent_share` or `peer_share` job's authenticated work. Returns `job_id`, `found`, logical regular-file `logical_bytes`, `files`, `complete` and `removed: false`. Measurement stops after two seconds, 100,000 entries or depth 64; `complete: false` means a lower bound. It follows no symlinks and writes no custody receipt. |
+| POST | `/preservation/jobs/{job_id}/reclaim-work` | Explicitly clear that drained job's authenticated temporary work; no body or caller path. Returns the counts observed before deletion and `removed: true` when removal completes. Absence is idempotent (`found: false`). |
+
+Both routes require the operator gate. Core pins private parent directories and
+authenticates the exact work directory against its durable device/inode receipt.
+Older work without a receipt requires its matching host-authored worker request;
+missing evidence refuses cleanup. Changed identities, unsafe links, active jobs
+and ambiguous collisions refuse deletion. Cleanup atomically quarantines work
+before symlink-safe deletion; an interrupted removal is explicitly retryable
+across restart. Caller disconnect waits for cleanup to drain before releasing
+Core's ownership queue. No sharing, byte job or consent is replayed.
+
+Terminal job history retains handles while their original or quarantined work
+remains, including legacy work. After cleanup, ordinary history retirement may
+remove the row and its receipt; permanent operation reservations still prevent
+replay.
+
+Verified public copies, private archives, installed models, signing keys, recovery
+kits and retained torrent metadata remain intact. Reported logical sizes are
+neither allocated storage nor a promise of reclaimed disk space. Clean stop
+continues to remove normal temporary work automatically.
+
+### Persistent public mirror controls
+
+Core owns one managed public mirror with up to 1,000 exact model selections.
+Its dedicated controls and durable history are separate from the existing finite
+sharing/copy jobs. All routes below use the same trusted-operator boundary as
+private Library reads; none is installed on the unauthenticated store listener.
+No route accepts a filesystem path, executable, new signer or arbitrary command.
+The current Library release does not invoke these dedicated routes.
+
+Stop drains the actual worker group independently of the two filesystem effect
+slots. Stalled archive operations cannot defer the network signal; private
+request cleanup and the disk pause write may remain pending until storage
+responds, with Core's Stop fence already committed and their ownership retained.
+Core shutdown drains controllers before waiting for unrelated cancelled model
+cleanup. Native daemons/helpers remain in the fixed worker's owned process
+group; terminal completion requires every member to be absent or a zombie before
+the leader is reaped. A real drain timeout retains ownership and reports
+incomplete Stop rather than a completed receipt.
+A successful retry finishes retained request cleanup, retires the failed task
+and clears the resolved Stop error before freeing the role for new operations;
+historical work is never replayed.
+
+| Method | Path | Parameters and behavior |
+| --- | --- | --- |
+| GET | `/preservation/mirror` | Optional `offset` (0–1,000). Returns `MirrorPage`: configured/available observations, exact `policy_id`, actual resource/transport configuration (`egress_daily`/`egress_monthly` are `null` when uploads are uncapped), `usage` (bytes uploaded today and this month, bytes received today, by the current UTC day and month; a period that has ended reads as zero; counted even when uncapped), pause and standing-permission observations, live controller job/activity and up to twenty sorted model selections (each with `withheld`). `intake` is the saved standing intake policy (share mode, licences, definition version, withheld copies) or `null`. `follow_withdrawals`, up to 100 `withdrawal_advisories` and `withdrawal_advisory_count` report catalog withdrawals (see below). `dht_announcing` and `nostr_publishing` say what the owned controller announces now (only beside its HTTP server, so a native-only mirror reports `not_serving`); `announce_reasons` lists stable codes when announcing is off or limited (`no_public_url`, `announce_disclosure_required`, `not_serving`, `paused`, `dht_not_selected`, `dht_needs_plain_http_root_url`, `dht_unavailable` where the DHT runtime is not installed, `nostr_not_selected`). While a standing-intake admission is between steps, `controller_job_id` names the step in flight; stopping it ends the admission. `next_offset` pages models; pending, retained and removed tombstones are distinct. No network, verification of weight bytes or replay starts on read. |
+| POST | `/preservation/mirror/check-address` | Best effort, from this host only. Fetch the configured `public_url`'s `/.well-known/sovereign/peers.json` with no redirects and plain HTTP allowed. Every connect and read uses only what remains of one thirty-second deadline, across all resolved addresses, and a timer interrupts the socket at the deadline so a trickling or close-delimited response still ends on time; TLS 1.2 or later, and report `MirrorAddressCheck`: `address`, `outcome` (`this_mirror`, `other_mirror`, `no_card`, `not_a_mirror`, `http_error`, `private_address`, `too_slow` or `unreachable`), `http_status` for `http_error`, and `best_effort: true`. The request goes to the owner's own address and to no third-party service; a private or loopback address is not contacted. `this_mirror` shows the address answers here; it cannot prove that people elsewhere can reach it. Nothing is saved, announced or started. Refuses `mirror_address_required` without a configured address, and `address_check_busy` while an earlier check's name lookup is still finishing. |
+| GET | `/preservation/mirror/models/{manifest_id}` | Exact signed digest. Returns `MirrorSelection`, independently of list pages and original Library copy records. `available: true, model: null` means unknown; unavailable/corrupt storage has `available: false`. Previously authenticated name/count/size hints do not replace current custody or byte verification. |
+| GET | `/preservation/mirror/models/{manifest_id}/review` | Authenticates the original retained manifest, accepted capture keys/threshold and every member's terms/notices without weight IO. Returns a complete `MirrorReview` within 48,000 encoded bytes or refuses entirely. This grants no recipient, registry, runtime or network authority; original opaque card data stays in the archive. |
+| POST | `/preservation/mirror/jobs` | `MirrorRequest` with permanent `owner_id`, `operation_id`, `kind` and the exact reviewed `policy_id` (absent only for initial configuration). Returns a durable `MirrorJob` with HTTP 202. A repeated identical decision observes its original job, including failure/cancellation; changed input refuses. At most two active jobs and 4,096 permanent receipts are admitted. |
+| GET | `/preservation/mirror/jobs` | Optional `owner_id` and `offset` (0–4,096). Returns `MirrorJobsPage` with at most twenty receipts and a next offset; no effects replay. |
+| GET | `/preservation/mirror/jobs/{job_id}` | Exact digest job handle. Returns lifecycle, safe refusal, byte progress and activity only while that exact worker is owned. Historical listening ports never become live after a restart. |
+| DELETE | `/preservation/mirror/jobs/{job_id}` | Cancel the exact active operation and drain its process group before returning a terminal receipt. For an active controller, commit Core's Stop fence and clear running intent before signalling, then record the mirror's pause after drain. Client cancellation retains actual filesystem ownership. Cancelling an old terminal receipt does not pause a newer controller. |
+| GET | `/preservation/mirror/kits/{job_id}` | Download only a successful `prepare_kit` artifact through an enrolled descriptor. Validates the prepared file fingerprint without a full-byte rescan. Returns prepared length, strong digest ETag and attachment headers; supports one byte range and `If-Range` (206), with 416 for unsupported/unsatisfiable ranges. Replacement/modification refuses or interrupts the stream. Recipients still verify original signatures, independent trust and every object. |
+| HEAD | `/preservation/mirror/kits/{job_id}` | Same operator/fingerprint gate and prepared length/digest headers, without reading payload bytes. Does not start a job or extend permissions. |
+| DELETE | `/preservation/mirror/kits/{job_id}` | Body `confirm_job_id` must exactly equal the selected preparation job. Removes only its stopped, enrolled complete/incomplete kit generation; retained models, other kits and sharing policy are untouched. `kit_removed` records the explicit outcome. Interrupted removal stays private/ineligible until explicit retry; restart never resumes deletion. Unexpected entries, symlinks and replaced directory identities refuse. |
+
+`kind` selects one operation:
+
+- `configure`: supply `configuration` with name and explicit disk and daily
+  ingress byte limits, and `egress_daily` / `egress_monthly` upload caps, each a
+  byte count or `null` for no cap. Uncapped uploads are still counted and
+  reported in `usage`, but never refused for volume. On metered or paid
+  hosting an uncapped mirror can use a lot of bandwidth and cost money. Disk
+  allowance is at least 256 MiB and is always bounded.
+  HTTP, IPFS and BitTorrent all default off. HTTP `exposure` is `loopback` or
+  `network`; `port` is 0–65,535. **The exposure setting applies only to HTTP**;
+  selected IPFS/BitTorrent are separate public transports. IPFS also binds the
+  exact previously reviewed `peer_setup_id` and qualified installed runtime from
+  the [peer controls](#preservation-peer-controls). Native `max_active`, session
+  duration/reservation and upload rate are explicit bounded settings. Saving is
+  offline, requires the controller to stop, retains bytes/caches/accounting and
+  clears standing authority. A partial setup failure stays paused and unserved.
+  Optional announcement fields: `public_url` (a credential-free HTTP(S) base URL
+  without a trailing slash), `announce_dht` (also announce a plain-HTTP root
+  URL's address and port on the public BitTorrent DHT), `publish_nostr` (also
+  copy the signed mirror card to third-party Nostr relays) and
+  `announce_disclosure`, the announcement disclosure version the client showed
+  before consent (currently 1). DHT and Nostr need `public_url`. Core announces
+  nothing until a recognized disclosure version is recorded with the
+  configuration it covers: without one the address is saved but no card, DHT
+  announcement or relay publication happens, and the page reports
+  `announce_disclosure_required`. Because the announcement is part of the
+  policy, every later standing grant covers exactly that disclosed
+  configuration. An announced address and the models the mirror probably holds
+  are public; a public mirror is not anonymous.
+  `follow_withdrawals` (default `false`) is the operator's choice whether a
+  catalog withdrawal stops serving. Off, a withdrawal is advisory: the copy
+  keeps serving and the page lists the advisory. On, a withdrawn copy is not
+  served unless the operator acknowledged its advisory. It is part of the
+  reviewed configuration and policy, so changing it clears restart permission,
+  and the page reports it with the rest of the configuration for exact
+  comparison. No catalog publisher, Foxlight included, is a takedown
+  authority; `block` is the operator's takedown. Core's managed mirror
+  currently retains local public copies only and follows no catalogs, so
+  advisories appear only once source following is available.
+- `intake`: supply the reviewed `policy_id` and `intake`, the standing intake
+  policy, or `null` to clear it: `share` (`eligible` or `chosen`), `licenses`
+  (normalized, unique licence identifiers; identifiers that name no licence
+  refuse), `definition` (the licence-definition version reviewed) and
+  `withheld` (exact manifest IDs). It is validated as the core `IntakePolicy`,
+  refuses beside a running controller (`mirror_busy_stop_first`) and is recorded
+  in mirror history. Any effective change clears restart permission exactly as
+  the core does; a change only to `withheld` keeps it and blocks or unblocks
+  those copies. With `share: eligible`, when a publish, receive or import
+  completes and its public copy's signed terms name only listed licences, and a
+  resume controller runs under a valid grant, Core stops that controller,
+  retains the copy (its `MirrorJob` has `admitted_by: intake`) and resumes it,
+  with no new `grant_resume`. Any operator Stop while this runs ends it, and
+  nothing it does afterwards restarts sharing; it keeps the controller until
+  the resumed one is serving, so copies that finish meanwhile are admitted in
+  turn. If its retain fails without changing the grant, Core restores its
+  approval and the earlier sharing resumes; if the policy changed, the mirror
+  stays visibly stopped. Never while paused or left, never for a private,
+  PMF, withheld, already selected or removed copy, never with `share: chosen`
+  or without a policy; such copies are left for the owner's own decision. If
+  Core stops during an admission, sharing stays stopped (nothing replays).
+- `retain`: supply `copy_id`, its exact `manifest_id`, and
+  `confirm_redistribution: true` after reviewing every member's existing public
+  terms. Core rechecks the already accepted public copy and its original keys,
+  pins its directory descriptor and delegates complete copy/verification to the
+  standalone core. Original cards/extensions, signed wrapper and required
+  companions stay unchanged. This creates no catalog, source trust, registry
+  authority, listener or automatic serving. Removed selections require the
+  separate `confirm_reintake: true`; existing block/accounting stay intact.
+- `run`: `public_participation: true` is required for this exact new decision.
+  `mode: finite` runs for `seconds` (1–86,400); it creates no restart intent.
+  `mode: resume` additionally requires Core's separately approved exact unexpired
+  standing grant. Only a successful explicit resume selection retains running
+  intent for later store startup. No serving transport selected refuses.
+- `grant_resume`: separately supply `resume_expires` (absolute Unix time within
+  the next 366 days) and `confirm_resume: true`. It binds policy, model authority,
+  directories, native runtime/routing and budgets. A saved grant alone starts
+  nothing, including after restart. `revoke_resume` clears standing permission;
+  stop an active controller before using this offline control.
+- `model`: select exact `manifest_id` and `action` (`pin`, `unpin`, `block`,
+  `unblock`, `retry`, `acknowledge`, `withhold`, `release`). These live local
+  controls do not alter accepted model keys or reset allowances. `withhold`
+  keeps a copy back from serving and from standing intake (it needs a saved
+  intake policy) and `release` shares it again; neither changes what the grant
+  covers. `acknowledge` records that the operator reviewed a withdrawal
+  advisory; with following on, the copy then keeps serving. Policy/intake/model-deletion work requires the controller
+  to stop first.
+- `recover`: select exact already accepted `manifest_id` and reviewed `policy_id`.
+  This is an explicit stopped-controller offline completion check, distinct from
+  `retry`, `run`, reintake or deletion. The standalone 0.19 verifier authenticates
+  original model keys/terms and every actual object. A retained local intent may
+  restore the unchanged original signed wrapper after a crash before publication;
+  missing/corrupt bytes refuse without fetching. Complete pending copies become
+  retained; pin/block, accepted authority and accounting remain unchanged. Removed
+  selections still require separate reintake. Core clears its standing/running
+  sharing intent before byte work, and successful pending promotion clears the
+  standalone restart grant. No service, network, signing or runtime admission
+  starts. Run verification in the owned cancellable worker: client loss keeps its
+  durable receipt, identical retries observe the original outcome, and Core loss
+  interrupts without replay. After interruption, inspect state and explicitly
+  choose another operation if needed; a completed retained copy can use the kit
+  journey below. An already retained copy is reverified without rewriting its
+  standalone receipt. The `recover` kind in `MirrorRequest`/`MirrorJob` is the
+  feature-negotiation signal for clients connecting to older hosts.
+- `prepare_kit`: select exact retained `manifest_id` and reviewed `policy_id`.
+  No copy handle, caller path, signer or network permission is accepted. It
+  reuses the standalone verifier, preserving exact original wrapper bytes,
+  all card extensions, companions/notices and candidate public trust. Full copy
+  and digest work stays in the owned background worker. Preparation can coexist
+  with an existing controller, and client closure does not cancel it. A
+  successful `MirrorJob.kit` records prepared identity/length/digest; metadata
+  reads do not claim a fresh payload scan. Sealing remains cancellable after
+  the inner kit copy finishes. Core loss interrupts unfinished work without
+  replay or automatic deletion. The kit is plaintext; receiving still needs
+  independent model trust or explicit first-contact key acceptance.
+- `prune`: select exact `manifest_id` and matching `confirm_delete_manifest`.
+  Standalone stopped-owner, blocked/unpinned and shared-object protections apply.
+  Delete only the selected mirror custody; other Library/source/recipient copies
+  remain intact. Source loss, budget pressure, Stop, restart and uninstall are
+  never deletion permission.
+
+Each actual `ModelStoreServer.start()` may resume only a previously running role
+whose saved Core intent, approved standing grant, exact policy, directory
+identities and expiry still agree. Lazy host construction and all GET routes
+start no sharing. Core shutdown drains children while preserving only that prior
+intent. Explicit Stop clears intent and durably fences future restart, including
+when the selected disk is unavailable. Finite jobs and intake do not replay.
+The Node lifetime awaits shielded store cleanup on normal signal shutdown and
+parent-scope cancellation, before event-loop teardown can cancel its owner.
+A failed shutdown can retry cleanup after an incomplete drain is resolved;
+successful closes stay idempotent and cleanup never restarts sharing.
+Shutdown begins withdrawal of finite shares, the persistent mirror, discovery
+and native peers together. Stalled cleanup in one owner does not defer the
+others' initial cancellation; storage/journal ownership remains until drain ends.
+Caller cancellation cannot abandon the owned close before storage/journal release.
+Shutdown-only retry also reconciles a completed failed worker after confirmed
+drain, retaining prior approved resume intent without requiring a user Stop.
+Previous-controller handover is bounded and refuses beside an unowned controller.
+
+`activity` reports an actual owned HTTP port, if selected, and native worker
+count, including preparation and drain. It is neither completed-publication nor
+reachable-replica evidence. Stop clears live observations only after actual
+owned work/group drain. An operating-system filesystem stall may delay metadata
+completion; it cannot release the journal/worker owner early. Budgets and upload
+reservations survive stop/crash/restart and are not refunded by retry.
+
+This adapter currently admits the public preservation-v1 transport profile.
+Direct public PMF transport refuses before selection/copy; the existing PMF
+Preserve/kit/Restore paths remain supported. Standalone Sovereign tools retain
+these same format, trust and operator-deletion checks without Skulk. Public
+transports expose addresses/content identifiers according to their protocol;
+this interface does not establish anonymity or general public reachability.
+
+### Preservation archive format detection
+
+`POST /preservation/plans` includes additive `archive_format` (`pmf-v0.1` or
+`preservation-v1`) in private Preserve/Check/kit-export/Restore reviews. New
+Preserve jobs use PMF; the exact plan binds this choice and the full installed
+selection. Existing legacy plans default to v1 when deserialized. The same
+`POST /preservation/jobs` controls, owner-capture acceptance, separate code
+permission, cancellation and durable expected-outcome acknowledgement apply.
+Kit uploads and download endpoints accept/produce explicit PMF kit v2 or legacy
+kit v1 automatically. PMF source-record review reads bounded authenticated
+metadata and seeks over weights; full import/restore hashes all bytes. Registry
+assurance remains an independent proof check. Generic PMF without the supported
+runtime profile can be recovered with standalone tools, and does not authorize
+Skulk runtime admission. Public sharing still uses reviewed v1 publication.
+
+### Followed model sources and offline discovery
+
+These routes use the same trusted-operator gate as all preservation reads and
+writes. Source roots authorize discovery metadata, not registry provenance,
+model authorship, runtime support, repository code or public sharing. No source
+is pre-enrolled. Obtain a bootstrap file from a supplier you trust. Queries stay
+in POST bodies and the local cache; suppliers never receive search text or the
+installed-model inventory.
+
+| Method | Path | Parameters and behavior |
+| --- | --- | --- |
+| POST | `/preservation/discovery/reviews` | `upload_id` of a completed `purpose: source` transfer. Inspect public bootstrap/root metadata offline, return name, exact endpoints, source/bootstrap digests and a ten-minute `review_id`. Bootstrap files are capped at 256 KiB. Cache interchange and local-file sources use the standalone tools. |
+| POST | `/preservation/discovery/sources` | Exact `review_id`, `confirmed: true`, optional `allow_http` / `allow_private` (both false by default). Trust this reviewed file for discovery only and persist local metadata permissions. Following itself contacts nobody and retains any prior roots/version floors. |
+| DELETE | `/preservation/discovery/sources/{source_id}` | Disable this exact source without deleting verifier floors, evidence or model copies. Returns 204. Stop pending metadata work before enrollment changes; a busy queue refuses. |
+| GET | `/preservation/discovery` | Required `owner_id`, optional `offset` (0–1024). Up to sixteen retained source states and four metadata jobs for that client, with `next_offset`. Reads perform no refresh, probe or replay. |
+| POST | `/preservation/discovery/search` | `query` (up to 500 characters), `offset` (0–1000) and `supplier_offset` (0–16000). Four exact model identities, each with four attributed supplier statements and pagination. Each supplier may include up to eight bounded source-declared `workloads` for browsing; they do not amend signed model cards or grant execution permission. For more suppliers, search the exact `manifest_id` and advance `supplier_offset`. Bounded display projections retain full original signed metadata in the cache. |
+| POST | `/preservation/discovery/jobs` | `owner_id`, permanent `operation_id`, `source_id` and `kind: refresh` or `model_metadata`. Returns 202 before effects. Refresh uses enrolled source permissions. Model metadata additionally requires exact `entry_id`, `manifest_id`, `accept_source_keys: true` and separate optional model-metadata `allow_http` / `allow_private` grants. No local model-file paths are accepted. |
+| GET | `/preservation/discovery/jobs/{job_id}` | Observe the exact retained metadata job. Successful model metadata returns only an invitation `upload_id`; inspect it via the existing offline invitation route, then separately review/authorize receiving and Restore. No weights are fetched by this job. |
+| POST | `/preservation/discovery/jobs/{job_id}/cancel` | Retain stop intent and stop the owned child, with a bounded terminate/kill fallback. A completed atomic source-cache commit wins a late stop. Forced/uncertain exits retain an interrupted outcome for inspection rather than claiming no effects occurred. |
+
+Metadata jobs have their own typed records and client namespace in the existing
+private journal, separate from model-copy/SDK contracts. At most four jobs are
+pending and 1024 exact reservations are retained. Identical request replay only
+observes the original job, including after completion or restart; changing a
+reserved request refuses. Core restart marks unfinished work interrupted and
+never replays network effects. Closing Library does not cancel submitted work.
+
+The known metadata subprocess has a lifetime pipe and a 150-second parent
+deadline, followed by up to seven seconds of stop/terminate/kill escalation.
+Standalone source refresh retains its own 32 MiB body, 128-request and
+cooperative 120-second bounds. Model preparation retrieves only bounded signed
+public manifests with a separate 32 MiB metadata allowance and cooperative
+120-second deadline. Source permissions never become model-download permissions.
+Normal receiving keeps its existing reviewed object-byte/time limits.
+
+Source status distinguishes empty, fresh, retained after error, stale, imported,
+superseded-root and invalid cache evidence. Search remains available offline;
+none of these statuses grants registry assurance. Candidate keys require the
+operator's explicit selected-copy decision and never enter global trust.
+Untrusted/unsupported runtime cards still require the existing Restore checks.
+Direct public PMF network transport is not added by these controls; existing
+public v1 publication preserves complete original card and provenance data.
+
+### Preservation peer controls
+
+These routes share the existing preservation operator/origin boundary. All
+paths are relative to the Core API base. Peer participation is optional and
+uses qualified Kubo 0.43.1, acquired explicitly in Core's private storage or
+supplied through the standalone managed installer/an existing PATH installation.
+No API request accepts a native executable or host repository path.
+
+| Method and path | Input and behavior |
+| --- | --- |
+| `GET /preservation/discovery/peer` | Local `PeerState`: runtime availability, current setup identity, operator-selected contacts/private scope and actual active-session status. No networking or replay. |
+| `POST /preservation/discovery/peer` | `PeerSetup`: `bootstrap` (1–8 unique numeric libp2p contacts), `allow_private` (default false), `confirmed` (explicit Core address/content-exposure acknowledgement). Offline settings only; refuses during an owned session. |
+| `GET /preservation/discovery/peer/runtime?owner_id=CLIENT` | Offline `RuntimeSetupView`: supported managed platform, exact plan and its `plan_id`, and the client's latest setup receipt. The plan lists fixed official HTTPS origins, version, archive/executable hashes and sizes. No acquisition or peer effects. |
+| `POST /preservation/discovery/peer/runtime/jobs` | `RuntimeSetupRequest`: `owner_id`, permanent `operation_id`, exact reviewed `plan_id`, and `confirmed=true`. Returns a Core-owned software setup job. No API accepts a URL, filesystem path, checksum override or executable argument. |
+| `DELETE /preservation/discovery/peer/runtime/jobs/{job_id}?owner_id=CLIENT` | Stop this client's setup job. Returns its retained receipt; poll the offline view until terminal. Cancellation never starts peer networking and never recalls already verified publication. |
+
+Native setup supports managed macOS/Linux ARM64 and AMD64 builds, requires no
+administrator access, and changes no PATH, system packages, source enrollment,
+model trust or code permission. The known acquisition child uses the standalone
+installer's packaged SHA-512 archive and SHA-256 executable pins, free-space
+check, fixed official origins and atomic private generation publication. It runs
+no extraction hooks, installation script or downloaded executable. Core rehashes
+the managed executable before selecting it, then checks its exact version locally.
+Existing runtimes on other supported POSIX platforms can still use PATH.
+
+`RuntimeSetupJob` reports `job_id`, `owner_id`, observed `state`, conservative
+archive `bytes_copied`, creation/update times and a safe `error_code`. Setup is
+separate from model byte jobs and their allowances. It has a five-minute
+cooperative acquisition bound and a 330-second parent worker deadline, with a
+bounded stop/terminate/kill ladder. Parent EOF exits the acquisition child even
+if a resolver or storage call is blocked. Core checks actual pinned managed
+bytes after child exit rather than trusting a success message. Verified atomic
+publication can win a late cancellation race. A crash may leave private staging;
+it is never selected as a complete installation.
+
+Closing Library does not stop installation. The same owner/operation request
+returns its original receipt without replay; changing the request refuses.
+Restart marks pending setup interrupted, preserving identities without another
+download. A new deliberate attempt needs a new operation identity. Retain at
+most 64 setup receipts; exhaustion refuses instead of forgetting authorization.
+Setup shares the native lifetime gate and refuses admission while peers are
+active. Acquisition never configures contacts, starts a peer daemon or grants
+peer exposure. Subsequent source/receive jobs still need their separate grants.
+
+Source-file reviews also accept `foxlight.peer-source.v1`, exposing transport,
+pinned IPNS name and snapshot count. Confirming follows only that exact reviewed
+file; HTTP/private metadata grants cannot authorize peer connections.
+`GET /preservation/discovery` and cached search attribute peer transport and
+pinned historical availability without connecting.
+
+`POST /preservation/discovery/jobs` accepts additive peer fields:
+`transport="peer"`, `allow_peer_network=true`, and the exact current
+`peer_setup_id`. Peer jobs reject HTTP/private-HTTP flags. For `kind="refresh"`,
+`historical=true` explicitly selects only trusted immutable snapshot pins; it
+cannot become fresh authority or lower observed verifier floors. For
+`kind="model_metadata"`, exact source/entry/manifest and candidate-key acceptance
+remain required; only signed metadata is returned as a validated invitation
+upload, before object requests.
+
+Offline invitation review accepts the distinct
+`foxlight.model-preservation.peer-invitation.v1` format. A peer receive plan
+requires `allow_peer_network=true` and `peer_setup_id` in addition to existing
+accepted exact-copy fingerprints, byte/deadline allowance and later start
+confirmation. Transfer scope, model identity, trust and allowance remain fixed
+across explicit resume; reviewed replacement contacts are permitted only within
+that original private-address scope. HTTP v1 defaults retain their serialized
+shape and replay identities. Unsupported/missing runtime, stale setup, absent
+network consent and attempted scope expansion refuse before peer requests.
+
+Peer work runs in known Core-owned workers and receive-only native process groups.
+Closing a presentation client does not stop work. Cancellation/EOF/shutdown drain
+actual native effects; Core restart records interruption without network replay.
+Network addresses/content identifiers remain observable, and native routing/wire
+traffic and block-cache growth are separate from the object-byte allowance.
+
+Discovery jobs remain nonterminal while owned request cleanup holds their source
+serialization lock. Core publishes the final receipt only after that cleanup
+scope exits and the lock is released, so a client can immediately Unfollow after
+observing completion. Cleanup failures cannot publish a successful receipt.
+
+### One-file model handoffs and finite peer sharing
+
+`kind: peer_share` selects an exact already-public `copy_id`/`location_id`.
+Review requires `public_network: true`, `allow_peer_network: true` and the exact
+`peer_setup_id` from locally confirmed numeric contacts/private-address scope.
+`listen_port` stays zero and `advertised_url` must be absent; the native worker
+chooses its listener. Duration and upload threshold use the existing finite
+sharing controls. A separate start still needs `public_participation: true`.
+No imported file, source signature or receiving consent starts a mirror.
+
+Review budgets simultaneous export staging and fresh native-cache space on their
+actual volumes, combining demands on a shared device. Planning uses Core's owned
+IO executor so slow archive checks leave other control work schedulable. The
+worker rechecks before staging and immediately before native import; capacity
+checks do not reserve disk space against other writers.
+
+Core creates a fresh job-owned mirror repo and supervises its actual native
+process group under the shared runtime gate. Its independent peer worker
+monitors native upload usage during complete public-closure preparation. It
+cannot adopt the receiving cache or old pins. Acquisition/configuration and
+another peer session wait or refuse while that gate is held. Ordinary HTTP and
+BitTorrent jobs retain their existing independent serving slots.
+
+Job `sharing.accounting: observed-peer-wire` identifies observed native wire
+bytes, including routing overhead; this is a stop threshold with in-flight
+overshoot, not a hard quota or payload-only counter. `handoff_sha256` appears
+only after a complete handoff is written. It is an export receipt, not proof of
+reachability, independent custody or anonymity. Stop/expiry/Core loss drain
+native serving; restart never replays it. Core confirms stopped only after the
+native group drains. The source copy, exported file and native cache remain.
+Explicit stopped-job temporary-file cleanup may remove the native cache; it
+preserves the archive and exported handoff. Physical deletion remains an
+operator decision.
+
+Invitation-purpose uploads also accept `foxlight.model-preservation.handoff.v1`.
+Offline preview returns optional `contacts` as untrusted suggestions without
+saving Core settings or granting private/network/model/code access. Source-purpose
+uploads accept a wrapped peer source within their existing 256-KiB bound;
+source review returns the unchanged inner peer/source identity and optional
+contact suggestions. Following retains the original TUF authority/floors and
+starts no network. A model handoff is refused as a source and vice versa.
+Legacy HTTP/peer invitations and source files retain their prior behavior.
+
+Recipients still independently authenticate exact-copy fingerprints and approve
+network scope before receiving. All required bytes, original card fields and
+signed provenance are preserved; registry roots, repository-code permission,
+deletions/tombstones and complete companion recovery keep their existing checks.
+The portable file and standalone tools require no Skulk. Public network
+publication currently uses the supported preservation-v1 bridge; unsupported
+PMF-only profiles are refused without losing retained data.
+
+
+### I2P HTTP preservation jobs
+
+Compatible development Core exposes the standalone 0.15.1 receive-only I2P HTTP
+pilot through its existing operator-gated preservation routes. Library UI adoption
+is a separate component release; API availability is not a native installer or
+full end-user qualification. A separately operated trusted I2P HTTP proxy must
+already be listening on the Core host. No router is installed, adopted, started,
+stopped or reconfigured, and a listening port does not authenticate its software.
+The pilot is not qualified anonymity or broad hostile-network reliability.
+
+`POST /preservation/discovery/sources` additionally accepts `allow_i2p: true`,
+`i2p_proxy: {"host":"127.0.0.1","port":4444}` and optional `i2p_endpoints` (at
+most eight canonical `http://HASH.b32.i2p` bases). The host must be numeric
+`127.0.0.1` or `::1`; port is 1–65535. These choices cannot accompany
+`allow_http`/`allow_private` or a peer source. If endpoint overrides are omitted,
+only supported I2P hints from the original bootstrap are selected. Absence of an
+I2P locator refuses without a connection. Following remains offline and leaves
+the original bootstrap/root/version floors intact. The protected connection
+policy is persisted before source membership, so an interrupted follow cannot
+silently leave direct-only membership. Unfollow retains this local preference;
+re-following it without explicit I2P settings refuses rather than downgrading.
+Use a new offline source review to deliberately change its proxy or locators.
+
+`GET /preservation/discovery` adds `i2p_available: true` for schema support,
+not proxy health. Each protected source projects `transport: "i2p"`, its
+`i2p_policy_id` and numeric `i2p_proxy`. Cached search attributes that transport
+without contacting the source. Private endpoint policy remains outside replicated
+State; source/cache export does not grant another receiver local network consent.
+
+`POST /preservation/discovery/jobs` uses `transport: "i2p"`, `allow_i2p: true`
+and the source's exact `i2p_policy_id` for both `refresh` and `model_metadata`.
+Other transport grants and historical-peer choices are refused. The parent and
+known worker independently bind the selected policy before network IO; policy
+change, removal or unsupported routes refuse without direct fallback. Source
+updates retain stock TUF authentication, expiration/rollback floors and last-good
+cache. Model metadata still needs exact entry/manifest selection and separate
+`accept_source_keys`; source trust never becomes registry or global model trust.
+Only canonical I2P model mirrors are used. Existing status/cancel endpoints,
+finite worker ownership, EOF/cancel drain and restart-without-replay apply.
+
+`POST /preservation/plans` with `kind: "receive"` additionally accepts
+`allow_i2p: true` and an exact `i2p_proxy`. This is separate from metadata consent,
+copy-scoped key acceptance and the final governed start. It cannot carry direct
+HTTP/private-address or peer grants. Only canonical I2P hints are retained from
+the unsigned invitation routing list; the original upload, signed envelope,
+model/card data and provenance remain intact. A plan without an I2P mirror
+refuses. Its `receiving` policy reports `transport: "i2p"`, the exact proxy,
+byte/deadline allowance and effective mirrors. It starts no router, payload swarm,
+mirror or runtime model admission. The selected proxy can observe request paths
+and timing; I2P endpoints may link a client destination. Search remains local.
+
+A stopped I2P receive must be re-planned with the same `resume_job_id`,
+`allow_i2p: true` and unchanged proxy. Missing or changed proxy confirmation
+refuses, as do changes to the original allowance, deadline or other immutable
+inputs. The existing `POST /preservation/jobs/{job_id}/resume` then reuses the
+same private stage and cumulative charges. Stop/Core loss retains files; restart,
+source withdrawal and transport failure do not replay work or delete a copy.
+Existing registry/code-authority decisions apply separately to later Restore.
+Default I2P fields are omitted from existing HTTP/peer request/receipt projections.
+
+This direct transport currently receives legacy signed archives; PMF kits retain
+their independent offline/peer paths. See the standalone
+[I2P HTTP contract](https://github.com/Foxlight-Foundation/foxlight-model-preservation/blob/v0.15.1/docs/i2p-http.md)
+for route restrictions, router trust and qualification limits.
+
+The retained receive preview at `GET /preservation/jobs/{job_id}/invitation`
+also includes a read-only `receiving` policy. It exposes the original local
+transport, numeric I2P proxy and finite limits so a UI can show an interrupted
+job after reload. It neither renews network consent nor changes the original
+signed reference. Fresh uploaded invitation previews omit this local field;
+a recipient must still explicitly confirm the exact I2P policy to Resume.
+
+
+### Experimental capability chat gateway
+
+#### Client-owned continuation (experimental)
+
+Continuation is an explicit opt-in on **POST** `/v1/chat/completions`. Ordinary
+full-history clients retain the existing gateway contract. A native model or a
+capability without an advertised continuation destination refuses this opt-in.
+
+`inference_capability.continuation` in **GET** `/v1/models` advertises the contract,
+authorization, exact `target`, callable version, proof header and receipt path.
+The destination must declare `chat.continuation@0.1.0`,
+`caller.ed25519@0.1.0`, and `inference.chat=<chat-id>@0.2.0`, and share the actual
+local provider instance with that exact chat callable. Ambiguous relationships
+refuse. Existing v1/v2 catalog serialization is unchanged.
+
+Each client generates its own Ed25519 key and separately obtains capability-owner
+approval of its **public** key, models and expiry. Core never generates this
+identity, reuses its gateway key for it, or receives the client's private key.
+Direct owner API access remains required; paired-device/LAN access does not
+inherit continuation authority.
+
+Send `Skulk-Continuation-Proof` as unpadded base64url of a UTF-8 JSON object
+`{caller_id, request, signature}` (at most 4,096 header characters). `caller_id`
+is the approved 32-character lowercase hexadecimal ID; `signature` is the
+128-character lowercase hexadecimal Ed25519 signature. Sign canonical JSON of
+`{caller_id, request}` with sorted object keys, ASCII escaping, no whitespace,
+and no nonfinite numbers. Expiry uses Python JSON float representation, including
+`.0` for whole values; browser clients use an exact fractional epoch timestamp
+to avoid an integer/float serialization mismatch. The `request` contains:
+
+| Field | Meaning |
+| --- | --- |
+| `contract` | Exactly `chat.continuation@0.1.0`. |
+| `mode`, `handle` | Both fields are required in the signed object: `start` with explicit `handle: null`, or `continue` with the exact prior `ct1_` plus 64-hex handle. An omitted handle is rejected before dispatch, so validation cannot silently insert a signed field. |
+| `conversation_id` | Explicit random 64-hex conversation identity. |
+| `target` | Exact advertised `target_node`, `callable_id`, 16-hex `descriptor_revision`, and provider model slug. Callable version is fixed to `0.1.0`. |
+| `body` | `size_bytes` (2 bytes–16 MiB), lowercase SHA-256 `sha256`, and `media_type: application/vnd.skulk.chat-request+json` of the **original HTTP body**, including its exact public `model` ID. |
+| `nonce`, `expires_at` | Fresh 64-hex attempt ID and finite Unix admission deadline within the next 60 seconds. |
+
+Serialize the HTTP body once, sign its byte digest and length, and send those same
+bytes. Whitespace and Unicode encoding are preserved. Full public message history
+is required, including matching earlier assistant text/tool calls and tool results.
+The API checks exact body/destination/deadline and hard inference policy; the
+capability independently verifies the registered client signature, current scope,
+revocation, history and storage before any provider request. No normalization,
+fallback, destination migration or automatic retry occurs.
+
+Chat persists each verified public assistant round together with its receipt,
+and saves client tool results with the next pending attempt before dispatch.
+Received output remains available after lost terminal delivery; recovery still
+requires an exact committed-history match. A receipt lookup cannot overwrite a
+newer pending attempt that began while the lookup was in flight.
+
+Successful collected JSON includes `skulk_continuation`. For SSE, that field is
+on the final successful finish chunk before optional usage and `[DONE]`. It
+contains only `contract`, `conversation_id`, opaque `handle`, public-history
+`{count, sha256}`, original `request_nonce`, and checkpoint `expires_at`. Success
+and this receipt are withheld until semantic commit and transport completion.
+Failures can include a fixed `error.continuation_error` category such as
+`scope_mismatch`, `history_mismatch` or `recovery_required`; no provider state is
+returned. An early authentication refusal survives input half-close races.
+
+**POST** `/v1/chat/continuation/receipt` accepts a fresh `{caller_id, request,
+signature}` JSON proof under the separate `chat.continuation.receipt@0.1.0`
+request contract. Its request contains the same `conversation_id` and exact
+`target`, original `request_nonce`, a fresh query `nonce`, and admission
+`expires_at`. Signing rules are identical. No media/body reference or generation
+parameters are accepted. It returns `{receipt, error}` with exactly one non-null:
+a current committed receipt or a bounded capability refusal. Invalid/changed
+destinations return 409; invalid deadlines return 400; uncertain/invalid transport
+returns 503. Direct owner access and independent client authorization still apply.
+A half-close, receive, iterator-close or provider-cancellation failure also returns
+the fixed 503 uncertainty response, without publishing a semantic receipt. Lookup
+has a 30-second deadline and bounded cleanup; provider cancellation is attempted
+even if closing its output iterator fails. Receipt cleanup requires an
+acknowledgement from the selected provider, including a successful, matching HTTP
+result for a remote provider; a missing peer or unsuccessful response is
+uncertainty. Ordinary chat retains best-effort cancellation. Disconnect cancellation remains
+cancellation, and none of these failures authorizes an inference retry.
+A recovered receipt cannot recover lost assistant text. Do not invent that text
+or replay inference; continuation still requires the matching committed history.
+
+Streaming retains bounded frames and imposes no aggregate generation ceiling.
+Collected responses have a separate 262,144 serialized-delta-character memory
+guard and return `response_too_large` when exceeded; use streaming for larger
+responses. This guard is separate from capability-owner output allowances and
+provider limits. The existing whole-call deadline and provider frame bounds apply.
+
+In dashboard Chat, **Conversation continuity** appears for an advertised
+destination. **Get browser public key** creates or reads a nonextractable
+Ed25519 key in origin-local IndexedDB. Approve only its public key in the
+capability's management page, then paste the returned public enrollment JSON
+and select **Enable for this conversation**. The dashboard checks the approved
+key, model, destination and expiry. It does not proxy management cookies or CSRF
+across origins. Existing conversations can explicitly opt in using full history.
+
+Public grants, attempt IDs and receipts live with the conversation metadata;
+private keys and provider/account state do not. A pending attempt is durably
+recorded before dispatch. Chat preserves exact public assistant/tool turns and
+summaries separately from display text, checks their fingerprint before accepting
+a receipt, and requires a clean SSE terminal plus EOF. Reload, cancellation or
+missing delivery cannot silently replay an attempt. **Recover receipt** performs
+only the signed lookup and verifies retained public history; missing assistant
+text remains blocked. **Use full history instead** explicitly abandons this
+continuation and starts a fresh provider context on the next request. Editing or
+deleting committed messages likewise requires an explicit new context.
+
+Chat coordinates same-origin tabs using browser Web Locks on HTTPS or localhost.
+In secure contexts, one tab owns a conversation through preparation, streaming,
+client tools and final persistence; other conversations can proceed independently.
+Ordinary chat over private-network HTTP remains supported with transactional
+persistence and per-tab submission ownership. Protected continuation and shared
+cross-tab writer ownership require HTTPS or localhost. Another tab shows
+that ownership and retains its draft. All durable saves atomically merge changed fields in an IndexedDB transaction,
+refusing stale history or receipt changes. Before sending,
+a tab adopts current saved state. Continuation and document preparation must be
+acknowledged before their drafts are cleared or inference is submitted; ordinary
+native image requests retain their existing storage-independent input bounds.
+
+The authoritative snapshot lives in browser-local IndexedDB
+`skulk-chat-history-v2`. A `skulk-chat-v2` localStorage mirror is a startup cache;
+its quota or delayed cross-renderer visibility cannot authorize a stale write.
+The first transaction imports legacy history if no current snapshot exists.
+Older tabs cannot replace the committed snapshot through legacy writes; reload
+all tabs after upgrading to share current history. Migration does not delete the
+legacy snapshot. Authoritative storage failure is visible and preserves the last
+saved transaction; new durable preparation is refused until it succeeds. Browser
+storage quota still applies. Committed revisions fence out-of-order refreshes;
+closed-tab ownership is detected without retrying inference. Temporary database
+failures retain ordinary edits in the current tab until they can be saved. If
+another tab deletes the active conversation or changes its model, sending pauses
+until you explicitly choose or start a conversation; your draft is retained.
+Switching models selects or creates a separate conversation even when the old
+one is empty. A conversation ID retains its original model. Receipt recovery
+checks public history again after acquiring ownership and refreshing storage;
+it cannot acknowledge a receipt against newly changed history.
+
+**Retained local edits** appears when a conflicting ordinary conversation edit
+can be saved separately. **Review versions** shows your local messages alongside
+the saved history. **Save as separate conversation** creates a new conversation
+with the same explicit model and visible messages/documents, with continuity
+off. It carries no old pending attempt, client grant, receipt, opaque tool history
+or origin binding. **Use saved version** discards only the retained local copy;
+**Accept deletion** adopts a conversation's deletion by another tab. These
+choices are atomic: storage refusal or another tab resolving the same record
+cannot report a successful fork or silently discard either version. Independent
+conversations continue after conflict quarantine. Up to 64 local versions are
+retained without automatic expiry; resolve existing records before saving more.
+If browser storage cannot retain a conflict, keep the current tab open until
+storage recovers: in-process edits are not a successful durable save.
+Message, attempt and receipt writes requiring acknowledgement refuse when they
+conflict with a pending ordinary edit; quarantining that earlier edit cannot
+acknowledge a new mutation. Recovery controls remain available without a ready
+model or an active canonical conversation.
+
+History, document bytes and retained versions now share schema version two of
+`skulk-chat-history-v2`. Legacy document import is resumable and retires the old
+blob database only after copying completes. Reload older dashboard tabs after
+this upgrade; their schema-one writers cannot overwrite current history. Newly
+submitted documents have durable staging ownership and a 24-hour unused lease.
+Cleanup atomically checks canonical and retained references, preserving referenced
+documents regardless of age and active foreign staging until expiry. If cleanup
+wins before an expired staged document is committed, publication refuses and the
+draft remains available; it never saves a dangling reference or submits inference.
+Unreadable reference metadata preserves document bytes and surfaces a cleanup
+failure. Browser keys remain in their separate nonextractable-key database.
+
+Recovery/reset controls remain visible for retained continuation state even after
+a destination withdraws its advertisement. New enrollment still requires a current
+advertisement. Stop during a client tool preserves the last submitted attempt;
+no following model nonce is published for an already canceled request. If Stop
+occurs during pending storage before HTTP dispatch, Chat restores the preceding
+attempt. A failed restoration preserves the pending fence rather than claiming
+the request is safe to repeat.
+
+
+**GET** `/v1/inference/gateway` returns `contract: chat.completions@0.1.0`
+and this API host's Ed25519 `public_key`. It accepts no parameters and exposes
+no private signing key or provider credential. The key grants no permission;
+a separately installed capability must hold an explicit owner delegation.
+First use atomically publishes a complete, owner-protected key; concurrent
+requests retain the same identity, and interrupted creation can be retried.
+Key storage uses the shared protected-file implementation on POSIX and Windows:
+owner-only directory/file custody, refusal of links, bounded reads and durable
+publication without replacing a concurrent winner. Unsafe or malformed existing
+keys return HTTP 503 without rotating the identity. Windows uses protected
+owner/SYSTEM access lists; this does not enable Windows capability hosting.
+
+**GET** `/models` and **GET** `/v1/models` additionally list fresh, owner-enabled
+capability models with namespaced IDs `capability/<callable-id>/<model-slug>`
+and an `inference_capability` object containing processing domain, usage class,
+usage label/link and expiry. They are separate from mounted instances and are
+omitted from the `status=downloaded` filter. Discovery reads bounded cached
+catalogs concurrently from up to eight local installed providers with five-second
+individual and six-second aggregate deadlines; completed reads survive expiry.
+The individual budget includes managed-owner IPC and schema validation, so a
+normal cached read can finish without restarting a healthy capability.
+Overlapping callers share one discovery result instead of competing for a
+managed owner's single call slot. Waiting and discovery share the same overall
+budget. A later non-overlapping request reads afresh; this does not retain a
+provider catalog after its next successful withdrawal.
+Transient `overloaded` or `provider_error` refusals permit at most three attempts
+inside the same individual budget. Only cached discovery is retried; generation
+is never automatically replayed. A successful empty result withdraws immediately.
+It does not fetch an
+upstream account catalog or token. Missing/stale catalogs withdraw availability.
+The dashboard withdraws cached capability choices at their advertised expiry
+even when catalog polling fails. Its native artifact download picker excludes
+these delegated choices; they remain available in the chat selector.
+
+The `inference_capability.features` list describes the enabled serving path.
+On the 0.2 contract, `text_file_input` permits inline UTF-8 `.txt` files and
+`pdf_input` permits inline PDFs. Missing features do not imply support; the
+legacy 0.1 contract cannot advertise either document feature. Provider policy
+and model validation still apply independently at admission.
+
+Chat's attachment picker follows these features. Documents are limited to eight
+per request including history, at most 8 MiB each, within the whole encoded
+request bound. Submitted document bytes are kept in browser-local IndexedDB;
+conversation metadata stores handles rather than embedding them in localStorage.
+Follow-up turns hydrate the original bytes. Missing files, storage failures,
+unsupported destinations and oversized histories stop submission with a visible
+error. Deleting messages/conversations removes their document references and
+local document data; old crash-abandoned submissions are cleaned after a day.
+This browser store is not an API upload service or a shared fabric file store.
+
+**POST** `/v1/chat/completions` accepts these exact IDs with ordinary `messages`,
+`stream` and `stream_options.include_usage`. Provider-supported request controls
+and full conversation history pass to the capability for independent validation.
+Unsupported controls are refused by that provider rather than silently ignored.
+The optional `inference_policy` accepts `allow_external`, `local_only`, or
+`included_only`; local-only rejects nonlocal catalogs, and included-only rejects
+usage outside `none`/`included_only`, with 403. Unknown request fields return 400
+Legacy `chat.completions@0.1.0` providers retain a 48 KiB signed-input bound.
+For `chat.completions@0.2.0`, the gateway signs the exact UTF-8 request-body length,
+digest and media type, then sends those bytes over the existing Fabric media
+channel in packets of at most 1 MiB. Encoded HTTP input is limited to 16 MiB;
+the selected provider can advertise a smaller bound. Oversize input returns 413
+before provider submission. When both versions are available for one callable,
+discovery prefers 0.2 without duplicating its model IDs. Requests are never
+automatically downgraded or replayed after admission.
+
+For supporting capabilities, user-message content may include
+`{"type":"file","file":{"filename":"notes.txt","file_data":"data:text/plain;base64,..."}}`.
+These inline attachments are interpreted and independently validated by the
+capability. No gateway file upload service, local-path resolution or remote-file
+fetching is provided. Native text/vision execution refuses document parts with 400
+before normalization. Catalog availability alone does not establish that every
+model accepts every document type. Input transfer has a 30-second phase deadline
+inside the existing whole-call deadline; disconnect or upload failure cancels
+the provider and retires the receiver before a response iterator is created.
+Both wire modes cap accumulated serialized delta characters at 262,144; overflow
+closes the provider stream and returns an `output_limit` error before forwarding
+the exceeding delta.
+
+Capability inference requires the direct owner dashboard authority used by plugin
+owner administration: same-origin `Origin` (or Referer),
+`X-Skulk-Dashboard: pairing-v1`, and a direct localhost or verified Tailscale peer.
+Ordinary LAN, forwarded, relay and paired-bearer requests cannot inherit it.
+Native mounted-model inference retains its existing behavior. A missing or no
+longer delegated capability model returns 404; discovery/start failure returns
+503. Public-key creation/read failure also returns 503.
+
+The gateway signs exact request/target/catalog facts with a one-use nonce and
+short expiry. The capability independently enforces its owner policy and account
+scope before upstream submission. Streaming emits standard text, reasoning and
+function-call deltas, optional usage, and requires both provider and transport
+completion before a success finish and `[DONE]`. Errors after headers emit a
+bounded error object without a success terminator; non-streaming collection uses
+the same cancellable transport and returns an error JSON body on such failure.
+Client disconnect closes the provider session and retires its local receiver,
+including closure immediately after the first assistant-role event. No provider-specific account
+integration, TTS engine or tool executor is added to Core. The dashboard's normal
+code rendering, client tool handling and mounted speech playback compose with
+these text streams. This adapter does not expose capability models through the
+instance-constrained, Responses or Claude adapters.
+Rejected provider events or invalid function-call deltas abort the dashboard's
+active HTTP request so the provider cancellation path runs without waiting for
+further output.
+
+## Installed native capability reads
+
+These routes admit installed applications that explicitly select the public
+`skulk.calls/1` profile and have a compatible owner host bridge. They currently
+serve local unary reads. Discovery does not enroll an application or grant it
+execution authority. Existing managed inference and legacy plugin routes retain
+their separate contracts.
+
+Every route requires direct owner dashboard authentication: an actual loopback
+or verified Tailscale socket peer, `X-Skulk-Dashboard: pairing-v1`, and an `Origin`
+or `Referer` matching the request URL's scheme, hostname and port. Paired bearer
+credentials, relay ingress and forwarding headers are refused with 403. The
+original principal is this node's direct owner realm, rather than an individual
+human or an identity supplied in the request body.
+
+| Method and path | Parameters and behavior |
+| --- | --- |
+| `GET /v1/native-capabilities` | Return ready installed native unary read descriptors, their full descriptor revisions, signed runtime digests, actual child node IDs and current process incarnations. Each declaration must match its signed installed manifest and current publisher trust. At most 64 registered installations are probed concurrently across the host, under a shared three-second observation deadline per discovery request; cancellation cleanup may add up to three seconds. Each installation admits one probe at a time before reserving shared slots, so duplicate waiters cannot consume other owners' capacity. Slow metadata verification retains one bounded task and installer fence per installation after an observer times out; completed results are not cached and shutdown drains workers. Invalid, unavailable or unfinished owners are omitted, preserving successfully verified results in installed-path order. Discovery uses the installer's 512 KiB signed-envelope bound and grants no authority or stale cached capacity. An unavailable service returns 503. |
+| `GET /v1/native-capabilities/policy` | Return `protocol`, `revision`, `enabled` and `grants`. The initial policy is disabled, has no grants and uses a zero revision. An unavailable service returns 503. |
+| `PUT /v1/native-capabilities/policy` | JSON object containing `expected_revision`, `enabled` and a `grants` array of at most 64 exact enrollments. Each grant contains `plugin_id`, `runtime_digest`, `capability_id`, `version`, `descriptor_revision` and `processing_domain: "local"`. Enabling requires each grant to match a live signed unary read. Every successful update creates a new revision, fences queued contexts and cancels active work. A stale revision, conflicting update or unavailable enrollment returns 409. Disabling remains possible while applications are offline. |
+| `POST /v1/native-capabilities/{plugin_id}/{capability_id}/{version}/call` | Send an exact raw JSON object with `Content-Type: application/json`. Path parameters select one enrolled live implementation. Optional `timeout_seconds` defaults to 10 and must be greater than zero and at most 30; it covers admission, discovery and execution. Return the application's JSON object. Caller, policy, root and parent fields in user data or custom headers confer no authority. |
+
+Call input and output use the native profile's 16 MiB raw body bound. Concurrent
+byte/frame admission is a host resource bound, separate from request allowances
+or inference output settings. Content-type refusal returns 415, an oversized
+input returns 413 and invalid path/query/model parameters return 422. An
+unavailable or uncertain execution returns 503 with a no-replay message. Calls
+are never automatically retried. A lost reply cannot establish that execution
+never happened. HTTP disconnection cancels and drains the active call tree.
+
+The operator enrolls trusted signed code as a local read. This same-account
+process boundary is not an OS sandbox against malicious installed code. It does
+not admit governed/write operations, inference routing, native streaming,
+remote Fabric calls or paired-client native grants. Native context parsing alone
+never authenticates a caller or authorizes a delegation.
+
+### Native inference caller access
+
+On a compatible experimental host, open **Settings → Inference access**. Review the signed capability choices for this dashboard or a separately created API client, explicitly enable approved inference access, and save. Read and inference effects and external processing are shown separately. This is immediate access management, independent of the general Settings draft. Account connection and model selection remain in the capability. New client keys are disclosed once, remain unprivileged until separately approved, and can be revoked here. Updates need approval for the exact new release. A stale save returns a conflict: reload and review instead of automatically replaying it. Retained permissions for revoked callers can be explicitly removed.
+
+The native inference adapter explicitly selects signed runtime envelope 5,
+release envelope 3, `skulk.calls/2` and `skulk.composition/3`. It keeps original
+caller authentication separate from publisher trust, application readiness and
+provider accounts. Existing read, operator and chat endpoints retain their own
+authentication and invocation contracts.
+
+Owners manage access using the direct dashboard authority described above.
+Management bodies are authenticated before parsing, limited to 128 KiB and have
+a ten-second upload deadline. Responses use `Cache-Control: no-store`.
+
+| Method and path | Parameters and behavior |
+| --- | --- |
+| `GET /v1/inference-access/owner` | Return the currently authenticated direct-owner `principal` fields (`identifier`, `kind`, `issuer_node_id`) using this host's durable manager-profile issuer. Metadata only: no credential, permission or provider identity is created. Direct-owner authentication and no-store headers apply; stale/unavailable host custody returns 503. |
+| `GET /v1/inference-access/clients` | Return `revision` and enrolled client metadata: server-issued `identifier`, owner `label` and optional `expires_unix_ms`. No bearer, bearer digest or digest seed is returned. Unavailable custody returns 503. |
+| `POST /v1/inference-access/clients` | JSON containing `expected_revision`, `label` (1–128 characters), and optional future `expires_unix_ms` (integer Unix milliseconds; omission/null adds no scheduled expiry). Return 201 with `client`, new `revision` and a standard bearer `token`, disclosed once. The new client has no execution permission. Stale revisions, expired requests or unavailable enrollment return 409. At most 256 active credentials are retained. |
+| `DELETE /v1/inference-access/clients/{identifier}` | JSON body containing `expected_revision`. Remove that exact credential lifetime and return the new inventory. Stale revisions or unknown clients return 409. Revocation shares the owner's physical dispatch fence and cancels active caller work through bounded authority observation. |
+| `GET /v1/inference-access/policy` | Return `protocol: 1`, `revision`, `enabled` and `callers`. An absent policy is disabled with no callers and a zero revision. Provider login and legacy read enrollment do not enable it. |
+| `PUT /v1/inference-access/policy` | JSON containing `expected_revision`, `enabled`, and up to 64 `callers`. Each entry contains `principal: {identifier, kind, issuer_node_id}`, exact `grants`, and optional positive `maximum_seconds`; null adds no owner duration ceiling. A grant contains `plugin_id`, signed `runtime_digest`, persisted child `node_id`, `capability_id`, `version`, full `descriptor_revision`, `behavior` (`read` or `inference`), `processing_domain` (`local`, `private_site`, `external`) and signed `io_mode`. At most 64 grants are retained across the policy. Enabling verifies current credentials and exact selected signed declarations, including persisted child identity, independently of readiness. Disabling may retain stale entries for inspection. Stale, mismatched or unavailable enrollment returns 409. |
+
+The direct owner's principal is `{identifier: "direct-owner", kind: "operator",
+issuer_node_id: <serving Core identity>}`. An enrolled client's identifier is
+`client:<server-issued identifier>` with kind `client` and that same authenticating
+Core issuer. Neither is read from prompts, custom caller headers or provider
+account claims. Client creation and permission enrollment are separate changes.
+Changing a signed runtime or descriptor requires an explicit new enrollment.
+
+### Exact native inference invocation
+
+The matching SDK 1 owner/Core candidate also allows an admitted capability to
+delegate a streaming child under the original caller. This uses the protected
+owner channel, not a new HTTP endpoint. The child must be an exact allowed
+destination with current permission and compatible signed declarations. Its
+duration intersects any parent, request, caller and signed owner ceilings;
+absent ceilings add no generation cap. Revocation or disconnect drains owned
+work, and a media terminal alone cannot complete the parent before target
+control and cleanup finish. This requires the matching owner candidate;
+previously issued native packages do not acquire this feature implicitly.
+
+Invocation accepts an authenticated direct owner or an enrolled
+`Authorization: Bearer <token>` client. Bearers require a direct HTTPS connection,
+an actual loopback socket, or a verified Tailscale peer. Forwarding headers,
+duplicated/invalid credentials and operator-relay ingress are refused. Invalid
+credentials never fall back to direct owner authority. A client cannot administer
+enrollment, and owner access does not inherit another client's permissions.
+
+| Method and path | Parameters and behavior |
+| --- | --- |
+| `GET /v1/native-inference` | Observe exact signed, selected, ready inference/read destinations and their current child incarnations. Owners may inspect all declarations for enrollment; clients see only their permitted destinations. A listing includes the full descriptor, target, signed runtime, optional signed `inference_seconds` ceiling and signed-derived `startup_seconds`, `stream_seconds` and `cleanup_seconds` resource bounds. Stream modes appear only when the actual owner and reader support them. Discovery uses shared bounded host admission; unavailable owners supply no executable capacity and discovery grants no permission. |
+| `POST /v1/native-inference/{plugin_id}/{capability_id}/{version}/call` | Send the exact JSON object as raw `application/json`. The path selects an exact implementation. Optional positive finite `timeout_seconds` adds a request duration ceiling; omission adds none. Intersect request, current credential, per-caller owner and signed application ceilings. Return the application's JSON object. Both Core and owner verify original caller, effect, domain, runtime, descriptor, mode, request bytes and active parent bindings. This adapter admits unary `read`/`inference`, including authorized delegation between installed applications. It does not select a model or implement a router. |
+
+JSON input and schema-validated results obey the frozen portable/2 64 KiB
+value bound. Larger request content uses declared caller input media. Uploads have an
+independent ten-second deadline. Resource, health and partial-I/O bounds do not
+become generation timeouts or request allowances. Unsupported modes and governed
+effects are not advertised by this adapter. The JSON call endpoint remains unary;
+qualified stream modes use the separate WebSocket contract below.
+
+#### Native models in Chat and the unified API
+
+The experimental native chat adapter uses the same protected broker as the
+exact native inference endpoints. `GET /models` and `GET /v1/models` append
+caller-authorized native model entries unless `status=downloaded`. Responses
+are `Cache-Control: no-store`. The caller needs exact current grants for the
+metadata read and chat destination. Invalid or dummy API keys contribute no
+native models and do not become owner authority; ordinary local model listing
+continues. Direct dashboard reads send `X-Skulk-Dashboard: pairing-v1` and must
+meet the existing protected peer/origin rules. Enrolled clients use their own
+bearer. Native discoveries are never shared through an owner-wide caller cache.
+
+Model addresses have the form
+`native/{plugin_id}/{native_capability_id}@{version}/{model_slug}`. They select
+an explicit implementation, not a task classifier or model router.
+`POST /v1/chat/completions` accepts that address in `model` with normal chat
+parameters, streaming or collected responses, function tools and declared media
+features. Unknown request fields are refused. Hard `local_only` and
+`included_only` inference policies still apply. Authentication failures return
+401/403; an unavailable or unauthorized model returns 403. Each call pins the
+entire freshly observed runtime/child/declaration and independently checks
+current caller permission at dispatch and physical delivery. An application may
+refuse a request before accepting its input body. Core stops uploading and exposes
+that refusal only after validating the original output terminal, end and control
+completion. Unaccepted input cannot produce a successful response or receipt;
+missing or invalid transport completion remains an uncertain outcome. No inference call
+is automatically retried or redirected to a legacy address.
+
+`POST /v1/chat/continuation/receipt` accepts the existing independently signed
+receipt JSON plus optional query `native_model`, the exact discovered native
+model address. With that query, metadata and continuation grants are required;
+the gateway chat grant is not needed for a receipt-only lookup. Omitting it
+selects the existing owner-only legacy transport. A native refusal never falls
+back. The model's continuation metadata includes `native_model` separately
+from the application's signed `target`. Native transport identities remain
+full 64-character digests; existing application proof revisions remain their
+independent 16-character identities. Application signatures, account/settings
+policy, nonces and continuation authorization are still enforced by the app.
+
+To expose these contracts, signed native annotations declare
+`inference.envelope=skulk.application-envelope@1.0.0`, an opaque
+`inference.envelope.contract`, and independent `inference.application.id`,
+`.version` and `.revision` values. The envelope is exactly
+`{"contract": "<opaque contract>", "revision": "<application revision>", "payload": {}}`.
+The existing generic `inference.catalog`, `inference.contract`,
+`inference.authorization` and `inference.chat` annotations identify supported
+catalog/chat/continuation roles. Metadata and callable declarations must belong
+to the same plugin, signed runtime, child and incarnation; their application
+bindings and processing domains must match the catalog. These annotations do
+not grant permission or replace native or application schema validation.
+
+HTTP output stays inside the native invocation's task and retains byte leases
+through physical writes. Revocation and disconnect cancel blocked delivery.
+Native terminal, end, control and descendant completion must be verified before
+successful completion. A valid semantic refusal also drains terminal/end/control
+completion before its safe error is delivered. Caller custody and disconnect ownership remain live
+through the final physical success write after native retirement drains;
+completed execution cannot delegate again. If collected JSON already started
+and native retirement or authority then fails, the HTTP transport aborts rather
+than cleanly acknowledging that body. A parseable partial body is not success.
+Receipt lookup never regenerates assistant text. A
+fixed `native_outcome_unavailable` error means uncertainty, not permission to
+replay. The dashboard retains an unavailable native selection and disables
+submission until it is available or the user explicitly selects another model.
+The adapter adds no generation lifetime, output allowance or usage cap;
+existing upload, per-write, frame and collected-response memory bounds remain
+independent resources. Paired/relay or remote-Fabric native authority is not
+established by these local adapters.
+
+#### Native inference WebSocket
+
+`WS /v1/native-inference/{plugin_id}/{capability_id}/{version}/stream` invokes
+one exact signed `server_streaming`, `client_streaming` or `bidirectional`
+destination. Optional positive finite `timeout_seconds` has the same intersection
+semantics as the JSON endpoint; omission adds no generation ceiling. The actual
+installed owner and host reader must support the explicitly selected cohort
+(0.7.0rc3, 0.7.0rc4, 0.7.0rc5 or 0.7.0rc7). The SDK1 author candidate selects
+0.7.0rc7 with its optional discovery1 channel; installed releases keep their
+original signed binary closure.
+The issued 0.7.0rc3 cohort keeps its original closure and unary behavior.
+
+The handshake requires one `Authorization: Bearer <enrolled token>` header over
+direct WSS, an actual loopback socket, or a verified Tailscale peer. It does not
+inherit ambient dashboard owner authority. Paired/operator credentials, duplicate
+or invalid bearers, forwarded transport and operator-relay ingress are refused
+before acceptance. There are no query-string, cookie or subprotocol credentials.
+Origin alone supplies no authority. Use a WebSocket client that can set the
+authorization header; browser JavaScript cannot set it through the standard
+WebSocket constructor. Authentication/host failures before acceptance result in
+a refused handshake (normally HTTP 403).
+
+After acceptance the client sends exactly one text message containing the raw
+JSON input object, within ten seconds and at most 64 KiB. The production server
+retains its 2 MiB message bound; individual native binary packets use at most
+1 MiB media plus 64 KiB metadata. Larger contexts use multiple media packets
+under the application's declared input contract. These exact bytes bind
+the original caller context. Core then sends one text event:
+`{"type":"ready","call_id":"<host-assigned ID>","mode":"<signed mode>"}`.
+This event observes the existing admitted call; polling never creates fresh work.
+One receiver observes disconnects from initial JSON admission through discovery,
+startup and active streaming. Caller media uses an eight-frame, shared-byte-budget
+queue plus the current write; queue saturation withdraws the call. A blocked
+owner write cannot block disconnect observation. Socket liveness is rechecked at
+protected dispatch/delivery fences and inherited by delegated calls.
+
+Subsequent application messages are **binary** packets from the public
+`skulk.transport/2` codec (protocol six), not JSON text or base64 wrappers. Use the
+public native `encode_transport_v2_packet` / `decode_transport_v2_packet` APIs.
+Each packet contains a four-byte big-endian header length, at most 64 KiB of JSON
+metadata and at most 1 MiB of separate inline media. No aggregate output allowance
+is imposed. Blob metadata does not cause Core to fetch URLs or paths.
+
+- In input modes, send the returned `call_id`, direction `caller_to_provider`,
+  consecutive sequences starting at zero, `started`, zero or more `chunk` frames,
+  and one `completed` input half-close. A half-close leaves output open. A
+  server-streaming call accepts no input frames.
+- Provider `chunk` and `completed` / `failed` / `cancelled` frames have direction
+  `provider_to_caller`, the same call ID and consecutive sequences starting at one.
+  Input/output chunks and completed payloads must match the signed portable
+  schemas. Inline bytes remain separate from their media metadata.
+- A terminal is followed by exactly one native `end` packet. Core delivers a
+  terminal only after matching native end, application control completion and
+  owned call-tree cleanup have all been verified. Declared failure/cancellation
+  codes contain an empty sanitized message. Terminal kind alone is no success
+  proof, and an unavailable channel never produces a synthetic successful end.
+
+Normal verified completion closes with 1000. Oversized initial input closes with
+1009; active authority withdrawal closes with 1008; invalid frames, incomplete
+outcomes or unavailable execution close with 1011 and a sanitized no-replay
+reason. A peer disconnect cancels and drains only this call. Signed connect,
+partial-I/O, write and cleanup bounds remain resource fences; quiet generation
+does not acquire an implicit idle-output deadline. Current authority is checked
+again at guarded socket writes. Neither side automatically replays an uncertain
+request. WebSockets are documented here because OpenAPI cannot describe them.
+
+Each protected readiness, input and output RPC carries the selected application's
+signed-derived cleanup grace. Cancellation within that grace preserves the
+authenticated owner channel and unrelated calls. Owner authority also fences
+pending terminal/end delivery after the application's execution scope has ended;
+withdrawal cancels that captured root and releases its retained media.
+The protected channel reserves a separate 96-request media lane alongside its
+32-request root/metadata lane, so admitted roots retain readiness/input/output
+capacity. The same independent lane bounds apply at sending and receiving peers;
+shared byte/frame budgets still apply to every request and response.
+Cancelling a queued response before any physical write withdraws that call and
+retains its reply resources until a sanitized cancellation acknowledgment is
+delivered. It preserves healthy siblings. Cancellation after a potentially partial
+authenticated write fences the connection because its framing is uncertain.
+
+The owner rechecks current permission and credential lifetime under the shared
+policy lock immediately before writing to the application. Active work observes
+authority changes every 250 milliseconds and is cancelled on withdrawal. Child
+incarnations and selected destinations are revalidated independently of the
+permission snapshot: an unrelated offline application cannot remove a lawful
+permission or redirect work. A read executor cannot delegate inference even if
+its original caller has broader rights.
+
+Content-type refusal returns 415; oversized input or management bodies return
+413; upload expiry returns 408; malformed typed parameters return 422. Invalid
+client credentials return 401, and unsafe transport or owner-only access returns
+403. Unavailable/uncertain execution returns 503 with an explicit no-replay
+message. HTTP disconnect cancels and drains active work. No host retry is made;
+revocation or a lost reply cannot prove that earlier execution never occurred.
+
+Credential and permission files belong to the Core manager, outside capability
+backups. Restoring application state cannot recreate a revoked client. Native
+profile changes also require a separate qualified state migration even when
+application schema labels match. This same-account process boundary does not
+claim an OS sandbox against malicious installed code.
+
+Inference `principal.issuer_node_id` names the durable authenticating manager as
+`core-profile:<profile_id>`, independently of the current Core transport ID.
+Normal same-profile Core restart/reattachment preserves existing enrollments
+and revocations. The current serving transport is checked separately before
+credential access and dispatch; a stale attachment or foreign profile refuses.
+Credential and policy records use their explicit 128 KiB storage bound.

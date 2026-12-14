@@ -66,10 +66,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hashlib
 import json
+import os
 import shutil
-from collections.abc import Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -87,6 +90,8 @@ from skulk.store.installed_cards import (
     InstalledCardRecord,
     build_file_manifest,
     build_installed_card_record,
+    companion_owner_matches,
+    installed_artifact_deleted,
     manifest_sha256,
     read_installed_card,
     unlink_relative_artifact_path_without_following,
@@ -109,8 +114,14 @@ _RECONCILIATION_TOMBSTONES_RELATIVE_PATH = (
 def _remaining_store_download_bytes(
     target_directory: Path,
     file_list: list[FileListEntry],
+    expected_files: dict[str, tuple[int, str | None]] | None = None,
 ) -> int:
-    """Return physical file bytes still needed for one canonical transfer."""
+    """Budget replacement bytes, verifying selected immutable pins off-loop.
+
+    The caller holds the transfer fence until this read has settled. A corrupt
+    same-size file is a replacement, not a complete download. Its other links
+    retain their blocks when the canonical name is removed.
+    """
 
     remaining_bytes = 0
     for file_entry in file_list:
@@ -125,8 +136,21 @@ def _remaining_store_download_bytes(
         partial = target_directory / f"{file_entry.path}.partial"
         target_stat = target.stat() if target.is_file() else None
         target_bytes = target_stat.st_size if target_stat is not None else 0
-        if target_bytes == expected_size:
-            continue
+        # Missing zero-byte members still need the downloader to create them.
+        # Equal byte counts alone must not trigger a hash read of no file.
+        if target_stat is not None and target_bytes == expected_size:
+            selected = expected_files.get(file_entry.path) if expected_files else None
+            object_id = selected[1] if selected is not None else None
+            if object_id is None:
+                continue
+            if object_id.startswith("sha256:"):
+                observed = "sha256:" + _sha256_path(target)
+            elif object_id.startswith("git-sha1:"):
+                observed = _git_object_id(target, expected_size)
+            else:
+                raise ValueError("Cannot budget an unknown immutable object identity")
+            if observed == object_id:
+                continue
         resumable_bytes = partial.stat().st_size if partial.is_file() else 0
         # A mismatched single-link target is removed before download, returning
         # its current blocks to this filesystem. When staging hardlinked the
@@ -141,6 +165,38 @@ def _remaining_store_download_bytes(
             expected_size - reclaimable_target_bytes - resumable_bytes,
         )
     return remaining_bytes
+
+
+async def _settled_store_io[Value](call: Callable[[], Value]) -> Value:
+    """Join owned filesystem work before cancellation releases its store fence."""
+    task = asyncio.create_task(asyncio.to_thread(call))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not task.cancelled():
+            failure = task.exception()
+            if failure is not None:
+                logger.debug(
+                    "Store I/O finished after cancellation: {}", type(failure).__name__
+                )
+        raise
+
+
+def _git_object_id(path: Path, size_bytes: int) -> str:
+    """Read one Git-pinned bundle member without importing repository code."""
+    digest = hashlib.sha1(usedforsecurity=False)
+    digest.update(f"blob {size_bytes}\0".encode())
+    with path.open("rb") as handle:
+        while chunk := handle.read(1024 * 1024):
+            digest.update(chunk)
+    return "git-sha1:" + digest.hexdigest()
 
 
 def _sha256_path(path: Path) -> str:
@@ -261,17 +317,21 @@ def select_store_gguf_download_files(
 
 
 def transfer_bundle(
-    model_card: ModelCard | None, artifact_role: InstalledArtifactRole
+    model_card: ModelCard | None, artifact_role: InstalledArtifactRole,
+    repository: str | None = None, revision: str | None = None,
 ) -> ArtifactBundleConfig | None:
-    """The signed bundle that selects a transfer's files, for a base artifact only.
+    """Select the exact files of this immutable repository transaction.
 
-    A companion transfer carries its owning card for trust and ownership, but
-    the owner's bundle lists the owner's files, which the companion's
-    repository does not hold; applying it there would refuse every companion.
+    Native groups include every role held by the requested source. Other
+    companions must not inherit the owner's base bundle, whose files do not
+    belong to their repository. Loader roots stay on the owning card.
     """
-    if model_card is None or artifact_role != "base":
+    if model_card is None:
         return None
-    return model_card.artifact_bundle
+    for source in model_card.native_music_artifact_sources():
+        if (source.repository, source.revision) == (repository, revision):
+            return source.download_bundle()
+    return model_card.artifact_bundle if artifact_role == "base" else None
 
 
 def video_companion_selection(
@@ -283,8 +343,66 @@ def video_companion_selection(
     return frozenset(
         (item.path, item.size_bytes)
         for item in owner_card.video.companions
-        if item.repo is not None and str(item.repo) == repository and item.revision == revision
+        if item.repo is not None
+        and str(item.repo) == repository
+        and item.revision == revision
     )
+
+
+def select_store_image_files(
+    file_list: list[FileListEntry],
+    model_card: ModelCard,
+    repository: str,
+    revision: str,
+) -> list[FileListEntry]:
+    """Select every declared image file at its exact size from one source group.
+
+    Missing files or metadata conflicts fail before transfer; unrelated quants
+    and projectors remain outside the image transaction.
+    """
+    if model_card.image is None:
+        raise ValueError("image file selection requires a complete image profile")
+    expected = model_card.image.files_for_source(repository, revision)
+    if not expected:
+        raise ValueError("image profile declares no files from the requested source")
+    listed = {item.path: item for item in file_list}
+    selected: list[FileListEntry] = []
+    for item in expected:
+        observed = listed.get(item.path)
+        if observed is None:
+            raise FileNotFoundError(f"Image component file is absent: {item.path}")
+        if observed.size != item.size_bytes:
+            raise ValueError(f"Image component size mismatch: {item.path}")
+        selected.append(observed)
+    if (
+        repository == str(model_card.artifact_repository)
+        and revision == model_card.source_revision
+        and model_card.artifact_bundle is not None
+    ):
+        existing = {item.path: item for item in selected}
+        for item in select_store_artifact_bundle_files(file_list, model_card):
+            existing.setdefault(item.path, item)
+        selected = list(existing.values())
+    return selected
+
+
+def select_store_native_music_files(
+    file_list: list[FileListEntry], model_card: ModelCard, repository: str, revision: str
+) -> list[FileListEntry]:
+    """Select the complete native source group, refusing absent or stale objects."""
+    expected = model_card.native_music_files_for_source(repository, revision)
+    if not expected:
+        raise ValueError("native music source is not declared by its owning card")
+    listed = {item.path: item for item in file_list}
+    selected: list[FileListEntry] = []
+    for item in expected:
+        observed = listed.get(item.path)
+        if observed is None:
+            raise FileNotFoundError(f"Native music component file is absent: {item.path}")
+        if observed.size != item.size_bytes:
+            raise ValueError(f"Native music component size mismatch: {item.path}")
+        selected.append(observed)
+    return selected
 
 
 def select_store_video_companion_files(
@@ -300,8 +418,12 @@ def select_store_video_companion_files(
     """
     expected = [
         item
-        for item in (owner_card.video.companions if owner_card.video is not None else ())
-        if item.repo is not None and str(item.repo) == repository and item.revision == revision
+        for item in (
+            owner_card.video.companions if owner_card.video is not None else ()
+        )
+        if item.repo is not None
+        and str(item.repo) == repository
+        and item.revision == revision
     ]
     if not expected:
         raise ValueError(
@@ -373,8 +495,12 @@ def has_gguf_projector(paths: Iterable[str]) -> bool:
 def _resolve_store_child_path(store_root: Path, registered_path: str) -> Path | None:
     """Resolve a registry path only when it remains below the store root."""
 
-    resolved_root = store_root.resolve()
-    candidate = (resolved_root / registered_path).resolve()
+    base_norm = os.path.normpath(os.fspath(store_root))
+    candidate_norm = os.path.normpath(os.path.join(base_norm, registered_path))
+    if candidate_norm == base_norm or not candidate_norm.startswith(base_norm + os.sep):
+        return None
+    resolved_root = Path(base_norm).resolve()
+    candidate = Path(candidate_norm).resolve()
     if candidate == resolved_root or not candidate.is_relative_to(resolved_root):
         return None
     return candidate
@@ -565,6 +691,68 @@ class ModelStore:
         """
         return self.get_store_path(model_id) is not None
 
+    @asynccontextmanager
+    async def preservation_lease(
+        self, *, cancelled: Callable[[], bool] | None = None
+    ) -> AsyncIterator[None]:
+        """Fence exact installed preservation against this owner's byte mutations.
+
+        The caller retains the lease until its exclusively owned byte process
+        has stopped. This is the existing download/import/eviction fence, not a
+        second ModelStore writer or a lease on a different store instance.
+        """
+        if cancelled is None:
+            await self._download_transfer_lock.acquire()
+        else:
+            while True:
+                if cancelled():
+                    raise ValueError("preservation lease cancelled before byte work")
+                try:
+                    await asyncio.wait_for(self._download_transfer_lock.acquire(), 0.1)
+                except TimeoutError:
+                    continue
+                break
+        try:
+            yield
+        finally:
+            self._download_transfer_lock.release()
+
+    @asynccontextmanager
+    async def _download_admission(
+        self, model_id: str, verify_native_cache: Callable[[], bool] | None
+    ) -> AsyncIterator[bool]:
+        """Verify reusable native bytes without blocking transfer cancellation.
+
+        Pending requests and new aliases need only the short admission lock.
+        Cache readers wait for the publication fence without that lock, then
+        recheck the exact status before admitting a result. Keep the fence while
+        using the verified bytes. An off-thread sidecar refresh must also drain
+        before cancellation releases this fence.
+        """
+        if verify_native_cache is None:
+            async with self._download_lock:
+                yield True
+            return
+        while True:
+            async with self._download_lock:
+                observed = self._active_downloads.get(model_id)
+                observed_status = observed.status if observed is not None else None
+                if observed_status in {"pending", "downloading"} or (
+                    observed_status != "complete" and not self.is_in_store(model_id)
+                ):
+                    yield False
+                    return
+            async with self._download_transfer_lock:
+                verified = await _settled_store_io(verify_native_cache)
+                async with self._download_lock:
+                    current = self._active_downloads.get(model_id)
+                    if current is not observed or (
+                        current is not None and current.status != observed_status
+                    ):
+                        continue
+                    yield verified
+                    return
+
     def get_store_path(self, model_id: str) -> Path | None:
         """Return the absolute path to *model_id*'s directory, or ``None``.
 
@@ -623,8 +811,12 @@ class ModelStore:
         """
         expected = [
             item
-            for item in (owner_card.video.companions if owner_card.video is not None else ())
-            if item.repo is not None and str(item.repo) == repository and item.revision == revision
+            for item in (
+                owner_card.video.companions if owner_card.video is not None else ()
+            )
+            if item.repo is not None
+            and str(item.repo) == repository
+            and item.revision == revision
         ]
         model_path = _resolve_store_child_path(self._store_path, entry.store_path)
         if not expected or model_path is None:
@@ -633,7 +825,8 @@ class ModelStore:
             candidate = model_path / item.path
             try:
                 if not candidate.is_file() or (
-                    item.size_bytes is not None and candidate.stat().st_size != item.size_bytes
+                    item.size_bytes is not None
+                    and candidate.stat().st_size != item.size_bytes
                 ):
                     return False
             except OSError:
@@ -647,11 +840,16 @@ class ModelStore:
         source_repository: str | None,
         model_card: ModelCard | None = None,
         artifact_role: InstalledArtifactRole = "base",
+        *, verify_hashes: bool = False,
     ) -> bool:
         """Return whether the canonical entry matches the complete byte source.
 
         A companion is matched by repository and revision: ``model_card`` is its
         owner then, whose bundle describes the owner's bytes, not the companion's.
+        ``verify_hashes`` additionally checks retained digests and original
+        native object pins. Cache admission calls that mode in a background
+        thread while holding the canonical publication fence; inventory probes
+        retain the metadata-only default.
         """
         entry = self.get_entry(model_id)
         if entry is None or entry.source_revision != source_revision:
@@ -660,6 +858,24 @@ class ModelStore:
         requested_repository = source_repository or model_id
         if registered_repository != requested_repository:
             return False
+        if model_card is not None and model_card.native_music_artifact_sources():
+            expected = model_card.native_music_files_for_source(requested_repository, source_revision)
+            installed = entry.installed_card
+            model_path = _resolve_store_child_path(self._store_path, entry.store_path)
+            if not expected or installed is None or model_path is None or installed.artifact_role != artifact_role:
+                return False
+            if (
+                expected != installed.model_card.native_music_files_for_source(requested_repository, source_revision)
+                or not verify_installed_card(model_path, installed, verify_hashes=verify_hashes)
+            ):
+                return False
+            if artifact_role == "base":
+                deleted = read_reconciliation_tombstones(self._store_path)
+                return all(str(source.model_id()) not in deleted and any(self.entry_matches_artifact(
+                    alias, source.revision, source.repository, model_card, "music_component", verify_hashes=verify_hashes
+                ) for alias in (str(source.model_id()), source.repository)) for source in model_card.native_music_artifact_sources()
+                    if source.repository != str(model_card.artifact_repository))
+            return artifact_role == "music_component"
         if artifact_role == "video_companion" and model_card is not None:
             return self._entry_holds_companion_files(
                 entry, model_card, requested_repository, source_revision
@@ -671,7 +887,7 @@ class ModelStore:
         if installed is None or installed.artifact_bundle_id != bundle.bundle_id:
             return False
         model_path = _resolve_store_child_path(self._store_path, entry.store_path)
-        if model_path is None or not verify_installed_card(model_path, installed):
+        if model_path is None or not verify_installed_card(model_path, installed, verify_hashes=verify_hashes):
             return False
         installed_sizes = {item.path: item.size_bytes for item in installed.files}
         requested_sizes = {item.path: item.size_bytes for item in bundle.files}
@@ -798,13 +1014,12 @@ class ModelStore:
         """
         from skulk.download.download_utils import write_source_revision_marker
 
-        resolved_root = self._store_path.resolve()
-        resolved_model_path = model_path.resolve()
-        if (
-            resolved_model_path == resolved_root
-            or not resolved_model_path.is_relative_to(resolved_root)
-        ):
+        base_real = os.path.realpath(os.fspath(self._store_path))
+        model_real = os.path.realpath(os.fspath(model_path))
+        if model_real == base_real or not model_real.startswith(base_real + os.sep):
             raise ValueError(f"Model path must be contained by the store: {model_path}")
+        resolved_root = Path(base_real)
+        resolved_model_path = Path(model_real)
         relative_path = str(resolved_model_path.relative_to(resolved_root))
         effective_files = list(files)
         if installed_card is not None:
@@ -829,6 +1044,136 @@ class ModelStore:
             f"ModelStore: registered {model_id} at {relative_path} "
             f"({total_bytes:,} bytes, {len(effective_files)} files)"
         )
+
+    def publish_recovery_generation(
+        self,
+        home: Path,
+        generation_id: str,
+        index: StoreRegistryIndex,
+        *,
+        deletions: dict[str, str],
+        existing_companions: dict[str, str],
+    ) -> Path:
+        """Commit an already verified whole recovery under this owner's lease.
+
+        The known byte worker owns staging, while only this live store instance
+        writes the canonical index. Hidden unindexed generations are never
+        discovered as partial companion installations after a crash.
+        """
+        if len(generation_id) != 64 or any(
+            char not in "0123456789abcdef" for char in generation_id
+        ):
+            raise ValueError("invalid recovery generation identity")
+        registry = self._read_registry()
+        current_deletions = self._read_reconciliation_tombstone_index().deleted_aliases
+        selected_deletions = {
+            alias: stamp
+            for alias, stamp in current_deletions.items()
+            if alias in index.entries
+        }
+        if selected_deletions != deletions:
+            raise ValueError("reviewed operator deletions changed")
+        for alias, entry in index.entries.items():
+            previous = registry.get(alias)
+            if (
+                alias in existing_companions
+                and previous is not None
+                and previous.installed_card is not None
+                and entry.installed_card is not None
+            ):
+                from skulk.store.preservation_compatibility import compatible_companion
+
+                if hashlib.sha256(
+                    previous.model_dump_json().encode()
+                ).hexdigest() != existing_companions[alias] or not compatible_companion(
+                    previous.installed_card, entry.installed_card
+                ):
+                    raise ValueError("reviewed companion generation changed")
+                continue
+            if previous is not None and (
+                previous.installed_card is None
+                or entry.installed_card is None
+                or previous.installed_card.preservation
+                != entry.installed_card.preservation
+                or previous.installed_card.files != entry.installed_card.files
+                or previous.installed_card.model_card != entry.installed_card.model_card
+            ):
+                raise ValueError("recovery cannot replace an existing alias")
+        existing = [alias in registry for alias in index.entries]
+        if all(existing):
+            if existing_companions:
+                raise ValueError("an existing primary cannot be replaced")
+            self._reconcile_recovery_deletions()
+            return home
+        if deletions:
+            from skulk.store.preservation_admissions import write_recovery_admission
+
+            manifest = next(iter(index.entries.values())).installed_card
+            if manifest is None or manifest.preservation is None:
+                raise ValueError("missing recovery consent identity")
+            write_recovery_admission(
+                home, manifest.preservation.manifest_id, tuple(index.entries), deletions
+            )
+        # A missing index after an uncertain commit cannot prove that a hidden
+        # generation was never indexed. Establish a durable empty baseline on
+        # first publication so explicit cleanup can fail closed on index loss.
+        if not self._registry_path.exists():
+            self._write_registry(registry, durable=True)
+        generations = self._store_path / ".recoveries"
+        generations.mkdir(mode=0o700, exist_ok=True)
+        target = generations / generation_id
+        if target.exists():
+            raise ValueError("unindexed recovery generation needs reconciliation")
+        # Both trees are staged on the store filesystem, so this cannot degrade
+        # to a partial cross-device copy.
+        home.rename(target)
+        descriptor = os.open(generations, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        for alias, entry in index.entries.items():
+            relative = str(
+                (target / "model-store" / entry.store_path).relative_to(
+                    self._store_path
+                )
+            )
+            registry[alias] = entry.model_copy(update={"store_path": relative})
+        self._write_registry(registry, durable=True)
+        with (self._registry_path).open("rb") as stream:
+            os.fsync(stream.fileno())
+        descriptor = os.open(self._store_path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        self._reconcile_recovery_deletions()
+        return target
+
+    def _reconcile_recovery_deletions(self) -> None:
+        """Honor only committed local restore consent; never replay byte work."""
+        from skulk.store.preservation_admissions import (
+            committed_deletion_acknowledgements,
+        )
+
+        tombstones = self._read_reconciliation_tombstone_index()
+        if not tombstones.deleted_aliases:
+            return
+        acknowledged = committed_deletion_acknowledgements(
+            self._store_path, self._read_registry(), tombstones.deleted_aliases
+        )
+        if acknowledged:
+            self._write_reconciliation_tombstone_index(
+                tombstones.model_copy(
+                    update={
+                        "deleted_aliases": {
+                            alias: stamp
+                            for alias, stamp in tombstones.deleted_aliases.items()
+                            if alias not in acknowledged
+                        }
+                    }
+                )
+            )
 
     def list_files_for_model(self, model_id: str) -> list[str] | None:
         """Return the file list for *model_id* from the registry, or ``None``.
@@ -878,7 +1223,9 @@ class ModelStore:
         registry[entry.model_id] = entry
         self._write_registry(registry)
 
-    def _write_registry(self, registry: dict[str, StoreModelEntry]) -> None:
+    def _write_registry(
+        self, registry: dict[str, StoreModelEntry], *, durable: bool = False
+    ) -> None:
         """Atomically replace the versioned rebuildable registry index."""
 
         self._store_path.mkdir(parents=True, exist_ok=True)
@@ -903,9 +1250,13 @@ class ModelStore:
                 # legacy index to preserve as the migration backup.
                 pass
         temporary = self._registry_path.with_name(".registry.json.tmp")
-        temporary.write_text(
-            StoreRegistryIndex(entries=registry).model_dump_json(indent=2)
-        )
+        with temporary.open("w") as stream:
+            _ = stream.write(
+                StoreRegistryIndex(entries=registry).model_dump_json(indent=2)
+            )
+            stream.flush()
+            if durable:
+                os.fsync(stream.fileno())
         temporary.replace(self._registry_path)
 
     def _read_reconciliation_tombstone_index(
@@ -926,9 +1277,7 @@ class ModelStore:
     ) -> None:
         """Atomically replace durable automatic-import suppression metadata."""
 
-        self._reconciliation_tombstones_path.parent.mkdir(
-            parents=True, exist_ok=True
-        )
+        self._reconciliation_tombstones_path.parent.mkdir(parents=True, exist_ok=True)
         temporary = self._reconciliation_tombstones_path.with_name(
             f".{self._reconciliation_tombstones_path.name}.tmp"
         )
@@ -1006,6 +1355,7 @@ class ModelStore:
         if not self._store_path.is_dir():
             return
         registry = self._read_registry()
+        self._reconcile_recovery_deletions()
         tombstoned_aliases = frozenset(
             self._read_reconciliation_tombstone_index().deleted_aliases
         )
@@ -1013,8 +1363,7 @@ class ModelStore:
         for model_id, entry in tuple(registry.items()):
             retained = entry.installed_card
             if model_id in tombstoned_aliases or (
-                retained is not None
-                and retained.owner_model_id in tombstoned_aliases
+                retained is not None and installed_artifact_deleted(retained, tombstoned_aliases)
             ):
                 del registry[model_id]
                 changed = True
@@ -1032,6 +1381,22 @@ class ModelStore:
                 )
             except (OSError, ValueError):
                 adjacent = None
+            if (
+                model_directory is not None
+                and adjacent is None
+                and retained.model_card.native_music_artifact_sources()
+                and not (model_directory / INSTALLED_CARD_RELATIVE_PATH).exists()
+                and not (model_directory / INSTALLED_CARD_RELATIVE_PATH).is_symlink()
+                and verify_installed_card(
+                    model_directory, retained, verify_hashes=True
+                )
+            ):
+                # The intact index is another retained copy of this owner's
+                # record. Verify every original object before restoring only
+                # the absent sidecar; otherwise startup would discard the last
+                # metadata needed for an offline repair of healthy bytes.
+                write_installed_card(model_directory, retained)
+                adjacent = retained
             if (
                 model_directory is None
                 or adjacent != retained
@@ -1057,10 +1422,7 @@ class ModelStore:
                 continue
             if record is None:
                 continue
-            if record.artifact_model_id in tombstoned_aliases or (
-                record.owner_model_id is not None
-                and record.owner_model_id in tombstoned_aliases
-            ):
+            if installed_artifact_deleted(record, tombstoned_aliases):
                 logger.info(
                     "ModelStore: suppressing sidecar recovery for "
                     f"operator-deleted alias {record.artifact_model_id}"
@@ -1102,6 +1464,15 @@ class ModelStore:
             )
         for model_id, candidates in recovered_by_model.items():
             previous = registry.get(model_id)
+            if (
+                previous is not None
+                and previous.installed_card is not None
+                and previous.installed_card.preservation is not None
+                and previous.store_path.startswith(".recoveries/")
+            ):
+                # A complete committed recovery is an explicit receiver choice.
+                # Healthy legacy copies left for running readers cannot undo it.
+                continue
             previous_identity = (
                 previous.installed_card.installed_identity
                 if previous is not None and previous.installed_card is not None
@@ -1131,15 +1502,12 @@ class ModelStore:
                 matches_current = (
                     current_card_id is not None
                     and (
-                        installed.owner_card_id
-                        or installed.model_card.registry_card_id
+                        installed.owner_card_id or installed.model_card.registry_card_id
                     )
                     == current_card_id
                 )
                 return (
-                    not matches_current
-                    if current_registry_ids is not None
-                    else False,
+                    not matches_current if current_registry_ids is not None else False,
                     not matches_previous,
                     installed.verification != "registry_verified",
                     -installed.captured_at.timestamp(),
@@ -1173,6 +1541,15 @@ class ModelStore:
         """
         entry = self._read_registry().get(model_id)
         if entry is None or has_gguf_projector(entry.files):
+            return False
+        if (
+            entry.installed_card is not None
+            and entry.installed_card.preservation is not None
+            and entry.installed_card.artifact_role == "base"
+            and entry.installed_card.model_card.vision is None
+        ):
+            # The receiver already admitted this card's self-contained text
+            # workload. Its availability must not depend on a Hub repo probe.
             return False
         # Steady state: the registration guard records whether the upstream repo
         # ships a projector, so the answer is local: no HF probe on this hot
@@ -1288,6 +1665,10 @@ class ModelStore:
         cards sharing preprocessors then share one transfer instead of the
         second being refused. Every other artifact belongs to one owner.
         """
+        if existing.artifact_role == "music_component":
+            repository = existing.source_repository or existing.model_id
+            expected = model_card.native_music_files_for_source(repository, existing.source_revision) if model_card is not None else ()
+            return bool(expected) and existing.model_card is not None and expected == existing.model_card.native_music_files_for_source(repository, existing.source_revision)
         if existing.artifact_role == "video_companion":
             repository = existing.source_repository or existing.model_id
             requested = video_companion_selection(
@@ -1318,6 +1699,68 @@ class ModelStore:
             return existing.registry_card_id == requested.registry_card_id
         return existing == requested
 
+    def _refuse_a_card_the_store_has_moved_past(
+        self,
+        model_id: str,
+        requested: ModelCard | None,
+        artifact_role: InstalledArtifactRole,
+        current_card_id: str | None,
+    ) -> None:
+        """Refuse a base request that would move the store off the current card.
+
+        A request for bytes the store already holds makes the store adopt the
+        card the request names, and a request for other bytes replaces the
+        generation. Every node reads the store's card up to a minute late, so
+        just after an update a launch can still name the card the store held
+        before. Serving it would undo the update without anyone asking for
+        that. The requester succeeds after it has read the store again.
+
+        Called with the admission lock held: the entry read here is the one
+        the rest of the request acts on.
+
+        Args:
+            model_id: Alias the request names.
+            requested: Verified card of the request, when it carries one.
+            artifact_role: Role of the requested artifact; only a base request
+                names a generation of the alias itself.
+            current_card_id: The registry's current signed card for the alias.
+
+        Raises:
+            ValueError: If the store holds the current signed card for the
+                alias and the request names another signed card.
+        """
+        if self._store_has_moved_past(
+            model_id, requested, artifact_role, current_card_id
+        ):
+            raise ValueError(
+                "the model store already holds the current signed card for "
+                f"{model_id}; refresh model truth and retry"
+            )
+
+    def _store_has_moved_past(
+        self,
+        model_id: str,
+        requested: ModelCard | None,
+        artifact_role: InstalledArtifactRole,
+        current_card_id: str | None,
+    ) -> bool:
+        """Whether the store holds the current signed card and ``requested`` is another."""
+        if (
+            artifact_role != "base"
+            or current_card_id is None
+            or requested is None
+            or requested.registry_card_id is None
+            or requested.registry_card_id == current_card_id
+        ):
+            return False
+        entry = self.get_entry(model_id)
+        held = entry.installed_card if entry is not None else None
+        return (
+            held is not None
+            and held.artifact_role == "base"
+            and held.model_card.registry_card_id == current_card_id
+        )
+
     def _ensure_installed_card(
         self,
         model_id: str,
@@ -1337,6 +1780,15 @@ class ModelStore:
             raise ValueError(
                 f"cannot attach a card to unavailable store model {model_id}"
             )
+        if artifact_role == "music_component" and entry.installed_card is not None and (
+            companion_owner_matches(entry.installed_card, model_card)
+            and verify_installed_card(model_path, entry.installed_card, verify_hashes=True)
+        ):
+            # Sharing authenticated data never rewrites another owner's card
+            # or grants that owner's execution policy to the requesting model.
+            if read_installed_card(model_path) != entry.installed_card:
+                write_installed_card(model_path, entry.installed_card)
+            return
         record = build_installed_card_record(
             model_path,
             model_card,
@@ -1357,6 +1809,7 @@ class ModelStore:
                 and verify_installed_card(model_path, entry.installed_card)
                 else None
             ),
+            previous_record=entry.installed_card,
         )
         refreshed = entry.model_copy(update={"installed_card": record})
         write_installed_card(model_path, record)
@@ -1373,6 +1826,7 @@ class ModelStore:
         artifact_role: InstalledArtifactRole = "base",
         owner_model_id: str | None = None,
         owner_card_id: str | None = None,
+        current_card_id: str | None = None,
     ) -> StoreDownloadStatus:
         """Request that the store download a model from HuggingFace.
 
@@ -1397,8 +1851,23 @@ class ModelStore:
         beside the finished artifact.
         Companion downloads retain that owning card together with their role
         and owning identities instead of synthesizing a bare model card.
+        ``current_card_id`` is the registry's current signed card for the
+        alias, as the caller knows it. A base request naming another signed
+        card is refused with ``ValueError`` while the store holds that current
+        card: see :meth:`_refuse_a_card_the_store_has_moved_past`.
         """
         requested_repository = source_repository or model_id
+        native_sources = model_card.native_music_artifact_sources() if model_card is not None else ()
+        if model_card is not None and native_sources:
+            expected_role = "base" if requested_repository == str(model_card.artifact_repository) else "music_component"
+            if artifact_role != expected_role or not model_card.native_music_files_for_source(requested_repository, source_revision):
+                raise ValueError("native music request disagrees with its complete pinned source selection")
+            expected_alias = str(model_card.model_id) if artifact_role == "base" else next(
+                str(source.model_id()) for source in model_card.native_music_artifact_sources()
+                if (source.repository, source.revision) == (requested_repository, source_revision)
+            )
+            if model_id not in {expected_alias, requested_repository} or (artifact_role == "base" and model_id != expected_alias):
+                raise ValueError("native music request disagrees with its exact source alias")
         pinned_projector = (
             model_card.vision.projector_file
             if model_card is not None and model_card.vision is not None
@@ -1427,7 +1896,63 @@ class ModelStore:
             [pinned_gguf] if pinned_gguf is not None else [],
         )
         missing_companion = self.entry_missing_files(model_id, extra_pinned_gguf or [])
-        async with self._download_lock:
+        image_files = (
+            model_card.image.files_for_source(requested_repository, source_revision)
+            if model_card is not None and model_card.image is not None
+            else ()
+        )
+        missing_companion = missing_companion or any(
+            self.entry_file_requires_recovery(model_id, item.path, item.size_bytes)
+            for item in image_files
+        )
+        if model_card is not None:
+            missing_companion = missing_companion or any(
+                self.entry_file_requires_recovery(model_id, item.path, item.size_bytes)
+                for item in model_card.native_music_files_for_source(requested_repository, source_revision)
+            )
+        def verify_native_cache() -> bool:
+            if self._store_has_moved_past(
+                model_id, model_card, artifact_role, current_card_id
+            ):
+                # Refused below, under the admission lock; adopt nothing here.
+                return False
+            complete = self.entry_matches_artifact(
+                model_id, source_revision, requested_repository, model_card,
+                artifact_role, verify_hashes=True,
+            )
+            if complete and model_card is not None:
+                if artifact_role == "base":
+                    for source in native_sources:
+                        if source.repository == str(model_card.artifact_repository):
+                            continue
+                        for alias in (str(source.model_id()), source.repository):
+                            if self.entry_matches_artifact(
+                                alias, source.revision, source.repository,
+                                model_card, "music_component",
+                            ):
+                                # The complete hash check above covered this
+                                # source too. Restore its original retained
+                                # owner record before serving cached success.
+                                self._ensure_installed_card(
+                                    alias, model_card, "music_component",
+                                    str(model_card.model_id), model_card.registry_card_id,
+                                    None,
+                                )
+                                break
+                self._ensure_installed_card(
+                    model_id, model_card, artifact_role, owner_model_id,
+                    owner_card_id, pinned_gguf,
+                )
+            return complete
+
+        async with self._download_admission(
+            model_id, verify_native_cache if native_sources else None
+        ) as native_cache_verified:
+            # Under the admission lock, so an update that committed while this
+            # request waited is seen before anything is adopted or replaced.
+            self._refuse_a_card_the_store_has_moved_past(
+                model_id, model_card, artifact_role, current_card_id
+            )
             existing = self._active_downloads.get(model_id)
             if existing is not None:
                 existing_repository = existing.source_repository or model_id
@@ -1464,6 +1989,7 @@ class ModelStore:
                 # concurrent requests.
                 stale_complete = existing.status == "complete" and (
                     missing_projector
+                    or not native_cache_verified
                     or missing_pinned_gguf
                     or missing_companion
                     or existing.source_revision != source_revision
@@ -1507,27 +2033,18 @@ class ModelStore:
                 and not missing_pinned_gguf
                 and not missing_companion
                 and not artifact_mismatch
+                and native_cache_verified
             ):
-                if model_card is not None:
+                if model_card is not None and not native_sources:
                     await asyncio.to_thread(
-                        self._ensure_installed_card,
-                        model_id,
-                        model_card,
-                        artifact_role,
-                        owner_model_id,
-                        owner_card_id,
-                        pinned_gguf,
+                        self._ensure_installed_card, model_id, model_card,
+                        artifact_role, owner_model_id, owner_card_id, pinned_gguf,
                     )
                 return StoreDownloadStatus(
-                    model_id=model_id,
-                    source_revision=source_revision,
-                    source_repository=requested_repository,
-                    status="complete",
-                    progress=1.0,
-                    model_card=model_card,
-                    artifact_role=artifact_role,
-                    owner_model_id=owner_model_id,
-                    owner_card_id=owner_card_id,
+                    model_id=model_id, source_revision=source_revision,
+                    source_repository=requested_repository, status="complete",
+                    progress=1.0, model_card=model_card, artifact_role=artifact_role,
+                    owner_model_id=owner_model_id, owner_card_id=owner_card_id,
                 )
             if missing_projector:
                 logger.warning(
@@ -1622,6 +2139,19 @@ class ModelStore:
             task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+        async with self._download_lock:
+            # A task cancelled before its coroutine starts never reaches the
+            # downloader's cancellation handler/finally block. Settle only this
+            # exact admission; a newer retry must retain its own status/owner.
+            if (
+                task.cancelled()
+                and self._download_tasks_by_model.get(model_id) is task
+                and self._active_downloads.get(model_id) is status
+                and status.status in {"pending", "downloading"}
+            ):
+                status.status = "cancelled"
+                status.error = None
+                del self._download_tasks_by_model[model_id]
         final_status = self.get_download_status(model_id)
         return (
             final_status
@@ -1677,27 +2207,161 @@ class ModelStore:
         caches are read-only from this operation and are never evicted.
         """
 
+        import ipaddress
+        import socket
         from urllib.parse import quote, urlsplit
+
+        import yarl
+        from aiohttp.abc import AbstractResolver, ResolveResult
+
+        def _normalize_pinned_peer_host(value: str) -> str:
+            stripped = value.strip().rstrip(".")
+            if not stripped:
+                return ""
+            try:
+                encoded = yarl.URL.build(scheme="http", host=stripped).raw_host
+                if encoded is not None:
+                    return encoded.rstrip(".").lower()
+            except ValueError:
+                pass
+            return stripped.lower()
+
+        def _is_trusted_peer_ip(
+            addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+        ) -> bool:
+            if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+                addr = addr.ipv4_mapped
+            if addr.is_multicast or addr.is_unspecified:
+                return False
+            return (
+                addr.is_loopback
+                or addr.is_private
+                or addr.is_link_local
+                or (
+                    isinstance(addr, ipaddress.IPv4Address)
+                    and addr in ipaddress.ip_network("100.64.0.0/10")
+                )
+            )
 
         parsed = urlsplit(source_base_url)
         if parsed.scheme not in {"http", "https"} or parsed.hostname is None:
             raise ValueError("source_base_url must be an HTTP(S) node API")
+        host = _normalize_pinned_peer_host(parsed.hostname)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        pinned_endpoints: list[tuple[int, int, str, int]] = []
+        literal_addr: ipaddress.IPv4Address | ipaddress.IPv6Address | None
+        try:
+            literal_addr = ipaddress.ip_address(host.split("%", 1)[0])
+        except ValueError:
+            literal_addr = None
+
+        if literal_addr is not None:
+            if not _is_trusted_peer_ip(literal_addr):
+                raise ValueError(
+                    "source_base_url must target a loopback or trusted-fabric peer"
+                )
+            family = (
+                socket.AF_INET6
+                if isinstance(literal_addr, ipaddress.IPv6Address)
+                else socket.AF_INET
+            )
+            pinned_endpoints.append((int(family), 0, str(literal_addr), port))
+        else:
+            try:
+                address_infos = await asyncio.to_thread(
+                    socket.getaddrinfo,
+                    host,
+                    port,
+                    socket.AF_UNSPEC,
+                    socket.SOCK_STREAM,
+                )
+            except socket.gaierror as exc:
+                raise ValueError(
+                    "source_base_url must target a loopback or trusted-fabric peer"
+                ) from exc
+            for family, _, proto, _, sockaddr in address_infos:
+                raw_address = sockaddr[0]
+                if family not in {socket.AF_INET, socket.AF_INET6} or not isinstance(
+                    raw_address, str
+                ):
+                    continue
+                resolved = ipaddress.ip_address(raw_address.split("%", 1)[0])
+                if not _is_trusted_peer_ip(resolved):
+                    raise ValueError(
+                        "source_base_url must target a loopback or trusted-fabric peer"
+                    )
+                resolved_port = (
+                    sockaddr[1]
+                    if len(sockaddr) > 1 and isinstance(sockaddr[1], int)
+                    else port
+                )
+                pinned_endpoints.append(
+                    (int(family), int(proto), raw_address, resolved_port)
+                )
+        if not pinned_endpoints:
+            raise ValueError(
+                "source_base_url must target a loopback or trusted-fabric peer"
+            )
+
+        expected_host = host
+
+        class _PinnedPeerResolver(AbstractResolver):
+            async def resolve(
+                self,
+                host: str,
+                port: int = 0,
+                family: socket.AddressFamily = socket.AF_INET,
+            ) -> list[ResolveResult]:
+                if _normalize_pinned_peer_host(host) != expected_host:
+                    raise OSError(f"Unexpected peer export host: {host}")
+                results: list[ResolveResult] = []
+                for ep_family, proto, ip_str, ep_port in pinned_endpoints:
+                    if family not in (0, socket.AF_UNSPEC) and ep_family != family:
+                        continue
+                    results.append(
+                        ResolveResult(
+                            hostname=host,
+                            host=ip_str,
+                            port=port or ep_port,
+                            family=ep_family,
+                            proto=proto,
+                            flags=socket.AI_NUMERICHOST | socket.AI_NUMERICSERV,
+                        )
+                    )
+                if not results:
+                    raise OSError(
+                        f"No validated peer address matched family {family}"
+                    )
+                return results
+
+            async def close(self) -> None:
+                return None
+        native_source = bool(record.model_card.native_music_artifact_sources())
         async with self._download_transfer_lock:
             tombstones = read_reconciliation_tombstones(self._store_path)
-            if record.artifact_model_id in tombstones or (
-                record.owner_model_id is not None
-                and record.owner_model_id in tombstones
-            ):
+            if installed_artifact_deleted(record, tombstones):
                 raise ValueError(
                     f"peer import is suppressed by an operator-deletion tombstone "
                     f"for {record.owner_model_id or record.artifact_model_id}"
                 )
             existing = self.get_entry(record.artifact_model_id)
+            if (
+                existing is not None
+                and existing.installed_card is not None
+                and existing.installed_card.verification == "registry_verified"
+                and record.verification != "registry_verified"
+            ):
+                raise ValueError(
+                    "peer import cannot overwrite a registry-verified canonical "
+                    f"model with verification={record.verification!r}"
+                )
             existing_path = (
                 _resolve_store_child_path(self._store_path, existing.store_path)
                 if existing is not None
                 else None
             )
+            # Older indexed replicas can predate original Git-pin checks;
+            # reuse must verify the received trusted selection too.
             if (
                 existing is not None
                 and existing.installed_card is not None
@@ -1705,7 +2369,10 @@ class ModelStore:
                 == record.installed_identity
                 and existing.installed_card.manifest_sha256 == record.manifest_sha256
                 and existing_path is not None
-                and verify_installed_card(existing_path, existing.installed_card)
+                and await asyncio.to_thread(
+                    verify_installed_card, existing_path, record,
+                    verify_hashes=native_source,
+                )
             ):
                 return existing
             import_root = self._store_path / ".imports"
@@ -1756,7 +2423,15 @@ class ModelStore:
                     )
             headers = {"X-Skulk-Store-Node": target_node_id}
             timeout = aiohttp.ClientTimeout(total=None, connect=10, sock_read=120)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
+            connector = aiohttp.TCPConnector(
+                resolver=_PinnedPeerResolver(),
+                use_dns_cache=False,
+            )
+            async with aiohttp.ClientSession(
+                timeout=timeout,
+                connector=connector,
+                trust_env=False,
+            ) as session:
                 for manifest_entry in record.files:
                     destination = temporary / manifest_entry.path
                     await aios.makedirs(str(destination.parent), exist_ok=True)
@@ -1782,7 +2457,9 @@ class ModelStore:
                         f"{source_base_url.rstrip('/')}/store/internal/exports/"
                         f"{capability_token}/{relative}"
                     )
-                    async with session.get(url, headers=request_headers) as response:
+                    async with session.get(
+                        url, headers=request_headers, allow_redirects=False
+                    ) as response:
                         if response.status not in ({206} if offset else {200, 206}):
                             raise RuntimeError(
                                 f"peer export returned HTTP {response.status}"
@@ -1798,15 +2475,26 @@ class ModelStore:
                             f"peer export size mismatch for {manifest_entry.path}"
                         )
                     partial.replace(destination)
-            imported_files = build_file_manifest(temporary)
+            imported_files = await asyncio.to_thread(build_file_manifest, temporary)
             if manifest_sha256(imported_files) != record.manifest_sha256:
                 raise RuntimeError("peer export manifest digest mismatch")
+            # The peer controls its transfer manifest. Native Git-pinned
+            # metadata must also match the original owning card before any
+            # canonical generation is replaced or marked registry-verified.
+            if native_source and not await asyncio.to_thread(
+                verify_installed_card, temporary, record, verify_hashes=True,
+            ):
+                raise ValueError("native music peer artifact differs from its complete pinned source")
             final_name = (
                 record.artifact_model_id.replace("/", "--")
                 + "--installed-"
                 + record.installed_identity[-16:]
             )
-            final_path = self._store_path / final_name
+            final_path = _resolve_store_child_path(self._store_path, final_name)
+            if final_path is None:
+                raise ValueError(
+                    f"Model path must be contained by the store: {final_name}"
+                )
             if final_path.exists():
                 await asyncio.to_thread(shutil.rmtree, final_path)
             temporary.replace(final_path)
@@ -1831,6 +2519,116 @@ class ModelStore:
             if imported is None:
                 raise RuntimeError("peer import committed without a registry entry")
             return imported
+
+    async def _ensure_native_music_companions(self, card: ModelCard) -> None:
+        """Await every required native source before completing its base download.
+
+        This runs before taking the transfer lock. Child downloads use ordinary
+        store admission and may be shared by another request; cancelling the
+        parent leaves their verified cache usable but never completes the base.
+        """
+        for source in card.native_music_artifact_sources():
+            if source.repository == str(card.artifact_repository):
+                continue
+            alias = str(source.model_id())
+            status = await self.request_download(
+                alias, source_revision=source.revision,
+                source_repository=source.repository, model_card=card,
+                artifact_role="music_component", owner_model_id=str(card.model_id),
+                owner_card_id=card.registry_card_id,
+            )
+            task = self._download_tasks_by_model.get(alias)
+            if task is not None:
+                await asyncio.shield(task)
+            if status.status != "complete" or not self.entry_matches_artifact(
+                alias, source.revision, source.repository, card, "music_component"
+            ):
+                raise RuntimeError(f"Required native music source {source.repository} did not complete: {status.error or status.status}")
+
+    async def _reuse_verified_bundle_files(
+        self,
+        target_directory: Path,
+        model_card: ModelCard,
+        *, bundle: ArtifactBundleConfig | None = None,
+        repository: str | None = None, revision: str | None = None,
+    ) -> frozenset[str]:
+        """Hardlink original-pinned members from registered immutable artifacts.
+
+        The caller holds the canonical transfer lock through reuse, capacity
+        admission and registration. Hashing only reads in a thread; linking
+        happens after the await so cancellation cannot leave a background writer
+        running after that lock is released.
+        """
+        bundle = bundle or model_card.artifact_bundle
+        revision = revision or model_card.source_revision
+        native = bool(model_card.native_music_artifact_sources())
+        if bundle is None or revision is None or (model_card.registry_card_id is None and not native):
+            return frozenset()
+        repository = repository or str(model_card.artifact_repository)
+        target_root = target_directory.resolve()
+        store_root = self._store_path.resolve()
+        if target_root == store_root or not target_root.is_relative_to(store_root):
+            raise ValueError("bundle reuse destination must remain within the store")
+        entries = tuple(
+            entry
+            for entry in self._read_registry().values()
+            if entry.source_revision == revision
+            and (entry.source_repository or entry.model_id) == repository
+        )
+        reused: set[str] = set()
+        for member in bundle.files:
+            if member.object_id is None or not member.object_id.startswith(("sha256:", "git-sha1:") if native else ("sha256:",)):
+                continue
+            destination = target_root / member.path
+            if destination.exists() or destination.is_symlink():
+                continue
+            for entry in entries:
+                if member.path not in entry.files:
+                    continue
+                source_root = _resolve_store_child_path(
+                    self._store_path, entry.store_path
+                )
+                if source_root is None or source_root == target_root:
+                    continue
+                source = (source_root / member.path).resolve()
+                if not source.is_relative_to(source_root) or not source.is_file():
+                    continue
+                try:
+                    if source.stat().st_size != member.size_bytes:
+                        continue
+                    if member.object_id.startswith("sha256:"):
+                        observed = "sha256:" + await asyncio.to_thread(_sha256_path, source)
+                    else:
+                        observed = await asyncio.to_thread(_git_object_id, source, member.size_bytes)
+                except OSError as error:
+                    logger.debug(
+                        f"ModelStore: cannot verify reusable {member.path}: {error}"
+                    )
+                    continue
+                if observed != member.object_id:
+                    continue
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                if not destination.parent.resolve().is_relative_to(target_root):
+                    raise ValueError("bundle reuse member escapes its destination")
+                try:
+                    # Immutable generations can share data blocks. Never copy
+                    # on link failure: ordinary admission must budget the bytes.
+                    os.link(source, destination, follow_symlinks=False)
+                except OSError as error:
+                    if error.errno not in {
+                        errno.EXDEV,
+                        errno.EPERM,
+                        errno.EOPNOTSUPP,
+                        errno.EMLINK,
+                        errno.ENOENT,
+                        errno.EEXIST,
+                    }:
+                        raise
+                    logger.debug(f"ModelStore: cannot hardlink {member.path}: {error}")
+                    continue
+                reused.add(member.path)
+                break
+        return frozenset(reused)
 
     async def _do_download(
         self,
@@ -1871,10 +2669,16 @@ class ModelStore:
                 :12
             ]
             sanitized = f"{sanitized}--source-{repository_digest}"
-        bundle = transfer_bundle(model_card, artifact_role)
+        bundle = transfer_bundle(model_card, artifact_role, artifact_repository, source_revision)
         if bundle is not None:
-            sanitized = f"{sanitized}--bundle-{bundle.bundle_id.removeprefix('bundle_')[:16]}"
-        target_dir = self._store_path / sanitized
+            sanitized = (
+                f"{sanitized}--bundle-{bundle.bundle_id.removeprefix('bundle_')[:16]}"
+            )
+        base_norm = os.path.normpath(os.fspath(self._store_path))
+        target_norm = os.path.normpath(os.path.join(base_norm, sanitized))
+        if target_norm == base_norm or not target_norm.startswith(base_norm + os.sep):
+            raise ValueError(f"Model path must be contained by the store: {sanitized}")
+        target_dir = Path(target_norm)
         previous_entry = self.get_entry(model_id)
         transfer_lock_acquired = False
         logger.info(
@@ -1883,6 +2687,8 @@ class ModelStore:
         )
 
         try:
+            if artifact_role == "base" and model_card is not None:
+                await self._ensure_native_music_companions(model_card)
             if source_revision is None and (
                 (target_dir / _SOURCE_REVISION_MARKER).exists()
                 or (target_dir / _SOURCE_REVISION_STAGING_MARKER).exists()
@@ -1907,14 +2713,23 @@ class ModelStore:
             # lands before registering (see the post-download guard below): a
             # store entry that omits the projector stages an unloadable vision
             # model, which surfaces only as a runner crash at load time (#346).
-            repo_ships_projector = has_gguf_projector(f.path for f in repo_file_list)
+            repo_ships_projector = (
+                model_card is None or model_card.image is None
+            ) and has_gguf_projector(f.path for f in repo_file_list)
             # For a GGUF repo, fetch only the preferred quant's shard group plus
             # config.json (dropping other quants, original/*, metal/*, etc.),
             # mirroring the direct-HF selective download (#339). The projector
             # glob is retained by ``gguf_allow_patterns``, so a vision GGUF keeps
             # its ``*mmproj*.gguf``.
             selected_files = (
-                select_store_artifact_bundle_files(repo_file_list, model_card)
+                select_store_native_music_files(repo_file_list, model_card, artifact_repository, revision)
+                if model_card is not None and model_card.native_music_artifact_sources()
+                else
+                select_store_image_files(
+                    repo_file_list, model_card, artifact_repository, revision
+                )
+                if model_card is not None and model_card.image is not None
+                else select_store_artifact_bundle_files(repo_file_list, model_card)
                 if model_card is not None and bundle is not None
                 else select_store_video_companion_files(
                     repo_file_list, model_card, artifact_repository, revision
@@ -1968,25 +2783,17 @@ class ModelStore:
             # pending time from their no-progress stall budget; switching only
             # after lock acquisition makes that status truthful.
             status.status = "downloading"
-            additional_bytes = await asyncio.to_thread(
-                _remaining_store_download_bytes,
-                target_dir,
-                file_list,
+            reused_files = (
+                await self._reuse_verified_bundle_files(target_dir, model_card,
+                    bundle=bundle, repository=artifact_repository, revision=source_revision)
+                if model_card is not None
+                and bundle is not None
+                and (model_card.native_music_artifact_sources() or (
+                    model_card.source_revision == source_revision
+                    and str(model_card.artifact_repository) == artifact_repository
+                ))
+                else frozenset()
             )
-            if additional_bytes > 0:
-                free_bytes = await asyncio.to_thread(
-                    lambda: shutil.disk_usage(target_dir).free
-                )
-                required_free_bytes = additional_bytes + MINIMUM_STAGING_FREE_DISK_BYTES
-                if free_bytes < required_free_bytes:
-                    raise ModelStoreCapacityError(
-                        f"Insufficient canonical model-store disk capacity for "
-                        f"{model_id}: need {required_free_bytes / 2**30:.1f} GiB "
-                        "free for the remaining transfer and operating-system "
-                        f"reserve, but only {free_bytes / 2**30:.1f} GiB is "
-                        "available. Free disk space or move the model store."
-                    )
-            downloaded_bytes = 0
             # Exact sizes (and object ids when signed) each selected file must
             # arrive at: the base bundle's, or a video companion's declared sizes.
             expected_files: dict[str, tuple[int, str | None]] = (
@@ -2006,10 +2813,61 @@ class ModelStore:
                     and str(item.repo) == artifact_repository
                 }
             )
+            if model_card is not None:
+                expected_files.update(
+                    (item.path, (item.size_bytes, item.object_id))
+                    for item in model_card.native_music_files_for_source(artifact_repository, revision)
+                )
+
+            if model_card is not None and model_card.image is not None:
+                expected_files.update(
+                    {
+                        item.path: (item.size_bytes, item.object_id)
+                        for item in model_card.image.files_for_source(
+                            artifact_repository, revision
+                        )
+                    }
+                )
+
+            additional_bytes = await _settled_store_io(
+                lambda: _remaining_store_download_bytes(
+                    target_dir, file_list, expected_files
+                )
+            )
+            if additional_bytes > 0:
+                free_bytes = await asyncio.to_thread(
+                    lambda: shutil.disk_usage(target_dir).free
+                )
+                required_free_bytes = additional_bytes + MINIMUM_STAGING_FREE_DISK_BYTES
+                if free_bytes < required_free_bytes:
+                    raise ModelStoreCapacityError(
+                        f"Insufficient canonical model-store disk capacity for "
+                        f"{model_id}: need {required_free_bytes / 2**30:.1f} GiB "
+                        "free for the remaining transfer and operating-system "
+                        f"reserve, but only {free_bytes / 2**30:.1f} GiB is "
+                        "available. Free disk space or move the model store."
+                    )
+            downloaded_bytes = 0
+            if model_card is not None and model_card.image is not None:
+                for item in model_card.image.files_for_source(
+                    artifact_repository, revision
+                ):
+                    await asyncio.to_thread(
+                        self._remove_invalid_registered_file_for_recovery,
+                        model_id,
+                        item.path,
+                        item.size_bytes,
+                        target_dir,
+                    )
 
             for f in file_list:
                 file_size = f.size or 0
                 expected_file = expected_files.get(f.path)
+
+                if f.path in reused_files:
+                    downloaded_bytes += file_size
+                    status.progress = downloaded_bytes / max(total_bytes, 1)
+                    continue
 
                 def make_progress_cb(fsize: int):
                     def cb(curr: int, total: int, is_renamed: bool) -> None:

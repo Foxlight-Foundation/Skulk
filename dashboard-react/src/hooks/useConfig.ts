@@ -16,6 +16,8 @@ export type {
   TelemetryConsent,
   ExperimentsConfig,
   IntelligentFabricConfig,
+  RestartRecoveryConfig,
+  EnginesConfig,
   ModelTrustConfig,
   FullConfig,
   EffectiveConfig,

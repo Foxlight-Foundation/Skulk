@@ -190,6 +190,246 @@ def has_recurrent_state_caches(cache: KVCacheType) -> bool:
     return any(isinstance(entry, (ArraysCache, VlmArraysCache)) for entry in cache)
 
 
+class _TrimmableRotatingCache(Protocol):
+    """The rotating-cache surface positional speculative rollback touches.
+
+    mlx-lm and mlx-vlm ship separate but identical ``RotatingKVCache``
+    classes without type stubs; this pins the members the rollback reads
+    and writes so the rest stays strictly typed.
+    """
+
+    keys: mx.array | None
+    values: mx.array | None
+    _idx: int
+
+    def trim(self, n: int) -> int: ...
+
+
+class _TrimmableCache(Protocol):
+    """Positional KV caches (``KVCache``, ``QuantizedKVCache`` and kin)."""
+
+    def is_trimmable(self) -> bool: ...
+
+    def trim(self, n: int) -> int: ...
+
+
+def _is_plain_rotating_cache(entry: object) -> bool:
+    """Exactly the upstream sliding-window class, not a subclass.
+
+    Subclasses (mlx-vlm's buffered variant) keep preallocated slack and
+    their own trim semantics; they roll back through their ``trim`` alone.
+    """
+    return type(entry) in (RotatingKVCache, VlmRotatingKVCache)
+
+
+def supports_positional_rollback(cache: KVCacheType) -> bool:
+    """Whether rejected speculative positions can be dropped by trimming.
+
+    True when every entry is attention state whose newest positions can be
+    discarded positionally: plain and quantized KV caches, and rotating
+    sliding-window caches (see :func:`rollback_speculative_positions` for
+    why those qualify inside the speculative loop even after their window
+    wraps). Recurrent ``ArraysCache`` state cannot be trimmed, and unknown
+    entry types are never assumed safe, so callers keep their snapshot path
+    for both.
+    """
+    for entry in cache:
+        if _is_plain_rotating_cache(entry):
+            continue
+        if isinstance(entry, (ArraysCache, VlmArraysCache)):
+            return False
+        is_trimmable = getattr(entry, "is_trimmable", None)
+        if not callable(is_trimmable) or not callable(getattr(entry, "trim", None)):
+            return False
+        if not cast(_TrimmableCache, entry).is_trimmable():
+            return False
+    return True
+
+
+def rollback_speculative_positions(cache: KVCacheType, num_tokens: int) -> None:
+    """Drop the newest *num_tokens* positions from attention-only caches.
+
+    Precondition: the newest write to every rotating entry was a
+    multi-token forward (the speculative verify always feeds the bonus plus
+    at least one draft). A multi-token write leaves a rotating cache's
+    buffer in temporal order with its write index at the end, so the
+    rejected positions are exactly the buffer's tail. Trimming moves the
+    index back over them, and the tail is then sliced off so the buffer
+    stays temporally ordered with ``_idx`` at its end: the next multi-token
+    write keeps the full window, a later single-token write (plain-decode
+    fallback) treats the buffer as a correctly ordered ring, and drafters
+    reading ``state`` never see rejected keys. Without the slice, upstream
+    rotating caches would rotate the stale tail into the window on the next
+    single-token write once the window has wrapped.
+
+    Callers must check :func:`supports_positional_rollback` first.
+    """
+    if num_tokens <= 0:
+        return
+    for entry in cache:
+        if _is_plain_rotating_cache(entry):
+            rotating = cast(_TrimmableRotatingCache, entry)
+            rotating.trim(num_tokens)
+            keys = rotating.keys
+            values = rotating.values
+            if keys is not None and values is not None and rotating._idx < keys.shape[2]:  # pyright: ignore[reportPrivateUsage] - upstream attr
+                rotating.keys = keys[..., : rotating._idx, :]  # pyright: ignore[reportPrivateUsage] - upstream attr
+                rotating.values = values[..., : rotating._idx, :]  # pyright: ignore[reportPrivateUsage] - upstream attr
+        else:
+            cast(_TrimmableCache, entry).trim(num_tokens)
+
+
+class _BufferedRotatingCache(Protocol):
+    """The members of mlx-vlm's ``BufferedRotatingKVCache`` read on restore."""
+
+    keys: mx.array | None
+    values: mx.array | None
+    offset: int
+    max_size: int
+    keep: int
+    _idx: int
+
+
+class _PlainRotatingCache(Protocol):
+    """The members of a plain ``RotatingKVCache`` written on restore."""
+
+    keys: mx.array | None
+    values: mx.array | None
+    offset: int
+    _idx: int
+
+
+# Set on each converted entry: the plain class it was, for the restore.
+_PLAIN_ROTATING_TYPE = "_skulk_plain_rotating_type"
+
+
+def _buffered_rotating_cache_class() -> "Callable[..., object] | None":
+    """mlx-vlm's ``BufferedRotatingKVCache.from_cache``, or ``None`` without mlx-vlm."""
+    try:
+        from mlx_vlm.models.cache import BufferedRotatingKVCache
+    except ModuleNotFoundError as error:
+        if error.name is None or not error.name.startswith("mlx_vlm"):
+            raise
+        # Linux ships MLX without mlx-vlm; there the loop keeps plain caches.
+        return None
+    # Typed through object: the upstream method expects mlx-vlm's own rotating
+    # class, and the conversion also receives mlx-lm's identical one.
+    upstream: object = BufferedRotatingKVCache.from_cache
+    return cast("Callable[..., object]", upstream)
+
+
+def buffer_rotating_caches_for_speculation(
+    cache: KVCacheType, tokens_per_round: int
+) -> bool:
+    """Give plain sliding-window entries room for a speculative loop's writes.
+
+    A speculative verify writes several positions at once, and a plain
+    ``RotatingKVCache`` appends a multi-position write by concatenating: each
+    round allocates a buffer one round larger than the last until the window
+    fills, and every freed buffer is then too small to reuse. MLX keeps them
+    all, so a 400-token response from a 12B Gemma 4 left about 9.5 GB of
+    freed buffers behind. mlx-vlm's ``BufferedRotatingKVCache``, which its
+    own MTP loop converts to the same way, writes into preallocated slack
+    instead, and trims positionally. Each converted entry records the class
+    it was so :func:`restore_plain_rotating_caches` can put it back.
+
+    Args:
+        cache: The prompt cache the loop is about to run on. Only a list can
+            have its entries replaced; anything else is left as it is.
+        tokens_per_round: Positions one verify writes (bonus plus drafts),
+            which sizes the slack as mlx-vlm does.
+
+    Returns:
+        Whether any entry was converted.
+    """
+    if not isinstance(cache, list):
+        return False
+    from_cache = _buffered_rotating_cache_class()
+    if from_cache is None:
+        return False
+    buffer_size = max(32, min(128, tokens_per_round * 8))
+    converted = False
+    for index, entry in enumerate(cache):
+        if not _is_plain_rotating_cache(entry) or int(getattr(entry, "keep", 0)) != 0:
+            continue
+        buffered = from_cache(entry, buffer_size=buffer_size)
+        setattr(buffered, _PLAIN_ROTATING_TYPE, type(entry))
+        cache[index] = buffered
+        converted = True
+    return converted
+
+
+def plain_rotating_cache(entry: object) -> object:
+    """Return a plain sliding-window cache holding a converted entry's window.
+
+    The window is copied into a buffer of its own size, so nothing keeps the
+    converted entry's preallocated buffer alive. Entries that were never
+    converted are returned unchanged.
+    """
+    original = cast("type | None", getattr(entry, _PLAIN_ROTATING_TYPE, None))
+    if original is None:
+        return entry
+    buffered = cast(_BufferedRotatingCache, entry)
+    plain_object = cast(object, original(max_size=buffered.max_size, keep=buffered.keep))
+    plain = cast(_PlainRotatingCache, plain_object)
+    keys, values = buffered.keys, buffered.values
+    if keys is not None and values is not None:
+        # The buffered window is in temporal order up to _idx, which is the
+        # layout a plain cache holds after a multi-position write.
+        plain.keys = mx.contiguous(keys[..., : buffered._idx, :])  # pyright: ignore[reportPrivateUsage] - upstream attr
+        plain.values = mx.contiguous(values[..., : buffered._idx, :])  # pyright: ignore[reportPrivateUsage] - upstream attr
+        mx.eval(plain.keys, plain.values)
+        plain._idx = buffered._idx  # pyright: ignore[reportPrivateUsage] - upstream attr
+    plain.offset = buffered.offset
+    return plain_object
+
+
+def restore_plain_rotating_caches(cache: KVCacheType) -> None:
+    """Put back the plain sliding-window entries a speculative loop converted.
+
+    Later requests, the prefix cache and every other caller see the plain
+    caches they always have; only the loop runs on the buffered ones.
+    """
+    if not isinstance(cache, list):
+        return
+    for index, entry in enumerate(cache):
+        restored = plain_rotating_cache(entry)
+        if restored is not entry:
+            cache[index] = restored
+
+
+def _copy_for_prefix_cache(cache: KVCacheType) -> list[object]:
+    """Deep-copy a cache for the prefix cache, storing any converted entry plain.
+
+    The consumer stores the cache when it sees the final token, while the
+    speculative loop that converted it is still suspended, so a buffered
+    entry can arrive here. Stored plain, it costs its window rather than its
+    preallocated slack, and it keeps the plain cache's trimming rules: a
+    buffered entry reports itself trimmable even past its window.
+    """
+    return [plain_rotating_cache(entry) for entry in deepcopy(list(cache))]
+
+
+def _compact_prefix_branch(entry: KVCache, prompt_length: int) -> None:
+    """Keep enough whole MLX allocation blocks to prefill the new prompt."""
+    keys, values, offset = entry.state
+    if keys is None or values is None:
+        return
+
+    step = cast(int, entry.step)
+    capacity = ((prompt_length + step - 1) // step) * step
+    if capacity >= keys.shape[2]:
+        return
+
+    # KVCache.trim only moves the offset. A slice alone can keep the entire
+    # parent's storage alive, even when contiguous (e.g. one KV head).
+    entry.state = (
+        mx.array(keys[..., :capacity, :]),
+        mx.array(values[..., :capacity, :]),
+        offset,
+    )
+
+
 def snapshot_ssm_states(cache: KVCacheType) -> CacheSnapshot:
     states: list[
         ArraysCache
@@ -260,7 +500,7 @@ class KVPrefixCache:
         """Add a new cache entry. Evicts LRU entries if memory is high."""
         self._evict_if_needed()
         self.prompts.append(prompt_tokens)
-        self.caches.append(deepcopy(cache))
+        self.caches.append(_copy_for_prefix_cache(cache))
         self._snapshots.append(ssm_snapshots)
         self._media_regions.append(media_regions or [])
         self._access_counter += 1
@@ -285,7 +525,7 @@ class KVPrefixCache:
             merged.extend(snapshots)
 
         self.prompts[index] = prompt_tokens
-        self.caches[index] = deepcopy(cache)
+        self.caches[index] = _copy_for_prefix_cache(cache)
         self._snapshots[index] = merged or None
         self._media_regions[index] = media_regions or []
         self._access_counter += 1
@@ -340,6 +580,15 @@ class KVPrefixCache:
         # Find best cache match
         for i, cached_prompt in enumerate(self.prompts):
             length = get_prefix_length(prompt_tokens, cached_prompt)
+            # Batched prefill reserves the tail for decoding. Its prompt key
+            # includes those tokens, but the saved KV layers do not. Compare
+            # usable lengths before picking a winner or taking the exact hit.
+            # Ranks must agree on the same suffix; keep distributed selection
+            # and the snapshot rules for specialized caches unchanged.
+            if self._group is None and length > best_length:
+                layers = self.caches[i]
+                if layers and all(type(layer) is KVCache for layer in layers):
+                    length = min(length, min(_entry_length(layer) for layer in layers))
             if length > 0:
                 length = self._validate_media_match(
                     length,
@@ -380,6 +629,8 @@ class KVPrefixCache:
             for c in prompt_cache:
                 if hasattr(c, "offset"):
                     c.offset = restore_pos  # pyright: ignore[reportAttributeAccessIssue]
+                if type(c) is KVCache:
+                    _compact_prefix_branch(c, max_length)
 
         self._access_counter += 1
         self._last_used[best_index] = self._access_counter

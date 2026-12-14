@@ -22,6 +22,7 @@ from pydantic import (
     model_validator,
 )
 
+from skulk.extensions.managed_limits import MAX_RUNTIME_METADATA_BYTES
 from skulk.extensions.runtime_artifacts import (
     Digest,
     RuntimePlatform,
@@ -30,14 +31,20 @@ from skulk.extensions.runtime_artifacts import (
     canonical_json,
 )
 from skulk.extensions.runtime_attachment import ProfileIdentifier
+from skulk.extensions.runtime_catalog import (
+    NativeCatalogBinding,
+    native_runtime_binding,
+)
 from skulk.extensions.runtime_files import (
-    RuntimeLock,
+    acquire_runtime_lock,
     private_directory,
     read_private,
     remove_private,
     write_private,
 )
 from skulk.extensions.runtime_install import RuntimeInstaller, finish_runtime_work
+from skulk.extensions.runtime_integrity import RuntimePathTooLongError
+from skulk.utils.runtime_files import open_private
 
 _OBJECT = TypeAdapter(dict[str, JsonValue])
 
@@ -56,6 +63,10 @@ class _LegacyStoreBinding(BaseModel):
 
 
 _TRANSITION_FILE: Final = "trust-transition.json"
+# How long a source or trust change waits for the installer fence. An owner's
+# start verification hashes the whole installed runtime while holding it, which
+# takes seconds on a loaded machine; the manager's own request timeout is 30.
+_SOURCE_FENCE_WAIT_SECONDS: Final = 10.0
 """Journal of a source record and trust being installed together."""
 
 
@@ -251,6 +262,10 @@ class ReleaseReview(BaseModel):
     """Verified immutable release identity and permissions available before installation."""
 
     model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+    native: NativeCatalogBinding | None = Field(
+        default=None,
+        description="Authenticated native declaration, ABI and processing facts for consent; null for legacy releases.",
+    )
     runtime_digest: Digest = Field(description="Digest of all signed runtime claims.")
     source_revision: int = Field(ge=1, description="Reviewed owner source revision.")
     publisher: str = Field(description="Trusted publisher identity.")
@@ -308,11 +323,22 @@ class InstallOperation(BaseModel):
         default=0, ge=0, description="Verified downloaded artifact bytes."
     )
     error_code: (
-        Literal["download_failed", "installation_failed", "installation_interrupted"]
+        Literal[
+            "download_failed",
+            "installation_failed",
+            "installation_interrupted",
+            "runtime_path_too_long",
+        ]
         | None
     ) = Field(
         default=None,
         description="Sanitized local failure class; no raw network or installer output.",
+    )
+    path_excess: int | None = Field(
+        default=None,
+        ge=1,
+        le=32767,
+        description="With runtime_path_too_long only: how many characters too long the runtime's deepest path would be on this host.",
     )
 
     @model_validator(mode="after")
@@ -324,6 +350,10 @@ class InstallOperation(BaseModel):
             or self.downloaded_bytes > self.review.artifact_bytes
         ):
             raise ValueError("installation journal identity differs")
+        if (self.error_code == "runtime_path_too_long") != (
+            self.path_excess is not None
+        ):
+            raise ValueError("installation journal path excess differs")
         return self
 
 
@@ -426,15 +456,7 @@ class RuntimeDownloads:
         journal = self.root / _TRANSITION_FILE
         if not (journal.exists() or journal.is_symlink()):
             return
-        deadline = time.monotonic() + 5.0
-        while True:
-            try:
-                lock = RuntimeLock(self.installer.installer)
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    raise
-                await asyncio.sleep(0.05)
+        lock = await acquire_runtime_lock(self.installer.installer, wait_seconds=5.0)
         try:
             self._complete_transition()
         finally:
@@ -557,7 +579,14 @@ class RuntimeDownloads:
         async with self.guard:
             if self.closed or (self.work is not None and not self.work.done()):
                 raise ValueError("installation is busy or closed")
-            lock = RuntimeLock(self.installer.installer)
+            # Nothing is written before the fence is held, so wait out a
+            # running owner's verification (it holds the fence right after an
+            # activation and at each periodic check) instead of refusing a
+            # source or trust change, or a re-run of an install, that lands
+            # in that window.
+            lock = await acquire_runtime_lock(
+                self.installer.installer, wait_seconds=_SOURCE_FENCE_WAIT_SECONDS
+            )
             try:
                 try:
                     previous = self.source()
@@ -710,15 +739,9 @@ class RuntimeDownloads:
                 raise ValueError("installation is busy or closed")
             # The running owner's periodic verification holds this fence for
             # moments at a time; wait that out rather than skip a renewal.
-            deadline = time.monotonic() + wait_seconds
-            while True:
-                try:
-                    lock = RuntimeLock(self.installer.installer)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        raise
-                    await asyncio.sleep(0.05)
+            lock = await acquire_runtime_lock(
+                self.installer.installer, wait_seconds=wait_seconds
+            )
             try:
                 try:
                     source = self.source()
@@ -788,6 +811,7 @@ class RuntimeDownloads:
     def _review(runtime: VerifiedRuntime, source: ReleaseSource) -> ReleaseReview:
         release = runtime.claims.release
         return ReleaseReview(
+            native=native_runtime_binding(runtime),
             runtime_digest=runtime.digest,
             source_revision=source.revision,
             publisher=release.publisher,
@@ -822,7 +846,7 @@ class RuntimeDownloads:
                     self._response(response)
                     raw = bytearray()
                     async for chunk in response.aiter_bytes(chunk_size=65536):
-                        if len(raw) + len(chunk) > 131072:
+                        if len(raw) + len(chunk) > MAX_RUNTIME_METADATA_BYTES:
                             raise ValueError("release metadata exceeds bound")
                         raw.extend(chunk)
                 runtime = await self.installer.inspect_metadata(bytes(raw))
@@ -915,11 +939,15 @@ class RuntimeDownloads:
             if source.revision != request.expected_source_revision:
                 raise ValueError("release source revision conflict")
             metadata = read_private(
-                self.directory / "reviews" / (request.runtime_digest + ".json")
+                self.directory / "reviews" / (request.runtime_digest + ".json"),
+                MAX_RUNTIME_METADATA_BYTES,
             )
             runtime = await self.installer.inspect_metadata(metadata)
             if runtime.digest != request.runtime_digest:
                 raise ValueError("reviewed release differs")
+            # Before the intent is journaled or a byte downloaded: a refusal
+            # here leaves nothing to recover.
+            self.installer.check_path_room(runtime)
             operations = self.directory / "operations"
             private_directory(operations)
             if len(tuple(islice(operations.iterdir(), 128))) >= 128:
@@ -943,9 +971,7 @@ class RuntimeDownloads:
     ) -> None:
         destination = directory / name
         temporary = directory / (name + ".partial")
-        descriptor = os.open(
-            temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
-        )
+        descriptor = open_private(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
         total, checksum = 0, hashlib.sha256()
         with os.fdopen(descriptor, "wb") as target:
             async with client.stream("GET", source.base_url + quote(name)) as response:
@@ -1019,14 +1045,22 @@ class RuntimeDownloads:
             httpx.HTTPError,
             TimeoutError,
             asyncio.CancelledError,
-        ):
+        ) as error:
+            # Staging refuses a runtime too deep for this host by name; the
+            # retained operation carries that name and its count.
+            too_long = (
+                error.excess if isinstance(error, RuntimePathTooLongError) else None
+            )
             self._save(
                 operation.model_copy(
                     update={
                         "state": "recovery_required",
-                        "error_code": "installation_failed"
+                        "error_code": "runtime_path_too_long"
+                        if too_long is not None
+                        else "installation_failed"
                         if operation.state == "staging"
                         else "download_failed",
+                        "path_excess": too_long,
                     }
                 )
             )
@@ -1061,11 +1095,15 @@ class RuntimeDownloads:
                 read_private(
                     self.directory
                     / "reviews"
-                    / (prior.request.runtime_digest + ".json")
+                    / (prior.request.runtime_digest + ".json"),
+                    MAX_RUNTIME_METADATA_BYTES,
                 )
             )
             if runtime.digest != prior.request.runtime_digest:
                 raise ValueError("reviewed release differs")
+            # A retry cannot make the path shorter; say so instead of failing
+            # the same way again.
+            self.installer.check_path_room(runtime)
             write_private(
                 self.directory / "attempts" / operation_id / f"{prior.attempt}.json",
                 prior.model_dump_json().encode(),
@@ -1077,6 +1115,7 @@ class RuntimeDownloads:
                     "state": "accepted",
                     "downloaded_bytes": 0,
                     "error_code": None,
+                    "path_excess": None,
                 }
             )
             self._save(operation)

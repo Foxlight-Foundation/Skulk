@@ -1,10 +1,17 @@
+import { capabilityChatChoices, useChatModelCatalog, type ChatModelCatalog } from '../../hooks/useChatModelCatalog';
+import { hydrateChatDocuments, MAX_CHAT_REQUEST_BYTES } from '../../store/chatDocuments';
+import { mergeToolCallDeltas, type StreamToolCall } from './chatToolCalls';
+import { ImageParamsPanel, DEFAULT_IMAGE_PARAMS, type ImageGenerationParams } from '../display/ImageParamsPanel';
+import { requestDashboardImages } from './chatImageRequest';
 import { ReadyModelSelect } from '../chat/ReadyModelSelect';
+import { operatorSession } from '../../auth/operatorSession';
 import { useGetStewardStatusQuery } from '../../store/endpoints/steward';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 import styled from 'styled-components';
 import { ChatMessages } from '../chat/ChatMessages';
 import { ChatForm } from '../chat/ChatForm';
+import { Button } from '../common/Button';
 import type {
   AudioResponseFormat,
   ChatMessage,
@@ -12,11 +19,16 @@ import type {
   ChatUploadedFile,
   ChatVoiceOption,
 } from '../../types/chat';
-import { modelSupportsTextChat, type ModelInfo } from '../../types/models';
+import { modelSupportsTextChat } from '../../types/models';
 import type { InstanceCardData } from '../layout/InstancePanel';
 import { useAppDispatch, useAppSelector } from '../../store/hooks';
 import { uiActions } from '../../store/slices/uiSlice';
-import { chatActions } from '../../store/slices/chatSlice';
+import { chatActions, persistDocumentMessage } from '../../store/slices/chatSlice';
+import { persistChatContinuation, synchronizeChatPersistence } from '../../store/slices/chatSlice';
+import { acquireChatConversation, flushChatStorage, observeChatConversation } from '../../store/chatCoordination';
+import { prepareContinuationRequest, publicHistoryFingerprint, readContinuationReceipt, verifyContinuationHistory } from '../../store/chatContinuation';
+import { ChatContinuationControls } from '../chat/ChatContinuationControls';
+import { ChatRetainedEdits } from '../chat/ChatRetainedEdits';
 import { useStore } from 'react-redux';
 import type { RootState } from '../../store';
 import { tolgee, useSkulkTranslation } from '../../i18n/tolgee';
@@ -43,10 +55,14 @@ import {
 } from '../../audio/speechSynthesisRequest';
 import { speechModelOption } from '../../audio/speechModelOption';
 import { buildApiMessages, type ApiMessagePayload } from './chatApiPayload';
+import { effectiveReasoningEffort } from './chatReasoning';
+import { safeExternalHttpUrl } from '../../utils/safeUrl';
 
 /* ── Types ────────────────────────────────────────────── */
 
 export interface ChatViewProps {
+  /** App-owned catalog survives switching to the Skulk conversation. */
+  catalog?: ChatModelCatalog;
   /** Ready instances the user can chat with. */
   readyInstances: InstanceCardData[];
   /** Whether this API node currently advertises the realtime STT provider. */
@@ -196,14 +212,6 @@ async function responseErrorMessage(response: Response): Promise<string> {
   return body;
 }
 
-interface StreamToolCall {
-  id: string;
-  type?: string;
-  function?: {
-    name?: string;
-    arguments?: string;
-  };
-}
 
 interface WebSearchToolResponse {
   query: string;
@@ -503,6 +511,7 @@ async function readUploadedImageAsDataUrl(file: ChatUploadedFile): Promise<strin
 
 export function ChatView({
   readyInstances,
+  catalog,
   realtimeTranscriptionAvailable = false,
   className,
 }: ChatViewProps) {
@@ -519,12 +528,24 @@ export function ChatView({
   const realtimeVoiceEnabled = useAppSelector((s) => s.chat.realtimeVoiceEnabled);
   const autoSubmitVoice = useAppSelector((s) => s.chat.autoSubmitVoice);
   const activeConversationId = useAppSelector((s) => s.chat.activeConversationId);
+  const persistenceError = useAppSelector((s) => s.chat.persistenceError);
+  const selectionNeedsReview = useAppSelector(s => s.chat.selectionNeedsReview);
+  const activeContinuation = useAppSelector(s => s.chat.activeConversationId ? s.chat.conversations[s.chat.activeConversationId]?.continuation : undefined);
+  const [conversationBusyElsewhere, setConversationBusyElsewhere] = useState(false);
+  useEffect(() => {
+    setConversationBusyElsewhere(false);
+    if (activeConversationId) return observeChatConversation(activeConversationId, setConversationBusyElsewhere);
+  }, [activeConversationId]);
   const messages = useAppSelector((s) =>
     s.chat.activeConversationId
       ? s.chat.conversations[s.chat.activeConversationId]?.messages ?? EMPTY_MESSAGES
       : EMPTY_MESSAGES,
   );
-  const selectModel = (modelId: string) => dispatch(chatActions.selectModel(modelId));
+  const [imageParams, setImageParams] = useState<ImageGenerationParams>({ ...DEFAULT_IMAGE_PARAMS });
+  const selectModel = (modelId: string) => {
+    setImageParams({ ...DEFAULT_IMAGE_PARAMS });
+    dispatch(chatActions.selectModel(modelId));
+  };
   const selectTranscriptionModel = (modelId: string | null) =>
     dispatch(chatActions.selectTranscriptionModel(modelId));
   const selectSpeechModel = (modelId: string | null) =>
@@ -550,6 +571,7 @@ export function ChatView({
   const [streamingThinking, setStreamingThinking] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [thinkingEnabled, setThinkingEnabled] = useState(false);
+  const [chosenReasoningEffort, setChosenReasoningEffort] = useState<string | null>(null);
   const [ttftMs, setTtftMs] = useState<number | null>(null);
   const [tps, setTps] = useState<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -559,7 +581,7 @@ export function ChatView({
   const [modelImageInputSupport, setModelImageInputSupport] = useState<Record<string, boolean>>({});
   const [modelBuiltinTools, setModelBuiltinTools] = useState<Record<string, string[]>>({});
   const [modelContextLengths, setModelContextLengths] = useState<Record<string, number>>({});
-  const [modelCatalogById, setModelCatalogById] = useState<Record<string, ModelInfo>>({});
+  const { models: modelCatalogById, loaded: modelCatalogLoaded } = useChatModelCatalog(catalog);
   const [speechError, setSpeechError] = useState<string | null>(null);
   const [voiceCatalogError, setVoiceCatalogError] = useState<string | null>(null);
   const [voiceOptions, setVoiceOptions] = useState<ChatVoiceOption[]>([]);
@@ -619,39 +641,39 @@ export function ChatView({
     });
   }, [setChatScrollTop]);
 
-  // Fetch model capabilities and context lengths
+  // Derive model controls from the same catalog used by every chat selector.
   useEffect(() => {
-    (async () => {
-      try {
-        const res = await fetch('/models');
-        if (!res.ok) return;
-        const data = await res.json() as { data?: ModelInfo[] };
-        const toggleSupport: Record<string, boolean> = {};
-        const imageSupport: Record<string, boolean> = {};
-        const builtinTools: Record<string, string[]> = {};
-        const ctxLens: Record<string, number> = {};
-        const catalogById: Record<string, ModelInfo> = {};
-        for (const m of data.data ?? []) {
-          if (m.id) {
-            catalogById[m.id] = m;
-            toggleSupport[m.id] = m.resolved_capabilities?.supports_thinking_toggle ?? false;
-            imageSupport[m.id] = m.resolved_capabilities?.supports_image_input ?? false;
-            builtinTools[m.id] = m.tooling?.builtin_tools
-              ?? m.resolved_capabilities?.builtin_tools
-              ?? [];
-          }
-          if (m.id && m.context_length) ctxLens[m.id] = m.context_length;
-        }
-        setModelThinkingToggleSupport(toggleSupport);
-        setModelImageInputSupport(imageSupport);
-        setModelBuiltinTools(builtinTools);
-        setModelContextLengths(ctxLens);
-        setModelCatalogById(catalogById);
-      } catch { /* ignore */ }
-    })();
-  }, []);
+    const toggleSupport: Record<string, boolean> = {};
+    const imageSupport: Record<string, boolean> = {};
+    const builtinTools: Record<string, string[]> = {};
+    const contextLengths: Record<string, number> = {};
+    for (const model of Object.values(modelCatalogById)) {
+      toggleSupport[model.id] = model.inference_capability?.features?.includes('reasoning_toggle') ?? model.resolved_capabilities?.supports_thinking_toggle ?? false;
+      imageSupport[model.id] = model.inference_capability?.features?.includes('image_input') ?? model.resolved_capabilities?.supports_image_input ?? false;
+      builtinTools[model.id] = model.inference_capability?.features?.includes('function_tools') ? ['web_search'] : model.tooling?.builtin_tools ?? model.resolved_capabilities?.builtin_tools ?? [];
+      if (model.context_length) contextLengths[model.id] = model.context_length;
+    }
+    setModelThinkingToggleSupport(toggleSupport);
+    setModelImageInputSupport(imageSupport);
+    setModelBuiltinTools(builtinTools);
+    setModelContextLengths(contextLengths);
+  }, [modelCatalogById]);
 
-  const contextLength = selectedModelId ? modelContextLengths[selectedModelId] ?? 0 : 0;
+  // The window the loaded model serves, not the most its card allows: a
+  // served engine loads with a fixed window (32K by default) however large
+  // the card's maximum is. With several instances of the model a request can
+  // land on any of them, so the smallest window is the one to count on.
+  const servedContextLength = useMemo(() => {
+    if (!selectedModelId) return 0;
+    const windows = readyInstances
+      .filter((instance) => instance.modelId === selectedModelId
+        && (instance.status === 'ready' || instance.status === 'running'))
+      .map((instance) => instance.contextTokenLimit)
+      .filter((limit): limit is number => typeof limit === 'number' && limit > 0);
+    return windows.length > 0 ? Math.min(...windows) : 0;
+  }, [readyInstances, selectedModelId]);
+  const contextLength = servedContextLength
+    || (selectedModelId ? modelContextLengths[selectedModelId] ?? 0 : 0);
 
   const supportsThinking = selectedModelId
     ? (modelThinkingToggleSupport[selectedModelId] ?? false)
@@ -669,6 +691,29 @@ export function ChatView({
     }
   }, [supportsThinking, thinkingEnabled]);
 
+  // Model truth from the capability profile: the efforts this model accepts
+  // while thinking, and whether it expects its earlier reasoning sent back.
+  const selectedCapabilities = selectedModelId
+    ? modelCatalogById[selectedModelId]?.resolved_capabilities
+    : undefined;
+  const reasoningEffortLevels = useMemo(
+    () => selectedCapabilities?.reasoning_effort_levels ?? [],
+    [selectedCapabilities],
+  );
+  const reasoningEffort = effectiveReasoningEffort(
+    reasoningEffortLevels, chosenReasoningEffort, selectedCapabilities?.default_reasoning_effort,
+  );
+  // A model with no off switch thinks on every request.
+  const thinkingActive = supportsThinking
+    ? thinkingEnabled
+    : (selectedCapabilities?.supports_thinking ?? false);
+  const preservesReasoning = selectedCapabilities?.preserve_reasoning_history ?? false;
+
+  // A level picked for one model says nothing about the next one.
+  useEffect(() => {
+    setChosenReasoningEffort(null);
+  }, [selectedModelId]);
+
   const readyRunnableInstances = useMemo(
     () => readyInstances.filter((i) => i.status === 'ready' || i.status === 'running'),
     [readyInstances],
@@ -676,7 +721,10 @@ export function ChatView({
 
   // Ready models
   const readyModels = useMemo(
-    () => readyRunnableInstances.filter((i) => !i.isEmbedding && modelSupportsTextChat(modelCatalogById[i.modelId])),
+    () => [
+      ...readyRunnableInstances.filter((i) => !i.isEmbedding && modelSupportsTextChat(modelCatalogById[i.modelId])),
+      ...capabilityChatChoices(modelCatalogById),
+    ],
     [modelCatalogById, readyRunnableInstances],
   );
 
@@ -713,15 +761,17 @@ export function ChatView({
     return options;
   }, [modelCatalogById, readyRunnableInstances]);
 
-  // Auto-select first ready model if none selected
+  // A native destination stays explicit if discovery or caller authority is
+  // withdrawn. Changing provider requires a new user selection.
   useEffect(() => {
+    if (selectionNeedsReview || activeContinuation || selectedModelId?.startsWith('native/') || (selectedModelId?.startsWith('capability/') && !modelCatalogLoaded)) return;
     if (
       readyModels.length > 0
       && (!selectedModelId || !readyModels.some((model) => model.modelId === selectedModelId))
     ) {
       selectModel(readyModels[0].modelId);
     }
-  }, [selectedModelId, readyModels, selectModel]);
+  }, [selectedModelId, readyModels, selectModel, modelCatalogLoaded, activeContinuation, selectionNeedsReview]);
 
   useEffect(() => {
     if (readyTranscriptionModels.length === 0) {
@@ -799,8 +849,10 @@ export function ChatView({
   const voiceCatalogReady = !selectedSpeechOption?.supportsVoiceListing
     || voiceOptions.length > 0;
 
+  const selectedImageProfile = selectedModelId ? modelCatalogById[selectedModelId]?.image : null;
+  const nativeImageSelected = readyRunnableInstances.some((instance) => instance.modelId === selectedModelId && instance.engine === 'stable_diffusion_cpp');
   const canSendMessages = Boolean(
-    selectedModelId && readyModels.some((model) => model.modelId === selectedModelId),
+    !selectionNeedsReview && selectedModelId && readyModels.some((model) => model.modelId === selectedModelId) && (!nativeImageSelected || selectedImageProfile),
   );
 
   const stopSpeechPlayback = useCallback(() => {
@@ -1083,12 +1135,12 @@ export function ChatView({
   useEffect(() => stopSpeechPlayback, [stopSpeechPlayback]);
 
   const handleSend = useCallback(async (text: string, files: ChatUploadedFile[]) => {
-    if (!selectedModelId || !canSendMessages || isLoading) return;
+    if (!selectedModelId || !canSendMessages || isLoading) throw new Error('The conversation is not ready to send. Your draft was retained.');
     stopSpeechPlayback();
     // Async conversion and streaming may outlive the selected model or this view.
     // Pin both messages to their origin; deleted conversations stay deleted.
     const conversationId = store.getState().chat.activeConversationId;
-    if (!conversationId) return;
+    if (!conversationId) throw new Error('Choose or start a conversation before sending. Your draft was retained.');
 
     // Convert image files to base64 data URLs for the API and message history
     const imageAttachments: { dataUrl: string; file: ChatUploadedFile }[] = [];
@@ -1099,28 +1151,71 @@ export function ChatView({
       }
     }
 
+    const documentAttachments = files.filter(file => !file.type.startsWith('image/')).map(file => ({
+      id: file.id, name: file.name, type: file.type, size: file.size, documentId: file.documentId,
+    }));
+    const attachments = [...imageAttachments.map(({ dataUrl, file: f }) => ({
+      id: f.id, name: f.name, type: f.type, size: f.size, preview: dataUrl,
+    })), ...documentAttachments];
     const userMsg: ChatMessage = {
       id: uuidv4(),
       role: 'user',
       content: text,
       timestamp: Date.now(),
-      attachments: imageAttachments.length > 0
-        ? imageAttachments.map(({ dataUrl, file: f }) => ({
-            id: f.id,
-            name: f.name,
-            type: f.type,
-            size: f.size,
-            preview: dataUrl,
-          }))
-        : undefined,
+      attachments: attachments.length ? attachments : undefined,
     };
 
+    const releaseConversation = await acquireChatConversation(conversationId);
+    try {
+    await synchronizeChatPersistence();
+    const currentChat = store.getState().chat;
+    if (currentChat.selectionNeedsReview || currentChat.activeConversationId !== conversationId || currentChat.selectedModelId !== selectedModelId || currentChat.conversations[conversationId]?.modelId !== selectedModelId) {
+      throw new Error('The conversation changed while preparing attachments. Your draft was retained.');
+    }
+    const retainedContinuation = currentChat.conversations[conversationId]?.continuation;
+    if (retainedContinuation && !navigator.locks) throw new Error('Protected continuation requires HTTPS or localhost. Use full history instead to continue ordinary chat. Your draft was retained.');
+    if (retainedContinuation && retainedContinuation.phase !== 'ready') throw new Error('Recover this conversation’s receipt or explicitly use full history before sending. Your draft was retained.');
+    if (retainedContinuation && !modelCatalogById[selectedModelId]?.inference_capability?.continuation) throw new Error('This destination no longer advertises continuation. Use the continuity controls to recover or start a new context. Your draft was retained.');
+    if (documentAttachments.length || retainedContinuation) await persistDocumentMessage(currentChat, conversationId, userMsg);
     dispatch(chatActions.appendConversationMessage({ conversationId, message: userMsg }));
+    } catch (error) { await releaseConversation(); throw error; }
     setIsLoading(true);
     setStreamingContent('');
     setStreamingThinking(null);
     setTtftMs(null);
     setTps(null);
+
+    // Acknowledge submission after durable preparation, independently of the
+    // long-running inference, so the composer can safely clear this draft.
+    void (async () => {
+    try {
+    if (selectedImageProfile) {
+      const controller = new AbortController();
+      abortRef.current = controller;
+      try {
+        const generatedImages = await requestDashboardImages(
+          selectedModelId, text, imageParams, selectedImageProfile,
+          imageAttachments.map((attachment) => attachment.dataUrl), controller.signal,
+        );
+        if (controller.signal.aborted) return;
+        dispatch(chatActions.appendConversationMessage({ conversationId, message: {
+          id: uuidv4(), role: 'assistant', content: '', generatedImages, timestamp: Date.now(),
+        } }));
+      } catch (error: unknown) {
+        if (!controller.signal.aborted) {
+          dispatch(chatActions.appendConversationMessage({ conversationId, message: {
+            id: uuidv4(), role: 'assistant', timestamp: Date.now(),
+            content: error instanceof Error ? error.message : t('chat.view.errors.imageFailed', 'Image generation failed.'),
+          } }));
+        }
+      } finally {
+        if (abortRef.current === controller) {
+          setStreamingContent(null);
+          abortRef.current = null;
+        }
+      }
+      return;
+    }
 
     // Read messages from store (includes the user message we just added)
     const chatState = store.getState().chat;
@@ -1131,6 +1226,11 @@ export function ChatView({
       return;
     }
     const allMessages = activeConvo.messages;
+    let continuation = activeConvo.continuation;
+    const continuationDestination = modelCatalogById[selectedModelId]?.inference_capability?.continuation?.target;
+    const continuationMessages: ApiMessagePayload[] = [];
+    const continuationAssistantId = uuidv4();
+    let continuationRound: { content: string; summary: string; tools: StreamToolCall[] } | undefined;
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -1231,12 +1331,19 @@ export function ChatView({
     };
 
     try {
-      const apiMessages: ApiMessagePayload[] = buildApiMessages(allMessages);
+      if (continuation && !continuationDestination) throw new Error('The selected destination no longer advertises continuation. Explicitly choose a new context; no request was sent.');
+      const apiMessages: ApiMessagePayload[] = buildApiMessages(await hydrateChatDocuments(allMessages), {
+        text: modelCatalogById[selectedModelId]?.inference_capability?.features?.includes('text_file_input') ?? false,
+        pdf: modelCatalogById[selectedModelId]?.inference_capability?.features?.includes('pdf_input') ?? false,
+      }, { preserveReasoning: preservesReasoning });
       const requestTools = selectedBuiltinTools.length > 0
         ? builtinToolDefinitions(selectedBuiltinTools)
         : undefined;
 
       for (let toolRound = 0; toolRound < MAX_TOOL_ROUNDS; toolRound++) {
+        // Cancellation during a client tool leaves the previous committed
+        // receipt recoverable; never publish a nonce for an aborted dispatch.
+        controller.signal.throwIfAborted();
         resetStallTimer();
         speechVisibleContent = '';
         speechTail = '';
@@ -1244,18 +1351,57 @@ export function ChatView({
 
         let iterationRawContent = '';
         let iterationThinking = '';
+        let publicSummary = '';
         const iterationToolCalls: StreamToolCall[] = [];
+        continuationRound = continuation ? { content: '', summary: '', tools: iterationToolCalls } : undefined;
+        let receivedReceipt: unknown;
+        let receivedDone = false;
+        let receivedFinish: string | null = null;
 
-        const res = await fetch('/v1/chat/completions', {
+        const requestBody = JSON.stringify({
+          model: selectedModelId, messages: apiMessages, stream: true,
+          ...(requestTools ? { tools: requestTools } : {}),
+          ...(supportsThinking ? { enable_thinking: thinkingEnabled } : {}),
+          // Only a model with its own effort scale gets an explicit level, and
+          // only while it thinks: a level sent with thinking off is refused by
+          // such a model's template.
+          ...(thinkingActive && reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+        });
+        if ((selectedModelId.startsWith('capability/') || selectedModelId.startsWith('native/')) && new TextEncoder().encode(requestBody).byteLength > MAX_CHAT_REQUEST_BYTES) {
+          throw new Error('The conversation exceeds the 16 MiB chat transport limit. Remove older attachments or start a new conversation.');
+        }
+        let continuationHeader: string | undefined;
+        if (continuation && continuationDestination) {
+          const submittedContinuation = continuation;
+          await verifyContinuationHistory(continuation, apiMessages);
+          controller.signal.throwIfAborted();
+          const prepared = await prepareContinuationRequest(continuation, continuationDestination, requestBody);
+          controller.signal.throwIfAborted();
+          const priorAssistant = store.getState().chat.conversations[conversationId]?.messages.find(message => message.id === continuationAssistantId);
+          if (continuationMessages.length && !priorAssistant) throw new Error('The committed assistant history is no longer available.');
+          const pendingMessage = priorAssistant ? { ...priorAssistant, continuationMessages: [...continuationMessages] } : undefined;
+          // Client tool results must survive reload before their following model
+          // request can begin. They join the same durable pending-attempt write.
+          await persistChatContinuation(store.getState().chat, conversationId, prepared.pending, pendingMessage);
+          if (pendingMessage) dispatch(chatActions.saveContinuationMessage({ conversationId, continuation: prepared.pending, message: pendingMessage }));
+          else dispatch(chatActions.setConversationContinuation({ conversationId, continuation: prepared.pending }));
+          continuation = prepared.pending;
+          continuationHeader = prepared.header;
+          if (controller.signal.aborted) {
+            // No HTTP invocation has begun. Restore the preceding submitted
+            // attempt rather than strand recovery on a nonce the provider
+            // cannot know. Failed restoration keeps the durable pending fence.
+            await persistChatContinuation(store.getState().chat, conversationId, submittedContinuation, pendingMessage);
+            if (pendingMessage) dispatch(chatActions.saveContinuationMessage({ conversationId, continuation: submittedContinuation, message: pendingMessage }));
+            else dispatch(chatActions.setConversationContinuation({ conversationId, continuation: submittedContinuation }));
+            continuation = submittedContinuation;
+          }
+        }
+        controller.signal.throwIfAborted();
+        const res = await operatorSession.fetch('/v1/chat/completions', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            model: selectedModelId,
-            messages: apiMessages,
-            stream: true,
-            ...(requestTools ? { tools: requestTools } : {}),
-            ...(supportsThinking ? { enable_thinking: thinkingEnabled } : {}),
-          }),
+          headers: { 'Content-Type': 'application/json', 'X-Skulk-Dashboard': 'pairing-v1', ...(continuationHeader ? { 'Skulk-Continuation-Proof': continuationHeader } : {}) },
+          body: requestBody,
           signal: controller.signal,
         });
 
@@ -1290,12 +1436,15 @@ export function ChatView({
             if (!trimmed || trimmed.startsWith(':')) continue;
             if (!trimmed.startsWith('data: ')) continue;
             const data = trimmed.slice(6);
-            if (data === '[DONE]') continue;
+            if (data === '[DONE]') { receivedDone = true; continue; }
 
             try {
               const parsed = JSON.parse(data) as {
                 id?: string;
+                error?: { message?: string; code?: string };
+                skulk_continuation?: unknown;
                 choices?: Array<{
+                  finish_reason?: string | null;
                   delta?: {
                     content?: string;
                     reasoning_content?: string;
@@ -1303,6 +1452,13 @@ export function ChatView({
                   };
                 }>;
               };
+              if (parsed.error) throw new Error(parsed.error.message ?? 'Capability inference failed.');
+              if (parsed.skulk_continuation !== undefined) {
+                if (receivedReceipt !== undefined) throw new Error('Duplicate continuation receipt.');
+                receivedReceipt = parsed.skulk_continuation;
+              }
+              const finish = parsed.choices?.[0]?.finish_reason;
+              if (finish) receivedFinish = finish;
               if (parsed.id) {
                 activeCommandIdRef.current = parsed.id;
               }
@@ -1315,6 +1471,7 @@ export function ChatView({
               }
 
               if (delta?.reasoning_content) {
+                publicSummary += delta.reasoning_content;
                 iterationThinking += delta.reasoning_content;
                 const combinedThinking = mergeThinkingContent(fullThinking, iterationThinking);
                 setStreamingThinking(combinedThinking);
@@ -1359,7 +1516,11 @@ export function ChatView({
               }
 
               if (delta?.tool_calls?.length) {
-                iterationToolCalls.push(...delta.tool_calls);
+                mergeToolCallDeltas(iterationToolCalls, delta.tool_calls);
+              }
+              if (continuationRound) {
+                continuationRound.content = iterationRawContent;
+                continuationRound.summary = publicSummary;
               }
 
               if (hasToken) {
@@ -1372,10 +1533,41 @@ export function ChatView({
                   }
                 }
               }
-            } catch {
-              // skip malformed JSON
+            } catch (error) {
+              if (!(error instanceof SyntaxError)) throw error;
             }
           }
+        }
+
+        let publicAssistant: ApiMessagePayload | undefined;
+        if (continuation) {
+          iterationToolCalls.sort((left, right) => (left.index ?? 0) - (right.index ?? 0));
+          if (!receivedDone || !['stop', 'tool_calls'].includes(receivedFinish ?? '') || receivedReceipt === undefined) throw new Error('Continuation delivery did not complete. Recover the receipt before continuing; no request will be replayed.');
+          const tools = iterationToolCalls.map(call => {
+            if (!call.id || !call.function?.name || call.type !== 'function') throw new Error('Invalid committed function call.');
+            return { id: call.id, type: 'function', function: { name: call.function.name, arguments: call.function.arguments ?? '' } };
+          });
+          publicAssistant = { role: 'assistant', content: iterationRawContent || null,
+            ...(publicSummary ? { reasoning_content: publicSummary } : {}), ...(tools.length ? { tool_calls: tools } : {}),
+          };
+          const receipt = readContinuationReceipt(receivedReceipt, continuation);
+          const history = await publicHistoryFingerprint([...apiMessages, publicAssistant]);
+          if (history.count !== receipt.history.count || history.sha256 !== receipt.history.sha256) throw new Error('The committed public response does not match its receipt. Continuation is uncertain.');
+          const committed = { ...continuation, phase: 'ready' as const, receipt };
+          const committedMessage: ChatMessage = { id: continuationAssistantId, role: 'assistant',
+            content: splitReasoningDecoratedContent(iterationRawContent).content.trim(),
+            thinkingContent: mergeThinkingContent(fullThinking, iterationThinking) || undefined,
+            timestamp: Date.now(), continuationMessages: [...continuationMessages, publicAssistant],
+          };
+          // Never acknowledge a receipt independently of its public history.
+          // The next tool round may outlive this page or fail local storage.
+          await persistChatContinuation(store.getState().chat, conversationId, committed, committedMessage);
+          continuation = committed;
+          dispatch(chatActions.saveContinuationMessage({ conversationId, continuation, message: committedMessage }));
+          continuationMessages.push(publicAssistant);
+          continuationRound = undefined;
+          setStreamingContent(null);
+          setStreamingThinking(null);
         }
 
         const separatedContent = splitReasoningDecoratedContent(iterationRawContent);
@@ -1394,6 +1586,10 @@ export function ChatView({
 
         fullThinking = mergeThinkingContent(fullThinking, iterationThinking);
 
+        if (publicAssistant) apiMessages.push(publicAssistant);
+        // A model that keeps its reasoning must see what it thought before it
+        // called the tools, on the first assistant message of this round.
+        let roundReasoning = preservesReasoning ? iterationThinking : '';
         for (const toolCall of iterationToolCalls) {
           const toolName = toolCall.function?.name ?? 'unknown';
           const toolCallId = toolCall.id || uuidv4();
@@ -1408,9 +1604,10 @@ export function ChatView({
             toolOutput = JSON.stringify({ error: message });
           }
 
-          apiMessages.push({
+          if (!publicAssistant) apiMessages.push({
             role: 'assistant',
             content: '',
+            ...(roundReasoning ? { reasoning_content: roundReasoning } : {}),
             tool_calls: [{
               id: toolCallId,
               type: toolCall.type ?? 'function',
@@ -1420,11 +1617,14 @@ export function ChatView({
               },
             }],
           });
-          apiMessages.push({
+          roundReasoning = '';
+          const toolResult: ApiMessagePayload = {
             role: 'tool',
             tool_call_id: toolCallId,
             content: toolOutput,
-          });
+          };
+          apiMessages.push(toolResult);
+          if (continuation) continuationMessages.push(toolResult);
         }
 
         setStreamingContent(null);
@@ -1440,12 +1640,38 @@ export function ChatView({
         );
       }
     } catch (err) {
+      let retainedContinuationOutput = false;
+      if (continuation?.phase === 'pending') {
+        if (continuationRound && (continuationRound.content || continuationRound.summary || continuationRound.tools.length)) {
+          // Received output is evidence, even when its terminal was lost. Keep
+          // partial tool data without executing it; recovery must match the
+          // provider's committed fingerprint before another request is allowed.
+          const tools = [...continuationRound.tools]
+            .sort((left, right) => (left.index ?? 0) - (right.index ?? 0))
+            .map(({ index: _index, ...call }) => call);
+          continuationMessages.push({ role: 'assistant', content: continuationRound.content || null,
+            ...(continuationRound.summary ? { reasoning_content: continuationRound.summary } : {}),
+            ...(tools.length ? { tool_calls: tools } : {}),
+          });
+          finalRawContent = continuationRound.content;
+          fullThinking = mergeThinkingContent(fullThinking, continuationRound.summary);
+          retainedContinuationOutput = true;
+        }
+        continuation = { ...continuation, phase: 'uncertain' };
+        // The pending attempt was acknowledged before dispatch. If this update
+        // cannot be persisted, the older pending state also refuses replay.
+        try { await persistChatContinuation(store.getState().chat, conversationId, continuation); } catch { /* Pending remains durable. */ }
+        dispatch(chatActions.setConversationContinuation({ conversationId, continuation }));
+      }
+      // A rejected provider event or tool delta ends our ownership of the
+      // response even when the server is still producing output.
+      controller.abort();
       sentenceQueue?.stop();
       if (speechSentenceQueueRef.current === sentenceQueue) {
         speechSentenceQueueRef.current = null;
       }
       setIsAutoSpeaking(false);
-      if ((err as Error).name === 'AbortError') {
+      if (!retainedContinuationOutput && (err as Error).name === 'AbortError') {
         // User cancelled
         if (requestTimedOut) {
           finalRawContent = t(
@@ -1454,7 +1680,7 @@ export function ChatView({
             { seconds: Math.round(lastStallTimeoutMs / 1000) },
           );
         }
-      } else {
+      } else if (!retainedContinuationOutput) {
         finalRawContent = finalRawContent || t(
           'chat.view.errors.generic',
           'Error: {message}',
@@ -1474,18 +1700,24 @@ export function ChatView({
     }
     const finalAssistantContent = separatedContent.content.trim();
 
-    if (finalAssistantContent || fullThinking) {
+    if (finalAssistantContent || fullThinking || continuationMessages.length) {
       const assistantMsg: ChatMessage = {
-        id: uuidv4(),
+        id: continuation ? continuationAssistantId : uuidv4(),
         role: 'assistant',
         content: finalAssistantContent,
         timestamp: Date.now(),
         ttftMs: firstTokenTime ? firstTokenTime - startTime : undefined,
         tps: lastTps,
         thinkingContent: fullThinking || undefined,
+        ...(continuationMessages.length ? { continuationMessages } : {}),
       };
 
-      dispatch(chatActions.appendConversationMessage({ conversationId, message: assistantMsg }));
+      if (continuation) {
+        // Verified rounds are already durable. Also retain interrupted output
+        // when space permits; a failed write keeps the earlier recovery fence.
+        try { await persistChatContinuation(store.getState().chat, conversationId, continuation, assistantMsg); } catch { /* Earlier acknowledged state remains durable. */ }
+        dispatch(chatActions.saveContinuationMessage({ conversationId, continuation, message: assistantMsg }));
+      } else dispatch(chatActions.appendConversationMessage({ conversationId, message: assistantMsg }));
       if (sentenceQueue) {
         // Settle any pending code closer ahead of the trailing prose so the
         // acknowledgement precedes the final explanation.
@@ -1509,12 +1741,22 @@ export function ChatView({
     sentenceQueue?.finish();
     setStreamingContent(null);
     setStreamingThinking(null);
-    setIsLoading(false);
     abortRef.current = null;
     activeCommandIdRef.current = null;
-
+    } finally {
+      await flushChatStorage().catch(() => {});
+      await releaseConversation();
+      setIsLoading(false);
+    }
+    })().catch(error => {
+      setIsLoading(false); setStreamingContent(null);
+      setSpeechError(error instanceof Error ? error.message : 'Conversation storage is unavailable.');
+    });
   }, [
     dispatch,
+    imageParams,
+    selectedImageProfile,
+    modelCatalogById,
     autoSpeakAssistant,
     canSendMessages,
     createSpeechSentenceQueue,
@@ -1528,6 +1770,9 @@ export function ChatView({
     stopSpeechPlayback,
     supportsThinking,
     thinkingEnabled,
+    thinkingActive,
+    reasoningEffort,
+    preservesReasoning,
     t,
     voiceCatalogReady,
     voiceOptions,
@@ -1570,7 +1815,7 @@ export function ChatView({
       if (!convo) return;
       const lastUser = convo.messages.filter((m) => m.role === 'user').pop();
       if (lastUser) {
-        handleSend(lastUser.content, []);
+        void handleSend(lastUser.content, []).catch(error => setSpeechError(error instanceof Error ? error.message : 'Conversation submission was refused.'));
       }
     }, 50);
   }, [handleSend, removeLastAssistantMessages]);
@@ -1594,21 +1839,24 @@ export function ChatView({
 
   const handleRealtimeTranscript = useCallback((text: string, final: boolean) => {
     if (!final || !autoSubmitVoice || !canSendMessages || !text.trim()) return;
-    void handleSend(text.trim(), []);
+    void handleSend(text.trim(), []).catch(error => setSpeechError(error instanceof Error ? error.message : 'Conversation submission was refused.'));
   }, [autoSubmitVoice, canSendMessages, handleSend]);
 
-  if (!stewardStatus?.enabled && readyModels.length === 0 && readyTranscriptionModels.length === 0 && readySpeechModels.length === 0) {
+  if (!selectionNeedsReview && !activeContinuation && messages.length === 0 && !stewardStatus?.enabled && readyModels.length === 0 && readyTranscriptionModels.length === 0 && readySpeechModels.length === 0) {
     return (
       <NoModels>
-        {t(
-          'chat.view.noReadyModels',
-          'No models are ready. Launch a model from the Model Store to start chatting.',
-        )}
+        <span>
+          {t(
+            'chat.view.noReadyModels',
+            'No models are ready. Launch a model from the Model Store to start chatting.',
+          )}
+        </span>
+        <ChatRetainedEdits disabled={false} />
       </NoModels>
     );
   }
 
-  const modelSelector = (readyModels.length > 1 || stewardStatus?.enabled) ? (
+  const modelSelector = (readyModels.length > 1 || stewardStatus?.enabled || selectedModelId?.startsWith('native/') || modelCatalogById[selectedModelId ?? '']?.inference_capability) ? (
     <ReadyModelSelect value={selectedModelId} onChange={selectModel} fabricEnabled={stewardStatus?.enabled === true} models={readyModels} />
   ) : undefined;
 
@@ -1632,7 +1880,33 @@ export function ChatView({
         />
       </MessagesScroll>
       <InputArea>
+        {persistenceError && <p role="alert">{persistenceError}</p>}
+        <ChatRetainedEdits disabled={isLoading} />
+        {selectionNeedsReview && <>
+          <p role="alert">{t('chat.selection.changedElsewhere', 'This conversation was removed or changed to another model in another tab. Choose a conversation or explicitly start a new one. Your draft was retained.')}</p>
+          <Button size="sm" disabled={!selectedModelId || !readyModels.some(model => model.modelId === selectedModelId)} onClick={() => { if (selectedModelId) dispatch(chatActions.newConversation(selectedModelId)); }}>{t('chat.selection.newConversation', 'Start a new conversation')}</Button>
+        </>}
+        {conversationBusyElsewhere && <p role="status">{t('chat.continuation.otherTab', 'This conversation is active in another tab. Its saved history will refresh when that turn finishes.')}</p>}
+        {activeConversationId && (modelCatalogById[selectedModelId ?? '']?.inference_capability?.continuation || activeContinuation) && <ChatContinuationControls
+          key={activeConversationId}
+          conversationId={activeConversationId}
+          target={modelCatalogById[selectedModelId ?? '']?.inference_capability?.continuation?.target}
+          disabled={isLoading || conversationBusyElsewhere}
+        />}
+        {modelCatalogById[selectedModelId ?? '']?.inference_capability && (() => {
+          const capability = modelCatalogById[selectedModelId ?? ''].inference_capability;
+          const safeUsageUrl = safeExternalHttpUrl(capability?.usage_url);
+          return (
+            <p role="status">
+              {capability?.usage_label}
+              {' · '}{capability?.processing_domain} processing
+              {safeUsageUrl && <>{' · '}<a href={safeUsageUrl} target="_blank" rel="noopener noreferrer">Manage usage</a></>}
+            </p>
+          );
+        })()}
+        {selectedImageProfile && <ImageParamsPanel params={imageParams} onChange={setImageParams} imageProfile={selectedImageProfile} streamingAvailable={false} />}
         <ChatForm
+          acknowledgesSubmission
           onSend={handleSend}
           onCancel={handleCancel}
           isLoading={isLoading}
@@ -1641,11 +1915,17 @@ export function ChatView({
           ttftMs={ttftMs}
           tps={tps}
           contextLength={canSendMessages ? contextLength : 0}
-          showThinkingToggle={canSendMessages && supportsThinking}
+          showThinkingToggle={canSendMessages && !selectedImageProfile && supportsThinking}
           thinkingEnabled={thinkingEnabled}
           onToggleThinking={() => setThinkingEnabled((v) => !v)}
-          supportsImageAttachments={canSendMessages && supportsImageAttachments}
-          canSendMessages={canSendMessages}
+          reasoningEffortLevels={canSendMessages && !selectedImageProfile && thinkingActive ? reasoningEffortLevels : []}
+          reasoningEffort={reasoningEffort}
+          onSelectReasoningEffort={setChosenReasoningEffort}
+          supportsImageAttachments={canSendMessages && (selectedImageProfile ? selectedImageProfile.maxReferenceImages > 0 : supportsImageAttachments)}
+          supportsTextAttachments={canSendMessages && (modelCatalogById[selectedModelId ?? '']?.inference_capability?.features?.includes('text_file_input') ?? false)}
+          supportsPdfAttachments={canSendMessages && (modelCatalogById[selectedModelId ?? '']?.inference_capability?.features?.includes('pdf_input') ?? false)}
+          attachmentContext={`${activeConversationId}:${selectedModelId}`}
+          canSendMessages={canSendMessages && !conversationBusyElsewhere}
           transcriptionModels={readyTranscriptionModels}
           realtimeTranscriptionAvailable={realtimeTranscriptionAvailable}
           speechModels={readySpeechModels}

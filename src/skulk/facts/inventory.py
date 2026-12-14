@@ -13,7 +13,11 @@ from functools import lru_cache
 from pathlib import Path
 from typing import cast
 
-from skulk.shared.backends import EngineType, engine_of
+from skulk.shared.backends import (
+    AUDIO_CPP_SPEECH_BUILD_LABEL,
+    EngineType,
+    engine_of,
+)
 from skulk.shared.types.node_facts import EngineBinaryFact, NodeFacts
 from skulk.utils.git_checkout import read_checkout_head
 
@@ -102,6 +106,11 @@ def _vllm_build(binary: EngineBinaryFact) -> str | None:
     """Return the configured vLLM environment's own distribution version."""
     if binary.state != "ok" or binary.configured_path is None:
         return None
+    from skulk.provisioning.vllm_runtime import managed_vllm_build
+
+    managed = managed_vllm_build(binary.configured_path)
+    if managed is not None:
+        return managed
     version = _binary_version(binary.configured_path)
     return f"vllm@{version}" if version is not None else None
 
@@ -197,6 +206,11 @@ def _declared_engine_builds(environ: Mapping[str, str]) -> dict[str, str]:
     return {str(key).strip(): str(value).strip() for key, value in entries.items()}
 
 
+def comfy_base_build(facts: NodeFacts) -> str | None:
+    """Read the configured Comfy checkout and its actual interpreter's torch build."""
+    return _comfy_build(facts)
+
+
 def engine_build_inventory(
     backends: frozenset[str],
     facts: NodeFacts,
@@ -219,13 +233,17 @@ def engine_build_inventory(
         build = _distribution_build(engine)
         if engine == "llama_server":
             build = _binary_build("llama.cpp", facts.llama_server_binary)
+        elif engine == "stable_diffusion_cpp":
+            build = facts.stable_diffusion_cpp_probe.build_identity
+        elif engine == "mlx_video":
+            build = facts.mlx_video_build_identity
         elif engine == "vllm":
             # vLLM normally lives in its own managed virtual environment, so
             # the Skulk environment's package metadata is not its build truth.
-            build = _vllm_build(facts.vllm_binary)
+            build = _vllm_build(facts.vllm_binary) or next(iter(facts.vllm_installable_builds.values()), None)
         elif engine == "comfy":
             build = _comfy_build(facts)
-        elif engine == "audio_cpp":
+        elif engine in ("audio_cpp", "audio_cpp_speech"):
             continue  # each audio.cpp lane may have a different executable digest
         if build is not None:
             discovered[engine] = build
@@ -234,10 +252,20 @@ def engine_build_inventory(
     for backend in backends:
         engine = engine_of(backend)
         if engine is None:
+            # An engine package's build is its measured manifest digest. A
+            # declared string cannot stand in for it: the runner looks the
+            # stamped build up by that digest.
+            package_build = facts.engine_package_builds.get(backend)
+            if package_build is not None:
+                inventory[backend] = package_build
             continue
         # A declared build string cannot stand in for this engine's measured
         # executable digest when registry support is exact-build bound.
-        if engine == "audio_cpp":
+        if engine == "stable_diffusion_cpp":
+            build = facts.stable_diffusion_cpp_probe.build_identity
+        elif engine == "mlx_video":
+            build = facts.mlx_video_build_identity
+        elif engine == "audio_cpp":
             binary = facts.audio_cpp_binary
             if (
                 (backend == "audio_cpp-vulkan" or (backend == "audio_cpp" and binary.state != "ok"))
@@ -254,6 +282,15 @@ def engine_build_inventory(
             ):
                 binary = facts.audio_cpp_cuda_binary
             build = _binary_build("audio.cpp", binary, fresh=True)
+        elif engine == "audio_cpp_speech":
+            build = _audio_cpp_speech_build(facts, backend)
+        elif engine == "vllm" and "/recipe@sha256:" in discovered.get(engine, ""):
+            # A managed recipe is measured runtime truth, not a declaration.
+            build = discovered[engine]
+        elif engine == "comfy" and backend in facts.comfy_extension_installed_builds:
+            # Overlay verification binds these bytes to the measured base and
+            # interpreter; a declaration cannot rewrite that runtime identity.
+            build = facts.comfy_extension_installed_builds[backend]
         else:
             build = declared.get(backend) or declared.get(engine) or discovered.get(engine)
         if build is None:
@@ -267,6 +304,43 @@ def engine_build_inventory(
     return dict(sorted(inventory.items()))
 
 
+def _audio_cpp_speech_build(facts: NodeFacts, backend: str) -> str | None:
+    """Return the measured build of the speech server that serves one tag.
+
+    A lane's own executable wins over the primary one, which serves every
+    lane its probe lists. The bare engine tag reports the primary executable,
+    or else the first usable lane's.
+    """
+    usable = [
+        lane
+        for lane in facts.audio_cpp_speech_lanes
+        if lane.binary.state == "ok" and lane.probe.outcome == "ready"
+    ]
+    compute = backend.removeprefix("audio_cpp_speech").removeprefix("-")
+    chosen = next(
+        (
+            lane
+            for lane in usable
+            if compute
+            and lane.variant == compute
+            and compute in lane.probe.computes
+        ),
+        None,
+    ) or next(
+        (
+            lane
+            for lane in usable
+            if lane.variant == "cpu" and (not compute or compute in lane.probe.computes)
+        ),
+        None,
+    )
+    if chosen is None and not compute and usable:
+        chosen = usable[0]
+    if chosen is None:
+        return None
+    return _binary_build(AUDIO_CPP_SPEECH_BUILD_LABEL, chosen.binary, fresh=True)
+
+
 def hardware_class_inventory(facts: NodeFacts) -> frozenset[str]:
     """Return open stable hardware identifiers derived from observed node facts."""
     classes = {f"platform:{facts.platform.lower()}"}
@@ -275,13 +349,31 @@ def hardware_class_inventory(facts: NodeFacts) -> frozenset[str]:
     for gpu in facts.gpus:
         vendor = gpu.vendor.lower()
         classes.add(vendor)
+        if vendor == "apple":
+            # Keep the established generic constraint while adding the observed
+            # chip class, so qualification can select a measured Apple target.
+            classes.add("apple:apple-gpu")
         name = _HARDWARE_TOKEN.sub("-", gpu.name.lower()).strip("-")
         if name and name != "unknown":
             classes.add(f"{vendor}:{name}")
         if gpu.pci_device_id is not None:
             classes.add(f"{vendor}:pci-{gpu.pci_device_id.replace(':', '-')}")
+        if vendor == "amd" and gpu.gpu_architecture is not None:
+            classes.add(f"amd:{gpu.gpu_architecture}")
         if vendor == "nvidia":
             # Preserve uncertainty when another NVIDIA device has a known SM;
             # otherwise aggregate classes could hide an unqualified device.
             classes.add(f"nvidia:sm-{gpu.compute_capability or 'unknown'}")
     return frozenset(classes)
+
+
+def native_image_family_inventory(facts: NodeFacts) -> dict[str, tuple[str, ...]]:
+    """Bind implemented native-image families to the executable actually probed.
+
+    An empty legacy probe supplies no new restriction. Fresh probes always carry
+    source-derived or explicitly reported capabilities, including backports.
+    """
+    probe = facts.stable_diffusion_cpp_probe
+    if probe.outcome != "ready" or probe.build_identity is None or not probe.model_families:
+        return {}
+    return {probe.build_identity: probe.model_families}

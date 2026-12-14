@@ -18,6 +18,8 @@ def wheel_tag(system: str, machine: str) -> str:
     """Resolve the binary-compatible wheel tag for a supported Skulk host."""
     if system == "linux" and machine in _LINUX_TAGS:
         return _LINUX_TAGS[machine]
+    if system == "win32" and machine.lower() in {"amd64", "x86_64"}:
+        return "py3-none-win_amd64"
     raise ValueError(f"unsupported audio.cpp wheel target {system}/{machine}")
 
 

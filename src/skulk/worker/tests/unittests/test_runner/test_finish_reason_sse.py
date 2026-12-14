@@ -298,6 +298,101 @@ class TestThinkingModelsFinishReason:
         assert _got_finish(results)
 
 
+def _visible_and_thinking(
+    pieces: list[str], *, starts_in_thinking: bool
+) -> tuple[str, str]:
+    """Run text pieces through the thinking parser; the last one ends the reply."""
+    tokens = [
+        _make_response(
+            piece, index, finish_reason="stop" if index == len(pieces) - 1 else None
+        )
+        for index, piece in enumerate(pieces)
+    ]
+    results = _step_until_finish(
+        parse_thinking_models(
+            _queue_source(tokens),
+            think_start="<think>",
+            think_end="</think>",
+            starts_in_thinking=starts_in_thinking,
+        )
+    )
+    assert _got_finish(results)
+    responses = [r for r in results if isinstance(r, GenerationResponse)]
+    visible = "".join(r.text for r in responses if not r.is_thinking)
+    thinking = "".join(r.text for r in responses if r.is_thinking)
+    return visible, thinking
+
+
+class TestAnswerAfterThinkingStartsAtItsText:
+    """The blank lines a model writes after the closing marker are not the answer."""
+
+    def test_blank_lines_in_their_own_token_are_dropped(self):
+        visible, thinking = _visible_and_thinking(
+            ["working", "</think>", "\n\n", "The answer", " is 391.", ""],
+            starts_in_thinking=True,
+        )
+        assert visible == "The answer is 391."
+        assert thinking == "working"
+
+    def test_blank_lines_joined_to_the_marker_or_the_text_are_dropped(self):
+        visible, _ = _visible_and_thinking(
+            ["working</think>\n", "\nThe answer", " is 391.", ""],
+            starts_in_thinking=True,
+        )
+        assert visible == "The answer is 391."
+
+    def test_whitespace_spread_over_several_tokens_is_dropped(self):
+        visible, _ = _visible_and_thinking(
+            ["working", "</think>", "\n", " ", "\n", "391", ""],
+            starts_in_thinking=True,
+        )
+        assert visible == "391"
+
+    def test_a_reply_that_ends_on_the_closing_marker_chunk(self):
+        visible, thinking = _visible_and_thinking(
+            ["working", "</think>\n\nDone"], starts_in_thinking=True
+        )
+        assert visible == "Done"
+        assert thinking == "working"
+
+    def test_whitespace_inside_the_answer_is_kept(self):
+        visible, _ = _visible_and_thinking(
+            ["working", "</think>", "\n\n", "First.\n\n", "  Second.\n", ""],
+            starts_in_thinking=True,
+        )
+        assert visible == "First.\n\n  Second.\n"
+
+    def test_thinking_text_keeps_its_own_whitespace(self):
+        visible, thinking = _visible_and_thinking(
+            ["<think>", "\nstep one\n", "</think>", "\n\nok", ""],
+            starts_in_thinking=False,
+        )
+        assert thinking == "\nstep one\n"
+        assert visible == "ok"
+
+    def test_a_reply_without_a_thinking_block_is_untouched(self):
+        visible, thinking = _visible_and_thinking(
+            ["\n\n", "  indented", " text", ""], starts_in_thinking=False
+        )
+        assert visible == "\n\n  indented text"
+        assert thinking == ""
+
+    def test_each_answer_after_a_second_thinking_block_is_trimmed_too(self):
+        visible, thinking = _visible_and_thinking(
+            ["a</think>", "\n\nOne.", "<think>", "b", "</think>", "\nTwo.", ""],
+            starts_in_thinking=True,
+        )
+        assert visible == "One.Two."
+        assert thinking == "ab"
+
+    def test_an_answer_of_only_whitespace_is_empty(self):
+        visible, thinking = _visible_and_thinking(
+            ["working", "</think>", "\n\n", ""], starts_in_thinking=True
+        )
+        assert visible == ""
+        assert thinking == "working"
+
+
 class _NoThinkingTokenizer:
     has_thinking = False
     think_start = None

@@ -27,6 +27,12 @@ export interface InstanceCardData {
    *  section: present when the card declares an MTP sidecar or assistant
    *  drafter and the placement allows it (#254). */
   speculation?: { kind: 'sidecar' | 'assistant'; depth: number };
+  /**
+   * Context window this instance serves, in tokens. It can be far below the
+   * model card's maximum: a served engine loads with a fixed window. Null or
+   * absent when the placement carries no limit.
+   */
+  contextTokenLimit?: number | null;
 }
 
 export interface InstancePanelProps {

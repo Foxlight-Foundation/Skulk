@@ -14,10 +14,17 @@ only when it moves, and every installed startup script runs `uv sync`, so
 the bump makes auto-updating nodes rebuild their bindings on the FIRST
 restart instead of running new Python against stale wire code.
 
+Windows nodes do not build the bindings: they install the published
+`win_amd64` wheel of the version pinned for `win32` in the root
+`pyproject.toml`. A bindings version bump therefore also moves that pin, and
+the Windows wheel is published (`.github/workflows/bindings-wheel.yml`, manual
+dispatch from the branch) before `uv lock`, or Windows nodes would keep the
+old wire code.
+
 CI enforces the pairing: a PR touching anything under this crate's `src/`
 tree, this crate's `Cargo.toml`, or the workspace `Cargo.toml`/`Cargo.lock`
-at the repo root (a libp2p or zenoh dependency bump changes protocol
-behavior without touching our source) must either change the
+at the repo root, or the pinned gossipsub vendor source/manifests (a libp2p
+or zenoh dependency bump changes protocol behavior without touching our source) must either change the
 `NETWORK_VERSION` line or add an entry below explicitly recording that the
 change is wire-neutral (timing, comments, logging, refactors that provably
 keep protocol behavior identical). Deciding wire-neutrality is a review
@@ -32,6 +39,126 @@ membership. Eight days later the live fleet was still running the stale
 bindings while `versionStatus` reported "consistent".
 
 ## Entries (newest first)
+
+- **wire-neutral** (2026-12-09): security patch releases plus one vendored
+  backport. The pinned `libp2p-gossipsub` 0.49.5 copy now ignores a PRUNE
+  entry for a topic the node has no mesh for (upstream 0.50.1,
+  RUSTSEC-2026-0534); before, such an entry still recorded backoff state, so
+  any connected peer could grow it without bound. PRUNE for subscribed
+  topics, backoff durations, PX handling and framing are unchanged. The
+  lockfile moves `tokio` 1.48.0 to 1.54.1, `h2` 0.4.12 to 0.4.21,
+  `quinn-proto` 0.11.15 to 0.11.19, `quinn-udp` 0.5.14 to 0.5.16, `rustls`
+  0.23.45 to 0.23.48, `rustls-webpki` 0.103.15 to 0.103.17, `webpki-roots`
+  and `webpki-root-certs` to 1.0.12, `snow` 0.9.6 to 0.9.7, `serde_json`,
+  `url`, `rustix`, `anyhow`, `crossbeam-epoch` and `event-listener` to
+  patched releases, with `mio`, `socket2`, `libc` and a few support crates
+  moving alongside. These fix panics, unbounded memory and validation bugs
+  on malformed input only. Protocol ids, topics, framing, behaviour
+  composition, key derivation and session configuration are unchanged, so
+  `NETWORK_VERSION` remains v0.0.3. Bindings advance to 0.2.15 so every
+  updating node rebuilds with these fixes and a Windows install takes the
+  new wheel. Not covered: `hickory` 0.25 (via `libp2p-dns` and
+  `libp2p-mdns`) and `lz4_flex` 0.10 (via `zenoh-transport`) still need
+  their parents upgraded; `yamux` 0.12.1 remains compiled only for the
+  unused legacy mode.
+- **wire-neutral** (2026-12-09): Zenoh's TLS link is now the pinned copy in
+  `rust/vendor/zenoh-link-tls/`: the 1.9.0 source with upstream commit
+  `169d9182` (eclipse-zenoh/zenoh pull request 2910), which no release through
+  1.10.2 contains. The released link returns from a write without flushing,
+  so when the socket is full the end of a large message stays in the TLS
+  buffer until the next write on that link, which on an idle link is the
+  keep-alive 2.5 s later. Measured between two machines: the first 574 KB
+  messages on a new connection arrived 2.5 s late. The commit flushes before a
+  write returns and stops the receive and transmit tasks from entering one
+  rustls connection together. Zenoh messages, keys, QoS, framing, the TLS
+  version, certificates and the access policy are unchanged; the same bytes
+  leave sooner. One addition on the link: a closing side sends TLS
+  `close_notify` before the TCP shutdown, which a peer on the released link
+  reads as an orderly end of stream. `NETWORK_VERSION` stays v0.0.3. The
+  networking crate names the pinned crate as a direct dependency only so the
+  bindings' source archive carries it. Bindings advance to 0.2.14 so every
+  node rebuilds with it and Windows gets a new wheel.
+- **wire-neutral** (2026-11-28): no source in this crate or in the bindings
+  changes. Bindings advance to 0.2.13 so that the Windows wheel can be
+  published signed: Windows can refuse to load an unsigned library (Smart App
+  Control does), the wheels up to 0.2.12 are unsigned, and the wheel index
+  never replaces a published file, so a signed wheel needs a new version.
+  Nothing is sent or accepted differently, so `NETWORK_VERSION` stays v0.0.3.
+  macOS and Linux build the same source as 0.2.12 under the new version.
+- **wire-neutral** (2026-11-26): `create_swarm` in `src/swarm.rs` no longer
+  passes libp2p's listen failure on as it is. That error
+  (`TransportError::Other`) prints as nothing, so a node whose peer port was
+  in use ended with an error that had no message; the error now names the
+  port and carries the reasons along its source chain. Only the text of a
+  local start-up error changes. Nothing is sent or accepted differently:
+  protocol ids, topics, framing, behaviour composition, transport upgrades
+  and key derivation are untouched, so `NETWORK_VERSION` stays v0.0.3.
+  Bindings advance to 0.2.12, because the Python side recognises the new
+  text and Windows nodes take the bindings as a published wheel.
+
+- **wire-neutral** (2026-11-20): the coordinated host combines the one-minute
+  mDNS query interval with the subscription-reannouncement repair and bounded
+  telemetry diagnostics below. Protocol ids, topics, frame shapes, authentication,
+  namespace/key derivation and behavior composition remain unchanged;
+  `NETWORK_VERSION` stays v0.0.3. Bindings advance to 0.2.10 so installations
+  carrying either earlier branch's 0.2.8 or 0.2.9 rebuild all three repairs.
+
+- **wire-neutral** (2026-11-19): the mDNS query interval drops from 1,500 s
+  to 60 s (`MDNS_QUERY_INTERVAL` in `src/discovery.rs`); the record TTL stays
+  2,500 s. libp2p ends its start-up probing at the first answer, so each pair
+  of nodes used to get one query/answer exchange per 25 minutes, and a
+  measured LAN lost a real share of those multicast packets. This is timing
+  only: the mDNS service name, record contents, protocol ids, topics, framing,
+  behaviour composition and key derivation are unchanged, and old and new
+  nodes discover each other as before, so `NETWORK_VERSION` remains v0.0.3.
+  Bindings advance to 0.2.8 so ordinary upgrades rebuild them instead of
+  keeping a cached wheel with the old interval.
+- **wire-neutral** (2026-11-19): on Windows only, `src/discovery.rs` dials
+  from a fresh local port (`PortUse::New`) instead of the listening port.
+  Windows refuses the listening-port rebind on a redial (error 10048) and
+  crossing dials from two listening ports can fail the noise handshake. Only
+  the local source port of an outbound TCP connection changes; protocols,
+  topics, framing, upgrades and the pnet key are untouched, and POSIX builds
+  compile the same dial options as before, so `NETWORK_VERSION` stays v0.0.3.
+  A peer that accepts a Windows node's connection now observes an ephemeral
+  remote port, as it already does for any dialer behind address translation.
+
+- **wire-neutral** (2026-11-13): the workspace uses the pinned
+  `libp2p-gossipsub` 0.49.5 source with a subscription-reannouncement backport.
+  A handler can prefetch `Subscribe` and take it with it when its connection
+  closes while another survives. Existing local subscriptions are repeated on
+  additional authenticated connections and on close-with-remaining. Only the
+  timing/repetition of existing idempotent subscription RPCs changes; protocol
+  ids, topics, frame shapes, authentication, namespace/key derivation, behavior
+  composition and session configuration stay identical. Old peers already
+  understand these announcements, so `NETWORK_VERSION` remains v0.0.3. Bindings
+  advance to 0.2.9 so ordinary upgrades rebuild the repaired library.
+
+- **wire-neutral** (2026-11-06): persistent telemetry publication failures with
+  authenticated connected peers now emit a bounded local warning after 30
+  seconds, then at most once per minute. The warning reads negotiated protocol,
+  subscription and mesh counts without changing publications, subscriptions,
+  protocol identifiers, framing, key derivation or behaviour composition.
+  `NETWORK_VERSION` remains v0.0.3. Bindings advance to 0.2.8 so ordinary
+  upgrades rebuild the wheel and acquire the diagnostics on their first restart.
+
+- **wire-neutral** (2026-10-10): the lockfile moves to security-fixed
+  patch releases. `libp2p-gossipsub` 0.49.2 to 0.49.5 ignores invalid and
+  bounds remote PRUNE backoff values, caps subscriptions at 2,000 topics per
+  peer and per request, and discards a GRAFT for a topic the peer never
+  subscribed to. `yamux` 0.13.8 to 0.13.10, `quinn-proto` 0.11.13 to
+  0.11.15, `libp2p-quic` 0.13.0 to 0.13.1, `rustls` 0.23.35 to 0.23.45 and
+  `rustls-webpki` 0.103.8 to 0.103.15 fix panics and unbounded memory on
+  malformed input. `libp2p-rendezvous`, `bytes`, `time`, `serde_with`,
+  `rand` and `keccak` move with them. Protocol ids, topics, framing,
+  behaviour composition, key derivation and session configuration are
+  unchanged; the new behavior differs only toward malformed or abusive
+  peers, and Skulk subscribes to far fewer than 2,000 topics, so
+  `NETWORK_VERSION` remains v0.0.3. Bindings advance to 0.2.7 so ordinary
+  upgrades rebuild them instead of keeping a cached wheel without the fixes.
+  Not covered: `hickory` 0.25 (via `libp2p-dns`) and `lz4_flex` 0.10 (via
+  `zenoh-transport`) need their parents upgraded, and `yamux` 0.12.1 is
+  compiled only for `libp2p-yamux`'s legacy mode, which Skulk does not use.
 
 - **v0.0.3** (2026-10-08): the Zenoh data plane is scoped to and
   authenticated by the cluster key. Everything derives one-way from the

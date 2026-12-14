@@ -266,8 +266,8 @@ it('turns a node on from its setup page with one action and ends ready to open',
   await act(async () => { await vi.waitFor(() => expect(button('Turn on')).not.toBeNull(), { timeout: 5000 }); });
   expect(host.textContent).not.toContain('Its screens appear here');
   await contains('Once it is running, Open Example Studio appears here and opens it in a new tab.');
-  // The release lists no action that can spend money.
-  await contains('Turning it on runs its setup checks again. It cannot spend money.');
+  // An absent billable declaration must not be presented as free usage.
+  await contains('Turning it on runs its setup checks again. This release does not declare billable actions. Review its settings and any connected provider account before enabling it.');
   await click('Turn on');
   await setupTitleIs('Example Studio is ready');
   expect(enables().map((post) => post.body)).toEqual([{ operation: 'enable', expectedRevision: 0, expectedSchemaDigest: schemaDigest }]);
@@ -353,5 +353,14 @@ it('reviews the update an installed plugin\'s drawer offers in Browse', async ()
   await click('Update to 0.1.0');
   await contains('Review the update to Example Studio');
   expect([...host.querySelectorAll('[role=tab]')].find((tab) => tab.textContent === 'Browse')?.getAttribute('aria-selected')).toBe('true');
+  expect(posts).toEqual([]);
+});
+
+it('opens Browse at the review a storefront install link names, then forgets the link', async () => {
+  await renderAt('/plugins?install=example.studio&version=0.1.0');
+  await contains('Review Example Studio');
+  // A reload or a shared address shows Browse, not the review again.
+  expect(window.location.search).toBe('?view=browse');
+  // Opening the review installs nothing; consent still comes first.
   expect(posts).toEqual([]);
 });

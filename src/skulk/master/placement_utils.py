@@ -1,4 +1,5 @@
 import ipaddress
+import time
 from collections.abc import Generator, Mapping
 from collections.abc import Set as AbstractSet
 from typing import Final, final
@@ -6,22 +7,29 @@ from typing import Final, final
 from loguru import logger
 from pydantic import Field
 
+from skulk.shared.backends import memory_settings_key, package_engine_of
+from skulk.shared.models.engine_memory_settings import EngineMemorySettings
 from skulk.shared.models.llama_server_settings import LlamaServerSettings
 from skulk.shared.models.memory_estimate import (
     GPU_VRAM_WORKING_SET_FRACTION,
     GPU_WORKING_SET_FRACTION,
     UMA_GPU_OS_HEADROOM,
+    amd_unified_memory_limit,
     backend_offloads_to_vram,
+    declared_package_overhead,
     estimate_music_workspace,
     estimate_recurrent_cache_bytes,
     estimate_shard_footprint,
+    estimate_speech_workspace,
     gb10_unified_memory_pool,
+    gb10_working_set_ceiling,
     gpu_working_set_ceiling,
+    honors_video_memory_budget,
     is_gb10_accelerator,
+    lazy_weight_bytes,
     memory_overhead_factor,
-    per_token_kv_bytes,
+    shard_admission_context_tokens,
     shard_fraction_of_model,
-    shard_preallocates_kv_upfront,
     vulkan_fills_carve_first,
 )
 from skulk.shared.models.memory_estimate import (
@@ -34,9 +42,19 @@ from skulk.shared.models.memory_estimate import (
     estimate_kv_cache_bytes as _estimate_kv_cache_bytes,
 )
 from skulk.shared.models.model_cards import ModelCard
+from skulk.shared.models.native_music_admission import (
+    native_music_instance_budget,
+    native_music_placement_commitments,
+)
+from skulk.shared.models.native_music_memory import reserve_native_music_memory
+from skulk.shared.models.native_music_runtime import resolve_native_music_policy
 from skulk.shared.topology import Topology
 from skulk.shared.types.common import Host, NodeId
 from skulk.shared.types.memory import Memory
+from skulk.shared.types.native_music import (
+    NativeMusicMemoryBudget,
+    native_music_admission_capacity,
+)
 from skulk.shared.types.profiling import (
     MemoryUsage,
     NodeNetworkInfo,
@@ -89,8 +107,16 @@ class CycleMemoryDiagnostics(CamelCaseModel):
 # served llama-server engine launch with ``-ngl`` full-GPU offload; vLLM would
 # join here too. The bare CPU compute tag is excluded by the ``-cpu`` check.
 _GPU_OFFLOAD_ENGINE_PREFIXES: Final = (
-    "llama_cpp-", "llama_server-", "vllm-", "comfy-",
+    "llama_cpp-",
+    "llama_server-",
+    "vllm-",
+    "comfy-",
+    "stable_diffusion_cpp-",
+    "audio_cpp_speech-",
 )
+SPEECH_CPU_LANE: Final = "audio_cpp_speech-cpu"
+"""The served speech engine's CPU lane. Its server computes on the host, so it
+is admitted against system RAM even on a node whose other engines use a GPU."""
 _AUDIO_CPP_DISCRETE_LANES: Final = frozenset(
     {"audio_cpp-cuda", "audio_cpp-rocm", "audio_cpp-vulkan"}
 )
@@ -108,12 +134,19 @@ def _has_gpu_offload_backend(backends: frozenset[str]) -> bool:
     ``llama-server -ngl 99``, and ``vllm`` because ``vllm serve`` allocates weights +
     KV from the GPU -- both use VRAM exactly like the in-process llama.cpp runner.
     The ``comfy`` video and audio.cpp music engines hold their model weights
-    on the selected GPU in the same way. Metal stays on Apple unified memory;
-    this predicate gates only AMD/NVIDIA discrete-VRAM observations.
+    on the selected GPU in the same way. Metal stays on Apple unified memory
+    (``llama_server-metal`` included); this predicate gates only AMD/NVIDIA
+    discrete-VRAM observations. An engine package's GPU lane counts too: its
+    loads are admitted against VRAM (``backend_offloads_to_vram``), so a node
+    whose only GPU engine is a package must appear in the VRAM map.
     """
     return any(
         tag in _AUDIO_CPP_DISCRETE_LANES
-        or (tag.startswith(_GPU_OFFLOAD_ENGINE_PREFIXES) and not tag.endswith("-cpu"))
+        or (
+            tag.startswith(_GPU_OFFLOAD_ENGINE_PREFIXES)
+            and not tag.endswith(("-cpu", "-metal"))
+        )
+        or (package_engine_of(tag) is not None and backend_offloads_to_vram(tag))
         for tag in backends
     )
 
@@ -123,6 +156,8 @@ def usable_vram_by_node(
     node_resources: Mapping[NodeId, NodeResources] | None = None,
     node_memory: Mapping[NodeId, MemoryUsage] | None = None,
     current_instances: Mapping[InstanceId, Instance] | None = None,
+    *,
+    package_needs: Mapping[RunnerId, int] | None = None,
 ) -> dict[NodeId, Memory]:
     """Per-node usable GPU memory for placement, keyed by node.
 
@@ -146,18 +181,20 @@ def usable_vram_by_node(
       visible in telemetry without subtracting loaded memory twice. RPC
       placements have no concrete per-device partition and retain observed
       memory admission; their driver shard is not a whole-model reservation.
-    * Unified-memory APU (e.g. AMD Strix Halo), detected when the GTT aperture
-      spans the whole system (``gtt_total > vram_total`` AND ``gtt_total >=
-      ram_total``): the GPU addresses the BIOS VRAM carve-out PLUS system RAM
-      mapped through GTT, so a model larger than the carve-out runs there. Usable
-      GPU memory is the working-set-capped VRAM plus the system RAM the GPU can
-      map via GTT, leaving ``UMA_GPU_OS_HEADROOM`` for the OS + worker + download
-      staging: ``min(vram_avail, vram_total * GPU_VRAM_WORKING_SET_FRACTION) +
-      min(max(0, ram_available - UMA_GPU_OS_HEADROOM), gtt_total)``. The UMA path
-      needs the node's current memory from ``node_memory``; without that entry it
-      falls back to the discrete path. A discrete GPU also exposes a GTT total
-      (often ~= VRAM), so requiring GTT to cover all of system RAM is what keeps
-      it off this path.
+    * Unified-memory APU (e.g. AMD Strix Halo), as decided by
+      ``amd_unified_memory_limit``: the collector's kernel-derived verdict (KFD
+      reports such a GPU's memory at the TTM page limit, a discrete card's at its
+      VRAM), with the older "GTT exceeds the carve and covers all system RAM"
+      heuristic only when the verdict is unknown. The GPU addresses the BIOS
+      VRAM carve-out PLUS system RAM, so a model larger than the carve-out runs
+      there. Usable GPU memory is the working-set-capped VRAM plus the system
+      RAM the GPU can address, leaving ``UMA_GPU_OS_HEADROOM`` for the OS +
+      worker + download staging: ``min(vram_avail, vram_total *
+      GPU_VRAM_WORKING_SET_FRACTION) + min(max(0, ram_available -
+      UMA_GPU_OS_HEADROOM), addressable)``, where ``addressable`` is the TTM
+      limit (``amd-ttm``'s figure, falling back to GTT). The UMA path needs the
+      node's current memory from ``node_memory``; without that entry it falls
+      back to the discrete path.
 
     The same figure serves single-node AND multi-node RPC admission. An
     earlier revision admitted RPC placements against a VRAM-carve-only
@@ -172,7 +209,9 @@ def usable_vram_by_node(
     usable: dict[NodeId, Memory] = {}
     for node_id, profile in node_system.items():
         accelerator = profile.accelerator
-        if accelerator is None or accelerator.vendor not in ("amd", "nvidia"):
+        if accelerator is None or accelerator.vendor not in ("amd", "nvidia", "intel"):
+            continue
+        if accelerator.vendor == "intel" and accelerator.unified_memory is True:
             continue
         total = accelerator.vram_total_bytes
         if not total or total <= 0:
@@ -185,7 +224,6 @@ def usable_vram_by_node(
         vram_avail = max(0, total - used)
         ceiling = int(total * GPU_VRAM_WORKING_SET_FRACTION)
         vram_usable = min(vram_avail, ceiling)
-        gtt_total = accelerator.gtt_total_bytes
         memory = node_memory.get(node_id)
         if is_gb10_accelerator(accelerator):
             # GB10 is one shared pool, so an absent host-memory reading or a
@@ -194,26 +232,16 @@ def usable_vram_by_node(
             if gb10_pool is not None:
                 usable[node_id] = gb10_pool
             continue
-        # UMA signature: the GTT aperture spans the WHOLE system, i.e. it both
-        # exceeds the VRAM carve-out AND covers all of system RAM. A discrete AMD
-        # GPU also exposes ``mem_info_gtt_total`` (its default can equal VRAM), so
-        # ``gtt_total >= vram_total`` alone would misclassify a discrete card as
-        # unified and over-admit; requiring ``gtt_total >= ram_total`` keeps a
-        # discrete GPU (gtt ~= vram < system RAM) on the conservative VRAM-only
-        # path.
-        if (
-            gtt_total is not None
-            and gtt_total > total
-            and memory is not None
-            and gtt_total >= memory.ram_total.in_bytes
-        ):
-            # GTT spans host RAM, so the GPU can map system memory beyond the
-            # BIOS VRAM carve-out; count it (minus OS headroom) toward the pool,
-            # capped by what GTT itself can address. The VRAM portion still keeps
-            # its working-set headroom for driver/fragmentation overhead.
+        # A unified-memory APU maps host RAM beyond its BIOS VRAM carve-out, so
+        # count that RAM (minus OS headroom) toward the pool, capped by what the
+        # GPU can address (the TTM limit). The VRAM portion still keeps its
+        # working-set headroom for driver/fragmentation overhead. The classifier
+        # is shared with the worker and engine sizing so none of them disagree.
+        unified_limit = amd_unified_memory_limit(accelerator, memory)
+        if unified_limit is not None and memory is not None:
             sys_for_gpu = min(
                 max(0, memory.ram_available.in_bytes - UMA_GPU_OS_HEADROOM.in_bytes),
-                gtt_total,
+                unified_limit,
             )
             usable[node_id] = Memory.from_bytes(vram_usable + sys_for_gpu)
             continue
@@ -225,7 +253,231 @@ def usable_vram_by_node(
         unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
             node_system, node_resources, node_memory
         ),
+        node_resources=node_resources,
+        package_needs=package_needs,
     )
+
+
+def shared_unified_gpu_memory_by_node(
+    node_system: Mapping[NodeId, SystemPerformanceProfile],
+    node_memory: Mapping[NodeId, MemoryUsage],
+    *,
+    node_vram: Mapping[NodeId, Memory] | None = None,
+    current_instances: Mapping[InstanceId, Instance] | None = None,
+    node_resources: Mapping[NodeId, NodeResources] | None = None,
+    package_needs: Mapping[RunnerId, int] | None = None,
+) -> dict[NodeId, Memory]:
+    """Usable shared-memory GPU budget for confirmed carve-less UMA GPUs.
+
+    Windows DXGI integrated Intel/AMD GPUs report ``unified_memory=True`` with
+    no ``vram_total_bytes`` carve, bounded by their DXGI shared-memory budget
+    (``addressable_memory_bytes`` / ``gtt_total_bytes``) and reserved host RAM.
+    Discrete GPUs missing ``vram_total_bytes`` (``unified_memory`` is ``False``
+    or ``None``) remain absent so unmeasured discrete devices fail closed.
+    """
+    vram_map = node_vram or {}
+    instances = current_instances or {}
+    committed_gpu: dict[NodeId, int] = {}
+    invalid_nodes: set[NodeId] = set()
+    for instance in instances.values():
+        if isinstance(instance, LlamaRpcInstance):
+            # Unlike discrete VRAM, DXGI carve-less UMA GPUs expose only total
+            # shared-memory caps (no live free-GPU telemetry), and llama.cpp
+            # RPC splits weights/KV dynamically across driver and donor ranks.
+            # Conservatively block additional GPU admission on every RPC member
+            # node while still allowing non-GPU CPU fallback.
+            invalid_nodes.update(instance.shard_assignments.node_to_runner)
+            continue
+        assignments = instance.shard_assignments
+        for node_id, runner_id in assignments.node_to_runner.items():
+            if node_id in vram_map:
+                continue
+            shard = assignments.runner_to_shard[runner_id]
+            try:
+                native = _native_reservation_budget(instance, node_id, node_resources)
+            except ValueError:
+                invalid_nodes.add(node_id)
+                continue
+            if native is not None:
+                peak = max(native.device_peak_bytes or 0, native.host_peak_bytes)
+                if peak > 0:
+                    committed_gpu[node_id] = committed_gpu.get(node_id, 0) + peak
+                continue
+            if shard.resolved_backend is not None and not backend_offloads_to_vram(
+                shard.resolved_backend
+            ):
+                continue
+            fraction = shard_fraction_of_model(shard)
+            if fraction is None:
+                continue
+            footprint = estimate_shard_footprint(
+                shard.model_card,
+                fraction,
+                resolved_backend=shard.resolved_backend,
+                llama_server_settings=shard.llama_server_settings,
+                memory_settings=shard.memory_settings,
+                cache_layer_count=shard.end_layer - shard.start_layer,
+                context_budget=(
+                    instance.context_token_limit
+                    if instance.context_token_limit is not None
+                    else PLACEMENT_KV_CONTEXT_BUDGET_TOKENS
+                ),
+            )
+            committed_gpu[node_id] = committed_gpu.get(node_id, 0) + _charged_bytes(
+                footprint, runner_id, package_needs
+            )
+
+    shared: dict[NodeId, Memory] = {}
+    for node_id, profile in node_system.items():
+        if node_id in vram_map:
+            continue
+        accelerator = profile.accelerator
+        memory = node_memory.get(node_id)
+        if (
+            accelerator is None
+            or memory is None
+            or accelerator.vendor not in ("intel", "amd")
+            or accelerator.unified_memory is not True
+            or (
+                accelerator.vram_total_bytes is not None
+                and accelerator.vram_total_bytes > 0
+            )
+        ):
+            continue
+        if node_resources is not None:
+            resources = node_resources.get(node_id)
+            if resources is None or not _has_gpu_offload_backend(resources.backends):
+                continue
+        limits = [
+            value
+            for value in (
+                accelerator.addressable_memory_bytes,
+                accelerator.gtt_total_bytes,
+            )
+            if value is not None and value > 0
+        ]
+        if not limits:
+            continue
+        if node_id in invalid_nodes:
+            shared[node_id] = Memory()
+            continue
+        shared_budget = min(limits)
+        remaining_shared = max(0, shared_budget - committed_gpu.get(node_id, 0))
+        remaining_ram = min(
+            memory.ram_available,
+            gpu_working_set_ceiling(memory.ram_total),
+        ).in_bytes
+        shared[node_id] = Memory.from_bytes(min(remaining_shared, remaining_ram))
+    return shared
+
+
+def _charged_bytes(
+    footprint: Memory,
+    runner_id: RunnerId,
+    package_needs: Mapping[RunnerId, int] | None,
+) -> int:
+    """What one shard reserves: its estimate, or its engine's own larger figure.
+
+    ``package_needs`` holds what an engine package said a placed load takes
+    (``State.engine_package_needs``). It can only raise a reservation. A
+    runner with no entry, which is every runner of a built-in engine, is
+    charged its estimate exactly as before.
+    """
+    stated = package_needs.get(runner_id) if package_needs is not None else None
+    if stated is None:
+        return footprint.in_bytes
+    return max(footprint.in_bytes, stated)
+
+
+def _native_reservation_budget(
+    instance: Instance,
+    node: NodeId,
+    node_resources: Mapping[NodeId, NodeResources] | None,
+) -> NativeMusicMemoryBudget | None:
+    """Resolve native ownership without interpreting idle state as free memory."""
+    assignments = instance.shard_assignments
+    runner = assignments.node_to_runner[node]
+    shard = assignments.runner_to_shard[runner]
+    if shard.model_card.music is None or shard.model_card.music.native is None:
+        return None
+    policy = shard.native_music_policy
+    resources = (node_resources or {}).get(node)
+    probe = (
+        resources.native_music_probes.get(policy.backend)
+        if resources is not None and policy is not None else None
+    )
+    observation = (
+        probe.memory_capacity
+        if probe is not None and policy is not None
+        and probe.payload_sha256 == policy.payload_sha256 else None
+    )
+    unified = (
+        policy is None or policy.execution.device == "mps"
+        or observation is None or observation.device_memory_kind != "discrete"
+    )
+    return native_music_instance_budget(instance, node, unified=unified)
+
+
+def _native_coexistence_gpu_limit(
+    node: NodeId,
+    resources: NodeResources | None,
+    instances: Mapping[InstanceId, Instance],
+    package_needs: Mapping[RunnerId, int] | None = None,
+) -> int:
+    """Bound ordinary GPU placement by the native owner's actual device zero.
+
+    Generic telemetry may describe another/larger accelerator or add a BIOS
+    carve to shared RAM. No loaded status proves exclusive reflected pages.
+    A missing/stale native observation requires refresh before admitting more.
+    """
+    if resources is None:
+        return 0
+    limits: list[int] = []
+    seen_backends: set[str] = set()
+    for instance in instances.values():
+        assignments = instance.shard_assignments
+        runner = assignments.node_to_runner.get(node)
+        shard = assignments.runner_to_shard.get(runner) if runner is not None else None
+        policy = shard.native_music_policy if shard is not None else None
+        if policy is None or policy.execution.device == "cpu":
+            continue
+        probe = resources.native_music_probes.get(policy.backend)
+        capacity = probe.memory_capacity if probe is not None else None
+        if (
+            probe is None or probe.payload_sha256 != policy.payload_sha256
+            or resources.engine_builds.get(policy.backend) != "ace_step@sha256:" + policy.payload_sha256
+            or capacity is None or capacity.device_index != 0
+            or capacity.device_memory_kind is None
+            or capacity.sampled_at_unix_ms <= 0
+            or not -30_000 <= int(time.time() * 1000) - capacity.sampled_at_unix_ms <= 120_000
+        ):
+            return 0
+        assert shard is not None
+        try:
+            if resolve_native_music_policy(shard.model_card, policy.backend, probe).execution != policy.execution:
+                return 0
+        except ValueError:
+            return 0
+        if policy.backend in seen_backends:
+            continue
+        seen_backends.add(policy.backend)
+        try:
+            remaining = reserve_native_music_memory(
+                native_music_admission_capacity(capacity), (),
+                additional_budgets=native_music_placement_commitments(
+                    node, resources, instances,
+                    target_device=probe.device,
+                    node_is_unified=capacity.device_memory_kind == "unified",
+                    package_needs=package_needs,
+                ),
+            )
+        except ValueError:
+            return 0
+        limit = remaining.device_available_bytes or 0
+        if remaining.shared_available_bytes is not None:
+            limit = min(limit, remaining.shared_available_bytes)
+        limits.append(limit)
+    return min(limits, default=0)
 
 
 def reserve_instance_vram(
@@ -234,6 +486,8 @@ def reserve_instance_vram(
     current_instances: Mapping[InstanceId, Instance],
     *,
     unified_memory_gpu_nodes: frozenset[NodeId] = frozenset(),
+    node_resources: Mapping[NodeId, NodeResources] | None = None,
+    package_needs: Mapping[RunnerId, int] | None = None,
 ) -> dict[NodeId, Memory]:
     """Cap observed discrete VRAM by the capacity committed to concrete shards.
 
@@ -243,6 +497,10 @@ def reserve_instance_vram(
         current_instances: Placements that still own their shard reservations.
         unified_memory_gpu_nodes: APUs using host memory; retain their existing
             combined-pool admission instead of treating the VRAM carve as a cap.
+        node_resources: Actual selected-device native probes. Native ownership
+            cannot borrow a larger accelerator or an additive UMA carve pool.
+        package_needs: What an engine package said a placed load takes, by
+            runner; a larger figure replaces that shard's estimate.
 
     Returns:
         A fresh memory map bounded by both observations and uncommitted physical
@@ -250,8 +508,12 @@ def reserve_instance_vram(
         their runtime-selected per-device shares are not represented by shards.
     """
     committed: dict[NodeId, int] = {}
+    native_nodes: set[NodeId] = set()
+    invalid_nodes: set[NodeId] = set()
     for instance in current_instances.values():
         if isinstance(instance, LlamaRpcInstance):
+            if any(shard.model_card.music is not None and shard.model_card.music.native is not None for shard in instance.shard_assignments.runner_to_shard.values()):
+                invalid_nodes.update(instance.shard_assignments.node_to_runner)
             # The driver nominally spans every layer but llama.cpp chooses the
             # actual pooled split at runtime. Charging that nominal shard would
             # invent a full-model allocation on the driver and none on donors.
@@ -259,6 +521,16 @@ def reserve_instance_vram(
         assignments = instance.shard_assignments
         for node_id, runner_id in assignments.node_to_runner.items():
             shard = assignments.runner_to_shard[runner_id]
+            try:
+                native = _native_reservation_budget(instance, node_id, node_resources)
+            except ValueError:
+                invalid_nodes.add(node_id)
+                continue
+            if native is not None:
+                if native.device_peak_bytes:
+                    native_nodes.add(node_id)
+                    committed[node_id] = committed.get(node_id, 0) + native.device_peak_bytes
+                continue
             # Older restored placements may predate master backend stamping.
             # Unknown engine ownership on a GPU host cannot expose fresh VRAM;
             # explicitly CPU-resolved shards still use only the system-RAM pool.
@@ -275,13 +547,17 @@ def reserve_instance_vram(
                 fraction,
                 resolved_backend=shard.resolved_backend,
                 llama_server_settings=shard.llama_server_settings,
+                memory_settings=shard.memory_settings,
+                cache_layer_count=shard.end_layer - shard.start_layer,
                 context_budget=(
                     instance.context_token_limit
                     if instance.context_token_limit is not None
                     else PLACEMENT_KV_CONTEXT_BUDGET_TOKENS
                 ),
             )
-            committed[node_id] = committed.get(node_id, 0) + footprint.in_bytes
+            committed[node_id] = committed.get(node_id, 0) + _charged_bytes(
+                footprint, runner_id, package_needs
+            )
     usable = dict(node_vram)
     for node_id, observed in node_vram.items():
         profile = node_system.get(node_id)
@@ -294,14 +570,17 @@ def reserve_instance_vram(
             or (node_id in unified_memory_gpu_nodes and accelerator.vendor == "amd")
         ):
             continue
-        ceiling = int(
-            total
-            * (
-                GPU_WORKING_SET_FRACTION
-                if node_id in unified_memory_gpu_nodes
-                else GPU_VRAM_WORKING_SET_FRACTION
+        if is_gb10_accelerator(accelerator):
+            ceiling = gb10_working_set_ceiling(Memory.from_bytes(total)).in_bytes
+        else:
+            ceiling = int(
+                total
+                * (
+                    GPU_WORKING_SET_FRACTION
+                    if node_id in unified_memory_gpu_nodes
+                    else GPU_VRAM_WORKING_SET_FRACTION
+                )
             )
-        )
         # Observed usage includes loaded instances already. Bound against the
         # remaining static budget instead of subtracting from observed free
         # memory, which would count those allocations twice. After deletion,
@@ -309,6 +588,14 @@ def reserve_instance_vram(
         usable[node_id] = Memory.from_bytes(
             min(observed.in_bytes, max(0, ceiling - committed.get(node_id, 0)))
         )
+    for node_id in native_nodes:
+        if node_id in usable:
+            usable[node_id] = min(usable[node_id], Memory.from_bytes(
+                _native_coexistence_gpu_limit(node_id, (node_resources or {}).get(node_id), current_instances, package_needs)
+            ))
+    for node_id in invalid_nodes:
+        if node_id in usable:
+            usable[node_id] = Memory()
     return usable
 
 
@@ -320,6 +607,10 @@ def reserve_instance_system_ram(
     unified_memory_gpu_nodes: AbstractSet[NodeId] = frozenset(),
     carve_first_nodes: AbstractSet[NodeId] = frozenset(),
     unreflected: AbstractSet[InstanceId] = frozenset(),
+    node_resources: Mapping[NodeId, NodeResources] | None = None,
+    package_needs: Mapping[RunnerId, int] | None = None,
+    gb10_nodes: AbstractSet[NodeId] = frozenset(),
+    gb10_pool_input: bool = False,
 ) -> dict[NodeId, Memory]:
     """Live system RAM per node, net of placements telemetry may not show yet.
 
@@ -361,6 +652,17 @@ def reserve_instance_system_ram(
             without it every shard reads as loaded.
         unreflected: Placements whose load telemetry has not shown yet; their
             footprints also come off the observed figure.
+        node_resources: Exact native memory topology; absent topology is shared
+            conservatively. Native work reserves its full future phase budget.
+        package_needs: What an engine package said a placed load takes, by
+            runner; a larger figure replaces that shard's estimate.
+        gb10_nodes: GB10 nodes (see ``gb10_node_ids``), whose committed
+            ceiling is ``gb10_working_set_ceiling`` rather than the Apple
+            working-set fraction.
+        gb10_pool_input: Build the figure a GB10's GPU pool is derived from:
+            capped at the whole pool, since ``gb10_unified_memory_pool``
+            charges ``UMA_GPU_OS_HEADROOM`` itself. Admission (CPU lanes
+            included) uses the default figure, which keeps the headroom.
 
     Returns:
         Usable live system RAM keyed by node, for every node in ``node_memory``.
@@ -368,12 +670,26 @@ def reserve_instance_system_ram(
     node_vram = node_vram or {}
     committed: dict[NodeId, int] = {}
     pending: dict[NodeId, int] = {}
+    invalid_nodes: set[NodeId] = set()
     for instance_id, instance in current_instances.items():
         if isinstance(instance, LlamaRpcInstance):
+            if any(shard.model_card.music is not None and shard.model_card.music.native is not None for shard in instance.shard_assignments.runner_to_shard.values()):
+                invalid_nodes.update(instance.shard_assignments.node_to_runner)
             continue
         assignments = instance.shard_assignments
         for node_id, runner_id in assignments.node_to_runner.items():
             shard = assignments.runner_to_shard[runner_id]
+            try:
+                native = _native_reservation_budget(instance, node_id, node_resources)
+            except ValueError:
+                invalid_nodes.add(node_id)
+                continue
+            if native is not None:
+                committed[node_id] = committed.get(node_id, 0) + native.host_peak_bytes
+                # No loading/idle heuristic proves exclusive reflected pages.
+                # Future workspace remains unallocated while the model is idle.
+                pending[node_id] = pending.get(node_id, 0) + native.host_peak_bytes
+                continue
             # The same ownership rule as reserve_instance_vram: a shard that
             # offloads, or an unstamped one on a discrete-VRAM host, lives in
             # VRAM and is charged there, never here as well.
@@ -405,23 +721,38 @@ def reserve_instance_system_ram(
                 fraction,
                 resolved_backend=shard.resolved_backend,
                 llama_server_settings=shard.llama_server_settings,
-                context_budget=(
-                    instance.context_token_limit
-                    if instance.context_token_limit is not None
-                    and shard_preallocates_kv_upfront(shard)
-                    else PLACEMENT_KV_CONTEXT_BUDGET_TOKENS
+                memory_settings=shard.memory_settings,
+                cache_layer_count=shard.end_layer - shard.start_layer,
+                context_budget=shard_admission_context_tokens(
+                    shard, instance.context_token_limit
                 ),
             )
-            committed[node_id] = committed.get(node_id, 0) + footprint.in_bytes
+            charged_bytes = _charged_bytes(footprint, runner_id, package_needs)
+            committed[node_id] = committed.get(node_id, 0) + charged_bytes
             if instance_id in unreflected:
-                pending[node_id] = pending.get(node_id, 0) + footprint.in_bytes
+                pending[node_id] = pending.get(node_id, 0) + charged_bytes
     usable: dict[NodeId, Memory] = {}
     for node_id, usage in node_memory.items():
+        if node_id in invalid_nodes:
+            usable[node_id] = Memory()
+            continue
         charged = committed.get(node_id, 0)
         if charged <= 0:
             usable[node_id] = usage.ram_available
             continue
-        ceiling = gpu_working_set_ceiling(usage.ram_total).in_bytes
+        # A GB10's admission budget (CPU lanes read it directly) keeps the
+        # OS headroom: total less it, less what is committed. Its GPU pool is
+        # derived from a separate ``gb10_pool_input`` figure capped at the
+        # whole pool, because ``gb10_unified_memory_pool`` charges the
+        # headroom itself and would otherwise charge it twice.
+        if node_id in gb10_nodes:
+            ceiling = (
+                usage.ram_total
+                if gb10_pool_input
+                else gb10_working_set_ceiling(usage.ram_total)
+            ).in_bytes
+        else:
+            ceiling = gpu_working_set_ceiling(usage.ram_total).in_bytes
         observed = usage.ram_available.in_bytes - pending.get(node_id, 0)
         usable[node_id] = Memory.from_bytes(max(0, min(observed, ceiling - charged)))
     return usable
@@ -435,6 +766,10 @@ def reserve_system_ram_usage(
     unified_memory_gpu_nodes: AbstractSet[NodeId] = frozenset(),
     carve_first_nodes: AbstractSet[NodeId] = frozenset(),
     unreflected: AbstractSet[InstanceId] = frozenset(),
+    node_resources: Mapping[NodeId, NodeResources] | None = None,
+    package_needs: Mapping[RunnerId, int] | None = None,
+    gb10_nodes: AbstractSet[NodeId] = frozenset(),
+    gb10_pool_input: bool = False,
 ) -> dict[NodeId, MemoryUsage]:
     """``node_memory`` with each ``ram_available`` net of committed placements.
 
@@ -449,6 +784,10 @@ def reserve_system_ram_usage(
         unified_memory_gpu_nodes=unified_memory_gpu_nodes,
         carve_first_nodes=carve_first_nodes,
         unreflected=unreflected,
+        node_resources=node_resources,
+        package_needs=package_needs,
+        gb10_nodes=gb10_nodes,
+        gb10_pool_input=gb10_pool_input,
     )
     return {
         node_id: (
@@ -460,6 +799,33 @@ def reserve_system_ram_usage(
     }
 
 
+def gb10_node_ids(
+    node_system: Mapping[NodeId, SystemPerformanceProfile],
+    node_memory: Mapping[NodeId, MemoryUsage] | None = None,
+) -> frozenset[NodeId]:
+    """Return the nodes whose accelerator is a measured GB10 shared pool.
+
+    These nodes use ``gb10_working_set_ceiling`` for committed capacity. The
+    test is ``gb10_unified_memory_pool``, the same one that sizes their GPU
+    pool, so a GB10 whose host memory is unknown is not counted here either.
+
+    Args:
+        node_system: Per-node accelerator telemetry.
+        node_memory: Per-node system-memory telemetry.
+
+    Returns:
+        Immutable IDs of GB10 nodes with a measured shared pool.
+    """
+    node_memory = node_memory or {}
+    return frozenset(
+        node_id
+        for node_id, profile in node_system.items()
+        if profile.accelerator is not None
+        and gb10_unified_memory_pool(profile.accelerator, node_memory.get(node_id))
+        is not None
+    )
+
+
 def unified_memory_gpu_node_ids(
     node_system: Mapping[NodeId, SystemPerformanceProfile],
     node_resources: Mapping[NodeId, NodeResources] | None = None,
@@ -467,8 +833,9 @@ def unified_memory_gpu_node_ids(
 ) -> frozenset[NodeId]:
     """Return GPU-offload nodes whose accelerator pool includes host RAM.
 
-    A Strix-class APU reports a BIOS VRAM carve-out plus a GTT aperture spanning
-    all remaining system RAM. Placement may use that combined pool, but served
+    A Strix-class APU reports a BIOS VRAM carve-out plus host RAM it maps through
+    GTT, classified by ``amd_unified_memory_limit``. Placement may use that
+    combined pool, but served
     engines that allocate a fixed context window at startup cannot treat it as
     discrete VRAM: amdgpu may need host pages while constructing the GPU
     buffers, so the steady-state combined-pool fit does not bound peak host
@@ -479,8 +846,8 @@ def unified_memory_gpu_node_ids(
         node_system: Per-node accelerator telemetry.
         node_resources: Optional backend telemetry. When supplied, only nodes
             advertising a GPU-offload backend are considered.
-        node_memory: Per-node system-memory telemetry required to prove that GTT
-            spans the whole host-memory pool.
+        node_memory: Per-node system-memory telemetry; a node without a reading
+            is not classified, matching ``usable_vram_by_node``.
 
     Returns:
         Immutable IDs of confirmed unified-memory GPU-offload nodes.
@@ -497,23 +864,16 @@ def unified_memory_gpu_node_ids(
             ):
                 unified.add(node_id)
             continue
-        if (
-            accelerator is None
-            or accelerator.vendor != "amd"
-            or not accelerator.vram_total_bytes
-            or accelerator.vram_total_bytes <= 0
-            or accelerator.gtt_total_bytes is None
-            or memory is None
-        ):
+        # The node's memory reading is still required: without it
+        # ``usable_vram_by_node`` sizes the node as discrete, and the two must
+        # agree on which nodes are unified.
+        if accelerator is None or memory is None:
             continue
         if node_resources is not None:
             resources = node_resources.get(node_id)
             if resources is None or not _has_gpu_offload_backend(resources.backends):
                 continue
-        if (
-            accelerator.gtt_total_bytes > accelerator.vram_total_bytes
-            and accelerator.gtt_total_bytes >= memory.ram_total.in_bytes
-        ):
+        if amd_unified_memory_limit(accelerator, memory) is not None:
             unified.add(node_id)
     return frozenset(unified)
 
@@ -689,6 +1049,9 @@ def filter_cycles_by_memory(
     fixed_memory_by_node: Mapping[NodeId, Memory] | None = None,
     resolved_backends: Mapping[NodeId, str | None] | None = None,
     llama_server_settings: Mapping[NodeId, LlamaServerSettings | None] | None = None,
+    engine_memory_settings: Mapping[NodeId, Mapping[str, EngineMemorySettings]]
+    | None = None,
+    shared_gpu_memory: Mapping[NodeId, Memory] | None = None,
 ) -> tuple[list[Cycle], CycleMemoryDiagnostics]:
     """Keep cycles whose every node can hold its shard with runtime headroom.
 
@@ -787,55 +1150,137 @@ def filter_cycles_by_memory(
         )
         # GGUF runs on the lighter llama.cpp C++ runtime, so its weight overhead
         # is smaller than MLX's; use the engine-aware factor for the fit decision.
-        overhead_factor = memory_overhead_factor(model_card)
         overloaded: list[str] = []
         for node_id, share in node_shares.items():
             backend = (resolved_backends or {}).get(node_id)
             settings = (llama_server_settings or {}).get(node_id)
+            policy = (engine_memory_settings or {}).get(node_id, {}).get(
+                memory_settings_key(backend or "")
+            )
+            if "TextGeneration" not in model_card.tasks:
+                policy = EngineMemorySettings()
+            overhead_factor = memory_overhead_factor(
+                model_card, resolved_backend=backend
+            )
             node_kv_ratio = kv_ratio
             recurrent_share = Memory()
-            if model_card.gguf_cache_geometry is not None:
-                if (
-                    backend is not None
-                    and backend.startswith("llama_server")
-                    and settings is None
-                ):
-                    overloaded.append(
-                        f"node {node_id} has no observed llama-server serving settings"
-                    )
-                    continue
-                node_kv_ratio = (
-                    per_token_kv_bytes(
-                        model_card,
-                        resolved_backend=backend,
-                        llama_server_settings=settings,
-                    )
-                    * context_budget
-                    / required_memory.in_bytes
+            if (
+                model_card.gguf_cache_geometry is not None
+                and backend is not None
+                and backend.startswith("llama_server")
+                and settings is None
+            ):
+                overloaded.append(
+                    f"node {node_id} has no observed llama-server serving settings"
                 )
-                recurrent_share = estimate_recurrent_cache_bytes(
-                    model_card, resolved_backend=backend, llama_server_settings=settings
-                ) * (share.in_bytes / required_memory.in_bytes)
+                continue
+            node_kv_ratio = (
+                _estimate_kv_cache_bytes(
+                    model_card,
+                    model_card.n_layers,
+                    context_budget,
+                    resolved_backend=backend,
+                    memory_settings=policy,
+                    llama_server_settings=settings,
+                    cache_layer_count=max(
+                        1,
+                        round(
+                            model_card.n_layers
+                            * share.in_bytes
+                            / required_memory.in_bytes
+                        ),
+                    )
+                    if sharding == Sharding.Pipeline and required_memory.in_bytes
+                    else None,
+                ).in_bytes
+                / required_memory.in_bytes
+                if required_memory.in_bytes
+                else 0.0
+            )
+            recurrent_share = estimate_recurrent_cache_bytes(
+                model_card, resolved_backend=backend, llama_server_settings=settings
+            ) * (
+                share.in_bytes / required_memory.in_bytes
+                if required_memory.in_bytes
+                else 0.0
+            )
             kv_share = share * node_kv_ratio
+            # Weights this node's engine reads from disk on demand are not
+            # resident (``lazy_weight_bytes``, keyed on the same resolved
+            # backend the worker guard uses). ``share`` stays the node's part
+            # of the whole file for the cache ratios above.
+            resident_share = share - lazy_weight_bytes(
+                model_card, resolved_backend=backend
+            ) * (
+                share.in_bytes / required_memory.in_bytes
+                if required_memory.in_bytes
+                else 0.0
+            )
+            # An engine package's declared overhead replaces the multiplier
+            # and floor, exactly as in ``estimate_weight_runtime_bytes``.
+            package_overhead = declared_package_overhead(policy)
             required_with_overhead = (
-                share * overhead_factor
+                (
+                    resident_share + package_overhead
+                    if package_overhead is not None
+                    else resident_share * overhead_factor
+                    + PLACEMENT_MEMORY_OVERHEAD_FLOOR
+                )
                 + kv_share
                 + recurrent_share
-                + PLACEMENT_MEMORY_OVERHEAD_FLOOR
                 + estimate_music_workspace(model_card, resolved_backend=backend)
+                + estimate_speech_workspace(model_card, resolved_backend=backend)
                 + fixed_memory_by_node.get(node_id, Memory())
             )
-            node_vram_usable = node_vram.get(node_id)
-            available = _node_usable_memory(node_memory[node_id], node_vram_usable)
+            native_single_host = len(cycle.node_ids) == 1 and (
+                honors_video_memory_budget(backend)
+                or model_card.separation is not None
+            )
+            if native_single_host:
+                # Video and separation workloads are not proportional layer
+                # shards. Admission must use the same complete workload
+                # reservation as the worker, rather than the weight file, so
+                # a card's video memory budget is honored here too.
+                required_with_overhead = estimate_shard_footprint(
+                    model_card, 1.0, context_budget,
+                    resolved_backend=backend,
+                    memory_settings=policy,
+                ) + fixed_memory_by_node.get(node_id, Memory())
+            native_cpu = model_card.separation is not None and backend == "demucs-cpu"
+            node_vram_usable = (
+                None
+                if native_cpu or backend == SPEECH_CPU_LANE
+                else node_vram.get(node_id)
+            )
+            node_shared_gpu = (
+                (shared_gpu_memory or {}).get(node_id)
+                if not native_cpu
+                and node_vram_usable is None
+                and backend_offloads_to_vram(backend)
+                else None
+            )
+            effective_gpu_pool = (
+                node_vram_usable if node_vram_usable is not None else node_shared_gpu
+            )
+            available = (
+                node_memory[node_id].ram_available
+                if native_cpu
+                else _node_usable_memory(node_memory[node_id], effective_gpu_pool)
+            )
             if required_with_overhead > available:
                 pool = (
                     "usable GPU VRAM"
                     if node_vram_usable is not None
+                    else "usable shared GPU memory"
+                    if node_shared_gpu is not None
+                    else "available system RAM"
+                    if native_cpu
                     else f"min of available and {GPU_WORKING_SET_FRACTION:.0%} of RAM"
                 )
+                weight_description = "complete native workload reservation" if native_single_host else f"{resident_share.in_gb:.1f}GB weights"
                 overloaded.append(
                     f"node {node_id} needs ~{required_with_overhead.in_gb:.1f}GB "
-                    f"({share.in_gb:.1f}GB weights + {kv_share.in_gb:.1f}GB "
+                    f"({weight_description} + {kv_share.in_gb:.1f}GB "
                     f"KV@{context_budget}tok + runtime/fixed headroom) but can use "
                     f"{available.in_gb:.1f}GB ({pool})"
                 )
@@ -983,8 +1428,10 @@ def _allocate_and_validate_layers(
     total_memory: Memory,
     model_card: ModelCard,
     node_vram: Mapping[NodeId, Memory] | None = None,
+    resolved_backends: Mapping[NodeId, str | None] | None = None,
 ) -> list[int]:
     node_vram = node_vram or {}
+    resolved_backends = resolved_backends or {}
     layer_allocations = allocate_pipeline_layers(
         model_card=model_card,
         memory_fractions=[
@@ -994,11 +1441,15 @@ def _allocate_and_validate_layers(
         ],
     )
 
-    total_storage = model_card.storage_size
     total_layers = model_card.n_layers
     for i, node_id in enumerate(node_ids):
         node_layers = layer_allocations[i]
-        required_memory = (total_storage * node_layers) // total_layers
+        # The same resident weights the cycle filter admitted: weights this
+        # node's engine reads from disk on demand are not held in memory.
+        resident_storage = model_card.storage_size - lazy_weight_bytes(
+            model_card, resolved_backend=resolved_backends.get(node_id)
+        )
+        required_memory = (resident_storage * node_layers) // total_layers
         usable_memory = _node_usable_memory(
             node_memory[node_id], node_vram.get(node_id)
         )
@@ -1017,13 +1468,96 @@ def _allocate_and_validate_layers(
     return layer_allocations
 
 
+def get_single_host_native_music_shard_assignments(
+    model_card: ModelCard, node_id: NodeId
+) -> ShardAssignments:
+    """Represent one complete native music workload after three-pool admission.
+
+    The selected native device, component math and full phase policy have
+    already passed admission. Proportional text-layer allocation against an
+    unrelated generic GPU pool must not reinterpret that decision.
+    """
+    if model_card.music is None or model_card.music.native is None:
+        raise ValueError("single-host native music assignments require native artifacts")
+    runner_id = RunnerId()
+    return ShardAssignments(
+        model_id=model_card.model_id,
+        node_to_runner={node_id: runner_id},
+        runner_to_shard={runner_id: PipelineShardMetadata(
+            model_card=model_card, device_rank=0, world_size=1,
+            start_layer=0, end_layer=model_card.n_layers, n_layers=model_card.n_layers,
+        )},
+    )
+
+
+def get_single_host_separation_shard_assignments(
+    model_card: ModelCard, node_id: NodeId
+) -> ShardAssignments:
+    """Represent one already admitted complete native separation workload.
+
+    Args:
+        model_card: Exact separation card admitted against its full workload.
+        node_id: Selected single host with verified native runtime resources.
+
+    Returns:
+        A complete rank-zero assignment, without allocating proportional text
+        layers against unrelated VRAM or loading any native model.
+    """
+    if model_card.separation is None:
+        raise ValueError("single-host separation assignments require a separation card")
+    runner_id = RunnerId()
+    return ShardAssignments(
+        model_id=model_card.model_id,
+        node_to_runner={node_id: runner_id},
+        runner_to_shard={runner_id: PipelineShardMetadata(
+            model_card=model_card, device_rank=0, world_size=1,
+            start_layer=0, end_layer=model_card.n_layers, n_layers=model_card.n_layers,
+        )},
+    )
+
+
+def get_single_host_video_shard_assignments(
+    model_card: ModelCard, node_id: NodeId
+) -> ShardAssignments:
+    """Represent an admitted video engine without pretending its stages are layers.
+
+    Placement must first admit its complete engine-specific memory reservation.
+    The ordinary layer allocator charges all downloaded weights and cannot model
+    a staged video pipeline. This preserves existing single-host shard/lifecycle
+    types; it does not enable video sharding or bypass worker admission.
+
+    Args:
+        model_card: Complete video card already admitted by the cycle filter.
+        node_id: The single selected host.
+
+    Returns:
+        One whole-card pipeline assignment, without loading model tensors.
+    """
+    if model_card.video is None:
+        raise ValueError("single-host video assignments require a video card")
+    runner_id = RunnerId()
+    shard = PipelineShardMetadata(
+        model_card=model_card, device_rank=0, world_size=1,
+        start_layer=0, end_layer=model_card.n_layers, n_layers=model_card.n_layers,
+    )
+    return ShardAssignments(
+        model_id=model_card.model_id,
+        runner_to_shard={runner_id: shard}, node_to_runner={node_id: runner_id},
+    )
+
+
 def get_shard_assignments_for_pipeline_parallel(
     model_card: ModelCard,
     cycle: Cycle,
     node_memory: Mapping[NodeId, MemoryUsage],
     node_vram: Mapping[NodeId, Memory] | None = None,
+    resolved_backends: Mapping[NodeId, str | None] | None = None,
 ) -> ShardAssignments:
-    """Create shard assignments for pipeline parallel execution."""
+    """Create shard assignments for pipeline parallel execution.
+
+    ``resolved_backends`` names the engine lane each node will serve on, so the
+    per-node memory check counts the weights that lane keeps resident.
+    """
     world_size = len(cycle)
     use_cfg_parallel = model_card.uses_cfg and world_size >= 2 and world_size % 2 == 0
 
@@ -1033,7 +1567,7 @@ def get_shard_assignments_for_pipeline_parallel(
         )
     else:
         return _get_shard_assignments_for_pure_pipeline(
-            model_card, cycle, node_memory, node_vram
+            model_card, cycle, node_memory, node_vram, resolved_backends
         )
 
 
@@ -1106,13 +1640,19 @@ def _get_shard_assignments_for_pure_pipeline(
     cycle: Cycle,
     node_memory: Mapping[NodeId, MemoryUsage],
     node_vram: Mapping[NodeId, Memory] | None = None,
+    resolved_backends: Mapping[NodeId, str | None] | None = None,
 ) -> ShardAssignments:
     """Create shard assignments for pure pipeline execution."""
     _validate_cycle(cycle)
     total_memory = _compute_total_memory(cycle.node_ids, node_memory, node_vram)
 
     layer_allocations = _allocate_and_validate_layers(
-        cycle.node_ids, node_memory, total_memory, model_card, node_vram
+        cycle.node_ids,
+        node_memory,
+        total_memory,
+        model_card,
+        node_vram,
+        resolved_backends,
     )
 
     runner_to_shard: dict[RunnerId, ShardMetadata] = {}
@@ -1181,6 +1721,7 @@ def get_shard_assignments(
     sharding: Sharding,
     node_memory: Mapping[NodeId, MemoryUsage],
     node_vram: Mapping[NodeId, Memory] | None = None,
+    resolved_backends: Mapping[NodeId, str | None] | None = None,
 ) -> ShardAssignments:
     match sharding:
         case Sharding.Pipeline:
@@ -1189,6 +1730,7 @@ def get_shard_assignments(
                 cycle=cycle,
                 node_memory=node_memory,
                 node_vram=node_vram,
+                resolved_backends=resolved_backends,
             )
         case Sharding.Tensor:
             return get_shard_assignments_for_tensor_parallel(

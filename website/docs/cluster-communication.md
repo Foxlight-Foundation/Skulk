@@ -124,7 +124,8 @@ private-LAN or CGNAT fabric IPv4 address (or loopback when offline or
 public-only) and uses local multicast scouting to discover other zero-config
 nodes. Supplying `SKULK_ZENOH_CONNECT` switches to explicit peer endpoints for
 routed or Tailscale deployments; `SKULK_ZENOH_LISTEN` overrides the selected
-local listener and is required to bind a public address. Both take `tls/HOST:PORT`
+local listener (accepting comma-separated locators for dual-homed LAN + overlay
+hosts) and is required to bind a public address. Both take `tls/HOST:PORT`
 endpoints with an IPv4 address or a DNS name; an IPv6 address literal is refused at
 startup, because the data plane's TLS links cannot dial one. Set
 `SKULK_ZENOH_DATA_PLANE=0` only to force the legacy gossip fallback.
@@ -155,9 +156,9 @@ version and `SKULK_LIBP2P_NAMESPACE`):
   eavesdropper sees only ciphertext. Endpoints are written `tls/HOST:PORT`;
   older `tcp/` endpoints are accepted and used as `tls/`.
 
-This is only as strong as the namespace. With the default namespace the key is
-public, exactly as it is for the control plane: traffic is encrypted, but any
-Skulk node that can reach the network may join. Set the same private
+This is only as strong as the namespace. With the default namespace, or a blank
+one, the key is public, exactly as it is for the control plane: traffic is
+encrypted, but any Skulk node that can reach the network may join. Set the same private
 `SKULK_LIBP2P_NAMESPACE` on every node to restrict membership, and keep the
 trusted-fabric model above for anything the cluster's key does not cover.
 

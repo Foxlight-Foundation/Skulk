@@ -24,7 +24,7 @@ const sidebars: SidebarsConfig = {
       label: "Models and inference",
       collapsed: false,
       items: [
-        "inference", "model-store", "model-cards", "model-capabilities",
+        "inference", "model-store", "model-preservation", "model-cards", "model-capabilities", "engine-compatibility", "add-on-engines", "native-image-models",
         "speech-fabric-realtime", "speculative-decoding", "kv-cache-backends",
         {
           type: "category",
@@ -46,7 +46,7 @@ const sidebars: SidebarsConfig = {
       type: "category",
       label: "Hardware and networking",
       items: [
-        "nvidia-cuda-nodes", "amd-strix-halo-nodes", "vllm-engine",
+        "nvidia-cuda-nodes", "amd-strix-halo-nodes", "windows-nodes", "vllm-engine",
         "thunderbolt-clustering", "tailscale", "tailscale-clustering", "cluster-communication",
       ],
     },
@@ -54,14 +54,31 @@ const sidebars: SidebarsConfig = {
       type: "category",
       label: "Develop and integrate",
       items: [
-        "api-guide", "architecture", "architecture-reference", "build-and-runtime",
+        "api-guide",
+        {
+          type: "category",
+          label: "Architecture",
+          link: { type: "doc", id: "architecture/overview" },
+          items: [
+            "architecture/cluster", "architecture/networking", "architecture/state-and-events",
+            "architecture/placement-and-memory", "architecture/workers-and-runners",
+            "architecture/engines", "architecture/add-on-engines", "architecture/model-catalog",
+            "architecture/model-store", "architecture/text-inference", "architecture/media",
+            "architecture/music-and-separation",
+            "architecture/preservation", "architecture/extensions", "architecture/native-calls",
+            "architecture/operator-identity", "architecture/steward", "architecture/restart-recovery",
+            "architecture/node-facts", "architecture/dashboard", "architecture/diagnostics",
+            "architecture",
+          ],
+        },
+        "architecture-reference", "build-and-runtime",
         "run-skulk-as-a-service", "human-release-qualification", "operator-workload-fixture",
       ],
     },
     {
       type: "category",
       label: "Release notes",
-      items: ["release-notes/release-next", "release-notes/2.0.2", "release-notes/2.0.1", "release-notes/2.0.0", "release-notes/1.5.1", "release-notes/1.5.0", "release-notes/1.4.1", "release-notes/1.4.0", "release-notes/1.3.1", "release-notes/1.3.0", "release-notes/1.2.0", "release-notes/1.1.0", "release-notes/1.0.3", "release-notes/1.0.2"],
+      items: ["release-notes/release-next", "release-notes/2.5.0", "release-notes/2.0.2", "release-notes/2.0.1", "release-notes/2.0.0", "release-notes/1.5.1", "release-notes/1.5.0", "release-notes/1.4.1", "release-notes/1.4.0", "release-notes/1.3.1", "release-notes/1.3.0", "release-notes/1.2.0", "release-notes/1.1.0", "release-notes/1.0.3", "release-notes/1.0.2"],
     },
   ],
 

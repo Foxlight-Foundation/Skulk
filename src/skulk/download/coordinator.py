@@ -17,11 +17,13 @@ from skulk.download.download_utils import (
     map_repo_download_progress_to_download_progress_data,
     model_companions_present_on_disk,
     resolve_model_in_path,
+    resolve_native_music_source_directory,
 )
 from skulk.download.shard_downloader import ShardDownloader
 from skulk.routing.router import TelemetrySender
 from skulk.shared.constants import SKULK_MODELS_DIR
 from skulk.shared.models.model_cards import (
+    ModelCard,
     ModelId,
     get_model_cards,
     register_installed_card_record,
@@ -34,6 +36,7 @@ from skulk.shared.types.commands import (
     ForwarderDownloadCommand,
     PurgeStagingCache,
     RestartNode,
+    RetryDownload,
     StartDownload,
     SyncConfig,
 )
@@ -56,6 +59,8 @@ from skulk.store.config import resolve_config_path, update_skulk_config_atomic
 from skulk.store.installed_cards import (
     refresh_registry_installed_card_if_same_artifact,
 )
+from skulk.store.model_store_client import ModelStoreDownloader
+from skulk.store.staging_eviction import holds_model_store
 from skulk.utils.channels import Receiver, Sender
 from skulk.utils.task_group import TaskGroup
 
@@ -91,7 +96,6 @@ class DownloadCoordinator:
     download_command_receiver: Receiver[ForwarderDownloadCommand]
     event_sender: Sender[Event]
     telemetry_sender: TelemetrySender | Sender[NodeTelemetry]
-    offline: bool = False
     staging_cache_path: Path | None = None
     config_applied_callback: Callable[[], None] | None = None
 
@@ -114,6 +118,9 @@ class DownloadCoordinator:
     _pending_download_starts: dict[ModelId, ShardMetadata] = field(
         default_factory=dict
     )
+    # A cleanup handoff can run outside the command actor. Keep its complete
+    # preflight and registration ordered with starts, cancellation and deletion.
+    _download_admission_lock: anyio.Lock = field(default_factory=anyio.Lock)
 
     # Emit an in_progress update only after the download advances this fraction
     # (so ~20 readings total), never faster than the min interval (no bursts on a
@@ -129,6 +136,33 @@ class DownloadCoordinator:
 
     def _model_dir(self, model_id: ModelId) -> str:
         return str(SKULK_MODELS_DIR / model_id.normalize())
+
+    def _can_reuse_canonical_separator(self, card: ModelCard) -> bool:
+        """Permit index shortcuts only when the separator loads without staging."""
+        return (
+            card.separation is not None
+            and isinstance(self.shard_downloader, ModelStoreDownloader)
+            and not self.shard_downloader.staging_enabled
+        )
+
+    def _is_read_only_path(self, model_id: ModelId, directory: Path) -> bool:
+        """Permit cache deletion only inside actual node cache custody."""
+        staging_root = self.staging_cache_path
+        if isinstance(self.shard_downloader, ModelStoreDownloader):
+            if self.shard_downloader.is_store_owned_path(directory):
+                return True
+            staging_root = self.shard_downloader.staging_cache_path
+        resolved = directory.expanduser().resolve()
+        default_root = Path(self._model_dir(model_id)).resolve()
+        if resolved == default_root or resolved.is_relative_to(default_root):
+            return False
+        if staging_root is not None:
+            root = staging_root.expanduser().resolve()
+            if resolved != root and resolved.is_relative_to(root):
+                return False
+        # A shared Store or other SKULK_MODELS_PATH root is external custody,
+        # even on a worker whose Store client has no local authoritative root.
+        return True
 
     async def _resolve_or_refresh_complete_artifact(
         self,
@@ -152,10 +186,36 @@ class DownloadCoordinator:
         """
 
         card = shard.model_card
+        if card.native_music_artifact_sources():
+            if card.source_revision is None:
+                return None
+            # Ordinary store generations include source/bundle suffixes that
+            # the legacy model-layout lookup cannot discover. Native readiness
+            # must use recorded complete selections and exact owning policy.
+            native = await asyncio.to_thread(resolve_native_music_source_directory,
+                card, str(card.artifact_repository), card.source_revision,
+                require_card_identity=True,
+            )
+            if native is not None:
+                return native
+            if card.registry_card_id is not None:
+                retained = await asyncio.to_thread(resolve_native_music_source_directory,
+                    card, str(card.artifact_repository), card.source_revision,
+                )
+                if retained is not None:
+                    refreshed = await asyncio.to_thread(
+                        refresh_registry_installed_card_if_same_artifact,
+                        retained, card,
+                    )
+                    if refreshed is not None:
+                        register_installed_card_record(refreshed)
+                        return retained
+            return None
         exact = resolve_model_in_path(
             card.model_id,
             card.source_revision,
             expected_card=card,
+            include_store_index=self._can_reuse_canonical_separator(card),
             artifact_root=(
                 card.artifact_bundle.root if card.artifact_bundle is not None else None
             ),
@@ -164,8 +224,6 @@ class DownloadCoordinator:
             return exact
 
         candidates: list[Path] = []
-        if candidate is not None:
-            candidates.append(candidate.parent if candidate.is_file() else candidate)
         retained_path = resolve_model_in_path(
             card.model_id,
             card.source_revision,
@@ -173,6 +231,19 @@ class DownloadCoordinator:
                 card.artifact_bundle.root if card.artifact_bundle is not None else None
             ),
         )
+        if candidate is not None:
+            directory = candidate.parent if candidate.is_file() else candidate
+            # A byte-complete startup probe is not proof that a cardless loader
+            # can find this copy. Store-direct canonical copies must pass the
+            # exact index lookup above; a supplied path cannot replace it.
+            if (
+                directory.resolve() == Path(self._model_dir(card.model_id)).resolve()
+                or (
+                    retained_path is not None
+                    and directory.resolve() == retained_path.resolve()
+                )
+            ):
+                candidates.append(directory)
         if retained_path is not None:
             candidates.append(retained_path)
         if card.registry_card_id is not None:
@@ -331,9 +402,7 @@ class DownloadCoordinator:
             await self._emit_status(ongoing)
 
     async def run(self) -> None:
-        logger.info(
-            f"Starting DownloadCoordinator{' (offline mode)' if self.offline else ''}"
-        )
+        logger.info("Starting DownloadCoordinator")
         try:
             async with self._tg as tg:
                 tg.start_soon(self._command_processor)
@@ -354,7 +423,8 @@ class DownloadCoordinator:
                         await self._sync_config(config_yaml)
                         continue
                     case PurgeStagingCache(model_id=purge_model_id):
-                        await self._purge_staging_cache(purge_model_id)
+                        async with self._download_admission_lock:
+                            await self._purge_staging_cache(purge_model_id)
                         continue
                     case _:
                         pass  # Targeted commands handled below
@@ -366,25 +436,32 @@ class DownloadCoordinator:
                     )
                     continue
 
-                match cmd.command:
-                    case StartDownload(shard_metadata=shard):
-                        logger.info(
-                            f"DownloadCoordinator: received StartDownload for {shard.model_card.model_id}"
-                        )
-                        await self._start_download(shard)
-                    case DeleteDownload(model_id=model_id):
-                        await self._delete_download(model_id)
-                    case CancelDownload(model_id=model_id, attempt_id=attempt_id):
-                        await self._cancel_download(model_id, attempt_id)
-                    case RestartNode():
-                        await self._restart_node()
+                async with self._download_admission_lock:
+                    match cmd.command:
+                        case RetryDownload(shard_metadata=shard):
+                            await self._start_download(shard, retry_failed=True)
+                        case StartDownload(shard_metadata=shard):
+                            logger.info(
+                                f"DownloadCoordinator: received StartDownload for {shard.model_card.model_id}"
+                            )
+                            await self._start_download(shard)
+                        case DeleteDownload(model_id=model_id):
+                            await self._delete_download(model_id)
+                        case CancelDownload(model_id=model_id, attempt_id=attempt_id):
+                            await self._cancel_download(model_id, attempt_id)
+                        case RestartNode():
+                            await self._restart_node()
 
     async def _cancel_download(
         self,
         model_id: ModelId,
         attempt_id: DownloadAttemptId | None = None,
     ) -> None:
-        """Cancel the current model download when its attempt identity matches."""
+        """Cancel current work or withdraw an unscoped queued start."""
+        if attempt_id is None:
+            # Explicit cancellation also withdraws intent held by old cleanup.
+            # A stale attempt-scoped cancellation must not cancel a fresh retry.
+            self._pending_download_starts.pop(model_id, None)
         if model_id in self.active_downloads and model_id in self.download_status:
             current_status = self.download_status[model_id]
             if attempt_id is not None and current_status.attempt_id != attempt_id:
@@ -494,13 +571,68 @@ class DownloadCoordinator:
         except Exception as exc:
             logger.warning(f"DownloadCoordinator: failed to sync config: {exc}")
 
+    def _is_store_custody(
+        self, directory: Path, *, include_contents: bool = True
+    ) -> bool:
+        """Return whether clearing *directory* would delete model store files.
+
+        Clearing staging must never touch the canonical copies a model store
+        holds. A node may point its staging folder at the store to load models
+        straight from it, either on the store host or through a shared volume
+        on another machine, so the staging folder cannot be trusted to be
+        node-local. Blocking file-system work: call it off the event loop.
+
+        Args:
+            directory: A purge root or one folder about to be removed.
+            include_contents: Also look below *directory*. A folder removed as
+                a whole needs this, since a store may sit at any depth inside
+                it. A purge root does not: its entries are each checked before
+                they are removed, so ordinary siblings of a nested store are
+                still cleared.
+
+        Returns:
+            True for this node's authoritative store root, anything inside it,
+            and, with *include_contents*, a folder containing it. Also True for
+            any folder that holds a store registry index or lies inside one,
+            and, with *include_contents*, one with an index anywhere below it.
+            The index check is what recognizes a store mounted from another
+            machine, where this node has no local store root. Staging folders
+            never hold that index.
+        """
+        if isinstance(self.shard_downloader, ModelStoreDownloader) and (
+            self.shard_downloader.is_store_owned_path(directory)
+            or (
+                include_contents
+                and self.shard_downloader.contains_store_root(directory)
+            )
+        ):
+            return True
+        return holds_model_store(directory, include_contents=include_contents)
+
     async def _purge_dir(self, path: Path, label: str) -> int:
-        """Remove all model subdirectories from *path*. Returns count purged."""
+        """Remove all model subdirectories from *path*. Returns count purged.
+
+        Folders in model store custody are skipped and logged, never removed.
+        """
         if not path.exists():
+            return 0
+        if await asyncio.to_thread(
+            self._is_store_custody, path, include_contents=False
+        ):
+            logger.warning(
+                f"PurgeStagingCache: not clearing {path} ({label}): it holds "
+                "model store files"
+            )
             return 0
         purged = 0
         for entry in path.iterdir():
             if entry.is_dir():
+                if await asyncio.to_thread(self._is_store_custody, entry):
+                    logger.warning(
+                        f"PurgeStagingCache: keeping {entry} ({label}): it "
+                        "holds model store files"
+                    )
+                    continue
                 installed_model_id = _installed_artifact_model_id(entry)
                 logger.info(f"PurgeStagingCache: removing {entry} ({label})")
                 await asyncio.to_thread(shutil.rmtree, entry, True)
@@ -531,13 +663,26 @@ class DownloadCoordinator:
             for dir_path, label in purge_dirs:
                 model_dir = dir_path / sanitized
                 if model_dir.exists():
+                    if await asyncio.to_thread(self._is_store_custody, model_dir):
+                        logger.warning(
+                            f"PurgeStagingCache: keeping {model_dir} ({label}): "
+                            "it holds model store files"
+                        )
+                        continue
                     logger.info(f"PurgeStagingCache: removing {model_dir} ({label})")
                     await asyncio.to_thread(shutil.rmtree, model_dir, True)
                     found = True
             if not found:
                 # Also try the normalized form used by SKULK_MODELS_DIR
                 norm_dir = SKULK_MODELS_DIR / model_id.normalize()
-                if norm_dir.exists():
+                if norm_dir.exists() and await asyncio.to_thread(
+                    self._is_store_custody, norm_dir
+                ):
+                    logger.warning(
+                        f"PurgeStagingCache: keeping {norm_dir} (models): it "
+                        "holds model store files"
+                    )
+                elif norm_dir.exists():
                     logger.info(f"PurgeStagingCache: removing {norm_dir} (models)")
                     await asyncio.to_thread(shutil.rmtree, norm_dir, True)
                     found = True
@@ -568,7 +713,14 @@ class DownloadCoordinator:
 
             # Also clear the HF file list cache so stale entries don't linger
             hf_cache = SKULK_MODELS_DIR / "caches"
-            if hf_cache.exists():
+            if hf_cache.exists() and await asyncio.to_thread(
+                self._is_store_custody, hf_cache
+            ):
+                logger.warning(
+                    f"PurgeStagingCache: keeping {hf_cache}: it holds model "
+                    "store files"
+                )
+            elif hf_cache.exists():
                 logger.info(
                     f"PurgeStagingCache: clearing file list cache at {hf_cache}"
                 )
@@ -588,7 +740,10 @@ class DownloadCoordinator:
 
             logger.info(f"PurgeStagingCache: purged {total_purged} model directories")
 
-    async def _start_download(self, shard: ShardMetadata) -> None:
+    async def _start_download(
+        self, shard: ShardMetadata, *, retry_failed: bool = False
+    ) -> None:
+        """Admit one shard attempt, consuming a remembered failure only on retry."""
         model_id = shard.model_card.model_id
         status = self.download_status.get(model_id)
         artifact_changed = (
@@ -600,11 +755,22 @@ class DownloadCoordinator:
         )
 
         active_scope = self.active_downloads.get(model_id)
+        retrying_failed = (
+            retry_failed and isinstance(status, DownloadFailed) and not artifact_changed
+        )
         if active_scope is not None:
-            if active_scope.cancel_called:
+            if active_scope.cancel_called or retrying_failed:
                 # Cancellation cleanup can outlive the command-loop tick that
                 # requested it. Retain the replacement command so the active
                 # task's finally block can start it after releasing ownership.
+                if retrying_failed:
+                    # Failure publication can precede the old task's finally
+                    # block. Suppress its tail callbacks and consume only that
+                    # failure; the existing cleanup handoff starts the retry.
+                    self._begin_reset(model_id)
+                    self._reset_progress_throttle(model_id)
+                    del self.download_status[model_id]
+                    active_scope.cancel()
                 self._pending_download_starts[model_id] = shard
                 logger.info(
                     f"DownloadCoordinator: queued restart for {model_id} until "
@@ -625,6 +791,28 @@ class DownloadCoordinator:
             )
             return
 
+        # Validate grouped native selection before a status probe: malformed
+        # selection must fail this request, not the coordinator's task group.
+        try:
+            native_sources = shard.model_card.native_music_artifact_sources()
+        except ValueError as error:
+            self._begin_attempt(model_id)
+            self._reset_progress_throttle(model_id)
+            await self._emit_status(DownloadFailed(
+                shard_metadata=shard, node_id=self.node_id,
+                error_message=str(error), model_directory=self._model_dir(model_id),
+            ))
+            return
+
+        if retrying_failed:
+            # Only a retry consumes this terminal outcome: an operator's
+            # explicit start, or the first request of a new placement (see
+            # worker.main.download_start_command). The planner's repeated
+            # ordinary starts must not create a repeated-failure loop.
+            self._reset_progress_throttle(model_id)
+            del self.download_status[model_id]
+            status = None
+
         # Check if already downloading, complete, or recently failed
         if status is not None:
             if artifact_changed:
@@ -638,9 +826,14 @@ class DownloadCoordinator:
             # clear the stale status and re-download from scratch.
             elif isinstance(status, DownloadCompleted) and status.model_directory:
                 model_dir = Path(status.model_directory)
+                native_path = await self._resolve_or_refresh_complete_artifact(shard) if native_sources else None
                 if (
                     not model_dir.is_dir()
                     or not (model_dir / "config.json").exists()
+                    or (native_sources and (
+                        native_path != model_dir
+                        or not await asyncio.to_thread(model_companions_present_on_disk, shard.model_card)
+                    ))
                 ):
                     logger.info(
                         f"DownloadCoordinator: {model_id} was DownloadCompleted but "
@@ -671,14 +864,8 @@ class DownloadCoordinator:
         # review on the launch-smoke fix). Fall through to the download
         # path instead so the companion gets fetched.
         found_path = await self._resolve_or_refresh_complete_artifact(shard)
-        # In offline mode optional companions can never be fetched and the
-        # runner degrades to run-without-speculation, so only load-bearing
-        # companions (split vision weights) block the shortcut there —
-        # hiding a loadable base behind a doomed download would produce
-        # DownloadFailed for a usable model, but advertising a vision model
-        # without its weights would hand out a broken one.
-        if found_path is not None and not model_companions_present_on_disk(
-            shard.model_card, required_only=self.offline
+        if found_path is not None and not await asyncio.to_thread(
+            model_companions_present_on_disk, shard.model_card
         ):
             logger.info(
                 f"DownloadCoordinator: {model_id} base model is on disk at "
@@ -709,9 +896,19 @@ class DownloadCoordinator:
         await self._emit_status(progress)
 
         # Check initial status from downloader
-        initial_progress = (
-            await self.shard_downloader.get_shard_download_status_for_shard(shard)
-        )
+        try:
+            initial_progress = (
+                await self.shard_downloader.get_shard_download_status_for_shard(shard)
+            )
+        except (FileNotFoundError, ValueError) as error:
+            # A successful listing can still contradict its exact selection.
+            # This request must fail without retiring the shared command loop.
+            self._reset_progress_throttle(model_id)
+            await self._emit_status(DownloadFailed(
+                shard_metadata=shard, node_id=self.node_id,
+                error_message=str(error), model_directory=self._model_dir(model_id),
+            ))
+            return
 
         completed_path = (
             await self._resolve_or_refresh_complete_artifact(
@@ -727,6 +924,7 @@ class DownloadCoordinator:
                 node_id=self.node_id,
                 total=initial_progress.total,
                 model_directory=str(completed_path),
+                read_only=self._is_read_only_path(model_id, completed_path),
             )
             await self._emit_status(completed)
             return
@@ -737,19 +935,6 @@ class DownloadCoordinator:
             initial_progress = initial_progress.model_copy(
                 update={"status": "in_progress"}
             )
-
-        if self.offline:
-            logger.warning(
-                f"Offline mode: model {model_id} is not fully available locally, cannot download"
-            )
-            failed = DownloadFailed(
-                shard_metadata=shard,
-                node_id=self.node_id,
-                error_message=f"Model files not found locally in offline mode: {model_id}",
-                model_directory=self._model_dir(model_id),
-            )
-            await self._emit_status(failed)
-            return
 
         # Start actual download
         self._start_download_task(shard, initial_progress)
@@ -784,6 +969,7 @@ class DownloadCoordinator:
                         node_id=self.node_id,
                         total=shard.model_card.storage_size,
                         model_directory=str(path.parent if path.is_file() else path),
+                        read_only=self._is_read_only_path(model_id, path),
                     )
                     await self._emit_status(completed)
                     self._reset_progress_throttle(model_id)
@@ -801,10 +987,11 @@ class DownloadCoordinator:
                 # ignore cancellation - let cleanup do its thing
                 pass
             finally:
-                self.active_downloads.pop(model_id, None)
-                pending_start = self._pending_download_starts.pop(model_id, None)
-                if pending_start is not None:
-                    await self._start_download(pending_start)
+                async with self._download_admission_lock:
+                    self.active_downloads.pop(model_id, None)
+                    pending_start = self._pending_download_starts.pop(model_id, None)
+                    if pending_start is not None:
+                        await self._start_download(pending_start)
 
         scope = anyio.CancelScope()
         self._tg.start_soon(download_wrapper, scope)
@@ -815,12 +1002,16 @@ class DownloadCoordinator:
         # waiting for cancellation cleanup to release task ownership.
         self._pending_download_starts.pop(model_id, None)
 
-        # Protect read-only models (from SKULK_MODELS_PATH) from deletion
+        # A retained status can predate custody classification. Never let cache
+        # deletion bypass the authoritative Store's indexed removal lifecycle.
         if model_id in self.download_status:
             current = self.download_status[model_id]
-            if isinstance(current, DownloadCompleted) and current.read_only:
+            if isinstance(current, DownloadCompleted) and (
+                current.read_only
+                or self._is_read_only_path(model_id, Path(current.model_directory))
+            ):
                 logger.warning(
-                    f"Refusing to delete read-only model {model_id} (from SKULK_MODELS_PATH)"
+                    f"Refusing to delete read-only or Store-owned model {model_id}"
                 )
                 return
 
@@ -907,8 +1098,7 @@ class DownloadCoordinator:
                                 )
                             )
                             companions_present = model_companions_present_on_disk(
-                                progress.shard.model_card,
-                                required_only=self.offline,
+                                progress.shard.model_card
                             )
                             if completed_path is not None and companions_present:
                                 status: DownloadProgress = DownloadCompleted(
@@ -916,6 +1106,9 @@ class DownloadCoordinator:
                                     shard_metadata=progress.shard,
                                     total=progress.total,
                                     model_directory=str(completed_path),
+                                    read_only=self._is_read_only_path(
+                                        model_id, completed_path
+                                    ),
                                 )
                             else:
                                 status = DownloadPending(
@@ -963,54 +1156,60 @@ class DownloadCoordinator:
                     )
                     models_path_logged = True
                 for card in await get_model_cards():
-                    mid = card.model_id
-                    if mid in self.active_downloads:
-                        continue
-                    if isinstance(
-                        self.download_status.get(mid),
-                        (DownloadCompleted, DownloadOngoing, DownloadFailed),
-                    ):
-                        continue
-                    found = resolve_model_in_path(
-                        mid,
-                        card.source_revision,
-                        expected_card=card,
-                        artifact_root=(
-                            card.artifact_bundle.root
-                            if card.artifact_bundle is not None
-                            else None
-                        ),
-                    )
-                    if found is not None and not model_companions_present_on_disk(
-                        card, required_only=self.offline
-                    ):
-                        # Same companion gate as _start_download: a staged
-                        # base missing a companion must not be advertised
-                        # as complete (offline nodes check only the
-                        # load-bearing vision weights — optional companions
-                        # can never arrive there).
-                        continue
-                    if found is not None:
-                        logger.info(
-                            f"DownloadCoordinator: SKULK_MODELS_PATH hit: {mid} -> {found}"
+                    # Filesystem scans and card validation can outlast managed
+                    # owner deadlines. Yield the event loop while preserving
+                    # the same ordering with starts, cancellation and deletion;
+                    # a result must never overwrite a newer command's state.
+                    async with self._download_admission_lock:
+                        mid = card.model_id
+                        if mid in self.active_downloads:
+                            continue
+                        if isinstance(
+                            self.download_status.get(mid),
+                            (DownloadCompleted, DownloadOngoing, DownloadFailed),
+                        ):
+                            continue
+                        found = await asyncio.to_thread(
+                            resolve_model_in_path,
+                            mid,
+                            card.source_revision,
+                            expected_card=card,
+                            include_store_index=self._can_reuse_canonical_separator(card),
+                            artifact_root=(
+                                card.artifact_bundle.root
+                                if card.artifact_bundle is not None
+                                else None
+                            ),
                         )
-                        path_shard = PipelineShardMetadata(
-                            model_card=card,
-                            device_rank=0,
-                            world_size=1,
-                            start_layer=0,
-                            end_layer=card.n_layers,
-                            n_layers=card.n_layers,
-                        )
-                        self._begin_attempt(mid)
-                        path_completed: DownloadProgress = DownloadCompleted(
-                            node_id=self.node_id,
-                            shard_metadata=path_shard,
-                            total=card.storage_size,
-                            model_directory=str(found),
-                            read_only=True,
-                        )
-                        await self._emit_status(path_completed)
+                        if found is not None and not await asyncio.to_thread(
+                            model_companions_present_on_disk,
+                            card,
+                        ):
+                            # Same companion gate as _start_download: a staged
+                            # base missing a companion must not be advertised
+                            # as complete.
+                            continue
+                        if found is not None:
+                            logger.info(
+                                f"DownloadCoordinator: SKULK_MODELS_PATH hit: {mid} -> {found}"
+                            )
+                            path_shard = PipelineShardMetadata(
+                                model_card=card,
+                                device_rank=0,
+                                world_size=1,
+                                start_layer=0,
+                                end_layer=card.n_layers,
+                                n_layers=card.n_layers,
+                            )
+                            self._begin_attempt(mid)
+                            path_completed: DownloadProgress = DownloadCompleted(
+                                node_id=self.node_id,
+                                shard_metadata=path_shard,
+                                total=card.storage_size,
+                                model_directory=str(found),
+                                read_only=True,
+                            )
+                            await self._emit_status(path_completed)
 
             except Exception as e:
                 logger.error(

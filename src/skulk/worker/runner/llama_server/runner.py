@@ -31,6 +31,7 @@ import random
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -40,7 +41,7 @@ from typing import Any, Final, Literal, NamedTuple, cast
 
 import httpx
 
-from skulk.api.types import GenerationStats
+from skulk.api.types import GenerationStats, Usage
 from skulk.shared.backends import LLAMA_SERVER_BIN_ENV
 from skulk.shared.constants import (
     CONTEXT_LENGTH_EXCEEDED_PREFIX,
@@ -52,8 +53,17 @@ from skulk.shared.models.llama_server_settings import (
     LLAMA_SERVER_DEFAULT_PARALLEL,
     resolve_llama_server_settings,
 )
-from skulk.shared.models.model_cards import ModelCard, OutputParserType
-from skulk.shared.types.chunks import ErrorChunk, TokenChunk, ToolCallChunk
+from skulk.shared.models.model_cards import (
+    ModelCard,
+    OutputParserType,
+    card_serves_embeddings,
+)
+from skulk.shared.types.chunks import (
+    EmbeddingChunk,
+    ErrorChunk,
+    TokenChunk,
+    ToolCallChunk,
+)
 from skulk.shared.types.common import CommandId, ModelId
 from skulk.shared.types.events import (
     ChunkGenerated,
@@ -68,6 +78,7 @@ from skulk.shared.types.tasks import (
     Task,
     TaskId,
     TaskStatus,
+    TextEmbedding,
     TextGeneration,
 )
 from skulk.shared.types.worker.instances import BoundInstance, LlamaRpcInstance
@@ -80,14 +91,17 @@ from skulk.shared.types.worker.runners import (
     RunnerStatus,
 )
 from skulk.utils.channels import MpReceiver, MpSender
+from skulk.worker.runner.audio_cpp import parent_watchdog
 from skulk.worker.runner.bootstrap import logger
 from skulk.worker.runner.diagnostics import record_runner_phase, runner_phase
 from skulk.worker.runner.generation_stats import (
+    ReasoningText,
     StreamStatsClock,
     blocking_call_stats,
     served_stream_stats,
     stats_from_llama_server_timings,
     subprocess_peak_memory,
+    usage_with_reasoning,
 )
 from skulk.worker.runner.llama_cpp.runner import (
     generation_kwargs,
@@ -101,13 +115,27 @@ from skulk.worker.runner.llama_cpp.runner import (
 from skulk.worker.runner.llama_server.channel_text_parser import (
     GemmaChannelTextParser,
 )
+from skulk.worker.runner.llama_server.embeddings import (
+    embedding_server_args,
+    parse_embeddings_response,
+    server_detokenize,
+    server_tokenize,
+    text_token_budget,
+    truncate_inputs,
+)
 from skulk.worker.runner.llm_inference.reasoning_controls import (
     muse_glimmer_strength_kwargs,
+    preserves_reasoning_history,
+    served_reasoning_effort,
 )
 from skulk.worker.runner.llm_inference.scaffolding_scrub import (
     StreamingScaffoldingScrub,
 )
 from skulk.worker.runner.served_concurrency import ServedConcurrentDispatch
+from skulk.worker.runner.server_job import (
+    ServerJobGuard,
+    bind_server_to_runner_lifetime,
+)
 
 # llama-server's error body, when it sends one: ``{"error": {"message", "type",
 # "code"}}``; a request past the context window carries this ``type``.
@@ -169,6 +197,17 @@ def raise_for_server_status(response: httpx.Response) -> None:
         raise ServerRefusalError(server_refusal_message(error.response)) from error
 
 
+def _dispatch_width(card: Any) -> int:
+    """How many requests the runner keeps in flight against its server.
+
+    An embedding server runs one slot (``embedding_server_args``), so its
+    dispatch is serial too; a chat server's width is its slot count.
+    """
+    if card_serves_embeddings(card):
+        return 1
+    return _effective_server_parallel(card)
+
+
 def _effective_server_parallel(card: Any) -> int:
     """Return the safe served slot count for this card generation.
 
@@ -187,6 +226,7 @@ def _effective_server_parallel(card: Any) -> int:
     ):
         return 1
     return _llama_server_parallel()
+
 
 # Card ``served_spec_type`` value -> the ``llama-server --spec-type`` token.
 # ``draft_mtp`` usually uses the model's own built-in MTP heads; a separate
@@ -360,6 +400,67 @@ def _slot_server_args(max_concurrency: int) -> list[str]:
     return args
 
 
+def _chat_template_server_args(card: ModelCard | None = None) -> list[str]:
+    """llama-server flags that fix how chat templates render a conversation.
+
+    ``--jinja`` selects the GGUF's own chat template, which is what makes
+    tool calling and reasoning-content extraction work server-side.
+
+    ``--no-reasoning-preserve`` asks templates that support the control to
+    keep earlier turns' reasoning out of the rendered prompt. Skulk forwards an
+    assistant turn's ``reasoning_content`` in the history it sends. Through
+    b10753 llama-server passed no preference, leaving each template to its own
+    default. b11669 always passes one and defaults it to preserve
+    (``common/arg.cpp``, upstream #28174), and no flag restores the template's
+    own default. Accepting that would change multi-turn prompts, their token
+    counts and their KV reservations as a side effect of an engine pin
+    advance, so Skulk asks for the drop by default.
+
+    A card whose model is trained with earlier reasoning kept (Qwen 4, by
+    family default or ``reasoning.preserve_in_history``) gets
+    ``--reasoning-preserve`` instead. The choice is per card because it is
+    model truth: it changes that model's multi-turn prompts and nothing else.
+
+    Args:
+        card: The card being served; ``None`` keeps the default.
+
+    Returns:
+        The flags to splice into the llama-server command line.
+    """
+    preserve = (
+        "--reasoning-preserve"
+        if preserves_reasoning_history(card)
+        else "--no-reasoning-preserve"
+    )
+    return ["--jinja", preserve]
+
+
+def _lazy_mode_server_args(runtime: Any) -> list[str]:
+    """``--lazy-mode on`` for a card whose weights include an on-demand table.
+
+    llama.cpp can read the rows of certain tensors (per-layer embedding tables)
+    from disk as they are looked up. Its default, ``auto``, does that only for
+    tensors over 4 GiB and falls back to keeping them in memory when the GPU
+    backend cannot map files and mmap is not otherwise in use, which is the
+    case on Vulkan: Qwen 4's 11.5 GB n-gram table then sits in the server
+    process. ``on`` maps just those tensors whatever the load mode.
+
+    The flag is passed only for a card that names such weights
+    (``runtime.served_lazy_weight_bytes``), because ``on`` also applies to
+    small tensors, where upstream says the overhead is not worth it. Memory
+    admission leaves the same bytes out for this engine (``lazy_weight_bytes``),
+    so the flag and the reservation must stay together.
+
+    Args:
+        runtime: Resolved runtime capability section from the model card.
+
+    Returns:
+        The flags to splice into the llama-server command line.
+    """
+    lazy_bytes = getattr(runtime, "served_lazy_weight_bytes", None) if runtime else None
+    return ["--lazy-mode", "on"] if lazy_bytes else []
+
+
 def _draft_model_args(
     runtime: Any,
     spec_type: str,
@@ -503,6 +604,9 @@ def reasoning_request_overrides(
     - Muse Glimmer (resolved from ``card``) reads neither: its template steers
       always-on reasoning with a ``reasoning_strength`` template kwarg, so the
       effort is translated onto that and the other two levers are omitted.
+    - A model whose template accepts only some efforts (Qwen 4, resolved from
+      ``card``) gets the nearest accepted one, because llama-server answers a
+      refused level with an error; see ``served_reasoning_effort``.
     """
     overrides: dict[str, Any] = {}
     effort = getattr(task_params, "reasoning_effort", None)
@@ -511,12 +615,12 @@ def reasoning_request_overrides(
         overrides["chat_template_kwargs"] = strength_kwargs
         return overrides
     enable_thinking = getattr(task_params, "enable_thinking", None)
+    effort = served_reasoning_effort(card, effort, enable_thinking)
     if enable_thinking is not None:
         overrides["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
     if effort is not None and effort != "none":
         overrides["reasoning_effort"] = effort
     return overrides
-
 
 
 # How long to wait for the server to finish loading the model and report healthy.
@@ -526,6 +630,11 @@ _HEALTH_DEADLINE_S: Final = 600.0
 # subprocess is still alive (dead server between requests must crash the
 # runner, not wedge it Ready).
 _LIVENESS_POLL_S: Final = 2.0
+
+# How long the count of a finished reply's thinking tokens may take. The
+# server answers a tokenizer request in milliseconds without a generation
+# slot; past this bound the count is given up and reported as zero.
+_TOKEN_COUNT_TIMEOUT_S: Final = 5.0
 
 
 class _StreamDelta(NamedTuple):
@@ -608,11 +717,7 @@ def _parse_sse_line(line: str) -> _StreamDelta | None:
     if not isinstance(chunk, dict):
         return None
     choices = chunk.get("choices")
-    if (
-        not isinstance(choices, list)
-        or not choices
-        or not isinstance(choices[0], dict)
-    ):
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         return None
     choice = choices[0]
     raw_delta = choice.get("delta")
@@ -653,6 +758,9 @@ class Runner(ServedConcurrentDispatch):
     and serves ``TextGeneration`` by streaming the server's SSE output back as
     ``ChunkGenerated`` events.
     """
+
+    _teardown_before_pool_drain = True
+    _server_job: ServerJobGuard | None = None
 
     def __init__(
         self,
@@ -696,6 +804,7 @@ class Runner(ServedConcurrentDispatch):
         self.cancelled_tasks: set[TaskId] = set()
         self.seen: set[TaskId] = set()
         self.server_proc: subprocess.Popen[bytes] | None = None
+        self._server_job = None
         self.server_log: Any = None
         self.server_log_path: Path | None = None
         self.base_url: str | None = None
@@ -722,8 +831,16 @@ class Runner(ServedConcurrentDispatch):
             raise ValueError(
                 "llama-server settings changed since memory admission; re-place the instance"
             )
-        effective_parallel = _effective_server_parallel(self.shard_metadata.model_card)
+        # A TextEmbedding card runs a dedicated embedding server (``--embeddings``)
+        # with one slot, so it admits only embedding tasks, one at a time: a
+        # wider pool would acknowledge requests that then wait inside the server
+        # behind that slot, where a long queue can outlast a request's timeout.
+        self._serves_embeddings = card_serves_embeddings(self.shard_metadata.model_card)
+        effective_parallel = _dispatch_width(self.shard_metadata.model_card)
         self._init_concurrent_dispatch(effective_parallel, "llama-gen")
+        if self._serves_embeddings:
+            self._generation_kinds = (TextEmbedding,)
+        self._embedding_text_budget = 0
         if (
             effective_parallel == 1
             and self.shard_metadata.model_card.vision is not None
@@ -862,6 +979,9 @@ class Runner(ServedConcurrentDispatch):
                 )
         if gguf_path is None:
             gguf_path = select_gguf_file(model_dir)
+        if self._serves_embeddings:
+            self._load_embedding_server(task, gguf_path)
+            return
         projector_path = self._resolve_projector(model_dir)
 
         # When the card declares a channel output parser we strip reasoning
@@ -909,6 +1029,94 @@ class Runner(ServedConcurrentDispatch):
             f"(url={self.base_url})"
         )
 
+    def _load_embedding_server(self, task: Task, gguf_path: Path) -> None:
+        """Spawn and health-check a dedicated embedding server.
+
+        The window is the card's declared ``context_length`` (via the stamped
+        limit): the batch sizes cover it, so an undeclared length would size
+        them for the 32k chat default on a 512-token encoder.
+        """
+        card = self.shard_metadata.model_card
+        if card.context_length <= 0:
+            raise RuntimeError(
+                f"embedding card {card.model_id} declares no context_length; the "
+                "embedding server sizes its batches to the model's input length"
+            )
+        n_ctx = min(self._serving_context_tokens, card.context_length)
+        try:
+            with runner_phase(
+                "load_model",
+                detail="spawn_llama_server_embeddings",
+                task_id=task.task_id,
+                attrs={"gguf_file": gguf_path.name, "n_ctx": n_ctx},
+            ):
+                self._spawn_server(gguf_path, n_ctx, None, True, embeddings=True)
+                self._await_health()
+                assert self.base_url is not None
+                with httpx.Client(timeout=30.0) as client:
+                    special = len(
+                        server_tokenize(client, self.base_url, "", add_special=True)
+                    )
+                self._embedding_text_budget = text_token_budget(n_ctx, special)
+        except Exception:
+            self._teardown_server()
+            raise
+        self.current_status = RunnerReady()
+        record_runner_phase("idle", event="runner_ready", task_id=task.task_id)
+        logger.info(
+            f"llama-server embedding runner ready in "
+            f"{time.time() - self.setup_start_time:.1f}s (window {n_ctx} tokens, "
+            f"{self._embedding_text_budget} of text per input, url={self.base_url})"
+        )
+
+    def _embed(self, task: TextEmbedding) -> None:
+        """Truncate the inputs to the window and proxy ``/v1/embeddings``.
+
+        Runs on a pool worker thread like ``_generate``. A failure becomes an
+        ErrorChunk and a failed task, never a partial result.
+        """
+        assert self.base_url is not None
+        base_url = self.base_url
+        model_id = self.shard_metadata.model_card.model_id
+        timeout = httpx.Timeout(connect=15.0, read=600.0, write=60.0, pool=None)
+        try:
+            with httpx.Client(timeout=timeout) as client:
+                inputs = truncate_inputs(
+                    task.task_params.input_texts,
+                    max_text_tokens=self._embedding_text_budget,
+                    tokenize=lambda text: server_tokenize(
+                        client, base_url, text, add_special=False
+                    ),
+                    detokenize=lambda tokens: server_detokenize(
+                        client, base_url, tokens
+                    ),
+                )
+                response = client.post(
+                    f"{base_url}/v1/embeddings",
+                    json={"input": inputs, "encoding_format": "float"},
+                )
+                raise_for_server_status(response)
+                vectors, token_count = parse_embeddings_response(
+                    cast(object, response.json()), expected=len(inputs)
+                )
+            self.event_sender.send(
+                ChunkGenerated(
+                    command_id=task.command_id,
+                    chunk=EmbeddingChunk(
+                        model=model_id, embeddings=vectors, token_count=token_count
+                    ),
+                )
+            )
+        except Exception as exc:
+            logger.opt(exception=exc).warning("llama-server embedding request failed")
+            self._mark_generation_failed(task.task_id)
+            self.event_sender.send(
+                ChunkGenerated(
+                    command_id=task.command_id,
+                    chunk=ErrorChunk(model=model_id, error_message=str(exc)),
+                )
+            )
+
     def _spawn_server(
         self,
         gguf_path: Path,
@@ -916,6 +1124,8 @@ class Runner(ServedConcurrentDispatch):
         runtime: Any,
         reasoning_format_none: bool,
         projector_path: Path | None = None,
+        *,
+        embeddings: bool = False,
     ) -> None:
         binary = os.environ.get(LLAMA_SERVER_BIN_ENV, "").strip()
         if not binary:
@@ -932,6 +1142,26 @@ class Runner(ServedConcurrentDispatch):
             )
         port = self._pick_port()
         n_gpu_layers = _gpu_layers_for_backend(self.shard_metadata.resolved_backend)
+        if embeddings:
+            self._launch_server(
+                binary,
+                [
+                    binary,
+                    "-m",
+                    str(gguf_path),
+                    "-ngl",
+                    n_gpu_layers,
+                    "-c",
+                    str(n_ctx),
+                    *embedding_server_args(n_ctx),
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                ],
+                port,
+            )
+            return
         cmd: list[str] = [
             binary,
             "-m",
@@ -945,15 +1175,15 @@ class Runner(ServedConcurrentDispatch):
             "127.0.0.1",
             "--port",
             str(port),
-            # --jinja enables the GGUF's chat template path, which is what makes
-            # tool calling and reasoning-content extraction work server-side.
-            "--jinja",
+            *_chat_template_server_args(self.shard_metadata.model_card),
         ]
         # RPC driver (#328): dial the placement-stamped donor endpoints so
         # llama.cpp pools their GPU memory with the local device. Sorted for a
         # deterministic command line.
         if self._rpc_donor_endpoints:
             cmd += ["--rpc", ",".join(sorted(self._rpc_donor_endpoints.values()))]
+        cmd += ["--cache-type-k", "f16", "--cache-type-v", "f16"]
+        cmd += _lazy_mode_server_args(runtime)
         cmd += _projector_server_args(
             projector_path,
             self.shard_metadata.resolved_backend,
@@ -1014,6 +1244,10 @@ class Runner(ServedConcurrentDispatch):
                     cmd += ["--spec-draft-n-max", str(n_max)]
                     cmd += draft_args
 
+        self._launch_server(binary, cmd, port)
+
+    def _launch_server(self, binary: str, cmd: list[str], port: int) -> None:
+        """Start the built llama-server command with its log and library path."""
         self.server_log_path = (
             Path(tempfile.gettempdir()) / f"skulk-llama-server-{self.runner_id}.log"
         )
@@ -1023,16 +1257,46 @@ class Runner(ServedConcurrentDispatch):
         # shared libs resolve regardless of the runner's working directory.
         env = os.environ.copy()
         bin_dir = str(Path(binary).resolve().parent)
-        existing = env.get("LD_LIBRARY_PATH", "")
-        env["LD_LIBRARY_PATH"] = f"{bin_dir}:{existing}" if existing else bin_dir
+        # Read at runtime: a static ``sys.platform`` comparison makes the type
+        # checker treat the other platform's branch as dead code, and existing
+        # macOS tests patch ``os.uname``. Windows has no ``os.uname``.
+        uname_fn = getattr(os, "uname", None)
+        system = "Windows" if uname_fn is None else str(uname_fn().sysname)
+        if system == "Windows":
+            existing_path = env.get("PATH", "")
+            env["PATH"] = (
+                f"{bin_dir}{os.pathsep}{existing_path}" if existing_path else bin_dir
+            )
+        else:
+            existing = env.get("LD_LIBRARY_PATH", "")
+            env["LD_LIBRARY_PATH"] = f"{bin_dir}:{existing}" if existing else bin_dir
         logger.info("launching llama-server: " + " ".join(cmd))
+        if system == "Darwin":
+            # macOS has no prctl(PDEATHSIG): the parent watchdog (shared with
+            # the audio.cpp runner) owns the server and ends its process group
+            # if this runner disappears without tearing it down.
+            cmd = [
+                sys.executable,
+                str(Path(parent_watchdog.__file__)),
+                str(os.getpid()),
+                *cmd,
+            ]
+        creationflags = (
+            int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if system == "Windows"
+            else 0
+        )
         self.server_proc = subprocess.Popen(  # noqa: S603 - args are built here, not user input
             cmd,
             stdout=self.server_log,
             stderr=subprocess.STDOUT,
             env=env,
-            preexec_fn=_set_pdeathsig,  # noqa: PLW1509 - Linux reap-on-parent-death
+            creationflags=creationflags,
+            preexec_fn=(  # noqa: PLW1509 - Linux reap-on-parent-death
+                _set_pdeathsig if system == "Linux" else None
+            ),
         )
+        self._server_job = bind_server_to_runner_lifetime(self.server_proc)
         self.base_url = f"http://127.0.0.1:{port}"
 
     def _resolve_projector(self, model_dir: Path) -> Path | None:
@@ -1082,9 +1346,7 @@ class Runner(ServedConcurrentDispatch):
                 "stale, incorrectly sized, or corrupt; re-stage the exact signed "
                 "model generation"
             )
-        return resolve_artifact_file(
-            model_dir, artifact_root, vision.projector_file
-        )
+        return resolve_artifact_file(model_dir, artifact_root, vision.projector_file)
 
     def _pick_port(self) -> int:
         """Pick a free ephemeral port for the server, avoiding the API port."""
@@ -1143,12 +1405,19 @@ class Runner(ServedConcurrentDispatch):
                     proc.terminate()
                     try:
                         proc.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
+                    except (subprocess.TimeoutExpired, InterruptedError):
                         proc.kill()
-                        proc.wait(timeout=5)
+                        with contextlib.suppress(
+                            subprocess.TimeoutExpired, InterruptedError
+                        ):
+                            proc.wait(timeout=5)
             except Exception:  # noqa: BLE001 - teardown is best-effort
                 pass
             self.server_proc = None
+        if self._server_job is not None:
+            with contextlib.suppress(Exception):
+                self._server_job.close()
+            self._server_job = None
         if self.server_log is not None:
             with contextlib.suppress(Exception):
                 self.server_log.close()
@@ -1255,6 +1524,9 @@ class Runner(ServedConcurrentDispatch):
         # the dispatch loop's in-flight counter, and the task was already
         # acknowledged at acceptance in the loop (before backpressure), so neither
         # is touched here.
+        if isinstance(task, TextEmbedding):
+            self._embed(task)
+            return
         assert isinstance(task, TextGeneration)
         assert self.base_url is not None
 
@@ -1392,6 +1664,15 @@ class Runner(ServedConcurrentDispatch):
             return self.stamp_runner_stats(base, admission_in_flight)
 
         emitted_finish = False
+        # llama-server reports one completion count; the thinking part of it
+        # is counted from the thinking text when the reply ends.
+        thinking = ReasoningText()
+
+        def final_usage(stats: GenerationStats) -> Usage | None:
+            return usage_with_reasoning(
+                stats, thinking.count(self._count_text_tokens)
+            )
+
         # Gemma 4 emits its reasoning as literal <|channel> markers in content;
         # reparse them here (llama-server can't) into reasoning/content chunks.
         parser = GemmaChannelTextParser() if self._uses_channel_parser else None
@@ -1399,12 +1680,11 @@ class Runner(ServedConcurrentDispatch):
         # model that writes a call anyway would leak its dialect markers to the
         # caller as content (#889). Scrub them here, the same invariant the
         # MLX path enforces in parse_tool_calls with emit_calls=False.
-        scrub = (
-            StreamingScaffoldingScrub() if not task.task_params.tools else None
-        )
+        scrub = StreamingScaffoldingScrub() if not task.task_params.tools else None
 
         def _content_pieces(text: str) -> str:
             return scrub.feed(text) if scrub is not None else text
+
         # No read timeout: generation can pause between tokens on a busy GPU. The
         # connection is closed (aborting server generation) when we break out.
         timeout = httpx.Timeout(connect=15.0, read=None, write=30.0, pool=None)
@@ -1430,6 +1710,7 @@ class Runner(ServedConcurrentDispatch):
                     # One SSE delta per generated token piece.
                     clock.mark_piece()
                 if delta.reasoning:
+                    thinking.add(delta.reasoning)
                     self._send_token(
                         command_id, model_id, delta.reasoning, is_thinking=True
                     )
@@ -1437,6 +1718,8 @@ class Runner(ServedConcurrentDispatch):
                     if parser is not None:
                         for text, is_thinking in parser.feed(delta.content):
                             emit = text if is_thinking else _content_pieces(text)
+                            if is_thinking:
+                                thinking.add(text)
                             if emit or is_thinking:
                                 self._send_token(
                                     command_id, model_id, emit, is_thinking=is_thinking
@@ -1449,6 +1732,8 @@ class Runner(ServedConcurrentDispatch):
                     if parser is not None:
                         for text, is_thinking in parser.flush():
                             emit = text if is_thinking else _content_pieces(text)
+                            if is_thinking:
+                                thinking.add(text)
                             if emit or is_thinking:
                                 self._send_token(
                                     command_id, model_id, emit, is_thinking=is_thinking
@@ -1457,12 +1742,14 @@ class Runner(ServedConcurrentDispatch):
                         tail = scrub.flush()
                         if tail:
                             self._send_token(command_id, model_id, tail)
+                    stats = final_stats()
                     self._send_token(
                         command_id,
                         model_id,
                         "",
                         finish_reason=delta.finish,
-                        stats=final_stats(),
+                        stats=stats,
+                        usage=final_usage(stats),
                     )
                     emitted_finish = True
         # Guarantee a terminal chunk so the consumer's stream closes even if the
@@ -1471,6 +1758,8 @@ class Runner(ServedConcurrentDispatch):
             if parser is not None:
                 for text, is_thinking in parser.flush():
                     emit = text if is_thinking else _content_pieces(text)
+                    if is_thinking:
+                        thinking.add(text)
                     if emit or is_thinking:
                         self._send_token(
                             command_id, model_id, emit, is_thinking=is_thinking
@@ -1479,8 +1768,14 @@ class Runner(ServedConcurrentDispatch):
                 tail = scrub.flush()
                 if tail:
                     self._send_token(command_id, model_id, tail)
+            stats = final_stats()
             self._send_token(
-                command_id, model_id, "", finish_reason="stop", stats=final_stats()
+                command_id,
+                model_id,
+                "",
+                finish_reason="stop",
+                stats=stats,
+                usage=final_usage(stats),
             )
 
     def _generate_with_tools(
@@ -1536,9 +1831,7 @@ class Runner(ServedConcurrentDispatch):
             stats_from_llama_server_timings(raw_timings)
             if isinstance(raw_timings, dict) and self._max_concurrency <= 1
             else None
-        ) or blocking_call_stats(
-            result.get("usage"), request_seconds, processed_prompt
-        )
+        ) or blocking_call_stats(result.get("usage"), request_seconds, processed_prompt)
         if stats is not None:
             # The model lives in the server child; never report proxy RSS.
             stats = stats.model_copy(
@@ -1551,13 +1844,34 @@ class Runner(ServedConcurrentDispatch):
             stats = self.stamp_runner_stats(
                 stats, self._admission_concurrency(task.task_id)
             )
+        reasoning = message.get("reasoning_content") or ""
+        content = message.get("content") or ""
+        # The thinking that led to the reply is part of its token count
+        # whether the reply is a tool call or prose.
+        thinking = ReasoningText()
+        thinking.add(reasoning)
+        # A channel-marked model (Gemma 4) is served without the server's
+        # reasoning split, so its thinking is inside ``content``, beside a
+        # tool call as much as in a prose answer. Split it once, here.
+        channel_pieces: list[tuple[str, bool]] | None = None
+        if content and self._uses_channel_parser:
+            parser = GemmaChannelTextParser()
+            channel_pieces = parser.feed(content) + parser.flush()
+            for text, is_thinking in channel_pieces:
+                if is_thinking:
+                    thinking.add(text)
         tool_calls = tool_calls_from_message(message)
         if tool_calls:
             self.event_sender.send(
                 ChunkGenerated(
                     command_id=command_id,
                     chunk=ToolCallChunk(
-                        model=model_id, tool_calls=tool_calls, usage=None, stats=stats
+                        model=model_id,
+                        tool_calls=tool_calls,
+                        usage=usage_with_reasoning(
+                            stats, thinking.count(self._count_text_tokens)
+                        ),
+                        stats=stats,
                     ),
                 )
             )
@@ -1566,22 +1880,47 @@ class Runner(ServedConcurrentDispatch):
         # Preserve the server's finish_reason (e.g. "length" when the answer hit
         # max_tokens) rather than hard-coding "stop", so a truncated prose answer
         # still signals truncation to the client.
-        reasoning = message.get("reasoning_content") or ""
-        content = message.get("content") or ""
         if reasoning:
             self._send_token(command_id, model_id, reasoning, is_thinking=True)
-        if content:
-            if self._uses_channel_parser:
-                # Reparse Gemma 4's <|channel> markers out of the prose answer.
-                parser = GemmaChannelTextParser()
-                for text, is_thinking in parser.feed(content) + parser.flush():
-                    self._send_token(
-                        command_id, model_id, text, is_thinking=is_thinking
-                    )
-            else:
-                self._send_token(command_id, model_id, content)
+        if channel_pieces is not None:
+            # Gemma 4's <|channel> markers, split out of the prose answer.
+            for text, is_thinking in channel_pieces:
+                self._send_token(command_id, model_id, text, is_thinking=is_thinking)
+        elif content:
+            self._send_token(command_id, model_id, content)
         finish = map_finish_reason(choice.get("finish_reason")) or "stop"
-        self._send_token(command_id, model_id, "", finish_reason=finish, stats=stats)
+        self._send_token(
+            command_id,
+            model_id,
+            "",
+            finish_reason=finish,
+            stats=stats,
+            usage=usage_with_reasoning(
+                stats, thinking.count(self._count_text_tokens)
+            ),
+        )
+
+    def _count_text_tokens(self, text: str) -> int:
+        """Count a text's tokens with the served model's own tokenizer.
+
+        Asks the server's ``/tokenize`` on a connection of its own, bounded by
+        ``_TOKEN_COUNT_TIMEOUT_S``: the reply it is asked for is already
+        complete, and a server that does not answer must not hold its last
+        chunk back for long.
+
+        Args:
+            text: The text to count.
+
+        Returns:
+            The number of tokens, without the tokenizer's special tokens.
+
+        Raises:
+            httpx.HTTPError: The server did not answer in time or refused.
+            ValueError: The server's reply held no token list.
+        """
+        assert self.base_url is not None
+        with httpx.Client(timeout=_TOKEN_COUNT_TIMEOUT_S) as client:
+            return len(server_tokenize(client, self.base_url, text, add_special=False))
 
     def _server_peak_memory(self) -> Memory:
         """Peak RSS of the llama-server child, or zero when unmeasurable.
@@ -1605,6 +1944,7 @@ class Runner(ServedConcurrentDispatch):
         is_thinking: bool = False,
         finish_reason: Any = None,
         stats: GenerationStats | None = None,
+        usage: Usage | None = None,
     ) -> None:
         """Emit one TokenChunk; skip empty non-terminal chunks."""
         if not text and finish_reason is None:
@@ -1616,7 +1956,7 @@ class Runner(ServedConcurrentDispatch):
                     model=model_id,
                     text=text,
                     token_id=-1,  # the OpenAI proxy stream does not expose ids
-                    usage=None,
+                    usage=usage,
                     finish_reason=finish_reason,
                     is_thinking=is_thinking,
                     stats=stats,

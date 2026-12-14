@@ -1,3 +1,4 @@
+import { flushChatStorage } from '../../store/chatCoordination';
 // Copyright 2026 Foxlight Foundation
 
 import { act } from 'react';
@@ -299,6 +300,7 @@ describe('StewardChatView', () => {
     expect(chatInit?.method).toBe('POST');
     const body: unknown = JSON.parse(String(chatInit?.body));
     expect((body as { model?: string }).model).toBe('skulk/steward');
+    expect(new Headers(chatInit?.headers).get('X-Skulk-Dashboard')).toBe('pairing-v1');
     expect((body as { stream?: boolean }).stream).toBe(true);
     expect(container?.textContent).toContain('Is the cluster healthy?');
   });
@@ -354,6 +356,55 @@ describe('StewardChatView', () => {
 
     await waitFor(() => decision !== undefined, 'approval was never submitted');
     expect(decision).toEqual({ approved: true });
+  });
+
+  it('shows why a proposal went out of date and lets the operator dismiss it', async () => {
+    stubFetch({
+      status: READY,
+      proposals: [{
+        proposal_id: 'proposal-stale',
+        action: 'stop_model',
+        target: 'org/stale-model',
+        rationale: 'The instance is idle.',
+        evidence: ['No requests for an hour.'],
+        expected_effect: 'Stop the ordinary model instance.',
+        created_at: new Date(Date.now() - 60_000).toISOString(),
+        expires_at: new Date(Date.now() + 540_000).toISOString(),
+        status: 'stale',
+        decided_at: new Date().toISOString(),
+        decided_by: 'fabric_staleness',
+        outcome: 'The instance changed after review: it now runs on kite2 instead of kite1.',
+      }],
+    });
+    await renderPage();
+    await waitFor(
+      () => container?.textContent?.includes('stop model: org/stale-model') ?? false,
+      'stale proposal never rendered',
+    );
+    expect(container?.textContent).toContain('Out of date');
+    expect(container?.textContent).toContain('it now runs on kite2 instead of kite1.');
+    const buttons = [...(container?.querySelectorAll('button') ?? [])];
+    expect(buttons.find((button) => button.textContent === 'Approve')).toBeUndefined();
+
+    const dismiss = buttons.find((button) => button.textContent === 'Dismiss');
+    expect(dismiss).toBeDefined();
+    await userEvent.click(dismiss as HTMLButtonElement);
+    await waitFor(
+      () => !(container?.textContent?.includes('org/stale-model') ?? true),
+      'dismissed proposal stayed on screen',
+    );
+
+    // A reload mounts a fresh view; the dismissal is remembered in this browser.
+    await act(async () => root?.unmount());
+    container?.remove();
+    await renderPage();
+    await waitFor(
+      () => container?.querySelector('textarea') !== null,
+      'page never rendered after remount',
+    );
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(container?.textContent).not.toContain('org/stale-model');
+    window.localStorage.removeItem('skulk-steward-dismissed-proposals');
   });
 });
 
@@ -497,7 +548,8 @@ it('saves drawer messages without selecting another chat and restores them after
   const id = store.getState().chat.modelToConversationId['skulk/steward'];
   expect(store.getState().chat.activeConversationId).toBe(ordinary);
   expect(store.getState().chat.conversations[id].messages).toHaveLength(2);
-  expect(JSON.parse(localStorage.getItem('skulk-chat')!).state.conversations[id].messages).toHaveLength(2);
+  await act(async () => { await flushChatStorage(); });
+  expect(JSON.parse(localStorage.getItem('skulk-chat-v2')!).state.conversations[id].messages).toHaveLength(2);
   await act(async () => root?.unmount());
   container?.remove();
   await renderPage();

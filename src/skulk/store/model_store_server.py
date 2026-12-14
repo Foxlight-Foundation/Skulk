@@ -65,11 +65,13 @@ Example requests::
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 import re
 import shutil
 from collections.abc import Iterable, Mapping
+from pathlib import Path
 from typing import cast, final
 
 import aiofiles
@@ -77,6 +79,7 @@ import aiofiles.os as aios
 import aiohttp.web as web
 from loguru import logger
 
+from skulk.shared.constants import SKULK_DATA_HOME
 from skulk.shared.models.model_cards import (
     ModelCard,
     ModelId,
@@ -93,12 +96,48 @@ from skulk.store.installed_cards import (
     companion_artifact_role,
 )
 from skulk.store.model_store import ModelStore
+from skulk.store.preservation_host import PreservationHost
+from skulk.store.preservation_journal import PreservationHostError
 
 _CHUNK_SIZE = 8 * 1024 * 1024  # 8 MB per streaming chunk
 _SOURCE_REVISION_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 _PROXY_FORWARDING_HEADERS = frozenset(
-    {"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-IP"}
+    {
+        "forwarded",
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-real-ip",
+        "cf-connecting-ip",
+        "true-client-ip",
+    }
 )
+_BROWSER_CSRF_HEADERS = frozenset({"origin", "sec-fetch-site"})
+
+
+def _reject_browser_or_proxy_headers(
+    headers: Mapping[str, str],
+    *,
+    context: str = "store mutations",
+) -> None:
+    """Reject proxy-forwarded or browser-initiated requests on the store port.
+
+    ``ModelStoreServer`` serves no browser UI — only cluster peers and Skulk's
+    own server-side clients talk to port 12415. Rejecting browser ``Origin`` /
+    ``Sec-Fetch-Site`` headers and reverse-proxy forwarding headers blocks
+    drive-by localhost CSRF without affecting ``ModelStoreClient`` traffic.
+    """
+
+    lowered_names = {name.lower() for name in headers}
+    if any(
+        name in _PROXY_FORWARDING_HEADERS or name.startswith("x-forwarded-")
+        for name in lowered_names
+    ):
+        raise web.HTTPForbidden(reason=f"{context} reject proxy forwarding headers")
+    if any(name in _BROWSER_CSRF_HEADERS for name in lowered_names):
+        raise web.HTTPForbidden(
+            reason=f"{context} reject browser cross-origin requests"
+        )
 
 
 def _require_loopback_peer_import(
@@ -107,10 +146,7 @@ def _require_loopback_peer_import(
 ) -> None:
     """Reject peer-import mutations not originating directly on loopback."""
 
-    if any(header in headers for header in _PROXY_FORWARDING_HEADERS):
-        raise web.HTTPForbidden(
-            reason="peer imports reject proxy forwarding headers"
-        )
+    _reject_browser_or_proxy_headers(headers, context="peer imports")
     try:
         remote_address = ipaddress.ip_address(remote or "")
     except ValueError as error:
@@ -204,6 +240,20 @@ async def _require_trusted_registry_peer_record(
         expected_file = None
         if record.artifact_role == "vision_weights" and trusted_card.vision is not None:
             expected_revision = trusted_card.vision.weights_revision
+        elif record.artifact_role == "music_component":
+            if not trusted_card.native_music_files_for_source(expected_repository, record.artifact_revision):
+                raise web.HTTPConflict(reason="music component revision is not declared by its owner")
+            expected_revision = record.artifact_revision
+        elif (
+            record.artifact_role == "image_component" and trusted_card.image is not None
+        ):
+            if not trusted_card.image.files_for_source(
+                expected_repository, record.artifact_revision
+            ):
+                raise web.HTTPConflict(
+                    reason="image component revision is not declared by its owner"
+                )
+            expected_revision = record.artifact_revision
         elif record.artifact_role == "video_companion":
             expected_revision = next(
                 (
@@ -225,7 +275,11 @@ async def _require_trusted_registry_peer_record(
                 expected_revision = runtime.vllm_spec_draft_revision
         identity_matches = (
             declared_role == record.artifact_role
-            and record.artifact_model_id == expected_repository
+            and record.artifact_model_id in (
+                {expected_repository, *(str(source.model_id()) for source in trusted_card.native_music_artifact_sources()
+                    if (source.repository, source.revision) == (expected_repository, expected_revision))}
+                if record.artifact_role == "music_component" else {expected_repository}
+            )
             and record.owner_model_id == str(trusted_card.model_id)
             and record.owner_card_id == registry_card_id
         )
@@ -249,6 +303,8 @@ _ARTIFACT_ROLES: frozenset[str] = frozenset(
         "served_draft",
         "vllm_draft",
         "video_companion",
+        "image_component",
+        "music_component",
     }
 )
 
@@ -319,12 +375,31 @@ class ModelStoreServer:
             port: TCP port to listen on.  Must match ``store_port`` in
                 ``skulk.yaml`` so that worker nodes can reach this server.
         """
+        self._preservation_stopped = False
+        self._preservation: PreservationHost | None = None
+        self._preservation_lock = asyncio.Lock()
         self._store = store
         self._host = host
         self._port = port
         self._app = web.Application()
         self._runner: web.AppRunner | None = None
         self._setup_routes()
+
+    async def preservation_host(self) -> PreservationHost:
+        """Lazily bind the private job owner to this actual running store instance."""
+        async with self._preservation_lock:
+            if self._preservation_stopped:
+                raise PreservationHostError("preservation_host_stopped")
+            if self._preservation is None:
+                self._preservation = PreservationHost(
+                    self._store, SKULK_DATA_HOME / "preservation"
+                )
+            return self._preservation
+
+    @property
+    def store_path(self) -> "Path":
+        """Return the actual store root for stale-configuration refusal."""
+        return self._store.store_path
 
     def _setup_routes(self) -> None:
         self._app.router.add_get("/health", self._handle_health)
@@ -359,6 +434,23 @@ class ModelStoreServer:
         await self._runner.setup()
         site = web.TCPSite(self._runner, self._host, self._port)
         await site.start()
+        # Reads and lazy provider construction never resume sharing. Only this
+        # explicit owner startup consults a previously configured mirror, whose
+        # private intent and exact unexpired standalone grant are checked again.
+        marker = SKULK_DATA_HOME / "preservation" / "managed-mirror" / "mirror.json"
+        if await asyncio.to_thread(marker.is_file):
+            try:
+                owner = await self.preservation_host()
+                await owner.mirrors.resume_at_startup()
+            except (ValueError, OSError) as error:
+                code = (
+                    error.code
+                    if isinstance(error, PreservationHostError)
+                    else "mirror_resume_unavailable"
+                )
+                logger.warning(
+                    "Persistent preservation mirror did not resume: {}", code
+                )
         logger.info(
             f"ModelStoreServer listening on {self._host}:{self._port} "
             f"(store: {self._store.store_path})"
@@ -366,6 +458,10 @@ class ModelStoreServer:
 
     async def stop(self) -> None:
         """Gracefully shut down the HTTP server."""
+        self._preservation_stopped = True
+        if self._preservation is not None:
+            await self._preservation.close()
+            self._preservation = None
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None
@@ -404,6 +500,13 @@ class ModelStoreServer:
         """``POST /imports`` — pull and commit one capability-bound peer artifact."""
 
         _require_loopback_peer_import(request.remote, request.headers)
+        content_type = (
+            request.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        )
+        if content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType(
+                reason="peer imports require application/json Content-Type"
+            )
         try:
             raw = cast("object", json.loads(await request.text()))
             if not isinstance(raw, dict):
@@ -557,6 +660,7 @@ class ModelStoreServer:
 
     async def _handle_delete_model(self, request: web.Request) -> web.Response:
         """``DELETE /models/{model_id}`` — remove model from store."""
+        _reject_browser_or_proxy_headers(request.headers)
         model_id = _sanitize_model_id(request.match_info["model_id"])
         deleted = await self._store.delete_model_serialized(model_id)
         if not deleted:
@@ -577,6 +681,7 @@ class ModelStoreServer:
         request without it (or a non-JSON body) falls back to the default quant
         preference, no companions, and mutable ``main``.
         """
+        _reject_browser_or_proxy_headers(request.headers)
         model_id = _sanitize_model_id(request.match_info["model_id"])
         pinned_gguf: str | None = None
         extra_pinned_gguf: list[str] | None = None
@@ -664,6 +769,13 @@ class ModelStoreServer:
             owner_registry_card_id=owner_registry_card_id,
             artifact_role=artifact_role,
         )
+        # The store keeps the current signed card against a request that still
+        # names an older one; it decides that under its own lock.
+        current_card = (
+            get_current_registry_card(ModelId(model_id))
+            if artifact_role == "base"
+            else None
+        )
         try:
             status = await self._store.request_download(
                 model_id,
@@ -675,6 +787,11 @@ class ModelStoreServer:
                 artifact_role=artifact_role,
                 owner_model_id=owner_model_id,
                 owner_card_id=owner_registry_card_id,
+                current_card_id=(
+                    current_card.registry_card_id
+                    if current_card is not None
+                    else None
+                ),
             )
         except ValueError as exc:
             raise web.HTTPConflict(reason=str(exc)) from exc
@@ -733,10 +850,7 @@ class ModelStoreServer:
                     (
                         candidate
                         for candidate in cards
-                        if (
-                            candidate.is_custom
-                            or candidate.registry_card_id is None
-                        )
+                        if (candidate.is_custom or candidate.registry_card_id is None)
                         and str(candidate.model_id) == owner_model_id
                     ),
                     None,
@@ -758,6 +872,19 @@ class ModelStoreServer:
             expected_file: str | None = None
             if artifact_role == "vision_weights" and card.vision is not None:
                 expected_revision = card.vision.weights_revision
+            elif artifact_role == "music_component":
+                if not card.native_music_files_for_source(repository, source_revision):
+                    raise web.HTTPConflict(reason="music component revision is not declared by its owner")
+                expected_revision = source_revision
+                if model_id not in {repository, *(str(source.model_id()) for source in card.native_music_artifact_sources()
+                    if (source.repository, source.revision) == (repository, source_revision))}:
+                    raise web.HTTPConflict(reason="music component alias is not its exact source identity")
+            elif artifact_role == "image_component" and card.image is not None:
+                if not card.image.files_for_source(repository, source_revision):
+                    raise web.HTTPConflict(
+                        reason="image component revision is not declared by its owner"
+                    )
+                expected_revision = source_revision
             elif artifact_role == "video_companion":
                 expected_revision = next(
                     (
@@ -830,10 +957,7 @@ class ModelStoreServer:
             or card.gguf_file != pinned_gguf
             or (
                 artifact_bundle_id is not None
-                and (
-                    card_bundle is None
-                    or card_bundle.bundle_id != artifact_bundle_id
-                )
+                and (card_bundle is None or card_bundle.bundle_id != artifact_bundle_id)
             )
         ):
             raise web.HTTPConflict(
@@ -864,6 +988,7 @@ class ModelStoreServer:
     async def _handle_download_cancellation(self, request: web.Request) -> web.Response:
         """``DELETE /models/{model_id}/download`` — cancel one store transfer."""
 
+        _reject_browser_or_proxy_headers(request.headers)
         model_id = _sanitize_model_id(request.match_info["model_id"])
         status = await self._store.cancel_download(model_id)
         if status is None:

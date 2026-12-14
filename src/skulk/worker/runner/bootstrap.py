@@ -1,12 +1,13 @@
 import contextlib
 import gc
 import os
-import resource
 import signal
 import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import TYPE_CHECKING
 
 import loguru
 
@@ -17,6 +18,7 @@ from skulk.shared.models.capabilities import (
 )
 from skulk.shared.models.model_cards import (
     RuntimeCapabilityCardConfig,
+    card_serves_embeddings,
     card_serves_speech,
 )
 from skulk.shared.models.remote_code_approval import require_remote_code_approval
@@ -32,10 +34,22 @@ from skulk.shared.types.worker.runners import RunnerFailed
 from skulk.shared.types.worker.shards import RpcDonorShardMetadata
 from skulk.utils.channels import ClosedResourceError, MpReceiver, MpSender
 from skulk.utils.stack_dump import install_stack_dump_signal
+from skulk.worker.runner.ace_step.context import NativeMusicRunnerContext
+from skulk.worker.runner.demucs.context import SeparationRunnerContext
 from skulk.worker.runner.diagnostics import (
     configure_runner_diagnostics,
     record_runner_phase,
 )
+
+if TYPE_CHECKING:
+    from skulk.provisioning.engine_install import InstalledEngine
+
+if sys.platform != "win32":
+    # POSIX-only; the guard keeps this module loadable on Windows. It stays a
+    # module-level name because tests patch it through this module.
+    import resource
+else:
+    from skulk.worker.runner import _windows_job
 
 logger: "loguru.Logger" = loguru.logger
 
@@ -181,9 +195,7 @@ Override with SKULK_GROUP_CONNECT_DEADLINE_SECONDS.
 
 def resolve_group_connect_deadline_seconds() -> float:
     """Resolve the group-connect deadline, honoring the operator override."""
-    raw = preferred_env_value(
-        "SKULK_GROUP_CONNECT_DEADLINE_SECONDS"
-    )
+    raw = preferred_env_value("SKULK_GROUP_CONNECT_DEADLINE_SECONDS")
     if raw is not None:
         try:
             parsed = float(raw)
@@ -212,9 +224,7 @@ wedge, so the watchdog's default Metal guidance would mislead operators."""
 
 def resolve_warmup_deadline_seconds() -> float:
     """Resolve the warmup deadline, honoring the operator env override."""
-    raw = preferred_env_value(
-        "SKULK_WARMUP_DEADLINE_SECONDS"
-    )
+    raw = preferred_env_value("SKULK_WARMUP_DEADLINE_SECONDS")
     if raw is not None:
         try:
             parsed = float(raw)
@@ -355,6 +365,31 @@ def _install_parent_death_watchdog(
     block on broken multiprocessing pipes.
     """
 
+    if sys.platform == "win32":
+        parent_handle = _windows_job.open_parent_synchronization_handle(initial_ppid)
+        if parent_handle is None:
+            logger.warning(
+                f"Runner parent (pid {initial_ppid}) already gone at startup; "
+                "self-terminating."
+            )
+            os._exit(1)
+
+        def windows_watchdog() -> None:
+            if _windows_job.wait_for_handle_signaled(parent_handle):
+                logger.warning(
+                    f"Runner parent (pid {initial_ppid}) died; self-terminating "
+                    "to release server and GPU resources."
+                )
+                os._exit(1)
+
+        thread = threading.Thread(
+            target=windows_watchdog,
+            name="runner-parent-death-watchdog",
+            daemon=True,
+        )
+        thread.start()
+        return
+
     def watchdog() -> None:
         while True:
             time.sleep(poll_seconds)
@@ -402,7 +437,7 @@ def _metal_cleanup_signal_handler(signum: int, _frame: object) -> None:
 
 
 def _resolve_text_engine(bound_instance: BoundInstance) -> str | None:
-    """Resolve which engine serves this (non-image, non-embedding) text model here.
+    """Resolve which engine serves this text, speech or embedding model here.
 
     Prefers the backend the master already resolved for this node and persisted
     on the shard (``resolved_backend``, #330): dispatch is then deterministic
@@ -416,38 +451,44 @@ def _resolve_text_engine(bound_instance: BoundInstance) -> str | None:
     from skulk.facts import (
         current_backend_derivation,
         current_node_facts,
-        engine_build_inventory,
-        hardware_class_inventory,
     )
     from skulk.shared.backends import (
         engine_of,
         platform_compatible_backends,
         probe_node_backends,
         resolve_node_engine,
+        runtime_backends_for_builds,
     )
     from skulk.shared.models.model_cards import (
         load_cached_registry_engine_support,
-        registry_supported_backends_for_node,
+        model_engine_requirements,
+        registry_compatible_backends_for_node,
     )
+
     shard = bound_instance.bound_shard
     require_remote_code_approval(shard.model_card)
+    if shard.model_card.music is not None and shard.model_card.music.native is not None:
+        # A missing engine must fail explicitly even for legacy/manual assignments;
+        # returning None would fall through to MLX with incompatible native files.
+        raise RuntimeError("Native ACE-Step execution requires the native music runner")
     if shard.resolved_backend is not None:
         return engine_of(shard.resolved_backend)
 
+    from skulk.facts.inventory import (
+        engine_build_inventory,
+        hardware_class_inventory,
+        native_image_family_inventory,
+    )
+
+    facts = current_node_facts()
     placement = shard.model_card.placement
     derivation = current_backend_derivation()
-    facts = current_node_facts()
-    engine_builds = safe_engine_build_inventory(
-        lambda: engine_build_inventory(derivation.backends, facts)
-    )
     if shard.model_card.registry_card_id is not None:
         load_cached_registry_engine_support()
-    compatible_backends = placement.compatible_backends | (
-        registry_supported_backends_for_node(
+    compatible_backends = model_engine_requirements(shard.model_card) | (
+        registry_compatible_backends_for_node(
             shard.model_card,
             node_backends=derivation.backends,
-            engine_builds=engine_builds,
-            hardware_classes=hardware_class_inventory(facts),
         )
     )
     # Same platform-capability filter the master applies at placement: the
@@ -459,10 +500,27 @@ def _resolve_text_engine(bound_instance: BoundInstance) -> str | None:
     )
     return resolve_node_engine(
         platform_compatible_backends(
-            compatible_backends,
+            runtime_backends_for_builds(
+                compatible_backends,
+                safe_engine_build_inventory(
+                    lambda: engine_build_inventory(derivation.backends, facts)
+                ),
+                hardware_class_inventory(facts),
+                image_family=shard.model_card.image.family
+                if shard.model_card.image is not None
+                else None,
+                native_image_families=native_image_family_inventory(facts),
+            ),
             card_serves_vision=shard.model_card.vision is not None,
             card_serves_speech=card_serves_speech(shard.model_card),
             card_serves_music=shard.model_card.music is not None,
+            card_has_native_music_profile=(
+                shard.model_card.music is not None
+                and shard.model_card.music.native is not None
+            ),
+            card_serves_separation=shard.model_card.separation is not None,
+            card_serves_embeddings=card_serves_embeddings(shard.model_card),
+            card_has_native_image_profile=shard.model_card.image is not None,
             card_has_pinned_projector=(
                 shard.model_card.vision is not None
                 and shard.model_card.vision.has_pinned_projector
@@ -482,6 +540,66 @@ def _resolve_text_engine(bound_instance: BoundInstance) -> str | None:
     )
 
 
+def installed_engine_package(
+    resolved_backend: str | None,
+    resolved_engine_build: str | None,
+    *,
+    packages_root: Path | None = None,
+) -> "InstalledEngine | None":
+    """Find the installed engine package a stamped placement names, if any.
+
+    Returns ``None`` for an unstamped placement, for a built-in engine's
+    backend, for a package backend this node does not hold, and for every
+    backend while engine packages are turned off; the caller then refuses an
+    unknown engine as before. ``packages_root`` overrides
+    where installed packages are read from.
+
+    Raises:
+        RuntimeError: Marked as a missing engine, which the worker does not
+            relaunch, when this node holds the package but the stamped
+            generation is gone or damaged. Activating another generation
+            must not move a placement onto a build it was not admitted for.
+    """
+    from skulk.engines.inventory import (
+        installed_engine_for_backend,
+        read_engine_package_inventory,
+    )
+    from skulk.provisioning.engine_install import ENGINE_PACKAGES_DIR
+    from skulk.provisioning.engine_packages import EnginePackageRefusedError
+    from skulk.shared.backends import (
+        ENGINE_UNAVAILABLE_FAILURE_MARKER,
+        engine_packages_disabled,
+        package_engine_of,
+    )
+
+    if resolved_backend is None or package_engine_of(resolved_backend) is None:
+        return None
+    if engine_packages_disabled():
+        # The caller then refuses the placement as an unknown engine and
+        # says the packages are turned off.
+        return None
+    root = packages_root if packages_root is not None else ENGINE_PACKAGES_DIR
+    try:
+        found = installed_engine_for_backend(
+            resolved_backend, resolved_engine_build, root=root
+        )
+    except EnginePackageRefusedError as refused:
+        raise RuntimeError(
+            f"{ENGINE_UNAVAILABLE_FAILURE_MARKER}: the engine package for backend "
+            f"{resolved_backend[:64]!r} cannot be used ({refused.code})"
+        ) from None
+    if (
+        found is None
+        and resolved_backend in read_engine_package_inventory(root=root).active
+    ):
+        raise RuntimeError(
+            f"{ENGINE_UNAVAILABLE_FAILURE_MARKER}: the engine package generation "
+            f"this placement was made for is no longer installed for backend "
+            f"{resolved_backend[:64]!r}"
+        )
+    return found
+
+
 def safe_engine_build_inventory(
     inventory_provider: Callable[[], dict[str, str]],
 ) -> dict[str, str]:
@@ -496,6 +614,35 @@ def safe_engine_build_inventory(
         return {}
 
 
+def run_native_music(
+    bound_instance: BoundInstance,
+    event_sender: MpSender[Event],
+    task_receiver: MpReceiver[Task],
+    cancel_receiver: MpReceiver[TaskId],
+    context: NativeMusicRunnerContext,
+) -> None:
+    """Run only an explicitly prepared native binding, retaining source custody."""
+    from skulk.worker.runner.ace_step.runner import Runner as NativeMusicRunner
+
+    model = context.model(bound_instance)
+    try:
+        NativeMusicRunner(
+            bound_instance,
+            event_sender,
+            task_receiver,
+            cancel_receiver,
+            model,
+            lambda: context.model(bound_instance),
+        ).main()
+    finally:
+        try:
+            model.close()
+        finally:
+            # Native descendants retain their own duplicate through guardian
+            # drain, including when closing this binding reports uncertainty.
+            context.source_fence.close()
+
+
 def entrypoint(
     bound_instance: BoundInstance,
     event_sender: MpSender[Event],
@@ -505,6 +652,9 @@ def entrypoint(
     realtime_audio_receiver: MpReceiver[RealtimeAudioInputFrame],
     _logger: "loguru.Logger",
     context_token_limit: int | None = None,
+    separation_context: SeparationRunnerContext | None = None,
+    native_music_context: NativeMusicRunnerContext | None = None,
+    engine_package_awaited: bool = False,
 ) -> None:
     global logger
     logger = _logger
@@ -523,8 +673,9 @@ def entrypoint(
     # memory. The watchdog detects reparenting and self-exits cleanly.
     _install_parent_death_watchdog(initial_ppid=os.getppid())
 
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (min(max(soft, 2048), hard), hard))
+    if sys.platform != "win32":
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (min(max(soft, 2048), hard), hard))
 
     shard = bound_instance.bound_shard
     fast_synch_enabled = resolve_metal_fast_synch(shard.model_card.runtime)
@@ -557,21 +708,108 @@ def entrypoint(
         # failure-reporting boundary so a denied card becomes an actionable
         # RunnerFailed state rather than an unreported process-exit retry loop.
         require_remote_code_approval(shard.model_card)
-        if bound_instance.is_music_model:
-            from skulk.shared.backends import engine_of
-            from skulk.worker.runner.audio_cpp.runner import Runner as AudioCppRunner
+        # Also before dispatch, for every model type: several branches below
+        # send an engine they do not recognize to a default runner.
+        from skulk.shared.backends import (
+            engine_packages_disabled,
+            package_engine_of,
+            unknown_engine_refusal,
+        )
 
-            resolved = shard.resolved_backend
-            music_engine = (
-                engine_of(resolved)
-                if resolved is not None
-                else _resolve_text_engine(bound_instance)
+        def find_engine_package() -> "InstalledEngine | None":
+            return installed_engine_package(
+                shard.resolved_backend, shard.resolved_engine_build
             )
+
+        engine_package = find_engine_package()
+        # The worker starts a runner before it installs an engine the node
+        # only offers, so the model downloads meanwhile, and holds the load
+        # until the install has finished. Such a runner must not refuse its
+        # engine as unknown at start: it reads the package at load.
+        awaited = (
+            engine_package is None
+            and engine_package_awaited
+            and shard.resolved_backend is not None
+            and package_engine_of(shard.resolved_backend) is not None
+            and not engine_packages_disabled()
+        )
+        if engine_package is not None or awaited:
+            # A backend an installed engine package offers. One generic runner
+            # serves every package; nothing below knows the engine's name.
+            from skulk.worker.runner.engine_package.runner import (
+                Runner as EnginePackageRunner,
+            )
+
+            EnginePackageRunner(
+                bound_instance,
+                event_sender,
+                task_receiver,
+                cancel_receiver,
+                engine_package,
+                context_token_limit=context_token_limit,
+                find_installed=find_engine_package,
+            ).main()
+            return
+        unknown_engine = unknown_engine_refusal(shard.resolved_backend)
+        if unknown_engine is not None:
+            raise RuntimeError(unknown_engine)
+        native_music = (
+            shard.model_card.music.native
+            if shard.model_card.music is not None
+            else None
+        )
+        if native_music_context is not None and native_music is None:
+            raise RuntimeError("native music context belongs to another model family")
+        if bound_instance.is_separation_model:
+            from skulk.worker.runner.demucs.runner import Runner as SeparationRunner
+
+            if separation_context is None:
+                raise RuntimeError(
+                    "native separation placement has no prepared worker context"
+                )
+            model = separation_context.model(bound_instance)
+            try:
+                SeparationRunner(
+                    bound_instance,
+                    event_sender,
+                    task_receiver,
+                    cancel_receiver,
+                    model,
+                ).main()
+            finally:
+                # A failed drain leaves the inherited descriptor in the native
+                # process. Replacement-worker cleanup must still acquire its
+                # independent reader fence before touching the original.
+                try:
+                    model.close()
+                finally:
+                    separation_context.source_fence.close()
+            return
+        if bound_instance.is_music_model:
+            if native_music is not None:
+                if native_music_context is None:
+                    raise RuntimeError(
+                        "native music placement has no prepared worker context"
+                    )
+                run_native_music(
+                    bound_instance,
+                    event_sender,
+                    task_receiver,
+                    cancel_receiver,
+                    native_music_context,
+                )
+                return
+            resolved = shard.resolved_backend
+            # Validate the artifact contract for stamped and fallback music
+            # assignments before importing the specialized runner.
+            music_engine = _resolve_text_engine(bound_instance)
             if music_engine != "audio_cpp":
                 raise RuntimeError(
                     "no audio.cpp engine serves this music placement on this node "
                     f"(resolved backend {resolved!r})"
                 )
+            from skulk.worker.runner.audio_cpp.runner import Runner as AudioCppRunner
+
             runner = AudioCppRunner(
                 bound_instance, event_sender, task_receiver, cancel_receiver
             )
@@ -608,6 +846,15 @@ def entrypoint(
                 )
                 runner.main()
                 return
+            if video_engine == "mlx_video":
+                from skulk.worker.runner.mlx_video.runner import (
+                    Runner as MlxVideoRunner,
+                )
+
+                MlxVideoRunner(
+                    bound_instance, event_sender, task_receiver, cancel_receiver
+                ).main()
+                return
             # Fail loudly with the reason instead of letting a text runner
             # try to load a diffusion stack and report something unrelated.
             raise RuntimeError(
@@ -615,6 +862,21 @@ def entrypoint(
                 f"(resolved backend {resolved!r})"
             )
         if bound_instance.is_image_model:
+            from skulk.shared.backends import engine_of
+
+            if engine_of(shard.resolved_backend or "") == "stable_diffusion_cpp":
+                from skulk.worker.runner.stable_diffusion_cpp.runner import (
+                    Runner as NativeImageRunner,
+                )
+
+                NativeImageRunner(
+                    bound_instance, event_sender, task_receiver, cancel_receiver
+                ).main()
+                return
+            if shard.model_card.image is not None:
+                raise RuntimeError(
+                    "no qualified native image engine serves this placement"
+                )
             from skulk.worker.runner.image_models.runner import Runner as ImageRunner
 
             runner = ImageRunner(
@@ -622,6 +884,30 @@ def entrypoint(
             )
             runner.main()
         elif bound_instance.is_embedding_model:
+            # Same engine resolution as text and speech: the transformers
+            # runner serves mlx placements (and legacy ones with no engine).
+            # Any other engine fails here with the reason rather than inside
+            # an import the node may not have.
+            embedding_engine = _resolve_text_engine(bound_instance)
+            if embedding_engine == "llama_server":
+                # GGUF embedding cards: a dedicated llama-server --embeddings.
+                from skulk.worker.runner.llama_server.runner import (
+                    Runner as LlamaServerEmbeddingRunner,
+                )
+
+                LlamaServerEmbeddingRunner(
+                    bound_instance,
+                    event_sender,
+                    task_receiver,
+                    cancel_receiver,
+                    context_token_limit=context_token_limit,
+                ).main()
+                return
+            if embedding_engine not in (None, "mlx"):
+                raise RuntimeError(
+                    f"no embedding runner serves engine {embedding_engine!r} for "
+                    f"{bound_instance.bound_shard.model_card.model_id} on this node"
+                )
             from skulk.worker.runner.embeddings.runner import Runner as EmbeddingRunner
 
             runner = EmbeddingRunner(
@@ -630,11 +916,25 @@ def entrypoint(
             runner.main()
         elif card_serves_speech(bound_instance.bound_shard.model_card):
             resolved_text_engine = _resolve_text_engine(bound_instance)
+            if resolved_text_engine == "audio_cpp_speech":
+                from skulk.worker.runner.audio_cpp_speech.runner import (
+                    Runner as AudioCppSpeechRunner,
+                )
+
+                AudioCppSpeechRunner(
+                    bound_instance,
+                    event_sender,
+                    task_receiver,
+                    cancel_receiver,
+                    realtime_audio_receiver,
+                ).main()
+                return
             if resolved_text_engine != "mlx_audio":
                 raise RuntimeError(
-                    "Speech model cards require an mlx_audio-capable serving "
-                    "node, but this node did not resolve the mlx_audio backend "
-                    f"for {bound_instance.bound_shard.model_card.model_id}."
+                    "Speech model cards require a node with a speech engine "
+                    "(mlx_audio on Apple Silicon, or the audio.cpp speech "
+                    "engine), but this node resolved neither for "
+                    f"{bound_instance.bound_shard.model_card.model_id}."
                 )
             from skulk.worker.runner.speech.runner import Runner as SpeechRunner
 

@@ -694,6 +694,11 @@ def parse_thinking_models(
     partial marker fragments so split or fused ``<think>`` tags do not leak into
     visible output.
 
+    A model writes blank lines between the closing marker and its answer.
+    They belong to neither, so the visible text that follows a closed thinking
+    block starts at its first character that is not whitespace, as it does on
+    the llama.cpp engines.
+
     Always yields a terminal chunk with ``finish_reason`` so the stream closes
     cleanly even when the model ends inside a thinking block.
     """
@@ -704,6 +709,8 @@ def parse_thinking_models(
 
     buffer = ""
     is_thinking = starts_in_thinking
+    # True from the close of a thinking block until visible text has begun.
+    answer_pending = False
 
     def _emit_text(
         template: GenerationResponse,
@@ -711,6 +718,11 @@ def parse_thinking_models(
         *,
         thinking: bool,
     ) -> GenerationResponse | None:
+        nonlocal answer_pending
+        if not thinking and answer_pending:
+            text = text.lstrip()
+            if text:
+                answer_pending = False
         if not text:
             return None
         return template.model_copy(
@@ -766,6 +778,7 @@ def parse_thinking_models(
                         yield emitted
                     buffer = buffer[end_index + len(think_end) :]
                     is_thinking = False
+                    answer_pending = True
                     continue
 
                 safe_length = len(buffer) - (len(think_end) - 1)
@@ -811,6 +824,7 @@ def parse_thinking_models(
                 yield emitted
             buffer = buffer[end_index + len(think_end) :]
             is_thinking = False
+            answer_pending = True
 
         yield response.model_copy(
             update={"text": "", "is_thinking": False, "finish_reason": response.finish_reason}

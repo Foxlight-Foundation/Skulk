@@ -1,12 +1,14 @@
 [project]
 name = "skulk"
-version = "2.0.2"
+version = "2.5.0"
 description = "Skulk: distributed AI inference across heterogeneous clusters (Apple Silicon MLX, AMD Vulkan, and NVIDIA CUDA nodes)"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+  # Qualified public native contracts; other artifact families refuse this profile.
+  "skulk-capability-kernel==0.7.2; (sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and platform_machine == 'AMD64')",
   "aiofiles>=24.1.0",
-  "aiohttp>=3.12.14",
+  "aiohttp>=3.14.4",
   "types-aiofiles>=24.1.0.20250708",
   "pydantic>=2.12.0",
   "fastapi>=0.116.1",
@@ -16,14 +18,25 @@ dependencies = [
   "psutil>=7.0.0",
   "loguru>=0.7.3",
   "packaging>=24.0",                                # extension version gating
-  "skulk_pyo3_bindings",                            # rust bindings
-  "anyio==4.11.0",
-  "mlx==0.32.2; sys_platform == 'darwin'",
-  "mlx[cpu]==0.32.2; sys_platform == 'linux'",
-  # mlx-lm and mflux are Foxlight forks installed as wheels from the Foxlight
-  # index (see [tool.uv.sources]); a .postN version is a Foxlight build of
-  # one pinned fork commit.
-  "mlx-lm==0.32.0.post1",
+  # Rust bindings. macOS and Linux build them from rust/ during `uv sync`.
+  # Windows has no compiler toolchain to assume, so it installs the wheel that
+  # .github/workflows/bindings-wheel.yml publishes to the Foxlight index (see
+  # [tool.uv.sources]). That wheel exists for CPython 3.13 only, so the Windows
+  # entry in [tool.uv] environments stops at 3.13. The Windows pin
+  # must equal the version in rust/skulk_pyo3_bindings/pyproject.toml
+  # (src/skulk/tests/test_windows_bindings_wheel.py enforces it): bump both
+  # together and publish the Windows wheel before running `uv lock`.
+  "skulk_pyo3_bindings; sys_platform != 'win32'",
+  "skulk_pyo3_bindings==0.2.15; sys_platform == 'win32'",
+  "anyio==4.14.2",
+  "mlx==0.32.5; sys_platform == 'darwin'",
+  "mlx[cpu]==0.32.5; sys_platform == 'linux'",
+  # mlx-lm is a Foxlight fork installed as a wheel from the Foxlight index
+  # (see [tool.uv.sources]); a .postN version is a Foxlight build of one
+  # pinned fork commit.
+  # Not installed on Windows: it requires mlx, which has no Windows build, and
+  # a Windows node never runs an inference engine.
+  "mlx-lm==0.32.2.post1; sys_platform != 'win32'",
   "mlx-optiq[convert]; sys_platform == 'darwin'",
   "tiktoken>=0.12.0",                             # required for kimi k2 tokenizer
   "hypercorn>=0.18.0",
@@ -31,31 +44,43 @@ dependencies = [
   "httpx>=0.28.1",
   "ddgs>=9.6.1",
   "tomlkit>=0.14.0",
-  "tuf>=6,<7",
-  # mflux: Foxlight fork (see [tool.uv.sources]). Released mflux caps
-  # mlx<0.32.0; the fork pins upstream main at the commit that moved to
-  # mlx 0.32, unblocking the coordinated MLX stack bump (Tom, 2026-09-05:
-  # fork rather than drop or wait). Same ownership doctrine as mlx-lm.
-  "mflux==0.19.1.post1",
-  "python-multipart>=0.0.21",
+  "tuf>=7.0.1,<8",
+  # Public preservation core; serving remains an explicit operator action.
+  "foxlight-model-preservation[peer] @ git+https://github.com/Foxlight-Foundation/foxlight-model-preservation.git@057256bedc170329abb639a62f334343e8068475",
+  # Native peer wheels are qualified on Python 3.13; other supported Python
+  # versions retain HTTP mirrors and receive-only preservation.
+  "libtorrent==2.0.14; python_version < '3.14'",
+  # mflux from PyPI: the Foxlight fork existed only because released mflux
+  # capped mlx below 0.32, which upstream lifted in 0.19.2 (#692); the fork
+  # carried no other change. Darwin-only because mflux pins Linux to
+  # mlx[cuda13]==0.32.2, which would conflict with the Linux mlx[cpu] pin, and
+  # its image engine only runs on the `mlx` backend, which only macOS nodes
+  # advertise. 0.24.0 is the first release that works with Pillow 13 on
+  # Python 3.13: earlier releases import Pillow's private PIL._typing, which
+  # Pillow 13 only makes importable on Python 3.15+, so the image runner
+  # failed to start.
+  "mflux==0.24.0; sys_platform == 'darwin'",
+  "python-multipart>=0.0.32",
   "msgspec>=0.19.0",
   "zstandard>=0.23.0",
   "pyyaml>=6.0.2",
   "types-PyYAML>=6.0.12",
-  # 0.6.4 carries server-side audio model loading, MTP/APC fixes, and
-  # request-local M-RoPE batching fixes. Skulk narrowly backports its
-  # converted-Qwen norm guard; 0.6.5+ requires a separate MLX 0.32 upgrade.
-  "mlx-vlm==0.6.17; sys_platform == 'darwin'",
+  # 0.8.3 moves with mlx 0.32.5 and mlx-audio 0.6.9 (it requires mlx >= 0.32.4
+  # and mlx-audio >= 0.6.2). Its Qwen3.5 sanitize detects converted
+  # checkpoints itself; Skulk's older converted-norm guard stays as an
+  # idempotent backstop that only restores keys upstream keeps.
+  "mlx-vlm==0.8.3; sys_platform == 'darwin'",
   # Upstream 0.4.3 fails to advance Fish S2's hidden state while generating
   # codebooks, producing fluent but unrelated speech. The Foxlight post-release
   # Upstream mlx-audio: the Foxlight fork (0.4.3 + upstream #693) is retired
   # as of the Lane C stack bump; 0.5.1 carries #693 and everything since.
-  "mlx-audio==0.5.1; sys_platform == 'darwin'",
-  # HARD dependency of encoded MLX speech output. mlx-audio delegates MP3,
-  # FLAC, OGG, and Opus encoding to an ffmpeg executable; the packaged binary
-  # keeps those advertised formats working on a fresh install without requiring
-  # a separate Homebrew or system package.
-  "imageio-ffmpeg>=0.6.0; sys_platform == 'darwin'",
+  "mlx-audio==0.6.9; sys_platform == 'darwin'",
+  # HARD dependency of encoded speech output on every platform. mlx-audio
+  # delegates MP3, FLAC, OGG, and Opus encoding to an ffmpeg executable; on
+  # Linux and Windows the audio.cpp speech engine needs it for the same
+  # formats, for uploads that are not WAV, and for the bundled reference
+  # voices, which are MP3: the server reads WAV only.
+  "imageio-ffmpeg>=0.6.0",
   "transformers>=5.14.0,<6.0.0",
   # HARD dependency of the MLX vision path, not an extra (#614's rule: nothing
   # optional may be load-bearing). transformers 5.x routes every
@@ -68,10 +93,17 @@ dependencies = [
   # does not quietly move the torch under the rest of the stack.
   "torchvision==0.28.0; sys_platform == 'darwin'",
   "jsonschema>=4.26.0",
+  # Direct production dependency on every platform: the worker, the comfy,
+  # native-image and test-video runners, and the MLX vision path import PIL at
+  # module load. Linux used to get it only through mflux, so when mflux became
+  # macOS-only a fresh Linux install could not start the node.
+  "pillow>=12.3.0",
+  # Native packed-weight preparation uses bounded CPU arrays on every platform.
+  "numpy>=2.2,<3",
   # Operator cluster identity and authority records use Ed25519 and AES-GCM.
   # This is a direct production dependency: secret storage must not rely on a
   # transitive dependency accidentally keeping cryptography installed.
-  "cryptography>=46.0.3",
+  "cryptography>=50.0.2",
   # Local operator pairing renders a terminal QR without requiring a browser.
   "qrcode>=8.2",
   "webrtcvad-wheels>=2.0.14,<3",
@@ -79,13 +111,13 @@ dependencies = [
   # load-bearing. Without this binding an NVIDIA node silently loses VRAM
   # detection, the served-context lift, and hardware attribution (#612). It is
   # a tiny pure-Python NVML binding, inert without an NVIDIA driver, so
-  # non-NVIDIA Linux nodes pay only a few kilobytes.
-  "nvidia-ml-py>=12.535.108; sys_platform == 'linux'",
-  # HARD dependency on Linux: the video engine installs on demand into its own
-  # environment, built with uv. A packaged runtime has no uv on PATH, so the
-  # binary ships inside Skulk's environment and is found through
+  # non-NVIDIA Linux and Windows nodes pay only a few kilobytes.
+  "nvidia-ml-py>=12.535.108; sys_platform == 'linux' or sys_platform == 'win32'",
+  # HARD dependency on Linux and Windows: the video engine installs on demand
+  # into its own environment, built with uv. A packaged runtime has no uv on
+  # PATH, so the binary ships inside Skulk's environment and is found through
   # uv.find_uv_bin.
-  "uv>=0.8; sys_platform == 'linux'",
+  "uv>=0.8; sys_platform == 'linux' or sys_platform == 'win32'",
   # HARD dependency of the normal installer on macOS and Linux. A fresh Skulk
   # node includes the dashboard without relying on a separately installed
   # Node.js toolchain; --headless is the explicit API-only opt-out.
@@ -94,17 +126,30 @@ dependencies = [
 
 [project.scripts]
 skulk = "skulk.main:main"
+skulk-preservation = "skulk.store.preservation_cli:main"
 skulk-plugin-service = "skulk.extensions.service_setup:main"
 skulk-build-macos-local-network-probe-app = "skulk.connectivity.local_network_probe_app:main"
 skulk-macos-local-network-probe = "skulk.connectivity.local_network_probe:main"
+
+[project.entry-points.pyinstaller40]
+hook-dirs = "skulk._pyinstaller:get_hook_dirs"
 
 # dependencies only required for development
 [dependency-groups]
 dev = [
   "basedpyright>=1.29.0",
+  # The signed native stream qualification uses a real stock client on every
+  # platform; it must not depend on macOS-only transitive client dependencies.
+  "websockets>=17.1,<18",
+  # Execute the immutable upstream patchifiers in the wheel reference check.
+  "einops==0.8.1",
+  # The native inpaint oracle uses the same pyramid math as the Comfy runtime.
+  # Its mandatory candidate check runs on macOS; avoid pulling a CUDA torch
+  # dependency set into base Linux tooling for this reference-only dependency.
+  "kornia==0.8.3; sys_platform == 'darwin'",
   # starlette >= 1.0 deprecates httpx-backed TestClient; httpx2 is its
   # supported test transport. Production HTTP-client code stays on httpx.
-  "httpx2>=2.0",
+  "httpx2>=2.13.1",
   "pyinstaller>=6.17.0",
   "pytest>=8.4.0",
   "pytest-asyncio>=1.0.0",
@@ -131,28 +176,38 @@ llama-cpp = [
 ###
 
 [tool.uv.workspace]
-members = ["rust/skulk_pyo3_bindings", "bench"]
+members = ["bench"]
 
 [tool.uv.sources]
-skulk_pyo3_bindings = { workspace = true }
+# The bindings are a path source, not a workspace member: uv refuses an index
+# source for a workspace member, and Windows must take the published wheel.
+# Off Windows this resolves exactly as the member did (an editable build of
+# rust/skulk_pyo3_bindings).
+skulk_pyo3_bindings = [
+  { path = "rust/skulk_pyo3_bindings", editable = true, marker = "sys_platform != 'win32'" },
+  { index = "foxlight", marker = "sys_platform == 'win32'" },
+]
+# Public cohort assets remain immutable inputs to the normal frozen install.
+skulk-capability-kernel = [
+  { url = "https://github.com/Foxlight-Foundation/skulk-capability-sdk/releases/download/native-v0.7.2/skulk_capability_kernel-0.7.2-cp313-abi3-manylinux_2_34_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
+  { url = "https://github.com/Foxlight-Foundation/skulk-capability-sdk/releases/download/native-v0.7.2/skulk_capability_kernel-0.7.2-cp313-abi3-manylinux_2_34_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+  { url = "https://github.com/Foxlight-Foundation/skulk-capability-sdk/releases/download/native-v0.7.2/skulk_capability_kernel-0.7.2-cp313-abi3-macosx_11_0_arm64.whl", marker = "sys_platform == 'darwin' and platform_machine == 'arm64'" },
+  { url = "https://github.com/Foxlight-Foundation/skulk-capability-sdk/releases/download/native-v0.7.2/skulk_capability_kernel-0.7.2-cp313-abi3-win_amd64.whl", marker = "sys_platform == 'win32' and platform_machine == 'AMD64'" },
+]
 # Using official mlx — the RDMA fork (rltakashige/mlx-jaccl-fix-small-recv) doesn't
 # build on macOS 26 Metal SDK. The fork's only change is a DSB memory barrier for
 # Thunderbolt RDMA GPU coherence, which we don't need (Skulk uses libp2p, not RDMA).
 # mlx = { git = "https://github.com/rltakashige/mlx-jaccl-fix-small-recv.git", branch = "address-rdma-gpu-locks", marker = "sys_platform == 'darwin'" }
-# Foxlight-owned mlx-lm, reconciled onto upstream main @ 32bb4e68 (2026-09-04,
-# Lane C re-fork; branch foxlight/reconcile-main-20260904, fork PR #3).
-# Carries exactly two Foxlight deltas upstream never absorbed: the ArraysCache
-# leak fix (mx.depends on BatchKVCache.extend) and the DeepSeek-V3.2
-# lightning-indexer batch>1 fix. The CVE-2026-5843 gate is upstream code on
-# this base. Plan + evidence: foxlight-docs
-# initiatives/skulk-engine-refresh/lane-c-reconciliation-plan.md.
-# Both forks install as wheels built from their pinned commits (mflux
-# 051ba9ff, mlx-lm 587b88aa) by .github/workflows/fork-wheel.yml and
-# published to the Foxlight index. A git source made every fresh install
-# fetch the fork's whole history (mflux's is about 177 MB) to build one
-# commit. The index is append-only: moving a fork to another commit means
-# a new .postN in that workflow and in the pins above.
-mflux = { index = "foxlight" }
+# Foxlight-owned mlx-lm, reconciled onto upstream v0.32.2 (fork PR #4, merge
+# f2f4932e on foxlight/v0.32.2-base). Carries exactly two Foxlight deltas
+# upstream has not absorbed: the BatchKVCache lazy-graph leak fix (mx.depends
+# on offset/left_padding in update_and_fetch; reproduced on v0.32.2 as 55 MB
+# of growth over 20,000 decode steps) and the DeepSeek-V3.2 lightning-indexer
+# batch>1 fix. It installs as a wheel built from that commit by
+# .github/workflows/fork-wheel.yml and published to the Foxlight index; a git
+# source would make every fresh install fetch the fork's whole history to
+# build one commit. The index is append-only: moving the fork to another
+# commit means a new .postN in that workflow and in the pin above.
 mlx-lm = { index = "foxlight" }
 # Uncomment to use local mlx/mlx-lm development versions:
 # mlx = { path = "/Users/Shared/mlx", editable=true }
@@ -174,7 +229,7 @@ build-backend = "uv_build"
 ###
 
 [tool.basedpyright]
-include = [".venv/lib/mlx", ".venv/lib/mlx_lm", "src", "bench"]
+include = [".venv/lib/mlx", ".venv/lib/mlx_lm", "src", "bench", "scripts/qualify_native_startup.py", "scripts/qualify_native_inference.py", "scripts/qualify_native_streams.py"]
 typeCheckingMode = "strict"
 failOnWarnings = true
 
@@ -211,7 +266,19 @@ root = "src"
 # supported platforms for this project
 [tool.uv]
 required-version = ">=0.8.6"
-environments = ["sys_platform == 'darwin'", "sys_platform == 'linux'"]
+# The MLX hard dependency has binaries only for Apple Silicon and Linux
+# x86_64/aarch64. Declare our installation targets explicitly so a new
+# platform-specific dependency does not ask uv to solve imaginary architectures.
+# Windows (win32, x86-64) serves GGUF models through managed llama-server
+# builds and skips MLX and the native capability kernel. It is limited to
+# CPython 3.13 because the bindings wheel exists for that version only: uv
+# refuses any other Windows interpreter instead of installing a node without
+# its bindings.
+environments = [
+  "sys_platform == 'darwin' and platform_machine == 'arm64'",
+  "sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+  "sys_platform == 'win32' and platform_machine == 'AMD64' and python_full_version < '3.14'",
+]
 extra-build-dependencies = { "miniaudio" = ["setuptools", "cffi", "pycparser"] }
 
 ###
@@ -228,6 +295,10 @@ extend-exclude = [
 
 [tool.ruff.lint]
 extend-select = ["I", "N", "B", "A", "PIE", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+# PyInstaller resolves hooks by its required hook-<import-name>.py filename.
+"src/skulk/_pyinstaller/hook-*.py" = ["N999"]
 
 [tool.pytest.ini_options]
 pythonpath = "."

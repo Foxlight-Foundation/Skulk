@@ -10,7 +10,9 @@ responses, and that every terminal path releases what it held.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import json
 import tempfile
 import time
 from collections.abc import Callable, Coroutine, Iterator
@@ -35,6 +37,7 @@ from skulk.shared.models.model_cards import (
     VideoCompanionKind,
     VideoMode,
 )
+from skulk.shared.tests.model_card_fixtures import load_fixture_card
 from skulk.shared.types.chunks import ErrorChunk
 from skulk.shared.types.commands import TaskCancelled, VideoGeneration
 from skulk.shared.types.common import CommandId, ModelId, NodeId
@@ -225,6 +228,44 @@ def test_create_json_text_to_video(monkeypatch: pytest.MonkeyPatch) -> None:
     assert command.task_params.seconds == 6 and command.task_params.mode is not None
     assert str(command.command_id) == body["id"]
     assert body["id"] in {str(key) for key in api._video_generation_queues}
+
+
+@pytest.mark.parametrize(
+    "controls",
+    [
+        {"steps": 20},
+        {"scheduler": "simple"},
+        {"size": "960x544"},
+        {"lora_strength": 0.5},
+    ],
+)
+def test_ltx_refuses_unhonored_controls_before_job_admission(
+    monkeypatch: pytest.MonkeyPatch, controls: dict[str, object]
+) -> None:
+    """An invalid LTX request must never reserve a job or dispatch GPU work."""
+    api = _make_api(monkeypatch)
+    card = asyncio.run(
+        load_fixture_card(ModelId("Lightricks/LTX-2.5-distilled-comfy-int8"))
+    )
+    assert card is not None
+
+    async def load(_model_id: ModelId) -> ModelCard:
+        return card
+
+    monkeypatch.setattr(ModelCard, "load", staticmethod(load))
+    response = TestClient(api.app).post(
+        "/v1/videos",
+        json={
+            "model": str(card.model_id),
+            "prompt": "A fox walking",
+            "seconds": 5,
+            **controls,
+        },
+    )
+    assert response.status_code == 400, response.text
+    assert "LTX-2.5" in response.text
+    api._send.assert_not_called()
+    assert not api._video_jobs.list(limit=10)
 
 
 def test_create_defaults_seconds_to_the_card_minimum(
@@ -894,7 +935,12 @@ def test_a_control_clip_derives_the_guide_the_caller_names(
     client = TestClient(api.app)
     response = client.post(
         "/v1/videos",
-        data={"model": str(MODEL), "prompt": "trace the edges", "seconds": "5", "control_kind": "edges"},
+        data={
+            "model": str(MODEL),
+            "prompt": "trace the edges",
+            "seconds": "5",
+            "control_kind": "edges",
+        },
         files=[("control", ("clip.mp4", b"\x00clip", "video/mp4"))],
     )
     assert response.status_code == 200, response.text
@@ -908,11 +954,19 @@ def test_create_refuses_a_guide_the_card_has_no_weights_for(
     client = TestClient(api.app)
     response = client.post(
         "/v1/videos",
-        data={"model": str(MODEL), "prompt": "x", "seconds": "5", "control_kind": "depth"},
+        data={
+            "model": str(MODEL),
+            "prompt": "x",
+            "seconds": "5",
+            "control_kind": "depth",
+        },
         files=[("control", ("clip.mp4", b"\x00clip", "video/mp4"))],
     )
     assert response.status_code == 400
-    assert "cannot derive a depth guide for t2va; it derives pose, edges" in response.json()["error"]["message"]
+    assert (
+        "cannot derive a depth guide for t2va; it derives pose, edges"
+        in response.json()["error"]["message"]
+    )
     api._send.assert_not_called()
 
 
@@ -976,7 +1030,12 @@ def test_create_refuses_control_settings_without_a_control_input(
     client = TestClient(api.app)
     response = client.post(
         "/v1/videos",
-        json={"model": str(MODEL), "prompt": "x", "seconds": 5, "control_strength": 0.5},
+        json={
+            "model": str(MODEL),
+            "prompt": "x",
+            "seconds": 5,
+            "control_strength": 0.5,
+        },
     )
     assert response.status_code == 400
     assert "control or mask" in response.json()["error"]["message"]
@@ -1019,6 +1078,111 @@ def test_multipart_openapi_schema_is_one_flat_object() -> None:
     } <= set(properties)
     assert properties["reference"]["items"] == {"type": "string", "format": "binary"}
     assert schema.get("additionalProperties") is False
+
+
+def test_ltx_audio_source_preserves_explicit_segment_controls(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Source audio uses the existing bounded attachment plane and typed controls."""
+    api = _make_api(monkeypatch)
+    card = asyncio.run(load_fixture_card(ModelId("Lightricks/LTX-2.5-distilled-comfy-int8")))
+    assert card is not None
+    async def load(_model_id: ModelId) -> ModelCard:
+        return card
+    monkeypatch.setattr(ModelCard, "load", staticmethod(load))
+    response = TestClient(api.app).post("/v1/videos", data={"model": str(card.model_id), "prompt": "fox", "seconds": "2", "audio_conditioning": '{"start_seconds":0.5}'}, files=[("audio_source", ("voice.wav", b"RIFF source", "audio/wav"))])
+    assert response.status_code == 200, response.text
+    command = _sent_command(api)
+    assert command.task_params.audio_conditioning is not None
+    assert command.task_params.audio_conditioning.start_seconds == 0.5
+    assert command.task_params.implied_mode() is VideoMode.ReferenceToAudioVideo
+    assert len(command.task_params.references) == 1 and command.task_params.references[0].kind == "audio"
+    assert api._video_upload_inflight_bytes == 0
+
+
+def test_ltx_union_control_retains_its_typed_settings_and_media_role(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Union uses bounded structural ingress without inventing an H3 patch."""
+    from skulk.shared.models.model_cards import VideoCompanionConfig, VideoCompanionKind
+
+    api = _make_api(monkeypatch)
+    baseline = asyncio.run(load_fixture_card(ModelId("Lightricks/LTX-2.5-distilled-comfy-int8")))
+    assert baseline is not None and baseline.video is not None
+    adapter = VideoCompanionConfig(kind=VideoCompanionKind.Lora, name="union_control", path="loras/union.safetensors")
+    card = baseline.model_copy(update={"video": baseline.video.model_copy(update={"companions": (*baseline.video.companions, adapter)})})
+
+    async def load(_model_id: ModelId) -> ModelCard:
+        return card
+
+    monkeypatch.setattr(ModelCard, "load", staticmethod(load))
+    response = TestClient(api.app).post("/v1/videos", data={"model": str(card.model_id), "prompt": "fox", "seconds": "2", "size": "512x384", "union_control": '{"guide":"pose","preprocessed":true,"guide_strength":0.7}'}, files=[("control", ("guide.mp4", b"bounded guide bytes", "video/mp4"))])
+    assert response.status_code == 200, response.text
+    command = _sent_command(api)
+    assert command.task_params.union_control is not None
+    assert command.task_params.union_control.preprocessed
+    assert command.task_params.union_control.guide == "pose"
+    assert command.task_params.union_control.guide_strength == 0.7
+    assert command.task_params.references[0].role == "control"
+    assert command.task_params.references[0].kind == "video"
+    assert command.task_params.implied_mode() is VideoMode.TextToAudioVideo
+    assert api._video_upload_inflight_bytes == 0
+
+
+@pytest.mark.parametrize("frames,content_type,expected_status,seconds,size", [(25, "application/json", 200, 1, "512x384"), (25, "application/json", 200, 1, None), (17, "application/json", 400, 1, "512x384"), (25, "video/mp4", 400, 1, "512x384"), (481, "application/json", 400, 20, "512x384"), (481, "application/json", 400, 20, None), (25, "application/json", 400, 1, "4096x128"), (25, "application/json", 400, 1, "4160x128")])
+def test_ltx_motion_paths_travel_as_verified_json_media(monkeypatch: pytest.MonkeyPatch, frames: int, content_type: str, expected_status: int, seconds: int, size: str | None) -> None:
+    """The API validates geometry, preserves MIME truth and releases admission."""
+    from skulk.shared.models.model_cards import VideoCompanionConfig, VideoCompanionKind
+
+    api = _make_api(monkeypatch)
+    baseline = asyncio.run(load_fixture_card(ModelId("Lightricks/LTX-2.5-distilled-comfy-int8")))
+    assert baseline is not None and baseline.video is not None
+    adapter = VideoCompanionConfig(kind=VideoCompanionKind.Lora, name="motion_tracks", path="loras/motion.safetensors")
+    card = baseline.model_copy(update={"video": baseline.video.model_copy(update={"companions": (*baseline.video.companions, adapter)})})
+
+    async def load(_model_id: ModelId) -> ModelCard:
+        return card
+
+    monkeypatch.setattr(ModelCard, "load", staticmethod(load))
+    data = json.dumps({"version": 1, "frame_count": frames, "tracks": [[{"x": 0.25, "y": 0.5}] * frames]}).encode()
+    fields = {"model": str(card.model_id), "prompt": "fox", "seconds": str(seconds), "motion_tracks": '{"guide_strength":0.7}'}
+    if size is not None:
+        fields["size"] = size
+    response = TestClient(api.app).post("/v1/videos", data=fields, files=[("first_frame", ("opening.png", b"opening image", "image/png")), ("motion_track_data", ("tracks.json", data, content_type))])
+    assert response.status_code == expected_status, response.text
+    assert api._video_upload_inflight_bytes == 0
+    if expected_status == 200:
+        command = _sent_command(api)
+        assert command.task_params.motion_tracks is not None
+        assert command.task_params.motion_tracks.guide_strength == 0.7
+        assert command.task_params.references[1].role == "motion_tracks"
+        assert command.task_params.references[1].kind == "data"
+        assert command.task_params.references[1].media_type == "application/json"
+        assert "tracks" not in command.task_params.motion_tracks.model_dump()
+        assert command.task_params.implied_mode() is VideoMode.FramesToAudioVideo
+    else:
+        assert not api._video_jobs.list()
+
+
+def test_ltx_retake_source_does_not_require_an_h3_controlnet(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An explicit LTX timeline source has different semantics from an H3 mask."""
+    api = _make_api(monkeypatch)
+    card = asyncio.run(load_fixture_card(ModelId("dgrauet/LTX-2.5-distilled-mlx-q4")))
+    assert card is not None
+    async def load(_model_id: ModelId) -> ModelCard:
+        return card
+    monkeypatch.setattr(ModelCard, "load", staticmethod(load))
+    response = TestClient(api.app).post("/v1/videos", data={"model": str(card.model_id), "prompt": "fox", "seconds": "2", "size": "768x512", "editing": '{"operation":"retake","start_seconds":0.0,"end_seconds":1.0,"regenerate_audio":false}'}, files=[("source_video", ("source.mp4", b"source", "video/mp4"))])
+    assert response.status_code == 200, response.text
+    command = _sent_command(api)
+    assert command.task_params.editing is not None and not command.task_params.editing.regenerate_audio
+    assert command.task_params.references[0].role == "source"
+
+
+@pytest.mark.parametrize("controls,media_type", [({}, "audio/wav"), ({"audio_conditioning": "{}"}, "video/mp4")])
+def test_audio_source_refusal_releases_upload_admission(monkeypatch: pytest.MonkeyPatch, controls: dict[str, str], media_type: str) -> None:
+    """A mislabeled source or omitted conditioning cannot turn into another workflow."""
+    api = _make_api(monkeypatch)
+    response = TestClient(api.app).post("/v1/videos", data={"model": str(MODEL), "prompt": "fox", **controls}, files=[("audio_source", ("source", b"bytes", media_type))])
+    assert response.status_code == 400
+    api._send.assert_not_called()
+    assert api._video_upload_inflight_bytes == 0
 
 
 def test_create_multipart_pairs_keyframes_with_their_times(
@@ -1109,7 +1273,6 @@ def test_create_multipart_requires_a_declared_length(
     api._send.assert_not_called()
 
 
-
 def test_create_forwards_engine_settings_from_json(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1130,7 +1293,11 @@ def test_create_forwards_engine_settings_from_json(
     )
     assert response.status_code == 200, response.text
     params = _sent_command(api).task_params
-    assert (params.sampler, params.scheduler, params.codec) == ("dpmpp_2m", "beta", "av1")
+    assert (params.sampler, params.scheduler, params.codec) == (
+        "dpmpp_2m",
+        "beta",
+        "av1",
+    )
     assert (params.video_shift, params.audio_shift) == (9.0, 2.5)
     assert params.styles == ("bullet_time", "dark_magic")
 
@@ -1214,3 +1381,31 @@ def test_retrieve_reports_what_the_render_ran_with(
     assert reported["adapter"] == "turbo_fl2v_8step" and reported["steps"] == 8
     assert reported["styles"] == ["bullet_time"] and reported["codec"] == "h264"
     assert reported["reference_fidelity"] is None
+
+
+@pytest.mark.parametrize("route", ["/v1/videos/job-hq-engine", "/v1/videos"])
+def test_hq_workflow_settings_survive_public_job_projection(
+    monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    """Retrieval and listing preserve the exact HQ settings retained by the runner."""
+    api = _make_api(monkeypatch)
+    engine = VideoEngineSettings(
+        sampler="res2s", scheduler="ltxv", steps=18,
+        pipeline="hq_two_stage", width=1024, height=576, frame_count=49, codec="h264",
+        stage_lora_strengths={"base": 0.25, "refine": 0.5},
+        guidance_video_rescale=0.45, guidance_audio_rescale=1.0,
+    )
+    _complete_job(
+        api, "job-hq-engine", b"clip-bytes",
+        stats=VideoGenerationStats(
+            steps=18, seconds_per_step=1.0, total_generation_time=18.0, engine=engine
+        ),
+    )
+    response = TestClient(api.app).get(route)
+    assert response.status_code == 200
+    body = response.json()
+    job = body["data"][0] if route == "/v1/videos" else body
+    reported = job["stats"]["engine"]
+    assert reported["stage_lora_strengths"] == {"base": 0.25, "refine": 0.5}
+    assert reported["guidance_video_rescale"] == 0.45
+    assert reported["guidance_audio_rescale"] == 1.0

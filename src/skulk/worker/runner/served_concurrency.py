@@ -32,11 +32,16 @@ from skulk.shared.types.chunks import ErrorChunk
 from skulk.shared.types.events import ChunkGenerated, Event
 from skulk.shared.types.tasks import (
     CANCEL_ALL_TASKS,
+    AudioSeparation,
+    ImageEdits,
+    ImageGeneration,
+    MusicEditing,
     MusicGeneration,
     Shutdown,
     Task,
     TaskId,
     TaskStatus,
+    TextEmbedding,
     TextGeneration,
     VideoGeneration,
 )
@@ -70,7 +75,16 @@ _QUEUED_POLL_S: float = 0.1
 _RECENT_TASK_ID_LIMIT = 4096
 
 
-type GenerationTask = TextGeneration | VideoGeneration | MusicGeneration
+type GenerationTask = (
+    TextGeneration
+    | TextEmbedding
+    | VideoGeneration
+    | MusicGeneration
+    | MusicEditing
+    | AudioSeparation
+    | ImageGeneration
+    | ImageEdits
+)
 """The task kinds the dispatch loop admits as generations: acknowledged on
 admission, run on the pool, and given their terminal status by the loop."""
 
@@ -91,6 +105,11 @@ class ServedConcurrentDispatch:
     """
 
     _generation_kinds: tuple[type[GenerationTask], ...] = (TextGeneration,)
+    # Subprocess-backed HTTP server runners set this True so shutdown tears down
+    # the child server before draining worker threads (breaking wedged HTTP
+    # reads), then tears down again after draining. In-process / workspace-owning
+    # runners leave this False so active threads finish before model/file cleanup.
+    _teardown_before_pool_drain: bool = False
 
     # --- supplied by the concrete runner --------------------------------------
     event_sender: MpSender[Event]
@@ -132,6 +151,8 @@ class ServedConcurrentDispatch:
         max_concurrency: int,
         thread_name_prefix: str,
         queue_admitted: bool = False,
+        max_admitted_queue: int | None = None,
+        admission_limit_message: str = "Native image engine admission limit reached",
     ) -> None:
         """Set up the concurrency state. Call once from the runner's ``__init__``.
 
@@ -144,11 +165,24 @@ class ServedConcurrentDispatch:
         queue's depth is bounded upstream by the API's per-node job admission
         rather than here (a bound here would put the generation past it back
         on the blocking path, ahead of the queue and holding the loop). A
-        serial engine whose work is long (a video render) queues; the text
-        engines leave it off and backpressure the receiver past their permits.
+        serial engine whose work is long (a video render) queues; the built-in
+        text engines leave it off and backpressure the receiver past their
+        permits.
+
+        Without ``queue_admitted`` the loop reads one generation past its
+        permits, acknowledges it, and then waits for a permit without reading
+        further. The worker's ``start_task`` for the generation after that
+        gets no acknowledgement until a permit frees, and the worker plans
+        nothing meanwhile, so a cancel for the waiting generation arrives too
+        late. An engine with one slot therefore queues.
+
+        ``max_admitted_queue`` bounds the queue; a generation past it fails at
+        once with ``admission_limit_message``.
         """
         self._max_concurrency = max_concurrency
         self._queue_admitted = queue_admitted
+        self._max_admitted_queue = max_admitted_queue
+        self._admission_limit_message = admission_limit_message
         # Acknowledged generations waiting for a permit, oldest first; read and
         # written on the dispatch thread only.
         self._admitted: deque[GenerationTask] = deque()
@@ -159,6 +193,7 @@ class ServedConcurrentDispatch:
         self._cancel_lock = threading.Lock()
         self._seen_lock = threading.Lock()
         self._recent_finished_ids: OrderedDict[TaskId, None] = OrderedDict()
+        self._failed_generation_ids: set[TaskId] = set()
         self._outstanding_task_ids: set[TaskId] = set()
         self._pending_cancelled_ids: OrderedDict[TaskId, None] = OrderedDict()
         self._inflight: int = 0
@@ -175,6 +210,18 @@ class ServedConcurrentDispatch:
         # cross-thread state above, and never held while acquiring another lock.
         self._admission_inflight: dict[TaskId, int] = {}
         self._admission_lock = threading.Lock()
+
+    def _reconfigure_concurrency(self, max_concurrency: int) -> None:
+        """Adjust concurrency while idle (for example after LoadModel negotiates slots)."""
+        if max_concurrency < 1:
+            raise ValueError("max_concurrency must be at least 1")
+        with self._status_lock:
+            if self._inflight != 0 or self._dispatch_waiters != 0 or self._admitted:
+                raise RuntimeError(
+                    "cannot reconfigure runner concurrency while tasks are active"
+                )
+            self._max_concurrency = max_concurrency
+            self._dispatch_permits = threading.Semaphore(max_concurrency)
 
     # --- cancellation ---------------------------------------------------------
 
@@ -214,6 +261,7 @@ class ServedConcurrentDispatch:
 
         with self._seen_lock:
             self._recent_finished_ids[task_id] = None
+            self._failed_generation_ids.discard(task_id)
             self._recent_finished_ids.move_to_end(task_id)
             while len(self._recent_finished_ids) > _RECENT_TASK_ID_LIMIT:
                 expired, _ = self._recent_finished_ids.popitem(last=False)
@@ -226,6 +274,11 @@ class ServedConcurrentDispatch:
     def _is_cancelled(self, task_id: TaskId) -> bool:
         self._drain_cancellations()
         return self._was_cancelled(task_id)
+
+    def _mark_generation_failed(self, task_id: TaskId) -> None:
+        """Retain explicit producer failure until the terminal task event is emitted."""
+        with self._seen_lock:
+            self._failed_generation_ids.add(task_id)
 
     def _was_cancelled(self, task_id: TaskId) -> bool:
         """Whether ``task_id`` is cancelled, WITHOUT draining the pipe.
@@ -247,8 +300,9 @@ class ServedConcurrentDispatch:
         # _dispatch_permits semaphore (acquired before each submit) caps SUBMITTED
         # jobs to the same bound, so the pool's otherwise-unbounded submit queue
         # never accumulates a backlog -- excess load backpressures the receiver.
+        pool_workers = self._max_concurrency
         pool = ThreadPoolExecutor(
-            max_workers=self._max_concurrency,
+            max_workers=pool_workers,
             thread_name_prefix=self._dispatch_thread_prefix,
         )
         try:
@@ -281,11 +335,24 @@ class ServedConcurrentDispatch:
                     last_liveness_check = time.monotonic()
                     if not self._remember_task_id(task.task_id):
                         logger.warning("repeat task - potential error")
+                        # The supervisor's submit waits for an acknowledgement
+                        # with no time limit, and the worker plans nothing else
+                        # while it waits. A repeat is dropped, but it is still
+                        # acknowledged: left unanswered, one repeated task
+                        # stopped a whole node's worker.
+                        self.acknowledge_task(task)
                         continue
                     match task:
-                        case TextGeneration() | VideoGeneration() | MusicGeneration() if isinstance(
-                            task, self._generation_kinds
-                        ) and isinstance(
+                        case (
+                            TextGeneration()
+                            | TextEmbedding()
+                            | VideoGeneration()
+                            | MusicGeneration()
+                            | MusicEditing()
+                            | AudioSeparation()
+                            | ImageGeneration()
+                            | ImageEdits()
+                        ) if isinstance(task, self._generation_kinds) and isinstance(
                             self.current_status, (RunnerReady, RunnerRunning)
                         ):
                             # Acknowledge acceptance NOW, before any backpressure
@@ -305,6 +372,23 @@ class ServedConcurrentDispatch:
                                 blocking=False
                             ):
                                 if self._queue_admitted:
+                                    if (
+                                        self._max_admitted_queue is not None
+                                        and len(self._admitted)
+                                        >= self._max_admitted_queue
+                                    ):
+                                        self.event_sender.send(
+                                            ChunkGenerated(
+                                                command_id=task.command_id,
+                                                chunk=ErrorChunk(
+                                                    model=self.shard_metadata.model_card.model_id,
+                                                    error_message=self._admission_limit_message,
+                                                ),
+                                            )
+                                        )
+                                        self.send_task_status(task, TaskStatus.Failed)
+                                        self._retire_task_id(task.task_id)
+                                        continue
                                     self._note_dispatch_waiter_started()
                                     self._admitted.append(task)
                                     continue
@@ -329,9 +413,8 @@ class ServedConcurrentDispatch:
                                     if self._is_cancelled(task.task_id):
                                         cancelled_while_waiting = True
                                         break
-                                if (
-                                    not cancelled_while_waiting
-                                    and self._is_cancelled(task.task_id)
+                                if not cancelled_while_waiting and self._is_cancelled(
+                                    task.task_id
                                 ):
                                     cancelled_while_waiting = True
                             finally:
@@ -358,6 +441,13 @@ class ServedConcurrentDispatch:
                             # generation, so serial handling is correct.
                             self.send_task_status(task, TaskStatus.Running)
                             self.handle_task(task)
+                            if self._max_concurrency != pool_workers:
+                                pool.shutdown(wait=True)
+                                pool_workers = self._max_concurrency
+                                pool = ThreadPoolExecutor(
+                                    max_workers=pool_workers,
+                                    thread_name_prefix=self._dispatch_thread_prefix,
+                                )
                             # _load_model sets current_status = RunnerReady() by
                             # direct assignment (no broadcast); broadcast it here so
                             # the worker learns the runner is ready -- but ONLY AFTER
@@ -371,9 +461,18 @@ class ServedConcurrentDispatch:
                             self.update_status(self.current_status)
                             self._retire_task_id(task.task_id)
         finally:
-            # Drain in-flight generations, then stop the server. Shutdown already
-            # cancels them; this also covers the EndOfStream / crash exits.
-            pool.shutdown(wait=True)
+            # Mark unexpected exits (receiver closure / dispatch exception) as
+            # shutting down BEFORE teardown/drain so unwinding worker threads
+            # (e.g. audio.cpp's recovery finally block) do not spawn a
+            # replacement GPU server during pool drain.
+            if not isinstance(
+                self.current_status, (RunnerShuttingDown, RunnerShutdown)
+            ):
+                self.current_status = RunnerShuttingDown()
+            if self._teardown_before_pool_drain:
+                with self._cancel_lock:
+                    self.cancelled_tasks.add(CANCEL_ALL_TASKS)
+            self._drain_and_teardown(pool)
             # Generations still queued when the loop ends on a crash never run:
             # the runner says so itself rather than leaving their terminal to
             # the supervisor's sweep of everything it acknowledged. A sender
@@ -384,12 +483,30 @@ class ServedConcurrentDispatch:
                     self.send_task_status(queued, TaskStatus.Failed)
                 self._note_dispatch_waiter_finished()
                 self._retire_task_id(queued.task_id)
-            self._teardown_server()
 
     # --- dispatch -------------------------------------------------------------
 
     def _dispatch_admitted(self, pool: ThreadPoolExecutor) -> None:
         """Settle the admission queue: drop what was cancelled, dispatch what fits."""
+        if not self._admitted:
+            return
+        # Drop any cancelled queued tasks anywhere in the queue first so a
+        # cancelled waiter sitting behind a still-waiting task reports
+        # Cancelled promptly without blocking on active slots.
+        self._drain_cancellations()
+        remaining: deque[GenerationTask] = deque()
+        while self._admitted:
+            queued = self._admitted.popleft()
+            if self._was_cancelled(queued.task_id):
+                try:
+                    self.send_task_status(queued, TaskStatus.Cancelled)
+                finally:
+                    self._note_dispatch_waiter_finished()
+                    self._mark_ready_if_idle_after_waiter_terminal()
+                    self._retire_task_id(queued.task_id)
+            else:
+                remaining.append(queued)
+        self._admitted = remaining
         while self._admitted:
             head = self._admitted[0]
             if self._is_cancelled(head.task_id):
@@ -483,9 +600,15 @@ class ServedConcurrentDispatch:
         """Done-callback: emit the terminal task status and drop the in-flight count."""
         try:
             was_cancelled = self._was_cancelled(task.task_id)
+            with self._seen_lock:
+                failed = task.task_id in self._failed_generation_ids
             self.send_task_status(
                 task,
-                TaskStatus.Cancelled if was_cancelled else TaskStatus.Complete,
+                TaskStatus.Cancelled
+                if was_cancelled
+                else TaskStatus.Failed
+                if failed
+                else TaskStatus.Complete,
             )
         finally:
             with self._admission_lock:
@@ -628,8 +751,35 @@ class ServedConcurrentDispatch:
             }
         )
 
+    def _drain_and_teardown(self, pool: ThreadPoolExecutor) -> None:
+        """Drain the worker pool and guarantee server/model teardown.
+
+        External-server runners (``_teardown_before_pool_drain = True``) tear
+        down the child server before ``pool.shutdown(wait=True)`` so worker
+        threads blocked on a hung HTTP request unwind immediately, then tear
+        down a second time after the pool drains so a recovery path that had
+        already started loading a replacement server cannot leave it behind.
+        ``pool.shutdown(wait=True)`` runs inside ``finally`` so an exception
+        during the initial teardown never skips draining active threads.
+
+        In-process runners (``_teardown_before_pool_drain = False``) drain the
+        pool first and then release their in-process model/workspace so active
+        threads never lose state mid-generation.
+        """
+        if self._teardown_before_pool_drain:
+            try:
+                self._teardown_server()
+            finally:
+                pool.shutdown(wait=True)
+                self._teardown_server()
+        else:
+            try:
+                pool.shutdown(wait=True)
+            finally:
+                self._teardown_server()
+
     def _handle_shutdown(self, task: Task, pool: ThreadPoolExecutor) -> None:
-        """Cancel in-flight generations, drain the pool, then tear down the server."""
+        """Cancel in-flight generations, drain the pool, and tear down the server."""
         logger.info("served runner shutting down")
         # Emit Running before the terminal Complete: the worker's task-lifecycle
         # contract expects Running -> Complete for every task, shutdown included.
@@ -651,8 +801,7 @@ class ServedConcurrentDispatch:
                 self.send_task_status(queued, TaskStatus.Cancelled)
             finally:
                 self._note_dispatch_waiter_finished()
-        pool.shutdown(wait=True)
-        self._teardown_server()
+        self._drain_and_teardown(pool)
         record_runner_phase(
             "shutdown_cleanup",
             event="server_teardown_complete",

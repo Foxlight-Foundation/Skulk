@@ -79,6 +79,33 @@ export interface IntelligentFabricConfig {
   steward_models?: string[];
 }
 
+/** Restart recovery settings (cluster-synced). */
+export interface RestartRecoveryConfig {
+  /**
+   * Whether a cluster that restarts brings its placed models back on its own.
+   * On by default. Off, a restart places nothing; steward proposal history
+   * still comes back.
+   */
+  enabled: boolean;
+}
+
+/** Which published engine builds a cluster installs. */
+export type EnginePackageChannel = 'stable' | 'candidate';
+
+/** Engine package settings (cluster-synced). */
+export interface EnginesConfig {
+  /**
+   * `stable` (the default) installs released engine builds only; `candidate`
+   * also installs builds that are still being tested.
+   */
+  package_channel?: EnginePackageChannel;
+  /**
+   * Whether nodes use separately installed engines at all. On by default.
+   * Off, every node ignores the ones it holds; they stay on disk.
+   */
+  packages_enabled?: boolean;
+}
+
 /** Cluster-wide operator decisions for exact model-card identities. */
 export interface ModelTrustConfig {
   /** Cards approved to execute repository-supplied code on every node. */
@@ -92,6 +119,8 @@ export interface FullConfig {
   experiments?: ExperimentsConfig;
   telemetry?: TelemetryConfig;
   intelligent_fabric?: IntelligentFabricConfig;
+  restart_recovery?: RestartRecoveryConfig;
+  engines?: EnginesConfig;
   model_trust?: ModelTrustConfig;
   hf_token?: string;
 }

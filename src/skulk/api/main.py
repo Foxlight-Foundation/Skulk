@@ -54,9 +54,11 @@ from anyio import (
     to_thread,
 )
 from fastapi import (
+    Body,
     FastAPI,
     File,
     Form,
+    Header,
     HTTPException,
     Query,
     Request,
@@ -69,17 +71,19 @@ from fastapi.staticfiles import StaticFiles
 from hypercorn.config import Config
 from hypercorn.typing import ASGIFramework
 from loguru import logger
-from pydantic import UUID4, ValidationError
+from pydantic import UUID4, JsonValue, ValidationError
 from starlette.datastructures import FormData
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.types import Scope
 
 import skulk.shared.types.tasks as task_types
+from skulk.api.ace_step_preparation import AceStepMountPreparer
 from skulk.api.adapters.chat_completions import (
     chat_request_to_text_generation,
     collect_chat_response,
     fetch_image_url,
     generate_chat_stream,
+    reject_native_document_attachments,
     resolve_tool_choice,
 )
 from skulk.api.adapters.claude import (
@@ -100,11 +104,35 @@ from skulk.api.adapters.responses import (
     generate_responses_stream,
     responses_request_to_text_generation,
 )
+from skulk.api.browser_origin_guard import BrowserOriginGuard
 from skulk.api.data_plane import DataPlaneObserver
+from skulk.api.demucs_preparation import DemucsMountPreparer
 from skulk.api.diagnostics_compatibility import (
     aggregate_diagnostics_version_status,
     compare_diagnostics_builds,
     parse_peer_node_diagnostics,
+)
+from skulk.api.engines import (
+    ApiEnginePinAction,
+    EngineActivateRequest,
+    EngineApiError,
+    EngineChangeResponse,
+    EngineInstallRequest,
+    EnginePinClearRequest,
+    EnginePinSetRequest,
+    EngineRefreshRequest,
+    EngineRefreshResponse,
+    EngineRemoveRequest,
+    EngineRollbackRequest,
+    EnginesResponse,
+    EngineUpdateRequest,
+    engine_change_refusal,
+    engines_view,
+    held_engine_package,
+    merge_engine_operations,
+    normalize_pin_action,
+    reported_engine_package,
+    resolve_recommended_engine_build,
 )
 from skulk.api.field_telemetry import (
     FieldTelemetryCollector,
@@ -112,24 +140,56 @@ from skulk.api.field_telemetry import (
     prepare_telemetry_config_update,
     tap_generation_stream,
 )
+from skulk.api.inference_access import create_inference_access_router
+from skulk.api.inference_continuation import (
+    CONTINUATION_CONTRACT,
+    ContinuationTarget,
+    ReceiptOutcome,
+    ReceiptProof,
+    check_admission_deadline,
+    read_continuation_proof,
+)
+from skulk.api.inference_gateway import (
+    CONTRACT as CHAT_GATEWAY_CONTRACT,
+)
+from skulk.api.inference_gateway import (
+    MAX_CHAT_BODY_BYTES,
+    ChatCatalog,
+    GatewaySigner,
+    chat_response,
+    continuation_receipt_response,
+    send_chat_body,
+)
+from skulk.api.inference_gateway import (
+    STREAMED_CONTRACT as STREAMED_CHAT_GATEWAY_CONTRACT,
+)
 from skulk.api.keepalive import with_sse_keepalive
 from skulk.api.model_search import (
     fetch_card_summary,
     list_gguf_quant_options,
     search_hugging_face_models,
 )
+from skulk.api.music_edit_api import MusicEditAPI
 from skulk.api.music_jobs import (
     MAX_ACTIVE_MUSIC_JOBS,
     MAX_RETAINED_MUSIC_JOBS,
     MusicJob,
     MusicJobRegistry,
 )
+from skulk.api.native_calls import create_native_calls_router
+from skulk.api.native_chat import NativeChatGateway
+from skulk.api.native_inference import create_native_inference_router
+from skulk.api.native_inference_service import NativeInferenceService
 from skulk.api.node_health import (
     compute_node_health,
     live_data_transports,
     live_skulk_build_mismatch,
 )
-from skulk.api.operator_auth import create_operator_auth_router
+from skulk.api.operator_auth import (
+    authorize_plugin_owner_request,
+    authorize_plugin_request,
+    create_operator_auth_router,
+)
 from skulk.api.operator_gateway import (
     OPERATOR_GATEWAY_AUTHORIZED_SCOPE_KEY,
     OperatorGatewayAuthorization,
@@ -146,19 +206,30 @@ from skulk.api.performance_envelope import (
     PerformanceEnvelopeReport,
 )
 from skulk.api.plugins import create_plugins_router
+from skulk.api.preservation import HostProvider, create_preservation_router
+from skulk.api.preservation_forwarding import (
+    PreservationForwarding,
+    StoreHostUnreachableError,
+)
 from skulk.api.provider_diagnostics import ProviderObserver
 from skulk.api.realtime import (
-    REALTIME_WEBSOCKET_MAX_MESSAGE_BYTES,
     ConversationMessage,
     RealtimeResponseConfig,
     RealtimeTranscriptionBridge,
 )
 from skulk.api.remote_pairing import RelayLink, RemotePairingController
+from skulk.api.separation_api import SeparationAPI
+from skulk.api.server_config import (
+    create_local_api_server_config,
+    create_operator_relay_server_config,
+)
 from skulk.api.steward import (
+    MAX_TOOL_RESULT_CHARS,
     STEWARD_NOT_READY_MESSAGES,
     STEWARD_RETRY_AFTER_SECONDS,
     STEWARD_SYSTEM_PROMPT,
     STEWARD_VIRTUAL_MODEL_ID,
+    InstalledMetadataReader,
     StewardActionDecisionRequest,
     StewardActionDecisionResponse,
     StewardActionProposalView,
@@ -224,8 +295,12 @@ from skulk.api.types import (
     ImageListItem,
     ImageListResponse,
     ImageSize,
+    InstanceChatCompletionRequest,
+    InstanceImageGenerationRequest,
     LicenseSection,
     ModalitiesCapabilitySection,
+    ModelEngineOrder,
+    ModelEngineOrdersResponse,
     ModelList,
     ModelListModel,
     ModelRequirements,
@@ -239,6 +314,7 @@ from skulk.api.types import (
     OpenUrlToolResponse,
     PlaceInstanceParams,
     PlacementEngineInstall,
+    PlacementEnginePick,
     PlacementPreview,
     PlacementPreviewResponse,
     PurgeStagingRequest,
@@ -248,6 +324,8 @@ from skulk.api.types import (
     RemoteCodeApprovalView,
     ResolvedModelCapabilities,
     RuntimeCapabilitySection,
+    SeparationCapabilitySection,
+    SetModelEngineOrderRequest,
     StartDownloadParams,
     StartDownloadResponse,
     StoreDownloadRequest,
@@ -279,6 +357,7 @@ from skulk.api.types import (
     WebSearchToolResponse,
     normalize_image_size,
 )
+from skulk.api.types.api import LEGACY_IMAGE_SIZES
 from skulk.api.types.claude_api import (
     ClaudeMessagesRequest,
     ClaudeMessagesResponse,
@@ -310,6 +389,7 @@ from skulk.api.video_jobs import (
 from skulk.api.video_store import VideoArtifactPurpose, VideoStore
 from skulk.connectivity.remote_access import RemoteAccessInfo, build_remote_access_info
 from skulk.connectivity.tailscale import TailscaleStatus, query_tailscale_status
+from skulk.engines.dialect import engine_package_refusal
 from skulk.extensions import (
     DEFAULT_CALL_TIMEOUT_SECONDS,
     MAX_CALL_PAYLOAD_BYTES,
@@ -346,17 +426,21 @@ from skulk.extensions import (
 from skulk.extensions.host_network import HostNetwork, private_namespace_configured
 from skulk.extensions.steward import StewardToolBinding
 from skulk.master.image_store import ImageStore
+from skulk.master.inference_assessment import assess_inference
 from skulk.master.placement import (
     PlacementError,
     PlacementInfoPendingError,
     PlacementNoCapableMachineError,
+    model_platform_backends,
     require_instance_model_card_identity,
     require_instance_model_code_approval,
     served_context_window,
 )
 from skulk.master.placement import place_instance as get_instance_placements
 from skulk.master.placement_utils import (
+    gb10_node_ids,
     reserve_system_ram_usage,
+    shared_unified_gpu_memory_by_node,
     unified_memory_gpu_node_ids,
     usable_vram_by_node,
 )
@@ -366,6 +450,9 @@ from skulk.operator.relay import (
     OperatorRelayConfiguration,
     OperatorRelayRouteRejectedError,
 )
+from skulk.recovery.fetch import RECORD_PATH as RESTART_RECOVERY_RECORD_PATH
+from skulk.recovery.record import RestartRecoveryRecordResponse, read_record
+from skulk.recovery.recorder import RECOVERY_RECORD_PATH
 from skulk.routing.output_media import OutputMediaPacket
 from skulk.routing.provider_streams import ProviderStreamPacket
 from skulk.routing.realtime_audio import RealtimeAudioPacket
@@ -375,40 +462,50 @@ from skulk.routing.vision_media import VisionMediaPacket
 from skulk.shared.apply import apply
 from skulk.shared.backends import (
     AUDIO_CPP_COMPUTE_BACKENDS,
-    AUDIO_CPP_CUDA_BUILDS_BY_ARCHITECTURE,
     AUDIO_CPP_CUDA_TARGETS_BY_ARCHITECTURE,
     AUDIO_CPP_CUDA_TARGETS_BY_BUILD,
     ON_DEMAND_ENGINE_DOWNLOAD_BYTES,
-    EngineType,
+    WINDOWS_AUDIO_CPP_CUDA_TARGETS,
     audio_cpp_cuda_hardware_matches,
     engine_install_notice,
     engine_of,
+    engine_packages_disabled,
+    expand_engine_backends,
+    package_engine_of,
 )
 from skulk.shared.constants import (
     DASHBOARD_DIR,
     SKULK_CACHE_HOME,
+    SKULK_DATA_HOME,
     SKULK_EVENT_LOG_DIR,
     SKULK_IMAGE_CACHE_DIR,
     SKULK_IMAGE_TRANSPORT_DEBUG,
     SKULK_MAX_CHUNK_SIZE,
     SKULK_MODELS_DIR,
+    SKULK_MUSIC_EDIT_STORE_DIR,
     SKULK_MUSIC_STORE_DIR,
+    SKULK_SEPARATION_STORE_DIR,
     SKULK_TRACING_CACHE_DIR,
     SKULK_VIDEO_STORE_DIR,
     SKULK_VIDEO_STORE_MAX_BYTES,
-    offline_mode,
     preferred_env_value,
 )
+from skulk.shared.data_plane_health import zenoh_isolated_nodes
 from skulk.shared.election import ElectionMessage
 from skulk.shared.experimental import experimental_mode_enabled
-from skulk.shared.logging import InterceptLogger
 from skulk.shared.models.capabilities import resolve_model_capability_profile
+from skulk.shared.models.image import validate_reference_images
+from skulk.shared.models.inference_assessment import (
+    InferenceAssessment,
+    InferenceWorkload,
+)
 from skulk.shared.models.memory_estimate import (
     GPU_VRAM_WORKING_SET_FRACTION,
     GPU_WORKING_SET_FRACTION,
     backend_offloads_to_vram,
     estimate_shard_footprint,
     gpu_working_set_ceiling,
+    lazy_weight_bytes,
     per_token_kv_bytes,
     shard_fraction_of_model,
     shard_preallocates_kv_upfront,
@@ -424,6 +521,7 @@ from skulk.shared.models.model_cards import (
     VideoMode,
     add_to_card_cache,
     authorized_model_card_digest,
+    card_requires_newer_skulk,
     card_visible_in_catalog,
     custom_card_mutation_applied,
     delete_custom_card,
@@ -439,20 +537,24 @@ from skulk.shared.models.model_cards import (
     get_model_cards,
     get_model_engine_support,
     get_model_required_capabilities,
+    model_engine_requirements,
     preserve_generated_card_constraints,
     record_custom_card_mutation_applied,
+    record_store_installed_cards,
     register_installed_card_record,
-    registry_supported_backends_for_node,
+    registry_compatible_backends_for_node,
     same_authorized_model_card,
 )
 from skulk.shared.models.registry import RegistryAdvisory
 from skulk.shared.models.remote_code_approval import (
     approved_remote_code_identities,
+    browser_origin_trusted,
     loopback_mutation_allowed,
     remote_code_execution_requires_approval,
     remote_code_is_automatically_trusted,
     remote_code_trust_identity,
     trusted_fabric_mutation_allowed,
+    trusted_fabric_peer_read_allowed,
 )
 from skulk.shared.tracing import (
     TraceEvent,
@@ -485,7 +587,9 @@ from skulk.shared.types.chunks import (
     GenerationChunk,
     ImageChunk,
     MusicChunk,
+    MusicEditingChunk,
     PrefillProgressChunk,
+    SeparationChunk,
     TokenChunk,
     ToolCallChunk,
     TranscriptionChunk,
@@ -494,6 +598,8 @@ from skulk.shared.types.chunks import (
 from skulk.shared.types.commands import (
     AddCustomModelCard,
     AudioTranscription,
+    CancelEnginePackageOperation,
+    ChangeEnginePackage,
     Command,
     CreateInstance,
     DecideStewardAction,
@@ -512,10 +618,14 @@ from skulk.shared.types.commands import (
     PrepareAudioCpp,
     ProposeStewardAction,
     RealtimeAudioTranscription,
+    RetryDownload,
+    SetEnginePackagePin,
+    SetModelEngineOrder,
     SetModelTrustApproval,
     SetTracingEnabled,
     SpeechSynthesis,
     StartDownload,
+    StartEnginePackageOperation,
     TaskCancelled,
     TaskFinished,
     TextEmbedding,
@@ -553,10 +663,29 @@ from skulk.shared.types.diagnostics import (
     TelemetryPlaneDiagnostics,
     VisionMediaIngressDiagnostics,
 )
+from skulk.shared.types.engine_orders import (
+    MAX_MODEL_ENGINE_ORDERS,
+    engine_order_level,
+    engine_order_problem,
+)
+from skulk.shared.types.engine_packages import (
+    ENGINE_ID_PATTERN,
+    MAX_ENGINE_OPERATIONS,
+    EnginePackageAction,
+    EnginePackageLane,
+    EnginePackageOperation,
+)
+from skulk.shared.types.engine_pins import EnginePackagePin, engine_package_pin
 from skulk.shared.types.events import (
+    AceStepPreparationCompleted,
     AudioCppPreparationCompleted,
     CustomModelCardAdded,
     CustomModelCardDeleted,
+    DemucsPreparationCompleted,
+    EnginePackageChangeCompleted,
+    EnginePackageOperationCompleted,
+    EnginePackagePinRefused,
+    EnginePackagePinSet,
     Event,
     IndexedEvent,
     InstanceCreated,
@@ -603,6 +732,7 @@ from skulk.shared.types.video import (
     VideoReferenceSpec,
     derivable_guides,
 )
+from skulk.shared.types.video_motion import MAX_MOTION_TRACK_BYTES, VideoMotionTrackData
 from skulk.shared.types.worker.downloads import (
     DownloadAttemptId,
     DownloadCompleted,
@@ -616,7 +746,14 @@ from skulk.shared.types.worker.instances import (
     LlamaRpcInstance,
     instance_meta_of,
 )
-from skulk.shared.types.worker.runners import RunnerId, RunnerReady, RunnerRunning
+from skulk.shared.types.worker.runners import (
+    RunnerFailed,
+    RunnerId,
+    RunnerReady,
+    RunnerRunning,
+    RunnerShutdown,
+    RunnerShuttingDown,
+)
 from skulk.shared.types.worker.shards import (
     PipelineShardMetadata,
     Sharding,
@@ -637,6 +774,8 @@ from skulk.store.config import (
     served_context_default,
     update_skulk_config_atomic,
 )
+from skulk.store.preservation_host import PreservationHost
+from skulk.store.preservation_journal import PreservationHostError
 from skulk.tools.web_search import default_browser_tool_provider
 from skulk.utils.banner import print_startup_banner
 from skulk.utils.channels import Receiver, Sender, channel
@@ -684,6 +823,10 @@ _EXACT_CARD_CONVERGENCE_TIMEOUT_SECONDS: Final = 15.0
 _EXACT_CARD_CONVERGENCE_POLL_SECONDS: Final = 0.05
 _MODEL_LIST_STORE_CACHE_TTL_SECONDS = 5.0
 _MODEL_LIST_STORE_FETCH_TIMEOUT_SECONDS = 1.0
+# A launch reads the store's registry before it resolves the model's card. It
+# waits longer than a model listing does: a launch that places with a card the
+# store no longer holds fails on every node, which costs far more than this.
+_LAUNCH_STORE_FETCH_TIMEOUT_SECONDS = 3.0
 
 #: Chunk type flowing through the performance-envelope tap (duck-typed on
 #: ``text`` / ``stats`` / ``finish_reason``, like the field-telemetry tap).
@@ -745,6 +888,11 @@ _API_EVENT_LOG_CHECK_INTERVAL_APPENDS = 4096
 # are explicitly NOT treated as output and do not arm the timer). So this only
 # fires on a genuine mid-stream stall, e.g. a dropped data-plane chunk.
 _STREAM_IDLE_TIMEOUT_SECONDS = 120.0
+
+# Poll only while a request is awaiting output. This is an observation cadence,
+# not a time-to-first-token deadline: absent positive evidence, waiting remains
+# unbounded before the first real output and the existing idle budget is intact.
+_DATA_PATH_HEALTH_POLL_SECONDS = 1.0
 
 # A completed realtime STT provider call must not release its client-visible
 # terminal while authoritative state can still reject the next turn as busy.
@@ -953,8 +1101,9 @@ def _artifact_inventory_is_tombstoned(
 ) -> bool:
     """Return whether an inventory item belongs to an operator-deleted alias.
 
-    Companion artifacts inherit suppression from their owning base-card alias,
-    while independently deleted artifact aliases are suppressed directly.
+    Native music sources are independent data candidates. Their historical
+    owner's deletion does not suppress them; actual import still verifies the
+    complete native record. Other companions inherit base-owner suppression.
 
     Args:
         item: Camel-case node inventory entry.
@@ -968,6 +1117,7 @@ def _artifact_inventory_is_tombstoned(
     owner_model_id = item.get("ownerModelId")
     return (isinstance(model_id, str) and model_id in tombstones) or (
         isinstance(owner_model_id, str) and owner_model_id in tombstones
+        and item.get("artifactRole") != "music_component"
     )
 
 
@@ -1261,6 +1411,10 @@ def _video_create_multipart_schema() -> dict[str, object]:
         "items": binary,
         "description": "Reference images, clips, or audio, in slot order.",
     }
+    properties["audio_source"] = {
+        **binary,
+        "description": "One audio file for explicit audio_conditioning; optional image anchors use the ordinary frame fields.",
+    }
     properties["control"] = {
         **binary,
         "description": (
@@ -1276,8 +1430,9 @@ def _video_create_multipart_schema() -> dict[str, object]:
     }
     properties["source_video"] = {
         **binary,
-        "description": "The clip behind the mask; read only with a mask.",
+        "description": "Source clip for explicit LTX editing, or the clip behind an H3 mask.",
     }
+    properties["motion_track_data"] = {**binary, "description": "Bounded version-one application/json paths for explicit Motion Track controls; one position per path per output frame."}
     return {**schema, "title": "VideoCreateMultipart", "properties": properties}
 
 
@@ -1387,11 +1542,35 @@ _TERMINAL_TASK_STATUSES: frozenset[task_types.TaskStatus] = frozenset(
     }
 )
 
+# How long an engine order change may take to appear in replicated State
+# before the caller is told it is unconfirmed.
+_ENGINE_ORDER_CONFIRM_SECONDS: Final = 10.0
+
+# How long an engine package change may take to be answered by its node. A
+# large build is hashed in full before it is activated.
+_ENGINE_CHANGE_CONFIRM_SECONDS: Final = 100.0
+
+# How long a pin mutation may take to be confirmed by the master.
+_ENGINE_PIN_CONFIRM_SECONDS: Final = 10.0
+
+# How long a blocking refresh request waits for nodes to finish refreshing.
+_ENGINE_REFRESH_CONFIRM_SECONDS: Final = 15.0
+
+# Bound on API-side engine operation records cached across nodes.
+_MAX_API_ENGINE_OPERATIONS: Final = MAX_ENGINE_OPERATIONS * 4
+
 # How long POST /place_instance waits for node memory info to finish
 # gossiping before giving up with 503. Covers the window between cluster
 # formation (identities present) and the first NodeGatheredInfo from every
 # node — observed to resolve within a few seconds on a LAN cluster.
 _PLACEMENT_INFO_WAIT_SECONDS = 15.0
+
+# How long a launch that named its engines waits to see the master's own
+# placement before it answers from this node's plan. The master decides: it
+# holds reservations this node cannot see, so the two can differ. A placement
+# normally comes back in well under a second.
+_ENGINE_PICK_PLACEMENT_WAIT_SECONDS = 5.0
+_ENGINE_PICK_PLACEMENT_POLL_SECONDS = 0.05
 ONBOARDING_COMPLETE_FILE = SKULK_CACHE_HOME / "onboarding_complete"
 
 # A node with no live runners should sit near its idle wired baseline
@@ -1567,6 +1746,10 @@ API_TAGS_METADATA = [
         "description": "Administrative operations such as node restart.",
     },
     {
+        "name": "Audio Separation",
+        "description": "Asynchronous four-stem jobs, verified WAV content, cancellation and node-local retention.",
+    },
+    {
         "name": "Authentication",
         "description": "Host-authorized device pairing and operator credential lifecycle.",
     },
@@ -1613,7 +1796,6 @@ async def _read_request_json_object(request: Request) -> JsonObject:
     return _coerce_json_object(cast(dict[object, object], payload))
 
 
-
 def _model_store_defaults() -> dict[str, object]:
     """Return the store a fresh node starts with, for Settings to pre-fill.
 
@@ -1627,6 +1809,7 @@ def _model_store_defaults() -> dict[str, object]:
         "store_http_host": store.store_http_host,
         "store_path": store.store_path,
     }
+
 
 def _load_yaml_object(path: Path) -> JsonObject:
     """Read one YAML document from disk as a string-keyed object."""
@@ -1783,6 +1966,7 @@ class _PreviewContextFields(TypedDict):
     default_context_tokens: int | None
     reserves_context_at_load: bool
     kv_bytes_per_token: int | None
+    memory_estimate_notes: list[str]
 
 
 DASHBOARD_SHELL_CACHE_CONTROL: Final = "no-cache"
@@ -1965,6 +2149,9 @@ class API:
         # _MAX_CONCURRENT_CAPABILITY_CALLS (single-threaded loop => plain int).
         self._active_capability_calls = 0
         self._active_capability_streams: dict[str, _ActiveProviderStream] = {}
+        self._chat_catalog_lock = asyncio.Lock()
+        self._chat_catalog_generation = 0
+        self._chat_catalog_snapshot: list[ChatCatalog] = []
         self._provider_stream_sender = provider_stream_sender
         self._provider_stream_receiver = provider_stream_receiver
         self._realtime_audio_sender = realtime_audio_sender
@@ -2073,6 +2260,8 @@ class API:
         # registration and _terminate_command_stream would silently no-op,
         # hanging the caller. Bounded FIFO; consumed at stream registration.
         self._pending_stream_failures: dict[CommandId, ErrorChunk] = {}
+        self._preservation_provider: HostProvider | None = None
+        self._preservation_forward_cache: tuple[NodeId, str, float] | None = None
         self._store_client = store_client
         self._pending_override_retirements: set[ModelId] = set()
         self._model_list_store_records_cache: dict[ModelId, InstalledCardRecord] = {}
@@ -2093,6 +2282,9 @@ class API:
         )
         self._reconciliation_lock = asyncio.Lock()
         self._config_path = resolve_config_path()
+        self._inference_signer = GatewaySigner(
+            SKULK_DATA_HOME / "inference" / "gateway.key"
+        )
         # Field telemetry (opt-in, consent-gated in skulk.yaml). The config
         # provider re-reads the file per check so dashboard consent changes
         # apply without a restart; the hardware provider snapshots the
@@ -2151,14 +2343,51 @@ class API:
             return await call_next(request)
 
         self.app.middleware("http")(log_requests_middleware)
+        # Added before CORS so CORS wraps it: forwarded replies keep CORS headers.
+        self.app.add_middleware(
+            PreservationForwarding,
+            target=self._preservation_forward_url,
+            authorize=self.require_preservation_operator,
+        )
         self._setup_exception_handlers()
         self._setup_cors()
+        self._tg: TaskGroup = TaskGroup()
+        self._music_edit_generation_queues: dict[CommandId, Sender[MusicEditingChunk | ErrorChunk]] = {}
+        self._music_edit_service = MusicEditAPI(
+            self.node_id, SKULK_MUSIC_EDIT_STORE_DIR, lambda: self.state, self._tg,
+            self._load_authorized_model_card, self._send_music_edit_command,
+            lambda: self._system_id, self._send_separation_source, self._send_separation_output_terminal,
+            self._open_music_edit_queue, self._finalize_music_edit_command, self._close_command_queue,
+        )
+        self._separation_generation_queues: dict[CommandId, Sender[SeparationChunk | ErrorChunk]] = {}
+        self._separation_service = SeparationAPI(
+            self.node_id, SKULK_SEPARATION_STORE_DIR, lambda: self.state, self._tg,
+            self._load_authorized_model_card, self._send_separation_command,
+            lambda: self._system_id, self._send_separation_source, self._send_separation_output_terminal,
+            self._open_separation_queue, self._finalize_separation_command, self._close_command_queue,
+        )
         self._setup_routes()
+        self.app.include_router(
+            create_preservation_router(
+                self.preservation_host, self.require_preservation_operator
+            )
+        )
         self.app.include_router(
             create_plugins_router(
                 self._extensions or LoadedExtensions([]),
                 operator_pairing_service,
                 host_network=host_network_provider,
+            )
+        )
+        self.app.include_router(create_native_calls_router(self.node_id))
+        self.app.include_router(create_inference_access_router(self.node_id))
+        self._native_inference_service = NativeInferenceService(self.node_id)
+        self._native_chat_gateway = NativeChatGateway(
+            self._native_inference_service, self._inference_signer
+        )
+        self.app.include_router(
+            create_native_inference_router(
+                self.node_id, inference_service=self._native_inference_service
             )
         )
         if operator_pairing_service is not None:
@@ -2168,7 +2397,6 @@ class API:
                     remote_pairing=RemotePairingController(
                         service=operator_pairing_service,
                         relay_settings=self._relay_connectivity_settings,
-                        offline=offline_mode,
                         remote_access_state=lambda: self.operator_remote_access_state,
                         relay_link=self._operator_relay_link,
                         request_remote_access_check=(
@@ -2379,7 +2607,26 @@ class API:
         self._music_output_sources: dict[CommandId, NodeId] = {}
         self._audio_cpp_prepare_events: dict[CommandId, anyio.Event] = {}
         self._audio_cpp_prepare_results: dict[CommandId, AudioCppPreparationCompleted] = {}
-        self._tg: TaskGroup = TaskGroup()
+        self._engine_change_events: dict[CommandId, anyio.Event] = {}
+        self._engine_change_results: dict[CommandId, EnginePackageChangeCompleted] = {}
+        self._engine_pin_events: dict[CommandId, anyio.Event] = {}
+        self._engine_pin_results: dict[
+            CommandId, EnginePackagePinSet | EnginePackagePinRefused
+        ] = {}
+        self._engine_operation_events: dict[CommandId, anyio.Event] = {}
+        self._engine_operation_results: dict[
+            CommandId, EnginePackageOperationCompleted
+        ] = {}
+        self._engine_operations: dict[str, EnginePackageOperation] = {}
+        self._demucs_mount_preparer = DemucsMountPreparer(
+            self.node_id,
+            lambda: self.state,
+            self._telemetry_view,
+            self._send,
+        )
+        self._ace_step_mount_preparer = AceStepMountPreparer(
+            self.node_id, lambda: self.state, self._telemetry_view, self._send,
+        )
 
     def set_runner_diagnostics_provider(
         self,
@@ -2446,6 +2693,12 @@ class API:
         self._image_generation_queues = {}
         self._video_generation_queues = {}
         self._music_generation_queues = {}
+        self._music_edit_generation_queues = {}
+        if (edit_service := self._music_edit_api()) is not None:
+            self._tg.start_soon(edit_service.interrupt)
+        self._separation_generation_queues = {}
+        if (separation_service := self._separation_api()) is not None:
+            self._tg.start_soon(separation_service.interrupt)
         self._embedding_queues = {}
         self._audio_speech_queues = {}
         self._audio_transcription_queues = {}
@@ -2527,6 +2780,8 @@ class API:
             self._image_generation_queues,
             self._video_generation_queues,
             self._music_generation_queues,
+            self._music_edit_queues(),
+            self._separation_queues(),
             self._embedding_queues,
             self._audio_speech_queues,
             self._audio_transcription_queues,
@@ -2555,6 +2810,24 @@ class API:
 
     def _setup_exception_handlers(self) -> None:
         self.app.exception_handler(HTTPException)(self.http_exception_handler)
+        self.app.exception_handler(EngineApiError)(self.engine_api_error_handler)
+
+    async def engine_api_error_handler(
+        self, _: Request, exc: EngineApiError
+    ) -> JSONResponse:
+        error_info: dict[str, object] = {
+            "message": exc.message,
+            "type": HTTPStatus(exc.status_code).phrase,
+            "code": exc.code if exc.code is not None else exc.status_code,
+        }
+        content: dict[str, object] = {"error": error_info}
+        if exc.code is not None:
+            content["code"] = exc.code
+        if exc.current_revision is not None:
+            content["currentRevision"] = exc.current_revision
+        if exc.include_current_pin:
+            content["currentPinnedBuild"] = exc.current_pinned_build
+        return JSONResponse(content, status_code=exc.status_code)
 
     async def http_exception_handler(
         self, _: Request, exc: HTTPException
@@ -2572,11 +2845,47 @@ class API:
             headers=exc.headers,
         )
 
+    # Allow browser CORS only for loopback, RFC 1918 private LAN, Tailscale
+    # CGNAT IP (100.64.0.0/10), and mDNS (*.local) origins. Do NOT wildcard
+    # *.ts.net because Tailscale Funnel lets unrelated third parties publish
+    # public HTTPS sites under *.ts.net; same-origin MagicDNS dashboard calls
+    # do not require CORS, and operators needing a specific cross-origin
+    # MagicDNS/custom frontend can allowlist exact origins via
+    # SKULK_CORS_ALLOWED_ORIGINS. Non-browser API clients (Scout, SDK, CLI,
+    # test harness, relay gateway) send no Origin header and are unaffected.
+    _TRUSTED_CORS_ORIGIN_REGEX: Final[str] = (
+        r"^https?://("
+        r"localhost"
+        r"|127(?:\.\d{1,3}){3}"
+        r"|\[::1\]"
+        r"|10(?:\.\d{1,3}){3}"
+        r"|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}"
+        r"|192\.168(?:\.\d{1,3}){2}"
+        r"|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])(?:\.\d{1,3}){2}"
+        r"|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.local"
+        r")(?::\d{1,5})?$"
+    )
+
     def _setup_cors(self) -> None:
+        raw_extra = os.environ.get("SKULK_CORS_ALLOWED_ORIGINS", "")
+        extra_origins = [
+            origin.strip().rstrip("/")
+            for origin in raw_extra.split(",")
+            if origin.strip()
+        ]
+        # Registered before CORS so CORS stays outermost: preflights are
+        # answered by CORS, and a refused state change still carries CORS
+        # headers for trusted origins that were simply mis-addressed.
+        self.app.add_middleware(
+            BrowserOriginGuard,
+            self_host_names=self._known_self_host_names,
+            allowed_origins=frozenset(extra_origins),
+        )
         self.app.add_middleware(
             CORSMiddleware,
-            allow_origins=["*"],
-            allow_credentials=True,
+            allow_origins=extra_origins,
+            allow_origin_regex=self._TRUSTED_CORS_ORIGIN_REGEX,
+            allow_credentials=False,
             allow_methods=["*"],
             allow_headers=["*"],
             expose_headers=[
@@ -2686,6 +2995,19 @@ class API:
             ),
         )(self.get_placement_previews)
         self.app.get(
+            "/models/assessment",
+            tags=["Models"],
+            summary="Assess local fit and estimated external inference capacity",
+            description=(
+                "Read-only assessment of an authorized exact artifact and requested text workload. "
+                "Uses production placement, reservations, context/cache estimates and compatibility. "
+                "Uses observed llama-server slots and shared context pools, otherwise serial replicas. Returns local, "
+                "external_required, blocked or insufficient_evidence with reasons, assumptions and "
+                "hypothetical full-model external configurations. Estimates do not prove load readiness "
+                "or performance. Creates no instance, reservation, provider offer or paid capacity."
+            ),
+        )(self.get_inference_assessment)
+        self.app.get(
             "/instance/{instance_id}",
             tags=["Instances"],
             summary="Get one running instance",
@@ -2697,6 +3019,205 @@ class API:
             summary="Delete a running instance",
             description="Send a deletion command for the exact instance ID and return its acknowledgement. Unknown instances return 404; the maintained Steward placement returns 409 while intelligent fabric is enabled.",
         )(self.delete_instance)
+        self.app.get(
+            "/models/engine-orders",
+            tags=["Models"],
+            summary="List person-set engine orders",
+            description=(
+                "Return every model that has an engine order of its own, with "
+                "that order and the model card's default order. When several "
+                "engines can run a model, placement ranks them by the person-set "
+                "order, then the card's default order, then the built-in "
+                "fallback (built-in engines before installed engine packages). "
+                "An order only ranks: entries a node does not have are skipped, "
+                "and it never makes a model impossible to launch."
+            ),
+        )(self.list_model_engine_orders)
+        self.app.put(
+            "/models/engine-order",
+            tags=["Models"],
+            summary="Set a model's engine order",
+            description=(
+                "Set the person's own engine order for one model in the catalog "
+                "and share it with every node. The order replaces any earlier "
+                "one for that model and takes effect at the next launch; running "
+                "instances are not moved. Launching a model never sets an order. "
+                "Returns 404 for a model the catalog does not hold, 422 for a "
+                "malformed order, 409 when the cluster already holds the most "
+                "orders it keeps, and 503 when the change was sent but not "
+                "confirmed in time."
+            ),
+        )(self.set_model_engine_order)
+        self.app.delete(
+            "/models/engine-order",
+            tags=["Models"],
+            summary="Clear a model's engine order",
+            description=(
+                "Remove the person-set engine order for one model, so its card's "
+                "default order decides again. Clearing a model that has no order "
+                "succeeds. Returns 503 when the change was sent but not confirmed "
+                "in time."
+            ),
+        )(self.clear_model_engine_order)
+        self.app.get(
+            "/v1/engines",
+            tags=["Engines"],
+            summary="List engine packages across the cluster",
+            description=(
+                "Return every engine package a node holds or may install, "
+                "grouped by engine ID, from what each node last advertised "
+                "overlaid with replicated pin policy. For each node and lane: "
+                "whether the build is active, staged, unusable (with a short "
+                "reason), or offered for install on first use; the build's "
+                "manifest digest, engine version, package generation and "
+                "publisher; the builds on the node's disk, rollback build, "
+                "pinned build and pin revision, recommended available update "
+                "metadata, and active or recent operations. Read-only and "
+                "strictly cache-backed: it starts nothing, fetches nothing, "
+                "installs nothing and changes no state. Built-in engines are "
+                "not listed here; they appear in each node's resources in /state."
+            ),
+        )(self.list_engines)
+        self.app.post(
+            "/v1/engines/refresh",
+            status_code=202,
+            tags=["Engines"],
+            summary="Refresh signed engine package discovery",
+            description=(
+                "Trigger a bounded discovery refresh on one node or every live "
+                "node in the cluster without activating or downloading any "
+                "engine build. Returns the started refresh operation handles "
+                "and the latest cached inventory snapshot."
+            ),
+        )(self.refresh_engines)
+        self.app.get(
+            "/v1/engines/operations/{operation_id}",
+            tags=["Engines"],
+            summary="Inspect an engine package operation",
+            description=(
+                "Return the current or terminal progress record for one engine "
+                "package operation (stage, update, activate, rollback, remove "
+                "or refresh) across the cluster, including phase, byte-level "
+                "download progress, resolved targetBuild, committedActiveBuild "
+                "and any typed refusal code. Returns 404 when unknown."
+            ),
+        )(self.get_engine_operation)
+        self.app.delete(
+            "/v1/engines/operations/{operation_id}",
+            tags=["Engines"],
+            summary="Cancel an in-flight engine package operation",
+            description=(
+                "Request cancellation of an in-flight engine package operation "
+                "on its target node. Cancellation before the atomic activation "
+                "pointer flip cleans up partial files and leaves the active "
+                "build unchanged; if activation already committed, the "
+                "committedActiveBuild is preserved and surfaced. Returns 404 "
+                "when unknown."
+            ),
+        )(self.cancel_engine_operation)
+        self.app.post(
+            "/v1/engines/{engine_id}/install",
+            status_code=202,
+            tags=["Engines"],
+            summary="Stage an engine package build without activating it",
+            description=(
+                "Download, verify and unpack one signed engine package build "
+                "into a side-by-side generation folder on one node without "
+                "changing the active build used by new launches. When build is "
+                "omitted, the followed channel's recommendation on that node "
+                "is resolved to one exact manifest digest before dispatching. "
+                "Supports idempotent operationId and offline local bundlePath "
+                "imports."
+            ),
+        )(self.install_engine_build)
+        self.app.post(
+            "/v1/engines/{engine_id}/update",
+            status_code=202,
+            tags=["Engines"],
+            summary="Stage and atomically activate an engine package build",
+            description=(
+                "Stage one verified engine package build on one node and "
+                "atomically switch new launches to it while keeping the prior "
+                "build for rollback. Running models keep the build they "
+                "started on. Enforces optional expectedActiveBuild and lane "
+                "pin guards (returning 409 on active_build_changed, "
+                "pin_conflict or pin_revision_conflict)."
+            ),
+        )(self.update_engine_build)
+        self.app.post(
+            "/v1/engines/{engine_id}/activate",
+            tags=["Engines"],
+            summary="Activate an installed engine package build",
+            description=(
+                "Make one build that is already on a node's disk the build new "
+                "launches there use. The build is hashed in full first, and the "
+                "build that was active is kept as the one a rollback returns "
+                "to. Models already running keep the build they started on. "
+                "Nothing is downloaded. Optional expectedActiveBuild, "
+                "requireExpectedActiveBuild, pinAction and expectedPinRevision "
+                "guard against concurrent changes and lane pins. Returns 404 "
+                "when the node, package or build is missing; 409 on damaged "
+                "build, incompatible Skulk version, active_build_changed, "
+                "pin_conflict or pin_revision_conflict; 503 on timeout."
+            ),
+        )(self.activate_engine_build)
+        self.app.post(
+            "/v1/engines/{engine_id}/rollback",
+            tags=["Engines"],
+            summary="Return an engine package to its earlier build",
+            description=(
+                "Make the build that was active before the current one the "
+                "build new launches use again. The two swap places, so a second "
+                "rollback undoes the first. Models already running keep the "
+                "build they started on. Optional expectedActiveBuild, "
+                "pinAction and expectedPinRevision guard concurrent changes "
+                "and lane pins. Returns 404 when the node, package or earlier "
+                "build is missing; 409 on damaged build, incompatibility or "
+                "guard conflicts; 503 on timeout."
+            ),
+        )(self.rollback_engine_build)
+        self.app.post(
+            "/v1/engines/{engine_id}/remove",
+            tags=["Engines"],
+            summary="Remove an engine package build, or the whole package, from a node",
+            description=(
+                "Delete one build from a node's disk, or every build of the "
+                "package when no build is named. The build new launches use "
+                "cannot be removed alone. Nothing a model is running on is "
+                "removed. Model files are never touched. After the whole "
+                "package is removed the node may offer it again, and installs "
+                "it again the first time a model placed there needs it. 404 "
+                "when the node, the package or the build is not there; 409 "
+                "when the build is the active one or a model is running on it; "
+                "503 when the node did not answer in time."
+            ),
+        )(self.remove_engine_build)
+        self.app.put(
+            "/v1/engines/{engine_id}/pin",
+            tags=["Engines"],
+            summary="Pin an engine package lane on a node to an exact build",
+            description=(
+                "Set a durable revisioned pin binding one node, engine ID and "
+                "lane to an exact manifest digest. Requires expectedRevision "
+                "for optimistic concurrency (0 when never pinned). Returns the "
+                "new EnginePackagePin or 409 Conflict with typed code "
+                "(pin_revision_conflict, pin_operation_in_progress or "
+                "pin_limit_reached) and currentRevision / currentPinnedBuild."
+            ),
+        )(self.set_engine_pin)
+        self.app.delete(
+            "/v1/engines/{engine_id}/pin",
+            tags=["Engines"],
+            summary="Clear an engine package pin on a node",
+            description=(
+                "Clear the pin for one node, engine ID and lane by writing a "
+                "monotonic unpin tombstone (pinnedBuild=null at revision+1) so "
+                "older pins never resurrect across failovers or restarts. "
+                "Accepts nodeId, lane and expectedRevision as query parameters "
+                "or JSON body. Returns the tombstone EnginePackagePin or 409 "
+                "Conflict on stale revision."
+            ),
+        )(self.clear_engine_pin)
         self.app.get(
             "/models/requirements",
             tags=["Models"],
@@ -2719,9 +3240,41 @@ class API:
                 "the current signed registry snapshot, and final operator-owned "
                 "custom overrides. Entries expose active "
                 "installed identity, current registry identity, update availability, "
-                "verification state, and warn-only advisories."
+                "verification state, and warn-only advisories. Capability catalog "
+                "reads have a six-second overall limit. Native entries require the "
+                "current caller's exact metadata/chat grants and are never cached "
+                "across callers. Invalid local-model API keys add no native models."
             ),
-        )(self.get_models)
+        )(self.get_models_route)
+        self.app.get(
+            "/v1/inference/gateway",
+            tags=["Capabilities"],
+            summary="Describe this API's inference gateway key",
+            description=(
+                "Return the public signing key for experimental capability chat. "
+                "This grants no authority. A capability owner must explicitly delegate "
+                "models and policy to this key before it can submit inference. "
+                "Private key material remains on this API host. Unsafe, malformed or "
+                "unavailable key storage returns HTTP 503 without rotating identity."
+            ),
+        )(self.inference_gateway_identity)
+        self.app.post(
+            "/v1/chat/continuation/receipt",
+            response_model=ReceiptOutcome,
+            tags=["Capabilities"],
+            summary="Recover a committed capability-chat receipt",
+            description=(
+                "Submit a separately signed client receipt proof to its exact local "
+                "continuation destination. The native_model query selects native "
+                "transport with owner/enrolled-bearer authority and exact grants; "
+                "omission selects legacy direct-owner transport. Both require an "
+                "independently registered application client key. No fallback occurs. "
+                "Returns content-free commit "
+                "metadata or a fixed refusal after verified transport completion; "
+                "transport and cleanup failures return bounded 503 uncertainty; "
+                "never retries inference or returns stored provider content."
+            ),
+        )(self.capability_continuation_receipt)
         self.app.get(
             "/v1/models",
             tags=["Models"],
@@ -2731,9 +3284,12 @@ class API:
                 "than only running instances. Entries distinguish the active "
                 "installed generation from current signed registry truth and "
                 "report updates, verification, advisories, and repository-code "
-                "authorization provenance."
+                "authorization provenance. Capability catalog reads have a "
+                "six-second overall limit. Native entries require the current "
+                "caller's exact metadata/chat grants; invalid local-model API keys "
+                "add no native entries. Responses are no-store."
             ),
-        )(self.get_models)
+        )(self.get_models_route)
         self.app.get(
             "/models/remote-code-approvals",
             tags=["Models"],
@@ -2844,15 +3400,39 @@ class API:
             summary="OpenAI Chat Completions-compatible text generation",
             description=(
                 "Generate text with an OpenAI Chat Completions-compatible payload. The requested "
-                "model must already be placed, running, and declare TextGeneration; speech-only "
+                "mounted model must already be placed, running, and declare TextGeneration; speech-only "
                 "models are rejected before command dispatch. The reserved model id "
                 "'skulk/steward' selects the intelligent-fabric steward and answers 404 when "
                 "that mode is disabled, or 503 with the steward status payload while the "
-                "steward is still being placed, staged, or loaded. Steward observation is "
+                "steward is still being placed, staged, or loaded. Discovered native/ "
+                "model addresses select exact caller-authorized capabilities through "
+                "the protected native broker, with independent application proofs, "
+                "no automatic replay and no legacy fallback. Steward observation is "
                 "available to ordinary clients, but proposal-creation tools are exposed only "
                 "to requests with operator mutation authority."
+                " Capability continuation is explicit via Skulk-Continuation-Proof: "
+                "an unpadded base64url client proof over the exact HTTP body. Its "
+                "destination must advertise chat.continuation@0.1.0. Ordinary "
+                "requests retain the full-history contract."
             ),
         )(self.chat_completions_route)
+        self.app.post(
+            "/v1/instances/{instance_id}/chat/completions",
+            response_model=None,
+            tags=["Compatibility APIs"],
+            summary="Generate chat on one exact instance within allowed installations",
+            description=(
+                "Use the Chat Completions payload plus a nonempty "
+                "allowed_node_install_ids array. The exact instance must exist, "
+                "serve the requested model, and assign every rank to an allowed "
+                "persistent installation identity. Missing instances return 404; "
+                "model or installation mismatches return 409 before dispatch. "
+                "Generation never falls back to another instance. Streaming and "
+                "disconnect cancellation use the normal chat path. A successful "
+                "response carries X-Skulk-Instance-Id. This endpoint neither "
+                "places models nor authorizes fleet mutation."
+            ),
+        )(self.instance_chat_completions_route)
         self.app.post(
             "/v1/embeddings",
             tags=["Compatibility APIs"],
@@ -2928,9 +3508,23 @@ class API:
             summary="Generate images",
             description=(
                 "Generate images with an already-cataloged, placed image model. "
-                "Unknown or unplaced models return 404."
+                "Unknown or unplaced models return 404. Native profiles with stream=true return "
+                "SSE finals even with zero partial_images; legacy models require positive previews."
             ),
         )(self.image_generations)
+        self.app.post(
+            "/v1/instances/{instance_id}/images/generations",
+            response_model=None,
+            tags=["Images"],
+            summary="Generate images on one scoped instance",
+            description=(
+                "Generate on an existing exact image instance whose every rank belongs "
+                "to the supplied persistent installation allowlist. Missing instances "
+                "return 404; model, capability, or installation mismatches return 409 "
+                "before dispatch. No replica fallback or placement is performed. "
+                "The response identifies the selected instance in X-Skulk-Instance-Id."
+            ),
+        )(self.instance_image_generations)
         self.app.post(
             "/bench/images/generations",
             tags=["Images"],
@@ -2942,11 +3536,13 @@ class API:
             response_model=None,
             tags=["Images"],
             summary="Edit images",
+            description="Edit a placed model using one image or ordered image[] references. The selected image card validates geometry, sampling and input limits before dispatch; oversized aggregate uploads return 413. Native profiles with stream=true return SSE finals even when partial_images=0; legacy models require positive previews. Disconnect cancels streaming commands.",
         )(self.image_edits)
         self.app.post(
             "/bench/images/edits",
             tags=["Images"],
             summary="Benchmark image editing",
+            description="Edit a placed image model with one image or ordered image[] references and return timing and measured memory statistics. Streaming and partial images are disabled.",
         )(self.bench_image_edits)
         self.app.get("/images", tags=["Images"], summary="List stored images")(
             self.list_images
@@ -2968,7 +3564,17 @@ class API:
                 "text-to-video, or `multipart/form-data` whose file parts are the "
                 "conditioning attachments (`input_reference` or `first_frame`, "
                 "`last_frame`, repeated timed `keyframe` parts each paired in order "
-                "with a `keyframe_at` value in seconds, repeated `reference`). Poll "
+                "with a `keyframe_at` value in seconds, repeated `reference`). "
+                "LTX source conditioning additionally accepts `audio_source` with "
+                "JSON `audio_conditioning`; source editing pairs `source_video` "
+                "with JSON `editing`, `prompt_relay` describes timed local scenes, and "
+                "JSON `union_control` steers an LTX base stage from one aligned control clip. "
+                "Motion Track pairs JSON `motion_tracks` settings with an opening image "
+                "and an `application/json` `motion_track_data` file. "
+                "Masked inpainting pairs JSON `inpainting` placement with "
+                "`source_video`, a source-sized `mask`, and an explicit output `size`. "
+                "These controls require the selected artifact and installed engine "
+                "to implement them; unavailable workflows are refused. Poll "
                 "`GET /v1/videos/{video_id}` "
                 "for progress and fetch the result from "
                 "`GET /v1/videos/{video_id}/content`."
@@ -3037,6 +3643,7 @@ class API:
                 "job is a no-op that returns the job unchanged."
             ),
         )(self.cancel_video)
+        self._music_edit_service.register(self.app)
         self.app.post(
             "/v1/music", response_model=MusicResource, tags=["Music"],
             summary="Create a music generation job",
@@ -3067,6 +3674,7 @@ class API:
             summary="Delete a music generation job",
             description="Cancel the job if needed, delete its stored WAV, and forget its record.",
         )(self.delete_music)
+        self._separation_service.register(self.app)
         self.app.post(
             "/v1/messages",
             response_model=None,
@@ -3206,7 +3814,7 @@ class API:
             "/state",
             tags=["State & Tracing"],
             summary="Get cluster state",
-            description="Return the current cluster state as seen by this API node, including topology, instances, node capabilities, and live telemetry (per-node memory and system profile).",
+            description="Return the current cluster state as seen by this API node, including topology, instances, node capabilities, and live telemetry. Node resources expose effective engine/cache settings under engineMemorySettings; shard metadata carries the captured memorySettings used for admission.",
         )(self.get_cluster_state)
         self.app.get(
             "/events",
@@ -3220,7 +3828,10 @@ class API:
             summary="Start a node download",
             description=(
                 "Start a low-level node download for an exact authorized catalog "
-                "card. Requires a direct loopback or trusted-fabric (private "
+                "card. An explicit request retries a retained failed attempt "
+                "without a delete operation; active and completed same-artifact "
+                "attempts remain idempotent. Requires a direct loopback or "
+                "trusted-fabric (private "
                 "LAN / CGNAT) connection without proxy-forwarding headers, or "
                 "authenticated operator-gateway access; browser requests must "
                 "present an Origin on those trust classes or naming one of "
@@ -3421,10 +4032,27 @@ class API:
             description=(
                 "Return the bounded replicated proposal audit, newest first, with "
                 "internal node, instance, command, and model-card payloads removed. "
-                "The surface requires operator authority because it is paired with "
-                "the approval workflow."
+                "A pending proposal whose reviewed target changes becomes 'stale' "
+                "within one master planning pass (about ten seconds), with the "
+                "change named in its outcome. The surface requires operator "
+                "authority because it is paired with the approval workflow."
             ),
         )(self.list_steward_action_proposals)
+        self.app.get(
+            RESTART_RECOVERY_RECORD_PATH,
+            tags=["Restart recovery"],
+            summary="Read this node's restart recovery record",
+            description=(
+                "Return the record this node keeps of what the cluster was "
+                "running: ordinary placement intents by stable install ID, the "
+                "steward proposal audit, and when the content was last confirmed "
+                "current. A master that starts cold after a whole-cluster restart "
+                "fetches the freshest record from the node that holds it. "
+                "Requires loopback, a direct trusted-fabric peer, or the "
+                "authenticated operator gateway."
+            ),
+            response_model=RestartRecoveryRecordResponse,
+        )(self.get_restart_recovery_record)
         self.app.post(
             "/v1/steward/proposals/{proposal_id}/decision",
             tags=["Intelligent Fabric"],
@@ -3432,7 +4060,10 @@ class API:
             description=(
                 "Submit one authenticated, single-use decision to the elected master. "
                 "Approval revalidates expiry, model truth, system-placement protection, "
-                "and current cluster state before dispatching an existing typed command."
+                "and current cluster state before dispatching an existing typed command; "
+                "a refusal names what changed in the proposal's outcome. Deciding a "
+                "proposal that already left pending returns 409 with its status and "
+                "outcome."
             ),
         )(self.decide_steward_action_proposal)
         self.app.post(
@@ -3793,89 +4424,183 @@ class API:
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    async def _load_launch_model_card(self, model_id: ModelId) -> ModelCard:
+        """Return the card a launch places ``model_id`` with.
+
+        Reads the model store's registry first. Every node places an alias the
+        store holds with the store's card, and this node otherwise learns that
+        card from a read that can be a minute old. In that time the store may
+        have taken a newer signed card for the alias, for example through a
+        download requested a second ago. A launch that still names the older
+        card is refused by the store on every node that tries to stage it.
+
+        A store that cannot be read in time keeps this node's last answer, so
+        an unreachable store never blocks a launch.
+
+        Args:
+            model_id: Exact selectable alias requested by an API caller.
+
+        Returns:
+            The card the store holds for the alias, or the catalog's card for
+            an alias the store does not hold.
+
+        Raises:
+            HTTPException: With status 404 when the alias is not authorized in
+                the local catalog.
+        """
+        if self._store_client is not None:
+            # Zero the cache age so the read below is a new one and not the
+            # model list's answer from up to five seconds ago.
+            self._model_list_store_records_cached_at = 0.0
+            await self._cached_store_installed_records(
+                fetch_timeout=_LAUNCH_STORE_FETCH_TIMEOUT_SECONDS
+            )
+        return await self._load_authorized_model_card(model_id)
+
     async def _prepare_music_engine_for_mount(
-        self, card: ModelCard, excluded_nodes: set[NodeId],
-        *, required_nodes: set[NodeId] | None = None,
+        self,
+        card: ModelCard,
+        excluded_nodes: set[NodeId],
+        *,
+        required_nodes: set[NodeId] | None = None,
         requested_backend: str | None = None,
     ) -> tuple[NodeId, NodeResources] | None:
         """Prepare an eligible node and return its ordered verified resources."""
 
         if ModelTask.TextToMusic not in card.tasks:
             return
-        if requested_backend is not None and requested_backend not in AUDIO_CPP_COMPUTE_BACKENDS:
+        if card.music is not None and card.music.native is not None:
+            return await self._ace_step_mount_preparer.prepare(
+                card, excluded_nodes, required_nodes=required_nodes,
+                requested_backend=requested_backend,
+            )
+        if (
+            requested_backend is not None
+            and requested_backend not in AUDIO_CPP_COMPUTE_BACKENDS
+        ):
             raise HTTPException(
                 status_code=400,
                 detail=f"Music instance requested an invalid audio.cpp backend: {requested_backend}",
             )
-        node_vram = usable_vram_by_node(
-            self._telemetry_view.node_system,
-            node_memory=self._telemetry_view.node_memory,
-            current_instances=self.state.instances,
-        )
-        node_ram = reserve_system_ram_usage(
-            self._telemetry_view.node_memory,
-            self.state.instances,
-            node_vram,
-            unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
+        def pools_for_resources(
+            resources_map: dict[NodeId, NodeResources],
+        ) -> tuple[
+            dict[NodeId, Memory],
+            dict[NodeId, MemoryUsage],
+            dict[NodeId, Memory],
+        ]:
+            vram_by_node = usable_vram_by_node(
                 self._telemetry_view.node_system,
-                self._telemetry_view.node_resources,
                 node_memory=self._telemetry_view.node_memory,
-            ),
+                current_instances=self.state.instances,
+                node_resources=resources_map,
+                package_needs=self.state.engine_package_needs,
+            )
+            ram_by_node = reserve_system_ram_usage(
+                self._telemetry_view.node_memory,
+                self.state.instances,
+                vram_by_node,
+                unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
+                    self._telemetry_view.node_system,
+                    resources_map,
+                    node_memory=self._telemetry_view.node_memory,
+                ),
+                gb10_nodes=gb10_node_ids(self._telemetry_view.node_system, self._telemetry_view.node_memory),
+                node_resources=resources_map,
+                package_needs=self.state.engine_package_needs,
+            )
+            shared_gpu_by_node = shared_unified_gpu_memory_by_node(
+                self._telemetry_view.node_system,
+                ram_by_node,
+                node_vram=vram_by_node,
+                current_instances=self.state.instances,
+                node_resources=resources_map,
+                package_needs=self.state.engine_package_needs,
+            )
+            return vram_by_node, ram_by_node, shared_gpu_by_node
+
+        node_vram, node_ram, node_shared_gpu = pools_for_resources(
+            self._telemetry_view.node_resources
         )
 
-        def supports_with_capacity(node_id: NodeId, backends: frozenset[str]) -> bool:
-            """Check signed lanes against the pool their runner actually allocates."""
-            memory = node_ram[node_id]
-            vram = node_vram.get(node_id)
+        def supports_with_capacity(
+            node_id: NodeId,
+            backends: frozenset[str],
+            *,
+            fresh_resources: NodeResources | None = None,
+        ) -> bool:
+            """Check compatible lanes against the pool their runner actually allocates."""
+            if fresh_resources is None:
+                vram_map, ram_map, shared_gpu_map = (
+                    node_vram,
+                    node_ram,
+                    node_shared_gpu,
+                )
+            else:
+                vram_map, ram_map, shared_gpu_map = pools_for_resources(
+                    {**self._telemetry_view.node_resources, node_id: fresh_resources}
+                )
+            memory = ram_map[node_id]
+            vram = vram_map.get(node_id)
+            shared_gpu = shared_gpu_map.get(node_id)
             for backend in backends:
                 pool = (
-                    vram
+                    (vram if vram is not None else shared_gpu)
                     if backend_offloads_to_vram(backend)
                     else min(
                         memory.ram_available,
                         gpu_working_set_ceiling(memory.ram_total),
                     )
                 )
-                if pool is not None and estimate_shard_footprint(
-                    card, 1.0, resolved_backend=backend,
-                ) <= pool:
+                if (
+                    pool is not None
+                    and estimate_shard_footprint(
+                        card,
+                        1.0,
+                        resolved_backend=backend,
+                    )
+                    <= pool
+                ):
                     return True
             return False
 
-        claims = tuple(
-            claim for claim in get_model_engine_support(card)
-            if claim.status == "supported"
-        )
-
-        def claim_matches(lane: str, classes: frozenset[str]) -> bool:
-            """Limit preparation to lanes supported by signed hardware claims."""
-            return any(
-                claim.engine in {lane, "audio_cpp"}
-                and (
-                    not claim.hardware_classes
-                    or bool(set(claim.hardware_classes) & classes)
-                )
-                for claim in claims
+        def runtime_matches(lane: str, _classes: frozenset[str]) -> bool:
+            """Match the declared engine, independently of qualification hardware."""
+            return lane in expand_engine_backends(
+                model_engine_requirements(card)
+            ) or lane in registry_compatible_backends_for_node(
+                card, node_backends=frozenset({lane})
             )
 
-        def cuda_wheel_claim_matches(
-            architecture: str, classes: frozenset[str]
-        ) -> bool:
-            """Require the compiled SM in both live facts and the signed claim."""
-            required_class = AUDIO_CPP_CUDA_TARGETS_BY_ARCHITECTURE.get(architecture)
-            return required_class is not None and audio_cpp_cuda_hardware_matches(required_class, classes) and any(
-                claim.engine in {"audio_cpp-cuda", "audio_cpp"}
-                and claim.engine_build == AUDIO_CPP_CUDA_BUILDS_BY_ARCHITECTURE[architecture]
-                and required_class in claim.hardware_classes
-                for claim in claims
+        def cuda_wheel_matches(architecture: str, classes: frozenset[str]) -> bool:
+            """Require the package's actual compiled SM, not a signed test result."""
+            if "platform:win32" in classes:
+                required_targets: str | frozenset[str] | None = (
+                    WINDOWS_AUDIO_CPP_CUDA_TARGETS
+                    if architecture in {"x86_64", "amd64"}
+                    else None
+                )
+            elif "platform:linux" in classes:
+                required_targets = AUDIO_CPP_CUDA_TARGETS_BY_ARCHITECTURE.get(
+                    architecture
+                )
+            else:
+                required_targets = None
+            return required_targets is not None and audio_cpp_cuda_hardware_matches(
+                required_targets, classes
             )
 
         variant_lanes: dict[Literal["cpu", "vulkan", "cuda"], frozenset[str]] = {
             # Primary-binary overrides can expose CUDA or ROCm through the
             # CPU preparation path; the dedicated CUDA wheel is independent.
-            "cpu": frozenset({
-                "audio_cpp-cpu", "audio_cpp-metal", "audio_cpp-cuda", "audio_cpp-rocm",
-            }),
+            "cpu": frozenset(
+                {
+                    "audio_cpp-cpu",
+                    "audio_cpp-metal",
+                    "audio_cpp-cuda",
+                    "audio_cpp-rocm",
+                }
+            ),
             "vulkan": frozenset({"audio_cpp-vulkan"}),
             "cuda": frozenset({"audio_cpp-cuda"}),
         }
@@ -3883,22 +4608,16 @@ class API:
         def candidate_lanes(
             variant: Literal["cpu", "vulkan", "cuda"], resources: NodeResources
         ) -> frozenset[str]:
-            """Keep known dedicated CUDA wheels out of primary CPU preparation."""
+            """Keep dedicated CUDA payloads separate from the primary preparation."""
             lanes = variant_lanes[variant]
-            if (
-                variant == "cpu"
-                and (
-                    resources.engine_builds.get("audio_cpp-cuda")
-                    in AUDIO_CPP_CUDA_TARGETS_BY_BUILD
-                    or not any(
-                        claim.engine in {"audio_cpp-cuda", "audio_cpp"}
-                        and claim.engine_build not in AUDIO_CPP_CUDA_TARGETS_BY_BUILD
-                        for claim in claims
-                    )
-                )
+            if variant == "cpu" and (
+                "audio_cpp-cuda" not in resources.backends
+                or resources.engine_builds.get("audio_cpp-cuda")
+                in AUDIO_CPP_CUDA_TARGETS_BY_BUILD
             ):
-                return lanes - {"audio_cpp-cuda"}
+                lanes -= {"audio_cpp-cuda"}
             return lanes
+
         candidates: list[
             tuple[int, bool, int, NodeId, Literal["cpu", "vulkan", "cuda"]]
         ] = []
@@ -3911,38 +4630,48 @@ class API:
             memory = node_ram.get(node_id)
             if resources is None or memory is None or resources.participation != "full":
                 continue
+            gpu_pool = (
+                vram
+                if (vram := node_vram.get(node_id)) is not None
+                else node_shared_gpu.get(node_id)
+            )
             available = max(
-                min(memory.ram_available, gpu_working_set_ceiling(memory.ram_total)).in_bytes,
-                node_vram[node_id].in_bytes if node_id in node_vram else 0,
+                min(
+                    memory.ram_available, gpu_working_set_ceiling(memory.ram_total)
+                ).in_bytes,
+                gpu_pool.in_bytes if gpu_pool is not None else 0,
             )
             if available < estimate_shard_footprint(card, 1.0).in_bytes:
                 continue
             architecture = (resources.architecture or "").lower()
             platform_classes = resources.hardware_classes
+            is_linux = "platform:linux" in platform_classes
+            is_windows = "platform:win32" in platform_classes
             supported_host = (
-                "platform:darwin" in platform_classes and architecture == "arm64"
-            ) or (
-                "platform:linux" in platform_classes
-                and architecture in {"x86_64", "amd64", "aarch64", "arm64"}
+                ("platform:darwin" in platform_classes and architecture == "arm64")
+                or (
+                    is_linux
+                    and architecture in {"x86_64", "amd64", "aarch64", "arm64"}
+                )
+                or (is_windows and architecture in {"x86_64", "amd64"})
             )
             if not supported_host:
                 continue
             variants: list[Literal["cpu", "vulkan", "cuda"]] = []
             if (
-                "platform:linux" in platform_classes
+                (is_linux or is_windows)
                 and "nvidia" in platform_classes
-                and cuda_wheel_claim_matches(architecture, platform_classes)
+                and cuda_wheel_matches(architecture, platform_classes)
             ):
                 variants.append("cuda")
             if (
-                "platform:linux" in platform_classes
+                (is_linux or is_windows)
                 and architecture in {"x86_64", "amd64"}
-                and claim_matches("audio_cpp-vulkan", platform_classes)
+                and runtime_matches("audio_cpp-vulkan", platform_classes)
             ):
                 variants.append("vulkan")
             if any(
-                claim_matches(lane, platform_classes)
-                for lane in variant_lanes["cpu"]
+                runtime_matches(lane, platform_classes) for lane in variant_lanes["cpu"]
             ):
                 variants.append("cpu")
             for variant in variants:
@@ -3950,7 +4679,7 @@ class API:
                 if requested_backend is not None:
                     lanes &= {requested_backend}
                 if not lanes or not any(
-                    claim_matches(lane, platform_classes) for lane in lanes
+                    runtime_matches(lane, platform_classes) for lane in lanes
                 ):
                     continue
                 ready = any(
@@ -3958,18 +4687,27 @@ class API:
                     for backend in resources.backends & lanes
                 )
                 priority = {"cuda": 3, "vulkan": 2, "cpu": 1}[variant]
+                if (
+                    variant == "cpu"
+                    and ready
+                    and resources.backends & {"audio_cpp-cuda", "audio_cpp-rocm"}
+                ):
+                    priority = 4
                 candidates.append((priority, ready, available, node_id, variant))
-        candidates.sort(key=lambda item: (item[0], item[1], item[2], str(item[3])), reverse=True)
+        candidates.sort(
+            key=lambda item: (item[0], item[1], item[2], str(item[3])), reverse=True
+        )
         if not candidates:
             raise HTTPException(
                 status_code=503,
                 detail=(
-                    "No healthy Apple Silicon macOS or Linux amd64/arm64 node has enough available memory for this music model"
+                    "No healthy Apple Silicon macOS, Linux amd64/arm64, or Windows x86_64 node has enough available memory for this music model"
                     if required_nodes is None
                     else "The specified music node is unavailable, ineligible, or lacks enough available memory"
                 ),
             )
         errors: list[str] = []
+        disqualified_by_node: dict[NodeId, set[str]] = {}
         for _priority, ready, _memory, node_id, variant in candidates:
             resources = self._telemetry_view.node_resources.get(node_id)
             if resources is None:
@@ -3981,31 +4719,37 @@ class API:
                 resources = self._telemetry_view.node_resources.get(node_id)
                 supported: frozenset[str] = frozenset()
                 if resources is not None:
-                    supported = registry_supported_backends_for_node(
-                        card,
-                        node_backends=resources.backends,
-                        engine_builds=resources.engine_builds,
-                        hardware_classes=resources.hardware_classes,
-                    ) & lanes
+                    supported = model_platform_backends(card, resources) & lanes
                 if not supported:
-                    errors.append(f"{node_id}: no supported signed music claim matches its ready engine build and hardware")
+                    errors.append(
+                        f"{node_id}: no compatible implemented music runtime is ready"
+                    )
                     continue
                 if not supports_with_capacity(node_id, supported):
-                    errors.append(f"{node_id}: supported music backend lacks available model memory")
+                    disqualified_by_node.setdefault(node_id, set()).update(supported)
+                    errors.append(
+                        f"{node_id}: supported music backend lacks available model memory"
+                    )
                     continue
             request_id = CommandId()
             waiter = anyio.Event()
             self._audio_cpp_prepare_events[request_id] = waiter
             try:
-                await self._send(PrepareAudioCpp(
-                    command_id=request_id, target_node=node_id,
-                    owner_node=self.node_id, variant=variant,
-                ))
+                await self._send(
+                    PrepareAudioCpp(
+                        command_id=request_id,
+                        target_node=node_id,
+                        owner_node=self.node_id,
+                        variant=variant,
+                    )
+                )
                 with anyio.move_on_after(300):
                     await waiter.wait()
                 result = self._audio_cpp_prepare_results.pop(request_id, None)
                 if result is None:
-                    errors.append(f"{node_id}: preparation timed out or the API session reset")
+                    errors.append(
+                        f"{node_id}: preparation timed out or the API session reset"
+                    )
                     continue
                 if not result.success:
                     errors.append(f"{node_id}: {result.error or 'preparation failed'}")
@@ -4015,39 +4759,84 @@ class API:
                     lanes = candidate_lanes(variant, fresh)
                     if requested_backend is not None:
                         lanes &= {requested_backend}
-                if result.target_node != node_id or fresh is None or not any(
-                    backend in fresh.engine_builds
-                    for backend in fresh.backends & lanes
+                if (
+                    result.target_node != node_id
+                    or fresh is None
+                    or not any(
+                        backend in fresh.engine_builds
+                        for backend in fresh.backends & lanes
+                    )
                 ):
-                    errors.append(f"{node_id}: preparation returned no verified ready resources")
+                    errors.append(
+                        f"{node_id}: preparation returned no verified ready resources"
+                    )
                     continue
-                supported = registry_supported_backends_for_node(
-                    card,
-                    node_backends=fresh.backends,
-                    engine_builds=fresh.engine_builds,
-                    hardware_classes=fresh.hardware_classes,
-                ) & lanes
+                supported = model_platform_backends(card, fresh) & lanes
                 if not supported:
-                    errors.append(f"{node_id}: no supported signed music claim matches the prepared build and hardware")
+                    errors.append(
+                        f"{node_id}: no compatible implemented music runtime is ready after preparation"
+                    )
                     continue
-                if supports_with_capacity(node_id, supported):
+                if supports_with_capacity(
+                    node_id, supported, fresh_resources=fresh
+                ):
+                    disqualified = disqualified_by_node.get(node_id)
+                    if disqualified and (fresh.backends & disqualified):
+                        fresh = fresh.model_copy(
+                            update={"backends": fresh.backends - disqualified}
+                        )
                     return node_id, fresh
-                errors.append(f"{node_id}: supported music backend lacks available model memory")
+                disqualified_by_node.setdefault(node_id, set()).update(supported)
+                errors.append(
+                    f"{node_id}: supported music backend lacks available model memory"
+                )
             finally:
                 self._audio_cpp_prepare_events.pop(request_id, None)
                 self._audio_cpp_prepare_results.pop(request_id, None)
         raise HTTPException(
             status_code=503,
-            detail="audio.cpp could not be prepared on an eligible node: " + "; ".join(errors),
+            detail="audio.cpp could not be prepared on an eligible node: "
+            + "; ".join(errors),
+        )
+
+    def _shared_gpu_memory_for_placement(
+        self,
+        resources_map: dict[NodeId, NodeResources],
+        vram_map: dict[NodeId, Memory],
+    ) -> dict[NodeId, Memory]:
+        ram_map = reserve_system_ram_usage(
+            self._telemetry_view.node_memory,
+            self.state.instances,
+            vram_map,
+            unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
+                self._telemetry_view.node_system,
+                resources_map,
+                node_memory=self._telemetry_view.node_memory,
+            ),
+            gb10_nodes=gb10_node_ids(self._telemetry_view.node_system, self._telemetry_view.node_memory),
+            node_resources=resources_map,
+            package_needs=self.state.engine_package_needs,
+        )
+        return shared_unified_gpu_memory_by_node(
+            self._telemetry_view.node_system,
+            ram_map,
+            node_vram=vram_map,
+            current_instances=self.state.instances,
+            node_resources=resources_map,
+            package_needs=self.state.engine_package_needs,
         )
 
     async def place_instance(
         self, payload: PlaceInstanceParams
     ) -> CreateInstanceResponse:
-        card = await self._load_authorized_model_card(payload.model_id)
+        card = await self._load_launch_model_card(payload.model_id)
         prepared = await self._prepare_music_engine_for_mount(
             card, set(payload.excluded_nodes)
         )
+        if ModelTask.AudioSeparation in card.tasks:
+            prepared = await self._demucs_mount_preparer.prepare(
+                card, set(payload.excluded_nodes)
+            )
         # Preparation's indexed completion can beat or outlive a lossy node
         # telemetry update. Use its verified facts in this request's dry-run;
         # the master has already applied the same ordered snapshot.
@@ -4066,6 +4855,7 @@ class API:
             ),
             excluded_nodes=list(payload.excluded_nodes),
             requested_context_tokens=payload.context_tokens,
+            engine_order=payload.engine_order,
         )
 
         # Dry-run the placement against this node's replicated state before
@@ -4087,6 +4877,13 @@ class API:
         deadline = time.monotonic() + _PLACEMENT_INFO_WAIT_SECONDS
         while True:
             try:
+                dry_run_vram = usable_vram_by_node(
+                    self._telemetry_view.node_system,
+                    placement_resources,
+                    node_memory=self._telemetry_view.node_memory,
+                    current_instances=self.state.instances,
+                    package_needs=self.state.engine_package_needs,
+                )
                 planned = get_instance_placements(
                     copy.deepcopy(command),
                     topology=self.state.topology,
@@ -4099,18 +4896,18 @@ class API:
                     ),
                     excluded_nodes=set(command.excluded_nodes),
                     node_resources=placement_resources,
-                    node_vram=usable_vram_by_node(
-                        self._telemetry_view.node_system,
-                        placement_resources,
-                        node_memory=self._telemetry_view.node_memory,
-                        current_instances=self.state.instances,
-                    ),
+                    node_vram=dry_run_vram,
                     unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
                         self._telemetry_view.node_system,
                         placement_resources,
                         node_memory=self._telemetry_view.node_memory,
                     ),
                     approved_remote_code_identities=self._cluster_remote_code_approvals(),
+                    model_engine_orders=self.state.model_engine_orders,
+                    model_engine_options=getattr(self.state, "model_engine_options", {}),
+                    shared_gpu_memory=self._shared_gpu_memory_for_placement(
+                        placement_resources, dry_run_vram
+                    ),
                 )
                 break
             except PlacementInfoPendingError as exc:
@@ -4134,13 +4931,57 @@ class API:
                     headers={"X-Skulk-Placement-Failure": "no_valid_placement"},
                 ) from exc
 
+        instance_id = InstanceId(str(command.command_id))
         await self._send(command)
 
-        instance_id = InstanceId(str(command.command_id))
         # The master places the command itself; this node's dry run is the same
         # algorithm over the same replicated state, so it is what a quick launch
         # without a preview can show about an engine install.
         planned_instance = planned.get(instance_id)
+        engine_pick: PlacementEnginePick | None = None
+        if payload.engine_order is not None:
+            # An order only ranks, so a launch whose engines cannot run the
+            # model here starts on the next engine in line. Say so in the
+            # answer: a person trying an engine must not take another
+            # engine's numbers for it. The master's placement is the fact;
+            # this node's plan can differ from it (the master holds
+            # reservations this node cannot see), so the plan is used only
+            # when the placement has not come back in time.
+            basis, placed_instance = await self._await_master_placement(instance_id)
+            if placed_instance is not None:
+                planned_instance = placed_instance
+            answered_instance = None if basis == "refused" else planned_instance
+            answered_backends = sorted(
+                {
+                    shard.resolved_backend
+                    for shard in (
+                        answered_instance.shard_assignments.runner_to_shard.values()
+                        if answered_instance is not None
+                        else ()
+                    )
+                    if shard.resolved_backend is not None
+                }
+            )
+            engine_pick = PlacementEnginePick(
+                asked=list(payload.engine_order),
+                engines=answered_backends,
+                used=(
+                    all(
+                        engine_order_level(
+                            backend,
+                            card_order=(),
+                            launch_order=payload.engine_order,
+                        )
+                        == "launch"
+                        for backend in answered_backends
+                    )
+                    if answered_backends
+                    else None
+                ),
+                basis=basis,
+            )
+            if basis == "refused":
+                planned_instance = None
         return CreateInstanceResponse(
             message="Command received.",
             command_id=command.command_id,
@@ -4151,7 +4992,36 @@ class API:
                 if planned_instance is None
                 else self._engine_install_for_instance(planned_instance)
             ),
+            engine_pick=engine_pick,
         )
+
+    async def _await_master_placement(
+        self, instance_id: InstanceId
+    ) -> tuple[Literal["placement", "plan", "refused"], Instance | None]:
+        """Wait briefly for the master's answer to a launch this node just sent.
+
+        Args:
+            instance_id: The instance the launch creates (its command ID).
+
+        Returns:
+            ``("placement", instance)`` when the master placed it,
+            ``("refused", None)`` when the master recorded a failure for it
+            instead, and ``("plan", None)`` when neither reached this node
+            within ``_ENGINE_PICK_PLACEMENT_WAIT_SECONDS``.
+        """
+        deadline = anyio.current_time() + _ENGINE_PICK_PLACEMENT_WAIT_SECONDS
+        while True:
+            placed = self.state.instances.get(instance_id)
+            if placed is not None:
+                return "placement", placed
+            if any(
+                failure.instance_id == instance_id
+                for failure in self.state.instance_failures
+            ):
+                return "refused", None
+            if anyio.current_time() >= deadline:
+                return "plan", None
+            await anyio.sleep(_ENGINE_PICK_PLACEMENT_POLL_SECONDS)
 
     async def create_instance(
         self, payload: CreateInstanceParams
@@ -4169,7 +5039,7 @@ class API:
                     "be created through this endpoint"
                 ),
             )
-        model_card = await self._load_authorized_model_card(
+        model_card = await self._load_launch_model_card(
             instance.shard_assignments.model_id
         )
         try:
@@ -4209,8 +5079,36 @@ class API:
             )
         else:
             prepared = None
-        if ModelTask.TextToMusic not in model_card.tasks:
-            required_memory = model_card.storage_size
+        if ModelTask.AudioSeparation in model_card.tasks:
+            if (
+                isinstance(instance, LlamaRpcInstance)
+                or len(instance.shard_assignments.runner_to_shard) != 1
+                or len(instance.shard_assignments.node_to_runner) != 1
+            ):
+                raise HTTPException(
+                    400, "Separation instances require one complete single-host runner"
+                )
+            shard = next(iter(instance.shard_assignments.runner_to_shard.values()))
+            prepared = await self._demucs_mount_preparer.prepare(
+                model_card,
+                set(),
+                required_nodes=set(instance.shard_assignments.node_to_runner),
+                requested_backend=shard.resolved_backend,
+            )
+        if not {ModelTask.TextToMusic, ModelTask.AudioSeparation}.intersection(
+            model_card.tasks
+        ):
+            # Weights the placed engine reads from disk on demand are not
+            # resident; the planner and worker leave them out the same way.
+            placed_shard = next(
+                iter(instance.shard_assignments.runner_to_shard.values()), None
+            )
+            required_memory = model_card.storage_size - lazy_weight_bytes(
+                model_card,
+                resolved_backend=(
+                    placed_shard.resolved_backend if placed_shard is not None else None
+                ),
+            )
             available_memory = self._calculate_total_available_memory()
 
             if required_memory > available_memory:
@@ -4244,6 +5142,13 @@ class API:
         model_card = await self._load_authorized_model_card(model_id)
 
         try:
+            get_placement_vram = usable_vram_by_node(
+                self._telemetry_view.node_system,
+                self._telemetry_view.node_resources,
+                node_memory=self._telemetry_view.node_memory,
+                current_instances=self.state.instances,
+                package_needs=self.state.engine_package_needs,
+            )
             placements = get_instance_placements(
                 PlaceInstance(
                     model_card=model_card,
@@ -4259,18 +5164,17 @@ class API:
                     self.state.downloads
                 ),
                 node_resources=self._telemetry_view.node_resources,
-                node_vram=usable_vram_by_node(
-                    self._telemetry_view.node_system,
-                    self._telemetry_view.node_resources,
-                    node_memory=self._telemetry_view.node_memory,
-                    current_instances=self.state.instances,
-                ),
+                node_vram=get_placement_vram,
                 unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
                     self._telemetry_view.node_system,
                     self._telemetry_view.node_resources,
                     node_memory=self._telemetry_view.node_memory,
                 ),
                 approved_remote_code_identities=self._cluster_remote_code_approvals(),
+                model_engine_orders=self.state.model_engine_orders,
+                shared_gpu_memory=self._shared_gpu_memory_for_placement(
+                    self._telemetry_view.node_resources, get_placement_vram
+                ),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -4317,13 +5221,25 @@ class API:
             requested=None,
             served_default=self._served_context_default(),
         )
+        from skulk.shared.models.memory_estimate import memory_estimate_notes
+
+        notes: set[str] = set()
         kv_bytes = 0
         for shard in shards:
+            notes.update(
+                memory_estimate_notes(
+                    shard.model_card,
+                    resolved_backend=shard.resolved_backend,
+                    memory_settings=shard.memory_settings,
+                )
+            )
             fraction = shard_fraction_of_model(shard)
             per_token = per_token_kv_bytes(
                 shard.model_card,
                 resolved_backend=shard.resolved_backend,
                 llama_server_settings=shard.llama_server_settings,
+                memory_settings=shard.memory_settings,
+                cache_layer_count=shard.end_layer - shard.start_layer,
             )
             if fraction is None or per_token <= 0:
                 kv_bytes = 0
@@ -4336,6 +5252,7 @@ class API:
                 shard_preallocates_kv_upfront(shard) for shard in shards
             ),
             kv_bytes_per_token=kv_bytes or None,
+            memory_estimate_notes=sorted(notes),
         )
 
     async def get_placement_previews(
@@ -4343,6 +5260,9 @@ class API:
         model_id: ModelId,
         node_ids: Annotated[list[NodeId] | None, Query()] = None,
         excluded_node_ids: Annotated[list[NodeId] | None, Query()] = None,
+        registry_card_id: Annotated[
+            str | None, Query(pattern=r"^card_[a-z2-7]{52}$")
+        ] = None,
     ) -> PlacementPreviewResponse:
         seen: set[tuple[ModelId, Sharding, InstanceMeta, int]] = set()
         previews: list[PlacementPreview] = []
@@ -4352,8 +5272,30 @@ class API:
         if len(list(self.state.topology.list_nodes())) == 0:
             return PlacementPreviewResponse(previews=[])
 
+        # An exact launch embeds the card a preview carried, so a preview
+        # built from a store read a minute old makes that launch name a card
+        # the store may no longer hold. This read is the model list's own:
+        # at most five seconds old, and one second of waiting at most.
+        await self._cached_store_installed_records()
         try:
-            model_card = await self._load_authorized_model_card(model_id)
+            if registry_card_id is None:
+                model_card = await self._load_authorized_model_card(model_id)
+            else:
+                # A qualification or adoption preview must describe the exact
+                # current signed card, even when the store still holds an older
+                # artifact under the same alias. Ordinary launch previews keep
+                # their installed-card semantics.
+                await get_model_cards()
+                current_card = get_current_registry_card(model_id)
+                if (
+                    current_card is None
+                    or current_card.registry_card_id != registry_card_id
+                ):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Requested immutable card is not current for this alias",
+                    )
+                model_card = current_card
         except HTTPException:
             raise
         except Exception as exc:
@@ -4377,12 +5319,10 @@ class API:
             + ", ".join(incomplete_capabilities)
             if incomplete_capabilities
             else (
-                "Signed engine support matches this artifact, but no node advertises "
-                "the exact supported engine build and hardware constraint."
+                "No available engine currently matches this model and its runtime requirements."
                 if supported_claim_ids
                 else (
-                    "Model or artifact capabilities are known, but no active signed "
-                    "supported engine claim matches this architecture and artifact."
+                    "No compatible engine mapping is declared for this architecture and artifact."
                     if model_card.registry_capability_claims
                     and not model_card.placement.compatible_backends
                     else None
@@ -4393,14 +5333,15 @@ class API:
         def compatibility_for_instance(
             instance: Instance,
         ) -> tuple[Literal["card", "signed_engine_support"], list[str]]:
-            """Identify whether immutable card or signed support admitted a backend."""
+            """Identify the declared or upstream architecture/engine compatibility source."""
             resolved_backends = {
                 shard.resolved_backend
                 for shard in instance.shard_assignments.runner_to_shard.values()
                 if shard.resolved_backend is not None
             }
             uses_matrix = bool(
-                resolved_backends - model_card.placement.compatible_backends
+                resolved_backends
+                - expand_engine_backends(model_engine_requirements(model_card))
             )
             applicable_claim_ids: set[str] = set()
             if uses_matrix:
@@ -4414,20 +5355,14 @@ class API:
                     resources = self._telemetry_view.node_resources.get(node_id)
                     if backend is None or resources is None:
                         continue
-                    engine = engine_of(backend)
-                    build = resources.engine_builds.get(
-                        backend,
-                        resources.engine_builds.get(engine) if engine else None,
-                    )
+                    # An engine package has no built-in engine name; a signed
+                    # entry may still name it without a compute lane.
+                    engine = engine_of(backend) or package_engine_of(backend)
                     for claim in matching_engine_support:
-                        hardware_matches = not claim.hardware_classes or bool(
-                            set(claim.hardware_classes) & resources.hardware_classes
-                        )
                         if (
                             claim.status == "supported"
+                            and claim.evidence_kind == "upstream_compatibility"
                             and claim.engine in {backend, engine}
-                            and claim.engine_build == build
-                            and hardware_matches
                         ):
                             applicable_claim_ids.add(claim.claim_id)
             return (
@@ -4440,6 +5375,7 @@ class API:
             self._telemetry_view.node_resources,
             node_memory=self._telemetry_view.node_memory,
             current_instances=self.state.instances,
+            package_needs=self.state.engine_package_needs,
         )
         placement_unified_memory_gpu_nodes = unified_memory_gpu_node_ids(
             self._telemetry_view.node_system,
@@ -4482,6 +5418,11 @@ class API:
                     node_vram=placement_node_vram,
                     unified_memory_gpu_nodes=placement_unified_memory_gpu_nodes,
                     approved_remote_code_identities=self._cluster_remote_code_approvals(),
+                    model_engine_orders=self.state.model_engine_orders,
+                    model_engine_options=getattr(self.state, "model_engine_options", {}),
+                    shared_gpu_memory=self._shared_gpu_memory_for_placement(
+                        self._telemetry_view.node_resources, placement_node_vram
+                    ),
                 )
             except ValueError as exc:
                 if (model_card.model_id, sharding, instance_meta, 0) not in seen:
@@ -4643,6 +5584,12 @@ class API:
                             node_vram=placement_node_vram,
                             unified_memory_gpu_nodes=placement_unified_memory_gpu_nodes,
                             approved_remote_code_identities=self._cluster_remote_code_approvals(),
+                            model_engine_orders=self.state.model_engine_orders,
+                    model_engine_options=getattr(self.state, "model_engine_options", {}),
+                            shared_gpu_memory=self._shared_gpu_memory_for_placement(
+                                self._telemetry_view.node_resources,
+                                placement_node_vram,
+                            ),
                         )
                     except ValueError:
                         continue
@@ -4714,7 +5661,12 @@ class API:
         preview says so before the operator places it.
         """
         node_resources = self._telemetry_view.node_resources
-        installing: dict[EngineType, list[str]] = {}
+        from skulk.engines.on_demand import engine_package_download_bytes
+        from skulk.provisioning.comfy_extension import extension_for_build
+
+        installing: dict[str, list[str]] = {}
+        sizes: dict[str, int] = {}
+        extension_only: dict[str, bool] = {}
         assignments = instance.shard_assignments
         for node_id, runner_id in assignments.node_to_runner.items():
             shard = assignments.runner_to_shard.get(runner_id)
@@ -4723,21 +5675,61 @@ class API:
             if (
                 resources is None
                 or backend is None
-                or backend not in resources.on_demand_backends
             ):
                 continue
             engine = engine_of(backend)
             if engine is not None:
+                base_missing = backend in resources.on_demand_backends
+                wheel = extension_for_build(shard.resolved_engine_build) if engine == "comfy" and shard is not None else None
+                target_installed = shard is not None and resources.engine_builds.get(backend) == shard.resolved_engine_build
+                if not base_missing and (wheel is None or target_installed):
+                    continue
+                size = ON_DEMAND_ENGINE_DOWNLOAD_BYTES.get(engine, 0) if base_missing else 0
+                if wheel is not None:
+                    size += wheel.size_bytes
+                sizes[engine] = max(sizes.get(engine, 0), size)
+                extension_only[engine] = extension_only.get(engine, True) and wheel is not None and not base_missing
                 installing.setdefault(engine, []).append(str(node_id))
+                continue
+            package = package_engine_of(backend)
+            if package is not None and backend in resources.on_demand_backends:
+                # The installing node's own report of the build it offers is
+                # the first source: this node may keep no package list (it may
+                # not install packages itself) or an older one. Failing that,
+                # this node's kept list; a build neither names is announced
+                # without a size.
+                build = shard.resolved_engine_build if shard is not None else None
+                reported = next(
+                    (
+                        offer.download_bytes
+                        for offer in resources.engine_packages
+                        if offer.status == "offered"
+                        and offer.backend_tag == backend
+                        and offer.build == build
+                        and offer.download_bytes
+                    ),
+                    None,
+                )
+                sizes[package] = max(
+                    sizes.get(package, 0),
+                    reported
+                    if reported is not None
+                    else engine_package_download_bytes(build),
+                )
+                extension_only[package] = False
+                installing.setdefault(package, []).append(str(node_id))
         if not installing:
             return None
         engine, node_ids = next(iter(installing.items()))
-        size = ON_DEMAND_ENGINE_DOWNLOAD_BYTES.get(engine, 0)
+        size = sizes[engine]
+        detail = engine_install_notice(engine, size)
+        if extension_only[engine]:
+            detail = detail.replace("video engine", "video renderer update")
         return PlacementEngineInstall(
             engine=engine,
             node_ids=node_ids,
             approximate_download_bytes=size,
-            detail=engine_install_notice(engine, size),
+            detail=detail,
         )
 
     def get_instance(self, instance_id: InstanceId) -> Instance:
@@ -4750,6 +5742,7 @@ class API:
         payload: ChatCompletionRequest,
         *,
         proposals_allowed: bool = True,
+        installation_reader: InstalledMetadataReader | None = None,
     ) -> StreamingResponse:
         """Serve the steward through the standard chat-completions surface.
 
@@ -4762,7 +5755,8 @@ class API:
         over the harness's chunk stream.
 
         Refusals happen before the response begins, in this order: 400 for
-        client tool definitions, 400 for a tool_choice forcing a function
+        document attachments, 400 for client tool definitions, 400 for a
+        tool_choice forcing a function
         (the steward accepts no client tools, so a forced choice can never
         be honored), 404 when intelligent-fabric mode is off, 400 for a
         conversation with no question to answer, then 503 with the steward
@@ -4775,6 +5769,7 @@ class API:
             The streaming (SSE) or collected (JSON) chat-completions
             response for one steward turn.
         """
+        reject_native_document_attachments(payload)
         if payload.tools:
             raise HTTPException(
                 status_code=400,
@@ -4844,7 +5839,11 @@ class API:
                 detail=detail,
                 headers={"Retry-After": str(STEWARD_RETRY_AFTER_SECONDS)},
             )
-        harness = StewardHarness(self, proposals_allowed=proposals_allowed)
+        harness = StewardHarness(
+            self,
+            proposals_allowed=proposals_allowed,
+            installation_reader=installation_reader,
+        )
         command_id = CommandId()
         history, system_prompt, task_params = await self._steward_extension_transform(
             history, stream=payload.stream
@@ -5113,6 +6112,27 @@ class API:
         """
         return await self._load_authorized_model_card(model_id)
 
+    async def get_restart_recovery_record(
+        self, request: Request
+    ) -> RestartRecoveryRecordResponse:
+        """Serve this node's restart recovery record to a cold-started master.
+
+        Args:
+            request: Incoming request; must come from loopback, a direct
+                trusted-fabric peer (including the link-local and IPv6
+                private links peers share), or the authenticated operator
+                gateway.
+
+        Returns:
+            This node's identity and its record, or no record when it has none.
+
+        Raises:
+            HTTPException: If the caller lacks that authority.
+        """
+        self._require_cluster_peer_read(request)
+        record = await to_thread.run_sync(read_record, RECOVERY_RECORD_PATH)
+        return RestartRecoveryRecordResponse(node_id=self.node_id, record=record)
+
     async def list_steward_action_proposals(
         self, request: Request
     ) -> list[StewardActionProposalView]:
@@ -5186,10 +6206,12 @@ class API:
         if proposal is None:
             raise HTTPException(status_code=404, detail="Steward proposal not found")
         if proposal.status != "pending":
-            raise HTTPException(
-                status_code=409,
-                detail=f"Steward proposal is already {proposal.status}",
-            )
+            # An out-of-date or expired proposal carries why; repeating it here
+            # spares a client the extra list call to learn what changed.
+            detail = f"Steward proposal is already {proposal.status}"
+            if proposal.outcome:
+                detail = f"{detail}: {proposal.outcome}"
+            raise HTTPException(status_code=409, detail=detail)
         actor = (
             "authenticated_operator_gateway"
             if request.scope.get(OPERATOR_GATEWAY_AUTHORIZED_SCOPE_KEY) is True
@@ -5413,6 +6435,12 @@ class API:
             HTTPException: 404 when the command is unknown on this node or
                 already completed.
         """
+        if (edit_service := self._music_edit_api()) is not None and command_id in edit_service.active:
+            await edit_service.cancel(str(command_id))
+            return CancelCommandResponse(message="Command cancelled.", command_id=command_id)
+        if (service := self._separation_api()) is not None and command_id in service.active:
+            await service.cancel(str(command_id))
+            return CancelCommandResponse(message="Command cancelled.", command_id=command_id)
         music_job = self._music_jobs.get(command_id)
         if music_job is not None and not music_job.is_terminal:
             await self._cancel_music_job(command_id)
@@ -5517,6 +6545,65 @@ class API:
         self._data_dedup_cursor.pop(command_id, None)
         self._data_plane_observer.finalize(command_id)
 
+    def _required_text_data_path_error(self, command_id: CommandId) -> str | None:
+        """Explain fresh, positive isolation of this text task's return path.
+
+        Only the authoritative assignment's rank-zero producer emits text DATA.
+        Same-node output short-circuits transport, and neither another shard nor
+        an unrelated unhealthy node proves this request's return path broken.
+        Resource receipts must themselves be fresh: a later heartbeat cannot
+        turn an old zero-peer sample into current failure evidence.
+        """
+        if not self._data_plane_zenoh:
+            return None
+        task = next(
+            (
+                task
+                for task in self.state.tasks.values()
+                if isinstance(task, task_types.TextGeneration)
+                and task.command_id == command_id
+            ),
+            None,
+        )
+        if task is None:
+            return None
+        instance = self.state.instances.get(task.instance_id)
+        if instance is None:
+            return None
+        assignments = instance.shard_assignments
+        producers = {
+            node_id
+            for node_id, runner_id in assignments.node_to_runner.items()
+            if assignments.runner_to_shard[runner_id].device_rank == 0
+        }
+        if len(producers) != 1 or self.node_id in producers:
+            return None
+        endpoints = producers | {self.node_id}
+        live = self._live_node_timestamps()
+        now = datetime.now(tz=timezone.utc)
+        resources: dict[NodeId, NodeResources] = {}
+        for node_id in endpoints & live.keys():
+            receipt = self._telemetry_view.node_resources_received_at.get(node_id)
+            reading = self._telemetry_view.node_resources.get(node_id)
+            if receipt is None or reading is None:
+                continue
+            aware_receipt = (
+                receipt
+                if receipt.tzinfo is not None
+                else receipt.replace(tzinfo=timezone.utc)
+            )
+            if timedelta() <= now - aware_receipt <= NODE_LIVENESS_TIMEOUT:
+                resources[node_id] = reading
+        if not zenoh_isolated_nodes(live_nodes=endpoints, node_resources=resources):
+            return None
+        return (
+            "data_plane_unavailable: The selected model's output worker or this "
+            "API node has no authenticated Zenoh peers, so its remote output "
+            "cannot be delivered. Check GET /state for zenoh_isolated; configure "
+            "SKULK_ZENOH_CONNECT and SKULK_ZENOH_LISTEN for reachable peers, "
+            "then restart the affected node and retry."
+        )
+
     async def _token_chunk_stream(
         self, command_id: CommandId
     ) -> AsyncGenerator[
@@ -5526,6 +6613,7 @@ class API:
 
         This is the internal low-level stream used by all API adapters.
         """
+        finalized = False
         try:
             self._text_generation_queues[command_id], recv = channel[
                 TokenChunk | ErrorChunk | ToolCallChunk | PrefillProgressChunk
@@ -5562,16 +6650,40 @@ class API:
                         | None
                     ) = None
                     delay = _STREAM_IDLE_TIMEOUT_SECONDS if started else None
+                    failure_message: str | None = None
                     with anyio.move_on_after(delay) as scope:
-                        try:
-                            chunk = await token_chunks.receive()
-                        except (EndOfStream, ClosedResourceError):
-                            return  # producer closed normally
+                        while chunk is None:
+                            with anyio.move_on_after(
+                                _DATA_PATH_HEALTH_POLL_SECONDS
+                            ) as poll:
+                                try:
+                                    chunk = await token_chunks.receive()
+                                except (EndOfStream, ClosedResourceError):
+                                    return  # producer closed normally
+                            if poll.cancelled_caught:
+                                # A frame can arrive as the poll is cancelled.
+                                # Prefer that buffered output/terminal to a new
+                                # inference from a resource sample.
+                                try:
+                                    chunk = token_chunks.receive_nowait()
+                                except WouldBlock:
+                                    failure_message = (
+                                        self._required_text_data_path_error(command_id)
+                                    )
+                                    if failure_message is not None:
+                                        break
+                                except (EndOfStream, ClosedResourceError):
+                                    return
                     if scope.cancelled_caught:
                         self._data_plane_observer.record_idle_timeout()
-                        # Mid-stream stall: the receive went idle for longer than
-                        # the inter-token bound. Two distinct causes, disambiguated
-                        # by the master's task status (#298 review):
+                        failure_message = (
+                            "Stream stalled: no output for "
+                            f"{_STREAM_IDLE_TIMEOUT_SECONDS:g}s; the response "
+                            "may be incomplete."
+                        )
+                    if failure_message is not None:
+                        # Both known isolation and a mid-stream idle stall must
+                        # distinguish the master's task status (#298 review):
                         #   - task already terminal -> the runner finished and only
                         #     the FINAL data-plane chunk was dropped. Sending
                         #     TaskCancelled here is a no-op on a completed runner and
@@ -5582,8 +6694,7 @@ class API:
                         #     orphan an in-flight runner task).
                         task_done = self._command_task_is_terminal(command_id)
                         logger.warning(
-                            f"Token stream for command {command_id} idle for "
-                            f">{_STREAM_IDLE_TIMEOUT_SECONDS:g}s mid-stream; "
+                            f"Token stream for command {command_id}: {failure_message} "
                             + (
                                 "task already terminal — finishing (a final "
                                 "data-plane chunk was likely dropped)."
@@ -5603,13 +6714,19 @@ class API:
                                         ),
                                     )
                                 )
+                        # Adapters stop reading at ErrorChunk. Settle here rather
+                        # than relying on a later async-generator close/GC pass.
+                        with anyio.CancelScope(shield=True):
+                            await self._finalize_command_stream(
+                                command_id,
+                                cast(
+                                    dict[CommandId, Sender[object]],
+                                    self._text_generation_queues,
+                                ),
+                            )
+                        finalized = True
                         yield ErrorChunk(
-                            model=ModelId("unknown"),
-                            error_message=(
-                                "Stream stalled: no output for "
-                                f"{_STREAM_IDLE_TIMEOUT_SECONDS:g}s; the response "
-                                "may be incomplete."
-                            ),
+                            model=ModelId("unknown"), error_message=failure_message
                         )
                         return
                     assert chunk is not None  # not timed out and not EndOfStream
@@ -5628,21 +6745,23 @@ class API:
                         break
 
         except anyio.get_cancelled_exc_class():
-            command = TaskCancelled(cancelled_command_id=command_id)
-            self._cancelled_command_ids.add(command_id)
-            with anyio.CancelScope(shield=True):
-                await self.command_sender.send(
-                    ForwarderCommand(origin=self._system_id, command=command)
-                )
+            if not finalized:
+                command = TaskCancelled(cancelled_command_id=command_id)
+                self._cancelled_command_ids.add(command_id)
+                with anyio.CancelScope(shield=True):
+                    await self.command_sender.send(
+                        ForwarderCommand(origin=self._system_id, command=command)
+                    )
             raise
         finally:
-            await self._finalize_command_stream(
-                command_id,
-                cast(
-                    dict[CommandId, Sender[object]],
-                    self._text_generation_queues,
-                ),
-            )
+            if not finalized:
+                await self._finalize_command_stream(
+                    command_id,
+                    cast(
+                        dict[CommandId, Sender[object]],
+                        self._text_generation_queues,
+                    ),
+                )
 
     def _tapped_text_stream(
         self,
@@ -6592,6 +7711,45 @@ class API:
         """Public card lookup preferring the card carried on a live instance."""
         return await self._get_running_model_card(model_id)
 
+    def _text_generation_candidates(
+        self, model_id: ModelId, target_instance_id: InstanceId | None
+    ) -> list[Instance]:
+        """Return the instances a text request for ``model_id`` could be sent to.
+
+        The one named instance when the request targets one, otherwise viable
+        instances of the model following the master's lifecycle filter: failed,
+        shutting-down, and shut-down runners are always excluded, and once any
+        candidate has reported live runner statuses, unreported instances are
+        excluded too so a broken or unreported replica cannot mask an early 400
+        feature refusal. Empty when nothing matches, in which case dispatch
+        decides what happens.
+        """
+        if target_instance_id is not None:
+            target = self.state.instances.get(target_instance_id)
+            return [] if target is None else [target]
+        matching = [
+            instance
+            for instance in self.state.instances.values()
+            if instance.shard_assignments.model_id == model_id
+            and instance.shard_assignments.runner_to_shard
+        ]
+        viable: list[Instance] = []
+        non_terminal: list[Instance] = []
+        for instance in matching:
+            statuses = [
+                self.state.runners.get(runner_id)
+                for runner_id in instance.shard_assignments.runner_to_shard
+            ]
+            if any(
+                isinstance(status, (RunnerFailed, RunnerShuttingDown, RunnerShutdown))
+                for status in statuses
+            ):
+                continue
+            non_terminal.append(instance)
+            if all(status is not None for status in statuses):
+                viable.append(instance)
+        return viable if viable else non_terminal
+
     async def _send_text_generation_with_images(
         self,
         task_params: TextGenerationTaskParams,
@@ -6603,6 +7761,19 @@ class API:
         # IndexError that crashes the runner (#233; empty messages reached
         # apply_chat_template([]) -> list index out of range).
         validate_renderable_text_generation(task_params)
+        # Refuse requests that require chat features (tools, images, logprobs)
+        # not declared by any candidate engine package build while an HTTP 400
+        # is still possible, before committing a streaming 200 status. Only
+        # models where every candidate runs wholly on engine packages lacking a
+        # requested feature are refused; built-in engines or Protocol 2 builds
+        # declaring the feature proceed (including VISION_MEDIA transfer).
+        package_refusal = engine_package_refusal(
+            self._text_generation_candidates(task_params.model, target_instance_id),
+            task_params,
+            node_resources=self._telemetry_view.node_resources,
+        )
+        if package_refusal is not None:
+            raise HTTPException(status_code=400, detail=package_refusal)
         # Context admission pre-flight (#145): the API has no tokenizer, so
         # only the prompt-independent certainty is checked here — an explicit
         # max_tokens that cannot fit even before counting a single prompt
@@ -6713,27 +7884,169 @@ class API:
         return command
 
     async def chat_completions_route(
-        self, payload: ChatCompletionRequest, request: Request
-    ) -> StreamingResponse:
+        self,
+        payload: ChatCompletionRequest,
+        request: Request,
+        continuation_proof: Annotated[
+            str | None, Header(alias="Skulk-Continuation-Proof", max_length=4096)
+        ] = None,
+    ) -> Response:
         """Serve chat completions with request-scoped steward proposal authority.
 
         Args:
             payload: OpenAI-compatible chat completion request.
             request: HTTP request used to determine operator mutation authority.
+            continuation_proof: Optional detached proof signed by an approved client.
 
         Returns:
             A streaming or collected chat-completions response.
         """
+        if str(payload.model).startswith("native/"):
+            return await self._native_chat_gateway.chat(
+                request, continuation_header=continuation_proof
+            )
+        if str(payload.model).startswith("capability/"):
+            # Account-backed inference needs its own explicit delegation. The
+            # first gateway contract admits only direct owner requests; paired
+            # devices and ordinary LAN requests cannot inherit that authority.
+            await authorize_plugin_owner_request(request)
+            raw = await request.body()
+            if len(raw) > MAX_CHAT_BODY_BYTES:
+                raise HTTPException(413, "Capability chat input exceeds its byte bound")
+            try:
+                payload = ChatCompletionRequest.model_validate_json(
+                    raw, strict=True, extra="forbid"
+                )
+            except ValueError:
+                raise HTTPException(
+                    400, "Unsupported or invalid capability chat request"
+                ) from None
+            if len(request.headers.getlist("Skulk-Continuation-Proof")) > 1:
+                raise HTTPException(400, "Ambiguous continuation proof")
+            return await self._capability_chat_completions(
+                payload, request, raw=raw, continuation_header=continuation_proof
+            )
+        if continuation_proof is not None:
+            raise HTTPException(
+                400, "Selected destination does not support capability continuation"
+            )
+        installation_reader = None
+        if str(payload.model) == STEWARD_VIRTUAL_MODEL_ID:
+            try:
+                await authorize_plugin_request(
+                    request, self._operator_pairing_service, "plugins:read"
+                )
+            except HTTPException:
+                pass
+            else:
+
+                async def read_registration(
+                    plugin_id: str | None,
+                    qualified_id: str | None,
+                    revision: str | None,
+                ) -> dict[str, object]:
+                    """Recheck the same caller's plugin authority before every metadata read."""
+                    await authorize_plugin_request(
+                        request, self._operator_pairing_service, "plugins:read"
+                    )
+                    from skulk.extensions.installed_capabilities import (
+                        read_installed_capabilities,
+                        read_installed_contract,
+                        steward_installed_result,
+                    )
+                    from skulk.extensions.runtime_manager import (
+                        InstalledContractRequest,
+                    )
+
+                    services = (
+                        self._extensions.managed_services if self._extensions else None
+                    )
+                    if services is None:
+                        return {
+                            "error": "local managed installation inventory unavailable",
+                            "scope": "local_api_host",
+                        }
+                    async with asyncio.timeout(5):
+                        if (
+                            plugin_id is None
+                            and qualified_id is None
+                            and revision is None
+                        ):
+                            observation = await read_installed_capabilities(services)
+                        elif (
+                            plugin_id is not None
+                            and qualified_id is not None
+                            and revision is not None
+                        ):
+                            observation = await read_installed_contract(
+                                services,
+                                InstalledContractRequest(
+                                    plugin_id=plugin_id,
+                                    qualified_id=qualified_id,
+                                    revision=revision,
+                                ),
+                            )
+                        else:
+                            raise ValueError("incomplete installed contract selection")
+                    return steward_installed_result(observation, MAX_TOOL_RESULT_CHARS)
+
+                installation_reader = read_registration
         return await self.chat_completions(
             payload,
             steward_proposals_allowed=self._operator_mutation_allowed(request),
+            steward_installation_reader=installation_reader,
         )
+
+    async def instance_chat_completions_route(
+        self,
+        instance_id: InstanceId,
+        payload: InstanceChatCompletionRequest,
+    ) -> StreamingResponse:
+        """Generate on one existing instance within the caller's installation scope.
+
+        Args:
+            instance_id: Exact instance to use, without fallback to another replica.
+            payload: Chat request and allowed persistent installation identities.
+
+        Returns:
+            The normal cancellable chat response, bound to the requested instance.
+
+        Raises:
+            HTTPException: With 404 for a missing instance or 409 for a model or
+                installation mismatch. No inference is dispatched on refusal.
+        """
+        instance = self.state.instances.get(instance_id)
+        if instance is None:
+            raise HTTPException(status_code=404, detail="Requested instance not found")
+        if instance.shard_assignments.model_id != payload.model:
+            raise HTTPException(status_code=409, detail="Instance does not serve the requested model")
+        nodes = instance.shard_assignments.node_to_runner
+        allowed = set(payload.allowed_node_install_ids)
+        if not nodes or any(
+            (identity := self._telemetry_view.node_identities.get(node_id)) is None
+            or identity.node_install_id is None
+            or identity.node_install_id not in allowed
+            for node_id in nodes
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Instance is outside the allowed node installation scope",
+            )
+        response = await self.chat_completions(
+            payload,
+            target_instance_id=instance_id,
+            steward_proposals_allowed=False,
+        )
+        response.headers["X-Skulk-Instance-Id"] = str(instance_id)
+        return response
 
     async def chat_completions(
         self,
         payload: ChatCompletionRequest,
         *,
         steward_proposals_allowed: bool = True,
+        steward_installation_reader: InstalledMetadataReader | None = None,
+        target_instance_id: InstanceId | None = None,
     ) -> StreamingResponse:
         """OpenAI Chat Completions API - adapter."""
         if str(payload.model) == STEWARD_VIRTUAL_MODEL_ID:
@@ -6744,9 +8057,20 @@ class API:
             return await self._steward_chat_completions(
                 payload,
                 proposals_allowed=steward_proposals_allowed,
+                installation_reader=steward_installation_reader,
             )
         resolved_model = await self._resolve_and_validate_text_model(payload.model)
-        model_card = await self._get_running_model_card(resolved_model)
+        if target_instance_id is None:
+            model_card = await self._get_running_model_card(resolved_model)
+        else:
+            instance = self.state.instances.get(target_instance_id)
+            if instance is None:
+                raise HTTPException(status_code=404, detail="Requested instance no longer exists")
+            if instance.shard_assignments.model_id != resolved_model:
+                raise HTTPException(status_code=409, detail="Instance does not serve the requested model")
+            model_card = self._model_card_for_instance(instance)
+            if model_card is None:
+                raise HTTPException(status_code=409, detail="Requested instance has no model card")
         task_params = await chat_request_to_text_generation(
             payload.model_copy(update={"model": resolved_model}),
             model_card=model_card,
@@ -6761,7 +8085,13 @@ class API:
                 self._extension_context, task_params
             )
 
-        command = await self._send_text_generation_with_images(task_params)
+        command = (
+            await self._send_text_generation_with_images(task_params)
+            if target_instance_id is None
+            else await self._send_text_generation_with_images(
+                task_params, target_instance_id=target_instance_id
+            )
+        )
 
         # All observation taps (field telemetry, performance envelope, extension
         # chat summary) applied through the shared helper. The POST-transform
@@ -6885,6 +8215,40 @@ class API:
                 status_code=404, detail=f"No instance found for model {resolved_model}"
             )
         return resolved_model
+
+    def _validate_image_request(self, model: ModelId, size: str, n: int, advanced: AdvancedImageParams | None, references: int = 0, *, prompt: str = "", target_instance_id: InstanceId | None = None) -> bool:
+        """Validate the mounted image contract before admitting downloads or GPU work."""
+        card: ModelCard | None = None
+        for instance in self.state.instances.values():
+            if target_instance_id is not None and instance.instance_id != target_instance_id:
+                continue
+            if instance.shard_assignments.model_id == model:
+                card = self._model_card_for_instance(instance)
+                if card is not None:
+                    break
+        profile = card.image if card is not None else None
+        if profile is None:
+            if size not in LEGACY_IMAGE_SIZES or references > 1:
+                raise HTTPException(status_code=400, detail="This image engine does not support the requested canvas or reference count")
+            return False
+        try:
+            if len(prompt.encode("utf-8")) > 32_768 or (advanced is not None and len((advanced.negative_prompt or "").encode("utf-8")) > 32_768):
+                raise ValueError("Native image prompts exceed the 32768-byte limit")
+            if advanced is not None and advanced.seed is not None and advanced.seed > 2**63 - n:
+                raise ValueError("Native image seed exceeds the signed 64-bit range for this image count")
+            if not 1 <= n <= 4 or references > profile.max_reference_images:
+                raise ValueError("Image count or references exceed this model's limits")
+            if profile.family == "sdxl" and references > 1:
+                raise ValueError("The native SDXL runner accepts one initialization image")
+            width, height = (profile.default_width, profile.default_height) if size == "auto" else tuple(int(part) for part in size.split("x", 1))
+            profile.validate_canvas(width, height)
+            if profile.family == "qwen_image_21_turbo" and advanced is not None and (
+                advanced.num_inference_steps not in (None, 8) or advanced.guidance not in (None, 1.0) or advanced.negative_prompt
+            ):
+                raise ValueError("Turbo requires eight steps, CFG=1, and no negative prompt")
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        return True
 
     async def _validate_embedding_model(self, model_id: ModelId) -> ModelId:
         """Validate an embedding model exists and is the right type.
@@ -7253,6 +8617,90 @@ class API:
         """Refresh capability advertisements after local config application."""
 
         self._sync_builtin_speech_capability()
+
+    @classmethod
+    def require_preservation_operator(cls, request: Request) -> None:
+        """Apply the existing operator boundary to private preservation controls."""
+        cls._require_operator_mutation(request)
+
+    def set_preservation_provider(self, provider: HostProvider | None) -> None:
+        """Bind preservation to the actual local owner after config convergence."""
+        self._preservation_provider = provider
+
+    async def _preservation_peer_url_for(self, node_id: NodeId) -> str | None:
+        """Resolve the store host on an address its operator boundary admits.
+
+        The store host checks a forwarded request like any operator mutation:
+        a direct peer on a private LAN or CGNAT address. A Thunderbolt
+        link-local or private IPv6 route would be refused there, so only
+        addresses of the admitted classes are probed; the request then
+        leaves from this node's address on the same network.
+        """
+        ip_address = await first_reachable_ip(
+            self.state.topology,
+            self.node_id,
+            self.state.node_network,
+            node_id,
+            admit=lambda address: trusted_fabric_mutation_allowed(address, None),
+        )
+        if ip_address is None:
+            return None
+        host = f"[{ip_address}]" if ":" in ip_address else ip_address
+        return f"http://{host}:52415"
+
+    async def _preservation_forward_url(self) -> str | None:
+        """Return the store host's API URL when preservation runs elsewhere.
+
+        ``None`` keeps a request local: this node has its own owner, or no
+        other node reports owning the canonical store (the local route then
+        answers ``configure_model_store_on_this_host`` as before). The store
+        host is the node whose own artifact-inventory telemetry says it owns
+        the canonical store, never a guess from configured names. A resolved
+        address is reused for 30 seconds so page polling does not probe the
+        fabric on every request.
+        """
+        if self._preservation_provider is not None:
+            return None
+        hosts = sorted(
+            (
+                node_id
+                for node_id, reading in (
+                    self._telemetry_view.node_artifact_inventories.items()
+                )
+                if reading.store_host and node_id != self.node_id
+            ),
+            key=str,
+        )
+        if len(hosts) != 1:
+            return None
+        store_host = hosts[0]
+        cached = self._preservation_forward_cache
+        now = time.monotonic()
+        if cached is not None and cached[0] == store_host and cached[2] > now:
+            return cached[1]
+        base_url = await self._preservation_peer_url_for(store_host)
+        if base_url is None:
+            self._preservation_forward_cache = None
+            raise StoreHostUnreachableError(str(store_host))
+        self._preservation_forward_cache = (store_host, base_url, now + 30.0)
+        return base_url
+
+    async def preservation_host(self) -> PreservationHost:
+        """Refuse absent or stale owners before accepting private controls/effects."""
+        if self._preservation_provider is None:
+            raise PreservationHostError("configure_model_store_on_this_host")
+        owner = await self._preservation_provider()
+        configured = (
+            self._store_client.local_store_path
+            if self._store_client is not None
+            else None
+        )
+        if (
+            configured is None
+            or configured.absolute() != owner.store.store_path.absolute()
+        ):
+            raise PreservationHostError("store_configuration_changed_restart_required")
+        return owner
 
     def set_model_store_runtime(
         self,
@@ -8347,6 +9795,7 @@ class API:
         payload: dict[str, object],
         *,
         timeout_seconds: float | None = None,
+        require_cancel_confirmation: bool = False,
     ) -> CapabilityStreamSession:
         """Open a provider stream and receive output over ``PROVIDER_DATA``."""
 
@@ -8528,13 +9977,27 @@ class API:
                 )
 
         async def cancel_output() -> None:
-            if receive_state.cancellation_scheduled:
+            # Explicit cancellation also owns unread receiver retirement:
+            # closing an unstarted async generator never enters its finally.
+            if receive_state.input_stream is not None:
+                self._schedule_provider_input_close(receive_state.input_stream)
+            self._provider_stream_receivers.pop(call_id, None)
+            output_sender.close()
+            output_receiver.close()
+            if receive_state.cancellation_scheduled and not require_cancel_confirmation:
                 return
             receive_state.cancel_provider = True
             receive_state.cancellation_scheduled = True
             try:
-                await self._cancel_remote_capability_stream(call)
+                if require_cancel_confirmation:
+                    await self._cancel_remote_capability_stream(
+                        call, require_confirmation=True
+                    )
+                else:
+                    await self._cancel_remote_capability_stream(call)
             except Exception as exc:
+                if require_cancel_confirmation:
+                    raise
                 logger.opt(exception=exc).warning(
                     "Best-effort provider stream cancellation failed"
                 )
@@ -8653,8 +10116,10 @@ class API:
             # API teardown may close the task group while DATA is draining.
             return
 
-    async def _cancel_remote_capability_stream(self, call: CapabilityCall) -> None:
-        """Best-effort explicit cancellation for an early-closing caller."""
+    async def _cancel_remote_capability_stream(
+        self, call: CapabilityCall, *, require_confirmation: bool = False
+    ) -> None:
+        """Cancel idempotently; receipt callers require a verified acknowledgement."""
 
         request = CapabilityStreamCancel(
             call_id=call.call_id,
@@ -8662,23 +10127,31 @@ class API:
             target_node=call.target_node,
         )
         if call.target_node == str(self.node_id):
-            await self.cancel_capability_stream(request)
+            result = await self.cancel_capability_stream(request)
+            if require_confirmation and not result.ok:
+                raise OSError("Provider cancellation was not confirmed")
             return
-        with anyio.move_on_after(2.0):
-            base_url = await self._peer_api_url_for(NodeId(call.target_node))
-            if base_url is None:
-                return
-            try:
+        try:
+            with anyio.fail_after(2.0):
+                base_url = await self._peer_api_url_for(NodeId(call.target_node))
+                if base_url is None:
+                    raise OSError("Provider cancellation destination is unavailable")
                 async with httpx.AsyncClient(
                     timeout=httpx.Timeout(timeout=2.0, connect=1.0),
                     verify=False,
                 ) as client:
-                    await client.post(
+                    response = await client.post(
                         f"{base_url}/v1/capabilities/stream/cancel",
                         json=request.model_dump(mode="json"),
                     )
-            except httpx.HTTPError:
-                return
+                    if require_confirmation:
+                        response.raise_for_status()
+                        result = CapabilityResult.model_validate_json(response.content)
+                        if result.call_id != call.call_id or not result.ok:
+                            raise OSError("Provider cancellation was not confirmed")
+        except (httpx.HTTPError, OSError, TimeoutError, ValueError):
+            if require_confirmation:
+                raise OSError("Provider cancellation was not confirmed") from None
 
     async def _empty_capability_stream(
         self,
@@ -8939,8 +10412,8 @@ class API:
 
         The programmatic equivalent of ``POST /v1/embeddings`` for in-process
         callers (extensions receive this via their ``ExtensionContext``).
-        When ``model_id`` is omitted, the first running embedding instance is
-        used. Returns one vector per input text, or ``None`` when no
+        When ``model_id`` is omitted, the running embedding model with the
+        lowest model id is used, so repeated calls agree on one vector space. Returns one vector per input text, or ``None`` when no
         embedding instance is available, the task errors, or the call times
         out. Callers must treat ``None`` as "degrade gracefully": this method
         never raises for serving-availability reasons. Side effect: sends a
@@ -9002,16 +10475,30 @@ class API:
 
         Reads the in-memory shard metadata (like text-model resolution) so
         availability does not depend on model-card cache misses or remote
-        fetches.
+        fetches. Vectors from different models are not comparable, so with
+        several embedding models mounted the choice must not depend on
+        instance ordering: the lowest model id wins, and the ambiguity is
+        logged so callers learn to name the model.
         """
         from skulk.shared.models.model_cards import ModelTask
 
-        for instance in self.state.instances.values():
-            assignments = instance.shard_assignments
-            for shard in assignments.runner_to_shard.values():
-                if ModelTask.TextEmbedding in shard.model_card.tasks:
-                    return assignments.model_id
-        return None
+        candidates = sorted(
+            {
+                instance.shard_assignments.model_id
+                for instance in self.state.instances.values()
+                if any(
+                    ModelTask.TextEmbedding in shard.model_card.tasks
+                    for shard in instance.shard_assignments.runner_to_shard.values()
+                )
+            }
+        )
+        if len(candidates) > 1:
+            logger.warning(
+                f"embed_texts without a model id: {len(candidates)} embedding "
+                f"models are mounted ({', '.join(candidates)}); using "
+                f"{candidates[0]}. Pass model_id for a stable vector space."
+            )
+        return candidates[0] if candidates else None
 
     def stream_events(self) -> StreamingResponse:
         def _generate_json_array(events: Iterable[Event]) -> Iterable[str]:
@@ -9063,10 +10550,16 @@ class API:
     async def image_generations(
         self, request: Request, payload: ImageGenerationTaskParams
     ) -> ImageGenerationResponse | StreamingResponse:
+        """Generate images using the normal least-loaded model placement."""
+        return await self._image_generations(request, payload)
+
+    async def _image_generations(
+        self, request: Request, payload: ImageGenerationTaskParams, *, target_instance_id: InstanceId | None = None
+    ) -> ImageGenerationResponse | StreamingResponse:
         """Handle image generation requests.
 
-        When stream=True and partial_images > 0, returns a StreamingResponse
-        with SSE-formatted events for partial and final images.
+        Native image profiles return SSE finals when stream=True, including with
+        zero previews. Legacy models retain their positive-preview requirement.
         """
         payload = payload.model_copy(
             update={
@@ -9078,11 +10571,13 @@ class API:
         command = ImageGeneration(
             owner_node=self.node_id,
             task_params=payload,
+            target_instance_id=target_instance_id,
         )
+        native = self._validate_image_request(ModelId(payload.model), payload.size, 1 if payload.n is None else payload.n, payload.advanced_params, prompt=payload.prompt, target_instance_id=target_instance_id)
         await self._send(command)
 
         # Check if streaming is requested
-        if payload.stream and payload.partial_images and payload.partial_images > 0:
+        if payload.stream and (native or (payload.partial_images or 0) > 0):
             return StreamingResponse(
                 self._generate_image_stream(
                     request=request,
@@ -9100,6 +10595,45 @@ class API:
             num_images=payload.n or 1,
             response_format=payload.response_format or "b64_json",
         )
+
+    async def instance_image_generations(
+        self,
+        request: Request,
+        response: Response,
+        instance_id: InstanceId,
+        payload: InstanceImageGenerationRequest,
+    ) -> ImageGenerationResponse | StreamingResponse:
+        """Generate on an exact scoped instance, preserving normal output and cancellation.
+
+        All ranks must have known persistent identities within the caller's
+        allowlist. The selected card supplies capability and canvas validation;
+        another replica at the same model alias cannot satisfy the request.
+        """
+        instance = self.state.instances.get(instance_id)
+        if instance is None:
+            raise HTTPException(status_code=404, detail="Requested instance not found")
+        if instance.shard_assignments.model_id != payload.model:
+            raise HTTPException(status_code=409, detail="Instance does not serve the requested model")
+        allowed = set(payload.allowed_node_install_ids)
+        nodes = instance.shard_assignments.node_to_runner
+        if not nodes or any(
+            (identity := self._telemetry_view.node_identities.get(node_id)) is None
+            or identity.node_install_id is None
+            or identity.node_install_id not in allowed
+            for node_id in nodes
+        ):
+            raise HTTPException(status_code=409, detail="Instance is outside the allowed node installation scope")
+        card = self._model_card_for_instance(instance)
+        if card is None or ModelTask.TextToImage not in card.tasks:
+            raise HTTPException(status_code=409, detail="Instance does not support text-to-image generation")
+        generation = ImageGenerationTaskParams.model_validate(
+            payload.model_dump(exclude={"allowed_node_install_ids"})
+        )
+        result = await self._image_generations(request, generation, target_instance_id=instance_id)
+        response.headers["X-Skulk-Instance-Id"] = str(instance_id)
+        if isinstance(result, StreamingResponse):
+            result.headers["X-Skulk-Instance-Id"] = str(instance_id)
+        return result
 
     async def _generate_image_stream(
         self,
@@ -9378,6 +10912,7 @@ class API:
             }
         )
 
+        self._validate_image_request(ModelId(payload.model), payload.size, 1 if payload.n is None else payload.n, payload.advanced_params, prompt=payload.prompt)
         command = ImageGeneration(
             owner_node=self.node_id,
             task_params=payload,
@@ -9393,7 +10928,7 @@ class API:
 
     async def _send_image_edits_command(
         self,
-        image: UploadFile,
+        image: UploadFile | list[UploadFile],
         prompt: str,
         model: ModelId,
         n: int,
@@ -9411,20 +10946,34 @@ class API:
         resolved_model = await self._validate_image_model(model)
         advanced_params = _ensure_seed(advanced_params)
 
-        image_content = await image.read(_VISION_MEDIA_RAW_IMAGE_BYTES + 1)
-        if len(image_content) > _VISION_MEDIA_RAW_IMAGE_BYTES:
-            raise HTTPException(
-                status_code=413,
-                detail="Input image exceeds the per-request media limit",
-            )
-        image_data = base64.b64encode(image_content).decode("utf-8")
+        uploads = image if isinstance(image, list) else [image]
+        native = self._validate_image_request(resolved_model, size, n, advanced_params, len(uploads), prompt=prompt)
+        reference_data: list[bytes] = []
+        encoded_images: list[str] = []
+        input_bytes = 0
+        for upload in uploads:
+            image_content = await upload.read(_VISION_MEDIA_RAW_IMAGE_BYTES - input_bytes + 1)
+            input_bytes += len(image_content)
+            if input_bytes > _VISION_MEDIA_RAW_IMAGE_BYTES:
+                raise HTTPException(status_code=413, detail="Reference images exceed the aggregate media limit")
+            if not image_content:
+                raise HTTPException(status_code=400, detail="Reference images cannot be empty")
+            if native:
+                reference_data.append(image_content)
+            encoded_images.append(base64.b64encode(image_content).decode("ascii"))
+
+        if native:
+            try:
+                validate_reference_images(reference_data)
+            except ValueError as error:
+                raise HTTPException(status_code=400, detail=str(error)) from error
+        reference_data.clear()
 
         image_strength = 0.7 if input_fidelity == "high" else 0.3
 
-        data_chunks = [
-            image_data[i : i + SKULK_MAX_CHUNK_SIZE]
-            for i in range(0, len(image_data), SKULK_MAX_CHUNK_SIZE)
-        ]
+        data_chunks = [(slot, data[offset:offset + SKULK_MAX_CHUNK_SIZE])
+                       for slot, data in enumerate(encoded_images)
+                       for offset in range(0, len(data), SKULK_MAX_CHUNK_SIZE)]
         total_chunks = len(data_chunks)
 
         command = ImageEdits(
@@ -9432,6 +10981,7 @@ class API:
             task_params=ImageEditsTaskParams(
                 image_data="",
                 total_input_chunks=total_chunks,
+                input_image_count=len(uploads),
                 prompt=prompt,
                 model=resolved_model,
                 n=n,
@@ -9448,13 +10998,13 @@ class API:
         )
 
         logger.info(
-            f"Sending input image: {len(image_data)} bytes in {total_chunks} chunks"
+            f"Sending {len(uploads)} input images in {total_chunks} bounded chunks"
         )
         self._stage_vision_media(
             command.command_id,
             resolved_model,
-            [(0, chunk_data) for chunk_data in data_chunks],
-            1,
+            data_chunks,
+            len(uploads),
         )
         try:
             await self._send(command)
@@ -9468,7 +11018,7 @@ class API:
     async def image_edits(
         self,
         request: Request,
-        image: UploadFile = File(...),  # noqa: B008
+        image: UploadFile | None = File(None),  # noqa: B008
         prompt: str = Form(...),
         model: str = Form(...),
         n: int = Form(1),
@@ -9480,8 +11030,11 @@ class API:
         quality: Literal["high", "medium", "low"] = Form("medium"),
         output_format: Literal["png", "jpeg", "webp"] = Form("png"),
         advanced_params: str | None = Form(None),
+        images: list[UploadFile] | None = File(None, alias="image[]"),  # noqa: B008
     ) -> ImageGenerationResponse | StreamingResponse:
         """Handle image editing requests (img2img)."""
+        if (image is None) == (not images):
+            raise HTTPException(status_code=400, detail="Provide one image field or an ordered image[] array")
         # Parse string form values to proper types
         stream_bool = stream.lower() in ("true", "1", "yes")
         partial_images_int = int(partial_images) if partial_images.isdigit() else 0
@@ -9494,7 +11047,7 @@ class API:
                 )
 
         command = await self._send_image_edits_command(
-            image=image,
+            image=image if image is not None else images or [],
             prompt=prompt,
             model=ModelId(model),
             n=n,
@@ -9509,7 +11062,8 @@ class API:
             advanced_params=parsed_advanced_params,
         )
 
-        if stream_bool and partial_images_int > 0:
+        native = self._validate_image_request(ModelId(command.task_params.model), command.task_params.size, n, command.task_params.advanced_params, command.task_params.input_image_count, prompt=prompt)
+        if stream_bool and (native or partial_images_int > 0):
             return StreamingResponse(
                 self._generate_image_stream(
                     request=request,
@@ -9530,7 +11084,7 @@ class API:
     async def bench_image_edits(
         self,
         request: Request,
-        image: UploadFile = File(...),  # noqa: B008
+        image: UploadFile | None = File(None),  # noqa: B008
         prompt: str = Form(...),
         model: str = Form(...),
         n: int = Form(1),
@@ -9540,8 +11094,11 @@ class API:
         quality: Literal["high", "medium", "low"] = Form("medium"),
         output_format: Literal["png", "jpeg", "webp"] = Form("png"),
         advanced_params: str | None = Form(None),
+        images: list[UploadFile] | None = File(None, alias="image[]"),  # noqa: B008
     ) -> BenchImageGenerationResponse:
         """Handle benchmark image editing requests with generation stats."""
+        if (image is None) == (not images):
+            raise HTTPException(status_code=400, detail="Provide one image field or an ordered image[] array")
         parsed_advanced_params: AdvancedImageParams | None = None
         if advanced_params:
             with contextlib.suppress(Exception):
@@ -9550,7 +11107,7 @@ class API:
                 )
 
         command = await self._send_image_edits_command(
-            image=image,
+            image=image if image is not None else images or [],
             prompt=prompt,
             model=ModelId(model),
             n=n,
@@ -10124,9 +11681,11 @@ class API:
             modalities=ModalitiesCapabilitySection.from_model_card(card),
             audio=AudioCapabilitySection.from_model_card(card),
             music=MusicCapabilitySection.from_model_card(card),
+            separation=SeparationCapabilitySection.from_model_card(card),
             tooling=ToolingCapabilitySection.from_model_card(card),
             runtime=RuntimeCapabilitySection.from_model_card(card),
             video=VideoCapabilitySection.from_model_card(card),
+            image=card.image,
             license=LicenseSection.from_model_card(card),
             resolved_capabilities=ResolvedModelCapabilities.from_profile(
                 resolved_profile
@@ -10146,6 +11705,8 @@ class API:
 
     async def _cached_store_installed_records(
         self,
+        *,
+        fetch_timeout: float | None = None,
     ) -> dict[ModelId, InstalledCardRecord]:
         """Return responsive last-known installed truth from the central store.
 
@@ -10154,6 +11715,10 @@ class API:
         an empty registry, replaces the short-lived cache. Failure or timeout
         retains the previous snapshot and lets node-local sidecars cover aliases
         that have never been observed centrally.
+
+        Args:
+            fetch_timeout: Seconds to wait for the store's registry. ``None``
+                is the model list's short wait; a launch passes a longer one.
 
         Returns:
             Valid base installed-card records keyed by exact model alias.
@@ -10177,7 +11742,11 @@ class API:
             try:
                 entries = await asyncio.wait_for(
                     self._store_client.fetch_registry(raise_on_error=True),
-                    timeout=_MODEL_LIST_STORE_FETCH_TIMEOUT_SECONDS,
+                    timeout=(
+                        _MODEL_LIST_STORE_FETCH_TIMEOUT_SECONDS
+                        if fetch_timeout is None
+                        else fetch_timeout
+                    ),
                 )
             except Exception as error:
                 logger.debug(
@@ -10192,6 +11761,11 @@ class API:
                 entries
             )
             self._model_list_store_records_cached_at = time.monotonic()
+            # The node's own inventory pass reads the store once a minute.
+            # This read is a few seconds old at most, so the node that just
+            # asked the store for an update places with the store's new card
+            # without waiting for that pass.
+            record_store_installed_cards(self._model_list_store_records_cache)
             return self._model_list_store_records_cache
 
     @staticmethod
@@ -10216,6 +11790,35 @@ class API:
             cards_by_id[model_id] = record.model_card
 
         return cards, store_installed_records
+
+    async def get_inference_assessment(
+        self,
+        model_id: ModelId,
+        context_tokens: Annotated[int, Query(ge=256, le=1_048_576)] = 8192,
+        concurrent_requests: Annotated[int, Query(ge=1, le=16)] = 1,
+        excluded_node_ids: Annotated[list[NodeId] | None, Query()] = None,
+    ) -> InferenceAssessment:
+        """Assess an authorized model without provisioning or changing cluster state.
+
+        Args:
+            model_id: Known selected artifact alias; no Hub discovery is performed.
+            context_tokens: Input plus output tokens per request.
+            concurrent_requests: Simultaneous requests to size in the dry-run.
+            excluded_node_ids: Operator-excluded nodes for this assessment.
+
+        Returns:
+            Estimated feasibility, candidate resources, evidence and uncertainty.
+        """
+        card = await self._load_authorized_model_card(model_id)
+        return assess_inference(
+            card, InferenceWorkload(context_tokens=context_tokens, concurrent_requests=concurrent_requests),
+            topology=self.state.topology, instances=self.state.instances,
+            network=self.state.node_network, telemetry=self._telemetry_view,
+            runners=self.state.runners,
+            excluded_nodes=set(excluded_node_ids or ()),
+            model_engine_orders=self.state.model_engine_orders,
+            package_needs=self.state.engine_package_needs,
+        )
 
     async def get_model_requirements(
         self,
@@ -10284,6 +11887,419 @@ class API:
             ),
         )
 
+    async def inference_gateway_identity(self) -> dict[str, str]:
+        """Return this host's public inference key, conferring no caller permission."""
+        try:
+            key = await asyncio.to_thread(self._inference_signer.public_key)
+        except (OSError, ValueError):
+            raise HTTPException(503, "Inference gateway key is unavailable") from None
+        return {"contract": "chat.completions@0.1.0", "public_key": key}
+
+    async def _capability_chat_catalogs(self) -> list[ChatCatalog]:
+        """Share bounded discovery among overlapping callers, never later reads."""
+        if self._extensions is None:
+            return []
+        generation = self._chat_catalog_generation
+        deadline = asyncio.get_running_loop().time() + 6
+        try:
+            async with asyncio.timeout(6):
+                await self._chat_catalog_lock.acquire()
+        except TimeoutError:
+            return []
+        try:
+            if generation == self._chat_catalog_generation:
+                # Managed owners can admit only one call at a time. Readers
+                # arriving during this read share its result instead of making
+                # competing calls that falsely withdraw a healthy provider.
+                self._chat_catalog_snapshot = []
+                try:
+                    self._chat_catalog_snapshot = (
+                        await self._read_capability_chat_catalogs(
+                            max(0.0, deadline - asyncio.get_running_loop().time())
+                        )
+                    )
+                finally:
+                    # Failed/cancelled leaders also end their cohort. Waiters
+                    # see its empty result; a later call always reads afresh.
+                    self._chat_catalog_generation += 1
+            now = time.time()
+            return [
+                catalog
+                for catalog in self._chat_catalog_snapshot
+                if catalog.expires_at > now
+            ]
+        finally:
+            self._chat_catalog_lock.release()
+
+    async def _read_capability_chat_catalogs(
+        self, budget_seconds: float
+    ) -> list[ChatCatalog]:
+        """Read one local discovery cohort within its remaining caller budget."""
+        extensions = self._extensions
+        if extensions is None:
+            return []
+        descriptors = extensions.capability_descriptors
+        observed: dict[int, ChatCatalog] = {}
+
+        async def read_catalog(index: int, descriptor: CapabilityDescriptor) -> None:
+            deadline = asyncio.get_running_loop().time() + min(5, budget_seconds)
+            result: CapabilityResult | None = None
+            for attempt in range(3):
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    return
+                result = await self._call_capability(
+                    self.node_id,
+                    descriptor.id,
+                    descriptor.version,
+                    descriptor_revision(descriptor),
+                    {},
+                    # Owner IPC and isolated validation share this whole budget,
+                    # including retries; inference itself is never replayed.
+                    timeout_seconds=remaining,
+                )
+                if result.ok:
+                    break
+                if (
+                    result.error is None
+                    or result.error.code not in {"overloaded", "provider_error"}
+                    or attempt == 2
+                ):
+                    return
+                # A managed owner may still be retiring its previous call. Only
+                # this explicitly cached, read-only discovery can be retried;
+                # a successful empty catalog is authoritative withdrawal.
+                await asyncio.sleep(
+                    min(0.1, max(0.0, deadline - asyncio.get_running_loop().time()))
+                )
+            if result is None or not result.ok or not result.result:
+                return
+            try:
+                catalog = ChatCatalog.model_validate_json(json.dumps(result.result))
+            except ValueError:
+                return
+            if catalog.expires_at <= time.time():
+                return
+            if not any(
+                item.id == catalog.callable_id
+                and item.version == catalog.callable_version
+                and descriptor_revision(item) == catalog.descriptor_revision
+                and item.io_mode
+                == (
+                    "bidirectional"
+                    if catalog.contract == STREAMED_CHAT_GATEWAY_CONTRACT
+                    else "server_streaming"
+                )
+                and (item.annotations or {}).get("inference.contract")
+                == catalog.contract
+                and (item.annotations or {}).get("inference.authorization")
+                == (
+                    "gateway.ed25519@0.2.0"
+                    if catalog.contract == STREAMED_CHAT_GATEWAY_CONTRACT
+                    else "gateway.ed25519@0.1.0"
+                )
+                for item in descriptors
+            ):
+                return
+            metadata_owner = extensions.call_handler(descriptor.qualified_id)
+            chat_owner = extensions.stream_handler(
+                f"{catalog.callable_id}@{catalog.callable_version}"
+            )
+            if (
+                metadata_owner is None
+                or chat_owner is None
+                or id(metadata_owner[1]) != id(chat_owner[1])
+            ):
+                return
+            observed[index] = catalog
+
+        # At most eight concurrent cached reads prevent ordering behind slow
+        # providers from starving a healthy destination. Retain completed reads
+        # even if the aggregate budget cancels the remaining handlers.
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(budget_seconds):
+                async with asyncio.TaskGroup() as tasks:
+                    for index, descriptor in enumerate(
+                        [
+                            item
+                            for item in descriptors
+                            if item.io_mode == "unary"
+                            and (item.annotations or {}).get("inference.catalog")
+                            in {CHAT_GATEWAY_CONTRACT, STREAMED_CHAT_GATEWAY_CONTRACT}
+                        ][:8]
+                    ):
+                        tasks.create_task(read_catalog(index, descriptor))
+        catalogs: list[ChatCatalog] = []
+        for index in sorted(observed):
+            catalog = observed[index]
+            existing = next(
+                (
+                    i
+                    for i, c in enumerate(catalogs)
+                    if c.callable_id == catalog.callable_id
+                ),
+                None,
+            )
+            if existing is None:
+                catalogs.append(catalog)
+            elif catalog.contract == STREAMED_CHAT_GATEWAY_CONTRACT:
+                # One model address survives negotiation; new calls prefer v2.
+                # An admitted request is never retried on the legacy callable.
+                catalogs[existing] = catalog
+        return catalogs
+
+    async def _capability_chat_completions(
+        self,
+        payload: ChatCompletionRequest,
+        request: Request,
+        *,
+        raw: bytes | None = None,
+        continuation_header: str | None = None,
+    ) -> StreamingResponse:
+        """Dispatch one direct-owner chat through an independently guarded capability."""
+        try:
+            catalogs = await self._capability_chat_catalogs()
+        except TimeoutError:
+            raise HTTPException(503, "Capability model discovery timed out") from None
+        selected = next(
+            (
+                (catalog, model)
+                for catalog in catalogs
+                for model in catalog.models
+                if catalog.model_id(model) == str(payload.model)
+            ),
+            None,
+        )
+        if selected is None:
+            raise HTTPException(
+                404, "Capability model is unavailable or no longer delegated"
+            )
+        catalog, model = selected
+        if (
+            payload.inference_policy == "local_only"
+            and catalog.processing_domain != "local"
+        ) or (
+            payload.inference_policy == "included_only"
+            and catalog.usage not in {"none", "included_only"}
+        ):
+            raise HTTPException(403, "Hard inference policy excludes this capability")
+        from pydantic import JsonValue, TypeAdapter
+
+        proof = None
+        if continuation_header is not None:
+            if raw is None:
+                raise HTTPException(400, "Missing exact continuation body")
+            try:
+                proof = read_continuation_proof(continuation_header, raw)
+            except ValueError:
+                raise HTTPException(400, "Invalid continuation proof or body") from None
+            descriptor = self._chat_continuation_descriptor(catalog)
+            if descriptor is None:
+                raise HTTPException(
+                    409, "Selected capability has no continuation contract"
+                )
+            expected = ContinuationTarget(
+                target_node=catalog.target_node,
+                callable_id=descriptor.id,
+                descriptor_revision=descriptor_revision(descriptor),
+                model=model.id,
+            )
+            if proof.request.target != expected:
+                raise HTTPException(
+                    409, "Continuation destination changed or does not match"
+                )
+            signed = dict[str, object](proof.model_dump(mode="json"))
+            media_body = raw
+            callable_id, callable_version, revision = (
+                descriptor.id,
+                descriptor.version,
+                descriptor_revision(descriptor),
+            )
+        else:
+            body = TypeAdapter(dict[str, JsonValue]).validate_json(
+                payload.model_dump_json(exclude_none=True, exclude_unset=True)
+            )
+            body.pop("model", None)
+            try:
+                signed, media_body = await asyncio.to_thread(
+                    self._inference_signer.prepare, catalog, model.id, body
+                )
+            except (OSError, ValueError):
+                raise HTTPException(
+                    503, "Inference gateway key is unavailable"
+                ) from None
+            callable_id, callable_version, revision = (
+                catalog.callable_id,
+                catalog.callable_version,
+                catalog.descriptor_revision,
+            )
+        session = await self._stream_capability(
+            self.node_id,
+            callable_id,
+            callable_version,
+            revision,
+            signed,
+            timeout_seconds=150,
+        )
+        if not session.open_result.ok:
+            raise HTTPException(503, "Capability inference could not start")
+        if media_body is not None:
+            try:
+                await send_chat_body(session, media_body, request.is_disconnected)
+            except (
+                RuntimeError,
+                ValueError,
+                TimeoutError,
+                BrokenResourceError,
+                ClosedResourceError,
+            ):
+                raise HTTPException(
+                    503, "Capability request input could not complete"
+                ) from None
+        return StreamingResponse(
+            chat_response(
+                session,
+                model=str(payload.model),
+                stream=payload.stream,
+                include_usage=payload.stream_options is not None
+                and payload.stream_options.include_usage,
+                continuation=proof,
+            ),
+            media_type="text/event-stream" if payload.stream else "application/json",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+
+    def _chat_continuation_descriptor(
+        self, catalog: ChatCatalog
+    ) -> CapabilityDescriptor | None:
+        """Resolve one explicit same-provider relationship without vendor inference."""
+        if (
+            self._extensions is None
+            or catalog.contract != STREAMED_CHAT_GATEWAY_CONTRACT
+        ):
+            return None
+        chat_id = f"{catalog.callable_id}@{catalog.callable_version}"
+        chat = self._extensions.stream_handler(chat_id)
+        if chat is None or descriptor_revision(chat[2]) != catalog.descriptor_revision:
+            return None
+        matches: list[CapabilityDescriptor] = []
+        for descriptor in self._extensions.capability_descriptors:
+            annotations = descriptor.annotations or {}
+            if (
+                descriptor.io_mode != "bidirectional"
+                or descriptor.version != "0.1.0"
+                or annotations.get("inference.contract") != CONTINUATION_CONTRACT
+                or annotations.get("inference.authorization") != "caller.ed25519@0.1.0"
+                or annotations.get("inference.chat") != chat_id
+            ):
+                continue
+            handler = self._extensions.stream_handler(descriptor.qualified_id)
+            if handler is not None and handler[1] is chat[1]:
+                matches.append(descriptor)
+        return matches[0] if len(matches) == 1 else None
+
+    async def capability_continuation_receipt(
+        self,
+        payload: ReceiptProof,
+        request: Request,
+        native_model: Annotated[
+            str | None,
+            Query(
+                max_length=768,
+                description="Exact discovered native model address. Omission selects the legacy owner-only transport; no fallback occurs.",
+            ),
+        ] = None,
+    ) -> ReceiptOutcome | Response:
+        """Authenticate an exact public receipt lookup without generating text.
+
+        Args:
+            payload: Fresh independently signed receipt-domain client proof.
+            request: Current direct-owner API authorization context.
+
+        Returns:
+            A content-free receipt or fixed capability refusal after clean EOF.
+        """
+        if native_model is not None:
+            return await self._native_chat_gateway.receipt(
+                payload, request, native_model
+            )
+        await authorize_plugin_owner_request(request)
+        try:
+            check_admission_deadline(payload.request.expires_at)
+        except ValueError:
+            raise HTTPException(400, "Invalid receipt admission deadline") from None
+        target = payload.request.target
+        descriptor = next(
+            (
+                candidate
+                for catalog in await self._capability_chat_catalogs()
+                if catalog.target_node == target.target_node
+                and any(model.id == target.model for model in catalog.models)
+                if (candidate := self._chat_continuation_descriptor(catalog))
+                is not None
+                and candidate.id == target.callable_id
+                and descriptor_revision(candidate) == target.descriptor_revision
+            ),
+            None,
+        )
+        if descriptor is None:
+            raise HTTPException(
+                409, "Continuation destination is unavailable or changed"
+            )
+        session = await self._stream_capability(
+            self.node_id,
+            descriptor.id,
+            descriptor.version,
+            descriptor_revision(descriptor),
+            dict[str, object](payload.model_dump(mode="json")),
+            timeout_seconds=30,
+            require_cancel_confirmation=True,
+        )
+        if not session.open_result.ok:
+            raise HTTPException(503, "Continuation receipt lookup could not start")
+        return await continuation_receipt_response(
+            session, payload, request.is_disconnected
+        )
+
+    def _chat_continuation_metadata(
+        self, catalog: ChatCatalog, model: str
+    ) -> dict[str, JsonValue]:
+        """Expose only an explicit public destination for separately approved clients."""
+        descriptor = self._chat_continuation_descriptor(catalog)
+        if descriptor is None:
+            return {}
+        return {
+            "continuation": {
+                "contract": CONTINUATION_CONTRACT,
+                "authorization": "caller.ed25519@0.1.0",
+                "callable_version": descriptor.version,
+                "proof_header": "Skulk-Continuation-Proof",
+                "receipt_path": "/v1/chat/continuation/receipt",
+                "target": {
+                    "target_node": catalog.target_node,
+                    "callable_id": descriptor.id,
+                    "descriptor_revision": descriptor_revision(descriptor),
+                    "model": model,
+                },
+            }
+        }
+
+    async def get_models_route(
+        self,
+        request: Request,
+        response: Response,
+        status: str | None = Query(default=None),
+    ) -> ModelList:
+        """Compose ordinary entries with this request's authorized native models."""
+        response.headers["cache-control"] = "no-store"
+        response.headers["pragma"] = "no-cache"
+        models = await self.get_models(status)
+        if status == "downloaded":
+            return models
+        return ModelList(
+            data=[*models.data, *await self._native_chat_gateway.models(request)]
+        )
+
     async def get_models(self, status: str | None = Query(default=None)) -> ModelList:
         """Return available models with cluster-authoritative installed state.
 
@@ -10337,8 +12353,37 @@ class API:
                     tags=["system", "steward"],
                     tasks=["TextGeneration"],
                     system_role="steward",
+                    catalog_source="bundled",
                 )
             )
+        if status != "downloaded":
+            try:
+                catalogs = await self._capability_chat_catalogs()
+            except TimeoutError:
+                catalogs = []
+            for catalog in catalogs:
+                entries.extend(
+                    ModelListModel(
+                        id=catalog.model_id(model),
+                        name=model.name,
+                        owned_by="capability",
+                        description="Owner-delegated inference capability",
+                        tasks=["TextGeneration"],
+                        tags=["capability", catalog.processing_domain],
+                        catalog_source="bundled",
+                        inference_capability={
+                            **self._chat_continuation_metadata(catalog, model.id),
+                            "contract": catalog.contract,
+                            "processing_domain": catalog.processing_domain,
+                            "usage": catalog.usage,
+                            "usage_label": catalog.usage_label,
+                            "usage_url": catalog.usage_url,
+                            "expires_at": catalog.expires_at,
+                            "features": list(model.features),
+                        },
+                    )
+                    for model in catalog.models
+                )
         return ModelList(data=entries)
 
     async def list_remote_code_approvals(self) -> list[RemoteCodeApprovalView]:
@@ -10605,6 +12650,44 @@ class API:
         )
 
     @classmethod
+    def _require_cluster_peer_read(cls, request: Request) -> None:
+        """Allow an internal read from another node over any link they share.
+
+        Everything the operator mutation policy admits is admitted. So is a
+        direct, Origin-less request from an on-link or IPv6 private peer,
+        which is how a Thunderbolt-only cluster reaches its peers; browsers
+        always send Origin on cross-origin requests, so no web page gains
+        access this way.
+        """
+        try:
+            cls._require_operator_mutation(request)
+            return
+        except HTTPException:
+            pass
+        client_host = request.client.host if request.client is not None else None
+        forwarding_headers_present = any(
+            raw_name.lower() == b"forwarded"
+            or raw_name.lower().startswith(b"x-forwarded-")
+            or raw_name.lower()
+            in {b"x-real-ip", b"cf-connecting-ip", b"true-client-ip"}
+            for raw_name, _raw_value in request.headers.raw
+        )
+        if trusted_fabric_peer_read_allowed(
+            client_host,
+            request.headers.get("origin"),
+            forwarding_headers_present=forwarding_headers_present,
+        ):
+            return
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "This internal read requires a direct loopback or trusted-fabric "
+                "connection (private LAN, CGNAT, link-local, or IPv6 unique "
+                "local), or an authenticated operator-gateway credential"
+            ),
+        )
+
+    @classmethod
     def _operator_mutation_allowed(cls, request: Request) -> bool:
         """Return whether a request may originate steward proposals."""
         try:
@@ -10748,6 +12831,11 @@ class API:
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        # A card this release is too old for would be persisted and then
+        # skipped on every load; refuse it here with the reason instead.
+        floor_reason = card_requires_newer_skulk(payload.model_card)
+        if floor_reason is not None:
+            raise HTTPException(status_code=422, detail=floor_reason)
         card = self._unsigned_exact_custom_card(
             payload.model_card,
             qualification_only=qualification_service,
@@ -11033,6 +13121,13 @@ class API:
         )
 
     async def run(self):
+        """Run API tasks and all listeners until shutdown, then retire shared custody.
+
+        Own extension hooks, event channels and the native inference broker for
+        the API's full lifetime. Individual relay listener shutdowns do not end
+        that lifetime. Final cleanup drains the broker after listeners stop,
+        including when startup fails before serving begins.
+        """
         shutdown_ev = anyio.Event()
 
         try:
@@ -11054,6 +13149,8 @@ class API:
                 tg.start_soon(self._apply_vision_media_transport)
                 tg.start_soon(self._apply_output_media)
                 tg.start_soon(self._sweep_video_jobs)
+                tg.start_soon(self._music_edit_service.sweep)
+                tg.start_soon(self._separation_service.sweep)
                 tg.start_soon(self._sweep_pending_speech_media)
                 tg.start_soon(self._sweep_pending_trace_data)
                 tg.start_soon(self._sweep_pending_vision_media)
@@ -11084,22 +13181,34 @@ class API:
                     with anyio.CancelScope(shield=True):
                         shutdown_ev.set()
         finally:
-            if self._extensions is not None:
-                await self._extensions.run_shutdown_hooks()
-            if self._event_log is not None:
-                self._event_log.close()
-            self.command_sender.close()
-            self.event_receiver.close()
+            try:
+                await self.close_inference_services()
+            finally:
+                if self._extensions is not None:
+                    await self._extensions.run_shutdown_hooks()
+                if self._event_log is not None:
+                    self._event_log.close()
+                self.command_sender.close()
+                self.event_receiver.close()
+
+    async def close_inference_services(self) -> None:
+        """Close native, music-edit and separation brokers after all listeners stop.
+
+        Drain every sibling despite a close failure or outer cancellation, then
+        propagate any close failure. Call only after listener requests drain.
+        """
+        # A failed close must not leave another broker holding calls or media.
+        with anyio.CancelScope(shield=True):
+            try:
+                await self._native_inference_service.close()
+            finally:
+                try:
+                    await self._music_edit_service.close()
+                finally:
+                    await self._separation_service.close()
 
     async def run_api(self, ev: anyio.Event):
-        cfg = Config()
-        cfg.bind = [f"0.0.0.0:{self.port}"]
-        # nb: shared.logging needs updating if any of this changes
-        cfg.accesslog = None
-        cfg.errorlog = "-"
-        cfg.logger_class = InterceptLogger
-        cfg.websocket_max_message_size = REALTIME_WEBSOCKET_MAX_MESSAGE_BYTES
-        cfg.websocket_ping_interval = 20.0
+        cfg = create_local_api_server_config(self.port)
         with anyio.CancelScope(shield=True):
             await serve(
                 cast(ASGIFramework, self.app),
@@ -11129,15 +13238,11 @@ class API:
         # Validate protected TLS material before opening a listener or carrier
         # lane. Hypercorn loads the same exact certificate and key paths below.
         configuration.server_ssl_context()
-        cfg = Config()
-        cfg.bind = [f"127.0.0.1:{configuration.operator_api_port}"]
-        cfg.certfile = str(configuration.certificate_path)
-        cfg.keyfile = str(configuration.private_key_path)
-        cfg.accesslog = None
-        cfg.errorlog = "-"
-        cfg.logger_class = InterceptLogger
-        cfg.websocket_max_message_size = REALTIME_WEBSOCKET_MAX_MESSAGE_BYTES
-        cfg.websocket_ping_interval = 20.0
+        cfg = create_operator_relay_server_config(
+            configuration.operator_api_port,
+            configuration.certificate_path,
+            configuration.private_key_path,
+        )
         protected_app = OperatorGatewayAuthorization(
             self.app,
             service,
@@ -11347,6 +13452,12 @@ class API:
                     self._mark_realtime_task_released(released_task.command_id)
                 if released_task is not None:
                     self._note_music_task_terminal(released_task)
+                    # Terminal receipts cannot be replaced by later frames; retain
+                    # the ordered failure cause before cleanup supplies a fallback.
+                    if isinstance(released_task, task_types.MusicEditing) and released_task.task_status in {task_types.TaskStatus.Failed, task_types.TaskStatus.Cancelled}:
+                        await self._music_edit_service.fail(released_task.command_id, released_task.error_message or "Music edit task failed or was cancelled.", cancel=released_task.task_status == task_types.TaskStatus.Cancelled)
+                    if isinstance(released_task, task_types.AudioSeparation) and released_task.task_status in {task_types.TaskStatus.Failed, task_types.TaskStatus.Cancelled}:
+                        await self._separation_service.fail(released_task.command_id, released_task.error_message or "Separation task failed or was cancelled.", cancel=released_task.task_status == task_types.TaskStatus.Cancelled)
 
                 if isinstance(
                     event,
@@ -11365,10 +13476,16 @@ class API:
                 record_membership_from_event(self._telemetry_view, event)
 
                 if isinstance(event, TaskCreated):
+                    if isinstance(event.task, task_types.MusicEditing):
+                        await self._music_edit_service.observe_task(event.task)
+                    if isinstance(event.task, task_types.AudioSeparation):
+                        await self._separation_service.observe_task(event.task)
                     self._record_video_output_source(event.task)
                     self._record_music_output_source(event.task)
                     if isinstance(event.task, task_types.MusicGeneration):
-                        self._music_jobs.update(event.task.command_id, status="in_progress")
+                        self._music_jobs.update(
+                            event.task.command_id, status="in_progress"
+                        )
                     self._dispatch_pending_speech_media(event.task)
                     self._dispatch_pending_vision_media(event.task)
 
@@ -11380,6 +13497,50 @@ class API:
                     if waiter is not None:
                         self._audio_cpp_prepare_results[event.request_id] = event
                         waiter.set()
+
+                if (
+                    isinstance(event, EnginePackageChangeCompleted)
+                    and event.owner_node == self.node_id
+                ):
+                    change_waiter = self._engine_change_events.get(event.request_id)
+                    if change_waiter is not None:
+                        self._engine_change_results[event.request_id] = event
+                        change_waiter.set()
+
+                if (
+                    isinstance(event, EnginePackagePinSet)
+                    and event.mutation_command_id is not None
+                ):
+                    pin_waiter = self._engine_pin_events.get(event.mutation_command_id)
+                    if pin_waiter is not None:
+                        self._engine_pin_results[event.mutation_command_id] = event
+                        pin_waiter.set()
+
+                if isinstance(event, EnginePackagePinRefused):
+                    pin_waiter = self._engine_pin_events.get(event.mutation_command_id)
+                    if pin_waiter is not None:
+                        self._engine_pin_results[event.mutation_command_id] = event
+                        pin_waiter.set()
+
+                if isinstance(event, EnginePackageOperationCompleted):
+                    self._record_api_engine_operation(event.operation)
+                    if event.resources is not None and (
+                        event.target_node in self._telemetry_view.node_resources
+                        or event.target_node in self.state.topology.list_nodes()
+                    ):
+                        self._telemetry_view.node_resources[event.target_node] = (
+                            event.resources
+                        )
+                    if event.owner_node == self.node_id:
+                        op_waiter = self._engine_operation_events.get(event.request_id)
+                        if op_waiter is not None:
+                            self._engine_operation_results[event.request_id] = event
+                            op_waiter.set()
+
+                if isinstance(event, DemucsPreparationCompleted):
+                    self._demucs_mount_preparer.record(event)
+                if isinstance(event, AceStepPreparationCompleted):
+                    self._ace_step_mount_preparer.record(event)
 
                 # Output chunks no longer travel the event log — they arrive on
                 # the data plane (#279 Phase 2), demuxed by _apply_data.
@@ -11702,6 +13863,22 @@ class API:
                     scheduler=engine.scheduler,
                     steps=engine.steps,
                     seed=engine.seed,
+                    pipeline=engine.pipeline,
+                    decoder=engine.decoder,
+                    guidance=engine.guidance,
+                    stage_lora_strengths=dict(engine.stage_lora_strengths),
+                    stage_samplers=dict(engine.stage_samplers),
+                    guidance_video_rescale=engine.guidance_video_rescale,
+                    guidance_audio_rescale=engine.guidance_audio_rescale,
+                    temporal_upscalings=engine.temporal_upscalings,
+                    generated_keyframe_interval=engine.generated_keyframe_interval,
+                    duration=engine.duration,
+                    audio_conditioning=engine.audio_conditioning,
+                    editing=engine.editing,
+                    inpainting=engine.inpainting,
+                    prompt_relay=engine.prompt_relay,
+                    union_control=engine.union_control,
+                    motion_tracks=engine.motion_tracks,
                     video_shift=engine.video_shift,
                     audio_shift=engine.audio_shift,
                     adapter=engine.adapter,
@@ -11848,10 +14025,12 @@ class API:
             ("first_frame", "first_frame"),
             ("last_frame", "last_frame"),
             ("keyframe", "keyframe"),
+            ("audio_source", "reference"),
             ("reference", "reference"),
             ("control", "control"),
             ("mask", "mask"),
             ("source_video", "source"),
+            ("motion_track_data", "motion_tracks"),
         )
         recognized = {field_name for field_name, _role in fields}
         keyframe_times = _keyframe_times(form)
@@ -11868,6 +14047,8 @@ class API:
                 detail="keyframe_at values must match the keyframe parts one to one",
             )
         for key, value in form.multi_items():
+            if key == "audio_source" and form.get("audio_conditioning") is None:
+                raise HTTPException(status_code=400, detail="audio_source requires explicit audio_conditioning controls")
             if isinstance(value, StarletteUploadFile) and key not in recognized:
                 # A misspelled part would otherwise vanish and the request
                 # would run an expensive unconditioned render.
@@ -11875,8 +14056,8 @@ class API:
                     status_code=400,
                     detail=(
                         f"{key} is not an attachment field; use input_reference, "
-                        "first_frame, last_frame, keyframe, reference, control, "
-                        "mask, or source_video"
+                        "first_frame, last_frame, keyframe, audio_source, reference, control, "
+                        "mask, source_video, or motion_track_data"
                     ),
                 )
         try:
@@ -11914,8 +14095,8 @@ class API:
                         detail=f"at most {MAX_VIDEO_REFERENCES} attachments are accepted",
                     )
                 media_type = (upload.content_type or "").lower()
-                kind = media_type.split("/", 1)[0]
-                if kind not in ("image", "video", "audio"):
+                kind = "data" if field_name == "motion_track_data" and media_type == "application/json" else media_type.split("/", 1)[0]
+                if kind not in ("image", "video", "audio", "data"):
                     raise HTTPException(
                         status_code=400,
                         detail=(
@@ -11923,7 +14104,9 @@ class API:
                             "content type"
                         ),
                     )
-                attachment = await self._read_video_attachment(upload, remaining)
+                if field_name == "audio_source" and kind != "audio":
+                    raise HTTPException(status_code=400, detail="audio_source must declare an audio content type")
+                attachment = await self._read_video_attachment(upload, min(remaining, MAX_MOTION_TRACK_BYTES) if role == "motion_tracks" else remaining)
                 if attachment.size_bytes == 0:
                     raise HTTPException(
                         status_code=400, detail=f"{field_name} is empty"
@@ -12014,7 +14197,7 @@ class API:
                 status_code=400, detail=f"{create.model} is not a video model"
             )
         seconds = (
-            create.seconds if create.seconds is not None else card.video.min_seconds
+            create.seconds if create.seconds is not None else card.video.max_seconds if create.duration == "auto" else card.video.min_seconds
         )
         try:
             params = VideoGenerationTaskParams(
@@ -12029,6 +14212,20 @@ class API:
                 lora=create.lora,
                 lora_strength=create.lora_strength,
                 audio=create.audio,
+                audio_conditioning=create.audio_conditioning,
+                editing=create.editing,
+                inpainting=create.inpainting,
+                prompt_relay=create.prompt_relay,
+                union_control=create.union_control,
+                motion_tracks=create.motion_tracks,
+                pipeline=create.pipeline,
+                decoder=create.decoder,
+                negative_prompt=create.negative_prompt,
+                guidance=create.guidance,
+                temporal_upscalings=create.temporal_upscalings,
+                generated_keyframe_interval=create.generated_keyframe_interval,
+                duration=create.duration,
+                duration_min_seconds=create.duration_min_seconds,
                 sampler=create.sampler,
                 scheduler=create.scheduler,
                 video_shift=create.video_shift,
@@ -12048,6 +14245,15 @@ class API:
             raise HTTPException(
                 status_code=400, detail=_validation_detail(error)
             ) from error
+        for spec, attachment in zip(references, attachments, strict=True):
+            if spec.role != "motion_tracks":
+                continue
+            try:
+                tracks = VideoMotionTrackData.model_validate_json(b"".join(attachment.chunks))
+            except ValueError as error:
+                raise HTTPException(status_code=400, detail="motion_track_data must contain bounded version-1 trajectories on the complete output timeline") from error
+            if tracks.frame_count != card.video.frame_count_for_seconds(seconds):
+                raise HTTPException(status_code=400, detail="motion_track_data frame_count must equal the requested model timeline")
         embeddings = {
             companion.name
             for companion in card.video.companions
@@ -12064,7 +14270,14 @@ class API:
                 ),
             )
         steering = [
-            spec.role for spec in params.references if spec.role in VIDEO_STRUCTURAL_ROLES
+            spec.role for spec in params.references
+            if spec.role in VIDEO_STRUCTURAL_ROLES
+            and not (card.family == "ltx-2.5" and (
+                (spec.role == "source" and params.editing is not None)
+                or (spec.role in ("source", "mask") and params.inpainting is not None)
+                or (spec.role == "control" and params.union_control is not None)
+                or (spec.role == "motion_tracks" and params.motion_tracks is not None)
+            ))
         ]
         if steering:
             # A control clip or a mask means nothing without the card's
@@ -12538,6 +14751,10 @@ class API:
             raise HTTPException(
                 status_code=400, detail=f"{params.model} is not a video model"
             )
+        try:
+            params.validate_family(card.family, card.video)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
         mode = params.implied_mode()
         if mode not in card.video.modes:
             raise HTTPException(
@@ -12581,7 +14798,7 @@ class API:
         # A control clip, a mask and its source steer the ControlNet; they are
         # not references and the card's reference limits do not count them.
         conditioning = [
-            spec for spec in params.references if spec.role not in VIDEO_STRUCTURAL_ROLES
+            spec for spec in params.references if spec.role not in VIDEO_STRUCTURAL_ROLES or (params.editing is not None and spec.role == "source")
         ]
         if limits is not None:
             counts = {
@@ -12803,6 +15020,14 @@ class API:
                     "cancelled",
                 ):
                     continue
+                if packet.purpose == "music_edit":
+                    if (edit_service := self._music_edit_api()) is not None:
+                        await edit_service.receive_output(packet)
+                    continue
+                if packet.purpose.startswith("separation_"):
+                    if (service := self._separation_api()) is not None:
+                        await service.receive_output(packet)
+                    continue
                 if packet.purpose == "music":
                     await self._receive_music_output_media(packet)
                     continue
@@ -12950,8 +15175,16 @@ class API:
     async def _apply_output_media_packet(self, packet: OutputMediaPacket) -> None:
         """Apply one lifecycle frame to the job's assembly and settlement."""
 
+        purpose = packet.purpose
+        if purpose not in ("video", "thumbnail", "music"):
+            # Native stem streams have their own complete-set owner. They must
+            # never mutate the existing video/music assembly on a reused ID.
+            await self._send_output_media_terminal(
+                packet.transport_failure("output purpose does not belong to this assembly")
+            )
+            return
         command_id = packet.command_id
-        key = (command_id, packet.purpose)
+        key = (command_id, purpose)
         try:
             if packet.kind == "opened":
                 assert packet.total_bytes is not None
@@ -12965,7 +15198,7 @@ class API:
                 )
                 evicted = self._video_store.open_assembly(
                     command_id,
-                    packet.purpose,
+                    purpose,
                     content_type=packet.content_type,
                     total_bytes=packet.total_bytes,
                     total_chunks=packet.total_chunks,
@@ -12989,11 +15222,11 @@ class API:
                     await self._apply_output_media_packet(held)
             elif packet.kind == "chunk":
                 self._video_store.append(
-                    command_id, packet.purpose, packet.sequence, packet.data
+                    command_id, purpose, packet.sequence, packet.data
                 )
                 completion = self._pending_output_completions.get(key)
                 if completion is not None and self._video_store.assembly_complete(
-                    command_id, packet.purpose
+                    command_id, purpose
                 ):
                     self._pending_output_completions.pop(key, None)
                     await self._apply_output_media_packet(completion)
@@ -13001,9 +15234,9 @@ class API:
                 assert packet.sha256 is not None
                 assert packet.total_chunks is not None
                 if self._video_store.has_open_assembly(
-                    command_id, packet.purpose
+                    command_id, purpose
                 ) and not self._video_store.assembly_complete(
-                    command_id, packet.purpose
+                    command_id, purpose
                 ):
                     # The gossipsub fallback can deliver the completion ahead
                     # of a chunk. Hold it until the assembly fills; the media
@@ -13012,7 +15245,7 @@ class API:
                     return
                 stored = self._video_store.commit(
                     command_id,
-                    packet.purpose,
+                    purpose,
                     sha256=packet.sha256,
                     total_chunks=packet.total_chunks,
                 )
@@ -13074,6 +15307,18 @@ class API:
 
         return self._video_output_sources.get(command_id)
 
+    async def _send_separation_output_terminal(self, packet: OutputMediaPacket) -> None:
+        """Admit separation control or propagate failure to its bounded owner.
+
+        Separation completion and quota release depend on ACK admission. Its
+        control task owns the deadline, so neither channel errors nor caller
+        cancellation may become a successful best-effort return here.
+        """
+        sender = self._output_media_packet_sender
+        if sender is None:
+            raise ClosedResourceError
+        await sender.send(packet)
+
     async def _send_output_media_terminal(self, packet: OutputMediaPacket) -> None:
         """Send one reverse terminal without letting a stuck peer pin the loop."""
 
@@ -13112,6 +15357,14 @@ class API:
             return
         with self._vision_media_packet_receiver as packets:
             async for packet in packets:
+                if packet.payload == "music_edit_source":
+                    if (edit_service := self._music_edit_api()) is not None:
+                        await edit_service.receive_source(packet)
+                    continue
+                if packet.payload == "separation_source":
+                    if (service := self._separation_api()) is not None:
+                        await service.receive_source(packet)
+                    continue
                 if (
                     packet.target_node != self.node_id
                     or packet.command_id not in self._vision_media_commands
@@ -13326,12 +15579,76 @@ class API:
                     ),
                 )
 
+    def _music_edit_queues(self) -> dict[CommandId, Sender[MusicEditingChunk | ErrorChunk]]:
+        """Return only native edit metadata queues, including lightweight host fixtures."""
+        queues: dict[CommandId, Sender[MusicEditingChunk | ErrorChunk]] = getattr(self, "_music_edit_generation_queues", {})
+        return queues
+
+    def _music_edit_api(self) -> MusicEditAPI | None:
+        """Observe the native edit owner without creating files or execution."""
+        service: MusicEditAPI | None = getattr(self, "_music_edit_service", None)
+        return service
+
+    async def _send_music_edit_command(self, command: Command, session: SystemId) -> None:
+        """Keep accepted edits in their original session; cancellation never replays."""
+        if isinstance(command, TaskCancelled) and command.cancelled_command_id in self._music_edit_queues():
+            self._cancelled_command_ids.add(command.cancelled_command_id)
+        await self._send(command, expected_session=session)
+
+    def _open_music_edit_queue(self, identifier: CommandId) -> Receiver[MusicEditingChunk | ErrorChunk]:
+        """Register edit DATA before submitting its immutable command."""
+        return self._open_stream_queue(self._music_edit_queues(), identifier)
+
+    async def _finalize_music_edit_command(self, identifier: CommandId, session: SystemId) -> None:
+        """Retire an edit stream without finishing it against a replacement master."""
+        queues = self._music_edit_queues()
+        if self._system_id != session:
+            queues.pop(identifier, None)
+            return
+        await self._finalize_command_stream(identifier, cast(dict[CommandId, Sender[object]], queues))
+
+    def _separation_queues(self) -> dict[CommandId, Sender[SeparationChunk | ErrorChunk]]:
+        """Return this endpoint family's queues, including lightweight API fixtures."""
+        queues: dict[CommandId, Sender[SeparationChunk | ErrorChunk]] = getattr(self, "_separation_generation_queues", {})
+        return queues
+
+    def _separation_api(self) -> SeparationAPI | None:
+        """Observe the installed separation owner without creating file effects."""
+        service: SeparationAPI | None = getattr(self, "_separation_service", None)
+        return service
+
+    async def _send_separation_command(self, command: Command, session: SystemId) -> None:
+        """Keep a submitted edit bound to its original cluster session."""
+        if isinstance(command, TaskCancelled) and command.cancelled_command_id in self._separation_queues():
+            self._cancelled_command_ids.add(command.cancelled_command_id)
+        await self._send(command, expected_session=session)
+
+    async def _send_separation_source(self, packet: VisionMediaPacket) -> None:
+        """Publish bounded source bytes on the existing addressed input plane."""
+        if self._vision_media_packet_sender is None:
+            raise ClosedResourceError
+        await self._vision_media_packet_sender.send(packet)
+
+    def _open_separation_queue(self, identifier: CommandId) -> Receiver[SeparationChunk | ErrorChunk]:
+        """Register metadata output before publishing the separation command."""
+        return self._open_stream_queue(self._separation_queues(), identifier)
+
+    async def _finalize_separation_command(self, identifier: CommandId, session: SystemId) -> None:
+        """Close one metadata stream without finishing it in a replacement session."""
+        queues = self._separation_queues()
+        if self._system_id != session:
+            queues.pop(identifier, None)
+            return
+        await self._finalize_command_stream(identifier, cast(dict[CommandId, Sender[object]], queues))
+
     def _command_has_queue(self, command_id: CommandId) -> bool:
         return (
             command_id in self._text_generation_queues
             or command_id in self._image_generation_queues
             or command_id in self._video_generation_queues
             or command_id in self._music_generation_queues
+            or command_id in self._music_edit_queues()
+            or command_id in self._separation_queues()
             or command_id in self._embedding_queues
             or command_id in self._audio_speech_queues
             or command_id in self._audio_transcription_queues
@@ -13497,6 +15814,8 @@ class API:
             self._image_generation_queues,
             self._video_generation_queues,
             self._music_generation_queues,
+            self._music_edit_queues(),
+            self._separation_queues(),
             self._embedding_queues,
             self._audio_speech_queues,
             self._audio_transcription_queues,
@@ -13535,6 +15854,20 @@ class API:
                 await queue.send(chunk)
             except (BrokenResourceError, ClosedResourceError):
                 self._video_generation_queues.pop(command_id, None)
+        if queue := self._music_edit_queues().get(command_id):
+            if not isinstance(chunk, (MusicEditingChunk, ErrorChunk)):
+                return
+            try:
+                await queue.send(chunk)
+            except (BrokenResourceError, ClosedResourceError):
+                self._music_edit_queues().pop(command_id, None)
+        if queue := self._separation_queues().get(command_id):
+            if not isinstance(chunk, (SeparationChunk, ErrorChunk)):
+                return
+            try:
+                await queue.send(chunk)
+            except (BrokenResourceError, ClosedResourceError):
+                self._separation_queues().pop(command_id, None)
         if queue := self._music_generation_queues.get(command_id, None):
             if not isinstance(chunk, (MusicChunk, ErrorChunk)):
                 logger.warning(
@@ -13632,6 +15965,8 @@ class API:
                 task_types.ImageEdits,
                 task_types.VideoGeneration,
                 task_types.MusicGeneration,
+                task_types.MusicEditing,
+                task_types.AudioSeparation,
                 task_types.TextEmbedding,
                 task_types.SpeechSynthesis,
                 task_types.AudioTranscription,
@@ -13663,6 +15998,8 @@ class API:
             self._image_generation_queues,
             self._video_generation_queues,
             self._music_generation_queues,
+            self._music_edit_queues(),
+            self._separation_queues(),
             self._embedding_queues,
             self._audio_speech_queues,
             self._audio_transcription_queues,
@@ -13693,6 +16030,14 @@ class API:
                     error_message,
                     cancelled=task.task_status == task_types.TaskStatus.Cancelled,
                 )
+            return
+        if isinstance(task, task_types.MusicEditing) and not delivered:
+            if (edit_service := self._music_edit_api()) is not None:
+                await edit_service.fail(task.command_id, error_message, cancel=task.task_status == task_types.TaskStatus.Cancelled)
+            return
+        if isinstance(task, task_types.AudioSeparation) and not delivered:
+            if (service := self._separation_api()) is not None:
+                await service.fail(task.command_id, error_message, cancel=task.task_status == task_types.TaskStatus.Cancelled)
             return
         owner = getattr(task, "owner_node", None)
         if not delivered and (owner is None or owner == self.node_id):
@@ -13811,7 +16156,10 @@ class API:
     async def start_download(
         self, payload: StartDownloadParams, request: Request
     ) -> StartDownloadResponse:
-        """Start one exact catalog-authorized shard download.
+        """Start or explicitly retry one exact catalog-authorized shard download.
+
+        A terminal failure permits a fresh attempt without deleting local files.
+        Existing active and completed attempts remain idempotent.
 
         Args:
             payload: Target node and shard metadata selected for download.
@@ -13838,7 +16186,7 @@ class API:
                     "the authorized catalog. Refresh model truth and retry."
                 ),
             )
-        command = StartDownload(
+        command = RetryDownload(
             target_node_id=payload.target_node_id,
             shard_metadata=payload.shard_metadata,
         )
@@ -14196,6 +16544,8 @@ class API:
                 task_types.ImageEdits,
                 task_types.VideoGeneration,
                 task_types.MusicGeneration,
+                task_types.MusicEditing,
+                task_types.AudioSeparation,
                 task_types.TextEmbedding,
                 task_types.SpeechSynthesis,
                 task_types.AudioTranscription,
@@ -15309,6 +17659,771 @@ class API:
             response.raise_for_status()
             return parse_peer_node_diagnostics(cast(object, response.json()))
 
+    def _model_engine_order_view(self, model_id: ModelId) -> ModelEngineOrder:
+        """Describe one model's person-set order beside its card's default."""
+        order = self.state.model_engine_orders.get(model_id)
+        card = get_card(model_id)
+        return ModelEngineOrder(
+            model_id=str(model_id),
+            engine_order=list(order) if order else None,
+            card_engine_order=(
+                list(card.placement.backend_preference) if card is not None else []
+            ),
+        )
+
+    def _record_api_engine_operation(self, operation: EnginePackageOperation) -> None:
+        """Retain one API-observed engine package operation in a bounded cache."""
+        if (
+            operation.operation_id not in self._engine_operations
+            and len(self._engine_operations) >= _MAX_API_ENGINE_OPERATIONS
+        ):
+            evict_id = next(
+                (
+                    op_id
+                    for op_id, existing in self._engine_operations.items()
+                    if existing.is_terminal
+                ),
+                None,
+            )
+            if evict_id is None:
+                evict_id = next(iter(self._engine_operations))
+            del self._engine_operations[evict_id]
+        self._engine_operations[operation.operation_id] = operation
+
+    def _find_engine_operation(
+        self, operation_id: str
+    ) -> EnginePackageOperation | None:
+        """Look up the freshest snapshot of one engine operation across nodes."""
+        for op in merge_engine_operations(
+            self._telemetry_view.node_resources,
+            tuple(self._engine_operations.values()),
+        ):
+            if op.operation_id == operation_id:
+                return op
+        return None
+
+    def _known_engine_nodes(self) -> list[NodeId]:
+        """Return live/reporting node IDs in deterministic order."""
+        nodes = set(self._telemetry_view.node_resources.keys())
+        nodes.update(self.state.topology.list_nodes())
+        return sorted(nodes, key=str)
+
+    @staticmethod
+    def _validate_engine_id(engine_id: str) -> None:
+        if re.fullmatch(ENGINE_ID_PATTERN, engine_id) is None:
+            raise HTTPException(
+                status_code=404, detail=f"{engine_id} is not an engine package name."
+            )
+
+    async def list_engines(self) -> EnginesResponse:
+        """Return every engine package the cluster's nodes hold or may install.
+
+        Returns:
+            One entry per engine ID, assembled from the node resources each
+            node last advertised overlaid with replicated pins and active or
+            recent operations. Nothing is read from disk, fetched or started.
+        """
+        return engines_view(
+            self._telemetry_view.node_resources,
+            packages_enabled=not engine_packages_disabled(),
+            engine_package_pins=self.state.engine_package_pins,
+            operations=tuple(self._engine_operations.values()),
+        )
+
+    async def refresh_engines(
+        self,
+        payload: Annotated[EngineRefreshRequest | None, Body()] = None,
+    ) -> EngineRefreshResponse:
+        """Trigger bounded discovery refresh on one or all live nodes."""
+        req = payload if payload is not None else EngineRefreshRequest()
+        known_nodes = self._known_engine_nodes()
+        if req.node_id is not None:
+            target = NodeId(req.node_id)
+            if target not in known_nodes:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Node {req.node_id} is not a live member of the cluster.",
+                )
+            targets = [target]
+        else:
+            targets = known_nodes
+            if req.operation_id is not None and len(targets) != 1:
+                raise HTTPException(
+                    status_code=422,
+                    detail="operationId can only be supplied when refreshing a single node.",
+                )
+
+        operation_ids: list[str] = []
+        waiters: list[tuple[CommandId, anyio.Event]] = []
+        try:
+            for target in targets:
+                if req.operation_id is not None:
+                    existing = self._find_engine_operation(req.operation_id)
+                    if existing is not None:
+                        if (
+                            existing.node_id != str(target)
+                            or existing.kind != "refresh"
+                            or existing.engine_id is not None
+                            or existing.lane is not None
+                        ):
+                            status_code, detail = engine_change_refusal(
+                                "operation_id_conflict"
+                            )
+                            raise EngineApiError(
+                                status_code, detail, code="operation_id_conflict"
+                            )
+                        operation_ids.append(existing.operation_id)
+                        continue
+                op_id = req.operation_id or f"engop-{uuid4().hex[:16]}"
+                now_ms = int(time.time() * 1000)
+                queued = EnginePackageOperation(
+                    operation_id=op_id,
+                    node_id=str(target),
+                    kind="refresh",
+                    phase="queued",
+                    started_at_unix_ms=now_ms,
+                    updated_at_unix_ms=now_ms,
+                )
+                self._record_api_engine_operation(queued)
+                command = StartEnginePackageOperation(
+                    operation_id=op_id,
+                    target_node=target,
+                    owner_node=self.node_id,
+                    kind="refresh",
+                    offline=req.offline,
+                )
+                if req.wait:
+                    waiter = anyio.Event()
+                    self._engine_operation_events[command.command_id] = waiter
+                    waiters.append((command.command_id, waiter))
+                await self._send(command)
+                operation_ids.append(op_id)
+
+            if req.wait and waiters:
+                with anyio.move_on_after(_ENGINE_REFRESH_CONFIRM_SECONDS):
+                    for _, waiter in waiters:
+                        await waiter.wait()
+        finally:
+            for cmd_id, _ in waiters:
+                self._engine_operation_events.pop(cmd_id, None)
+                self._engine_operation_results.pop(cmd_id, None)
+
+        operations = [
+            op
+            for op_id in operation_ids
+            if (op := self._find_engine_operation(op_id)) is not None
+        ]
+        return EngineRefreshResponse(
+            operations=operations,
+            engines=await self.list_engines(),
+        )
+
+    async def get_engine_operation(
+        self, operation_id: str
+    ) -> EnginePackageOperation:
+        """Return current or terminal progress for one engine package operation."""
+        operation = self._find_engine_operation(operation_id)
+        if operation is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Engine package operation {operation_id} was not found.",
+            )
+        return operation
+
+    async def cancel_engine_operation(
+        self, operation_id: str
+    ) -> EnginePackageOperation:
+        """Request cancellation of an in-flight engine package operation."""
+        operation = self._find_engine_operation(operation_id)
+        if operation is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Engine package operation {operation_id} was not found.",
+            )
+        if operation.is_terminal:
+            return operation
+        await self._send(
+            CancelEnginePackageOperation(
+                operation_id=operation_id,
+                target_node=NodeId(operation.node_id),
+                owner_node=self.node_id,
+            )
+        )
+        return self._find_engine_operation(operation_id) or operation
+
+    async def _start_engine_operation(
+        self,
+        *,
+        engine_id: str,
+        kind: Literal["stage", "update"],
+        payload: EngineInstallRequest,
+        expected_active_build: str | None = None,
+        require_expected_active_build: bool = False,
+        pin_action: ApiEnginePinAction = "keep",
+        expected_pin_revision: int | None = None,
+    ) -> EnginePackageOperation:
+        """Validate, resolve target digest, and dispatch a stage or update operation."""
+        self._validate_engine_id(engine_id)
+        target = NodeId(payload.node_id)
+        if target not in self._known_engine_nodes():
+            raise HTTPException(
+                status_code=404,
+                detail=f"Node {payload.node_id} is not a live member of the cluster.",
+            )
+        if payload.operation_id is not None:
+            existing = self._find_engine_operation(payload.operation_id)
+            if existing is not None:
+                if (
+                    existing.node_id != payload.node_id
+                    or existing.kind != kind
+                    or existing.engine_id != engine_id
+                    or existing.lane != payload.lane
+                ):
+                    status_code, detail = engine_change_refusal("operation_id_conflict")
+                    raise EngineApiError(
+                        status_code, detail, code="operation_id_conflict"
+                    )
+                return existing
+
+        resources = self._telemetry_view.node_resources.get(target)
+        resolved_build = payload.build
+        if resolved_build is None and payload.bundle_path is None:
+            resolved_build = resolve_recommended_engine_build(
+                resources, engine_id, payload.lane
+            )
+            if resolved_build is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=(
+                        f"No compatible published build for {engine_id} ({payload.lane}) "
+                        f"is known on node {payload.node_id}. Run POST /v1/engines/refresh "
+                        "or pass an explicit build digest."
+                    ),
+                )
+
+        normalized_pin_action = normalize_pin_action(pin_action)
+        if kind == "update":
+            current_pin = engine_package_pin(
+                self.state.engine_package_pins, target, engine_id, payload.lane
+            )
+            cur_rev = 0 if current_pin is None else current_pin.revision
+            cur_pin_build = None if current_pin is None else current_pin.pinned_build
+            if expected_pin_revision is not None and expected_pin_revision != cur_rev:
+                status_code, detail = engine_change_refusal("pin_revision_conflict")
+                raise EngineApiError(
+                    status_code,
+                    detail,
+                    code="pin_revision_conflict",
+                    current_revision=cur_rev,
+                    current_pinned_build=cur_pin_build,
+                    include_current_pin=True,
+                )
+            if normalized_pin_action != "keep" and expected_pin_revision is None:
+                status_code, detail = engine_change_refusal("pin_revision_conflict")
+                raise EngineApiError(
+                    status_code,
+                    detail,
+                    code="pin_revision_conflict",
+                    current_revision=cur_rev,
+                    current_pinned_build=cur_pin_build,
+                    include_current_pin=True,
+                )
+            if (
+                normalized_pin_action == "keep"
+                and cur_pin_build is not None
+                and resolved_build is not None
+                and resolved_build != cur_pin_build
+            ):
+                status_code, detail = engine_change_refusal("pin_conflict")
+                raise EngineApiError(
+                    status_code,
+                    detail,
+                    code="pin_conflict",
+                    current_revision=cur_rev,
+                    current_pinned_build=cur_pin_build,
+                    include_current_pin=True,
+                )
+            if expected_active_build is not None or require_expected_active_build:
+                package = reported_engine_package(resources, engine_id, payload.lane)
+                observed_active = (
+                    package.build
+                    if (package is not None and package.status == "active")
+                    else None
+                )
+                if observed_active != expected_active_build:
+                    status_code, detail = engine_change_refusal("active_build_changed")
+                    raise EngineApiError(
+                        status_code, detail, code="active_build_changed"
+                    )
+
+        operation_id = payload.operation_id or f"engop-{uuid4().hex[:16]}"
+        now_ms = int(time.time() * 1000)
+        queued = EnginePackageOperation(
+            operation_id=operation_id,
+            node_id=payload.node_id,
+            engine_id=engine_id,
+            lane=payload.lane,
+            kind=kind,
+            target_build=resolved_build,
+            expected_active_build=expected_active_build,
+            require_expected_active_build=require_expected_active_build,
+            phase="queued",
+            started_at_unix_ms=now_ms,
+            updated_at_unix_ms=now_ms,
+        )
+        self._record_api_engine_operation(queued)
+        command = StartEnginePackageOperation(
+            operation_id=operation_id,
+            target_node=target,
+            owner_node=self.node_id,
+            kind=kind,
+            engine_id=engine_id,
+            lane=payload.lane,
+            target_build=resolved_build,
+            bundle_path=payload.bundle_path,
+            offline=payload.offline,
+            expected_active_build=expected_active_build,
+            require_expected_active_build=require_expected_active_build,
+            pin_action=normalized_pin_action,
+            expected_pin_revision=expected_pin_revision,
+        )
+        await self._send(command)
+        return self._find_engine_operation(operation_id) or queued
+
+    async def install_engine_build(
+        self, engine_id: str, payload: EngineInstallRequest
+    ) -> EnginePackageOperation:
+        """Stage a verified build on one node without changing active selection."""
+        return await self._start_engine_operation(
+            engine_id=engine_id,
+            kind="stage",
+            payload=payload,
+        )
+
+    async def update_engine_build(
+        self, engine_id: str, payload: EngineUpdateRequest
+    ) -> EnginePackageOperation:
+        """Stage and atomically activate a verified build on one node."""
+        return await self._start_engine_operation(
+            engine_id=engine_id,
+            kind="update",
+            payload=payload,
+            expected_active_build=payload.expected_active_build,
+            require_expected_active_build=payload.require_expected_active_build,
+            pin_action=payload.pin_action,
+            expected_pin_revision=payload.expected_pin_revision,
+        )
+
+    async def _mutate_engine_pin(
+        self,
+        *,
+        engine_id: str,
+        node_id: str,
+        lane: EnginePackageLane,
+        pinned_build: str | None,
+        expected_revision: int,
+    ) -> EnginePackagePin:
+        """Send one revisioned pin or unpin tombstone mutation and await outcome."""
+        self._validate_engine_id(engine_id)
+        try:
+            command = SetEnginePackagePin(
+                node_id=NodeId(node_id),
+                engine_id=engine_id,
+                lane=lane,
+                pinned_build=pinned_build,
+                expected_revision=expected_revision,
+            )
+        except ValidationError:
+            raise HTTPException(
+                status_code=404, detail=f"{engine_id} is not an engine package name."
+            ) from None
+        waiter = anyio.Event()
+        self._engine_pin_events[command.command_id] = waiter
+        try:
+            await self._send(command)
+            with anyio.move_on_after(_ENGINE_PIN_CONFIRM_SECONDS):
+                await waiter.wait()
+            result = self._engine_pin_results.pop(command.command_id, None)
+        finally:
+            self._engine_pin_events.pop(command.command_id, None)
+            self._engine_pin_results.pop(command.command_id, None)
+        if result is None:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "The pin change was sent but the cluster has not confirmed "
+                    "it yet. Read /v1/engines to see what is in force before "
+                    "trying again."
+                ),
+            )
+        if isinstance(result, EnginePackagePinRefused):
+            status_code, detail = engine_change_refusal(result.code)
+            raise EngineApiError(
+                status_code,
+                detail,
+                code=result.code,
+                current_revision=result.current_revision,
+                current_pinned_build=result.current_pinned_build,
+                include_current_pin=True,
+            )
+        return result.pin
+
+    async def set_engine_pin(
+        self, engine_id: str, payload: EnginePinSetRequest
+    ) -> EnginePackagePin:
+        """Set a durable revisioned pin for one node, engine and lane."""
+        return await self._mutate_engine_pin(
+            engine_id=engine_id,
+            node_id=payload.node_id,
+            lane=payload.lane,
+            pinned_build=payload.build,
+            expected_revision=payload.expected_revision,
+        )
+
+    async def clear_engine_pin(
+        self,
+        engine_id: str,
+        node_id: Annotated[
+            str | None, Query(alias="nodeId", min_length=1, max_length=128)
+        ] = None,
+        lane: Annotated[EnginePackageLane | None, Query()] = None,
+        expected_revision: Annotated[
+            int | None, Query(alias="expectedRevision", ge=0)
+        ] = None,
+        payload: Annotated[EnginePinClearRequest | None, Body()] = None,
+    ) -> EnginePackagePin:
+        """Clear a pin by writing a monotonic unpin tombstone."""
+        resolved_node = (
+            payload.node_id if payload is not None else node_id
+        )
+        resolved_lane = payload.lane if payload is not None else lane
+        resolved_rev = (
+            payload.expected_revision
+            if payload is not None
+            else expected_revision
+        )
+        if (
+            resolved_node is None
+            or resolved_lane is None
+            or resolved_rev is None
+        ):
+            raise HTTPException(
+                status_code=422,
+                detail="nodeId, lane and expectedRevision are required to clear an engine pin.",
+            )
+        return await self._mutate_engine_pin(
+            engine_id=engine_id,
+            node_id=resolved_node,
+            lane=resolved_lane,
+            pinned_build=None,
+            expected_revision=resolved_rev,
+        )
+
+    async def _change_engine_package(
+        self,
+        engine_id: str,
+        node_id: str,
+        lane: EnginePackageLane,
+        action: EnginePackageAction,
+        build: str | None,
+        *,
+        expected_active_build: str | None = None,
+        require_expected_active_build: bool = False,
+        pin_action: ApiEnginePinAction = "keep",
+        expected_pin_revision: int | None = None,
+    ) -> EngineChangeResponse:
+        """Ask one node to change an engine package it holds and wait for its answer.
+
+        Args:
+            engine_id: The publisher.engine identity.
+            node_id: The node whose package is changed.
+            lane: The accelerator class of the package.
+            action: What the node is asked to do.
+            build: The build to activate or remove, when one is named.
+            expected_active_build: Optional active build guard.
+            require_expected_active_build: Enforce expected_active_build even when null.
+            pin_action: How to handle the lane's pin (keep, pin_target, clear_pin).
+            expected_pin_revision: Optimistic concurrency revision for pin mutations.
+
+        Returns:
+            The lane as the node reported it straight after the change.
+
+        Raises:
+            HTTPException: 404 when the node reports no such package or 503 on timeout.
+            EngineApiError: Typed refusal with status from ``engine_change_refusal``.
+        """
+        target = NodeId(node_id)
+        held = held_engine_package(
+            self._telemetry_view.node_resources.get(target), engine_id, lane
+        )
+        if held is None:
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    f"Node {node_id} reports no installed {engine_id} package "
+                    f"for {lane}. Read /v1/engines to see what each node holds."
+                ),
+            )
+        try:
+            command = ChangeEnginePackage(
+                target_node=target,
+                owner_node=self.node_id,
+                engine_id=engine_id,
+                lane=lane,
+                action=action,
+                build=build,
+                expected_active_build=expected_active_build,
+                require_expected_active_build=require_expected_active_build,
+                pin_action=normalize_pin_action(pin_action),
+                expected_pin_revision=expected_pin_revision,
+            )
+        except ValidationError:
+            raise HTTPException(
+                status_code=404, detail=f"{engine_id} is not an engine package name."
+            ) from None
+        waiter = anyio.Event()
+        self._engine_change_events[command.command_id] = waiter
+        try:
+            await self._send(command)
+            with anyio.move_on_after(_ENGINE_CHANGE_CONFIRM_SECONDS):
+                await waiter.wait()
+            result = self._engine_change_results.pop(command.command_id, None)
+        finally:
+            self._engine_change_events.pop(command.command_id, None)
+            self._engine_change_results.pop(command.command_id, None)
+        if result is None:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "The change was sent but the node has not answered yet. "
+                    "Read /v1/engines to see what it holds before trying again."
+                ),
+            )
+        if not result.success:
+            status_code, detail = engine_change_refusal(result.code)
+            if status_code == 500:
+                raise HTTPException(status_code=status_code, detail=detail)
+            current_pin = engine_package_pin(
+                self.state.engine_package_pins, target, engine_id, lane
+            )
+            pin_related = result.code in (
+                "pin_conflict",
+                "pin_revision_conflict",
+                "pin_operation_in_progress",
+                "pin_limit_reached",
+            )
+            raise EngineApiError(
+                status_code,
+                detail,
+                code=result.code,
+                current_revision=(
+                    (0 if current_pin is None else current_pin.revision)
+                    if pin_related
+                    else None
+                ),
+                current_pinned_build=(
+                    (None if current_pin is None else current_pin.pinned_build)
+                    if pin_related
+                    else None
+                ),
+                include_current_pin=pin_related,
+            )
+        return EngineChangeResponse(
+            node_id=node_id,
+            engine_id=engine_id,
+            lane=lane,
+            action=action,
+            package=reported_engine_package(
+                result.resources,
+                engine_id,
+                lane,
+                pins_for_node=self.state.engine_package_pins.get(target),
+            ),
+        )
+
+    async def activate_engine_build(
+        self, engine_id: str, payload: EngineActivateRequest
+    ) -> EngineChangeResponse:
+        """Make an installed build the one new launches on a node use.
+
+        Args:
+            engine_id: The publisher.engine identity.
+            payload: The node, accelerator class, build and optional guards.
+
+        Returns:
+            The lane as the node reported it after the change.
+        """
+        return await self._change_engine_package(
+            engine_id,
+            payload.node_id,
+            payload.lane,
+            "activate",
+            payload.build,
+            expected_active_build=payload.expected_active_build,
+            require_expected_active_build=payload.require_expected_active_build,
+            pin_action=payload.pin_action,
+            expected_pin_revision=payload.expected_pin_revision,
+        )
+
+    async def rollback_engine_build(
+        self, engine_id: str, payload: EngineRollbackRequest
+    ) -> EngineChangeResponse:
+        """Return a node's engine package to the build that was active before.
+
+        Args:
+            engine_id: The publisher.engine identity.
+            payload: The node, accelerator class and optional guards.
+
+        Returns:
+            The lane as the node reported it after the change.
+        """
+        held = held_engine_package(
+            self._telemetry_view.node_resources.get(NodeId(payload.node_id)),
+            engine_id,
+            payload.lane,
+        )
+        if held is not None and held.rollback_build is None:
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    f"Node {payload.node_id} keeps no earlier {engine_id} build "
+                    f"for {payload.lane} to return to."
+                ),
+            )
+        # Naming the build makes the request safe to read twice: a second
+        # reading finds that build already active and swaps nothing back.
+        return await self._change_engine_package(
+            engine_id,
+            payload.node_id,
+            payload.lane,
+            "rollback",
+            None if held is None else held.rollback_build,
+            expected_active_build=payload.expected_active_build,
+            require_expected_active_build=payload.require_expected_active_build,
+            pin_action=payload.pin_action,
+            expected_pin_revision=payload.expected_pin_revision,
+        )
+
+    async def remove_engine_build(
+        self, engine_id: str, payload: EngineRemoveRequest
+    ) -> EngineChangeResponse:
+        """Delete one build, or the whole package, from a node's disk.
+
+        Args:
+            engine_id: The publisher.engine identity.
+            payload: The node, the accelerator class and optionally one build.
+
+        Returns:
+            The lane as the node reported it after the change, or with a null
+            package when the node no longer holds or is offered it.
+        """
+        return await self._change_engine_package(
+            engine_id, payload.node_id, payload.lane, "remove", payload.build
+        )
+
+    async def list_model_engine_orders(self) -> ModelEngineOrdersResponse:
+        """Return every person-set engine order the cluster holds.
+
+        Returns:
+            One entry per model with an order of its own, sorted by model name.
+        """
+        return ModelEngineOrdersResponse(
+            orders=[
+                self._model_engine_order_view(model_id)
+                for model_id in sorted(self.state.model_engine_orders)
+            ]
+        )
+
+    async def _change_model_engine_order(
+        self, model_id: ModelId, order: tuple[str, ...] | None
+    ) -> ModelEngineOrder:
+        """Send one engine order change and wait for the cluster to hold it.
+
+        Args:
+            model_id: Name of the model.
+            order: The new order, or ``None`` to clear it.
+
+        Returns:
+            The model's order as replicated State now holds it.
+
+        Raises:
+            HTTPException: 503 when the change is not confirmed in time.
+        """
+        await self._send(
+            SetModelEngineOrder(
+                model_id=model_id,
+                engine_order=list(order) if order is not None else None,
+            )
+        )
+        deadline = time.monotonic() + _ENGINE_ORDER_CONFIRM_SECONDS
+        while self.state.model_engine_orders.get(model_id) != order:
+            if time.monotonic() >= deadline:
+                raise HTTPException(
+                    status_code=503,
+                    detail=(
+                        "The engine order change was sent but the cluster has "
+                        "not confirmed it yet. Read /models/engine-orders to see "
+                        "what is in force before trying again."
+                    ),
+                )
+            await anyio.sleep(0.05)
+        return self._model_engine_order_view(model_id)
+
+    async def set_model_engine_order(
+        self, payload: SetModelEngineOrderRequest
+    ) -> ModelEngineOrder:
+        """Set a person's engine order for one catalog model.
+
+        Args:
+            payload: The model and its order, most preferred first.
+
+        Returns:
+            The order now in force for the model.
+
+        Raises:
+            HTTPException: 404 for a model the catalog does not hold, 422 for
+                a malformed order, 409 when no further model may hold an
+                order, 503 when the change is not confirmed in time.
+        """
+        model_id = ModelId(payload.model_id)
+        await self._load_authorized_model_card(model_id)
+        if (problem := engine_order_problem(payload.engine_order)) is not None:
+            raise HTTPException(status_code=422, detail=problem)
+        if (
+            model_id not in self.state.model_engine_orders
+            and len(self.state.model_engine_orders) >= MAX_MODEL_ENGINE_ORDERS
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"The cluster already holds an engine order for "
+                    f"{MAX_MODEL_ENGINE_ORDERS} models. Clear one first."
+                ),
+            )
+        return await self._change_model_engine_order(
+            model_id, tuple(payload.engine_order)
+        )
+
+    async def clear_model_engine_order(
+        self,
+        model_id: Annotated[str, Query(min_length=1, max_length=512)],
+    ) -> ModelEngineOrder:
+        """Clear the person-set engine order for one model.
+
+        The model need not be in the catalog, so an order left behind by a
+        model that was removed can still be cleared.
+
+        Args:
+            model_id: Name of the model.
+
+        Returns:
+            The model's order, now unset.
+
+        Raises:
+            HTTPException: 503 when the change is not confirmed in time.
+        """
+        return await self._change_model_engine_order(ModelId(model_id), None)
+
     async def get_tracing_state(self) -> TracingStateResponse:
         return TracingStateResponse(enabled=self.state.tracing_enabled)
 
@@ -15920,6 +19035,7 @@ class API:
         )
 
     async def update_config(self, request: Request) -> JSONResponse:
+        self._require_operator_mutation(request)
         body = await _read_request_json_object(request)
         if "config" in body:
             raw_config = body["config"]
@@ -15932,7 +19048,6 @@ class API:
         else:
             config_data = dict(body)
         if "model_trust" in config_data:
-            self._require_operator_mutation(request)
             raise HTTPException(
                 status_code=409,
                 detail=(
@@ -18492,6 +21607,28 @@ class API:
             model_id,
         )
 
+    def _websocket_origin_trusted(self, websocket: WebSocket) -> bool:
+        """Return whether a WebSocket handshake's browser Origin is trusted.
+
+        CORS never applies to WebSockets, and the bridge's Origin-equals-Host
+        check alone cannot stop a DNS-rebound page, whose hostname appears in
+        both headers. Apply the same Origin rule as state-changing HTTP
+        requests (see ``BrowserOriginGuard``) before the bridge accepts.
+        """
+        if websocket.scope.get(OPERATOR_GATEWAY_AUTHORIZED_SCOPE_KEY) is True:
+            return True
+        client = websocket.client
+        raw_extra = os.environ.get("SKULK_CORS_ALLOWED_ORIGINS", "")
+        allowed = frozenset(
+            origin.strip().rstrip("/") for origin in raw_extra.split(",") if origin.strip()
+        )
+        return browser_origin_trusted(
+            client.host if client is not None else None,
+            websocket.headers.get("origin"),
+            self_host_names=self._known_self_host_names(),
+            allowed_origins=allowed,
+        )
+
     async def realtime_transcription(
         self,
         websocket: WebSocket,
@@ -18508,6 +21645,9 @@ class API:
             cancels it when the socket disconnects or reaches a terminal event.
         """
 
+        if not self._websocket_origin_trusted(websocket):
+            await websocket.close(code=1008, reason="cross-origin WebSocket denied")
+            return
         await RealtimeTranscriptionBridge(
             websocket=websocket,
             model=model,
@@ -18534,6 +21674,9 @@ class API:
             bounded provider transports and disconnect cancels active work.
         """
 
+        if not self._websocket_origin_trusted(websocket):
+            await websocket.close(code=1008, reason="cross-origin WebSocket denied")
+            return
         await RealtimeTranscriptionBridge(
             websocket=websocket,
             model=stt_model,

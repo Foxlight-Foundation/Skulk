@@ -14,6 +14,7 @@ from skulk.shared.types.commands import (
     TextGeneration,
 )
 from skulk.shared.types.common import ModelId, NodeId, SessionId, SystemId
+from skulk.shared.types.engine_packages import NodeEnginePackage
 from skulk.shared.types.events import (
     Event,
     GlobalForwarderEvent,
@@ -23,6 +24,7 @@ from skulk.shared.types.events import (
     TaskFailed,
 )
 from skulk.shared.types.memory import Memory
+from skulk.shared.types.profiling import NodeResources
 from skulk.shared.types.state import State
 from skulk.shared.types.state_sync import StateSyncMessage
 from skulk.shared.types.tasks import TaskId, TaskStatus
@@ -152,7 +154,12 @@ def test_cold_ordinary_capacity_can_still_queue() -> None:
 
 
 async def _dispatch(
-    state: State, target: InstanceId | None, *, failed: bool = False
+    state: State,
+    target: InstanceId | None,
+    *,
+    failed: bool = False,
+    task_params: TextGenerationTaskParams | None = None,
+    node_resources: dict[NodeId, NodeResources] | None = None,
 ) -> list[Event]:
     node_id = NodeId(get_node_id_keypair().to_node_id())
     sender, receiver = channel[ForwarderCommand]()
@@ -173,9 +180,12 @@ async def _dispatch(
         download_command_sender=downloads,
     )
     master.state = state
+    if node_resources:
+        master._telemetry_view.node_resources.update(node_resources)  # pyright: ignore[reportPrivateUsage]
     command = TextGeneration(
         target_instance_id=target,
-        task_params=TextGenerationTaskParams(
+        task_params=task_params
+        or TextGenerationTaskParams(
             model=ModelId("org/model"),
             input=[InputMessage(role="user", content="2 + 2?")],
         ),
@@ -255,3 +265,173 @@ async def test_initially_unobserved_rank_is_unavailable() -> None:
     state = _state(RunnerReady(), RunnerReady()).model_copy(update={"runners": {}})
     events = await _dispatch(state, None, failed=True)
     assert isinstance(events[1], TaskFailed)
+
+
+async def test_master_routes_tools_and_images_requests_to_capable_package_instance() -> (
+    None
+):
+    """Feature-requiring requests skip lower-load text-only package instances."""
+    from skulk.provisioning.tests.engine_package_fixtures import engine_descriptor_v2
+
+    model_id = ModelId("org/model")
+    card = ModelCard(
+        model_id=model_id,
+        storage_size=Memory.from_mb(128),
+        n_layers=4,
+        hidden_size=256,
+        supports_tensor=False,
+        tasks=[ModelTask.TextGeneration],
+    )
+    node_v1 = NodeId("node-v1")
+    node_v2 = NodeId("node-v2")
+    runner_v1 = RunnerId("runner-v1")
+    runner_v2 = RunnerId("runner-v2")
+    build_v1 = "1" * 64
+    build_v2 = "2" * 64
+    backend = "tensorfold-rocm"
+
+    inst_v1 = MlxRingInstance(
+        instance_id=InstanceId("pkg-text-only"),
+        shard_assignments=ShardAssignments(
+            model_id=model_id,
+            node_to_runner={node_v1: runner_v1},
+            runner_to_shard={
+                runner_v1: PipelineShardMetadata(
+                    model_card=card,
+                    device_rank=0,
+                    world_size=1,
+                    start_layer=0,
+                    end_layer=4,
+                    n_layers=4,
+                    resolved_backend=backend,
+                    resolved_engine_build=build_v1,
+                )
+            },
+        ),
+        hosts_by_node={},
+        ephemeral_port=50001,
+    )
+    inst_v2 = MlxRingInstance(
+        instance_id=InstanceId("pkg-capable"),
+        shard_assignments=ShardAssignments(
+            model_id=model_id,
+            node_to_runner={node_v2: runner_v2},
+            runner_to_shard={
+                runner_v2: PipelineShardMetadata(
+                    model_card=card,
+                    device_rank=0,
+                    world_size=1,
+                    start_layer=0,
+                    end_layer=4,
+                    n_layers=4,
+                    resolved_backend=backend,
+                    resolved_engine_build=build_v2,
+                    engine_chat_features=("images", "text", "tools", "usage"),
+                )
+            },
+        ),
+        hosts_by_node={},
+        ephemeral_port=50002,
+    )
+    # Give the capable instance higher active load than the text-only instance.
+    busy_task_id = TaskId()
+    state = State(
+        instances={inst_v1.instance_id: inst_v1, inst_v2.instance_id: inst_v2},
+        runners={runner_v1: RunnerReady(), runner_v2: RunnerReady()},
+        tasks={
+            busy_task_id: TextGenerationTask(
+                task_id=busy_task_id,
+                command_id=CommandId(),
+                instance_id=inst_v2.instance_id,
+                task_status=TaskStatus.Running,
+                task_params=TextGenerationTaskParams(model=model_id, input=[]),
+            )
+        },
+    )
+    v2_desc = engine_descriptor_v2()
+    v2_desc["operations"] = {
+        "chat": {
+            "interface_version": 2,
+            "features": ["text", "usage", "tools", "images"],
+            "required_features": ["text"],
+        }
+    }
+    resources = {
+        node_v1: NodeResources(
+            backends=frozenset([backend]),
+            engine_packages=(
+                NodeEnginePackage(
+                    engine_id="foxlight.tensorfold",
+                    lane="rocm",
+                    backend_tag=backend,
+                    status="active",
+                    build=build_v1,
+                    descriptor=None,
+                ),
+            ),
+        ),
+        node_v2: NodeResources(
+            backends=frozenset([backend]),
+            engine_packages=(
+                NodeEnginePackage(
+                    engine_id="foxlight.tensorfold",
+                    lane="rocm",
+                    backend_tag=backend,
+                    status="active",
+                    build=build_v2,
+                    descriptor=v2_desc,
+                ),
+            ),
+        ),
+    }
+
+    plain_params = TextGenerationTaskParams(
+        model=model_id,
+        input=[InputMessage(role="user", content="hello")],
+    )
+    tools_params = TextGenerationTaskParams(
+        model=model_id,
+        input=[InputMessage(role="user", content="time?")],
+        tools=[
+            {
+                "type": "function",
+                "function": {"name": "get_time", "parameters": {"type": "object"}},
+            }
+        ],
+    )
+    images_params = TextGenerationTaskParams(
+        model=model_id,
+        input=[InputMessage(role="user", content="describe")],
+        image_count=1,
+    )
+
+    # Plain text still chooses the lower-load text-only instance.
+    assert text_generation_instances(
+        state, model_id, task_params=plain_params, node_resources=resources
+    ) == [inst_v1.instance_id, inst_v2.instance_id]
+
+    # Tools and images requests route specifically to the capable instance despite higher load.
+    tools_events = await _dispatch(
+        state, None, task_params=tools_params, node_resources=resources
+    )
+    assert isinstance(tools_events[0], TaskCreated)
+    assert tools_events[0].task.instance_id == inst_v2.instance_id
+    assert tools_events[0].task.task_status == TaskStatus.Pending
+
+    images_events = await _dispatch(
+        state, None, task_params=images_params, node_resources=resources
+    )
+    assert isinstance(images_events[0], TaskCreated)
+    assert images_events[0].task.instance_id == inst_v2.instance_id
+    assert images_events[0].task.task_status == TaskStatus.Pending
+
+    # Explicit target_instance_id preserves exact targeting even for the text-only instance.
+    pinned_events = await _dispatch(
+        state,
+        inst_v1.instance_id,
+        task_params=tools_params,
+        node_resources=resources,
+    )
+    assert isinstance(pinned_events[0], TaskCreated)
+    assert pinned_events[0].task.instance_id == inst_v1.instance_id
+    assert pinned_events[0].task.task_status == TaskStatus.Pending

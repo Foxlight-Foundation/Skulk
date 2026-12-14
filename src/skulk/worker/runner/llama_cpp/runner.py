@@ -24,7 +24,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Final, Literal, cast, final
 
-from skulk.api.types import GenerationStats, ToolCallItem, TopLogprobItem
+from skulk.api.types import GenerationStats, ToolCallItem, TopLogprobItem, Usage
 from skulk.shared.models.capabilities import resolve_model_capability_profile
 from skulk.shared.models.memory_estimate import (
     KV_CONTEXT_BUDGET_TOKENS,
@@ -59,9 +59,11 @@ from skulk.utils.channels import MpReceiver, MpSender
 from skulk.worker.runner.bootstrap import logger
 from skulk.worker.runner.diagnostics import record_runner_phase, runner_phase
 from skulk.worker.runner.generation_stats import (
+    ReasoningText,
     StreamStatsClock,
     blocking_call_stats,
     resolve_stream_token_counts,
+    usage_with_reasoning,
 )
 from skulk.worker.runner.llama_server.channel_text_parser import (
     GemmaChannelTextParser,
@@ -73,6 +75,8 @@ from skulk.worker.runner.llm_inference.scaffolding_scrub import (
 from skulk.worker.runner.llm_inference.think_text_parser import ThinkTextParser
 from skulk.worker.runner.llm_inference.tool_parsers import declared_tool_calls
 from skulk.worker.runner.llm_inference.tool_text_parser import (
+    GenericDialect,
+    generic_dialects_from_template,
     parse_tool_calls_with_remainder,
 )
 from skulk.worker.runner.served_concurrency import ServedConcurrentDispatch
@@ -433,6 +437,15 @@ class TemplateKwargFormatter:
         # The handler's own arguments (messages, tools, ...) must win over
         # the injected slot on any collision.
         return self._inner(**{**self.template_kwargs, **kwargs})
+
+
+def gguf_chat_template(model: object) -> str | None:
+    """The chat template a loaded GGUF carries, or None when it has none."""
+    metadata = getattr(model, "metadata", None)
+    if not isinstance(metadata, dict):
+        return None
+    template = cast("dict[str, Any]", metadata).get("tokenizer.chat_template")
+    return template if isinstance(template, str) else None
 
 
 def install_template_kwarg_formatter(model: Any) -> TemplateKwargFormatter | None:
@@ -825,6 +838,9 @@ class Runner(ServedConcurrentDispatch):
         # enable_thinking; carries per-request thinking control into the
         # template render (see TemplateKwargFormatter).
         self._thinking_formatter: TemplateKwargFormatter | None = None
+        # Which Generic-family tool dialects this model's template writes,
+        # read once from the GGUF at load; None when it names none of them.
+        self._generic_tool_dialects: frozenset[GenericDialect] | None = None
         self.current_status: RunnerStatus = RunnerIdle()
         # Width 1: the in-process Llama object cannot generate concurrently.
         # The mixin still bounds admitted work and stamps admission concurrency.
@@ -994,6 +1010,9 @@ class Runner(ServedConcurrentDispatch):
                 verbose=False,
                 chat_handler=chat_handler,
             )
+        self._generic_tool_dialects = generic_dialects_from_template(
+            gguf_chat_template(self.model)
+        )
         if chat_handler is None:
             # Text path only: a vision chat handler owns its own rendering
             # and must not be swapped out from under the projector.
@@ -1159,6 +1178,15 @@ class Runner(ServedConcurrentDispatch):
                 )
 
             emitted_finish = False
+            # The binding reports no thinking count; it is counted from the
+            # thinking text when the reply ends.
+            thinking = ReasoningText()
+
+            def final_usage(stats: GenerationStats) -> Usage | None:
+                return usage_with_reasoning(
+                    stats, thinking.count(self._count_text_tokens)
+                )
+
             # With no tools offered neither llama.cpp's native handler nor the
             # text-recovery branch runs, so a model writing a call anyway would
             # leak its dialect markers as content (#889); scrub them, the same
@@ -1188,6 +1216,8 @@ class Runner(ServedConcurrentDispatch):
 
                 if reasoning_parser is not None:
                     for clean_text, is_thinking in reasoning_parser.feed(text):
+                        if is_thinking:
+                            thinking.add(clean_text)
                         if not is_thinking and scrub is not None:
                             clean_text = scrub.feed(clean_text)
                             if not clean_text:
@@ -1197,6 +1227,8 @@ class Runner(ServedConcurrentDispatch):
                         )
                     if finish is not None:
                         for clean_text, is_thinking in reasoning_parser.flush():
+                            if is_thinking:
+                                thinking.add(clean_text)
                             if not is_thinking and scrub is not None:
                                 clean_text = scrub.feed(clean_text)
                                 if not clean_text:
@@ -1212,12 +1244,14 @@ class Runner(ServedConcurrentDispatch):
                             if tail:
                                 self._send_token_chunk(command_id, model_id, tail)
                         emitted_finish = True
+                        stats = final_stats()
                         self._send_token_chunk(
                             command_id,
                             model_id,
                             "",
                             finish_reason=finish,
-                            stats=final_stats(),
+                            stats=stats,
+                            usage=final_usage(stats),
                         )
                     continue
 
@@ -1251,6 +1285,8 @@ class Runner(ServedConcurrentDispatch):
                 # so a stream that ends without a finish_reason doesn't truncate.
                 if reasoning_parser is not None:
                     for clean_text, is_thinking in reasoning_parser.flush():
+                        if is_thinking:
+                            thinking.add(clean_text)
                         if not is_thinking and scrub is not None:
                             clean_text = scrub.feed(clean_text)
                             if not clean_text:
@@ -1262,6 +1298,7 @@ class Runner(ServedConcurrentDispatch):
                     tail = scrub.flush()
                     if tail:
                         self._send_token_chunk(command_id, model_id, tail)
+                stats = final_stats()
                 self.event_sender.send(
                     ChunkGenerated(
                         command_id=command_id,
@@ -1269,9 +1306,9 @@ class Runner(ServedConcurrentDispatch):
                             model=model_id,
                             text="",
                             token_id=-1,
-                            usage=None,
+                            usage=final_usage(stats),
                             finish_reason="stop",
-                            stats=final_stats(),
+                            stats=stats,
                         ),
                     )
                 )
@@ -1396,6 +1433,20 @@ class Runner(ServedConcurrentDispatch):
             return ThinkTextParser(starts_in_thinking=not thinking_disabled)
         return None
 
+    def _count_text_tokens(self, text: str) -> int:
+        """Count a text's tokens with the loaded model's own tokenizer.
+
+        Reads the vocabulary only, so it is safe beside a generation.
+
+        Args:
+            text: The text to count.
+
+        Returns:
+            The number of tokens, without the tokenizer's special tokens.
+        """
+        tokens = self.model.tokenize(text.encode("utf-8"), add_bos=False, special=False)
+        return len(tokens)
+
     def _send_token_chunk(
         self,
         command_id: CommandId,
@@ -1405,6 +1456,7 @@ class Runner(ServedConcurrentDispatch):
         is_thinking: bool = False,
         finish_reason: Literal["stop", "length", "content_filter"] | None = None,
         stats: GenerationStats | None = None,
+        usage: Usage | None = None,
     ) -> None:
         """Emit one harmony-parsed token chunk; skip empty non-terminal chunks."""
         if not text and finish_reason is None:
@@ -1416,7 +1468,7 @@ class Runner(ServedConcurrentDispatch):
                     model=model_id,
                     text=text,
                     token_id=-1,  # llama.cpp chat stream does not expose ids
-                    usage=None,
+                    usage=usage,
                     finish_reason=finish_reason,
                     is_thinking=is_thinking,
                     stats=stats,
@@ -1536,10 +1588,13 @@ class Runner(ServedConcurrentDispatch):
             # Card truth scopes the recovery dialect (#897 review): a model's
             # resolved format decides how its output is read, so a foreign
             # dialect echoed in prose can never be minted as a call.
+            # Template truth scopes it further within the Generic family
+            # (#899): an echoed block in another Generic dialect is content.
             tool_calls, trailing_text = parse_tool_calls_with_remainder(
                 tool_source,
                 task.task_params.tools,
                 tool_call_format=resolved_format,
+                generic_dialects=self._generic_tool_dialects,
             )
             if tool_calls and trailing_text:
                 # The model kept writing after its call ("{...} Done."). That
@@ -1547,12 +1602,20 @@ class Runner(ServedConcurrentDispatch):
                 # rather than swallowed with the markup; the tool response
                 # stays the terminal chunk.
                 self._send_token_chunk(command_id, model_id, trailing_text)
+        # The thinking that led to the reply is part of its token count
+        # whether the reply is a tool call or prose.
+        thinking = ReasoningText()
+        if reasoning_parser is not None:
+            for clean_text, is_thinking in emissions:
+                if is_thinking:
+                    thinking.add(clean_text)
+        usage = usage_with_reasoning(stats, thinking.count(self._count_text_tokens))
         if tool_calls:
             self.event_sender.send(
                 ChunkGenerated(
                     command_id=command_id,
                     chunk=ToolCallChunk(
-                        model=model_id, tool_calls=tool_calls, usage=None, stats=stats
+                        model=model_id, tool_calls=tool_calls, usage=usage, stats=stats
                     ),
                 )
             )
@@ -1566,7 +1629,12 @@ class Runner(ServedConcurrentDispatch):
                     command_id, model_id, clean_text, is_thinking=is_thinking
                 )
             self._send_token_chunk(
-                command_id, model_id, "", finish_reason=finish, stats=stats
+                command_id,
+                model_id,
+                "",
+                finish_reason=finish,
+                stats=stats,
+                usage=usage,
             )
             return
         self.event_sender.send(

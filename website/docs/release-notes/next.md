@@ -4,5 +4,5 @@ title: Next release
 sidebar_position: 0
 ---
 
-Changes merged after Skulk 2.0.2 appear here. The
-[2.0.2 release notes](2.0.2.md) describe the release itself.
+Changes merged after Skulk 2.5.0 appear here. The
+[2.5.0 release notes](2.5.0.md) describe the release itself.

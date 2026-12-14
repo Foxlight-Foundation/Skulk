@@ -24,12 +24,18 @@ from skulk.extensions.runtime_download import (
     SourceStatus,
 )
 from skulk.extensions.runtime_files import read_private
+from skulk.extensions.runtime_integrity import path_refusal_sentence
 from skulk.extensions.runtime_manager import OperationRequest, manager_request
 from skulk.extensions.tests.test_managed_services import connect, manager_fixture
 from skulk.extensions.tests.test_runtime_install import artifacts
 from skulk.extensions.tests.test_runtime_service import OWNER_SOURCE, running
 from skulk.extensions.tests.test_steward_tools import context
 from skulk.operator.pairing import PluginGrantUpdate
+
+
+def _fixed_path_excess(*_paths_and_wheels: object) -> int:
+    """Force the same named refusal at both HTTP installation boundaries."""
+    return 7
 
 
 @pytest.mark.parametrize("action", ["disable", "uninstall"])
@@ -46,6 +52,9 @@ async def test_http_scopes_lifecycle_status_and_api_loss(
     services = ManagedServices(path)
     extensions = LoadedExtensions([], managed_services=services)
     extensions.run_startup_hooks(replace(context(), skulk_version="1.5.2"))
+    # Startup attachment replaces controllers when it rebinds the manager.
+    # Settle it before retaining handles to installations created below.
+    await services.refresh()
     pairing, exchange = paired_service(tmp_path / "pairing")
     app = FastAPI()
     app.include_router(create_plugins_router(extensions, pairing))
@@ -224,14 +233,26 @@ async def test_http_scopes_lifecycle_status_and_api_loss(
             assert reviewed.status_code == 200
             review = ReleaseReview.model_validate_json(reviewed.content)
             install_url = prefix + "/installations/managed.fixture/install"
+            install_body = {
+                "operation_id": "3" * 32,
+                "runtime_digest": review.runtime_digest,
+                "expected_source_revision": review.source_revision,
+            }
+            # An installation folder too deep for Windows is refused by name,
+            # with the request and before anything is journaled.
+            with monkeypatch.context() as limited:
+                limited.setattr(
+                    "skulk.extensions.runtime_install.runtime_path_excess",
+                    _fixed_path_excess,
+                )
+                too_long = await client.post(
+                    install_url, headers=bearer, json=install_body
+                )
+            assert too_long.status_code == 409
+            assert too_long.json() == {"detail": path_refusal_sentence(7)}
+            assert downloads.current() is None
             installed = await client.post(
-                install_url,
-                headers=bearer,
-                json={
-                    "operation_id": "3" * 32,
-                    "runtime_digest": review.runtime_digest,
-                    "expected_source_revision": review.source_revision,
-                },
+                install_url, headers=bearer, json=install_body
             )
             assert installed.status_code == 200
             assert (
@@ -243,6 +264,17 @@ async def test_http_scopes_lifecycle_status_and_api_loss(
             interrupted = downloads.current()
             assert interrupted is not None and interrupted.state == "recovery_required"
             recovery_url = install_url + "/" + "3" * 32 + "/recover"
+            with monkeypatch.context() as limited:
+                limited.setattr(
+                    "skulk.extensions.runtime_install.runtime_path_excess",
+                    _fixed_path_excess,
+                )
+                too_long = await client.post(
+                    recovery_url, headers=bearer, json={"expected_source_revision": 1}
+                )
+            assert too_long.status_code == 409
+            assert too_long.json() == {"detail": path_refusal_sentence(7)}
+            assert downloads.current() == interrupted
             refused_recovery = await client.post(
                 recovery_url, headers=bearer, json={"expected_source_revision": 2}
             )
@@ -285,6 +317,9 @@ async def test_http_scopes_lifecycle_status_and_api_loss(
                 LifecycleOperation.model_validate_json(response.content).request
                 == activate
             )
+            # Source-trust reconfiguration may replace the idle controller.
+            # Observe the owner that actually accepted this HTTP operation.
+            controller = manager.controllers["managed.fixture"]
             assert controller.work is not None
             await controller.work
             assert controller.service is not None

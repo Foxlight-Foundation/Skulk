@@ -74,9 +74,9 @@ under its data directory, keyed by the resolved artifact path and manifest
 digest. This fallback changes only metadata placement; the model bytes remain
 untouched in their mounted root.
 
-On startup, Skulk reads installed cards before contacting the registry. In
-`SKULK_OFFLINE=true` mode, an installed model remains usable indefinitely while
-its manifest is complete; the registry client's bounded last-known-good window
+On startup, Skulk reads installed cards before contacting the registry. Without
+network access, an installed model remains usable indefinitely while its
+manifest is complete; the registry client's bounded last-known-good window
 does not expire installed artifacts. Custom cards retain precedence. If the
 registry removes or replaces a card, the installed generation remains active
 and the dashboard reports `installed_not_current` or `update_available` until a
@@ -168,6 +168,14 @@ missing file or immutable size/object-identity mismatch. The engine loads from
 the declared `artifact_root`; an MLX quant in `4-bit/`, for example, remains a
 self-contained directory instead of causing its sibling quants to be fetched.
 
+Bundle `sha256:` identities hash the file's raw bytes; `git-sha1:` identities
+hash the Git blob, including its size-prefixed object header. The Hub may report
+a Git blob ETag for a file whose signed bundle records a SHA-256. Skulk compares
+metadata identities only when their algorithms match, and verifies both the Hub
+checksum and the signed content identity before accepting such a download.
+Cached pinned files must also match their signed size and content identity,
+including offline reuse. A corrupt offline cache is refused without deleting it.
+
 Bundle identity participates in canonical and staged generation matching. A
 metadata-only card refresh reuses existing bytes when the installed manifest
 already satisfies the exact bundle; a different bundle publishes as a distinct
@@ -233,8 +241,7 @@ install does, writes one with a store on itself in Skulk's data folder
 (`~/.skulk/model-store` on macOS, `~/.local/share/skulk/model-store` for the
 Linux packages). `install.sh` writes the same default at
 `~/.skulk/model-store` for source installs, so a single node works
-immediately. A node started offline writes no store, since the store would
-fetch from Hugging Face. When several independently installed nodes form a cluster, the
+immediately. When several independently installed nodes form a cluster, the
 elected master advertises a routable store address through bootstrap state
 sync. Followers adopt that authoritative config, stop their temporary local
 store servers, and point both dashboard and worker traffic at the same store.
@@ -315,6 +322,10 @@ There are two important paths:
 
 For worker nodes, `node_cache_path` is usually a fast local path such as `~/.skulk/staging`.
 
+When no `node_cache_path` is set, a node stages under `~/.skulk/staging`. The one exception is a
+node started with `SKULK_HOME`, which stages in a `staging` folder inside that home, so a second
+node on the same machine never shares, imports or evicts the first node's staged models.
+
 For the store host, you often point `node_cache_path` at the same directory as `store_path` so the store host can load directly from the shared volume without making another copy.
 
 ### Staging on the store host uses hardlinks
@@ -386,6 +397,16 @@ Before any store probe or copy, staging checks the installed identity and local
 manifest. An exact complete cache is used immediately, including while
 air-gapped. A stale generation is replaced atomically from the central store,
 and missing required companions disable the fast path.
+
+Offline nodes also recognize complete artifact bundles in their canonical model
+cache by the installed file manifest. These bundles do not need a safetensors
+shard index, a GGUF file or a cached Hub listing. The local lookup uses the
+installed model alias when its upstream repository has a different name;
+source revision and selected-file validation still apply. Missing or truncated
+manifest members remain unavailable offline.
+An older installed inventory must cover the requested revision, selected files,
+sizes and pinned object identities. A mismatch reports the model as unavailable;
+it does not stop download status processing or admit unrelated cached files.
 
 ### Pre-download capacity safety
 

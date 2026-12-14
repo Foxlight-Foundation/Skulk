@@ -39,6 +39,7 @@ from skulk.shared.types.profiling import (
     NodeResources,
     SystemPerformanceProfile,
 )
+from skulk.shared.types.restart_recovery import RestartRecoveryAdvert
 from skulk.shared.types.worker.downloads import (
     DownloadAttemptId,
     DownloadCompleted,
@@ -111,7 +112,7 @@ class NodeTelemetry(CamelCaseModel):
     event: it is gossiped node -> all and never enters the event log."""
 
     node_id: NodeId
-    info: GatheredInfo | LiveDownloadProgress | NodeArtifactInventory
+    info: GatheredInfo | LiveDownloadProgress | NodeArtifactInventory | RestartRecoveryAdvert
 
     def coalescing_key(self) -> str:
         """Return the bounded latest-value identity used before network egress.
@@ -143,7 +144,10 @@ class TelemetryView:
     def __init__(self) -> None:
         self.node_resources: dict[NodeId, NodeResources] = {}
         self.node_memory: dict[NodeId, MemoryUsage] = {}
+        self.node_memory_received_at: dict[NodeId, datetime] = {}
+        self.node_resources_received_at: dict[NodeId, datetime] = {}
         self.node_system: dict[NodeId, SystemPerformanceProfile] = {}
+        self.node_system_received_at: dict[NodeId, datetime] = {}
         # Slice 3 observational readings (disk/identity/rdma-ctl).
         self.node_disk: dict[NodeId, DiskUsage] = {}
         self.node_identities: dict[NodeId, NodeIdentity] = {}
@@ -164,6 +168,9 @@ class TelemetryView:
         # stay in the store; this is only the latest per-node observation.
         self.node_artifact_inventories: dict[NodeId, NodeArtifactInventory] = {}
         self.node_artifact_inventory_received_at: dict[NodeId, datetime] = {}
+        # Freshness of each node's restart recovery record (see
+        # RestartRecoveryAdvert); read by a cold-started master.
+        self.node_restart_recovery: dict[NodeId, RestartRecoveryAdvert] = {}
         # Non-terminal download status is observational and last-write-wins.
         # Durable State retains only completed/failed terminal outcomes.
         self.node_downloads: dict[NodeId, dict[str, LiveDownloadProgress]] = {}
@@ -243,7 +250,10 @@ class TelemetryView:
         """
         self.node_resources.pop(node_id, None)
         self.node_memory.pop(node_id, None)
+        self.node_memory_received_at.pop(node_id, None)
+        self.node_resources_received_at.pop(node_id, None)
         self.node_system.pop(node_id, None)
+        self.node_system_received_at.pop(node_id, None)
         self.node_disk.pop(node_id, None)
         self.node_identities.pop(node_id, None)
         self.node_rdma_ctl.pop(node_id, None)
@@ -253,6 +263,7 @@ class TelemetryView:
         self.node_capability_nodes_received_at.pop(node_id, None)
         self.node_artifact_inventories.pop(node_id, None)
         self.node_artifact_inventory_received_at.pop(node_id, None)
+        self.node_restart_recovery.pop(node_id, None)
         self.node_downloads.pop(node_id, None)
         for attempts in (
             self._node_download_attempts,
@@ -293,17 +304,22 @@ class TelemetryView:
             return
         if isinstance(info, NodeResources):
             self.node_resources[node_id] = info
+            self.node_resources_received_at[node_id] = receipt_time
         elif isinstance(info, MemoryUsage):
             self.node_memory[node_id] = info
+            self.node_memory_received_at[node_id] = receipt_time
         elif isinstance(info, (MactopMetrics, MacmonMetrics)):
             # MacmonMetrics is a decode-only rolling-upgrade shim with the same
             # normalized memory/system_profile shape as MactopMetrics.
             self.node_memory[node_id] = info.memory
+            self.node_memory_received_at[node_id] = receipt_time
             self.node_system[node_id] = info.system_profile
+            self.node_system_received_at[node_id] = receipt_time
         elif isinstance(info, LinuxGpuMetrics):
             # AMD/Linux GPU collector: carries only the system profile (with its
             # accelerator block); node memory arrives separately via MemoryUsage.
             self.node_system[node_id] = info.system_profile
+            self.node_system_received_at[node_id] = receipt_time
         elif isinstance(info, NodeCapabilities):
             self.node_capabilities[node_id] = info.capabilities
         elif isinstance(info, NodePairingGateway):
@@ -323,6 +339,8 @@ class TelemetryView:
         elif isinstance(info, NodeArtifactInventory):
             self.node_artifact_inventories[node_id] = info
             self.node_artifact_inventory_received_at[node_id] = receipt_time
+        elif isinstance(info, RestartRecoveryAdvert):
+            self.node_restart_recovery[node_id] = info
         elif isinstance(info, (DownloadPending, DownloadOngoing)):
             model_id = str(info.shard_metadata.model_card.model_id)
             key = (node_id, model_id)

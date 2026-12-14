@@ -30,6 +30,7 @@ __all__ = [
     "engine_build_inventory",
     "gather_node_facts",
     "hardware_class_inventory",
+    "known_node_facts",
     "refresh_node_facts",
 ]
 
@@ -83,21 +84,84 @@ def _log_derivation(facts: NodeFacts, derivation: BackendDerivation) -> None:
 def _with_install_eligibility(facts: NodeFacts) -> NodeFacts:
     """Record which engines this host may install when a model needs them.
 
-    Eligibility reads the host itself (git and uv present, offline mode, the
-    video switch), so it joins the process snapshot here rather than in the
+    Eligibility reads the host itself (git and uv present, the video
+    switch), so it joins the process snapshot here rather than in the
     probe, which tests drive with an injected environment.
     """
+    from skulk.engines.inventory import node_engine_package_report
+    from skulk.engines.on_demand import (
+        engine_package_offers,
+        recommended_engine_packages,
+        with_available_engine_updates,
+    )
+    from skulk.provisioning.audio_cpp_speech import (
+        installable_audio_cpp_speech_builds,
+    )
     from skulk.provisioning.comfy import comfy_on_demand_variants
-    from skulk.shared.constants import offline_mode
+    from skulk.provisioning.comfy_extension import comfy_extension_inventory
+    from skulk.provisioning.mlx_video import installable_video_builds
+    from skulk.provisioning.stable_diffusion_cpp import (
+        installable_image_builds,
+        rehydrate_native_image,
+    )
+    from skulk.provisioning.vllm_runtime import (
+        installable_vllm_builds,
+        managed_vllm_variant,
+        rehydrate_vllm,
+    )
 
+    if rehydrate_vllm(facts) is not None:
+        facts = gather_node_facts()
+    vllm_builds = installable_vllm_builds(facts)
     variants = tuple(
         variant
-        for variant in comfy_on_demand_variants(facts, offline=offline_mode())
+        for variant in comfy_on_demand_variants(facts)
         if variant == "cuda" or variant == "rocm"
     )
-    if not variants:
-        return facts
-    return facts.model_copy(update={"comfy_on_demand_variants": variants})
+    classes = hardware_class_inventory(facts)
+    if rehydrate_native_image(classes) is not None:
+        facts = gather_node_facts()
+    image_builds = installable_image_builds(facts, classes)
+    extension_offers, extension_installed = comfy_extension_inventory(facts)
+    packages = node_engine_package_report()
+    facts_with_builds = facts.model_copy(
+        update={"engine_package_builds": packages.builds}
+    )
+    # Read from the package list this node last verified and kept; no network.
+    package_offers = engine_package_offers(facts_with_builds)
+    package_recommendations = recommended_engine_packages(facts_with_builds)
+    return facts.model_copy(update={
+        "engine_package_builds": packages.builds,
+        "engine_package_installable_builds": {
+            tag: entry.manifest_digest for tag, entry in sorted(package_offers.items())
+        },
+        # A tag is either held or offered, never both, so the two cannot clash.
+        "engine_package_overhead_bytes": {
+            **{
+                tag: entry.conservative_overhead_bytes
+                for tag, entry in sorted(package_offers.items())
+            },
+            **packages.overhead_bytes,
+        },
+        "engine_package_problems": packages.problems,
+        "engine_packages": with_available_engine_updates(
+            packages.packages,
+            package_offers,
+            package_recommendations,
+        ),
+        "comfy_on_demand_variants": variants,
+        "comfy_extension_installable_builds": extension_offers,
+        "comfy_extension_installed_builds": extension_installed,
+        "vllm_installable_builds": vllm_builds,
+        "vllm_managed_variant": managed_vllm_variant(
+            facts.vllm_binary.configured_path or ""
+        ),
+        "stable_diffusion_cpp_installable_builds": image_builds,
+        "mlx_video_installable_builds": installable_video_builds(facts),
+        "audio_cpp_speech_installable_builds": installable_audio_cpp_speech_builds(
+            facts, classes
+        ),
+    })
 
 
 def current_node_facts() -> NodeFacts:
@@ -109,6 +173,15 @@ def current_node_facts() -> NodeFacts:
             _derivation = derive_node_backends(_facts)
             _log_derivation(_facts, _derivation)
         return _facts
+
+
+def known_node_facts() -> NodeFacts | None:
+    """The facts snapshot already gathered, or ``None``; never probes or waits.
+
+    For readers on the event loop. ``current_node_facts`` holds the snapshot
+    lock while a refresh probes the host, which can take seconds.
+    """
+    return _facts
 
 
 def current_backend_derivation() -> BackendDerivation:

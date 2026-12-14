@@ -25,10 +25,21 @@ from skulk.utils.channels import channel
 # need an explicit decision here, so a raw Request handler cannot accidentally
 # lose its public request schema without making the omission visible in review.
 _BODYLESS_MUTATIONS = {
+    ("POST", "/preservation/setup/device"),
+    ("POST", "/preservation/setup/publisher"),
+    ("POST", "/preservation/jobs/{job_id}/cancel"),
+    # Best-effort reachability of the configured address; it takes no input.
+    ("POST", "/preservation/mirror/check-address"),
+    # Metadata cancellation is an operator action with no new policy/body.
+    ("POST", "/preservation/discovery/jobs/{job_id}/cancel"),
+    ("POST", "/preservation/jobs/{job_id}/reclaim"),
+    ("POST", "/preservation/jobs/{job_id}/reclaim-work"),
     ("POST", "/models/remote-code-approvals/{card_id}"),
     ("POST", "/v1/plugins/managed/service/setup"),
     ("POST", "/v1/videos/{video_id}/cancel"),
     ("POST", "/v1/music/{music_id}/cancel"),
+    ("POST", "/v1/music/edits/{edit_id}/cancel"),
+    ("POST", "/v1/audio/separations/{separation_id}/cancel"),
     ("POST", "/v1/cancel/{command_id}"),
     ("POST", "/onboarding"),
     ("POST", "/store/reconciliation/rescan"),

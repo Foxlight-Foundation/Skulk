@@ -28,12 +28,14 @@ Precedence per engine, most to least authoritative:
 
 from __future__ import annotations
 
-from typing import final
+from typing import Final, final
 
 from pydantic import ConfigDict
 
+from skulk.shared.backends import package_engine_of
 from skulk.shared.types.node_facts import (
     CapabilityConflict,
+    LlamaServerDeviceProbe,
     NodeFacts,
 )
 from skulk.utils.pydantic_ext import CamelCaseModel
@@ -100,7 +102,7 @@ def _hardware_supports(compute: str, facts: NodeFacts) -> bool:
     if compute == "rocm":
         return amd
     if compute == "vulkan":
-        return nvidia or amd
+        return nvidia or amd or any(gpu.vendor == "intel" for gpu in facts.gpus)
     return True
 
 
@@ -239,6 +241,9 @@ def _derive_llama_server(
             [],
         )
 
+    if facts.platform == "darwin":
+        return _derive_macos_llama_server(facts)
+
     conflicts: list[CapabilityConflict] = []
     notes: list[str] = []
     # Precedence: the SERVER-specific declaration wins; then the binary's own
@@ -267,21 +272,7 @@ def _derive_llama_server(
             # placement a dead engine that only fails at runner startup.
             # Disable the engine loudly; unsupported (an old build without
             # the flag) is the only legitimate fall-through.
-            conflicts.append(
-                CapabilityConflict(
-                    code="invalid_engine_binary",
-                    message=(
-                        "The configured llama-server binary failed its device "
-                        f"probe ({probe.detail or 'no detail'}); the "
-                        "llama_server engine is disabled on this node."
-                    ),
-                    remediation=(
-                        "Run the binary with --list-devices to reproduce, fix "
-                        "or replace it (or unset SKULK_LLAMA_SERVER_BIN to "
-                        "use a managed build), then restart skulk."
-                    ),
-                )
-            )
+            conflicts.append(_failed_device_probe_conflict(probe))
             return set(), conflicts, notes
         if probe.outcome == "devices":
             computes = [cb for cb in _GPU_COMPUTES if cb in probe.computes]
@@ -347,6 +338,55 @@ def _derive_llama_server(
     return tags, conflicts, notes
 
 
+def _failed_device_probe_conflict(probe: LlamaServerDeviceProbe) -> CapabilityConflict:
+    """The node-health conflict for a llama-server that failed ``--list-devices``."""
+    return CapabilityConflict(
+        code="invalid_engine_binary",
+        message=(
+            "The configured llama-server binary failed its device "
+            f"probe ({probe.detail or 'no detail'}); the "
+            "llama_server engine is disabled on this node."
+        ),
+        remediation=(
+            "Run the binary with --list-devices to reproduce, fix "
+            "or replace it (or unset SKULK_LLAMA_SERVER_BIN to "
+            "use a managed build), then restart skulk."
+        ),
+    )
+
+
+def _derive_macos_llama_server(
+    facts: NodeFacts,
+) -> tuple[set[str], list[CapabilityConflict], list[str]]:
+    """Advertise exactly the Metal lane of a macOS llama-server, or nothing.
+
+    MLX owns chat on the Apple GPU; the Metal llama-server serves the embedding
+    lane, which placement gates to embedding cards. Neither the bare engine tag
+    nor a CPU floor is advertised: a bare-engine or registry-expanded card
+    requirement would match either one and land a GGUF chat model on the Mac's
+    CPU.
+    """
+    probe = facts.llama_server_device_probe
+    if probe.outcome == "devices" and "metal" in probe.computes:
+        return (
+            {"llama_server-metal"},
+            [],
+            ["llama-server --list-devices reported metal; advertising the Metal embedding lane"],
+        )
+    if probe.outcome == "failed":
+        # Same loud disable as Linux: a binary that cannot answer the probe
+        # must surface in node health, not just drop the lane.
+        return set(), [_failed_device_probe_conflict(probe)], []
+    return (
+        set(),
+        [],
+        [
+            "llama-server on macOS serves only its Metal embedding lane, and the "
+            f"binary's device probe reported no Metal device ({probe.outcome})"
+        ],
+    )
+
+
 def _derive_vllm(
     facts: NodeFacts,
 ) -> tuple[set[str], list[CapabilityConflict], list[str]]:
@@ -401,6 +441,19 @@ def _derive_vllm(
                 f"derived vllm backend(s) {sorted(computes)} from observed "
                 "GPU hardware (no backends declared)"
             )
+
+    if managed := facts.vllm_managed_variant:
+        # A verified managed recipe is stronger evidence than GPU visibility:
+        # CUDA and ROCm packages cannot drive each other's visible devices.
+        if declared and any(compute != managed for compute in computes):
+            conflicts.append(
+                CapabilityConflict(
+                    code="backend_override_conflict",
+                    message=f"The managed vLLM runtime supports {managed}, but its backend declaration requests another compute variant.",
+                    remediation="Select a matching managed runtime or configure a separate operator runtime and restart Skulk.",
+                )
+            )
+        computes = [managed] if not declared or managed in computes else []
 
     if not computes:
         conflicts.append(
@@ -635,6 +688,117 @@ def _derive_audio_cpp(
     return {"audio_cpp"} | {f"audio_cpp-{compute}" for compute in selected}, conflicts, []
 
 
+_AUDIO_CPP_SPEECH_COMPUTES: Final = ("cpu", "vulkan", "cuda")
+
+
+def _derive_audio_cpp_speech(
+    facts: NodeFacts,
+) -> tuple[set[str], list[CapabilityConflict], list[str]]:
+    """Advertise the audio.cpp speech lanes each configured server verified.
+
+    The primary (``cpu`` variant) executable serves every lane its probe
+    lists; a ``vulkan`` or ``cuda`` executable serves only its own. A node
+    with no speech server configured advertises nothing and reports nothing.
+    """
+    verified: set[str] = set()
+    conflicts: list[CapabilityConflict] = []
+    for lane in facts.audio_cpp_speech_lanes:
+        required = None if lane.variant == "cpu" else lane.variant
+        label = "audio.cpp speech" + ("" if required is None else f" ({required})")
+        if lane.binary.state != "ok" or lane.probe.outcome != "ready":
+            detail = (
+                lane.binary.state.replace("_", " ")
+                if lane.binary.state != "ok"
+                else lane.probe.detail
+            )
+        elif required is not None and required not in lane.probe.computes:
+            detail = f"the build has no usable {required} device"
+        else:
+            verified.update(
+                compute
+                for compute in (
+                    lane.probe.computes if required is None else (required,)
+                )
+                if compute in _AUDIO_CPP_SPEECH_COMPUTES
+            )
+            continue
+        conflicts.append(
+            CapabilityConflict(
+                code="invalid_engine_binary",
+                message=f"{label} is unavailable: {detail}",
+                remediation=(
+                    f"Point {lane.binary.env_var} at an audio.cpp server built "
+                    "from the pinned speech revision, with its model specs, "
+                    "shared libraries and device driver in place, or unset it "
+                    "so the node installs the published package. Then refresh "
+                    "node resources."
+                ),
+            )
+        )
+    if not verified:
+        return set(), conflicts, []
+    return (
+        {"audio_cpp_speech"} | {f"audio_cpp_speech-{compute}" for compute in verified},
+        conflicts,
+        [],
+    )
+
+
+def _derive_engine_packages(
+    facts: NodeFacts,
+) -> tuple[set[str], list[CapabilityConflict], list[str]]:
+    """Offer each installed engine package's lane that this hardware can run.
+
+    A package tag is ``<engine name>-<lane>``. Only that compound tag is
+    offered, never the bare engine name, so a placement is always stamped
+    with a tag the node's package inventory can look up. A node with no
+    package offers nothing here and reports no conflict.
+    """
+    tags: set[str] = set()
+    conflicts: list[CapabilityConflict] = []
+    for tag in sorted(facts.engine_package_builds):
+        lane = tag.rsplit("-", 1)[-1]
+        if package_engine_of(tag) is None or lane == tag:
+            continue
+        runnable = (
+            facts.platform == "darwin"
+            if lane == "metal"
+            else _hardware_supports(lane, facts)
+        )
+        if runnable:
+            tags.add(tag)
+            continue
+        conflicts.append(
+            CapabilityConflict(
+                code="invalid_engine_binary",
+                message=(
+                    f"The installed engine package for backend {tag!r} executes "
+                    f"on {lane}, which this node's observed hardware does not "
+                    "offer; the backend is not advertised."
+                ),
+                remediation=(
+                    "Remove the package, or install the build for this node's "
+                    "accelerator, and restart skulk."
+                ),
+            )
+        )
+    conflicts.extend(
+        CapabilityConflict(
+            code="invalid_engine_binary",
+            message=(
+                f"An installed engine package cannot be used and its backend "
+                f"is not advertised: {problem}."
+            ),
+            remediation=(
+                "Reinstall or roll back the package, or remove it, and "
+                "restart skulk."
+            ),
+        )
+        for problem in facts.engine_package_problems
+    )
+    return tags, conflicts, []
+
+
 def derive_node_backends(facts: NodeFacts) -> BackendDerivation:
     """Derive the backend tags a node advertises, plus every loud conflict.
 
@@ -665,17 +829,50 @@ def derive_node_backends(facts: NodeFacts) -> BackendDerivation:
         _derive_comfy,
         _derive_test_video,
         _derive_audio_cpp,
+        _derive_audio_cpp_speech,
+        _derive_engine_packages,
     ):
         engine_tags, engine_conflicts, engine_notes = derive(facts)
         tags |= engine_tags
         conflicts.extend(engine_conflicts)
         notes.extend(engine_notes)
 
+    if facts.platform == "darwin" and facts.gpus_of("apple") and facts.mlx_video_build_identity is not None:
+        tags.update({"mlx_video", "mlx_video-metal"})
+
+    native_image = facts.stable_diffusion_cpp_probe
+    if native_image.outcome == "ready" and len(native_image.devices) == 1:
+        from skulk.facts.inventory import hardware_class_inventory
+        from skulk.provisioning.stable_diffusion_cpp import (
+            native_image_build_hardware_matches,
+        )
+
+        if (
+            native_image.build_identity is not None
+            and native_image_build_hardware_matches(
+                native_image.build_identity, hardware_class_inventory(facts)
+            )
+        ):
+            tags.update(
+                f"stable_diffusion_cpp-{compute}" for compute in native_image.computes
+            )
+    elif facts.stable_diffusion_cpp_binary.state != "not_configured":
+        conflicts.append(
+            CapabilityConflict(
+                code="invalid_engine_binary",
+                message="The configured native image engine did not verify its source and GPU.",
+                remediation="Use a compatible pinned GPU image engine and refresh node resources.",
+            )
+        )
+
     # A node that can install the video engine advertises it before the
     # install, so placement can choose it; the worker installs the engine the
     # first time a video model lands here. A configured or wired install
     # already derived its tags above and leaves no install eligibility.
     on_demand: set[str] = set()
+    if facts.mlx_video_build_identity is None:
+        on_demand.update(facts.mlx_video_installable_builds)
+        tags.update(facts.mlx_video_installable_builds)
     if (
         facts.comfy_on_demand_variants
         and facts.comfy_binary.state == "not_configured"
@@ -685,6 +882,36 @@ def derive_node_backends(facts: NodeFacts) -> BackendDerivation:
             f"comfy-{variant}" for variant in facts.comfy_on_demand_variants
         }
         tags |= on_demand
+
+    if facts.vllm_installable_builds and facts.vllm_binary.state == "not_configured":
+        vllm_tags = {"vllm", *facts.vllm_installable_builds}
+        on_demand.update(vllm_tags)
+        tags.update(vllm_tags)
+
+    if facts.stable_diffusion_cpp_binary.state == "not_configured":
+        on_demand.update(facts.stable_diffusion_cpp_installable_builds)
+        tags.update(facts.stable_diffusion_cpp_installable_builds)
+
+    # A speech lane this node could install is offered unless a configured
+    # server already serves it. The bare engine tag joins the offer only when
+    # no lane is installed, so it never reads as on demand beside a real one.
+    speech_offers = set(facts.audio_cpp_speech_installable_builds) - tags
+    if speech_offers:
+        if "audio_cpp_speech" not in tags:
+            speech_offers.add("audio_cpp_speech")
+        on_demand.update(speech_offers)
+        tags.update(speech_offers)
+
+    # An engine package this node could install is offered the same way. A
+    # tag the node already holds a package for was derived above and is never
+    # also offered on demand.
+    installable_packages = {
+        tag
+        for tag in facts.engine_package_installable_builds
+        if tag not in tags and package_engine_of(tag) is not None
+    }
+    on_demand.update(installable_packages)
+    tags.update(installable_packages)
 
     if any(gpu.detection_source == "nvidia_device_node" for gpu in facts.gpus):
         # The #612 class: hardware is visibly present but the node cannot read

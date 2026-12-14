@@ -9,6 +9,10 @@ import pytest
 from pydantic import ValidationError
 
 from skulk.shared.models import model_cards
+from skulk.shared.models.gguf_memory import (
+    qwen4exp_cache_geometry,
+    qwen35_cache_geometry,
+)
 from skulk.shared.models.model_cards import (
     ModelCard,
     ModelId,
@@ -568,6 +572,118 @@ async def test_header_keeps_hybrid_fields_after_basic_structural_dimensions() ->
         + [_kv_string("tokenizer.ggml.model", "unused")]
     )
     fields = await model_cards.read_gguf_structural_fields(_mem_fetch(blob))
-    assert fields.cache_geometry == model_cards.qwen35_cache_geometry(
-        "qwen35", metadata()
+    assert fields.cache_geometry == qwen35_cache_geometry("qwen35", metadata())
+
+
+def _kv_scalar_array(key: str, element_type: int, fmt: str, values: list[int]) -> bytes:
+    body = struct.pack("<I", element_type) + struct.pack("<Q", len(values))
+    for value in values:
+        body += struct.pack(fmt, value)
+    return _g_str(key) + struct.pack("<I", _GGUF_T_ARRAY) + body
+
+
+async def test_header_decodes_the_qwen4_layer_arrays() -> None:
+    """The reader keeps the layer vector, pooling ratios and n-gram layers."""
+    from skulk.shared.models.tests.test_gguf_memory import (
+        qwen4_compress_ratios,
+        qwen4_metadata,
+        qwen4_recurrent_layers,
     )
+
+    values = qwen4_metadata()
+    blob = _build_gguf(
+        [_kv_string("general.architecture", "qwen4exp")]
+        + [_kv_u32("qwen4exp." + key, value) for key, value in values.items()]
+        + [
+            _kv_scalar_array(
+                "qwen4exp.attention.recurrent_layers",
+                7,
+                "<B",
+                [int(flag) for flag in qwen4_recurrent_layers()],
+            ),
+            _kv_scalar_array(
+                "qwen4exp.attention.compress_ratios", 5, "<i", qwen4_compress_ratios()
+            ),
+            _kv_scalar_array("qwen4exp.ple.layers", 5, "<i", [1]),
+            _kv_f32_array("qwen4exp.rope.scales", [1.0, 2.0]),
+            _kv_string("tokenizer.ggml.model", "unused"),
+        ]
+    )
+    fields = await model_cards.read_gguf_structural_fields(_mem_fetch(blob))
+    assert fields.n_layers == 40
+    assert fields.context_length == 1048576
+    assert fields.cache_geometry == qwen4exp_cache_geometry(
+        "qwen4exp",
+        values,
+        recurrent_layers=qwen4_recurrent_layers(),
+        has_recurrent_layer_override=True,
+        compress_ratios=qwen4_compress_ratios(),
+        ngram_embedding_layers=1,
+    )
+    assert fields.cache_geometry is not None
+    assert fields.cache_geometry.key_width == 768
+
+
+async def test_header_with_an_undecodable_layer_vector_stays_unknown() -> None:
+    """A layer vector too long to be one is skipped, and the layout is unknown."""
+    from skulk.shared.models.tests.test_gguf_memory import qwen4_metadata
+
+    blob = _build_gguf(
+        [_kv_string("general.architecture", "qwen4exp")]
+        + [_kv_u32("qwen4exp." + key, value) for key, value in qwen4_metadata().items()]
+        + [
+            _kv_scalar_array(
+                "qwen4exp.attention.recurrent_layers", 7, "<B", [1] * 513
+            ),
+            _kv_string("tokenizer.ggml.model", "unused"),
+        ]
+    )
+    fields = await model_cards.read_gguf_structural_fields(_mem_fetch(blob))
+    assert fields.n_layers == 40
+    assert fields.cache_geometry is None
+
+
+def test_cache_geometry_counts_a_separate_mtp_head_beyond_the_artifact() -> None:
+    """MTP layers in a served draft file sit on top of the artifact's blocks."""
+    from skulk.shared.models.gguf_memory import GgufCacheGeometry
+    from skulk.shared.models.model_cards import RuntimeCapabilityCardConfig
+
+    geometry = GgufCacheGeometry(
+        attention_layers=1,
+        recurrent_layers=3,
+        nextn_layers=1,
+        key_width=8,
+        value_width=8,
+        convolution_width=4,
+        recurrent_width=4,
+    )
+
+    def card(n_layers: int, *, draft_file: str | None) -> ModelCard:
+        return ModelCard(
+            model_id=ModelId("org/hybrid-gguf"),
+            storage_size=Memory.from_mb(1),
+            n_layers=n_layers,
+            hidden_size=8,
+            supports_tensor=False,
+            tasks=[ModelTask.TextGeneration],
+            gguf_file="model-Q4_K_M.gguf",
+            gguf_cache_geometry=geometry,
+            runtime=(
+                RuntimeCapabilityCardConfig(
+                    served_spec_type="draft_mtp",
+                    served_spec_draft_repo="org/hybrid-gguf",
+                    served_spec_draft_file=draft_file,
+                )
+                if draft_file is not None
+                else None
+            ),
+        )
+
+    # Embedded head: one of the artifact's own five blocks.
+    assert card(5, draft_file=None).gguf_cache_geometry == geometry
+    # Separate head: the artifact has the four target blocks alone.
+    assert card(4, draft_file="mtp-model.gguf").gguf_cache_geometry == geometry
+    with pytest.raises(ValidationError, match="artifact layer count"):
+        card(4, draft_file=None)
+    with pytest.raises(ValidationError, match="artifact layer count"):
+        card(3, draft_file="mtp-model.gguf")

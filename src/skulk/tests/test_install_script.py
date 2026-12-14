@@ -51,6 +51,13 @@ def test_generated_config_pins_safe_model_store_port() -> None:
     assert f"store_port: {DEFAULT_MODEL_STORE_PORT}" in _installer()
 
 
+def test_vllm_eager_install_uses_the_same_managed_runtime_as_first_use() -> None:
+    """The optional installer flag must preserve the managed-runtime contract."""
+    assert "python -m skulk.provisioning.vllm_runtime" in _installer()
+    assert 'VLLM_ENV="$HOME/.skulk/vllm-env"' not in _installer()
+
+
+
 def test_bundled_node_probe_keeps_retry_diagnostics_visible() -> None:
     """Fresh-install Node probe failures must remain visible to operators."""
 

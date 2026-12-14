@@ -65,6 +65,7 @@ const INTERACTION_SURFACE = {
 function hardwareLabel(model: DeviceModel, nodeInfo: NodeInfo, t: SkulkTranslate): string {
   const explicitModel = nodeInfo.system_info?.model_id?.trim();
   if (explicitModel) return explicitModel;
+  if (model === 'windows-pc') return nodeInfo.os_version?.trim() || 'Windows PC';
   if (model === 'amd-strix') return 'AMD Ryzen AI Max';
   if (model === 'nvidia-gpu') return nodeInfo.system_info?.accelerator_name ?? 'NVIDIA GPU';
   return t('topology.clusterNode.unknownHardware', 'Unknown hardware');
@@ -258,6 +259,7 @@ export function ClusterNode({
     nodeInfo.system_info?.model_id,
     nodeInfo.system_info?.chip,
     nodeInfo.system_info?.accelerator_vendor,
+    nodeInfo.os_version,
   );
   const memoryUsed = nodeInfo.mactop_info?.memory?.ram_usage ?? 0;
   const memoryTotal = nodeInfo.mactop_info?.memory?.ram_total ?? 0;

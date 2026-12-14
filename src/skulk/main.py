@@ -3,12 +3,12 @@ import hashlib
 import ipaddress
 import multiprocessing as mp
 import os
-import resource
 import signal
 import socket
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, MutableMapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -16,6 +16,7 @@ from typing import Final, Self, cast
 
 import anyio
 import psutil
+import yaml
 from anyio import (
     BrokenResourceError,
     ClosedResourceError,
@@ -24,7 +25,7 @@ from anyio import (
     to_thread,
 )
 from loguru import logger
-from pydantic import PositiveInt
+from pydantic import PositiveInt, ValidationError
 
 import skulk.routing.topics as topics
 from skulk.api.main import API
@@ -35,6 +36,18 @@ from skulk.connectivity.local_network import (
 from skulk.connectivity.tailscale import query_tailscale_status
 from skulk.download.coordinator import DownloadCoordinator
 from skulk.download.impl_shard_downloader import skulk_shard_downloader
+from skulk.engines.options_record import (
+    ModelEngineOptionsRecorder,
+    read_model_engine_options,
+)
+from skulk.engines.order_record import (
+    ModelEngineOrderRecorder,
+    read_model_engine_orders,
+)
+from skulk.engines.pin_record import (
+    EnginePackagePinRecorder,
+    read_engine_package_pins,
+)
 from skulk.extensions import load_extensions
 from skulk.extensions.host_network import (
     namespace_fingerprint,
@@ -42,10 +55,16 @@ from skulk.extensions.host_network import (
 )
 from skulk.master.main import Master
 from skulk.operator.pairing import OperatorPairingService
+from skulk.recovery.record import ClusterIntentRecord, read_record
+from skulk.recovery.recorder import RECOVERY_RECORD_PATH, ClusterIntentRecorder
 from skulk.routing.event_router import EventRouter
+from skulk.routing.output_media import output_media_for_api, output_media_for_worker
 from skulk.routing.router import Router, TelemetrySender, get_node_id_keypair
 from skulk.routing.zenoh_status import ZenohPeerSampler
-from skulk.shared.constants import SKULK_LOG, set_offline_mode
+from skulk.shared.constants import (
+    SKULK_LOG,
+    SKULK_NO_RESTART_RECOVERY,
+)
 from skulk.shared.election import Election, ElectionResult
 from skulk.shared.logging import (
     external_log_pipe_enabled,
@@ -56,7 +75,7 @@ from skulk.shared.models.model_cards import (
     get_all_model_cards,
     get_association_cards,
     get_current_registry_cards,
-    record_store_installed_identities,
+    record_store_installed_cards,
     register_installed_card_record,
 )
 from skulk.shared.session_carryover import seed_state_for_new_session
@@ -82,6 +101,7 @@ from skulk.shared.types.events import (
     StateSnapshotHydrated,
 )
 from skulk.shared.types.profiling import NodeDataTransport, NodeResources
+from skulk.shared.types.restart_recovery import RestartRecoveryAdvert
 from skulk.shared.types.state import State
 from skulk.shared.types.state_sync import StateSyncMessage
 from skulk.shared.types.telemetry import NodeTelemetry, TelemetryView
@@ -332,8 +352,9 @@ def _is_trusted_fabric_ipv4(address: str) -> bool:
 
     Automatic Zenoh listeners may use conventional private LAN or CGNAT
     overlay addresses. Public addresses require an explicit operator-supplied
-    listener: links are mutual TLS, but on the default namespace the cluster
-    key is public, so any Skulk node that can reach the listener may join.
+    listener: links are mutual TLS, but without a private namespace the
+    cluster key is public, so any Skulk node that can reach the listener may
+    join.
     """
     try:
         ip = ipaddress.IPv4Address(address)
@@ -388,25 +409,59 @@ def _normalize_zenoh_endpoint(endpoint: str) -> tuple[str, bool]:
     return normalized, rewritten
 
 
-def _resolve_zenoh_listen(env_value: str) -> str:
-    """Return the configured Zenoh listener or a safe zero-config default.
+def _resolve_zenoh_listen(env_value: str) -> tuple[list[str], bool]:
+    """Parse ``SKULK_ZENOH_LISTEN`` into one or more ``tls/`` listener locators.
 
-    Fresh installs use Zenoh just like the qualification fleet, but they must
-    not silently expose a listener on every interface. When no override is
-    present, bind the best private-LAN or CGNAT fabric address selected by the
-    model-store interface policy. An offline or public-only single-node install
-    falls back to loopback and remains functional; binding a public address
-    requires an explicit override. The listener is always a ``tls/`` locator;
-    an override written as ``tcp/`` is returned in its ``tls/`` form.
+    Dual-homed nodes (for example, a LAN host that also accepts Tailscale
+    overlay peers) may pass comma-separated ``tls/HOST:PORT`` locators so both
+    private interfaces are bound without exposing ``0.0.0.0``. Duplicate entries
+    after ``tcp/``-to-``tls/`` normalization are collapsed in order so a repeated
+    locator cannot fail startup with ``EADDRINUSE``.
+
+    When no non-empty locator is supplied, bind the best private-LAN or CGNAT
+    fabric address selected by the model-store interface policy, falling back to
+    loopback on offline or public-only hosts.
+
+    Args:
+        env_value: Raw ``SKULK_ZENOH_LISTEN`` environment value (may be empty).
+
+    Returns:
+        Normalized ``tls/`` listener endpoints and whether any ``tcp/`` entry
+        was rewritten.
+
+    Raises:
+        ValueError: An entry names a protocol other than ``tls/`` or ``tcp/``,
+            or an IPv6 address literal.
     """
-    listen = env_value.strip()
-    if listen:
-        return _normalize_zenoh_endpoint(listen)[0]
+    endpoints: list[str] = []
+    rewritten = False
+    for raw in env_value.split(","):
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        endpoint, changed = _normalize_zenoh_endpoint(stripped)
+        port = (
+            endpoint.removeprefix(_ZENOH_DATA_PLANE_PROTOCOL)
+            .partition("#")[0]
+            .rpartition(":")[2]
+        )
+        if port == "0" or endpoint not in endpoints:
+            endpoints.append(endpoint)
+        rewritten = rewritten or changed
+    if endpoints:
+        return endpoints, rewritten
     candidate = _routable_local_ipv4()
     host = (
         candidate if candidate and _is_trusted_fabric_ipv4(candidate) else "127.0.0.1"
     )
-    return f"{_ZENOH_DATA_PLANE_PROTOCOL}{host}:{_DEFAULT_ZENOH_PORT}"
+    return [f"{_ZENOH_DATA_PLANE_PROTOCOL}{host}:{_DEFAULT_ZENOH_PORT}"], False
+
+
+def _zenoh_endpoint_binds_all_interfaces(endpoint: str) -> bool:
+    """Return whether a normalized ``tls/HOST:PORT`` locator binds ``0.0.0.0``."""
+    host_port = endpoint.removeprefix(_ZENOH_DATA_PLANE_PROTOCOL)
+    host = host_port.partition(":")[0].partition("#")[0]
+    return host == "0.0.0.0"
 
 
 def _resolve_zenoh_connect(env_value: str) -> tuple[list[str], bool]:
@@ -637,6 +692,40 @@ def _configure_model_store_runtime(
     return store_client, store_server
 
 
+RESTART_RECOVERY_ENABLED = not SKULK_NO_RESTART_RECOVERY
+"""Whether this node keeps a restart recovery record and restores from it."""
+
+
+def _restart_recovery_restores_placements() -> bool:
+    """Read the Settings toggle that brings models back after a restart.
+
+    Read when a master is created, so a change made in Settings applies to
+    the next restart. A config that cannot be read keeps the default (on):
+    the operator's other settings are already failing loudly elsewhere, and a
+    restart should not also lose their models.
+    """
+    try:
+        config = load_skulk_config()
+    except (ValidationError, yaml.YAMLError, OSError) as error:
+        logger.warning(
+            f"Restart recovery: could not read Settings ({error}); keeping models on"
+        )
+        return True
+    if config is None or config.restart_recovery is None:
+        return True
+    return config.restart_recovery.enabled
+
+
+def _load_restart_recovery_record() -> ClusterIntentRecord | None:
+    """Read this node's restart recovery record when recovery is on.
+
+    Returns:
+        The record from the last time this node's view was current, or ``None``
+        when recovery is off or the node has never written one.
+    """
+    return read_record(RECOVERY_RECORD_PATH) if RESTART_RECOVERY_ENABLED else None
+
+
 def _state_sync_store_http_host(
     node_id: NodeId,
     skulk_config: SkulkConfig | None,
@@ -731,7 +820,6 @@ class Node:
     api: API | None
 
     node_id: NodeId
-    offline: bool
     skulk_config: SkulkConfig | None
     store_client: ModelStoreClient | None
     store_server: ModelStoreServer | None
@@ -762,9 +850,25 @@ class Node:
             self._artifact_inventory_trigger_sender,
             self._artifact_inventory_trigger_receiver,
         ) = channel[None](1)
+        if self.master is not None:
+            # The first master is built before this node exists. A master
+            # elected later is given the same reader when it is constructed.
+            self.master.refresh_store_cards = self._refresh_store_installed_cards
 
     @classmethod
     async def create(cls, args: "Args") -> Self:
+        """Construct a node and wire its transport and component channels.
+
+        Args:
+            args: Parsed runtime options controlling enabled node components.
+
+        Returns:
+            The configured node, whose component loops start when it is run.
+
+        Side effects:
+            Loads local identity and configuration, initializes transports, and
+            constructs API, worker, master, election and download components.
+        """
         keypair = get_node_id_keypair()
         node_id = NodeId(keypair.to_node_id())
         session_id = SessionId(master_node_id=node_id, election_clock=0)
@@ -794,14 +898,14 @@ class Node:
             _zenoh_connect, _zenoh_connect_rewritten = _resolve_zenoh_connect(
                 os.environ.get("SKULK_ZENOH_CONNECT", "")
             )
-            _zenoh_listen = _resolve_zenoh_listen(_zenoh_listen_env)
-            _zenoh_listen_endpoints = [_zenoh_listen]
+            _zenoh_listen_endpoints, _zenoh_listen_rewritten = _resolve_zenoh_listen(
+                _zenoh_listen_env
+            )
+            _zenoh_listen = ", ".join(_zenoh_listen_endpoints)
             # The data plane is mutual TLS rooted in the cluster key, so a
             # plaintext endpoint left over in an env file is rewritten rather
             # than refused: the socket address is unchanged.
-            if _zenoh_connect_rewritten or _zenoh_listen_env.strip().startswith(
-                _ZENOH_LEGACY_PLAINTEXT_PROTOCOL
-            ):
+            if _zenoh_connect_rewritten or _zenoh_listen_rewritten:
                 logger.warning(
                     "SKULK_ZENOH_LISTEN/SKULK_ZENOH_CONNECT name tcp/ endpoints; "
                     "the data plane now accepts only mutual TLS, so they were "
@@ -824,10 +928,13 @@ class Node:
             # fingerprint and whether an override was set.
             _ns_raw = _libp2p_namespace_token(os.environ)
             _zenoh_namespace = _derive_zenoh_namespace(_ns_raw)
-            if "0.0.0.0" in _zenoh_listen:
+            if any(
+                _zenoh_endpoint_binds_all_interfaces(endpoint)
+                for endpoint in _zenoh_listen_endpoints
+            ):
                 logger.warning(
                     f"SKULK_ZENOH_LISTEN={_zenoh_listen} binds all interfaces; "
-                    f"prefer a specific private IP on a shared network (#308)."
+                    f"prefer specific private IPs on a shared network (#308)."
                 )
         router = Router.create(
             keypair,
@@ -856,11 +963,13 @@ class Node:
             if _ns_override_set:
                 logger.info(_zenoh_summary)
             else:
-                # The default namespace's key is public by design, exactly as on
-                # the libp2p control plane: links are encrypted against passive
-                # observers, but any Skulk node that can reach this one may join.
+                # An unset or blank namespace derives a public key by design,
+                # exactly as on the libp2p control plane: links are encrypted
+                # against passive observers, but any Skulk node that can reach
+                # this one may join. A blank value is not "the default" (it
+                # derives its own key), so the warning names both cases.
                 logger.warning(
-                    f"{_zenoh_summary} With the default namespace any Skulk "
+                    f"{_zenoh_summary} Without a private namespace any Skulk "
                     f"node on this network can join the cluster; set "
                     f"{_LIBP2P_NAMESPACE_ENV_VAR} to a private value on every "
                     f"node to restrict membership."
@@ -872,6 +981,7 @@ class Node:
         zenoh_peer_sampler = ZenohPeerSampler(router.zenoh_connected_peer_count)
         await router.register_topic(topics.GLOBAL_EVENTS)
         await router.register_topic(topics.LOCAL_EVENTS)
+        await router.register_topic(topics.LOCAL_EVENT_RECEIPTS)
         await router.register_topic(topics.COMMANDS)
         await router.register_topic(topics.ELECTION_MESSAGES)
         await router.register_topic(topics.AUTHORITY_MESSAGES)
@@ -896,6 +1006,8 @@ class Node:
             command_sender=router.sender(topics.COMMANDS),
             state_sync_sender=router.sender(topics.STATE_SYNC_MESSAGES),
             state_sync_receiver=router.receiver_with_origin(topics.STATE_SYNC_MESSAGES),
+            receipt_sender=router.sender(topics.LOCAL_EVENT_RECEIPTS),
+            receipt_receiver=router.receiver_with_origin(topics.LOCAL_EVENT_RECEIPTS),
             external_outbound=router.sender(topics.LOCAL_EVENTS),
             external_inbound=router.receiver(topics.GLOBAL_EVENTS),
         )
@@ -906,7 +1018,7 @@ class Node:
         # the single-node model store install.sh writes for source installs;
         # without it the store-first download flow answers "Store not
         # configured" and a new user cannot download a model (#629).
-        bootstrap_store = write_bootstrap_config_if_absent(offline=args.offline)
+        bootstrap_store = write_bootstrap_config_if_absent()
         if bootstrap_store is not None:
             logger.info(
                 "No skulk.yaml found: wrote a single-node model store at "
@@ -960,7 +1072,7 @@ class Node:
 
         # Create DownloadCoordinator (unless --no-downloads)
         if not args.no_downloads:
-            base_downloader = skulk_shard_downloader(offline=args.offline)
+            base_downloader = skulk_shard_downloader()
             if (
                 skulk_config is not None
                 and skulk_config.model_store is not None
@@ -996,7 +1108,6 @@ class Node:
                 event_sender=event_router.sender(),
                 telemetry_sender=router.telemetry_sender(),
                 download_command_receiver=router.receiver(topics.DOWNLOAD_COMMANDS),
-                offline=args.offline,
                 staging_cache_path=coordinator_staging_path,
             )
         else:
@@ -1025,7 +1136,9 @@ class Node:
                 vision_media_packet_sender=router.sender(topics.VISION_MEDIA),
                 vision_media_packet_receiver=router.receiver(topics.VISION_MEDIA),
                 output_media_packet_sender=router.sender(topics.OUTPUT_MEDIA),
-                output_media_packet_receiver=router.receiver(topics.OUTPUT_MEDIA),
+                output_media_packet_receiver=router.receiver(
+                    topics.OUTPUT_MEDIA, accept=output_media_for_api
+                ),
                 realtime_audio_sender=(
                     None if args.no_worker else realtime_audio_sender
                 ),
@@ -1049,6 +1162,11 @@ class Node:
             )
         else:
             api = None
+
+        if api is not None:
+            api.set_preservation_provider(
+                store_server.preservation_host if store_server is not None else None
+            )
 
         if download_coordinator is not None and api is not None:
             download_coordinator.config_applied_callback = (
@@ -1075,7 +1193,6 @@ class Node:
                 download_command_sender=router.sender(topics.DOWNLOAD_COMMANDS),
                 telemetry_sender=router.telemetry_sender(),
                 telemetry_view=telemetry_view,
-                offline=args.offline,
                 api_available=args.spawn_api,
                 data_transport="zenoh" if _zenoh_on else "gossipsub",
                 zenoh_peer_sampler=zenoh_peer_sampler,
@@ -1087,7 +1204,9 @@ class Node:
                 vision_media_packet_sender=router.sender(topics.VISION_MEDIA),
                 vision_media_packet_receiver=router.receiver(topics.VISION_MEDIA),
                 output_media_packet_sender=router.sender(topics.OUTPUT_MEDIA),
-                output_media_packet_receiver=router.receiver(topics.OUTPUT_MEDIA),
+                output_media_packet_receiver=router.receiver(
+                    topics.OUTPUT_MEDIA, accept=output_media_for_worker
+                ),
                 connection_message_receiver=router.receiver(topics.CONNECTION_MESSAGES),
                 session_connection_snapshot=router.current_session_connections,
                 store_client=worker_store_client,
@@ -1113,9 +1232,12 @@ class Node:
         master = Master(
             node_id,
             session_id,
+            local_event_consumed=event_router.acknowledge_master_consumption,
             event_sender=event_router.sender(),
             global_event_sender=router.sender(topics.GLOBAL_EVENTS),
             local_event_receiver=router.receiver(topics.LOCAL_EVENTS),
+            receipt_sender=router.sender(topics.LOCAL_EVENT_RECEIPTS),
+            receipt_receiver=router.receiver_with_origin(topics.LOCAL_EVENT_RECEIPTS),
             command_receiver=router.receiver(topics.COMMANDS),
             state_sync_receiver=router.receiver(topics.STATE_SYNC_MESSAGES),
             state_sync_sender=router.sender(topics.STATE_SYNC_MESSAGES),
@@ -1130,11 +1252,27 @@ class Node:
                 if skulk_config is not None and skulk_config.model_trust is not None
                 else ()
             ),
+            # This first master has no replicated view to carry, so it starts
+            # from the engine orders and per-model options this node saved.
+            initial_model_engine_orders=read_model_engine_orders() or {},
+            initial_model_engine_options=read_model_engine_options() or {},
+            initial_engine_package_pins=read_engine_package_pins() or {},
+            restart_recovery_record=_load_restart_recovery_record(),
+            restart_recovery_enabled=RESTART_RECOVERY_ENABLED,
+            restart_recovery_restores_placements=_restart_recovery_restores_placements(),
         )
 
         er_send, er_recv = channel[ElectionResult]()
+        master_candidate = is_master_candidate(args, os.environ)
+        if not master_candidate:
+            logger.info(
+                "Management node: last-resort master candidate. It masters the "
+                "cluster only while no inference node is present; --force-master "
+                "overrides."
+            )
         election = Election(
             node_id,
+            is_candidate=master_candidate,
             # If someone manages to assemble 1 MILLION devices into a Skulk cluster then. well done. good job champ.
             seniority=1_000_000 if args.force_master else 0,
             # nb: this DOES feedback right now. i have thoughts on how to address this,
@@ -1156,7 +1294,6 @@ class Node:
             master,
             api,
             node_id,
-            args.offline,
             skulk_config,
             store_client,
             store_server,
@@ -1168,6 +1305,7 @@ class Node:
         )
 
     async def run(self):
+        """Run node tasks and drain the current store owner before loop teardown."""
         # Command ownership and persistence collision checks are synchronous.
         # Load durable card truth before any API or master task can accept a
         # mutation, including on nodes that do not host the model store.
@@ -1176,9 +1314,14 @@ class Node:
             await self.store_server.refresh_recovered_generations(
                 get_current_registry_cards(),
             )
-        async with self._tg as tg:
+        async with self._store_lifetime(), self._tg as tg:
             signal.signal(signal.SIGINT, lambda _, __: self.shutdown())
             signal.signal(signal.SIGTERM, lambda _, __: self.shutdown())
+            if sys.platform == "win32":
+                # Ctrl-Break is the one console signal a supervisor can send to
+                # a Windows process group, so it requests the same orderly
+                # shutdown that SIGTERM does elsewhere.
+                signal.signal(signal.SIGBREAK, lambda _, __: self.shutdown())
             tg.start_soon(self.router.run)
             tg.start_soon(self.event_router.run)
             tg.start_soon(self.election.run)
@@ -1203,6 +1346,25 @@ class Node:
                     lambda: self.telemetry_view.local_pairing_gateway_active,
                 )
             tg.start_soon(self._monitor_zenoh_isolation)
+            tg.start_soon(
+                ModelEngineOrderRecorder(state_provider=self._replicated_view).run
+            )
+            tg.start_soon(
+                ModelEngineOptionsRecorder(state_provider=self._replicated_view).run
+            )
+            tg.start_soon(
+                EnginePackagePinRecorder(state_provider=self._replicated_view).run
+            )
+            if RESTART_RECOVERY_ENABLED:
+                tg.start_soon(
+                    ClusterIntentRecorder(
+                        state_provider=self._replicated_view,
+                        session_provider=lambda: self.event_router.session_id,
+                        telemetry_view=self.telemetry_view,
+                        advert_sender=self._send_restart_recovery_advert,
+                        api_port=self.api.port if self.api is not None else None,
+                    ).run
+                )
             if self.store_server:
                 tg.start_soon(self.store_server.start)
             if self.download_coordinator:
@@ -1214,6 +1376,38 @@ class Node:
             if self.api:
                 tg.start_soon(self.api.run)
             tg.start_soon(self._elect_loop)
+
+    @asynccontextmanager
+    async def _store_lifetime(self) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            # The task-group scope exits first. Its cancellation must not skip
+            # store cleanup, or loop teardown will turn approved mirror intent
+            # into a user Stop and leave independently owned workers running.
+            with anyio.CancelScope(shield=True):
+                if self.store_server is not None:
+                    await self.store_server.stop()
+
+    async def _send_restart_recovery_advert(
+        self, advert: RestartRecoveryAdvert
+    ) -> None:
+        """Publish this node's restart recovery advert on telemetry."""
+        await self.router.telemetry_sender().send(
+            NodeTelemetry(node_id=self.node_id, info=advert)
+        )
+
+    def _replicated_view(self) -> State | None:
+        """Return this node's replicated view for its restart recovery record.
+
+        Worker and API views follow the master through indexed events; a
+        management-only node falls back to the master it hosts, if any.
+        """
+        if self.worker is not None:
+            return self.worker.state
+        if self.api is not None:
+            return self.api.state
+        return self.master.state if self.master is not None else None
 
     def _mark_artifact_inventory_dirty(self) -> None:
         """Schedule one debounced local artifact rescan without blocking events."""
@@ -1353,14 +1547,15 @@ class Node:
                 except EndOfStream:
                     return
 
-    async def _refresh_store_installed_identities(self) -> None:
-        """Learn which signed generation the model store holds for each alias.
+    async def _refresh_store_installed_cards(self) -> None:
+        """Learn which generation the model store holds for each alias.
 
-        After an update the store holds the new generation while this node may
-        still hold a staged copy of the old one; the catalog must follow the
-        store, or placement carries a card the store can no longer serve. A
-        failed read keeps the last answer, so an unreachable store never makes
-        a stale copy active again.
+        Every node places an alias the store holds with the store's card:
+        after an update the store holds the new generation while this node may
+        still hold a staged copy of the old one, and after a signed card is
+        published again the store still holds the older one that a node with
+        no copy would otherwise skip. A failed read keeps the last answer, so
+        an unreachable store never makes a stale copy active again.
         """
         if self.store_client is None:
             return
@@ -1370,13 +1565,7 @@ class Node:
         except Exception as error:  # noqa: BLE001 - keep last-known store truth
             logger.debug(f"Store generation read kept its last answer: {error}")
             return
-        record_store_installed_identities(
-            {
-                model_id: record.installed_identity
-                for model_id, record in store_installed_records(entries).items()
-                if record.verification == "registry_verified"
-            }
-        )
+        record_store_installed_cards(store_installed_records(entries))
 
     async def _publish_artifact_inventory(self) -> None:
         """Scan compact node-cache truth and offer one telemetry snapshot."""
@@ -1388,7 +1577,11 @@ class Node:
             and config.model_store.enabled
         )
         if store_enabled:
-            await self._refresh_store_installed_identities()
+            await self._refresh_store_installed_cards()
+        else:
+            # A failed read keeps the store's last answer; a store that was
+            # turned off has no generation left for this node to follow.
+            record_store_installed_cards({})
         canonical_root = (
             self.store_client.local_store_path
             if self.store_client is not None
@@ -1397,7 +1590,9 @@ class Node:
         artifacts: list[NodeArtifactAvailability] = []
         truncated = False
         canonical_resolved = (
-            canonical_root.expanduser().resolve() if canonical_root is not None else None
+            canonical_root.expanduser().resolve()
+            if canonical_root is not None
+            else None
         )
         every_root = installed_artifact_roots(self._configured_artifact_cache_root())
         # Telemetry leaves the canonical store out: the store host advertises
@@ -1624,6 +1819,11 @@ class Node:
                 get_current_registry_cards(),
             )
         if self.api is not None:
+            self.api.set_preservation_provider(
+                self.store_server.preservation_host
+                if self.store_server is not None
+                else None
+            )
             self.api.set_model_store_runtime(
                 self.skulk_config,
                 self.store_client,
@@ -1688,10 +1888,29 @@ class Node:
         # its own broadcast via local delivery and persists it through the
         # normal config-sync path, so there is no separate local write here
         # (it would only be clobbered by that same broadcast).
-        from skulk.store.config import normalized_hf_token
+        from skulk.store.config import (
+            normalized_hf_token,
+            omit_unwritten_staging_paths,
+        )
 
-        broadcast_dict = copy.deepcopy(self.skulk_config.model_dump())
+        # Unset sections stay out of what every node writes, so a section a
+        # newer build adds can never stop an older one from starting (see
+        # skulk.store.config.without_unset_sections).
+        unset_sections = {
+            name
+            for name in SkulkConfig.model_fields
+            if getattr(self.skulk_config, name) is None
+        }
+        broadcast_dict = copy.deepcopy(
+            self.skulk_config.model_dump(exclude=unset_sections)
+        )
         broadcast_dict["model_store"]["store_http_host"] = reachable_host
+        # A staging folder nobody wrote is this node's own default. Every
+        # node writes this broadcast to its file, so sending it would hand
+        # this node's folder to all of them.
+        omit_unwritten_staging_paths(
+            ms, cast(dict[str, object], broadcast_dict["model_store"])
+        )
         if normalized_hf_token(broadcast_dict.get("hf_token")) is None:
             broadcast_dict.pop("hf_token", None)
         broadcast_dict.pop("model_trust", None)
@@ -1742,6 +1961,10 @@ class Node:
                         ),
                         external_inbound=self.router.receiver(topics.GLOBAL_EVENTS),
                         external_outbound=self.router.sender(topics.LOCAL_EVENTS),
+                        receipt_sender=self.router.sender(topics.LOCAL_EVENT_RECEIPTS),
+                        receipt_receiver=self.router.receiver_with_origin(
+                            topics.LOCAL_EVENT_RECEIPTS
+                        ),
                     )
                     self.artifact_inventory_event_receiver = (
                         self.event_router.receiver()
@@ -1782,14 +2005,47 @@ class Node:
                     self.master = Master(
                         self.node_id,
                         result.session_id,
+                        local_event_consumed=self.event_router.acknowledge_master_consumption,
+                        # A view that never applied an event is a cold start
+                        # (a rebooted node winning before it hydrated): with
+                        # restart recovery on, it restores from its record
+                        # instead of seeding an empty session.
                         initial_state=(
                             seed_state_for_new_session(prior_state)
                             if prior_state is not None
+                            and not (
+                                RESTART_RECOVERY_ENABLED
+                                and prior_state.last_event_applied_idx < 0
+                            )
                             else None
                         ),
+                        # A view that applied an event carries the cluster's
+                        # engine orders. One that never did carries none, so
+                        # this node's saved orders stand in for it.
+                        initial_model_engine_orders=(
+                            None
+                            if prior_state is not None
+                            and prior_state.last_event_applied_idx >= 0
+                            else read_model_engine_orders() or {}
+                        ),
+                        initial_model_engine_options=(
+                            None
+                            if prior_state is not None
+                            and prior_state.last_event_applied_idx >= 0
+                            else read_model_engine_options() or {}
+                        ),
+                        initial_engine_package_pins=read_engine_package_pins(),
+                        restart_recovery_record=_load_restart_recovery_record(),
+                        restart_recovery_enabled=RESTART_RECOVERY_ENABLED,
+                        restart_recovery_restores_placements=_restart_recovery_restores_placements(),
+                        refresh_store_cards=self._refresh_store_installed_cards,
                         event_sender=self.event_router.sender(),
                         global_event_sender=self.router.sender(topics.GLOBAL_EVENTS),
                         local_event_receiver=self.router.receiver(topics.LOCAL_EVENTS),
+                        receipt_sender=self.router.sender(topics.LOCAL_EVENT_RECEIPTS),
+                        receipt_receiver=self.router.receiver_with_origin(
+                            topics.LOCAL_EVENT_RECEIPTS
+                        ),
                         command_receiver=self.router.receiver(topics.COMMANDS),
                         state_sync_receiver=self.router.receiver(
                             topics.STATE_SYNC_MESSAGES
@@ -1842,7 +2098,7 @@ class Node:
                 if result.is_new_master:
                     if self.download_coordinator:
                         await self.download_coordinator.shutdown()
-                        base_dl = skulk_shard_downloader(offline=self.offline)
+                        base_dl = skulk_shard_downloader()
                         ms = (
                             self.skulk_config.model_store
                             if self.skulk_config is not None
@@ -1882,7 +2138,6 @@ class Node:
                             download_command_receiver=self.router.receiver(
                                 topics.DOWNLOAD_COMMANDS
                             ),
-                            offline=self.offline,
                             staging_cache_path=elect_staging_path,
                             config_applied_callback=(
                                 self.api.refresh_config_dependent_capabilities
@@ -1927,7 +2182,6 @@ class Node:
                             # management/edge node as eligible (#279 review).
                             telemetry_sender=self.router.telemetry_sender(),
                             telemetry_view=self.telemetry_view,
-                            offline=self.offline,
                             api_available=self.api is not None,
                             data_transport=(
                                 "zenoh" if self.data_plane_zenoh else "gossipsub"
@@ -1962,7 +2216,7 @@ class Node:
                                 topics.OUTPUT_MEDIA
                             ),
                             output_media_packet_receiver=self.router.receiver(
-                                topics.OUTPUT_MEDIA
+                                topics.OUTPUT_MEDIA, accept=output_media_for_worker
                             ),
                         )
                         if self.download_coordinator is not None and isinstance(
@@ -2006,11 +2260,26 @@ class Node:
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "_preservation-worker":
+        from skulk.store.preservation_worker import main as worker_main
+
+        del sys.argv[1]
+        worker_main()
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == "preservation":
+        from skulk.store.preservation_cli import main as preservation_main
+
+        sys.exit(preservation_main(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "operator":
         # Operator commands are local administration and never launch a node.
         from skulk.operator.cli import main as operator_main
 
         sys.exit(operator_main(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == "engines":
+        # `skulk engines` asks the node already running here; it launches none.
+        from skulk.engines.cli import main as engines_main
+
+        sys.exit(engines_main(sys.argv[2:]))
     if len(sys.argv) > 1 and sys.argv[1] == "doctor":
         # `skulk doctor` is a standalone audit, not a node launch: dispatch
         # before Args.parse() so the node argument parser never sees it.
@@ -2018,9 +2287,11 @@ def main():
 
         sys.exit(doctor_main(sys.argv[2:]))
     args = Args.parse()
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    target = min(max(soft, 65535), hard)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+    try:
+        args = apply_platform_participation(args, sys.platform, os.environ)
+    except UnsupportedParticipationError as error:
+        sys.exit(str(error))
+    _raise_open_file_limit()
 
     mp.set_start_method("spawn", force=True)
     # `kill -USR1 <pid>` writes every thread's Python stack to the log.
@@ -2069,23 +2340,17 @@ def main():
             f"(fingerprint {_ns_fingerprint})"
         )
 
-    # Before engine provisioning: the node's facts decide whether it may
-    # install engines later, and an offline node must not promise one.
-    if args.offline:
-        # The flag, not only the environment variable, must keep the model
-        # registry out of reach: an air-gapped node started with --offline
-        # alone would otherwise still try the network for its card catalog.
-        set_offline_mode()
-        logger.info("Running in OFFLINE mode — no internet checks, local models only")
+    warn_about_deprecated_offline(args)
 
     # Engine auto-provisioning (#614 Phase 3): before any serving decision,
-    # ensure a Linux node without an explicit llama-server override has the
-    # pinned managed build (fetch + checksum-verify on first run), then
-    # re-derive capability facts so the advertised backends include it. macOS
-    # and opted-out nodes return immediately. --offline nodes never reach for
-    # the network (the air-gapped contract covers engine artifacts exactly
-    # like model downloads) but still wire an already-provisioned managed
-    # install from disk, so an offline restart keeps its served capability.
+    # ensure a node without an explicit llama-server override has the pinned
+    # managed build (fetch + checksum-verify on first run; Apple Silicon gets
+    # the Metal embedding lane), then re-derive capability facts so the
+    # advertised backends include it. Opted-out nodes return immediately. The
+    # API starts only after this, so the fetch has a whole-transfer deadline;
+    # a node without internet access, or on a stalled transfer, fails the
+    # fetch and still wires an already-provisioned managed install from disk,
+    # so its restart keeps its served capability.
     # Management-only launches skip entirely (whether via --no-worker or the
     # declared SKULK_NODE_PARTICIPATION=management): they are never placement
     # candidates and must stay side-effect free.
@@ -2099,11 +2364,15 @@ def main():
             ensure_llama_server,
             rehydrate_cached_audio_cpp,
         )
+        from skulk.provisioning.audio_cpp_speech import (
+            rehydrate_cached_audio_cpp_speech,
+        )
 
         # Reuse only a verified cache entry; fresh installations remain engine-free.
         rehydrate_cached_audio_cpp()
+        rehydrate_cached_audio_cpp_speech()
         facts = current_node_facts()
-        wired = ensure_llama_server(facts, allow_download=not args.offline) is not None
+        wired = ensure_llama_server(facts) is not None
         # ComfyUI is never downloaded at startup: its torch wheel set is
         # several gigabytes and most nodes never render video. Startup only
         # wires an install already on disk; a placement installs the engine
@@ -2220,6 +2489,70 @@ async def run_node(args: "Args") -> None:
     await node.run()
 
 
+class UnsupportedParticipationError(Exception):
+    """The requested node participation cannot run on this platform."""
+
+
+NODE_PARTICIPATION_ENV_VAR: Final = "SKULK_NODE_PARTICIPATION"
+
+
+def apply_platform_participation(
+    args: "Args", platform: str, environ: "MutableMapping[str, str]"
+) -> "Args":
+    """Return launch arguments adjusted for platform participation rules.
+
+    Windows, Linux, and macOS all support ``full`` (the default), ``ffn_only``,
+    and ``management`` participation: Windows nodes serve GGUF models through
+    managed ``llama-server`` builds, while operators who want a coordinator/API
+    node without compute still pass ``--no-worker`` or set
+    ``SKULK_NODE_PARTICIPATION=management``.
+    """
+    _ = (platform, environ)
+    return args
+
+
+def is_master_candidate(args: "Args", environ: "Mapping[str, str]") -> bool:
+    """Return whether this node is an ordinary master candidate.
+
+    A node with management participation (started with ``--no-worker``, or
+    declaring ``SKULK_NODE_PARTICIPATION=management``) is a last-resort
+    candidate instead: it becomes master only when the cluster holds no
+    ordinary candidate. A newly elected master's ``skulk.yaml`` replaces every
+    follower's, model-store host included, so a management machine that joins
+    with a default configuration must not win an election against the inference
+    nodes it joined. ``--force-master`` keeps its meaning on any node, for a
+    dedicated always-on coordinator.
+
+    Args:
+        args: Parsed launch arguments, after platform participation is applied.
+        environ: Process environment carrying the declared participation.
+
+    Returns:
+        ``True`` for an ordinary candidate, ``False`` for a last-resort one.
+    """
+    if args.force_master:
+        return True
+    if args.no_worker:
+        return False
+    declared = environ.get(NODE_PARTICIPATION_ENV_VAR, "").strip().lower()
+    return declared != "management"
+
+
+def _raise_open_file_limit() -> None:
+    """Raise the soft open-file limit toward 65535 where the platform has one.
+
+    Windows has no per-process descriptor limit to raise and no ``resource``
+    module, so this is a no-op there.
+    """
+    if sys.platform == "win32":
+        return
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = min(max(soft, 65535), hard)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+
+
 class Args(CamelCaseModel):
     verbosity: int = 0
     force_master: bool = False
@@ -2228,7 +2561,11 @@ class Args(CamelCaseModel):
     tb_only: bool = False
     no_worker: bool = False
     no_downloads: bool = False
-    offline: bool = os.getenv("SKULK_OFFLINE", "false").lower() == "true"
+    # Accepted only so launch configurations that still pass --offline or set
+    # SKULK_OFFLINE keep starting. It changes no behavior: the switch was
+    # per-node and not enforced across the cluster, so it gave false
+    # assurance. Startup logs a deprecation warning when it is set.
+    deprecated_offline: bool = False
     no_batch: bool = False
     fast_synch: bool | None = None  # None = auto, True = force on, False = force off
     bootstrap_peers: list[str] = []
@@ -2282,8 +2619,12 @@ class Args(CamelCaseModel):
         parser.add_argument(
             "--offline",
             action="store_true",
+            dest="deprecated_offline",
             default=os.getenv("SKULK_OFFLINE", "false").lower() == "true",
-            help="Run in offline/air-gapped mode: skip internet checks, use only pre-staged local models",
+            help=(
+                "Deprecated and has no effect (as is SKULK_OFFLINE); it will "
+                "be removed in a future release"
+            ),
         )
         parser.add_argument(
             "--no-batch",
@@ -2329,3 +2670,33 @@ class Args(CamelCaseModel):
 
         args = parser.parse_args()
         return cls(**vars(args))  # pyright: ignore[reportAny] - We are intentionally validating here, we can't do it statically
+
+
+DEPRECATED_OFFLINE_WARNING: Final[str] = (
+    "--offline and SKULK_OFFLINE no longer do anything and will be removed in "
+    "a future release. This node behaves like any other: without internet "
+    "access, downloads and registry refreshes fail and installed models keep "
+    "working. A cluster-wide setting that keeps the cluster off the internet "
+    "is planned."
+)
+
+
+def warn_about_deprecated_offline(args: Args) -> bool:
+    """Warn once at startup when the retired offline switch was given.
+
+    The switch is still parsed so existing launch configurations start, but
+    it changes nothing; the warning tells the operator so instead of letting
+    them believe the node is kept off the internet.
+
+    Args:
+        args: Parsed node arguments.
+
+    Returns:
+        ``True`` when ``--offline`` or ``SKULK_OFFLINE`` was set and the
+        warning was logged, otherwise ``False``.
+    """
+
+    if not args.deprecated_offline:
+        return False
+    logger.warning(DEPRECATED_OFFLINE_WARNING)
+    return True

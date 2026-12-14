@@ -4,10 +4,13 @@ from collections.abc import Mapping, Sequence, Set
 
 from skulk.download.download_utils import MODEL_FILES_INCOMPLETE_MARKER
 from skulk.shared.backends import (
+    ENGINE_LOAD_REFUSED_FAILURE_MARKER,
     ENGINE_UNAVAILABLE_FAILURE_MARKER,
+    ENGINE_UNKNOWN_FAILURE_MARKER,
     ON_DEMAND_ENGINE_DOWNLOAD_BYTES,
     EngineType,
     engine_of,
+    package_engine_of,
 )
 from skulk.shared.models.capabilities import is_gemma4_family
 from skulk.shared.models.model_cards import same_model_artifact
@@ -15,6 +18,7 @@ from skulk.shared.models.remote_code_approval import MODEL_TRUST_FAILURE_MARKER
 from skulk.shared.types.chunks import InputImageChunk
 from skulk.shared.types.common import CommandId, NodeId
 from skulk.shared.types.tasks import (
+    AudioSeparation,
     AudioTranscription,
     CancelTask,
     ConnectToGroup,
@@ -24,6 +28,7 @@ from skulk.shared.types.tasks import (
     ImageGeneration,
     InstallEngine,
     LoadModel,
+    MusicEditing,
     MusicGeneration,
     RealtimeAudioTranscription,
     Shutdown,
@@ -86,7 +91,18 @@ def plan(
     reference_media_ready: Set[CommandId] | None = None,
     on_demand_backends: Set[str] = frozenset(),
     engine_install_requested: Set[InstanceId] = frozenset(),
+    engine_install_ready: Set[InstanceId] = frozenset(),
+    runner_creation_pending: Set[InstanceId] = frozenset(),
+    separation_media_ready: Set[CommandId] = frozenset(),
+    native_music_media_ready: Set[CommandId] = frozenset(),
 ) -> Task | None:
+    """Select the next local lifecycle task from current runners and cluster state.
+
+    Installation requests suppress duplicate work. ``engine_install_ready``
+    identifies instances whose exact native build preparation completed; a
+    globally installed default cannot substitute for that per-instance proof.
+    This function performs no effects and returns ``None`` when nothing is ready.
+    """
     # Python short circuiting OR logic should evaluate these sequentially.
     return (
         # Kill orphaned or poisoned runners before issuing cooperative task
@@ -95,11 +111,17 @@ def plan(
         # handshakes; shutting them down is the safest recovery path.
         _kill_runner(runners, all_runners, instances)
         or _cancel_tasks(runners, tasks)
-        or _create_runner(node_id, runners, instances)
+        or _create_runner(node_id, runners, instances, runner_creation_pending)
         or _model_needs_download(node_id, runners, global_download_status)
         or _engine_needs_install(runners, on_demand_backends, engine_install_requested)
         or _init_distributed_backend(runners, all_runners)
-        or _load_model(runners, all_runners, global_download_status, on_demand_backends)
+        or _load_model(
+            runners,
+            all_runners,
+            global_download_status,
+            on_demand_backends,
+            engine_install_ready,
+        )
         or _ready_to_warmup(runners, all_runners)
         or _pending_tasks(
             runners,
@@ -108,6 +130,8 @@ def plan(
             input_chunk_buffer or {},
             speech_media_ready or set(),
             reference_media_ready or set(),
+            separation_media_ready,
+            native_music_media_ready,
         )
     )
 
@@ -115,10 +139,11 @@ def plan(
 def _retried_on_failure(status: RunnerStatus) -> bool:
     """Whether a local runner's failure goes through shutdown and relaunch.
 
-    A GPU wedge, a model-trust refusal, incomplete model files, and a missing
-    on-demand engine are terminal for the instance: the worker gives the
-    instance up as soon as it observes them, because relaunching into any of
-    them repeats the failure (a wedge also leaks wired GPU memory each time).
+    A GPU wedge, a model-trust refusal, incomplete model files, a missing
+    on-demand engine, a placement for an engine this build does not have, and
+    a load an engine package refused are terminal for the instance: the worker gives the instance up as soon as
+    it observes them, because relaunching into any of them repeats the failure
+    (a wedge also leaks wired GPU memory each time).
     Every other failure is a crash the worker's circuit breaker relaunches
     and, past its threshold, gives up.
     """
@@ -132,6 +157,8 @@ def _retried_on_failure(status: RunnerStatus) -> bool:
             MODEL_TRUST_FAILURE_MARKER,
             MODEL_FILES_INCOMPLETE_MARKER,
             ENGINE_UNAVAILABLE_FAILURE_MARKER,
+            ENGINE_UNKNOWN_FAILURE_MARKER,
+            ENGINE_LOAD_REFUSED_FAILURE_MARKER,
         )
     )
 
@@ -170,8 +197,11 @@ def _create_runner(
     node_id: NodeId,
     runners: Mapping[RunnerId, RunnerSupervisor],
     instances: Mapping[InstanceId, Instance],
+    pending: Set[InstanceId] = frozenset(),
 ) -> CreateRunner | None:
     for instance in instances.values():
+        if instance.instance_id in pending:
+            continue
         runner_id = instance.shard_assignments.node_to_runner.get(node_id, None)
         if runner_id is None:
             continue
@@ -282,18 +312,45 @@ def _init_distributed_backend(
     return None
 
 
-def awaited_engine(shard: ShardMetadata, on_demand_backends: Set[str]) -> EngineType | None:
+def awaited_engine(
+    shard: ShardMetadata, on_demand_backends: Set[str], *, native_image_ready: bool = False, comfy_extension_ready: bool = False
+) -> EngineType | None:
     """The on-demand engine a shard still waits for on this node, if any.
 
     Placement stamps the backend each shard resolved to; when that backend is
     advertised but not installed yet, the shard needs its engine installed
-    before the model can load. Unstamped shards resolve their engine in the
-    runner, which reports a missing engine itself.
+    before the model can load. Native image shards additionally verify their
+    exact pinned build per instance, independently of the node's default build.
+    Unstamped shards resolve their engine in the runner.
+    """
+    backend = shard.resolved_backend
+    if backend is None:
+        return None
+    if engine_of(backend) == "stable_diffusion_cpp":
+        return None if native_image_ready else "stable_diffusion_cpp"
+    if engine_of(backend) == "comfy":
+        from skulk.provisioning.comfy_extension import extension_payload
+
+        if extension_payload(shard.resolved_engine_build) is not None:
+            return None if comfy_extension_ready else "comfy"
+    if backend not in on_demand_backends:
+        return None
+    return engine_of(backend)
+
+
+def awaited_engine_package(
+    shard: ShardMetadata, on_demand_backends: Set[str]
+) -> str | None:
+    """The engine package a shard still waits for on this node, if any.
+
+    A package backend the node advertises but does not hold yet is installed
+    before the model loads, exactly as a built-in on-demand engine is.
+    Returns the package's engine name.
     """
     backend = shard.resolved_backend
     if backend is None or backend not in on_demand_backends:
         return None
-    return engine_of(backend)
+    return package_engine_of(backend)
 
 
 def _engine_needs_install(
@@ -305,8 +362,6 @@ def _engine_needs_install(
 
     Scheduled right after the model download so both proceed together.
     """
-    if not on_demand_backends:
-        return None
     for runner in runners.values():
         if _is_rpc_donor(runner) or not isinstance(runner.status, RunnerIdle):
             continue
@@ -315,10 +370,30 @@ def _engine_needs_install(
             continue
         engine = awaited_engine(runner.bound_instance.bound_shard, on_demand_backends)
         if engine is not None:
+            download_bytes = ON_DEMAND_ENGINE_DOWNLOAD_BYTES.get(engine, 0)
+            if engine == "comfy":
+                from skulk.provisioning.comfy_extension import extension_for_build
+
+                wheel = extension_for_build(runner.bound_instance.bound_shard.resolved_engine_build)
+                if wheel is not None:
+                    base_bytes = download_bytes if runner.bound_instance.bound_shard.resolved_backend in on_demand_backends else 0
+                    download_bytes = base_bytes + wheel.size_bytes
             return InstallEngine(
                 instance_id=instance_id,
                 engine=engine,
-                approximate_download_bytes=ON_DEMAND_ENGINE_DOWNLOAD_BYTES.get(engine, 0),
+                resolved_backend=runner.bound_instance.bound_shard.resolved_backend,
+                expected_build=runner.bound_instance.bound_shard.resolved_engine_build,
+                approximate_download_bytes=download_bytes,
+            )
+        package = awaited_engine_package(
+            runner.bound_instance.bound_shard, on_demand_backends
+        )
+        if package is not None:
+            return InstallEngine(
+                instance_id=instance_id,
+                engine=package,
+                resolved_backend=runner.bound_instance.bound_shard.resolved_backend,
+                expected_build=runner.bound_instance.bound_shard.resolved_engine_build,
             )
     return None
 
@@ -328,13 +403,21 @@ def _load_model(
     all_runners: Mapping[RunnerId, RunnerStatus],
     global_download_status: Mapping[NodeId, Sequence[DownloadProgress]],
     on_demand_backends: Set[str] = frozenset(),
+    engine_install_ready: Set[InstanceId] = frozenset(),
 ) -> LoadModel | None:
     for runner in runners.values():
         instance = runner.bound_instance.instance
         shard_assignments = instance.shard_assignments
 
         # A shard whose engine installs on demand loads only once installed.
-        if awaited_engine(runner.bound_instance.bound_shard, on_demand_backends):
+        if awaited_engine(
+            runner.bound_instance.bound_shard,
+            on_demand_backends,
+            native_image_ready=instance.instance_id in engine_install_ready,
+            comfy_extension_ready=instance.instance_id in engine_install_ready,
+        ) or awaited_engine_package(
+            runner.bound_instance.bound_shard, on_demand_backends
+        ):
             continue
 
         # RPC placements (#328) are role-asymmetric: donors never load (their
@@ -481,6 +564,8 @@ def _pending_tasks(
     input_chunk_buffer: Mapping[CommandId, Mapping[int, InputImageChunk]] | None,
     speech_media_ready: Set[CommandId],
     reference_media_ready: Set[CommandId],
+    separation_media_ready: Set[CommandId] = frozenset(),
+    native_music_media_ready: Set[CommandId] = frozenset(),
 ) -> Task | None:
     for task in tasks.values():
         # Forward inference tasks to runners
@@ -492,6 +577,8 @@ def _pending_tasks(
                 ImageEdits,
                 VideoGeneration,
                 MusicGeneration,
+                MusicEditing,
+                AudioSeparation,
                 TextEmbedding,
                 SpeechSynthesis,
                 AudioTranscription,
@@ -535,9 +622,23 @@ def _pending_tasks(
         ) and task.command_id not in speech_media_ready:
             continue
 
+        if (
+            isinstance(task, AudioSeparation)
+            and task.command_id not in separation_media_ready
+        ):
+            continue
+
+        if isinstance(task, MusicEditing) and task.command_id not in native_music_media_ready:
+            continue
+
         for runner in runners.values():
             if task.instance_id != runner.bound_instance.instance.instance_id:
                 continue
+
+            if isinstance(task, MusicGeneration):
+                profile = runner.bound_instance.bound_shard.model_card.music
+                if profile is not None and profile.native is not None and task.command_id not in native_music_media_ready:
+                    continue
 
             # Inference traffic never reaches an RPC donor (#328): the driver
             # is the only rank that serves requests; the donor's process is a
@@ -549,6 +650,12 @@ def _pending_tasks(
             # it is currently set by the first
             # this is definitely a hack
             if task.task_id in runner.completed or task.task_id in runner.in_progress:
+                continue
+
+            # A task this runner has already failed stays "running" in the
+            # cluster state until its terminal status has made the round trip
+            # through the master. It must not be dispatched a second time.
+            if task.task_id in runner.failed:
                 continue
 
             if isinstance(runner.status, (RunnerReady, RunnerRunning)) and all(

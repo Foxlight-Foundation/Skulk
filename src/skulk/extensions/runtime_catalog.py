@@ -37,6 +37,7 @@ from pydantic import (
     SecretStr,
     TypeAdapter,
     ValidationError,
+    field_validator,
     model_validator,
 )
 
@@ -44,13 +45,20 @@ from skulk.extensions.capability_store import (
     StoreTrustClient,
     StoreTrustUnavailableError,
 )
+from skulk.extensions.managed_limits import MAX_MANAGED_DESCRIPTORS
+from skulk.extensions.native_inference_contracts import (
+    InferenceManifest,
+    InferenceProfiles,
+)
 from skulk.extensions.runtime_artifacts import (
     Digest,
     Identifier,
     ProtocolUnsupportedError,
     RuntimeTrust,
+    VerifiedRuntime,
     canonical_json,
     canonical_platform,
+    family_operating_system,
     platform_matches,
 )
 from skulk.extensions.runtime_attachment import ProfileIdentifier
@@ -61,10 +69,14 @@ from skulk.extensions.runtime_files import (
     write_private,
 )
 
-ACCEPTED_CATALOG_PROTOCOLS: tuple[int, ...] = (1, 2)
+LEGACY_CATALOG_PROTOCOLS: tuple[int, ...] = (1, 2, 3)
+"""Issued legacy catalog windows, unchanged by native discovery."""
+
+ACCEPTED_CATALOG_PROTOCOLS: tuple[int, ...] = (*LEGACY_CATALOG_PROTOCOLS, 4)
 """Catalog record protocols this host reads: the current and the previous.
 
-Protocol 2 listings carry the Skulk version range of the release they name,
+Protocol 3 permits sixteen descriptor identifiers; earlier protocols retain
+their original eight-identifier bound. Protocol 2 listings carry the Skulk version range of the release they name,
 so a host judges fit by its version. Protocol 1 listings predate that and
 were published for one exact Skulk build, so they keep that rule."""
 
@@ -264,8 +276,8 @@ def catalog_refusal(response: Mapping[str, JsonValue]) -> CatalogRefusedError | 
 
 
 def _accepted_catalog_protocol(value: int) -> int:
-    if value not in ACCEPTED_CATALOG_PROTOCOLS:
-        window = " or ".join(str(item) for item in ACCEPTED_CATALOG_PROTOCOLS)
+    if value not in LEGACY_CATALOG_PROTOCOLS:
+        window = " or ".join(str(item) for item in LEGACY_CATALOG_PROTOCOLS)
         raise ValueError(
             f"catalog protocol {value} is not accepted; this host accepts {window}"
         )
@@ -295,14 +307,14 @@ class _CatalogEntryClaims(_Contract):
     artifact_sha256: Digest
     artifact_size: int = Field(ge=1, le=67108864)
     transfer_bytes: int = Field(ge=1, le=67108864 + 536870912)
-    platforms: tuple[Literal["darwin", "linux"], ...] = Field(
-        min_length=1, max_length=2
+    platforms: tuple[Literal["darwin", "linux", "win32"], ...] = Field(
+        min_length=1, max_length=3
     )
     skulk_build_sha256: Digest
     skulk_requires: str | None = Field(default=None, max_length=128)
     permissions: tuple[_Text, ...] = Field(min_length=1, max_length=16)
     descriptors: tuple[Annotated[str, Field(max_length=200)], ...] = Field(
-        min_length=1, max_length=8
+        min_length=1, max_length=MAX_MANAGED_DESCRIPTORS
     )
     surfaces: tuple[Annotated[str, Field(max_length=64)], ...] = Field(
         default=(), max_length=4
@@ -320,7 +332,146 @@ class _CatalogEntryClaims(_Contract):
             try:
                 SpecifierSet(self.skulk_requires)
             except InvalidSpecifier:
-                raise ValueError("catalog entry Skulk range is not a version range") from None
+                raise ValueError(
+                    "catalog entry Skulk range is not a version range"
+                ) from None
+        if self.transfer_bytes < self.artifact_size:
+            raise ValueError("catalog entry transfer size cannot be below its artifact")
+        parsed = urlsplit(self.feed_url)
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+            or not parsed.path.endswith("/")
+            or any(character.isspace() for character in self.feed_url)
+        ):
+            raise ValueError("catalog entry feed requires an explicit HTTPS directory")
+        return self
+
+
+@final
+class NativeCatalogBinding(_Contract):
+    """Native consent facts bound to a full declaration, never execution authority."""
+
+    runtime_protocol: Literal[5] = Field(description="Exact native runtime envelope.")
+    release_protocol: Literal[3] = Field(description="Exact native release envelope.")
+    manifest_revision: Digest = Field(
+        description="Full managed/2 declaration identity."
+    )
+    kernel: InferenceProfiles = Field(description="Exact supported native ABI cohort.")
+    processing_domains: tuple[Literal["local", "private_site", "external"], ...] = (
+        Field(
+            min_length=1,
+            max_length=3,
+            description="Sorted unique declared processing domains.",
+        )
+    )
+
+    @field_validator("runtime_protocol", "release_protocol", mode="before")
+    @classmethod
+    def integer_protocol(cls, value: object) -> object:
+        """Refuse boolean and float aliases before selecting native envelopes."""
+        if type(value) is not int:
+            raise ValueError("native catalog protocols must be exact integers")
+        return value
+
+    @model_validator(mode="after")
+    def unique_domains(self) -> Self:
+        """Keep the signed summary deterministic and unambiguous."""
+        if self.processing_domains != tuple(sorted(set(self.processing_domains))):
+            raise ValueError("native catalog domains must be sorted and unique")
+        return self
+
+
+def native_runtime_binding(runtime: VerifiedRuntime) -> NativeCatalogBinding | None:
+    """Project authenticated native consent facts for discovery and retained retries.
+
+    Reading metadata grants no execution authority. The full original manifest
+    and ABI identity remain available on every consent path, even when a retry
+    no longer has its catalog listing.
+    """
+    manifest = runtime.native_manifest
+    if not isinstance(manifest, InferenceManifest):
+        return None
+    claims = _OBJECT.validate_json(runtime.payload)
+    return NativeCatalogBinding(
+        runtime_protocol=5,
+        release_protocol=3,
+        manifest_revision=manifest.digest,
+        kernel=InferenceProfiles.model_validate_json(canonical_json(claims["kernel"])),
+        processing_domains=tuple(
+            sorted({item.processing_domain for item in manifest.descriptors})
+        ),
+    )
+
+
+class _NativeCatalogEntryClaims(_Contract):
+    """Catalog-four native entry; legacy index constraints do not retype its IDs."""
+
+    publisher: Identifier
+    sequence: int = Field(ge=1)
+    feed_url: str = Field(max_length=512)
+    release_sha256: Digest
+    release_digest: Digest
+    runtime_platform: Annotated[str, Field(max_length=64)] | None = None
+    artifact_sha256: Digest
+    artifact_size: int = Field(ge=1, le=67108864)
+    transfer_bytes: int = Field(ge=1, le=67108864 + 536870912)
+    platforms: tuple[Literal["darwin", "linux", "win32"], ...] = Field(
+        min_length=1, max_length=3
+    )
+    skulk_build_sha256: Digest
+    skulk_requires: str | None = Field(default=None, max_length=128)
+    permissions: tuple[_Text, ...] = Field(min_length=1, max_length=16)
+    operations: bool = False
+    expires_at: int = Field(gt=0)
+
+    bundle_id: str = Field(
+        min_length=1, max_length=128, description="Native bundle identity."
+    )
+    bundle_version: str = Field(
+        min_length=1, max_length=128, description="Native bundle version."
+    )
+    title: str | None = Field(
+        default=None, max_length=512, description="Declared native display title."
+    )
+    descriptors: tuple[Annotated[str, Field(min_length=1, max_length=512)], ...] = (
+        Field(
+            min_length=1,
+            max_length=MAX_MANAGED_DESCRIPTORS,
+            description="Native callable identifiers and versions.",
+        )
+    )
+    surfaces: tuple[Annotated[str, Field(min_length=1, max_length=512)], ...] = Field(
+        default=(), max_length=4, description="Declared management surface titles."
+    )
+    native: NativeCatalogBinding = Field(description="Full native declaration and ABI.")
+    steward_risks: tuple[
+        Literal["observation", "billable", "effect", "inference"], ...
+    ] = Field(
+        default=(), max_length=4, description="Native Steward exposure risk classes."
+    )
+
+    @model_validator(mode="after")
+    def native_runtime(self) -> Self:
+        """Native inference listings require a runtime family and Core version range."""
+        if self.runtime_platform is None or self.skulk_requires is None:
+            raise ValueError("native catalog entry requires runtime and Core range")
+        return self
+
+    @model_validator(mode="after")
+    def served_from_a_directory(self) -> Self:
+        """A feed is an explicit HTTPS directory, like a configured release source."""
+        if self.skulk_requires is not None:
+            try:
+                SpecifierSet(self.skulk_requires)
+            except InvalidSpecifier:
+                raise ValueError(
+                    "catalog entry Skulk range is not a version range"
+                ) from None
         if self.transfer_bytes < self.artifact_size:
             raise ValueError("catalog entry transfer size cannot be below its artifact")
         parsed = urlsplit(self.feed_url)
@@ -351,6 +502,10 @@ class _CatalogClaims(_Contract):
         """The listing is the signer's own and names a bundle sequence once."""
         if not self.created_at < self.expires_at:
             raise ValueError("catalog expiry must follow creation")
+        if self.protocol < 3 and any(
+            len(entry.descriptors) > 8 for entry in self.entries
+        ):
+            raise ValueError("more than eight catalog descriptors requires protocol 3")
         # A protocol 2 listing always states its Skulk range; protocol 1 never
         # did, so a range in one would be a document no protocol describes.
         if any(
@@ -375,6 +530,47 @@ class _CatalogClaims(_Contract):
             key = (entry.bundle_id, entry.sequence, family)
             if key in seen:
                 raise ValueError("catalog lists one bundle sequence twice")
+            seen.add(key)
+        return self
+
+
+class _NativeCatalogClaims(_Contract):
+    """Separately versioned native-aware index with unchanged legacy entry variants."""
+
+    protocol: Literal[4]
+    publisher: Identifier
+    revision: int = Field(ge=1)
+    created_at: int = Field(gt=0)
+    expires_at: int = Field(gt=0)
+    entries: tuple[_NativeCatalogEntryClaims | _CatalogEntryClaims, ...] = Field(
+        max_length=64
+    )
+
+    @field_validator("protocol", mode="before")
+    @classmethod
+    def integer_protocol(cls, value: object) -> object:
+        """Refuse numeric aliases for the independent catalog-four contract."""
+        if type(value) is not int or value != 4:
+            raise ValueError("native catalog protocol must be exact integer 4")
+        return value
+
+    @model_validator(mode="after")
+    def coherent(self) -> Self:
+        """Preserve publisher, validity, version-range and unambiguous-family checks."""
+        if self.created_at >= self.expires_at:
+            raise ValueError("native catalog expiry must follow creation")
+        seen: set[tuple[str, int, str | None]] = set()
+        for entry in self.entries:
+            if entry.publisher != self.publisher or entry.skulk_requires is None:
+                raise ValueError("native catalog publisher or Core range differs")
+            family = (
+                canonical_platform(entry.runtime_platform)
+                if entry.runtime_platform is not None
+                else None
+            )
+            key = (entry.bundle_id, entry.sequence, family)
+            if key in seen:
+                raise ValueError("native catalog lists one bundle sequence twice")
             seen.add(key)
         return self
 
@@ -422,7 +618,11 @@ class CatalogEntryReview(BaseModel):
     surfaces: tuple[str, ...] = Field(description="Titles of declared surfaces.")
     operations: bool = Field(description="Whether durable operations are declared.")
     steward_risks: tuple[str, ...] = Field(
-        description="Steward exposure risk classes: observation, billable, effect."
+        description="Declared exposure risks, including inference in native catalogs."
+    )
+    native: NativeCatalogBinding | None = Field(
+        default=None,
+        description="Native declaration, processing and ABI facts; null for legacy entries.",
     )
     expires_at: int = Field(description="Release expiry as a Unix timestamp.")
     matches_host: bool = Field(
@@ -454,7 +654,7 @@ class VerifiedCatalog:
     def __init__(
         self,
         document: bytes,
-        claims: _CatalogClaims,
+        claims: _CatalogClaims | _NativeCatalogClaims,
         revoked_artifacts: frozenset[str] = frozenset(),
     ) -> None:
         self.document = document
@@ -473,7 +673,7 @@ class VerifiedCatalog:
 
     def entry(
         self, bundle_id: str, sequence: int, runtime_platform: str | None
-    ) -> _CatalogEntryClaims | None:
+    ) -> _CatalogEntryClaims | _NativeCatalogEntryClaims | None:
         """The listed, unrevoked release for one bundle sequence and artifact family.
 
         One sequence may be listed once per runtime platform; the family is
@@ -521,7 +721,7 @@ class VerifiedCatalog:
 
     @staticmethod
     def entry_review(
-        entry: _CatalogEntryClaims,
+        entry: _CatalogEntryClaims | _NativeCatalogEntryClaims,
         *,
         skulk_version: str,
         skulk_build_sha256: str,
@@ -535,9 +735,7 @@ class VerifiedCatalog:
         listing has no range: it was published for one exact Skulk build and
         keeps that rule.
         """
-        expected_os = (
-            "darwin" if platform.startswith("macos") else platform.split("-")[0]
-        )
+        expected_os = family_operating_system(platform)
         return CatalogEntryReview(
             bundle_id=entry.bundle_id,
             bundle_version=entry.bundle_version,
@@ -556,6 +754,9 @@ class VerifiedCatalog:
             surfaces=entry.surfaces,
             operations=entry.operations,
             steward_risks=entry.steward_risks,
+            native=entry.native
+            if isinstance(entry, _NativeCatalogEntryClaims)
+            else None,
             expires_at=entry.expires_at,
             skulk_requires=entry.skulk_requires,
             matches_host=expected_os in entry.platforms
@@ -592,6 +793,12 @@ def verify_catalog(
     except ValidationError as malformed:
         raise CatalogRefusedError("catalog_invalid", str(malformed)) from None
     payload = canonical_json(signed.catalog)
+    offered = signed.catalog.get("protocol")
+    message = (
+        b"skulk.catalog/4\0" + payload
+        if type(offered) is int and offered == 4
+        else payload
+    )
     publisher = _claimed_publisher(signed.catalog)
     public = trust.publishers.get(publisher) if publisher is not None else None
     if (
@@ -608,13 +815,12 @@ def verify_catalog(
 
     try:
         Ed25519PublicKey.from_public_bytes(bytes.fromhex(public)).verify(
-            bytes.fromhex(signed.signature), payload
+            bytes.fromhex(signed.signature), message
         )
     except (InvalidSignature, ValueError):
         raise CatalogRefusedError(
             "catalog_signature_refused", "catalog signature refused"
         ) from None
-    offered = signed.catalog.get("protocol")
     if (
         isinstance(offered, int)
         and not isinstance(offered, bool)
@@ -622,7 +828,11 @@ def verify_catalog(
     ):
         raise ProtocolUnsupportedError("catalog", offered, ACCEPTED_CATALOG_PROTOCOLS)
     try:
-        claims = _CatalogClaims.model_validate_json(payload)
+        claims = (
+            _NativeCatalogClaims.model_validate_json(payload)
+            if type(offered) is int and offered == 4
+            else _CatalogClaims.model_validate_json(payload)
+        )
     except ValidationError as invalid:
         # Signed by a trusted publisher, yet not a catalog this host reads:
         # the publisher's defect, named so the operator knows it is not theirs.
@@ -853,7 +1063,9 @@ def _carry_revocations(
             "revoked_publishers": tuple(
                 sorted(publishers | set(trust.revoked_publishers))
             ),
-            "revoked_artifacts": tuple(sorted(artifacts | set(trust.revoked_artifacts))),
+            "revoked_artifacts": tuple(
+                sorted(artifacts | set(trust.revoked_artifacts))
+            ),
         }
     )
 
@@ -1040,7 +1252,26 @@ class HostCatalog:
             and self.store.available
             and source is not None
             and source.base_url == self.store.catalog_url
-            and source.document_filename == self.store.catalog_document
+            and source.document_filename in self._store_documents()
+        )
+
+    def _store_documents(self) -> tuple[str, ...]:
+        """Built-in catalog versions, leaving explicitly customized names unchanged."""
+        from skulk.extensions.capability_store import (
+            CAPABILITY_STORE_CATALOG_DOCUMENT,
+            CAPABILITY_STORE_EXTENDED_CATALOG_DOCUMENT,
+            CAPABILITY_STORE_NATIVE_CATALOG_DOCUMENT,
+        )
+
+        store = self.store
+        if store is None:
+            return ()
+        if store.catalog_document != CAPABILITY_STORE_CATALOG_DOCUMENT:
+            return (store.catalog_document,)
+        return (
+            store.catalog_document,
+            CAPABILITY_STORE_EXTENDED_CATALOG_DOCUMENT,
+            CAPABILITY_STORE_NATIVE_CATALOG_DOCUMENT,
         )
 
     def _uses_store(self, state: "_CatalogState") -> bool:
@@ -1131,10 +1362,19 @@ class HostCatalog:
     def _store_source(self, revision: int) -> CatalogSource:
         """The built-in store's catalog address at ``revision``, read anonymously."""
         assert self.store is not None
+        documents = self._store_documents()
+        filename = self.store.catalog_document
+        for document in reversed(documents[1:]):
+            prefix = self.store.catalog_url + "\n" + document + "\n"
+            if any(key.startswith(prefix) for key in self._state().floors):
+                # Returning from a private catalog must not reset the accepted
+                # version and permit a missing v3 document to hide releases.
+                filename = document
+                break
         return CatalogSource(
             revision=revision,
             base_url=self.store.catalog_url,
-            document_filename=self.store.catalog_document,
+            document_filename=filename,
         )
 
     async def _renewed_store_state(
@@ -1345,8 +1585,7 @@ class HostCatalog:
                     # of this address's history.
                     next_trust = next_trust.model_copy(
                         update={
-                            "revision": (floor.revision if floor is not None else 0)
-                            + 1
+                            "revision": (floor.revision if floor is not None else 0) + 1
                         }
                     )
                 if next_trust.expires_at <= time.time():
@@ -1570,38 +1809,56 @@ class HostCatalog:
                     "catalog_unconfigured", "catalog source unconfigured"
                 )
             source, trust = state.source, state.trust
+            documents = self._store_documents()
+            candidates = [source]
+            if self._is_store(source):
+                candidates = [
+                    source.model_copy(
+                        update={
+                            "document_filename": document,
+                            "revision": source.revision + 1,
+                        }
+                    )
+                    for document in reversed(
+                        documents[documents.index(source.document_filename) + 1 :]
+                    )
+                ] + candidates
+            # Probe only newer versions. Genuine absence before acceptance may
+            # fall back; a missing accepted version or any authentication failure
+            # must never hide releases by selecting an older catalog.
+            candidate = source
+            raw = b""
             try:
-                async with (
-                    asyncio.timeout(20),
-                    self._client(source) as client,
-                    client.stream(
-                        "GET", source.base_url + quote(source.document_filename)
-                    ) as response,
-                ):
-                    if response.status_code != 200:
-                        raise CatalogRefusedError(
-                            "catalog_download_refused",
-                            "catalog download refused",
-                            status=response.status_code,
-                        )
-                    if response.headers.get("content-encoding", "identity") != (
-                        "identity"
-                    ):
-                        raise CatalogRefusedError(
-                            "catalog_download_refused", "catalog download refused"
-                        )
-                    raw = bytearray()
-                    async for chunk in response.aiter_bytes(chunk_size=65536):
-                        if len(raw) + len(chunk) > 262144:
-                            raise CatalogRefusedError(
-                                "catalog_invalid", "catalog document exceeds bound"
-                            )
-                        raw.extend(chunk)
-            except (httpx.HTTPError, TimeoutError):
+                async with asyncio.timeout(20):
+                    for candidate in candidates:
+                        try:
+                            raw = await self._download(candidate)
+                            break
+                        except CatalogRefusedError as error:
+                            if (
+                                candidate == source
+                                or error.status != 404
+                                or any(
+                                    key.startswith(_floor_key(candidate, ""))
+                                    for key in state.floors
+                                )
+                            ):
+                                raise
+            except TimeoutError:
                 raise CatalogRefusedError(
                     "catalog_unreachable", "catalog unavailable"
                 ) from None
-            verified = verify_catalog(bytes(raw), trust, now=current_time)
+            verified = verify_catalog(raw, trust, now=current_time)
+            if (
+                self._is_store(candidate)
+                and len(documents) > 1
+                and candidate.document_filename in documents[1:]
+                and verified.claims.protocol
+                != documents.index(candidate.document_filename) + 2
+            ):
+                raise CatalogRefusedError(
+                    "catalog_invalid", "catalog version differs from its address"
+                )
             current = self._state()
             if current.source != source:
                 # A source change landed during the read: the same remedy as a
@@ -1611,7 +1868,19 @@ class HostCatalog:
             # accepted revision, could hide newer releases or re-present
             # withdrawn ones; the accepted revision only moves forward, per
             # catalog address and publisher.
-            key = _floor_key(source, verified.claims.publisher)
+            if candidate != source:
+                legacy_floor = current.floors.get(
+                    _floor_key(source, verified.claims.publisher)
+                )
+                if (
+                    legacy_floor is not None
+                    and verified.claims.revision < legacy_floor.revision
+                ):
+                    raise CatalogRefusedError(
+                        "catalog_rollback_refused", "catalog revision rollback refused"
+                    )
+                current = _with_trust(current, candidate, trust, keep_revocations=False)
+            key = _floor_key(candidate, verified.claims.publisher)
             floor = current.floors.get(key)
             if floor is not None and (
                 verified.claims.revision < floor.revision
@@ -1629,7 +1898,7 @@ class HostCatalog:
             floors[key] = AcceptedFloor(
                 revision=verified.claims.revision, sha256=verified.sha256
             )
-            floors = bounded_floors(floors, key, _floor_key(source, ""))
+            floors = bounded_floors(floors, key, _floor_key(candidate, ""))
             if not destination.exists():
                 self._prune(floors, keep=8)
             # The floor moves before the document lands: a crash in between
@@ -1638,6 +1907,38 @@ class HostCatalog:
             self._save(current.model_copy(update={"floors": floors}))
             write_private(destination, verified.document)
             return verified
+
+    async def _download(self, source: CatalogSource) -> bytes:
+        """Read one bounded signed document; never follow redirects or decompress."""
+        try:
+            async with (
+                self._client(source) as client,
+                client.stream(
+                    "GET", source.base_url + quote(source.document_filename)
+                ) as response,
+            ):
+                if response.status_code != 200:
+                    raise CatalogRefusedError(
+                        "catalog_download_refused",
+                        "catalog download refused",
+                        status=response.status_code,
+                    )
+                if response.headers.get("content-encoding", "identity") != "identity":
+                    raise CatalogRefusedError(
+                        "catalog_download_refused", "catalog download refused"
+                    )
+                raw = bytearray()
+                async for chunk in response.aiter_bytes(chunk_size=65536):
+                    if len(raw) + len(chunk) > 262144:
+                        raise CatalogRefusedError(
+                            "catalog_invalid", "catalog document exceeds bound"
+                        )
+                    raw.extend(chunk)
+                return bytes(raw)
+        except httpx.HTTPError:
+            raise CatalogRefusedError(
+                "catalog_unreachable", "catalog unavailable"
+            ) from None
 
     def _prune(self, floors: dict[str, "AcceptedFloor"], *, keep: int) -> None:
         """Drop retained documents beyond the newest ``keep``, never an accepted floor.

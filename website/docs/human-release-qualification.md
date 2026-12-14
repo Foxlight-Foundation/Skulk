@@ -9,8 +9,11 @@ sidebar_position: 5
 Human acceptance is the final usability check on a Skulk release candidate. It
 starts only after the exact proposed `dev` commit has passed the automated
 fresh-install matrix on Apple Silicon, AMD Linux, and a clean ephemeral NVIDIA
-environment. It supplements that matrix; it never replaces or repairs a failed
-automated qualification.
+environment, and the signed Windows installer (`.msi`) built from that commit
+has installed and served a model on a Windows PC. It supplements that matrix;
+it never replaces or repairs a failed automated qualification. The last gate
+before promotion is the [real-app smoke](#final-real-app-smoke) of the exact
+signed artifacts users will install.
 
 The purpose is deliberately simple: use the candidate as a new user would and
 decide whether the first experience is understandable, truthful, and useful.
@@ -28,8 +31,13 @@ curl -fsSL \
   | bash -s -- --ref "${CANDIDATE_COMMIT}"
 ```
 
-Both the installer script and the checkout therefore come from the same exact
-candidate. Fetching the script from `main` would leave candidate installer
+The Windows machine is the exception, because `install.sh` does not run on
+Windows: it begins from an empty Skulk home, installs the signed `.msi` built
+from the recorded candidate commit, and launches the packaged app with
+**Start Skulk**. It does not use `install.sh` or `uv`.
+
+On every other machine, both the installer script and the checkout therefore
+come from the same exact candidate. Fetching the script from `main` would leave candidate installer
 changes untested; the literal `main/install.sh | bash` command belongs to the
 harness shipping profile (`skulk-harness fresh-install qualify --profile
 shipping`), an optional post-promotion sanity check that the public installer
@@ -161,12 +169,31 @@ and record the exclusion explicitly; do not silently waive the failed journey.
 | Platform | Human emphasis |
 | --- | --- |
 | Apple Silicon | Installer, MLX detection, complete dashboard journey, text, vision, and configured speech journeys |
-| AMD Linux | Installer, GPU-backed llama.cpp detection, placement, concurrent text serving, and honest text-only UI |
+| AMD Linux | Installer, GPU-backed llama.cpp detection, placement, concurrent text serving, and speech on the GPU through the audio.cpp speech engine |
 | NVIDIA Linux | Installer, CUDA detection, placement, and text serving; the automated gate must still use a clean ephemeral RunPod target and prove deletion |
+| Windows 11 | Signed per-user `.msi` install without administrator rights, notification-area app start, GGUF serving on the GPU, joining the cluster, update, and uninstall |
 
 Human testing on available NVIDIA hardware is useful, but it does not remove
 the mandatory clean RunPod leg from automated candidate or shipping
 qualification.
+
+## Final real-app smoke
+
+The automated matrix installs with `install.sh`, the contributor path, so it
+never exercises what users install. After everything else passes on the final
+candidate, smoke the exact signed artifacts on real hardware:
+
+1. Install the signed, notarized Mac app, the Linux `.deb`, and the signed
+   Windows `.msi` the way the [install guide](install.md) says, each on its own
+   machine. Each app or service starts and its dashboard loads.
+2. Form one cluster from all of those machines.
+3. Download and launch a small model on each engine (MLX on a Mac, Vulkan or
+   CUDA on Linux, and Windows), chat with each, and run one vision turn.
+4. Upgrade one Mac from the previous public app to the candidate, since most
+   users update rather than install.
+
+Record the artifact hashes. A failure here is a new candidate, and the gate
+starts again.
 
 ## Reporting a failure
 

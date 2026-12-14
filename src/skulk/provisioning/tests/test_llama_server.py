@@ -6,6 +6,7 @@ import importlib.metadata
 import io
 import os
 import tarfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import cast
 
@@ -21,6 +22,7 @@ from skulk.provisioning.llama_server import (
 )
 from skulk.provisioning.manifest import (
     LLAMA_SERVER_ARTIFACTS,
+    LLAMA_SERVER_CUDA_MIN_REVISION,
     LLAMA_SERVER_PIN,
     EngineArtifact,
 )
@@ -37,14 +39,18 @@ def test_select_variant_chain_by_gpu_vendor() -> None:
     assert select_variant(make_facts(gpus=(AMD_STRIX,))) == "vulkan"
 
 
-def test_manifest_matches_pinned_linux_release_shape() -> None:
-    """Only Linux assets that exist for the pinned upstream tag are exposed."""
+def test_manifest_matches_pinned_release_shape() -> None:
+    """Only assets that exist for the pinned upstream tag are exposed: the
+    Linux CPU and Vulkan builds, and the Apple Silicon Metal build."""
     assert set(LLAMA_SERVER_ARTIFACTS) == {
         ("x86_64", "cpu"),
         ("x86_64", "vulkan"),
         ("aarch64", "cpu"),
         ("aarch64", "vulkan"),
+        ("arm64", "metal"),
     }
+    metal = LLAMA_SERVER_ARTIFACTS[("arm64", "metal")]
+    assert metal.asset_name == f"llama-{LLAMA_SERVER_PIN}-bin-macos-arm64.tar.gz"
     for artifact in LLAMA_SERVER_ARTIFACTS.values():
         assert LLAMA_SERVER_PIN in artifact.asset_name
         assert len(artifact.sha256) == 64
@@ -55,7 +61,14 @@ def test_select_variant_cpu_without_gpu() -> None:
     assert select_variant(make_facts()) == "cpu"
 
 
-def test_select_variant_none_on_darwin() -> None:
+def test_apple_silicon_selects_metal_and_intel_macs_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Apple Silicon takes the Metal build for the embedding lane; MLX keeps
+    # chat. An Intel Mac has no pinned build and provisions nothing.
+    monkeypatch.setattr(provisioning.platform_module, "machine", lambda: "arm64")
+    assert select_variant_chain(make_facts(platform="darwin")) == ("metal",)
+    monkeypatch.setattr(provisioning.platform_module, "machine", lambda: "x86_64")
     assert select_variant(make_facts(platform="darwin")) is None
 
 
@@ -79,11 +92,9 @@ def _pin_fake_artifact(
     if corrupt_checksum:
         sha256 = "0" * 64
     artifact = EngineArtifact(asset_name="fake.tar.gz", sha256=sha256)
-    import platform as platform_module
-
-    monkeypatch.setitem(
-        LLAMA_SERVER_ARTIFACTS, (platform_module.machine(), "vulkan"), artifact
-    )
+    monkeypatch.setattr(provisioning.sys, "platform", "linux")
+    monkeypatch.setattr(provisioning.platform_module, "machine", lambda: "x86_64")
+    monkeypatch.setitem(LLAMA_SERVER_ARTIFACTS, ("x86_64", "vulkan"), artifact)
 
     def _fake_download(art: EngineArtifact, destination: Path) -> None:
         destination.write_bytes(archive)
@@ -122,8 +133,9 @@ def _never_install_wheels(  # pyright: ignore[reportUnusedFunction] - autouse
     def _no_install(installed_facts: object) -> bool:
         return False
 
-    # Existing synthetic NVIDIA facts model the established x86_64 wheel lane.
-    # Tests for the narrower arm64 kernel contract override this explicitly.
+    # Existing synthetic NVIDIA/Linux facts model the established Linux x86_64
+    # lane; Windows tests pass platform="win32" explicitly.
+    monkeypatch.setattr(provisioning.sys, "platform", "linux")
     monkeypatch.setattr(provisioning.platform_module, "machine", lambda: "x86_64")
     monkeypatch.setattr(provisioning, "try_install_cuda_wheel", _no_install)
     # Hermetic against the host: a real user-installed CUDA engine or a
@@ -186,9 +198,7 @@ def test_ensure_honors_explicit_override(
     assert ensure_llama_server(facts) is None
 
 
-def test_ensure_honors_opt_out(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def test_ensure_honors_opt_out(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     _isolate_engines_dir(monkeypatch, tmp_path)
     monkeypatch.setenv(provisioning.AUTOPROVISION_OPT_OUT_ENV, "1")
     assert ensure_llama_server(make_facts(gpus=(NVIDIA_A40,))) is None
@@ -223,60 +233,87 @@ def test_ensure_swallows_download_failure(
     assert ensure_llama_server(make_facts(gpus=(NVIDIA_A40,))) is None
 
 
-def test_ensure_offline_wires_existing_managed_install(
+class _TricklingResponse:
+    """Streaming response that delivers bytes steadily but slowly."""
+
+    def __init__(self, clock: list[float], chunks: int) -> None:
+        self.clock = clock
+        self.chunks = chunks
+
+    def raise_for_status(self) -> None:
+        return None
+
+    def iter_bytes(self) -> Iterator[bytes]:
+        for _ in range(self.chunks):
+            # Each chunk arrives well inside httpx's per-read timeout, so only
+            # a whole-transfer deadline can end this.
+            self.clock[0] += 60.0
+            yield b"x" * 1024
+
+    def __enter__(self) -> "_TricklingResponse":
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        return None
+
+
+def test_download_gives_up_on_a_trickling_transfer(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # An --offline restart must keep its served capability: the managed build
-    # already on disk wires without any network touch (PR #615 review).
+    # A 17 MB archive trickled for 16 minutes during startup and kept the
+    # node's API down the whole time; the transfer must stop at the deadline.
+    clock = [0.0]
+    monkeypatch.setattr(provisioning.time, "monotonic", lambda: clock[0])
+
+    def _stream(*args: object, **kwargs: object) -> _TricklingResponse:
+        return _TricklingResponse(clock, chunks=100)
+
+    monkeypatch.setattr(provisioning.httpx, "stream", _stream)
+    artifact = LLAMA_SERVER_ARTIFACTS[("arm64", "metal")]
+
+    with pytest.raises(TimeoutError):
+        provisioning._download(artifact, tmp_path / "archive")
+
+    assert clock[0] <= provisioning._DOWNLOAD_DEADLINE_SECONDS + 60.0
+
+
+def test_download_completes_a_transfer_inside_the_deadline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    clock = [0.0]
+    monkeypatch.setattr(provisioning.time, "monotonic", lambda: clock[0])
+
+    def _stream(*args: object, **kwargs: object) -> _TricklingResponse:
+        return _TricklingResponse(clock, chunks=3)
+
+    monkeypatch.setattr(provisioning.httpx, "stream", _stream)
+    artifact = LLAMA_SERVER_ARTIFACTS[("arm64", "metal")]
+    destination = tmp_path / "archive"
+
+    provisioning._download(artifact, destination)
+
+    assert destination.stat().st_size == 3 * 1024
+
+
+def test_ensure_wires_existing_managed_install_without_downloading(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A restart keeps its served capability: the managed build already on
+    # disk wires without any network touch, so a node without internet
+    # access still serves (PR #615 review).
     _isolate_engines_dir(monkeypatch, tmp_path)
     _pin_fake_artifact(monkeypatch, _fake_archive())
     provisioned = provision_llama_server("vulkan")
 
     def _must_not_download(art: EngineArtifact, destination: Path) -> None:
-        raise AssertionError("offline ensure touched the network")
+        raise AssertionError("ensure touched the network for an installed build")
 
     monkeypatch.setattr(provisioning, "_download", _must_not_download)
     monkeypatch.delenv(provisioning.AUTOPROVISION_OPT_OUT_ENV, raising=False)
     monkeypatch.delenv(LLAMA_SERVER_BIN_ENV, raising=False)
-    wired = ensure_llama_server(make_facts(gpus=(NVIDIA_A40,)), allow_download=False)
+    wired = ensure_llama_server(make_facts(gpus=(NVIDIA_A40,)))
     assert wired == provisioned
     assert os.environ[LLAMA_SERVER_BIN_ENV] == str(provisioned)
-
-
-def test_ensure_offline_without_install_is_absent_not_downloading(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    _isolate_engines_dir(monkeypatch, tmp_path)
-
-    def _must_not_download(art: EngineArtifact, destination: Path) -> None:
-        raise AssertionError("offline ensure touched the network")
-
-    monkeypatch.setattr(provisioning, "_download", _must_not_download)
-    monkeypatch.delenv(provisioning.AUTOPROVISION_OPT_OUT_ENV, raising=False)
-    assert (
-        ensure_llama_server(make_facts(gpus=(NVIDIA_A40,)), allow_download=False)
-        is None
-    )
-
-
-def test_ensure_offline_prefers_capable_variant_over_cpu(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    # With a stale cpu install AND a vulkan install on disk, an offline GPU
-    # node must wire the vulkan build, not the alphabetically-first cpu one
-    # (PR #615 review).
-    engines = _isolate_engines_dir(monkeypatch, tmp_path)
-    for variant in ("cpu", "vulkan"):
-        vdir = engines / "llama-server" / LLAMA_SERVER_PIN / variant
-        vdir.mkdir(parents=True)
-        binary = vdir / "llama-server"
-        binary.write_text("#!/bin/sh\n")
-        binary.chmod(0o755)
-    monkeypatch.delenv(provisioning.AUTOPROVISION_OPT_OUT_ENV, raising=False)
-    monkeypatch.delenv(LLAMA_SERVER_BIN_ENV, raising=False)
-    wired = ensure_llama_server(make_facts(gpus=(NVIDIA_A40,)), allow_download=False)
-    assert wired is not None
-    assert "vulkan" in str(wired)
 
 
 def test_interrupted_extraction_leaves_no_partial_install(
@@ -320,9 +357,7 @@ def test_wheel_outranks_tarball_provisioning(
     shim = _fake_wheel(tmp_path, "llama-server-cuda")
     rpc = _fake_wheel(tmp_path, "ggml-rpc-server-cuda")
 
-    def _fake_lookup(
-        vendor: str, facts: object
-    ) -> tuple[Path, Path | None] | None:
+    def _fake_lookup(vendor: str, facts: object) -> tuple[Path, Path | None] | None:
         return (shim, rpc) if vendor == "nvidia" else None
 
     monkeypatch.setattr(provisioning, "wheel_llama_server", _fake_lookup)
@@ -348,9 +383,7 @@ def test_vulkan_wheel_wired_on_amd_nodes(
     _isolate_engines_dir(monkeypatch, tmp_path)
     shim = _fake_wheel(tmp_path, "llama-server-vulkan")
 
-    def _fake_lookup(
-        vendor: str, facts: object
-    ) -> tuple[Path, Path | None] | None:
+    def _fake_lookup(vendor: str, facts: object) -> tuple[Path, Path | None] | None:
         return (shim, None) if vendor == "amd" else None
 
     monkeypatch.setattr(provisioning, "wheel_llama_server", _fake_lookup)
@@ -385,9 +418,7 @@ def test_dormant_reports_wheel_without_wiring(
     _isolate_engines_dir(monkeypatch, tmp_path)
     shim = _fake_wheel(tmp_path, "llama-server-cuda")
 
-    def _fake_lookup(
-        vendor: str, facts: object
-    ) -> tuple[Path, Path | None] | None:
+    def _fake_lookup(vendor: str, facts: object) -> tuple[Path, Path | None] | None:
         return (shim, None) if vendor == "nvidia" else None
 
     monkeypatch.setattr(provisioning, "wheel_llama_server", _fake_lookup)
@@ -397,11 +428,11 @@ def test_dormant_reports_wheel_without_wiring(
     assert LLAMA_SERVER_BIN_ENV not in os.environ
 
 
-def test_dormant_matches_ensure_offline_adoption(
+def test_dormant_matches_ensure_adoption(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # Drift guard: the diagnostic answer must be the binary offline startup
-    # actually wires. Hermetic against the developer/CI environment: a real
+    # Drift guard: the diagnostic answer must be the binary startup actually
+    # wires. Hermetic against the developer/CI environment: a real
     # installed engine wheel would outrank the provisioned tarball for BOTH
     # functions, silently weakening the comparison (PR #634 review).
     _isolate_engines_dir(monkeypatch, tmp_path)
@@ -412,13 +443,18 @@ def test_dormant_matches_ensure_offline_adoption(
     monkeypatch.setattr(provisioning, "wheel_llama_server", _no_wheel)
     _pin_fake_artifact(monkeypatch, _fake_archive())
     provisioned = provision_llama_server("vulkan")
+
+    def _must_not_download(art: EngineArtifact, destination: Path) -> None:
+        raise AssertionError("ensure touched the network for an installed build")
+
+    monkeypatch.setattr(provisioning, "_download", _must_not_download)
     monkeypatch.delenv(provisioning.AUTOPROVISION_OPT_OUT_ENV, raising=False)
     monkeypatch.delenv(LLAMA_SERVER_BIN_ENV, raising=False)
     facts = make_facts(gpus=(NVIDIA_A40,))
     dormant = provisioning.dormant_llama_server(facts)
     assert dormant == provisioned
     assert LLAMA_SERVER_BIN_ENV not in os.environ
-    wired = ensure_llama_server(facts, allow_download=False)
+    wired = ensure_llama_server(facts)
     assert wired == dormant
 
 
@@ -428,9 +464,7 @@ def test_dormant_honors_override_and_opt_out(
     _isolate_engines_dir(monkeypatch, tmp_path)
     shim = _fake_wheel(tmp_path, "llama-server-cuda")
 
-    def _cuda_wheel(
-        vendor: str, facts: object
-    ) -> tuple[Path, Path | None] | None:
+    def _cuda_wheel(vendor: str, facts: object) -> tuple[Path, Path | None] | None:
         return (shim, None)
 
     monkeypatch.setattr(provisioning, "wheel_llama_server", _cuda_wheel)
@@ -512,6 +546,7 @@ def test_cuda_wheel_install_gates_on_capability_and_uv(
     multi-GB wheel that would fail at model load; a missing uv degrades with
     the manual remediation logged instead of crashing provisioning.
     """
+
     def _unexpected_run(*args: object, **kwargs: object) -> None:
         raise AssertionError("uv must not run for gated-out facts")
 
@@ -675,32 +710,11 @@ def test_ensure_installs_cuda_wheel_on_demand(
 
     monkeypatch.setattr(provisioning, "try_install_cuda_wheel", _fake_install)
     monkeypatch.setattr(provisioning, "wheel_llama_server", _wheel_after_install)
-    monkeypatch.setattr(
-        provisioning, "_cuda_wheel_usable", _cuda_usable_tracks_install
-    )
+    monkeypatch.setattr(provisioning, "_cuda_wheel_usable", _cuda_usable_tracks_install)
 
     assert ensure_llama_server(facts) == shim
     assert installed["done"]
     assert os.environ.get(LLAMA_SERVER_BIN_ENV) == str(shim)
-
-
-def test_ensure_skips_wheel_install_when_offline(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """--offline nodes never attempt the network wheel install."""
-    _isolate_engines_dir(monkeypatch, tmp_path)
-    monkeypatch.delenv(LLAMA_SERVER_BIN_ENV, raising=False)
-
-    def _unexpected_install(installed_facts: object) -> bool:
-        raise AssertionError("offline must not attempt a wheel install")
-
-    monkeypatch.setattr(provisioning, "try_install_cuda_wheel", _unexpected_install)
-    def _no_wheel(vendor: str, wheel_facts: object) -> None:
-        return None
-
-    monkeypatch.setattr(provisioning, "wheel_llama_server", _no_wheel)
-
-    assert ensure_llama_server(make_facts(gpus=(NVIDIA_A40,)), allow_download=False) is None
 
 
 def test_installed_vulkan_wheel_does_not_shadow_cuda_install(
@@ -731,7 +745,7 @@ def test_installed_vulkan_wheel_does_not_shadow_cuda_install(
         return True
 
     def _resolver(vendor: str, wheel_facts: object) -> tuple[Path, None]:
-        return ((cuda_shim, None) if installed["done"] else (vulkan_shim, None))
+        return (cuda_shim, None) if installed["done"] else (vulkan_shim, None)
 
     monkeypatch.setattr(provisioning, "_cuda_wheel_usable", _fake_cuda_usable)
     monkeypatch.setattr(provisioning, "try_install_cuda_wheel", _fake_install)
@@ -770,26 +784,194 @@ def test_install_success_requires_usable_wheel(
     assert not _REAL_TRY_INSTALL_CUDA_WHEEL(make_facts(gpus=(NVIDIA_A40,)))
 
 
+_PIN_BUILD = LLAMA_SERVER_PIN.removeprefix("b")
+
+# A fresh pin starts at floor 0, which has no revision below it. The floor
+# rejection path is exercised against this fixed floor instead, so the cases
+# stay meaningful across pin advances.
+_TEST_CUDA_FLOOR = 2
+
+
 @pytest.mark.parametrize(
     ("distribution", "installed", "accepted"),
     [
-        ("skulk-llama-server-cuda", "0.10753.0", False),
-        ("skulk-llama-server-cuda", "0.10753.1", True),
-        ("skulk-llama-server-cuda", "0.10753.2", True),
-        ("skulk-llama-server-cuda", "0.10753.1rc1", False),
+        ("skulk-llama-server-cuda", f"0.{_PIN_BUILD}.{_TEST_CUDA_FLOOR - 1}", False),
+        ("skulk-llama-server-cuda", f"0.{_PIN_BUILD}.{_TEST_CUDA_FLOOR}", True),
+        ("skulk-llama-server-cuda", f"0.{_PIN_BUILD}.{_TEST_CUDA_FLOOR + 1}", True),
+        ("skulk-llama-server-cuda", f"0.{_PIN_BUILD}.{_TEST_CUDA_FLOOR}rc1", False),
         # Above the floor but a pre-release: never a qualified engine.
-        ("skulk-llama-server-cuda", "0.10753.2rc1", False),
-        ("skulk-llama-server-cuda", "0.10754.1", False),
+        ("skulk-llama-server-cuda", f"0.{_PIN_BUILD}.{_TEST_CUDA_FLOOR + 1}rc1", False),
+        (
+            "skulk-llama-server-cuda",
+            f"0.{int(_PIN_BUILD) + 1}.{_TEST_CUDA_FLOOR}",
+            False,
+        ),
         ("skulk-llama-server-cuda", "malformed", False),
-        ("skulk-llama-server-vulkan", "0.10753.0", True),
+        # The packaging floor binds only the CUDA wheel.
+        ("skulk-llama-server-vulkan", f"0.{_PIN_BUILD}.0", True),
     ],
 )
 def test_engine_selection_rejects_broken_cuda_revision(
     monkeypatch: pytest.MonkeyPatch, distribution: str, installed: str, accepted: bool
 ) -> None:
     """An already installed old wheel must not bypass the corrected package floor."""
+
     def version(name: str) -> str:
         return installed
 
     monkeypatch.setattr(importlib.metadata, "version", version)
+    monkeypatch.setattr(
+        provisioning, "LLAMA_SERVER_CUDA_MIN_REVISION", _TEST_CUDA_FLOOR
+    )
     assert provisioning._wheel_version_matches_pin(distribution) is accepted
+
+
+def test_current_pin_accepts_its_cuda_floor_revision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The current pin's own floor revision is selectable, so installs at the floor work."""
+    floor_version = f"0.{_PIN_BUILD}.{LLAMA_SERVER_CUDA_MIN_REVISION}"
+
+    def version(name: str) -> str:
+        return floor_version
+
+    monkeypatch.setattr(importlib.metadata, "version", version)
+    assert provisioning._wheel_version_matches_pin("skulk-llama-server-cuda")
+
+
+def _fake_zip(entries: dict[str, bytes]) -> bytes:
+    import zipfile
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, mode="w") as zf:
+        for name, content in entries.items():
+            zf.writestr(name, content)
+    return buffer.getvalue()
+
+
+def test_windows_manifest_and_variant_chain() -> None:
+    from skulk.provisioning.manifest import WINDOWS_LLAMA_SERVER_ARTIFACTS
+    from skulk.shared.types.node_facts import GpuDeviceFact
+
+    intel_igpu = GpuDeviceFact(
+        vendor="intel", name="Intel(R) Graphics", detection_source="dxgi"
+    )
+    assert set(WINDOWS_LLAMA_SERVER_ARTIFACTS) == {
+        ("x86_64", "cpu"),
+        ("x86_64", "vulkan"),
+        ("x86_64", "cuda"),
+        ("aarch64", "cpu"),
+        ("aarch64", "vulkan"),
+        ("aarch64", "cuda"),
+    }
+    assert len(WINDOWS_LLAMA_SERVER_ARTIFACTS[("x86_64", "cuda")]) == 2
+    assert select_variant_chain(make_facts(platform="win32", gpus=(NVIDIA_A40,))) == (
+        "cuda",
+        "vulkan",
+        "cpu",
+    )
+    assert select_variant_chain(make_facts(platform="win32", gpus=(AMD_STRIX,))) == (
+        "vulkan",
+        "cpu",
+    )
+    assert select_variant_chain(make_facts(platform="win32", gpus=(intel_igpu,))) == (
+        "vulkan",
+        "cpu",
+    )
+    assert select_variant_chain(make_facts(platform="win32")) == ("cpu",)
+
+
+def _x86_64_host(**_kwargs: object) -> str:
+    return "x86_64"
+
+
+def test_windows_provision_extracts_multi_zip_bundle_and_refuses_traversal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from skulk.provisioning.manifest import WINDOWS_LLAMA_SERVER_ARTIFACTS
+
+    engines = _isolate_engines_dir(monkeypatch, tmp_path)
+    monkeypatch.setattr(provisioning, "host_architecture", _x86_64_host)
+    server_zip = _fake_zip(
+        {
+            "llama-server.exe": b"MZ fake server",
+            "ggml-rpc-server.exe": b"MZ fake rpc",
+        }
+    )
+    cudart_zip = _fake_zip({"cublas64_12.dll": b"MZ fake cublas"})
+    art1 = EngineArtifact(
+        asset_name="server.zip", sha256=hashlib.sha256(server_zip).hexdigest()
+    )
+    art2 = EngineArtifact(
+        asset_name="cudart.zip", sha256=hashlib.sha256(cudart_zip).hexdigest()
+    )
+    monkeypatch.setitem(
+        WINDOWS_LLAMA_SERVER_ARTIFACTS, ("x86_64", "cuda"), (art1, art2)
+    )
+    payloads = {"server.zip": server_zip, "cudart.zip": cudart_zip}
+
+    def _download_zip(art: EngineArtifact, destination: Path) -> None:
+        destination.write_bytes(payloads[art.asset_name])
+
+    monkeypatch.setattr(provisioning, "_download", _download_zip)
+    binary = provision_llama_server("cuda", platform="win32")
+    assert binary.name == "llama-server.exe"
+    assert (binary.parent / "cublas64_12.dll").is_file()
+    assert (binary.parent / "ggml-rpc-server.exe").is_file()
+    assert binary.is_relative_to(engines / "llama-server" / LLAMA_SERVER_PIN / "cuda")
+
+    traversal_zip = tmp_path / "bad.zip"
+    traversal_zip.write_bytes(_fake_zip({"../escape.exe": b"bad"}))
+    with pytest.raises(RuntimeError, match="unsafe member"):
+        provisioning._safe_extract(traversal_zip, tmp_path / "dest")
+
+
+def test_windows_ensure_falls_back_when_gpu_variant_probe_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from skulk.provisioning.manifest import (
+        WINDOWS_LLAMA_SERVER_ARTIFACTS,
+        EngineVariant,
+    )
+    from skulk.shared.types.node_facts import GpuDeviceFact
+
+    _isolate_engines_dir(monkeypatch, tmp_path)
+    monkeypatch.delenv(provisioning.AUTOPROVISION_OPT_OUT_ENV, raising=False)
+    monkeypatch.delenv(LLAMA_SERVER_BIN_ENV, raising=False)
+    monkeypatch.setattr(provisioning, "host_architecture", _x86_64_host)
+    vulkan_zip = _fake_zip({"llama-server.exe": b"MZ vulkan"})
+    cpu_zip = _fake_zip({"llama-server.exe": b"MZ cpu"})
+    monkeypatch.setitem(
+        WINDOWS_LLAMA_SERVER_ARTIFACTS,
+        ("x86_64", "vulkan"),
+        (
+            EngineArtifact(
+                asset_name="vk.zip", sha256=hashlib.sha256(vulkan_zip).hexdigest()
+            ),
+        ),
+    )
+    monkeypatch.setitem(
+        WINDOWS_LLAMA_SERVER_ARTIFACTS,
+        ("x86_64", "cpu"),
+        (
+            EngineArtifact(
+                asset_name="cpu.zip", sha256=hashlib.sha256(cpu_zip).hexdigest()
+            ),
+        ),
+    )
+    payloads = {"vk.zip": vulkan_zip, "cpu.zip": cpu_zip}
+
+    def _download_zip(art: EngineArtifact, destination: Path) -> None:
+        destination.write_bytes(payloads[art.asset_name])
+
+    def _only_cpu_usable(_binary: Path, variant: EngineVariant) -> bool:
+        return variant == "cpu"
+
+    monkeypatch.setattr(provisioning, "_download", _download_zip)
+    monkeypatch.setattr(provisioning, "_windows_gpu_variant_usable", _only_cpu_usable)
+    intel_igpu = GpuDeviceFact(
+        vendor="intel", name="Intel(R) Graphics", detection_source="dxgi"
+    )
+    wired = ensure_llama_server(make_facts(platform="win32", gpus=(intel_igpu,)))
+    assert wired is not None
+    assert wired.parent.name == "cpu"

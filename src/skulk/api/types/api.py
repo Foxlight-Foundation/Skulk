@@ -1,11 +1,15 @@
+import re
 import time
 from collections.abc import Generator
-from typing import Annotated, Any, Literal, cast, final, get_args
+from typing import Annotated, Any, Literal, cast, final
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import UUID4, BaseModel, ConfigDict, Field, JsonValue, field_validator
 
+from skulk.provisioning.mlx_video import NativeVideoFeature, published_video_features
+from skulk.shared.backends import engine_of
 from skulk.shared.models.capabilities import ResolvedCapabilityProfile
+from skulk.shared.models.image import ImageCardConfig
 from skulk.shared.models.memory_estimate import (
     MAX_REQUESTED_CONTEXT_TOKENS,
     MIN_REQUESTED_CONTEXT_TOKENS,
@@ -14,16 +18,23 @@ from skulk.shared.models.model_cards import (
     AudioResponseFormat,
     ModelCard,
     ModelId,
+    MusicEditMode,
+    MusicPartClass,
     VideoCardConfig,
     VideoCompanionKind,
     VideoMode,
+    native_music_is_absent,
 )
 from skulk.shared.models.registry import (
     RegistryAdvisory,
     RegistryCapabilityClaim,
     RegistryEngineSupportClaim,
 )
+from skulk.shared.models.separation import separation_is_absent
+from skulk.shared.models.video_support import video_engine_feature_builds
+from skulk.shared.types.audio_separation import SeparationStemName
 from skulk.shared.types.common import CommandId, NodeId
+from skulk.shared.types.engine_orders import engine_order_problem
 from skulk.shared.types.memory import Memory
 from skulk.shared.types.music import MusicJobStatus, MusicOutputManifest
 from skulk.shared.types.text_generation import ReasoningEffort
@@ -43,13 +54,24 @@ from skulk.shared.types.video import (
     VIDEO_SAMPLERS,
     VIDEO_SCHEDULERS,
     VIDEO_SHIFT_BOUNDS,
+    VideoAudioConditioning,
     VideoCodecName,
+    VideoDecoder,
+    VideoEditing,
+    VideoExecutionFeature,
+    VideoGuidance,
     VideoGuideKind,
+    VideoInpainting,
     VideoJobStatus,
+    VideoPipeline,
+    VideoPromptRelay,
     VideoReferenceFidelity,
     VideoSchedulerName,
+    VideoUnionControl,
     derivable_guides,
+    derivable_union_guides,
 )
+from skulk.shared.types.video_motion import VideoMotionTracks
 from skulk.shared.types.worker.instances import Instance, InstanceId, InstanceMeta
 from skulk.shared.types.worker.shards import Sharding, ShardMetadata
 from skulk.store.installed_cards import InstalledArtifactRole, InstalledCardRecord
@@ -190,13 +212,13 @@ class ModelRequirements(BaseModel):
         description="Declared backend tags; live platform and runner constraints still apply."
     )
     required_capabilities: tuple[str, ...] = Field(
-        description="Complete positively evidenced capability set required for signed engine support; an empty set cannot authorize matrix-only admission."
+        description="Positively evidenced intrinsic capability identifiers for reporting; missing qualification does not revoke declared engine compatibility."
     )
     engine_support: tuple[RegistryEngineSupportClaim, ...] = Field(
-        description="Matching signed engine claims; status, exact build and hardware constraints remain authoritative."
+        description="Matching upstream compatibility mappings and scoped qualification evidence; observed build/hardware provenance is not an eligibility list."
     )
     incomplete_capabilities: tuple[str, ...] = Field(
-        description="Artifact capabilities explicitly marked incomplete; these block admission."
+        description="Artifact capabilities with missing components; a missing dependency applies to the affected operation."
     )
     estimate_only: Literal[True] = Field(
         default=True,
@@ -208,6 +230,10 @@ class ModelListModel(BaseModel):
     """Public model-catalog entry returned by the models endpoints."""
 
     id: str
+    inference_capability: dict[str, JsonValue] | None = Field(
+        default=None,
+        description="Experimental delegated capability routing and usage facts; null for mounted model cards.",
+    )
     object: str = "model"
     created: int = Field(default_factory=lambda: int(time.time()))
     owned_by: str = "skulk"
@@ -224,7 +250,7 @@ class ModelListModel(BaseModel):
     system_role: Literal["steward"] | None = Field(
         default=None,
         description=(
-            "Set for fabric-managed system entries (\"steward\" = the "
+            'Set for fabric-managed system entries ("steward" = the '
             "intelligent-fabric resident, addressable as a chat model but "
             "not user-placeable). Model pickers should badge or separate "
             "these rather than listing them as ordinary models."
@@ -307,12 +333,13 @@ class ModelListModel(BaseModel):
         default_factory=list,
         description="Active signed warnings affecting this installed or current card.",
     )
-    catalog_source: Literal["registry", "installed", "custom"] = Field(
+    catalog_source: Literal["registry", "installed", "bundled", "custom"] = Field(
         default="installed",
         description=(
             "Trust and precedence source for this catalog entry: the signed "
             "registry, a card recorded with an installed model that carries "
-            "no registry identity, or an operator's custom card."
+            "no registry identity, a bundled built-in service or delegated "
+            "capability descriptor, or an operator's custom card."
         ),
     )
     remote_code_approval_required: bool = Field(
@@ -335,9 +362,7 @@ class ModelListModel(BaseModel):
     remote_code_approved_for_cluster: bool = Field(
         default=False,
         deprecated=True,
-        description=(
-            "Deprecated compatibility state for a legacy cluster approval."
-        ),
+        description=("Deprecated compatibility state for a legacy cluster approval."),
     )
     remote_code_approved_on_this_node: bool = Field(
         default=False,
@@ -383,6 +408,11 @@ class ModelListModel(BaseModel):
         default=None,
         description="Text-to-music family, lyric rule, and generation-target bounds.",
     )
+    separation: "SeparationCapabilitySection | None" = Field(
+        default=None,
+        exclude_if=separation_is_absent,
+        description="Native separator stem roles and sampling geometry; not loaded readiness.",
+    )
     tooling: "ToolingCapabilitySection | None" = Field(
         default=None,
         description="Optional declarative tool-calling metadata from the model card.",
@@ -398,6 +428,10 @@ class ModelListModel(BaseModel):
             "clip length range, canvas rules, audio output, and named adapters. "
             "Present only on video model cards."
         ),
+    )
+    image: ImageCardConfig | None = Field(
+        default=None,
+        description="Declared image geometry, references, RGBA and sampling contract.",
     )
     license: "LicenseSection | None" = Field(
         default=None,
@@ -469,6 +503,21 @@ class ResolvedModelCapabilities(BaseModel):
     disabled_reasoning_effort: ReasoningEffort = Field(
         default="none",
         description="Reasoning effort used when thinking is explicitly disabled.",
+    )
+    reasoning_effort_levels: list[ReasoningEffort] = Field(
+        default_factory=list,
+        description=(
+            "Reasoning efforts the model accepts while thinking, lowest first. A "
+            "request for any other effort is served at the lowest accepted level "
+            "at or above it. Empty means every effort is passed through unchanged."
+        ),
+    )
+    preserve_reasoning_history: bool = Field(
+        default=False,
+        description=(
+            "Whether earlier assistant turns keep their reasoning in the prompt "
+            "the model sees."
+        ),
     )
     thinking_format: str = Field(
         default="none",
@@ -546,6 +595,8 @@ class ResolvedModelCapabilities(BaseModel):
             supports_thinking_budget=profile.supports_thinking_budget,
             default_reasoning_effort=profile.default_reasoning_effort,
             disabled_reasoning_effort=profile.disabled_reasoning_effort,
+            reasoning_effort_levels=list(profile.reasoning_effort_levels),
+            preserve_reasoning_history=profile.preserve_reasoning_history,
             thinking_format=profile.thinking_format.value,
             supports_image_input=profile.supports_image_input,
             supports_audio_input=profile.supports_audio_input,
@@ -580,6 +631,8 @@ class ReasoningCapabilitySection(BaseModel):
     format: str | None = None
     default_effort: ReasoningEffort | None = None
     disabled_effort: ReasoningEffort | None = None
+    effort_levels: list[ReasoningEffort] | None = None
+    preserve_in_history: bool | None = None
 
     @classmethod
     def from_model_card(
@@ -594,6 +647,8 @@ class ReasoningCapabilitySection(BaseModel):
             format=config.format.value if config.format is not None else None,
             default_effort=config.default_effort,
             disabled_effort=config.disabled_effort,
+            effort_levels=config.effort_levels,
+            preserve_in_history=config.preserve_in_history,
         )
 
 
@@ -691,11 +746,27 @@ class AudioCapabilitySection(BaseModel):
         )
 
 
+class NativeMusicCapabilitySection(BaseModel):
+    """Intrinsic native ACE editing support, independent of live runner readiness."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+
+    variant: Literal["base"] = Field(description="Native ACE checkpoint variant.")
+    editing_modes: tuple[MusicEditMode, ...] = Field(description="Model editing operations; not an assertion of current endpoint or runner availability.")
+    part_classes: tuple[MusicPartClass, ...] = Field(description="Native Add a part classes; finer instrumentation uses the prompt.")
+    sample_rate: Literal[48000] = Field(description="Native output sample rate in Hz.")
+    audio_channels: Literal[2] = Field(description="Native output channel count.")
+
+
 class MusicCapabilitySection(BaseModel):
-    """Public music model contract for constructing a valid POST /v1/music."""
+    """Intrinsic music model contract; live mounted capacity remains separate."""
 
     model_config = ConfigDict(frozen=True, strict=True)
 
+    native: NativeMusicCapabilitySection | None = Field(
+        default=None, exclude_if=native_music_is_absent,
+        description="Intrinsic native editing metadata; absent for existing GGUF generators.",
+    )
     family: Literal["minimax_music3", "ace_step_1_5"] = Field(
         description="Music model family."
     )
@@ -714,11 +785,49 @@ class MusicCapabilitySection(BaseModel):
         config = model_card.music
         if config is None:
             return None
+        native = config.native
         return cls(
+            native=NativeMusicCapabilitySection(
+                variant=native.variant, editing_modes=native.editing_modes,
+                part_classes=native.part_classes, sample_rate=native.sample_rate,
+                audio_channels=native.audio_channels,
+            ) if native is not None else None,
             family=config.family.value,
             lyrics=config.lyrics.value,
             min_seconds=config.min_seconds,
             max_seconds=config.max_seconds,
+        )
+
+
+class SeparationCapabilitySection(BaseModel):
+    """Public native stem geometry, independent of a mounted runner's readiness."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+
+    family: Literal["htdemucs"] = Field(description="Explicit native separator family.")
+    stems: tuple[SeparationStemName, ...] = Field(
+        min_length=4, max_length=4, description="Ordered native output stem roles."
+    )
+    sample_rate: Literal[44100] = Field(description="Native samples per second.")
+    audio_channels: Literal[2] = Field(description="Native channels per stem.")
+    trained_segment_seconds: float = Field(
+        gt=0,
+        allow_inf_nan=False,
+        description="Training window, independent of API source or split limits.",
+    )
+
+    @classmethod
+    def from_model_card(cls, model_card: ModelCard) -> "SeparationCapabilitySection | None":
+        """Project explicit separator truth; return None for other model kinds."""
+        config = model_card.separation
+        if config is None:
+            return None
+        return cls(
+            family=config.family,
+            stems=config.stems,
+            sample_rate=config.sample_rate,
+            audio_channels=config.audio_channels,
+            trained_segment_seconds=config.trained_segment_seconds,
         )
 
 
@@ -732,13 +841,19 @@ class VideoAdapterSection(BaseModel):
 
     model_config = ConfigDict(frozen=True, strict=True)
 
-    name: str = Field(description="Adapter name accepted by the video job `lora` field.")
+    name: str = Field(
+        description="Adapter name accepted by the video job `lora` field."
+    )
     modes: list[VideoModeName] = Field(
         default_factory=list,
         description="Generation modes the adapter is trained for; empty means every mode.",
     )
-    steps: int | None = Field(default=None, description="Sampling steps the adapter was trained for.")
-    strength: float | None = Field(default=None, description="Default adapter strength.")
+    steps: int | None = Field(
+        default=None, description="Sampling steps the adapter was trained for."
+    )
+    strength: float | None = Field(
+        default=None, description="Default adapter strength."
+    )
     video_shift: float | None = Field(
         default=None,
         description="Video sigma shift a render with this adapter uses when the request sets none; null keeps the card's.",
@@ -754,7 +869,9 @@ class VideoStyleSection(BaseModel):
 
     model_config = ConfigDict(frozen=True, strict=True)
 
-    name: str = Field(description="Style name accepted by the video job `styles` field.")
+    name: str = Field(
+        description="Style name accepted by the video job `styles` field."
+    )
     modes: list[VideoModeName] = Field(
         default_factory=list,
         description="Generation modes the style is declared for; empty means every mode.",
@@ -781,7 +898,7 @@ class VideoGuideSection(BaseModel):
     model_config = ConfigDict(frozen=True, strict=True)
 
     kind: VideoGuideKind = Field(
-        description="Value of the video job `control_kind` field: pose, depth, or edges."
+        description="Signal kind: `control_kind` for ControlNet requests or `union_control.guide` for explicit Union requests."
     )
     modes: list[VideoModeName] = Field(
         description="Generation modes the card derives this guide for."
@@ -797,13 +914,39 @@ class VideoReferenceLimitsSection(BaseModel):
 
     model_config = ConfigDict(frozen=True, strict=True)
 
-    max_images: int = Field(default=0, description="Reference images accepted per request.")
-    max_videos: int = Field(default=0, description="Reference clips accepted per request.")
-    max_audio_clips: int = Field(default=0, description="Reference audio clips accepted per request.")
-    max_files: int | None = Field(default=None, description="Total attachments accepted, when bounded.")
-    clip_min_seconds: int | None = Field(default=None, description="Shortest reference clip accepted.")
-    clip_max_seconds: int | None = Field(default=None, description="Longest reference clip accepted.")
-    total_clip_seconds: int | None = Field(default=None, description="Combined reference clip length accepted.")
+    max_images: int = Field(
+        default=0, description="Reference images accepted per request."
+    )
+    max_videos: int = Field(
+        default=0, description="Reference clips accepted per request."
+    )
+    max_audio_clips: int = Field(
+        default=0, description="Reference audio clips accepted per request."
+    )
+    max_files: int | None = Field(
+        default=None, description="Total attachments accepted, when bounded."
+    )
+    clip_min_seconds: int | None = Field(
+        default=None, description="Shortest reference clip accepted."
+    )
+    clip_max_seconds: int | None = Field(
+        default=None, description="Longest reference clip accepted."
+    )
+    total_clip_seconds: int | None = Field(
+        default=None, description="Combined reference clip length accepted."
+    )
+
+
+@final
+class VideoPipelineDefaults(BaseModel):
+    """Sampling defaults for one family workflow, independent of another workflow."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+
+    base_steps: int = Field(ge=1, le=1000, description="Base-stage integration intervals when the caller omits steps.")
+    sampler: str = Field(description="Fixed workflow sampler recorded for execution; callers omit overrides.")
+    sampling_stage_steps: list[int] = Field(description="Default integration intervals for every stage.")
+    guidance: VideoGuidance | None = Field(default=None, description="Base-stage guidance defaults for this workflow.")
 
 
 class VideoCapabilitySection(BaseModel):
@@ -819,24 +962,73 @@ class VideoCapabilitySection(BaseModel):
     model_config = ConfigDict(frozen=True, strict=True)
 
     modes: list[VideoModeName] = Field(description="Generation modes the card serves.")
+    transformer_variant: Literal["distilled", "dev"] | None = Field(
+        default=None,
+        description="Selected transformer's training variant when declared.",
+    )
+    pipelines: list[VideoPipeline] = Field(default_factory=list, description="Implemented baseline family pipelines available with this selected artifact.")
+    pipeline_modes: dict[VideoPipeline, list[VideoModeName]] = Field(default_factory=dict, description="Modes permitted by every required asset of each implemented pipeline.")
+    pipeline_defaults: dict[VideoPipeline, VideoPipelineDefaults] = Field(default_factory=dict, description="Workflow-specific defaults; a workflow does not inherit another workflow's steps or guidance.")
+    engine_feature_builds: dict[str, list[VideoExecutionFeature]] = Field(default_factory=dict, description="Issued advanced feature sets keyed by native build or Comfy source/payload identity. Match the placed instance's resolved build, not current node inventory; Comfy selectors omit only the /torch@version segment.")
+    decoders: list[VideoDecoder] = Field(default_factory=list, description="Selectable decoders whose exact components are present.")
+    decoder_modes: dict[VideoDecoder, list[VideoModeName]] = Field(default_factory=dict, description="Modes permitted by each selected decoder and its pipeline assets.")
+    temporal_upscaling: bool = Field(default=False, description="DFR temporal x2 is available with selected temporal and spatial refinement assets.")
+    temporal_upscaling_modes: list[VideoModeName] = Field(default_factory=list, description="DFR modes permitted by the selected temporal upscaler and spatial refinement assets.")
+    generated_keyframes: bool = Field(default=False, description="Whether internal detailing keyframe tokens are supported by this artifact.")
+    automatic_duration: bool = Field(default=False, description="Whether an exact duration head is selected.")
+    automatic_duration_modes: list[VideoModeName] = Field(default_factory=list, description="Implemented modes permitted by the selected duration head.")
+    audio_conditioning: bool = Field(default=False, description="A selected artifact and available engine can freeze prepared source audio in both sampling stages.")
+    editing: list[Literal["retake", "extend"]] = Field(default_factory=list, description="Source-video operations implemented by an issued owned engine build.")
+    motion_tracks: bool = Field(default=False, description="The selected pack and an issued engine implement Motion Track conditioning.")
+    inpainting: bool = Field(default=False, description="The selected pack and an issued engine implement masked inpainting and larger-canvas source placement.")
+    union_control: bool = Field(default=False, description="Union IC-LoRA execution is available in an issued owned engine build.")
+    union_guides: list[VideoGuideSection] = Field(default_factory=list, description="Native preprocessing choices for explicit union_control requests; these do not authorize ordinary control_kind requests.")
+    prompt_relay: bool = Field(default=False, description="Timed local prompts are implemented by an issued owned engine build.")
+    guidance: VideoGuidance | None = Field(default=None, description="Default guided LTX base-stage scales; null for distilled or other families.")
     min_seconds: int = Field(description="Shortest clip length accepted.")
     max_seconds: int = Field(description="Longest clip length accepted.")
     fps: int = Field(description="Output frame rate.")
-    frame_grid_multiple: int = Field(description="Frame counts snap to this multiple plus the offset.")
+    frame_grid_multiple: int = Field(
+        description="Frame counts snap to this multiple plus the offset."
+    )
     frame_grid_offset: int = Field(description="Frame grid offset.")
-    canvas_multiple: int = Field(description="Canvas dimensions must be multiples of this.")
-    default_short_edge: int | None = Field(default=None, description="Trained short edge when `size` is omitted.")
+    canvas_multiple: int = Field(
+        description="Canvas dimensions must be multiples of this."
+    )
+    min_short_edge: int | None = Field(
+        default=None,
+        description="Minimum canvas edge imposed by the implemented pipeline.",
+    )
+    default_short_edge: int | None = Field(
+        default=None, description="Trained short edge when `size` is omitted."
+    )
     max_pixels: int | None = Field(default=None, description="Pixel budget per frame.")
-    aspect_ratios: list[str] = Field(default_factory=list, description="Advisory aspect ratios the card lists.")
-    audio_output: bool = Field(description="Whether renders carry a synchronized audio track.")
-    audio_sample_rate: int | None = Field(default=None, description="Audio sample rate of rendered clips.")
-    audio_channels: int | None = Field(default=None, description="Audio channels of rendered clips.")
-    default_steps: int = Field(description="Sampling steps when no adapter is selected.")
+    aspect_ratios: list[str] = Field(
+        default_factory=list, description="Advisory aspect ratios the card lists."
+    )
+    audio_output: bool = Field(
+        description="Whether renders carry a synchronized audio track."
+    )
+    audio_sample_rate: int | None = Field(
+        default=None, description="Audio sample rate of rendered clips."
+    )
+    audio_channels: int | None = Field(
+        default=None, description="Audio channels of rendered clips."
+    )
+    default_steps: int = Field(
+        description="Sampling steps when no adapter is selected."
+    )
+    sampling_stage_steps: list[int] = Field(
+        default_factory=list,
+        description="Fixed interval counts for successive sampling stages; empty for a variable schedule.",
+    )
     reference_limits: VideoReferenceLimitsSection | None = Field(
-        default=None, description="Reference attachment limits for reference-to-video cards."
+        default=None,
+        description="Reference attachment limits for reference-to-video cards.",
     )
     adapters: list[VideoAdapterSection] = Field(
-        default_factory=list, description="Named adapters (LoRAs) selectable through the job `lora` field."
+        default_factory=list,
+        description="Named adapters (LoRAs) selectable through the job `lora` field.",
     )
     styles: list[VideoStyleSection] = Field(
         default_factory=list,
@@ -847,14 +1039,16 @@ class VideoCapabilitySection(BaseModel):
         description="Every sampler the job `sampler` field accepts: the engine's list, not a recommendation.",
     )
     default_sampler: str = Field(
-        default=VIDEO_DEFAULT_SAMPLER, description="Sampler a render uses when the request names none."
+        default=VIDEO_DEFAULT_SAMPLER,
+        description="Sampler a render uses when the request names none.",
     )
     schedulers: list[str] = Field(
         default_factory=lambda: list(VIDEO_SCHEDULERS),
         description="Every sigma schedule the job `scheduler` field accepts.",
     )
     default_scheduler: str = Field(
-        default=VIDEO_DEFAULT_SCHEDULER, description="Sigma schedule a render uses when the request names none."
+        default=VIDEO_DEFAULT_SCHEDULER,
+        description="Sigma schedule a render uses when the request names none.",
     )
     video_shift: float | None = Field(
         default=None,
@@ -873,12 +1067,17 @@ class VideoCapabilitySection(BaseModel):
         description="Reference sizings the job `reference_fidelity` field accepts; empty when the card serves no `ref2va`.",
     )
     default_reference_fidelity: str | None = Field(
-        default=None, description="Reference sizing a `ref2va` render uses when the request names none."
+        default=None,
+        description="Reference sizing a `ref2va` render uses when the request names none.",
     )
     codecs: list[str] = Field(
-        default_factory=lambda: list(VIDEO_CODECS), description="Every codec the job `codec` field accepts."
+        default_factory=lambda: list(VIDEO_CODECS),
+        description="Every codec the job `codec` field accepts.",
     )
-    default_codec: str = Field(default=VIDEO_DEFAULT_CODEC, description="Codec a render is written with by default.")
+    default_codec: str = Field(
+        default=VIDEO_DEFAULT_CODEC,
+        description="Codec a render is written with by default.",
+    )
     guides: list[VideoGuideSection] = Field(
         default_factory=list,
         description=(
@@ -917,14 +1116,100 @@ class VideoCapabilitySection(BaseModel):
             return None
         limits = config.reference_limits
         guides = _guide_sections(config)
+        ltx = model_card.family == "ltx-2.5"
+        engines = {engine_of(backend) for backend in model_card.placement.compatible_backends}
+        native_only = ltx and engines == {"mlx_video"}
+        native_features = published_video_features() if "mlx_video" in engines else frozenset[NativeVideoFeature]()
+        def companion_modes(kind: VideoCompanionKind, name: str) -> list[VideoModeName]:
+            return cast("list[VideoModeName]", [mode.value for mode in config.modes if mode in (VideoMode.TextToAudioVideo, VideoMode.FramesToAudioVideo) and any(item.kind is kind and item.name == name and item.supports_mode(mode) for item in config.companions)])
+
+        prerequisites = ltx and config.audio_output and config.frame_grid_multiple == 8 and config.frame_grid_offset == 1
+        spatial_modes: list[VideoModeName] = companion_modes(VideoCompanionKind.LatentUpscaler, "spatial_x2") if prerequisites else []
+        distilled_modes: list[VideoModeName] = spatial_modes if config.transformer_variant == "distilled" else []
+        dev_modes: list[VideoModeName] = [mode for mode in spatial_modes if mode in companion_modes(VideoCompanionKind.Lora, "distilled_refinement")] if config.transformer_variant == "dev" else []
+        ltx_distilled, ltx_dev = bool(distilled_modes), bool(dev_modes)
+        ltx_available = ltx_distilled or ltx_dev
+        feature_builds = video_engine_feature_builds(engines) if ltx else {}
+        available_features = {feature for features in feature_builds.values() for feature in features}
+        pipeline_modes: dict[VideoPipeline, list[VideoModeName]] = {}
+        if distilled_modes:
+            pipeline_modes["distilled_two_stage"] = distilled_modes
+            dfr_modes: list[VideoModeName] = [mode for mode in distilled_modes if mode in companion_modes(VideoCompanionKind.Lora, "dfr_spatial")]
+            if "comfy" in engines and config.generated_keyframes and dfr_modes:
+                pipeline_modes["dfr"] = dfr_modes
+        if dev_modes:
+            pipeline_modes["dev_two_stage"] = dev_modes
+            if any("hq_two_stage" in features for features in feature_builds.values()):
+                pipeline_modes["hq_two_stage"] = dev_modes
+        motion_modes: list[VideoModeName] = ["fl2va"] if prerequisites and config.transformer_variant == "distilled" and "comfy" in engines and "motion_tracks" in available_features and "fl2va" in companion_modes(VideoCompanionKind.Lora, "motion_tracks") else []
+        if motion_modes:
+            # Motion Track samples once at the final canvas; an unrelated
+            # spatial-upscaler dependency must not hide this executable path.
+            pipeline_modes["motion_tracks"] = motion_modes
+        served_modes: list[VideoModeName] = distilled_modes or dev_modes
+        served_modes = list(dict.fromkeys([*served_modes, *motion_modes]))
+        reference_mode: list[VideoModeName] = ["ref2va"] if prerequisites and VideoMode.ReferenceToAudioVideo in config.modes else []
+        spatial_reference = any(item.kind is VideoCompanionKind.LatentUpscaler and item.name == "spatial_x2" and item.supports_mode(VideoMode.ReferenceToAudioVideo) for item in config.companions)
+        audio_conditioning = bool(reference_mode) and spatial_reference and config.transformer_variant == "distilled" and config.audio_conditioning and ("comfy" in engines or "audio_conditioning" in native_features)
+        editing: list[Literal["retake", "extend"]] = [operation for operation in config.editing if reference_mode and operation in available_features and (operation == "retake" or config.transformer_variant == "dev" or spatial_reference)]
+        inpaint_modes: list[VideoModeName] = reference_mode if prerequisites and config.transformer_variant == "distilled" and "comfy" in engines and "inpaint" in available_features and any(item.kind is VideoCompanionKind.Lora and item.name == "inpaint" and item.supports_mode(VideoMode.ReferenceToAudioVideo) for item in config.companions) else []
+        if audio_conditioning:
+            pipeline_modes["distilled_two_stage"] = [*distilled_modes, *reference_mode]
+        if inpaint_modes:
+            # This workflow upsamples decoded pixels between stages. It does
+            # not depend on the ordinary spatial_x2 latent-upscaler companion.
+            pipeline_modes["inpaint"] = inpaint_modes
+        for operation in editing:
+            pipeline_modes[operation] = reference_mode
+        pipeline_defaults: dict[VideoPipeline, VideoPipelineDefaults] = {"hq_two_stage": VideoPipelineDefaults(base_steps=15, sampler="res2s", sampling_stage_steps=[15, 3], guidance=VideoGuidance(modality_scale=3.0))} if "hq_two_stage" in pipeline_modes else {}
+        if motion_modes:
+            pipeline_defaults["motion_tracks"] = VideoPipelineDefaults(base_steps=8, sampler="euler_ancestral", sampling_stage_steps=[8])
+        if inpaint_modes:
+            pipeline_defaults["inpaint"] = VideoPipelineDefaults(base_steps=8, sampler="euler_ancestral", sampling_stage_steps=[8, 2])
+        for operation in editing:
+            base_steps = 8 if config.transformer_variant == "distilled" else 30
+            single_stage = operation == "retake" or config.transformer_variant == "dev"
+            pipeline_defaults[operation] = VideoPipelineDefaults(base_steps=base_steps, sampler="euler" if single_stage else "euler_ancestral", sampling_stage_steps=[base_steps] if single_stage else [base_steps, 3])
+        if audio_conditioning or editing or inpaint_modes:
+            served_modes = [*served_modes, *reference_mode]
+        decoder_modes: dict[VideoDecoder, list[VideoModeName]] = {}
+        if served_modes:
+            decoder_modes["convolutional"] = served_modes
+        diffusion_modes: list[VideoModeName] = [mode for mode in served_modes if any(item.kind is VideoCompanionKind.VideoDecoder and item.name == "diffusion_decoder" and item.supports_mode(VideoMode(mode)) for item in config.companions)]
+        if diffusion_modes:
+            decoder_modes["diffusion"] = diffusion_modes
+        duration_modes: list[VideoModeName] = [mode for mode in served_modes if mode in companion_modes(VideoCompanionKind.DurationHead, "duration_head")]
+        temporal_modes: list[VideoModeName] = [mode for mode in pipeline_modes.get("dfr", []) if mode in companion_modes(VideoCompanionKind.LatentUpscaler, "temporal_x2")]
         return cls(
             modes=cast("list[VideoModeName]", [mode.value for mode in config.modes]),
+            transformer_variant=config.transformer_variant,
+            pipelines=list(pipeline_modes),
+            pipeline_modes=pipeline_modes,
+            pipeline_defaults=pipeline_defaults,
+            engine_feature_builds=feature_builds,
+            codecs=["h264"] if native_only else list(VIDEO_CODECS),
+            decoders=list(decoder_modes),
+            decoder_modes=decoder_modes,
+            temporal_upscaling=bool(temporal_modes),
+            temporal_upscaling_modes=temporal_modes,
+            generated_keyframes=ltx_available and config.generated_keyframes,
+            automatic_duration=bool(duration_modes),
+            automatic_duration_modes=duration_modes,
+            audio_conditioning=audio_conditioning,
+            editing=editing,
+            motion_tracks=bool(motion_modes),
+            inpainting=bool(inpaint_modes),
+            union_control=ltx_available and config.union_control and "union_control" in available_features,
+            union_guides=_guide_sections(config, guide_contract="union") if ltx_available and config.union_control and "union_control" in available_features else [],
+            prompt_relay=ltx_available and config.prompt_relay and "prompt_relay" in available_features,
+            guidance=VideoGuidance() if ltx_dev else None,
             min_seconds=config.min_seconds,
             max_seconds=config.max_seconds,
             fps=config.fps,
             frame_grid_multiple=config.frame_grid_multiple,
             frame_grid_offset=config.frame_grid_offset,
-            canvas_multiple=config.canvas_multiple,
+            canvas_multiple=64 if ltx else config.canvas_multiple,
+            min_short_edge=128 if ltx else None,
             default_short_edge=config.default_short_edge,
             max_pixels=config.max_pixels,
             aspect_ratios=list(config.aspect_ratios),
@@ -932,13 +1217,29 @@ class VideoCapabilitySection(BaseModel):
             audio_sample_rate=config.audio_sample_rate,
             audio_channels=config.audio_channels,
             default_steps=config.default_steps,
+            sampling_stage_steps=[8, 3] if ltx_distilled else [],
+            samplers=[] if native_only else (["euler_ancestral", *(["euler"] if "dfr" in pipeline_modes or "retake" in editing else [])] if ltx_distilled else ["euler"] if ltx_dev else [])
+            if ltx
+            else list(VIDEO_SAMPLERS),
+            default_sampler="euler_ancestral"
+            if ltx_distilled
+            else ("euler" if ltx_dev else "unsupported" if ltx else VIDEO_DEFAULT_SAMPLER),
+            schedulers=[] if ltx else list(VIDEO_SCHEDULERS),
+            default_scheduler=("ltx" if native_only else "manual" if ltx_distilled else "ltx" if ltx_dev else "unsupported")
+            if ltx
+            else VIDEO_DEFAULT_SCHEDULER,
+            shift_bounds=[] if ltx else list(VIDEO_SHIFT_BOUNDS),
             video_shift=config.video_shift,
             audio_shift=config.audio_shift,
             reference_fidelities=(
-                list(VIDEO_REFERENCE_FIDELITIES) if VideoMode.ReferenceToAudioVideo in config.modes else []
+                list(VIDEO_REFERENCE_FIDELITIES)
+                if not ltx and VideoMode.ReferenceToAudioVideo in config.modes
+                else []
             ),
             default_reference_fidelity=(
-                VIDEO_DEFAULT_REFERENCE_FIDELITY if VideoMode.ReferenceToAudioVideo in config.modes else None
+                VIDEO_DEFAULT_REFERENCE_FIDELITY
+                if not ltx and VideoMode.ReferenceToAudioVideo in config.modes
+                else None
             ),
             reference_limits=(
                 VideoReferenceLimitsSection(
@@ -956,19 +1257,23 @@ class VideoCapabilitySection(BaseModel):
             adapters=[
                 VideoAdapterSection(
                     name=companion.name,
-                    modes=cast("list[VideoModeName]", [mode.value for mode in companion.modes]),
+                    modes=cast(
+                        "list[VideoModeName]", [mode.value for mode in companion.modes]
+                    ),
                     steps=companion.steps,
                     strength=companion.strength,
                     video_shift=companion.video_shift,
                     audio_shift=companion.audio_shift,
                 )
                 for companion in config.companions
-                if companion.kind == VideoCompanionKind.Lora
+                if companion.kind == VideoCompanionKind.Lora and not ltx
             ],
             styles=[
                 VideoStyleSection(
                     name=companion.name,
-                    modes=cast("list[VideoModeName]", [mode.value for mode in companion.modes]),
+                    modes=cast(
+                        "list[VideoModeName]", [mode.value for mode in companion.modes]
+                    ),
                 )
                 for companion in config.companions
                 if companion.kind == VideoCompanionKind.Embedding
@@ -990,12 +1295,13 @@ class VideoCapabilitySection(BaseModel):
         )
 
 
-def _guide_sections(config: VideoCardConfig) -> list[VideoGuideSection]:
-    """Each guide kind the card derives, with the modes it derives it for."""
+def _guide_sections(config: VideoCardConfig, *, guide_contract: Literal["controlnet", "union"] = "controlnet") -> list[VideoGuideSection]:
+    """Project preprocessing choices for one explicit control request contract."""
     sections: list[VideoGuideSection] = []
+    derive = derivable_union_guides if guide_contract == "union" else derivable_guides
     for kind in VIDEO_GUIDE_KINDS:
         modes = [
-            mode for mode in config.modes if kind in derivable_guides(config, mode)
+            mode for mode in config.modes if kind in derive(config, mode)
         ]
         if not modes:
             continue
@@ -1007,7 +1313,9 @@ def _guide_sections(config: VideoCardConfig) -> list[VideoGuideSection]:
                 weights=[
                     VideoGuideWeightsSection(
                         name=companion.name,
-                        repository=None if companion.repo is None else str(companion.repo),
+                        repository=None
+                        if companion.repo is None
+                        else str(companion.repo),
                         license=companion.license,
                     )
                     for companion in config.companions
@@ -1025,10 +1333,15 @@ class LicenseSection(BaseModel):
 
     name: str = Field(description="Human-readable license name.")
     url: str | None = Field(default=None, description="Where the license text lives.")
-    spdx_id: str | None = Field(default=None, description="SPDX identifier when one exists.")
-    notice: str | None = Field(default=None, description="Terms the operator should see before fetching.")
+    spdx_id: str | None = Field(
+        default=None, description="SPDX identifier when one exists."
+    )
+    notice: str | None = Field(
+        default=None, description="Terms the operator should see before fetching."
+    )
     display_name: str | None = Field(
-        default=None, description="Product display name the license requires, for example a model brand."
+        default=None,
+        description="Product display name the license requires, for example a model brand.",
     )
 
     @classmethod
@@ -1172,7 +1485,38 @@ class ChatCompletionMessageImageUrl(BaseModel):
     image_url: dict[str, str]  # {"url": "data:image/png;base64,..."}
 
 
-ChatCompletionContentPart = ChatCompletionMessageText | ChatCompletionMessageImageUrl
+class ChatCompletionFile(BaseModel):
+    """Inline document bytes; interpretation and permission remain provider-owned."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+    filename: str = Field(
+        min_length=1, max_length=128, description="Display filename, not a local path."
+    )
+    file_data: str = Field(
+        min_length=1,
+        max_length=16777216,
+        description="Inline base64 data URL accepted by the selected capability.",
+    )
+
+
+class ChatCompletionMessageFile(BaseModel):
+    """A capability document attachment; native text/vision adapters refuse it."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+    type: Literal["file"] = Field(
+        default="file", description="Document content discriminator."
+    )
+    file: ChatCompletionFile = Field(
+        description="Inline file metadata and encoded bytes."
+    )
+
+
+ChatCompletionContentPart = (
+    ChatCompletionMessageText
+    | ChatCompletionMessageImageUrl
+    | ChatCompletionMessageFile
+)
+
 
 
 class ToolCallItem(BaseModel):
@@ -1458,6 +1802,12 @@ class GenerationStats(BaseModel):
 
 
 class ImageGenerationStats(BaseModel):
+    """Observed render timing and memory, with an explicit measurement scope."""
+
+    memory_scope: Literal["engine", "native_process_rss"] = Field(
+        default="engine",
+        description="Native RSS is sampled resident host memory; it does not claim GPU allocation measurements.",
+    )
     seconds_per_step: float
     total_generation_time: float
 
@@ -1505,6 +1855,12 @@ class ChatCompletionRequest(BaseModel):
     )
 
     model: ModelId
+    inference_policy: (
+        Literal["allow_external", "local_only", "included_only"] | None
+    ) = Field(
+        default=None,
+        description="Optional hard policy for capability inference; local-only and included-only currently refuse external or unknown-usage capability routing.",
+    )
     frequency_penalty: float | None = None
     messages: list[ChatCompletionMessage]
     logit_bias: dict[str, int] | None = None
@@ -1534,6 +1890,24 @@ class ChatCompletionRequest(BaseModel):
 
 class BenchChatCompletionRequest(ChatCompletionRequest):
     pass
+
+
+class InstanceChatCompletionRequest(ChatCompletionRequest):
+    """Chat constrained to one instance and an explicit installation allowlist."""
+
+    model_config = ConfigDict(frozen=True, strict=True)
+
+    # HTTP JSON carries UUIDs as strings; only that wire representation needs
+    # parsing while the surrounding request retains strict field validation.
+    allowed_node_install_ids: list[Annotated[UUID4, Field(strict=False)]] = Field(
+        min_length=1,
+        max_length=1000,
+        description=(
+            "Persistent installation identities allowed to serve this request. "
+            "Every node assigned to the selected instance must match. This "
+            "narrows inference routing and grants no placement authority."
+        ),
+    )
 
 
 class AddCustomModelParams(BaseModel):
@@ -1715,14 +2089,14 @@ class StoreDownloadRequest(BaseModel):
             "download. Omit to use the repository's default quant selection."
         ),
     )
-    extra_gguf_files: list[
-        Annotated[str, Field(min_length=1, max_length=2048)]
-    ] = Field(
-        default_factory=list,
-        description=(
-            "Same-repository companion GGUF paths to fetch with the selected "
-            "base quant."
-        ),
+    extra_gguf_files: list[Annotated[str, Field(min_length=1, max_length=2048)]] = (
+        Field(
+            default_factory=list,
+            description=(
+                "Same-repository companion GGUF paths to fetch with the selected "
+                "base quant."
+            ),
+        )
     )
     source_revision: str | None = Field(
         default=None,
@@ -1772,7 +2146,7 @@ class StoreDownloadRequest(BaseModel):
     )
     artifact_role: InstalledArtifactRole = Field(
         default="base",
-        description="Base or declared companion role retained in installed truth.",
+        description="Base or declared companion role retained in installed truth; music_component selects one native encoder/autoencoder repository group.",
     )
 
 
@@ -1819,16 +2193,20 @@ class CachedArtifactLocation(BaseModel):
 
     node_id: str = Field(description="Fabric node retaining this exact generation.")
     complete: bool = Field(description="Whether the node reported a complete manifest.")
-    installed_identity: str = Field(description="Durable installed generation identity.")
+    installed_identity: str = Field(
+        description="Durable installed generation identity."
+    )
     bytes: int = Field(ge=0, description="Artifact bytes retained on the node.")
     last_use_epoch_seconds: float = Field(
         ge=0,
         description="Unix time of the node's most recent artifact use.",
     )
-    in_use: bool = Field(description="Whether a live runner currently depends on the replica.")
+    in_use: bool = Field(
+        description="Whether a live runner currently depends on the replica."
+    )
     location_kind: Literal["store_local", "node_cache"] = Field(
         default="node_cache",
-        description="Whether the bytes are canonical-store-local or a node cache."
+        description="Whether the bytes are canonical-store-local or a node cache.",
     )
 
 
@@ -1865,8 +2243,12 @@ class StoreRegistryEntry(BaseModel):
     model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
 
     model_id: str = Field(description="Canonical store artifact alias.")
-    store_path: str = Field(description="Artifact directory relative to the store root.")
-    files: list[str] = Field(description="Registered files relative to the artifact directory.")
+    store_path: str = Field(
+        description="Artifact directory relative to the store root."
+    )
+    files: list[str] = Field(
+        description="Registered files relative to the artifact directory."
+    )
     downloaded_at: str = Field(description="ISO 8601 UTC registration time.")
     total_bytes: int = Field(ge=0, description="Registered artifact byte total.")
     source_revision: str | None = Field(
@@ -2071,6 +2453,29 @@ class PlaceInstanceParams(BaseModel):
     )
 
 
+    engine_order: list[str] | None = Field(
+        default=None,
+        description=(
+            "Optional. Engines to try for this launch only: backend tags, most "
+            "preferred first, such as `llama_server-vulkan`. They are consulted "
+            "ahead of the model's person-set engine order and the card's "
+            "default, and set no standing order. A launch that cannot run on "
+            "any listed engine starts on the next engine in line, and the "
+            "response's `engine_pick` says so."
+        ),
+    )
+
+    @field_validator("engine_order")
+    @classmethod
+    def _require_well_formed_engine_order(
+        cls, value: list[str] | None
+    ) -> list[str] | None:
+        """Answer 422 for a malformed order instead of failing later."""
+        if value is not None and (problem := engine_order_problem(value)) is not None:
+            raise ValueError(problem)
+        return value
+
+
 class CreateInstanceParams(BaseModel):
     model_config = ConfigDict(
         json_schema_extra={
@@ -2115,7 +2520,7 @@ class CreateInstanceParams(BaseModel):
 class PlacementEngineInstall(BaseModel):
     """An engine a placement installs on its node before the model can load."""
 
-    engine: str = Field(description="Engine that installs on demand, such as comfy.")
+    engine: str = Field(description="Engine that installs on demand, such as comfy or stable_diffusion_cpp.")
     node_ids: list[str] = Field(
         description="Nodes in this placement that install the engine first."
     )
@@ -2125,11 +2530,48 @@ class PlacementEngineInstall(BaseModel):
     detail: str = Field(description="Operator-readable notice about the install.")
 
 
+class PlacementEnginePick(BaseModel):
+    """Where a launch that named its engines was put."""
+
+    asked: list[str] = Field(
+        description="The engines the launch asked for, most preferred first."
+    )
+    engines: list[str] = Field(
+        description=(
+            "Backend tags the launch starts on. Read `basis` for where they "
+            "come from. Empty when no engine is named yet or the launch was "
+            "refused."
+        )
+    )
+    used: bool | None = Field(
+        description=(
+            "True when every part of the launch is on an engine that was asked "
+            "for. False when none of those engines can run the model here right "
+            "now and the launch starts on the next engine in line instead. Null "
+            "when `engines` is empty."
+        )
+    )
+    basis: Literal["placement", "plan", "refused"] = Field(
+        default="plan",
+        description=(
+            "`placement`: `engines` is what the master placed. `plan`: the "
+            "master's placement had not reached this node after a few seconds, "
+            "so `engines` is this node's own plan and the master may still "
+            "decide otherwise. `refused`: the master refused the launch; the "
+            "reason is in `/state` under `instanceFailures`."
+        ),
+    )
+
+
 class PlacementPreview(BaseModel):
     card_digest: str | None = Field(
         default=None,
         pattern=r"^[a-f0-9]{64}$",
         description="Canonical authorized-card content digest used to construct a launchable preview; compare with approved model requirements before submitting the exact instance. Null when no instance is present.",
+    )
+    memory_estimate_notes: list[str] = Field(
+        default_factory=list,
+        description="Effective cache accounting, allocation assumptions and conservative unknown-layout fallback; scoped to this serving configuration.",
     )
     model_id: ModelId
     sharding: Sharding
@@ -2170,12 +2612,16 @@ class PlacementPreview(BaseModel):
         ),
     )
     error: str | None = None
-    error_code: Literal[
-        "no_valid_placement",
-        "placement_info_pending",
-        "model_code_approval_required",
-        "model_card_identity_mismatch",
-    ] | None = Field(
+    error_code: (
+        Literal[
+            "no_valid_placement",
+            "placement_info_pending",
+            "model_code_approval_required",
+            "model_card_identity_mismatch",
+            "settings_invalid",
+        ]
+        | None
+    ) = Field(
         default=None,
         description=(
             "Stable placement failure category, or null for a launchable preview. "
@@ -2194,11 +2640,11 @@ class PlacementPreview(BaseModel):
     )
     compatibility_source: Literal["card", "signed_engine_support"] | None = Field(
         default=None,
-        description="Truth source that admitted the selected backend, or null on error.",
+        description="Declared card or upstream architecture/engine compatibility source, or null on error; qualification is separate evidence.",
     )
     support_claim_ids: list[str] = Field(
         default_factory=list,
-        description="Active signed support claims applicable to this placement.",
+        description="Upstream architecture/engine mapping identifiers used by this placement; empirical qualification does not grant permission.",
     )
     compatibility_detail: str | None = Field(
         default=None,
@@ -2261,7 +2707,20 @@ class CreateInstanceResponse(BaseModel):
             "Set when the accepted placement first installs an on-demand engine "
             "(the video engine) on a node, so loading takes longer than usual. "
             "The same notice a placement preview carries; computed from this "
-            "node's dry run of the placement."
+            "node's dry run of the placement, or from the master's placement "
+            "when the launch named its engines and the placement came back "
+            "before the answer."
+        ),
+    )
+    engine_pick: PlacementEnginePick | None = Field(
+        default=None,
+        description=(
+            "Set when the launch named its engines (`engine_order`): the "
+            "engines the master placed it on and whether one of those asked "
+            "for is used. A launch with an order waits up to five seconds for "
+            "the master's placement before it answers. An engine that later "
+            "refuses to load the model is replaced by the next one, so the "
+            "instance's shards in `/state` carry the engine it is running on."
         ),
     )
 
@@ -2417,15 +2876,24 @@ class AudioVoiceList(BaseModel, frozen=True):
     data: tuple[AudioVoice, ...] = ()
 
 
-ImageSize = Literal[
-    "auto",
-    "512x512",
-    "768x768",
-    "1024x768",
-    "768x1024",
-    "1024x1024",
-    "1024x1536",
-    "1536x1024",
+LEGACY_IMAGE_SIZES = frozenset(
+    [
+        "auto",
+        "512x512",
+        "768x768",
+        "1024x768",
+        "768x1024",
+        "1024x1024",
+        "1024x1536",
+        "1536x1024",
+    ]
+)
+ImageSize = Annotated[
+    str,
+    Field(
+        pattern=r"^(auto|[1-9][0-9]{1,3}x[1-9][0-9]{1,3})$",
+        description="auto or an explicit WIDTHxHEIGHT canvas; the selected model validates area and alignment.",
+    ),
 ]
 
 
@@ -2433,9 +2901,16 @@ def normalize_image_size(v: object) -> ImageSize:
     """Shared validator for ImageSize fields: maps None → "auto" and rejects invalid values."""
     if v is None:
         return "auto"
-    if v not in get_args(ImageSize):
-        raise ValueError(f"Invalid size: {v!r}. Must be one of {get_args(ImageSize)}")
-    return v  # pyright: ignore[reportReturnType]
+    if (
+        not isinstance(v, str)
+        or re.fullmatch(r"auto|[1-9][0-9]{1,3}x[1-9][0-9]{1,3}", v) is None
+    ):
+        raise ValueError("Image size must be auto or WIDTHxHEIGHT")
+    if v != "auto":
+        width, height = (int(part) for part in v.split("x", 1))
+        if not (64 <= width <= 4096 and 64 <= height <= 4096):
+            raise ValueError("Image canvas dimensions must be between 64 and 4096")
+    return v
 
 
 class AdvancedImageParams(BaseModel):
@@ -2471,6 +2946,21 @@ class ImageGenerationTaskParams(BaseModel):
         return normalize_image_size(v)
 
 
+class InstanceImageGenerationRequest(ImageGenerationTaskParams):
+    """Image generation bound to one instance and persistent installation scope."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+
+    allowed_node_install_ids: list[Annotated[UUID4, Field(strict=False)]] = Field(
+        min_length=1,
+        max_length=1000,
+        description=(
+            "Persistent installation identities allowed to execute this request. "
+            "Every selected instance rank must match; this grants no placement authority."
+        ),
+    )
+
+
 class BenchImageGenerationTaskParams(ImageGenerationTaskParams):
     bench: bool = True
 
@@ -2480,6 +2970,17 @@ class ImageEditsTaskParams(BaseModel):
 
     image_data: str = ""  # Base64-encoded image (empty when using chunked transfer)
     total_input_chunks: int = 0
+    input_image_count: int = Field(
+        default=1,
+        ge=1,
+        le=10,
+        description="Ordered reference slots admitted by the API.",
+    )
+    reference_image_data: tuple[str, ...] = Field(
+        default=(),
+        exclude=True,
+        description="Worker-local verified media; never serialized into cluster state.",
+    )
     prompt: str
     model: str
     n: int | None = 1
@@ -2500,7 +3001,7 @@ class ImageEditsTaskParams(BaseModel):
 
     def __repr_args__(self) -> Generator[tuple[str, Any], None, None]:
         for name, value in super().__repr_args__():  # pyright: ignore[reportAny]
-            if name == "image_data":
+            if name in {"image_data", "reference_image_data"}:
                 yield name, f"<{len(self.image_data)} chars>"
             elif name is not None:
                 yield name, value
@@ -2602,6 +3103,77 @@ class VideoCreateRequest(BaseModel):
     """Adapter strength override."""
     audio: bool = True
     """Whether the output must carry the model's synchronized audio track."""
+    audio_conditioning: VideoAudioConditioning | None = None
+    """Freeze one uploaded audio segment; multipart forms supply a JSON object."""
+    editing: VideoEditing | None = None
+    """Retake or extend source_video; seconds always describes total output length."""
+    inpainting: VideoInpainting | None = Field(default=None, description="Masked source-video placement; upload source_video and mask with an explicit size. Multipart forms supply a JSON object.")
+    motion_tracks: VideoMotionTracks | None = Field(default=None, description="Motion Track settings; path coordinates arrive in the application/json motion_track_data attachment.")
+    union_control: VideoUnionControl | None = Field(default=None, description="LTX Union guide and adapter settings; forms supply a JSON object.")
+    prompt_relay: VideoPromptRelay | None = None
+    """Ordered local scene prompts; multipart forms supply a JSON object."""
+    pipeline: VideoPipeline | None = None
+    """Family execution workflow; omitted selects the declared transformer variant."""
+    decoder: VideoDecoder | None = None
+    """LTX decoder choice; omitted selects convolutional decoding."""
+    negative_prompt: str | None = Field(default=None, max_length=MAX_VIDEO_PROMPT_CHARS)
+    """Guided LTX negative conditioning, encoded verbatim."""
+    guidance: VideoGuidance | None = None
+    """LTX base-stage guidance; a multipart form supplies a JSON object."""
+    temporal_upscalings: Literal[0, 1] = 0
+    """DFR temporal x2 passes; one doubles FPS and frame density on the same timeline."""
+    generated_keyframe_interval: int | None = Field(default=None, ge=1, le=1024)
+    """Internal detailing keyframe spacing in pixel frames."""
+    duration: Literal["fixed", "auto"] = "fixed"
+    """Automatic duration uses ``seconds`` as its upper bound, or the card maximum."""
+    duration_min_seconds: int | None = Field(default=None, ge=1, le=120)
+    """Automatic duration lower bound; omitted uses the card minimum."""
+
+    @field_validator("temporal_upscalings", mode="before")
+    @classmethod
+    def _parse_temporal_upscalings(cls, value: object) -> object:
+        if isinstance(value, str) and value in ("0", "1"):
+            return int(value)
+        if type(value) is not int:
+            raise ValueError("temporal_upscalings must be integer 0 or 1")
+        return value
+
+    @field_validator("guidance", mode="before")
+    @classmethod
+    def _parse_guidance(cls, value: object) -> object:
+        if isinstance(value, str):
+            return VideoGuidance.model_validate_json(value)
+        return value
+
+    @field_validator("audio_conditioning", mode="before")
+    @classmethod
+    def _parse_audio_conditioning(cls, value: object) -> object:
+        return VideoAudioConditioning.model_validate_json(value) if isinstance(value, str) else value
+
+    @field_validator("editing", mode="before")
+    @classmethod
+    def _parse_editing(cls, value: object) -> object:
+        return VideoEditing.model_validate_json(value) if isinstance(value, str) else value
+
+    @field_validator("inpainting", mode="before")
+    @classmethod
+    def _parse_inpainting(cls, value: object) -> object:
+        return VideoInpainting.model_validate_json(value) if isinstance(value, str) else value
+
+    @field_validator("motion_tracks", mode="before")
+    @classmethod
+    def _parse_motion_tracks(cls, value: object) -> object:
+        return VideoMotionTracks.model_validate_json(value) if isinstance(value, str) else value
+
+    @field_validator("union_control", mode="before")
+    @classmethod
+    def _parse_union_control(cls, value: object) -> object:
+        return VideoUnionControl.model_validate_json(value) if isinstance(value, str) else value
+
+    @field_validator("prompt_relay", mode="before")
+    @classmethod
+    def _parse_prompt_relay(cls, value: object) -> object:
+        return VideoPromptRelay.model_validate_json(value) if isinstance(value, str) else value
     sampler: str | None = None
     """Sampler name from the engine's list; omitted keeps ``res_multistep``.
     Samplers that cannot serve distilled H3 are refused by name."""
@@ -2686,13 +3258,47 @@ class VideoEngineInfo(BaseModel, frozen=True):
     """The engine settings a render resolved and ran with."""
 
     sampler: str
-    """Sampler that integrated the render (a `KSamplerSelect` name)."""
+    """Sampler that integrated the render, including fixed family samplers."""
     scheduler: str
-    """Schedule that placed its noise levels (a `BasicScheduler` name)."""
+    """Schedule that placed its noise levels, including fixed family schedules."""
     steps: int
     """Sampling steps the schedule ran."""
     seed: int | None = None
     """The noise seed the render drew from, resolved when the request gave none."""
+    pipeline: VideoPipeline | None = None
+    """Executed family workflow, when applicable."""
+    decoder: VideoDecoder | None = None
+    """Selected decoder, when applicable."""
+    guidance: VideoGuidance | None = None
+    """Guidance applied to the base stage."""
+    stage_lora_strengths: dict[Literal["base", "refine"], float] = Field(
+        default_factory=dict,
+        description="Exact fixed adapter strengths applied by each family workflow stage.",
+    )
+    stage_samplers: dict[Literal["base", "refine"], str] = Field(default_factory=dict, description="Actual stage-specific integrators; sampler remains the base-stage name.")
+    guidance_video_rescale: float | None = Field(
+        default=None, ge=0.0, le=1.0,
+        description="Video guidance rescaling applied after the base-stage guidance branches.",
+    )
+    guidance_audio_rescale: float | None = Field(
+        default=None, ge=0.0, le=1.0,
+        description="Audio guidance rescaling applied after the base-stage guidance branches.",
+    )
+    temporal_upscalings: Literal[0, 1] = 0
+    """Executed DFR temporal x2 passes."""
+    generated_keyframe_interval: int | None = None
+    """Internal generated keyframe spacing, when used."""
+    duration: Literal["fixed", "auto"] = "fixed"
+    """How the actual frame count was determined."""
+    audio_conditioning: VideoAudioConditioning | None = None
+    """Source waveform offset used as frozen context."""
+    editing: VideoEditing | None = None
+    """Executed source operation and requested retake interval."""
+    inpainting: VideoInpainting | None = Field(default=None, description="Source position used by masked inpainting on the recorded output canvas.")
+    motion_tracks: VideoMotionTracks | None = Field(default=None, description="Motion Track settings; path coordinates arrive in the application/json motion_track_data attachment.")
+    union_control: VideoUnionControl | None = Field(default=None, description="LTX Union guide and adapter settings; forms supply a JSON object.")
+    prompt_relay: VideoPromptRelay | None = None
+    """Executed local prompts and relative timeline lengths."""
     video_shift: float | None
     """Video sigma shift applied; null leaves the loader default."""
     audio_shift: float | None
@@ -2815,10 +3421,23 @@ class MusicCreateRequest(BaseModel):
     model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
 
     model: str = Field(min_length=1, description="Mounted text-to-music model.")
-    prompt: str = Field(min_length=1, max_length=8000, description="Nonblank musical description.")
-    lyrics: str | None = Field(default=None, min_length=1, max_length=20_000, description="Nonblank lyrics, required by MiniMax Music 3.")
-    seconds: int = Field(ge=1, le=120, description="Generation target or budget; MiniMax may yield a different duration.")
-    seed: int | None = Field(default=None, ge=0, le=2**32 - 1, description="Optional deterministic seed.")
+    prompt: str = Field(
+        min_length=1, max_length=8000, description="Nonblank musical description."
+    )
+    lyrics: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=20_000,
+        description="Nonblank lyrics, required by MiniMax Music 3.",
+    )
+    seconds: int = Field(
+        ge=1,
+        le=120,
+        description="Generation target or budget; MiniMax may yield a different duration.",
+    )
+    seed: int | None = Field(
+        default=None, ge=0, le=2**32 - 1, description="Optional deterministic seed."
+    )
 
     @field_validator("prompt", "lyrics")
     @classmethod
@@ -2843,7 +3462,9 @@ class MusicResource(BaseModel):
     completed_at: int | None = Field(description="Terminal time in Unix seconds.")
     expires_at: int | None = Field(description="WAV expiry time in Unix seconds.")
     error: str | None = Field(description="Failure detail, if any.")
-    output: MusicOutputManifest | None = Field(description="Actual WAV duration, sample rate, channels, size, and digest.")
+    output: MusicOutputManifest | None = Field(
+        description="Actual WAV duration, sample rate, channels, size, and digest."
+    )
 
 
 class MusicListResponse(BaseModel):
@@ -3006,6 +3627,56 @@ class TraceListItem(CamelCaseModel):
 
 class TraceListResponse(CamelCaseModel):
     traces: list[TraceListItem]
+
+
+class ModelEngineOrder(CamelCaseModel):
+    """One model's engine order, as placement reads it."""
+
+    model_id: str = Field(description="Name of the model.")
+    engine_order: list[str] | None = Field(
+        default=None,
+        description=(
+            "The person-set order for this model: backend tags, most preferred "
+            "first. ``null`` when none is set, in which case the card's default "
+            "order decides."
+        ),
+    )
+    card_engine_order: list[str] = Field(
+        default_factory=list,
+        description=(
+            "The model card's default order, used when no person-set order "
+            "exists. Empty when the card has none or is not in the catalog."
+        ),
+    )
+
+
+class ModelEngineOrdersResponse(CamelCaseModel):
+    """Every person-set engine order the cluster holds."""
+
+    orders: list[ModelEngineOrder] = Field(
+        description="One entry per model that has an order of its own."
+    )
+
+
+class SetModelEngineOrderRequest(CamelCaseModel):
+    """Set a person's engine order for one model."""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "example": {
+                "modelId": "unsloth/Qwen3.6-35B-A3B-GGUF",
+                "engineOrder": ["llama_server-vulkan", "llama_cpp-vulkan"],
+            }
+        }
+    )
+
+    model_id: str = Field(min_length=1, max_length=512, description="Name of the model.")
+    engine_order: list[str] = Field(
+        description=(
+            "Backend tags, most preferred first. Each is an engine name, "
+            "optionally followed by its hardware, such as ``llama_server-vulkan``."
+        ),
+    )
 
 
 class TracingStateResponse(CamelCaseModel):

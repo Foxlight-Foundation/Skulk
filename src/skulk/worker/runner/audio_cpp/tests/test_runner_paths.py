@@ -210,3 +210,47 @@ def test_request_stopping_server_restores_it_before_next_admission(
         assert len(events) == 1
         assert isinstance(events[0], ChunkGenerated)
         assert isinstance(events[0].chunk, ErrorChunk)
+
+
+def test_windows_missing_job_guard_tears_down_server_before_readiness(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A spawned Windows sidecar without kill-on-close job custody must fail closed."""
+    from skulk.worker.runner.audio_cpp import server as audio_server
+
+    card_path = fixture_card_path("audio-cpp/ACE-Step1.5-Turbo-BF16")
+    card = ModelCard.model_validate(tomllib.loads(card_path.read_text()))
+    assert card.music is not None
+    binary = tmp_path / "bin" / "audiocpp_server.exe"
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(b"pe")
+    specs = tmp_path / "specs.json"
+    specs.write_text("{}")
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    torn_down: list[bool] = []
+    fake_proc = SimpleNamespace(pid=4321, poll=lambda: None)
+
+    def spawn_fake(*_args: object, **_kwargs: object) -> object:
+        return fake_proc
+
+    def missing_job(_proc: object) -> None:
+        return None
+
+    monkeypatch.setattr(audio_server.sys, "platform", "win32")
+    monkeypatch.setattr(audio_server.subprocess, "Popen", spawn_fake)
+    monkeypatch.setattr(
+        audio_server, "bind_server_to_runner_lifetime", missing_job
+    )
+    sidecar = AudioCppServer(
+        binary=binary,
+        model_specs=specs,
+        model_dir=model_dir,
+        music=card.music,
+        backend="vulkan",
+        work_dir=tmp_path / "work",
+    )
+    monkeypatch.setattr(sidecar, "teardown", lambda: torn_down.append(True))
+    with pytest.raises(RuntimeError, match="Windows lifetime job"):
+        sidecar.start()
+    assert torn_down == [True]

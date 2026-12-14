@@ -1,7 +1,7 @@
 [project]
 name = "skulk-audio-cpp-vulkan"
-version = "0.8.2.post4"
-description = "Pinned audio.cpp Vulkan music server for Skulk on Linux"
+version = "0.8.2.post5"
+description = "Pinned audio.cpp Vulkan music server for Skulk"
 readme = "README.md"
 requires-python = ">=3.13"
 license = { text = "Apache-2.0" }

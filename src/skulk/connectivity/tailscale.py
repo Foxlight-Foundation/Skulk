@@ -31,6 +31,7 @@ _TAILSCALE_BINARY_CANDIDATES = (
     "/opt/homebrew/bin/tailscale",
     "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
     "/usr/bin/tailscale",  # common on Linux
+    r"C:\Program Files\Tailscale\tailscale.exe",  # standard Windows MSI install
 )
 
 
@@ -44,7 +45,11 @@ def _resolve_tailscale_binary() -> str | None:
     if found:
         return found
     return next(
-        (path for path in _TAILSCALE_BINARY_CANDIDATES if os.access(path, os.X_OK)),
+        (
+            path
+            for path in _TAILSCALE_BINARY_CANDIDATES
+            if os.path.isfile(path) and os.access(path, os.X_OK)
+        ),
         None,
     )
 

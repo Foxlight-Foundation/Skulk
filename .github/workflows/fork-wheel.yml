@@ -1,4 +1,4 @@
-# Builds Skulk's Foxlight-owned Python forks (mflux, mlx-lm) as wheels from
+# Builds Skulk's Foxlight-owned Python forks (today: mlx-lm) as wheels from
 # their exact pinned commits and publishes them to the Foxlight PEP 503 index
 # (wheels.foxlight.ai). Skulk pins these wheels instead of git sources: a git
 # source makes every fresh install fetch the fork's entire history (mflux's is
@@ -7,7 +7,12 @@
 #
 # The wheel is the pinned commit's code; the only change is the version line,
 # stamped to the Foxlight build version (`<upstream>.postN`) so the wheel can
-# never be mistaken for, or collide with, an upstream release. The index is
+# never be mistaken for, or collide with, an upstream release. A fork whose
+# version comes from setuptools-scm (mlx-lm since upstream #1916 generates
+# `_version.py` at build time) is stamped through
+# `SETUPTOOLS_SCM_PRETEND_VERSION_FOR_<DIST>`; a fork with a committed version
+# line is stamped by rewriting that line. mflux needs no fork since upstream
+# 0.19.2 lifted its mlx cap, and installs from PyPI. The index is
 # append-only: a published version is never rebuilt or replaced, so moving a
 # fork to a new commit means a new `.postN` here and in pyproject.toml.
 #
@@ -39,26 +44,26 @@ on:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: true
       matrix:
         include:
-          - distribution: mflux
-            wheel_name: mflux
-            repository: Foxlight-Foundation/mflux
-            commit: 051ba9ff25c9a8a8703356053a012a0dfad3fe39
-            upstream_version: "0.19.1"
-            version: "0.19.1.post1"
-            version_file: pyproject.toml
-            version_line: 'version = "{}"'
           - distribution: mlx-lm
             wheel_name: mlx_lm
             repository: Foxlight-Foundation/mlx-lm
-            commit: 587b88aaff5accabf6c5ecb7b4de5e010453dde4
-            upstream_version: "0.32.0"
-            version: "0.32.0.post1"
+            # v0.32.2 plus the two carried deltas (fork PR #4).
+            commit: f2f4932ea29c5fe4e4fba017935f3f53a7be28bd
+            upstream_version: "0.32.2"
+            version: "0.32.2.post1"
             version_file: mlx_lm/_version.py
-            version_line: '__version__ = "{}"'
+            # setuptools-scm writes this line from its template
+            # (`__version__ = {version!r}`), hence the single quotes.
+            version_line: "__version__ = '{}'"
+            scm_pretend_env: SETUPTOOLS_SCM_PRETEND_VERSION_FOR_MLX_LM
     env:
       DISTRIBUTION: ${{ matrix.distribution }}
       WHEEL_NAME: ${{ matrix.wheel_name }}
@@ -67,6 +72,7 @@ jobs:
       BUILD_VERSION: ${{ matrix.version }}
       VERSION_FILE: ${{ matrix.version_file }}
       VERSION_LINE: ${{ matrix.version_line }}
+      SCM_PRETEND_ENV: ${{ matrix.scm_pretend_env }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -78,7 +84,10 @@ jobs:
           # Skulk must install exactly the version this job builds, and only
           # from the Foxlight index; a pin that drifts from this table would
           # publish a wheel nothing installs, or install one nobody built.
-          grep -qF "\"${DISTRIBUTION}==${BUILD_VERSION}\"" skulk/pyproject.toml
+          # The pin may carry an environment marker (the fork is not installed
+          # on Windows), so accept the bare pin or the pin followed by one.
+          grep -qF -e "\"${DISTRIBUTION}==${BUILD_VERSION}\"" \
+            -e "\"${DISTRIBUTION}==${BUILD_VERSION}; " skulk/pyproject.toml
           grep -qE "^${DISTRIBUTION} = \{ index = \"foxlight\" \}" skulk/pyproject.toml
 
       - uses: actions/checkout@v4
@@ -102,10 +111,14 @@ jobs:
           # it except for the version.
           cp -a fork pristine-src
           cd pristine-src
+          # A setuptools-scm fork cannot derive its version from a depth-1
+          # checkout (no tags), so pin it to the upstream release explicitly.
+          if [ -n "$SCM_PRETEND_ENV" ]; then export "$SCM_PRETEND_ENV=$UPSTREAM_VERSION"; fi
           uv build --wheel --out-dir ../pristine
           ls -la ../pristine
 
       - name: Stamp the Foxlight build version
+        if: matrix.scm_pretend_env == ''
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -132,6 +145,7 @@ jobs:
         run: |
           set -euo pipefail
           cd fork
+          if [ -n "$SCM_PRETEND_ENV" ]; then export "$SCM_PRETEND_ENV=$BUILD_VERSION"; fi
           uv build --wheel --out-dir ../dist
           ls -la ../dist
 
@@ -209,6 +223,14 @@ jobs:
           )
           PY
 
+      - name: Attest build provenance
+        # Pull requests (forks, Dependabot) get no id-token or attestation
+        # write; only dispatch runs publish, and those always attest.
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: dist/*.whl
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.distribution }}-fork-wheel
@@ -217,22 +239,36 @@ jobs:
           retention-days: 30
 
   publish-index:
+    # The wheel index keys live in this environment, which admits dev, main,
+    # initiative/* and release/* only (security initiative, F-011).
+    environment: wheel-index
     needs: build
     if: github.event_name == 'workflow_dispatch' && inputs.publish
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      attestations: read
     # Every wheel workflow regenerates the one shared index from the bucket's
     # contents, so publications serialize across workflows.
     concurrency:
       group: foxlight-engine-wheel-index-publication
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: "*-fork-wheel"
           merge-multiple: true
           path: dist
-      - uses: astral-sh/setup-uv@v6
+      - name: Verify the wheels' build attestations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for wheel in dist/*.whl; do
+            gh attestation verify "$wheel" --repo "$GITHUB_REPOSITORY" > /dev/null
+          done
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
       - name: Publish wheels to the Foxlight index
         env:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}

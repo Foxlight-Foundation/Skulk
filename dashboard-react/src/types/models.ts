@@ -49,6 +49,13 @@ export interface ResolvedModelCapabilities {
   supports_thinking_budget: boolean;
   default_reasoning_effort: string;
   disabled_reasoning_effort: string;
+  /**
+   * Reasoning efforts the model accepts while thinking, lowest first. Empty or
+   * absent means the model has no effort scale of its own.
+   */
+  reasoning_effort_levels?: string[];
+  /** Whether the model expects earlier turns' reasoning in the conversation it is sent. */
+  preserve_reasoning_history?: boolean;
   thinking_format: string;
   supports_image_input: boolean;
   supports_audio_input: boolean;
@@ -101,9 +108,46 @@ export interface RegistryEngineSupportClaim {
   supersedes_claim_id?: string | null;
 }
 
+/** Image geometry and sampling contract returned by the model catalog. */
+export interface ImageCapabilityInfo {
+  /** Exact native image checkpoint family. */
+  family: 'qwen_image_21' | 'qwen_image_21_turbo' | 'flux_2_klein_4b' | 'flux_3_klein' | 'flux_3_klein_base' | 'moss_image' | 'z_image_turbo' | 'sdxl';
+  defaultWidth: number;
+  defaultHeight: number;
+  dimensionMultiple: number;
+  maxPixels: number;
+  maxReferenceImages: number;
+  supportsAlpha: boolean;
+  defaultSteps: number;
+  defaultGuidance: number;
+  fixedSigmas: readonly number[];
+}
+
 /** Complete dashboard-facing model metadata entry returned by the model catalog. */
 export interface ModelInfo {
   id: string;
+  /** Cached owner-delegated inference, separate from mounted capacity. */
+  inference_capability?: {
+    contract: string;
+    processing_domain: 'local' | 'private_site' | 'external';
+    usage: 'none' | 'included_only' | 'credits_possible' | 'unknown';
+    usage_label: string;
+    usage_url: string | null;
+    expires_at: number;
+    /** Provider-declared features narrowed by this integration's owner policy. */
+    features?: Array<'image_input' | 'function_tools' | 'reasoning_toggle' | 'text_file_input' | 'pdf_input'>;
+    /** Explicit independently authorized continuation destination, separate from gateway chat. */
+    continuation?: {
+      contract: 'chat.continuation@0.1.0';
+      authorization: 'caller.ed25519@0.1.0';
+      callable_version: '0.1.0';
+      proof_header: 'Skulk-Continuation-Proof';
+      receipt_path: '/v1/chat/continuation/receipt';
+      /** Explicit native transport selector, independent of the application proof target. */
+      native_model?: string;
+      target: import('../store/chatContinuation').ContinuationTarget;
+    };
+  } | null;
   name?: string;
   context_length?: number;
   tags?: string[];
@@ -138,6 +182,7 @@ export interface ModelInfo {
   reasoning?: ReasoningCapabilityInfo;
   modalities?: ModalitiesCapabilityInfo;
   audio?: AudioCapabilityInfo;
+  image?: ImageCapabilityInfo | null;
   tooling?: ToolingCapabilityInfo;
   runtime?: RuntimeCapabilityInfo;
   resolved_capabilities?: ResolvedModelCapabilities;
@@ -284,7 +329,7 @@ export interface DownloadProgress {
 
 /** An engine a placement installs on its node before the model can load. */
 export interface PlacementEngineInstall {
-  /** Engine that installs on demand, such as `comfy` (the video engine). */
+  /** Engine that installs on demand, such as `vllm` or `comfy`. */
   engine: string;
   /** Nodes in the placement that install it first. */
   node_ids: string[];
@@ -316,8 +361,8 @@ export interface PlacementPreview {
   support_claim_ids?: string[];
   /** Operator-readable missing artifact, engine/build, or platform detail. */
   compatibility_detail?: string | null;
-  /** Set when this placement first installs an on-demand engine (the video
-   * engine), so placing it takes longer than usual. */
+  /** Set when this placement first installs an on-demand engine, so placing
+   * it takes longer than usual. */
   engine_install?: PlacementEngineInstall | null;
   /** Per-host alternative to the ranked pick: a single-node placement on a
    * host that passes admission but lost the planner ranking (#557). */

@@ -167,6 +167,18 @@ this host, and installs one after you review its permissions. Check a plugin's
 supported platforms, permissions, required services, costs, and cleanup before
 installing.
 
+A capability's page in the store's web catalog has an **Install** button. It
+opens a `skulk://install?bundle=BUNDLE_ID&version=VERSION` link, which Skulk
+Desktop hands to this dashboard as `/plugins?install=BUNDLE_ID&version=VERSION`.
+Browse looks the bundle up in this host's own verified catalog and opens its
+ordinary review; nothing installs until you consent there. The link names only
+the listing: if the catalog offers a different version, the review says so and
+shows the one it offers, and if the capability is already installed, has an
+unfinished install, has no release built for this host, or is not in this
+host's catalog, Browse says which instead. On a host without the desktop app,
+such as a headless node, paste the `skulk://install` link into the field at the
+top of **Browse**.
+
 Skulk verifies and renews the store's publisher trust by itself. A publisher can also give you a private catalog: an
 address and the publisher trust to verify it, often as a single invitation
 code. Add it under **Browse** with **Add a private catalog**; it replaces the
@@ -220,8 +232,12 @@ a system service and asks for your administrator password once (see
    or platform; its publisher has to build one.
 3. The review shows what the release's signed listing says: publisher, version,
    download size, platforms, permissions, the screens it opens, the capabilities
-   it adds, and whether any of its actions can spend money. Accept the
-   permissions, then select **Install** or **Update**.
+   it adds, and whether it declares billable actions. An absent billable
+   declaration does not guarantee free usage or local execution. Review the
+   permissions, capability settings and any connected provider account before
+   enabling it. Local model downloads show their licences in the Model Store;
+   hosted model availability and usage come from the capability and provider
+   account. Accept the permissions, then select **Install** or **Update**.
 4. The page follows the download, staging, and activation. You can leave it:
    when you return in the same browser, **Browse** picks the install up where it
    was and reads its progress back instead of starting it again. Once it runs,

@@ -88,7 +88,8 @@ Both cards remained discoverable and remounted from the verified engine and
 model caches; the live node still reported the exact CUDA build and
 `nvidia:sm-12.1` class. Both cards generated fresh digest-matched, non-silent
 WAVs with the catalog server unavailable.
-An additional restart with Skulk's `--offline` mode kept both cards and the
+An additional restart with the per-node `--offline` flag Skulk had at the time
+(since retired; it no longer changes behavior) kept both cards and the
 verified engine ready, and both remounted models generated valid WAVs without
 a registry or package download.
 Killing the isolated API during an active MiniMax job and restarting offline

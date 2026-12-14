@@ -23,8 +23,8 @@ the fabric from its web dashboard, the native phone app, or your own tools.
 
 A single machine is a complete cluster. Add compatible machines to run more
 models concurrently or distribute a supported model across devices when it
-cannot fit on one. Apple Silicon and Linux GPU nodes can belong to the same
-cluster; the model, engine, available memory, and network determine which nodes
+cannot fit on one. Apple Silicon Macs, Linux GPU machines, and Windows PCs can
+belong to the same cluster; the model, engine, available memory, and network determine which nodes
 can participate in each placement. Joining a cluster does not make every GPU
 interchangeable or every model distributable.
 
@@ -46,9 +46,9 @@ understand how they are packaged, and explore the developer contracts.
 
 ## Start with one model
 
-1. **[Install Skulk](install)** on a supported Mac or Linux machine. The desktop
-   app packages the runtime and dashboard; headless and source installations
-   are also available.
+1. **[Install Skulk](install)** on a supported Mac, Linux machine, or Windows
+   PC. The desktop app packages the runtime and dashboard; headless and source
+   installations are also available.
 2. **Start the node and open its dashboard.** Check the Cluster view, then open
    **Model Store → Find Models**. Choose a compatible model and review its
    placement. Downloaded files and running instances are separate: a stored

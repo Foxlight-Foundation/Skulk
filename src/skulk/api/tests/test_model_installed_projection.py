@@ -10,6 +10,7 @@ from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 
 import skulk.api.main as api_main
+from skulk.api.inference_gateway import ChatCatalog, ChatModel
 from skulk.api.main import API
 from skulk.api.types.api import (
     CachedArtifactLocation,
@@ -31,6 +32,24 @@ from skulk.store.installed_cards import (
     build_installed_card_record,
 )
 from skulk.store.model_store_client import ModelStoreClient
+
+
+@pytest.fixture(autouse=True)
+def store_reads_passed_to_the_catalog(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[dict[ModelId, InstalledCardRecord]]:
+    """Capture what the API hands to the process catalog instead of applying it.
+
+    The catalog is process state shared by every test; a store read in one
+    test must not change which card another test's catalog holds.
+    """
+    passed: list[dict[ModelId, InstalledCardRecord]] = []
+
+    def remember(records: dict[ModelId, InstalledCardRecord]) -> None:
+        passed.append(dict(records))
+
+    monkeypatch.setattr(api_main, "record_store_installed_cards", remember)
+    return passed
 
 
 class _RegistryStoreClient:
@@ -184,6 +203,7 @@ def _api_with_store(store_client: _RegistryStoreClient) -> API:
     """Create the minimal API state needed by the model-list projection."""
 
     api = object.__new__(API)
+    api._extensions = None
     api._store_client = cast(ModelStoreClient, cast(object, store_client))
     api._model_list_store_records_cache = {}
     api._model_list_store_records_cached_at = 0.0
@@ -223,6 +243,129 @@ async def test_models_use_cluster_store_installed_record(
     assert response.data[0].active_installed_identity == card.registry_card_id
     assert response.data[0].installed_verification == "registry_verified"
     assert response.data[0].update_available is False
+
+
+async def test_a_store_read_reaches_the_catalog_only_when_it_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    store_reads_passed_to_the_catalog: list[dict[ModelId, InstalledCardRecord]],
+) -> None:
+    """The node places with the store's card as soon as its API has read it.
+
+    A read that fails or times out hands nothing on, so the catalog keeps the
+    store's last answer.
+    """
+
+    card = _card("a")
+    record = _installed_record(tmp_path, card)
+    store_client = _RegistryStoreClient(
+        [
+            {
+                "model_id": str(card.model_id),
+                "installed_card": record.model_dump(mode="json"),
+            }
+        ]
+    )
+    _configure_model_list_test(
+        monkeypatch,
+        catalog_card=card,
+        current_registry_card_value=card,
+        local_record=None,
+    )
+    api = _api_with_store(store_client)
+
+    await api.get_models(status=None)
+    assert store_reads_passed_to_the_catalog == [{card.model_id: record}]
+
+    monkeypatch.setattr(api_main, "_MODEL_LIST_STORE_FETCH_TIMEOUT_SECONDS", 0.01)
+    api._model_list_store_records_cached_at = 0.0
+    store_client.block = True
+    await api.get_models(status=None)
+    assert store_reads_passed_to_the_catalog == [{card.model_id: record}]
+
+
+async def test_a_launch_reads_the_store_before_it_resolves_the_card(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    store_reads_passed_to_the_catalog: list[dict[ModelId, InstalledCardRecord]],
+) -> None:
+    """A launch places with the card the store holds now, not a moment ago.
+
+    The store can take a newer signed card for an alias between two of this
+    node's reads, for example through a download requested a second earlier.
+    A launch that still named the older card would be refused by the store on
+    every node that tried to stage it.
+    """
+
+    older, newer = _card("a"), _card("c")
+    older_record = _installed_record(tmp_path, older)
+    newer_record = _installed_record(tmp_path, newer)
+    store_client = _RegistryStoreClient(
+        [
+            {
+                "model_id": str(older.model_id),
+                "installed_card": older_record.model_dump(mode="json"),
+            }
+        ]
+    )
+    api = _api_with_store(store_client)
+    await api._cached_store_installed_records()
+    assert store_reads_passed_to_the_catalog == [{older.model_id: older_record}]
+
+    # The store takes the newer card while this node's read is still fresh
+    # enough for a model listing.
+    newer_entry: dict[str, object] = {
+        "model_id": str(newer.model_id),
+        "installed_card": newer_record.model_dump(mode="json"),
+    }
+    store_client.entries = [newer_entry]
+    catalog_reads_at_card_load: list[int] = []
+
+    async def catalog_card(_model_id: ModelId) -> ModelCard:
+        catalog_reads_at_card_load.append(len(store_reads_passed_to_the_catalog))
+        return newer
+
+    monkeypatch.setattr(api, "_load_authorized_model_card", catalog_card)
+
+    assert await api._load_launch_model_card(newer.model_id) == newer
+
+    assert store_client.fetch_count == 2
+    assert store_reads_passed_to_the_catalog[-1] == {newer.model_id: newer_record}
+    # The catalog had the store's newer card before the launch read its card.
+    assert catalog_reads_at_card_load == [2]
+
+
+async def test_a_launch_is_not_blocked_by_a_store_that_does_not_answer(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    store_reads_passed_to_the_catalog: list[dict[ModelId, InstalledCardRecord]],
+) -> None:
+    """An unreachable store keeps the last answer and the launch goes on."""
+
+    card = _card("a")
+    record = _installed_record(tmp_path, card)
+    store_client = _RegistryStoreClient(
+        [
+            {
+                "model_id": str(card.model_id),
+                "installed_card": record.model_dump(mode="json"),
+            }
+        ]
+    )
+    api = _api_with_store(store_client)
+    await api._cached_store_installed_records()
+    store_client.block = True
+    monkeypatch.setattr(api_main, "_LAUNCH_STORE_FETCH_TIMEOUT_SECONDS", 0.01)
+
+    async def catalog_card(_model_id: ModelId) -> ModelCard:
+        return card
+
+    monkeypatch.setattr(api, "_load_authorized_model_card", catalog_card)
+
+    assert await api._load_launch_model_card(card.model_id) == card
+
+    assert store_client.fetch_count == 2
+    assert store_reads_passed_to_the_catalog == [{card.model_id: record}]
 
 
 @pytest.mark.parametrize("local", [False, True])
@@ -627,6 +770,82 @@ async def test_active_qualification_card_uses_matching_local_record(
     assert response.data[0].active_installed_identity == (
         local_record.installed_identity
     )
+
+
+async def test_builtin_steward_descriptor_has_legacy_compatible_bundled_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A built-in virtual service must not masquerade as an installed card."""
+
+    catalog_card = _card("a")
+    _configure_model_list_test(
+        monkeypatch,
+        catalog_card=catalog_card,
+        current_registry_card_value=catalog_card,
+        local_record=None,
+    )
+    def _enabled(_api: API) -> bool:
+        """Expose the bundled virtual descriptor for this generated catalog."""
+
+        return True
+
+    monkeypatch.setattr(API, "_intelligent_fabric_enabled", _enabled)
+    api = _api_with_store(_RegistryStoreClient([]))
+
+    response = await api.get_models(status=None)
+
+    assert len(response.data) == 2
+    assert response.data[0].catalog_source == "registry"
+    steward = response.data[1]
+    assert steward.system_role == "steward"
+    assert steward.catalog_source == "bundled"
+    assert steward.installed is False
+    assert steward.active_installed_identity is None
+    assert steward.installed_verification is None
+    assert steward.registry_card_id is None
+
+
+async def test_capability_chat_catalog_entries_have_legacy_compatible_bundled_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Delegated capability chat models must not inherit the 'installed' default."""
+
+    catalog_card = _card("a")
+    _configure_model_list_test(
+        monkeypatch,
+        catalog_card=catalog_card,
+        current_registry_card_value=catalog_card,
+        local_record=None,
+    )
+
+    async def _catalogs(_api: API) -> list[ChatCatalog]:
+        return [
+            ChatCatalog(
+                contract="chat.completions@0.2.0",
+                target_node="node-1",
+                callable_id="openai.chat@0.2.0",
+                callable_version="0.2.0",
+                descriptor_revision="0123456789abcdef",
+                catalog_revision="a" * 64,
+                expires_at=9999999999.0,
+                models=(ChatModel(id="gpt-5", name="GPT-5", features=()),),
+                processing_domain="external",
+                usage="unknown",
+                usage_label="Provider account",
+                maximum_body_bytes=65_536,
+            )
+        ]
+
+    monkeypatch.setattr(API, "_capability_chat_catalogs", _catalogs)
+    api = _api_with_store(_RegistryStoreClient([]))
+
+    response = await api.get_models(status=None)
+
+    assert len(response.data) == 2
+    capability = response.data[1]
+    assert capability.owned_by == "capability"
+    assert capability.catalog_source == "bundled"
+    assert capability.installed is False
 
 
 async def test_model_list_store_timeout_reuses_last_known_snapshot(

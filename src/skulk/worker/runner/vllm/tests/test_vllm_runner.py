@@ -107,6 +107,28 @@ def test_vllm_reasoning_overrides_maps_thinking_controls() -> None:
     assert vllm_reasoning_overrides(_params()) == {}
 
 
+def test_vllm_reasoning_overrides_use_an_effort_the_template_accepts() -> None:
+    # Qwen 4's template raises on any effort but low, high and xhigh.
+    card = ModelCard(
+        model_id=ModelId("Qwen/Qwen4-35B-A3B-FP8"),
+        storage_size=Memory.from_mb(100),
+        n_layers=40,
+        hidden_size=2048,
+        supports_tensor=False,
+        tasks=[ModelTask.TextGeneration],
+        family="qwen",
+    )
+    assert vllm_reasoning_overrides(
+        _params(enable_thinking=True, reasoning_effort="medium"), card
+    ) == {
+        "chat_template_kwargs": {"enable_thinking": True},
+        "reasoning_effort": "high",
+    }
+    assert vllm_reasoning_overrides(
+        _params(enable_thinking=False, reasoning_effort="low"), card
+    ) == {"chat_template_kwargs": {"enable_thinking": False}}
+
+
 def _serve_args(**overrides: object) -> list[str]:
     kwargs: dict[str, object] = dict(
         binary="/opt/vllm/bin/vllm",
@@ -117,6 +139,7 @@ def _serve_args(**overrides: object) -> list[str]:
         max_model_len=8192,
         gpu_memory_utilization=0.9,
         trust_remote_code=False,
+        max_num_seqs=32,
     )
     kwargs.update(overrides)
     return build_vllm_serve_args(**kwargs)  # type: ignore[arg-type]
@@ -138,6 +161,8 @@ def test_build_vllm_serve_args_shape() -> None:
     # Required for prompt_tokens_details in the include_usage final chunk;
     # without it the cache-honest prompt rate (#631) never sees cached counts.
     assert "--enable-prompt-tokens-details" in args
+    # The text-only runner must not warm encoders its admission never reserved.
+    assert "--language-model-only" in args
 
 
 def test_build_vllm_serve_args_reasoning_parser() -> None:
@@ -387,6 +412,22 @@ def test_share_grows_with_the_served_window() -> None:
     assert short.fraction < long.fraction
 
 
+def test_mtp_share_matches_the_same_admitted_capacity() -> None:
+    """A lower declared sequence cap lowers both reservation and server budget."""
+    from skulk.shared.models.engine_memory_settings import EngineMemorySettings
+    from skulk.shared.models.memory_estimate import estimate_shard_footprint
+    from skulk.shared.models.model_cards import RuntimeCapabilityCardConfig
+
+    card = _sized_card().model_copy(update={"runtime": RuntimeCapabilityCardConfig(vllm_spec_method="mtp", vllm_spec_num_tokens=2)})
+    small = EngineMemorySettings(vllm_max_concurrent_requests=8)
+    footprint = estimate_shard_footprint(card, 1, 32768, resolved_backend="vllm-cuda", memory_settings=small).in_bytes
+    share = resolve_gpu_memory_utilization(card, 32768, "vllm-cuda", _GB10_TOTAL, None, _QWEN_7B_KV, memory_settings=small)
+    full = resolve_gpu_memory_utilization(card, 32768, "vllm-cuda", _GB10_TOTAL, None, _QWEN_7B_KV, memory_settings=EngineMemorySettings())
+    assert full.fraction > share.fraction
+    assert share.fraction * _GB10_TOTAL >= footprint - 1
+    assert share.fraction * _GB10_TOTAL - footprint < _GB10_TOTAL / 10_000
+
+
 def test_operator_pin_wins_over_sizing() -> None:
     share = resolve_gpu_memory_utilization(
         _sized_card(), 32768, "vllm-cuda", _GB10_TOTAL, 0.6, _QWEN_7B_KV
@@ -399,7 +440,7 @@ def test_wide_head_model_share_covers_the_artifact_cache() -> None:
 
     A Gemma 4 12B shape on a 48 GiB GPU: the card estimates 6 GiB of window KV
     cache, but at the artifact's 256-wide heads the bound is 12 GiB. The share
-    covers 8 GiB of weights, those 12 GiB and vLLM's own gigabyte.
+    covers 8 GiB of weights, those 12 GiB and vLLM's runtime reserve.
     """
     card = ModelCard(
         model_id=ModelId("org/wide"),
@@ -462,10 +503,9 @@ def test_small_model_share_covers_vllm_runtime_memory() -> None:
     """A tiny model still gets its window's KV cache after vLLM's own memory.
 
     Half a GiB of weights at the 1.30 factor leaves only 0.15 GiB of overhead
-    allowance, less than the gigabyte vLLM holds for its CUDA context and
-    activations whatever the model's size. The share is raised to weights,
-    3.5 GiB of window KV cache and that gigabyte: 5.0 GiB, not the 4.4 GiB
-    footprint.
+    allowance, less than vLLM's cold compilation and CUDA runtime reserve.
+    Placement and server sizing both hold weights, 3.5 GiB of window KV
+    cache and the shared 3 GiB reserve.
     """
     card = ModelCard(
         model_id=ModelId("org/tiny"),
@@ -481,7 +521,7 @@ def test_small_model_share_covers_vllm_runtime_memory() -> None:
         card, 32768, "vllm-cuda", device_total, None, 2 * 28 * 8 * 128 * 2
     )
     assert share.basis == "placement"
-    assert share.fraction * device_total >= 5.0 * _GIB
+    assert share.fraction * device_total >= 7.0 * _GIB
 
 
 def test_share_never_exceeds_the_fixed_default() -> None:
@@ -633,6 +673,18 @@ def test_max_concurrent_requests_default(monkeypatch: pytest.MonkeyPatch) -> Non
 def test_max_concurrent_requests_override(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(_MAX_CONCURRENT_REQUESTS_ENV, "8")
     assert _max_concurrent_requests() == 8
+
+
+@pytest.mark.parametrize("raw", ["8", "+8", "32", "0", "-3", "nonsense"])
+def test_vllm_dispatch_capacity_matches_advertised_policy(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    """The served sequence cap and the shared reservation use one effective value."""
+    from skulk.shared.models.engine_memory_settings import (
+        resolve_engine_memory_settings,
+    )
+
+    monkeypatch.setenv(_MAX_CONCURRENT_REQUESTS_ENV, raw)
+    policy = resolve_engine_memory_settings({_MAX_CONCURRENT_REQUESTS_ENV: raw}, engine="vllm")
+    assert _max_concurrent_requests() == policy.vllm_max_concurrent_requests
 
 
 @pytest.mark.parametrize("bad", ["nonsense", "0", "-3", "1.5"])
@@ -994,30 +1046,60 @@ def test_build_vllm_serve_args_speculative_config() -> None:
         "model": "poolside/Laguna-XS-2.1-DFlash-FP8",
         "revision": "a" * 40,
     }
-    # Deep depths must raise the scheduler's batched-token budget AND pin
-    # the sequence cap: the budget constraint is
-    # batched >= seqs * (depth - 1), and both sides are vLLM-version- and
-    # hardware-band-dependent defaults if left unpinned (0.25.1's effective
-    # 2048/256 failed engine init at depth 15 with
-    # "max_num_scheduled_tokens is set to -1536"; 0.28.0 defaults seqs as
-    # high as 1024, which would sink the raised budget again). 8192 is the
+    # Deep depths must raise the scheduler's batched-token budget against the
+    # pinned sequence cap: a DFlash sequence costs 1 + depth slots per decode
+    # step, so batched >= seqs * (1 + depth), and the batched default is
+    # vLLM-version- and hardware-band-dependent if left unpinned (0.25.1's
+    # effective 2048/256 failed engine init at depth 15 with
+    # "max_num_scheduled_tokens is set to -1536"). 8192 is the
     # fresh-box-validated floor for the Laguna depth-15 card.
     assert args[args.index("--max-num-batched-tokens") + 1] == "8192"
-    assert args[args.index("--max-num-seqs") + 1] == "256"
-    # Shallow MTP depths keep vLLM's default scheduler sizing (the exact
-    # shape the #649 cards validated under): neither flag emitted.
+    assert args[args.index("--max-num-seqs") + 1] == "32"
+    # Shallow MTP depths keep vLLM's batched default (the exact shape the
+    # #649 cards validated under); the sequence cap is pinned regardless.
     shallow = _serve_args(spec_method="mtp", spec_num_tokens=2)
     assert "--max-num-batched-tokens" not in shallow
-    assert "--max-num-seqs" not in shallow
-    # Depths past the validated floor scale linearly rather than re-hitting
-    # the same wall (2048 + 256 * 30 = 9728 at depth 31).
+    assert shallow[shallow.index("--max-num-seqs") + 1] == "32"
+    # A larger admission bound scales the budget linearly past the floor
+    # (2048 + 256 * 30 = 9728 at depth 31) rather than re-hitting the wall.
     deep = _serve_args(
+        max_num_seqs=256,
         spec_method="dflash",
         spec_num_tokens=31,
         spec_draft_repo="poolside/Laguna-XS-2.1-DFlash-FP8",
     )
     assert deep[deep.index("--max-num-batched-tokens") + 1] == "9728"
     assert deep[deep.index("--max-num-seqs") + 1] == "256"
+
+
+def test_max_num_seqs_is_always_the_admission_bound() -> None:
+    """vLLM 0.31 refuses to start a hybrid (Mamba-cache) model when
+    --max-num-seqs exceeds its Mamba cache blocks, one per decode sequence;
+    Qwen3.6-27B-FP8 had 161 blocks at its placement share against vLLM's
+    default 256. The runner never admits more than its own bound, so the
+    flag must always carry that bound, with or without speculation."""
+    for bound in (1, 8, 32, 200):
+        for spec in ({}, {"spec_method": "mtp", "spec_num_tokens": 2}):
+            args = _serve_args(max_num_seqs=bound, **spec)
+            assert args.count("--max-num-seqs") == 1
+            assert args[args.index("--max-num-seqs") + 1] == str(bound)
+
+
+def test_deep_speculation_budget_covers_every_admitted_sequence() -> None:
+    # The invariant the budget exists for, across bounds and depths,
+    # including bounds large enough that the linear term alone would fall
+    # short (2048 + seqs * (depth - 1) < seqs * (1 + depth) once seqs > 1024).
+    for bound in (1, 32, 256, 1024, 1500):
+        for depth in (8, 15, 31, 64):
+            args = _serve_args(
+                max_num_seqs=bound,
+                spec_method="dflash",
+                spec_num_tokens=depth,
+                spec_draft_repo="poolside/Laguna-XS-2.1-DFlash-FP8",
+            )
+            batched = int(args[args.index("--max-num-batched-tokens") + 1])
+            assert batched >= bound * (1 + depth)
+            assert batched >= 8192
 
 
 def test_vllm_max_model_len_constant_shared_with_placement() -> None:

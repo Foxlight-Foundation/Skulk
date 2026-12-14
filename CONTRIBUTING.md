@@ -18,6 +18,18 @@ replace existing release qualification.
 
 ## Getting Started
 
+Native preservation export belongs in `store/preservation_export.py`; closure
+mapping in `preservation_closure.py` derives from normal card/download semantics.
+Offline recovery belongs in `store/preservation.py`; its local CLI
+is `store/preservation_cli.py`. Use synthetic bundles, generated test keys and
+new temporary homes. Never point recovery tests at live stores or personal Skulk
+homes. Validate recipient trust, tamper rejection, separate code permission,
+interrupted publication and a fresh process reading the normal offline catalog.
+The standalone public dependency remains independent of Skulk and is pinned to
+an immutable public source revision.
+The `_pyinstaller/` build hook retains its JSON schemas and version metadata;
+verify a frozen consumer outside the checkout when changing that dependency.
+
 Managed plugin adapter work belongs in `src/skulk/extensions/managed.py`; keep
 provider implementations and their dependency environments outside Skulk.
 Use isolated test state for owner connection records, never production setup.
@@ -79,6 +91,31 @@ Skulk's runtime contract on macOS follows the `uv` environment and the
 official `mlx`/`mlx-metal` wheel stack. Nix is used for reproducible
 development tooling and validation, not as a hidden alternate MLX runtime.
 
+Native capability contracts use the public kernel cohort pinned in
+`pyproject.toml`/`uv.lock`; `uv sync --frozen` acquires those exact release wheels.
+The resolver targets Apple Silicon and Linux x86_64/aarch64, matching the actual
+MLX binary architectures. Installation still checks each wheel's interpreter
+and platform tags. To qualify a disposable independently signed native fixture,
+run `scripts/qualify_native_staging.py --help` with the project interpreter;
+it stages a disabled generation in a new directory and never starts an owner.
+For normal installed startup, `scripts/qualify_native_startup.py --help` accepts
+an independently signed cleanup-capable native fixture and explicit disposable
+publisher trust. It exercises the real manager, offline installer and service,
+including abrupt owner death/restart, shutdown, retained synthetic state and
+revocation. Run it with the full frozen project environment on each platform;
+prepared Core test sources do not qualify this path. The receipt covers the
+measured platform and exact build, not full node bootstrap, live invocation,
+real application-state migration or a packaged application.
+
+`scripts/qualify_native_inference.py --help` exercises two independently signed
+runtime5 applications through the real Core TCP routers and normal manager,
+installer, owner and author processes. It covers original enrolled-client
+identity, exact effect/domain permissions, delegation, active revocation,
+uncapped generation with independent health, and complete resource cleanup.
+Use fresh disposable fixture/manager paths and the full frozen environment.
+This gate does not qualify provider accounts, streaming, distributed execution
+or a real application's protected-state migration.
+
 ## Project Structure
 
 Skulk is built with a mix of Rust, Python, TypeScript (React for the dashboard), and the codebase is actively evolving.
@@ -87,8 +124,27 @@ Skulk is built with a mix of Rust, Python, TypeScript (React for the dashboard),
 - `src/skulk/` — Python backend (inference, API, store, worker, routing)
 - `dashboard-react/` — React dashboard (Skulk UI)
 - `rust/` — Rust components (networking, libp2p, PyO3 bindings)
+- `rust/vendor/libp2p-gossipsub/` — Pinned subscription-reannouncement backport; its `FOXLight-PATCH.md` records source provenance, local changes and the focused regression command
+- `rust/vendor/zenoh-link-tls/` — Pinned Zenoh TLS link with upstream's flush fix; its `FOXLight-PATCH.md` records the same, and when to remove it
+
+Native source archives must carry both pinned networking backports, not resolve
+unmodified registry packages or reach back into a checkout. CI runs each
+backport's library suite, then builds with the reader's Maturin version and checks
+the actual extracted archive against the source, production dependency lock and
+root typing stub required to retain PEP 561 metadata when rebuilding a wheel:
+
+```sh
+uvx --python 3.13.13 --from maturin==1.15.0 maturin sdist \
+  --manifest-path rust/skulk_pyo3_bindings/Cargo.toml --out target/bindings-sdist
+uv run python scripts/check_bindings_sdist.py --directory target/bindings-sdist
+```
+
+Use an empty output directory so an older archive cannot satisfy the check. This
+verifies packaging and dependency resolution; native wheel builds and live
+cluster qualification remain separate checks.
+
 - `Foxlight-Foundation/foxlight-model-registry/seed/cards/`: curated model cards, in the model registry repository; Skulk ships no model cards
-- `resources/model_registry/`: the embedded TUF root for the signed model-card registry
+- `resources/model_registry/`: the embedded TUF roots for the signed model-card registry (`root.json` is the newest, `1.root.json` anchors preservation proofs)
 - `src/skulk/worker/runner/test_video/foxlight--test-video.toml`: the synthetic test video engine's card, beside the engine; it names no artifact, so the registry can never supply it
 - `resources/speech_reference_voices/` — Checksummed bundled TTS conditioning audio and exact transcripts
 - `deployment/logging/` — VictoriaLogs + Grafana stack and Vector config
@@ -120,13 +176,25 @@ This starts a Vite dev server on port 3000 with hot reload. The dev server proxi
 
 - `src/skulk/api/main.py` — FastAPI server (OpenAI, Claude, Ollama API compatibility)
 - `src/skulk/master/` — Master node (placement, election, event sourcing)
+- `src/skulk/recovery/` — Restart recovery: each node's on-disk record of what a cold-started cluster should bring back
 - `src/skulk/worker/` — Worker node (inference, runner management, download coordination)
-- `src/skulk/worker/runner/`: one package per engine runner (MLX text, image, embeddings, speech, llama.cpp, llama-server, vLLM, RPC donor); `comfy/` drives a headless ComfyUI server for the audio-video engine, `test_video/` is the deterministic test video engine that renders synthetic clips so the video substrate runs without a GPU, and `video_plan.py` is the request-to-plan resolution both share
-- `packaging/skulk-audio-cpp-cpu/`: separately installed audio.cpp music server wheel; `.github/workflows/audio-cpp-engine-wheel.yml` builds CPU-capable packages for the three supported OS/CPU architectures from the pinned upstream source
-- `scripts/verify_audio_cpp_promotion.py`: verifies previously tested audio.cpp wheels before workflow publication; CPU/Metal promotion takes a JSON filename-to-SHA-256 map covering all three platforms at one version, while GPU promotion takes a one-entry map selecting the qualified platform filename. A plain digest is accepted only for a source run containing one GPU wheel. Supply it as `publish_sha256` together with `publish_run_id`; every selected wheel must also pass attestation verification, and only verified paths are published. Package publication does not establish a model support claim.
-- `packaging/skulk-audio-cpp-vulkan/`: separate Linux amd64 Vulkan music server wheel, built by the same pinned workflow; its cache and executable digest remain distinct from the CPU package
-- `packaging/skulk-audio-cpp-cuda/`: separate native Linux amd64 (SM 8.9) and arm64 (GB10 SM 12.1) CUDA music server wheels; each platform artifact and exact hardware/model claim requires its own qualification
+- `src/skulk/shared/models/video_memory.py` and `src/skulk/worker/runner/mlx_video/memory.py`: shared staged native weight accounting and per-request header/workspace/decode admission. Changes must preserve master/worker agreement, unknown-layout fallback, bounded metadata reads, live-pressure cleanup and immutable engine JSON compatibility.
+- `src/skulk/shared/models/separation.py`: immutable source-separation model metadata. Keep task/section, exact tensor selection, stem ordering and actual transformer geometry aligned with the registry schema. Serving limits and readiness belong to runtime admission.
+- `src/skulk/worker/runner/`: one package per engine runner (MLX text, image, embeddings, speech, llama.cpp, llama-server, vLLM, RPC donor); `comfy/` drives a headless ComfyUI server for the audio-video engine, `mlx_video/` supervises isolated Apple GPU video jobs, `test_video/` renders synthetic clips without a GPU, and `video_plan.py` resolves shared geometry and duration. `video_input.py` supplies standalone bounded source preparation to isolated engine interpreters; `video_input_process.py` supervises its deadline and cleanup
+- `packaging/skulk-mlx-video/`: native video wrapper and hash-locked binary dependencies for the owned offline wheel; weights stay in separately selected model bundles. Its candidate/promotion workflow never resolves dependencies during placement. Both standalone bundled helpers (`video_input.py` and `video_observability.py`) trigger candidate assembly and isolated validation. Pinned decode/keyframe interfaces under `.mlx_typings/ltx_core_mlx/model/video_vae/` and `.mlx_typings/ltx_pipelines_mlx/` must match the actual upstream signatures.
+- `packaging/skulk-demucs/`: initiative-only isolated HTDemucs adapter and native media/probe verification, supervised by `src/skulk/worker/runner/demucs/process.py`. The `contracts.py` repository symlink points at the canonical dependency-light `shared/types/audio_separation.py`; the producer copies its ordinary bytes into the standalone wheel. Target locks and `python.json` pin the complete offline dependency/interpreter inputs. `build_wheel.py` requires clean source commits and all outputs outside the checkout; `verify_package.py` installs a fresh private candidate and verifies expanded bytes against the original wheels. Shared package schemas, fresh bootstrap and cached source/Python/venv/import verification live in dependency-light `src/skulk/provisioning/demucs_package.py`; `package_inputs.py` links the same source. Core must not import standalone build tools. The bootstrap command runner owns supervision; verification cancellation checkpoints propagate to its owner. Do not install these candidate dependencies in Core or Studio. Run producer tests with `PYTHONPATH=packaging/skulk-demucs python -m unittest discover -s packaging/skulk-demucs/producer_tests` and strict build typing with `basedpyright --project packaging/skulk-demucs/pyrightconfig.build.json --pythonpath <Core-3.13-python>`. Contract/process tests use normal Core pytest; `verify_runtime.py` and strict native typing run under the separate native interpreter. There is no ready backend, public route or production cache installer until the remaining integration is complete.
+- `src/skulk/engines/`, `src/skulk/provisioning/engine_*.py` and `src/skulk/worker/runner/engine_package/`: engine packages (add-on engines), engines that reach a node as signed packages instead of being built into Skulk. Core holds no engine name; an engine's own adapter and release files live in the separate engine packages repository. Tests build, sign and install a small real package with `src/skulk/engines/tests/package_fixtures.py` (`install_test_package`), so a test changes real generation directories under a temporary root. Run `uv run pytest src/skulk/engines/tests src/skulk/provisioning/tests/test_engine_packages.py src/skulk/provisioning/tests/test_engine_install.py src/skulk/provisioning/tests/test_engine_index.py src/skulk/provisioning/tests/test_engine_trust.py src/skulk/doctor/tests/test_engine_package_checks.py`. Keep three properties under test when changing this code: a node with no package is unchanged down to its telemetry bytes, an optional new manifest claim does not change the identity of an earlier manifest, and the off switch (`engines.packages_enabled`, `SKULK_ENGINE_PACKAGES_DISABLE`) makes every reader see none.
+- `src/skulk/provisioning/native_install_process.py` and `_native_install_guard.py`: owned native bootstrap command execution, bounded private output, cancellation and parent-loss supervision. Run `uv run pytest src/skulk/provisioning/tests/test_native_install_process.py` for actual process-group and inherited-lock regressions; native CI repeats them on all three architectures. `scripts/stage_demucs_candidate.py` then installs the exact candidate through this supervisor with its verified bundled Python as guardian. Frozen Core must supply that independent Python and retain the guardian's source through the freezer hook/spec. Never reap the group leader or remove installation files before descendant drain; retain the original handle and retry `drain()` after cleanup failure.
+- `src/skulk/provisioning/demucs_runtime.py`: owned CPU/MPS library cache preparation, offline recovery and atomic selection; no worker/ready-backend registration yet. Run its data-only refusal/reuse tests in `provisioning/tests/test_demucs_runtime.py`, then actual sealed-package preparation separately. `utils/runtime_files.py` is the common filesystem/fence implementation; `extensions/runtime_files.py` retains compatibility exports. Keep device/build probes and generation cleanup bound to the original owner, never a mutable receipt or a reused PID.
+- `packaging/skulk-audio-cpp-speech/`: separately installed audio.cpp speech server wheels (CPU, Vulkan, CUDA) from their own pinned upstream revision, independent of the music packages; `pin.json` is the single build input, `assemble.py` fills the per-variant template, and `.github/workflows/audio-cpp-speech-engine-wheel.yml` builds candidates on pull requests and promotes exact earlier bytes on manual dispatch. Run `uv run pytest src/skulk/shared/tests/test_audio_cpp_speech_package.py` after changing the pin, the template or the promotion verifier
+- `packaging/skulk-audio-cpp-cpu/`: separately installed audio.cpp music server wheel; `.github/workflows/audio-cpp-engine-wheel.yml` builds CPU-capable packages for the four supported OS/CPU architectures (macOS ARM64, Linux amd64/arm64, Windows amd64) from the pinned upstream source
+- `packaging/skulk-ace-step/`: independent native ACE package/process source. `fetch_archives.py` uses committed object URLs/sizes/digests without index resolution; `build_ace_step.py` requires clean committed source, selected architecture locks and the complete wheelhouse/interpreter. Source curation and its explicit inference namespace override are versioned inputs; model-repository Python is excluded. Canonical private music/WAV contracts are links in the repository and regular bytes in sealed wheels. Build-time tests run with `uv run pytest packaging/skulk-ace-step/producer_tests`; build typing uses `pyrightconfig.build.json` with Core Python 3.13. Native checks are named `runtime_checks/check_*.py` and run only in the separate installed Python 3.12 through `verify_runtime.py`; its native typing project is `pyrightconfig.json`. `scripts/stage_ace_step_candidate.py` uses Core's actual owned bootstrap supervisor; stager and verifier select the same explicit package variant. The native boundary workflow builds twice and executes fresh offline packages for three CPU targets, Linux x86_64/ARM64 CUDA and Linux x86_64 ROCm. ROCm's pure metapackage is reproduced twice offline with separately pinned source/build tools. Hosted GPU-package checks exercise CPU boundaries, not real GPU execution. No model load/generation qualification or ready Core backend is implied; keep outputs outside clean source and complete full Core gates before committing changes.
+- `src/skulk/worker/runner/ace_step/`: Core-only native music selected-artifact observation, admitted model/task adapter, process supervision, pre-write workspace/result custody and independent WAV verification. Inference libraries remain in the separate native package. Run its ownership/control/model regressions with ordinary Core pytest; these synthetic process/file tests do not qualify model execution. Shared card/layout/policy tests live in `shared/models/tests/`; `native-music-headers/` retains only exact bounded original prefixes and grouped metadata, never weight bodies. Keep `tests/__init__.py` so its process/resident/model test basenames remain distinct from other engines under the default global pytest collector. Model-policy fields alone do not activate a backend; Worker and shared peak-memory admission integration remain required.
+- `scripts/verify_audio_cpp_promotion.py`: verifies previously tested audio.cpp wheels before workflow publication; CPU/Metal promotion takes a JSON filename-to-SHA-256 map covering all four platforms, the three POSIX platforms, or Windows `win_amd64` alone at one version, while GPU promotion takes a one-entry map selecting the qualified platform filename. A plain digest is accepted only for a source run containing one GPU wheel. Supply it as `publish_sha256` together with `publish_run_id`; every selected wheel must also pass attestation verification, and only verified paths are published. Package publication does not establish a model support claim.
+- `packaging/skulk-audio-cpp-vulkan/`: separate Linux amd64 and Windows amd64 Vulkan music server wheels, built by the same pinned workflow; their caches and executable digests remain distinct from the CPU package
+- `packaging/skulk-audio-cpp-cuda/`: separate native Linux amd64 (SM 8.9), arm64 (GB10 SM 12.1), and Windows amd64 (SM 7.5/8.0/8.6/8.9) CUDA music server wheels; each platform artifact and exact hardware/model claim requires its own qualification
 - `src/skulk/shared/tests/fixtures/model_cards/`: fixture copies of a few registry cards (and their architecture sidecars), for tests only; tests load them through `src/skulk/shared/tests/model_card_fixtures.py`
+- `src/skulk/worker/tests/fixtures/`: exact published artifact fixtures for runner integration regressions, including external companion repository layouts; these are test data and never a runtime catalog
 - `src/skulk/store/` — Model store (registry, downloads, config, model optimizer)
 - `src/skulk/operator/` — Stable operator identity, quorum certification,
   crash-fault consensus, bounded dormant proposal lifecycle, and
@@ -155,6 +223,15 @@ and tracked guides/images. Consumers must verify those identities before
 publication. Do not replace guides, flatten navigation or maintain a second
 copy of normative product documentation in a presentation repository. A failed
 build or obsolete workflow run does not replace the last working publication.
+
+The preferred user documentation is `https://docs.foxlight.ai/skulk/`, with
+development documentation at `/skulk/next/`. GitHub Pages remains a usable
+publication source: its guide canonicals and Open Graph URLs point to the
+matching branded channel, including after client navigation. The workflow
+applies the same metadata wrapper to older stable checkouts without modifying
+their guides or API contracts. Duplicate-host sitemaps are omitted from Pages;
+the branded publisher owns sitemap discovery. TypeDoc is not mirrored there and
+keeps its existing GitHub Pages destination.
 
 ## Development Guidelines
 
@@ -367,6 +444,15 @@ For detailed API documentation, see [docs/api.md](docs/api.md).
 
 ## Testing
 
+Native ACE preparation checks live in
+`packaging/skulk-ace-step/runtime_checks/check_probe.py` and run in the separately
+installed Python 3.12 suite through `verify_runtime.py`. They exercise real CPU
+library math and the private supervised CLI without model weights. CUDA policy
+cases use controlled CPU math; physical accelerator/model qualification remains
+separate. The native strict typing project includes these checks. Probe receipts
+establish package/device availability, while loaded-model receipts bind the exact
+model and observed component policy.
+
 Skulk relies heavily on manual testing at this point in the project, but this is evolving. Before submitting a change, test both before and after to demonstrate how your change improves behavior. Do the best you can with the hardware you have available — if you need help testing, ask and we'll do our best to assist. Add automated tests where possible.
 
 The React dashboard has Storybook stories for key components:
@@ -578,3 +664,87 @@ For an operator-authorized screenshot of the generated QR screen, create a
 short-lived invitation, capture it, and immediately revoke that same invitation.
 Verify its revoked state before publishing the image and caption it as unusable
 for pairing. Do not publish an active pairing code.
+
+
+Native image wheel packaging lives in `packaging/skulk-stable-diffusion-cpp/`
+and is assembled by `scripts/build_stable_diffusion_cpp_wheel.py` from pinned
+source with the recorded lifecycle patch. Model placement never compiles native
+source. GPU qualification and append-only artifact publication are required
+before a package is added to the on-demand manifest.
+Linux Vulkan builds use the SHA-256-pinned LunarG 1.4.350.0 SDK rather than an
+unavailable Ubuntu 22.04 `glslc` package. The assembler records enabled x86 CPU
+helper instructions in the descriptor and native build manifest; installable
+package discovery and binary probing require the host to support those flags.
+The wheel carries its Vulkan loader and copyright notice, while the GPU driver
+remains an operating-system dependency.
+
+The native image candidate build workflow covers Metal ARM64, CUDA ARM64/x86_64,
+Vulkan x86_64 and ROCm x86_64. Linux compiler images are digest-pinned; CUDA
+embeds runtime/BLAS with an external driver, Vulkan bundles its loader, and the
+ROCm candidate records runtime libraries plus gfx942 code objects. Builds retain
+component notices and nested payload hashes and remain unqualified until exact
+hardware/model, loader and lifecycle gates pass. See
+`packaging/skulk-stable-diffusion-cpp/README.md`.
+
+Managed native image build identities include the executable and bundled runtime
+file digests. Probes verify these bytes before execution and select the managed
+library/code-object paths rather than inherited SDK overrides. Wheel descriptors
+carry exact archive and expanded sizes, bounded at 3 GiB and 8 GiB respectively;
+installation checks staging space for both plus a 1 GiB reserve. Legacy candidate
+packages retain the earlier executable identity and conservative size defaults.
+
+Native image engine candidates are built by `stable-diffusion-cpp-wheel`.
+After hardware qualification, its manual publication dispatch selects exact
+filename/SHA-256 pairs from a successful build run and verifies their provenance
+before uploading them to the append-only Foxlight index. Publication does not
+establish model/device support; maintain the separate qualification evidence and
+private engine ledger. The promotion verifier's tests live under `scripts/tests/`.
+
+
+Managed vLLM packaging lives in `packaging/skulk-vllm-runtime/`: complete hashed
+Python 3.12 locks for CUDA x86/ARM and ROCm x86. The deterministic assembler
+`scripts/build_vllm_runtime_wheel.py` builds recipe wheels and verifies unmodified
+upstream wheel mirrors. `.github/workflows/vllm-runtime-wheel.yml` attests candidate
+artifacts and promotes the exact selected bytes. A lock change needs a new recipe
+version, updated manifest digests and a private wheel ledger entry. Test provisioning
+failure/retry, policy, cache restart and representative GPU execution before
+advancing the managed default. Never install vLLM into Skulk's Python environment.
+
+
+### Comfy workflow extension wheels
+
+`packaging/skulk-comfy-ltx/` holds the independently typed trusted node package and
+narrow stubs for the pinned Comfy API. `scripts/build_comfy_ltx_wheel.py` packages
+only its explicit reviewed source/license file set; source symlinks, extra modules
+and overwriting an existing wheel are refused. Run the package's strict type
+project with the selected Python 3.13 interpreter and the pinned Comfy checkout at
+`.runtime/comfy`. Its numerical checker compares candidate wheel code to pinned
+upstream functions without model weights. Run `uv run pytest packaging/skulk-comfy-ltx/tests` for the source-preservation and causal-clock contracts. Temporal mask checks evaluate the actual pinned upstream patchifiers and `TemporalRegionMask`, independently of the owned implementation. Relay checks evaluate pinned attention, grid, conditioning and object-patch methods on bounded tensors, including an existing attention override, method restoration, and the actual Comfy interrupt/consume/recovery path between query chunks. The candidate workflow invokes the complete numerical check with `uv run python -m scripts.check_comfy_ltx_reference` and explicit reference, wheel and output paths. A new feature must update the explicit wheel source set, required installation members and startup node schema, while retaining older issued feature contracts.
+
+The `comfy-ltx-wheel` workflow builds twice, retains the numerical receipt and
+attests candidate bytes. Its explicit publication leg verifies the selected
+successful run, wheel digest and source-bound attestation, then promotes those
+same bytes to the append-only Foxlight index. Add an issued descriptor only after
+owned-URL read-back verification. Runtime model requests never resolve packages
+or install loose custom-node source.
+
+Inpainting numerical checks additionally require a checkout of
+`Lightricks/ComfyUI-LTXVideo` containing immutable revision
+`44c8a36b7c31ee00b4271daed11dc2a4aa481140`, supplied as
+`--ltx-comfy-source`. The checker selects hash-bound native numerical methods
+without initializing the plugin or loading weights. It compares green context,
+spatial masks, Laplacian blending and encoded source-audio token layout. The
+macOS candidate job installs its pinned Kornia oracle dependency through
+`uv sync --frozen --group dev`; Linux base development does not install that
+reference-only dependency. Run pyramid tests in that oracle environment or the
+managed Comfy environment, which already provides Kornia. No new workflow may
+be advertised until its complete runner contract and issued wheel are ready;
+these tensor checks alone do not qualify a hardware class or model render.
+
+Native music preparation regressions use the original sealed-byte verifier with
+synthetic non-executable interpreters and controlled execution observations:
+`uv run pytest src/skulk/provisioning/tests/test_ace_step_runtime.py
+src/skulk/provisioning/tests/test_ace_step_manager.py`. Their GPU cases verify
+profile/custody/lifetime policy, not accelerator or full-model qualification.
+Keep the existing Demucs cache/manager tests in the same focused gate when
+changing their shared native preparation substrate.

@@ -1,0 +1,47 @@
+# Read-only check that the `wheel-index` environment's R2 credentials reach the
+# wheel index bucket. It lists at most five object keys and prints only how
+# many it saw; it never writes. Run it by dispatch from `dev` after the
+# environment's secrets change (security initiative, F-011).
+name: wheel-index-check
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/wheel-index-check.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    environment: wheel-index
+    timeout-minutes: 5
+    steps:
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - name: List the bucket read-only
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          set -euo pipefail
+          uv run --no-project --with boto3 python - <<'PY'
+          import os
+          import boto3
+          client = boto3.client(
+              "s3",
+              endpoint_url=f"https://{os.environ['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com",
+              aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
+              aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+              region_name="auto",
+          )
+          listing = client.list_objects_v2(Bucket=os.environ["R2_BUCKET"], MaxKeys=5)
+          count = listing.get("KeyCount", 0)
+          if count == 0:
+              raise SystemExit("the bucket listed no objects; the credentials do not reach the wheel index")
+          print(f"wheel index bucket reachable: listed {count} objects")
+          PY

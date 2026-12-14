@@ -36,7 +36,6 @@ from skulk.operator.relay_registration import (
     RelayRegistrationError,
     resolve_registration_origin,
 )
-from skulk.shared.constants import offline_mode
 from skulk.store.config import load_skulk_config
 from skulk.utils.pydantic_ext import FrozenModel
 
@@ -271,7 +270,6 @@ def _register_relay_or_exit(
         origin = resolve_registration_origin(
             enabled=relay.enabled if relay is not None else True,
             configured_origin=relay.registration_url if relay is not None else None,
-            offline=offline_mode(),
         )
         service.register_relay(
             registration_origin=origin,

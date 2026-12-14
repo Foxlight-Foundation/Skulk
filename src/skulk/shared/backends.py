@@ -28,19 +28,44 @@ written against the original ``{"mlx"}`` vocabulary keep matching unchanged.
 from __future__ import annotations
 
 import os
+import re
+import sys
+import threading
+from collections.abc import Mapping
 from pathlib import Path
 from typing import AbstractSet, Final, Literal
 
 from loguru import logger
 
+_WINDOWS_EXECUTABLE_SUFFIXES: Final = (".exe", ".cmd", ".bat", ".com")
 
-def _is_executable_file(path: str) -> bool:
-    """Whether ``path`` names an existing executable file."""
-    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+def _is_executable_file(path: str, *, platform_name: str | None = None) -> bool:
+    """Whether ``path`` names an existing executable file on ``platform_name``."""
+    if not os.path.isfile(path):
+        return False
+    effective = platform_name or sys.platform
+    if effective == "win32":
+        return Path(path).suffix.lower() in _WINDOWS_EXECUTABLE_SUFFIXES
+    if os.name == "nt":
+        return True
+    return os.access(path, os.X_OK)
+
 
 EngineType = Literal[
-    "mlx", "mlx_audio", "llama_cpp", "llama_server", "vllm", "test_video", "comfy",
+    "mlx",
+    "mlx_audio",
+    "llama_cpp",
+    "llama_server",
+    "vllm",
+    "test_video",
+    "comfy",
     "audio_cpp",
+    "audio_cpp_speech",
+    "ace_step",
+    "demucs",
+    "stable_diffusion_cpp",
+    "mlx_video",
 ]
 """Inference runtime that loads and runs a model; selects the worker runner.
 
@@ -81,6 +106,14 @@ GPU-only (``cuda`` today, ``rocm`` once the Strix lane is qualified). The
 node provisions the pinned checkout and torch wheel set on demand when
 video models are enabled, or an operator points ``SKULK_COMFY_BIN`` and
 ``SKULK_COMFY_ROOT`` at an existing install.
+
+``audio_cpp_speech`` is the served speech engine for nodes without
+``mlx_audio``: the worker launches an ``audiocpp_server`` built from a pinned
+audio.cpp revision with Skulk's speech model families and proxies its speech
+and transcription HTTP API. It is a different engine from ``audio_cpp``, the
+music engine, the way ``mlx_audio`` is a different engine from ``mlx``: the
+two are separate pinned builds with separate packages, so advancing one never
+changes the bytes the other runs.
 """
 
 ComputeBackend = Literal["metal", "vulkan", "rocm", "cuda", "cpu"]
@@ -97,6 +130,11 @@ _ENGINES: Final[tuple[EngineType, ...]] = (
     "test_video",
     "comfy",
     "audio_cpp",
+    "audio_cpp_speech",
+    "ace_step",
+    "demucs",
+    "stable_diffusion_cpp",
+    "mlx_video",
 )
 _COMPUTE_BACKENDS: Final[tuple[ComputeBackend, ...]] = (
     "metal",
@@ -144,7 +182,7 @@ VLLM_BIN_ENV: Final = "SKULK_VLLM_BIN"
 VLLM_BACKENDS_ENV: Final = "SKULK_VLLM_BACKENDS"
 
 # vLLM compute backends we support advertising. GPU-only: NVIDIA CUDA and AMD
-# CDNA ROCm. vLLM's Vulkan/Metal/CPU paths are out of scope for placement.
+# ROCm. vLLM's Vulkan/Metal/CPU paths are out of scope for placement.
 _VLLM_COMPUTE_BACKENDS: Final[tuple[ComputeBackend, ...]] = ("cuda", "rocm")
 
 # Advertise the deterministic test video engine (``test_video`` /
@@ -165,10 +203,18 @@ COMFY_ROOT_ENV: Final = "SKULK_COMFY_ROOT"
 # declaration chain vLLM uses, then to the observed GPU vendor.
 COMFY_BACKENDS_ENV: Final = "SKULK_COMFY_BACKENDS"
 
-ON_DEMAND_ENGINE_DOWNLOAD_BYTES: Final[dict[EngineType, int]] = {"comfy": 7 * 1024**3}
+ON_DEMAND_ENGINE_DOWNLOAD_BYTES: Final[dict[EngineType, int]] = {
+    "comfy": 7 * 1024**3,
+    "vllm": 8 * 1024**3,
+    "mlx_video": 128 * 1024**2,
+    # Candidate wheels measured 8 MB (CPU), 25 MB (Vulkan) and 30 MB (CUDA,
+    # one GPU generation); the figure quoted is the largest, rounded up.
+    "audio_cpp_speech": 32 * 1024**2,
+}
 """Approximate download a node makes to install an on-demand engine, quoted to
 operators before a placement that triggers it (binary gigabytes, matching the
 dashboard's byte formatting)."""
+
 
 def engine_install_notice(engine: str, size_bytes: int) -> str:
     """The sentence an operator sees before a placement installs an engine.
@@ -180,8 +226,26 @@ def engine_install_notice(engine: str, size_bytes: int) -> str:
     Returns:
         A one-sentence notice naming the engine and its approximate size.
     """
-    name = "video engine" if engine == "comfy" else f"{engine} engine"
-    size = f" (about {round(size_bytes / 1024**3)} GB)" if size_bytes else ""
+    name = (
+        "video engine"
+        if engine == "comfy"
+        else "Apple video engine"
+        if engine == "mlx_video"
+        else "speech engine"
+        if engine == "audio_cpp_speech"
+        else f"{engine} engine"
+    )
+    size = (
+        (
+            f" (about {round(size_bytes / 1024**3)} GB)"
+            if size_bytes >= 1024**3
+            else f" (about {round(size_bytes / 1024**2)} MB)"
+            if size_bytes >= 1024**2
+            else f" (about {max(1, round(size_bytes / 1024))} KB)"
+        )
+        if size_bytes
+        else ""
+    )
     return (
         f"The {name}{size} will be installed with this model, so placement will "
         "take longer."
@@ -192,6 +256,166 @@ ENGINE_UNAVAILABLE_FAILURE_MARKER: Final = "engine-not-installed"
 """Marks a runner that started without its on-demand engine installed. The
 worker gives the instance up instead of relaunching into the same gap."""
 
+ENGINE_UNKNOWN_FAILURE_MARKER: Final = "engine-unknown"
+"""Marks a runner whose placement names an engine this build does not have.
+The worker gives the instance up at once: relaunching cannot make this node
+learn an engine."""
+
+
+ENGINE_PACKAGES_DISABLE_ENV: Final = "SKULK_ENGINE_PACKAGES_DISABLE"
+"""Set to ``1`` to make one node ignore installed engine packages entirely.
+
+The node then reads no package from disk, offers no package backend, runs no
+package and installs none: it behaves as a build without engine packages.
+Packages already on disk are left where they are and come back when the
+variable is cleared. The cluster setting ``engines.packages_enabled`` does the
+same for every node and is the lever a packaged Skulk has, since a person
+cannot change its launch environment."""
+
+EnginePackagesOffSource = Literal["launch", "settings"]
+"""What turned engine packages off on this node."""
+
+_settings_lock: Final = threading.Lock()
+_settings_answer: tuple[tuple[str, int, int, int] | None, bool] | None = None
+"""The saved settings file as last seen (path, inode, change time, size) and
+whether it turned packages off. Reading the answer again costs one ``stat``
+until the file changes."""
+
+
+def _engine_packages_off_in_settings() -> bool:
+    """Whether the node's saved settings turn engine packages off.
+
+    Settings that cannot be read keep the last answer this process read from
+    the same file, and packages stay on when it never read one: a damaged
+    file is reported loudly elsewhere and must not also take a node's engines
+    away.
+    """
+    import yaml
+    from pydantic import ValidationError
+
+    from skulk.store.config import (
+        engine_packages_enabled,
+        load_skulk_config,
+        resolve_config_path,
+    )
+
+    global _settings_answer
+    path = resolve_config_path()
+    try:
+        status = path.stat()
+        seen = (str(path.resolve()), status.st_ino, status.st_mtime_ns, status.st_size)
+    except OSError:
+        seen = None
+    with _settings_lock:
+        known = _settings_answer
+        if known is not None and known[0] == seen:
+            return known[1]
+        if seen is None:
+            off = False
+        else:
+            try:
+                off = not engine_packages_enabled(load_skulk_config(path))
+            except (ValidationError, yaml.YAMLError, OSError):
+                # The last answer counts only for this same settings file.
+                same_file = (
+                    known is not None
+                    and known[0] is not None
+                    and known[0][0] == seen[0]
+                )
+                off = known[1] if known is not None and same_file else False
+        _settings_answer = (seen, off)
+        return off
+
+
+def engine_packages_off_source() -> EnginePackagesOffSource | None:
+    """What turned engine packages off for this process, or ``None`` when on.
+
+    Read on every call, so a runner process started by a worker gives the
+    same answer as the worker that started it, and a change made in Settings
+    is seen without a restart.
+    """
+    if os.environ.get(ENGINE_PACKAGES_DISABLE_ENV, "").strip() == "1":
+        return "launch"
+    if _engine_packages_off_in_settings():
+        return "settings"
+    return None
+
+
+def engine_packages_disabled() -> bool:
+    """Whether this process must ignore installed engine packages."""
+    return engine_packages_off_source() is not None
+
+
+def engine_packages_off_phrase() -> str:
+    """How to say where packages were turned off, for a refusal message."""
+    if engine_packages_off_source() == "settings":
+        return "turned off in Settings"
+    return f"{ENGINE_PACKAGES_DISABLE_ENV}=1"
+
+
+ENGINE_LOAD_REFUSED_FAILURE_MARKER: Final = "engine-load-refused"
+"""Marks a runner whose engine package refused to load its model. The refusal
+is the engine's answer for this build and checkpoint, so the worker does not
+relaunch it: loading again on the same node and build repeats it. It reports
+the refusal and the master places the model on the next engine. The node
+stays eligible for other models."""
+
+
+def engine_load_refusal(code: str, reason: str) -> str:
+    """The runner failure message for a load an engine package refused.
+
+    The typed ``code`` is kept in a form the worker can read back; the
+    engine's own ``reason`` follows for the node's log. Only the code reaches
+    replicated state.
+    """
+    return f"{ENGINE_LOAD_REFUSED_FAILURE_MARKER}[{code}]: {reason[:1024]}"
+
+
+def engine_load_refusal_code(failure_message: str) -> str | None:
+    """Read the typed code back out of a load-refusal failure message."""
+    found = re.search(
+        rf"{re.escape(ENGINE_LOAD_REFUSED_FAILURE_MARKER)}\[([a-z_]{{1,64}})\]",
+        failure_message,
+    )
+    return None if found is None else found.group(1)
+
+
+def unknown_engine_refusal(resolved_backend: str | None) -> str | None:
+    """Explain why a stamped backend cannot run here, or return ``None``.
+
+    A placement stamps the exact backend its shard must run on. When that
+    backend names an engine this build does not implement, nothing here can
+    serve it. Before this check such a shard reached the default runner and
+    was loaded as an MLX model, which serves the wrong engine without saying
+    so.
+
+    A shard with no stamped backend is a different case: it is resolved from
+    this node's own probe, as before, and is not refused here.
+
+    Args:
+        resolved_backend: The backend tag stamped on the shard, if any.
+
+    Returns:
+        A failure message starting with ``ENGINE_UNKNOWN_FAILURE_MARKER``
+        when the stamped backend's engine is unknown, otherwise ``None``.
+    """
+    if resolved_backend is None or engine_of(resolved_backend) is not None:
+        return None
+    # The tag arrived over the wire: bound what a log or failure record repeats.
+    shown = resolved_backend[:64]
+    if engine_packages_disabled():
+        return (
+            f"{ENGINE_UNKNOWN_FAILURE_MARKER}: this node has no engine for "
+            f"backend {shown!r}; it is not built into this Skulk build and "
+            f"engine packages are turned off here ({engine_packages_off_phrase()})"
+        )
+    return (
+        f"{ENGINE_UNKNOWN_FAILURE_MARKER}: this node has no engine for backend "
+        f"{shown!r}; it is not built into this Skulk build and no installed "
+        "engine package offers it"
+    )
+
+
 # audio.cpp is absent from the base environment. Only a verified installed
 # executable is eligible for placement; the on-demand package preparation path
 # sets this variable after it has checked the immutable wheel and binary.
@@ -200,6 +424,16 @@ AUDIO_CPP_VULKAN_BIN_ENV: Final = "SKULK_AUDIO_CPP_VULKAN_BIN"
 AUDIO_CPP_CUDA_BIN_ENV: Final = "SKULK_AUDIO_CPP_CUDA_BIN"
 AUDIO_CPP_SPECS_DIR_ENV: Final = "SKULK_AUDIO_CPP_SPECS_DIR"
 AUDIO_CPP_BACKENDS_ENV: Final = "SKULK_AUDIO_CPP_BACKENDS"
+
+# The audio.cpp speech server is a separate pinned build from the music server
+# above. One executable serves one compute lane; the primary variable names the
+# CPU-capable build, and it also serves any GPU lane its own probe reports.
+AUDIO_CPP_SPEECH_BIN_ENV: Final = "SKULK_AUDIO_CPP_SPEECH_BIN"
+AUDIO_CPP_SPEECH_VULKAN_BIN_ENV: Final = "SKULK_AUDIO_CPP_SPEECH_VULKAN_BIN"
+AUDIO_CPP_SPEECH_CUDA_BIN_ENV: Final = "SKULK_AUDIO_CPP_SPEECH_CUDA_BIN"
+AUDIO_CPP_SPEECH_SPECS_DIR_ENV: Final = "SKULK_AUDIO_CPP_SPEECH_SPECS_DIR"
+AUDIO_CPP_SPEECH_BUILD_LABEL: Final = "audio.cpp-speech"
+"""Prefix of a speech server's build identity, ``<label>@sha256:<executable>``."""
 GB10_AUDIO_CPP_CUDA_BUILD: Final = (
     "audio.cpp@sha256:21db727c1f2ec030b93cabffbd09e3c522ceb77fa2ae1092cd96a0f4b0120c9c"
 )
@@ -208,16 +442,30 @@ L40S_AUDIO_CPP_CUDA_BUILD: Final = (
     "audio.cpp@sha256:05f719a638a5152944c00fc724db802ffcc9c99d90a9e772e850a6c92f82ba80"
 )
 """Exact amd64 SM 8.9 package build; model support remains signed registry truth."""
+WINDOWS_AUDIO_CPP_CUDA_BUILD: Final = (
+    "audio.cpp@sha256:c037493fb630a4933e7527a94c8958acfe7b3249de4585dca7c37268589dd0d3"
+)
+"""Exact Windows x86_64 SM 7.5/8.0/8.6/8.9 package build."""
+WINDOWS_AUDIO_CPP_CUDA_TARGETS: Final[frozenset[str]] = frozenset(
+    {
+        "nvidia:sm-7.5",
+        "nvidia:sm-8.0",
+        "nvidia:sm-8.6",
+        "nvidia:sm-8.9",
+    }
+)
+"""Actual CUDA targets compiled into the managed Windows audio.cpp wheel."""
 AUDIO_CPP_CUDA_TARGETS_BY_ARCHITECTURE: Final[dict[str, str]] = {
     "x86_64": "nvidia:sm-8.9",
     "amd64": "nvidia:sm-8.9",
     "aarch64": "nvidia:sm-12.1",
     "arm64": "nvidia:sm-12.1",
 }
-"""Compiled CUDA targets, requiring exact live and signed hardware evidence."""
-AUDIO_CPP_CUDA_TARGETS_BY_BUILD: Final[dict[str, str]] = {
+"""Actual CUDA targets compiled into the managed Linux audio packages."""
+AUDIO_CPP_CUDA_TARGETS_BY_BUILD: Final[dict[str, str | frozenset[str]]] = {
     GB10_AUDIO_CPP_CUDA_BUILD: "nvidia:sm-12.1",
     L40S_AUDIO_CPP_CUDA_BUILD: "nvidia:sm-8.9",
+    WINDOWS_AUDIO_CPP_CUDA_BUILD: WINDOWS_AUDIO_CPP_CUDA_TARGETS,
 }
 """Exact native builds whose compiled target cannot be widened by broad claims."""
 AUDIO_CPP_CUDA_BUILDS_BY_ARCHITECTURE: Final[dict[str, str]] = {
@@ -226,11 +474,11 @@ AUDIO_CPP_CUDA_BUILDS_BY_ARCHITECTURE: Final[dict[str, str]] = {
     "aarch64": GB10_AUDIO_CPP_CUDA_BUILD,
     "arm64": GB10_AUDIO_CPP_CUDA_BUILD,
 }
-"""Managed executable selected by each architecture's immutable CUDA wheel."""
+"""Managed executable selected by each Linux architecture's immutable CUDA wheel."""
 
 
 def audio_cpp_cuda_hardware_matches(
-    required_class: str, hardware_classes: AbstractSet[str]
+    required_class: str | AbstractSet[str], hardware_classes: AbstractSet[str]
 ) -> bool:
     """Check one observed NVIDIA device against a managed wheel's compute class.
 
@@ -238,14 +486,25 @@ def audio_cpp_cuda_hardware_matches(
     including other vendors, or unknown SM classes cannot bind its execution and
     memory pool to a device. Linux telemetry may prefer an AMD pool on a mixed
     host, so the presence of one matching NVIDIA device is insufficient.
-    ``required_class`` names the wheel's compiled target; ``hardware_classes``
+    ``required_class`` names the wheel's compiled target(s); ``hardware_classes``
     contains live inventory evidence. Return whether that evidence is sufficient.
     """
-    return not (hardware_classes & {"amd", "apple", "nvidia:multiple-devices"}) and {
+    allowed = (
+        {required_class}
+        if isinstance(required_class, str)
+        else set(required_class)
+    )
+    observed = {
         hardware_class
         for hardware_class in hardware_classes
         if hardware_class.startswith("nvidia:sm-")
-    } == {required_class}
+    }
+    return (
+        not (hardware_classes & {"amd", "apple", "nvidia:multiple-devices"})
+        and len(observed) == 1
+        and observed <= allowed
+    )
+
 
 # ComfyUI compute backends Skulk advertises: NVIDIA CUDA and AMD ROCm.
 _COMFY_COMPUTE_BACKENDS: Final[tuple[ComputeBackend, ...]] = ("cuda", "rocm")
@@ -282,7 +541,9 @@ def rpc_server_binary() -> str | None:
     server = os.environ.get(LLAMA_SERVER_BIN_ENV, "").strip()
     if not server:
         return None
-    sibling = str(Path(server).resolve().parent / "ggml-rpc-server")
+    parent = Path(server).resolve().parent
+    sibling_name = "ggml-rpc-server.exe" if os.name == "nt" else "ggml-rpc-server"
+    sibling = str(parent / sibling_name)
     return sibling if _is_executable_file(sibling) else None
 
 
@@ -304,6 +565,50 @@ def engine_of(tag: str) -> EngineType | None:
     return None
 
 
+_PACKAGE_ENGINE_NAME: Final = re.compile(r"^[a-z0-9]+(?:_[a-z0-9]+)*$")
+
+
+def package_engine_of(tag: str) -> str | None:
+    """Return the engine name of a tag shaped like an engine package's, else ``None``.
+
+    Engine packages add engines this build has no name for. Their tags keep
+    the built-in shape: ``<engine>`` or ``<engine>-<compute>``, where the
+    engine name uses lowercase letters, digits and underscores. A tag that
+    names a built-in engine is never a package tag, and neither is a compute
+    name on its own or a string of any other shape. Whether a node actually holds such a package is a
+    separate question, answered by the node's own inventory.
+    """
+    if engine_of(tag) is not None:
+        return None
+    name = tag
+    for compute in _COMPUTE_BACKENDS:
+        suffix = f"{_TAG_SEPARATOR}{compute}"
+        if tag.endswith(suffix):
+            name = tag[: -len(suffix)]
+            break
+    # A compute name alone is never an engine: ``cuda`` is not a package.
+    if name in _COMPUTE_BACKENDS or _PACKAGE_ENGINE_NAME.fullmatch(name) is None:
+        return None
+    return name
+
+
+def memory_settings_key(tag: str) -> str:
+    """Key of a backend's entry in a node's advertised engine memory settings.
+
+    A built-in engine has one entry for all its compute lanes, keyed by the
+    engine name. An engine package has one per backend tag, because each lane
+    is a separate signed build that declares its own memory need.
+    """
+    if package_engine_of(tag) is not None:
+        return tag
+    return tag.split(_TAG_SEPARATOR, 1)[0]
+
+
+def _engine_name_of(tag: str) -> str | None:
+    """The engine a tag selects, built in or packaged."""
+    return engine_of(tag) or package_engine_of(tag)
+
+
 # The hardware an engine needs, in an operator's words, for engines whose
 # availability the machine alone decides: every Apple Silicon Mac advertises
 # MLX, and every Linux machine the video engine's wheel sets cover advertises
@@ -317,8 +622,12 @@ def engine_of(tag: str) -> EngineType | None:
 # ``provisioning.manifest.COMFY_ROCM_PCI_DEVICE_IDS``; a test keeps them equal.
 _ENGINE_HARDWARE: Final[dict[EngineType, tuple[str, frozenset[str]]]] = {
     "mlx": ("an Apple Silicon Mac", frozenset({"platform:darwin"})),
+    "mlx_video": (
+        "an Apple Silicon Mac with a compatible Metal runtime",
+        frozenset({"platform:darwin"}),
+    ),
     "comfy": (
-        "a Linux machine with an NVIDIA GPU or an AMD Strix Halo GPU",
+        "a Linux or Windows machine with an NVIDIA GPU, or a Linux machine with an AMD Strix Halo GPU",
         frozenset({"nvidia", "amd:pci-1002-1586"}),
     ),
 }
@@ -401,14 +710,50 @@ def engine_supports_multi_node(engine: EngineType) -> bool:
 # cards stay on the in-process compatibility path. Keeping the limitation here
 # rather than deleting model capability from cards preserves model/platform
 # truth and makes newly compiled cards light up without a broad card sweep.
-_VISION_SERVING_ENGINES: Final[frozenset[EngineType]] = frozenset(
-    {"mlx", "llama_cpp"}
+_VISION_SERVING_ENGINES: Final[frozenset[EngineType]] = frozenset({"mlx", "llama_cpp"})
+# Engines with a speech runner: ``mlx_audio`` in process on Apple Silicon, and
+# the served ``audio_cpp_speech`` build elsewhere. Which of a card's speech
+# features an engine serves is a separate, finer question answered by the
+# resolved capability profile; this set only says a speech runner exists.
+_SPEECH_SERVING_ENGINES: Final[frozenset[EngineType]] = frozenset(
+    {"mlx_audio", "audio_cpp_speech"}
 )
-_SPEECH_SERVING_ENGINES: Final[frozenset[EngineType]] = frozenset({"mlx_audio"})
 _MUSIC_SERVING_ENGINES: Final[frozenset[EngineType]] = frozenset({"audio_cpp"})
-AUDIO_CPP_COMPUTE_BACKENDS: Final[frozenset[str]] = frozenset(
-    {"audio_cpp-cpu", "audio_cpp-metal", "audio_cpp-vulkan", "audio_cpp-cuda", "audio_cpp-rocm"}
+_SEPARATION_SERVING_ENGINES: Final[frozenset[EngineType]] = frozenset({"demucs"})
+# Engines with an embedding runner: the transformers runner serves ``mlx``
+# placements (safetensors cards), and ``llama_server`` runs a dedicated
+# ``--embeddings`` server (GGUF cards). Without this gate a card declaring
+# another engine placed there and crashed at runner import instead of being
+# refused.
+_EMBEDDING_SERVING_ENGINES: Final[frozenset[EngineType]] = frozenset(
+    {"mlx", "llama_server"}
 )
+# Lanes qualified only for embeddings. Apple Silicon provisions the Metal
+# llama-server so GGUF embedding cards serve on Macs; MLX keeps owning chat on
+# the Apple GPU, and opening this lane to other cards would move existing GGUF
+# chat placements onto Macs, which has not been qualified there.
+_EMBEDDING_ONLY_LANES: Final[frozenset[str]] = frozenset({"llama_server-metal"})
+AUDIO_CPP_COMPUTE_BACKENDS: Final[frozenset[str]] = frozenset(
+    {
+        "audio_cpp-cpu",
+        "audio_cpp-metal",
+        "audio_cpp-vulkan",
+        "audio_cpp-cuda",
+        "audio_cpp-rocm",
+    }
+)
+AUDIO_CPP_SPEECH_COMPUTE_BACKENDS: Final[frozenset[str]] = frozenset(
+    {
+        "audio_cpp_speech-cpu",
+        "audio_cpp_speech-vulkan",
+        "audio_cpp_speech-cuda",
+    }
+)
+"""Compute lanes the packaged audio.cpp speech server is built for."""
+ACE_STEP_COMPUTE_BACKENDS: Final[frozenset[str]] = frozenset(
+    {"ace_step-cpu", "ace_step-metal", "ace_step-cuda", "ace_step-rocm"}
+)
+"""Implemented native ACE device vocabulary; package availability is separate."""
 
 # Engines whose runner binding cannot LOAD a family the served sibling serves
 # fine. The in-process ``llama_cpp`` engine runs whatever llama.cpp build the
@@ -430,6 +775,10 @@ def platform_compatible_backends(
     card_serves_vision: bool,
     card_serves_speech: bool = False,
     card_serves_music: bool = False,
+    card_has_native_music_profile: bool = False,
+    card_serves_separation: bool = False,
+    card_serves_embeddings: bool = False,
+    card_has_native_image_profile: bool = False,
     card_has_pinned_projector: bool = False,
     card_supports_tool_calling: bool = False,
     card_vllm_tool_call_parser: str | None = None,
@@ -451,6 +800,14 @@ def platform_compatible_backends(
         compatible_backends: the card's declared backend tags.
         card_serves_vision: whether the card declares a vision capability.
         card_serves_speech: whether the card declares a speech capability.
+        card_serves_music: whether the card declares a music workload.
+        card_has_native_music_profile: whether the selected native ACE artifacts
+            require their own runner; audio.cpp cannot load these components.
+        card_serves_separation: whether native source separation is required.
+        card_serves_embeddings: whether the card declares a text-embedding
+            workload; only engines with an embedding runner remain.
+        card_has_native_image_profile: whether complete typed image components
+            require the native image runner; legacy image runners cannot load them.
         card_has_pinned_projector: whether a vision card identifies one exact
             immutable projector that the served runner can validate and load.
         card_supports_tool_calling: whether the model exposes tool calling.
@@ -465,7 +822,37 @@ def platform_compatible_backends(
     Returns:
         The subset of tags whose engine can serve everything the card declares.
     """
-    filtered = compatible_backends
+    # Native ACE has a distinct safetensors/component and execution contract.
+    # Never let a generic music or text engine reinterpret those exact files.
+    # Actual fixed package/probe/phase admission is enforced by the placer.
+    if card_has_native_music_profile:
+        if (
+            not card_serves_music
+            or card_serves_vision
+            or card_serves_speech
+            or card_serves_embeddings
+            or card_serves_separation
+            or card_has_native_image_profile
+        ):
+            return frozenset()
+        return expand_engine_backends(compatible_backends) & ACE_STEP_COMPUTE_BACKENDS
+    # Legacy image runners do not yet consume the immutable component profile.
+    if card_has_native_image_profile:
+        filtered = frozenset(
+            tag
+            for tag in expand_engine_backends(compatible_backends)
+            if tag
+            in {
+                f"stable_diffusion_cpp-{compute}"
+                for compute in ("metal", "cuda", "vulkan", "rocm")
+            }
+        )
+    else:
+        filtered = frozenset(
+            tag
+            for tag in compatible_backends
+            if engine_of(tag) not in {"stable_diffusion_cpp", "ace_step"}
+        )
     if card_serves_vision:
         vision_engines = (
             _VISION_SERVING_ENGINES | frozenset({"llama_server"})
@@ -483,13 +870,55 @@ def platform_compatible_backends(
             for tag in filtered
             if (engine := engine_of(tag)) is None or engine in _SPEECH_SERVING_ENGINES
         )
+        # The served speech engine is placed by compute lane, never by its
+        # bare name: the lane decides which executable runs and which memory
+        # pool the model is admitted against. A card naming the bare engine
+        # accepts every lane; a card naming lanes keeps exactly those.
+        served = frozenset(
+            tag for tag in filtered if engine_of(tag) == "audio_cpp_speech"
+        )
+        if served:
+            filtered = (filtered - served) | (
+                expand_engine_backends(served) & AUDIO_CPP_SPEECH_COMPUTE_BACKENDS
+            )
+    else:
+        # The speech server holds speech families only; a text, music or
+        # embedding card that names its engine cannot be loaded by it.
+        filtered = frozenset(
+            tag for tag in filtered if engine_of(tag) != "audio_cpp_speech"
+        )
     if card_serves_music:
+        filtered = frozenset(
+            tag
+            for tag in expand_engine_backends(filtered)
+            if (engine := engine_of(tag)) is None
+            or (engine in _MUSIC_SERVING_ENGINES and tag in AUDIO_CPP_COMPUTE_BACKENDS)
+        )
+    if card_serves_separation:
+        filtered = frozenset(
+            tag
+            for tag in expand_engine_backends(filtered)
+            if engine_of(tag) in _SEPARATION_SERVING_ENGINES
+            and tag in {"demucs-cpu", "demucs-metal", "demucs-cuda", "demucs-rocm"}
+        )
+    else:
+        # A native separator cannot load a text/speech/music model merely
+        # because a broad card or operator declaration names its engine.
+        filtered = frozenset(tag for tag in filtered if engine_of(tag) != "demucs")
+    if card_serves_embeddings:
         filtered = frozenset(
             tag
             for tag in filtered
             if (engine := engine_of(tag)) is None
-            or (engine in _MUSIC_SERVING_ENGINES and tag in AUDIO_CPP_COMPUTE_BACKENDS)
+            or engine in _EMBEDDING_SERVING_ENGINES
         )
+        # A bare engine tag does not expand to an embedding-only lane, so an
+        # embedding card declaring the bare engine opts in here.
+        filtered |= frozenset(
+            lane for lane in _EMBEDDING_ONLY_LANES if engine_of(lane) in filtered
+        )
+    else:
+        filtered = filtered - _EMBEDDING_ONLY_LANES
     if card_supports_tool_calling and card_vllm_tool_call_parser is None:
         filtered = frozenset(tag for tag in filtered if engine_of(tag) != "vllm")
     if card_family_predates_in_process_binding:
@@ -497,6 +926,80 @@ def platform_compatible_backends(
             tag for tag in filtered if engine_of(tag) not in _FAMILY_GATED_ENGINES
         )
     return filtered
+
+
+def runtime_backends_for_builds(
+    backends: frozenset[str],
+    engine_builds: Mapping[str, str],
+    hardware_classes: frozenset[str],
+    *,
+    image_family: str | None = None,
+    native_image_families: Mapping[str, tuple[str, ...]] | None = None,
+) -> frozenset[str]:
+    """Remove known build requirements that conflict with this node or model.
+
+    Installed operator binaries retain their runtime-probed compatibility.
+    Published package requirements cannot be bypassed by declaring an engine.
+    ``image_family`` additionally checks known native model implementations;
+    qualification history never restricts the returned backend set.
+    """
+    from skulk.provisioning.stable_diffusion_cpp import (
+        native_image_build_hardware_matches,
+        native_image_build_supports_family,
+    )
+
+    allowed = set(backends)
+    for backend in backends:
+        build = engine_builds.get(backend)
+        if build is None:
+            continue
+        if backend == "audio_cpp-cuda":
+            required = AUDIO_CPP_CUDA_TARGETS_BY_BUILD.get(build)
+            if required is not None and not audio_cpp_cuda_hardware_matches(
+                required, hardware_classes
+            ):
+                allowed.discard(backend)
+        if engine_of(backend) == "stable_diffusion_cpp" and (
+            not native_image_build_hardware_matches(build, hardware_classes)
+            or (
+                image_family is not None
+                and not native_image_build_supports_family(
+                    build, image_family, native_image_families
+                )
+            )
+        ):
+            allowed.discard(backend)
+    return frozenset(allowed)
+
+
+def expand_engine_backends(compatible_backends: AbstractSet[str]) -> frozenset[str]:
+    """Expand an engine requirement into compute tags without prescribing hardware.
+
+    Bare engine declarations accept any compute lane that the runtime actually
+    advertises. Explicit compound tags retain their narrower runtime requirement.
+    Unknown identifiers remain available to independently implemented engines.
+    This is model compatibility, not evidence of a physical qualification.
+    """
+    expanded = set(compatible_backends)
+    for tag in compatible_backends:
+        if engine_of(tag) == tag:
+            if tag == "ace_step":
+                expanded.update(ACE_STEP_COMPUTE_BACKENDS)
+                continue
+            # An embedding-only lane is never implied by a bare engine tag:
+            # a card names it, or the embedding gate in
+            # ``platform_compatible_backends`` opts embedding cards in.
+            # Otherwise every expansion (placement, the worker's fallback
+            # check, resolution) would reopen it to chat cards.
+            expanded.update(
+                lane
+                for compute in _COMPUTE_BACKENDS
+                if (lane := f"{tag}-{compute}") not in _EMBEDDING_ONLY_LANES
+            )
+        elif package_engine_of(tag) == tag:
+            # A bare package engine name accepts whichever lane a node holds.
+            expanded.update(f"{tag}-{compute}" for compute in _COMPUTE_BACKENDS)
+    return frozenset(expanded)
 
 
 def resolve_node_backend(
@@ -509,28 +1012,59 @@ def resolve_node_backend(
     Intersects the card's ``compatible_backends`` (hard filter) with the node's
     advertised ``node_backends``, orders the result by ``backend_preference``
     (preferred tags first, then the rest deterministically), and returns the top
-    tag (e.g. ``"llama_cpp-vulkan"``). Returns ``None`` when the node advertises
-    none of the model's compatible backends. This is the single point that turns
+    tag (e.g. ``"llama_cpp-vulkan"``). With no preference that applies, a
+    built-in engine is chosen ahead of an installed engine package. Returns
+    ``None`` when the node advertises none of the model's compatible backends. This is the single point that turns
     the backend-tag vocabulary into a concrete choice; both the master (to stamp
     ``resolved_backend`` on a shard at placement, #330) and the worker (to pick a
     runner) go through it so the two cannot disagree.
     """
-    intersection = compatible_backends & node_backends
+    intersection = expand_engine_backends(compatible_backends) & node_backends
+    # Prefer an actual compute lane when a node also publishes its legacy bare
+    # engine alias. Native runners need that lane for device and memory binding.
+    intersection = frozenset(
+        tag
+        for tag in intersection
+        if _engine_name_of(tag) != tag
+        or not any(
+            _engine_name_of(other) == tag and other != tag for other in intersection
+        )
+    )
     if not intersection:
         return None
-    ordered = [tag for tag in backend_preference if tag in intersection]
+    ordered = [
+        tag
+        for preference in backend_preference
+        for tag in sorted(intersection, key=lambda item: (item.endswith("-cpu"), item))
+        if tag == preference
+        or (
+            _engine_name_of(preference) == preference
+            and _engine_name_of(tag) == preference
+        )
+    ]
     # Fallback for tags outside the card's preference list: deterministic, but
     # never let a CPU compute tag beat a GPU tag on alphabetical accident --
     # GPU serving dominates CPU for every model class we ship, and a card
     # without an explicit llama_server preference would otherwise resolve
     # ``llama_server-cpu`` over ``llama_server-vulkan`` and run ``-ngl 0`` on a
     # GPU-admitted node. Platform default, not card policy.
+    #
+    # An installed engine package ranks after every built-in engine here, CPU
+    # ones included. Nothing has chosen it: a package is used when a
+    # preference names it or when it is the only compatible engine the node
+    # has, so installing one never moves a model that was already served by a
+    # built-in engine. Without a package tag the order is what it always was.
     ordered += [
         tag
         for tag in sorted(
-            intersection, key=lambda tag: (tag.endswith(f"{_TAG_SEPARATOR}cpu"), tag)
+            intersection,
+            key=lambda tag: (
+                package_engine_of(tag) is not None,
+                tag.endswith(f"{_TAG_SEPARATOR}cpu"),
+                tag,
+            ),
         )
-        if tag not in backend_preference
+        if tag not in ordered
     ]
     return ordered[0]
 
@@ -569,8 +1103,8 @@ def probe_node_backends() -> frozenset[str]:
     llama.cpp tags; a node with ``SKULK_LLAMA_SERVER_BIN`` set adds served
     tags derived from its declaration, the binary's own ``--list-devices``
     report, or observed GPU hardware, in that order; a GPU node with
-    ``SKULK_VLLM_BIN`` set adds its ``vllm`` tags. A bare Linux node with none
-    advertises an empty set and is therefore not a placement candidate.
+    ``SKULK_VLLM_BIN`` set adds its ``vllm`` tags. A matching managed runtime
+    adds installed or on-demand vLLM tags; startup never downloads that runtime.
 
     The result is cached for the process lifetime (the same contract as any
     import-time capability): installing a dependency or changing an env var

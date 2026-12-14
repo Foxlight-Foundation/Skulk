@@ -21,6 +21,14 @@ They are how Skulk knows things like:
 
 Model cards sit at the boundary between static metadata and runtime behavior.
 
+The [model/engine compatibility contract](engine-compatibility.md) separates
+artifact/model facts, actual engine requirements and scoped qualification evidence.
+Compatible untested hardware remains eligible. Cards supply selected artifact
+sizes and cache geometry; the actual engine, effective weight/cache quantization,
+workload and live resources determine a configuration's memory fit. A reference
+measurement is not a universal minimum. Weight and cache quantization are separate
+settings, and placement/worker estimates must agree on the settings actually used.
+
 They drive:
 
 - placement and memory calculations
@@ -100,8 +108,11 @@ last verified registry catalog cached on the node without its age limit. It
 uses that cache only to associate legacy installed artifacts that predate card
 records with their signed card; an associated artifact gains its own card
 record and is then listed. The cached catalog is never listed or placed from by itself.
-`SKULK_OFFLINE=true` and `skulk --offline` both skip registry network
-refreshes, so the catalog is the installed and custom cards.
+A node without internet access fails its registry refresh like any other
+outage: for up to 30 days it keeps the verified cached catalog, and after that,
+or with no cache at all, its catalog is the installed and custom cards. Its last
+verified engine-support list stays in use either way, so installed models that
+an installed add-on engine serves keep launching.
 
 A node that has never reached the registry and has no installed model and no
 custom card has an empty catalog. It logs a warning that names the cause and
@@ -175,6 +186,10 @@ remain separate truths.
   - optional signed v2 manifest for one exact executable artifact: `root`,
     `files` (repository-relative `path`, `size_bytes`, and optional immutable
     `object_id`), content-derived `bundle_id`, and `download_size`
+  - `sha256:<digest>` identifies raw file bytes; `git-sha1:<digest>` identifies
+    a Git blob with its size-prefixed header. They are different hashes of the
+    same content, not interchangeable digest strings. Skulk verifies the signed
+    identity even when Hub metadata uses the other supported algorithm
   - signed v2 cards require this manifest to be internally consistent. Paths
     are canonical POSIX-relative paths and cannot escape the repository or the
     declared artifact root
@@ -199,6 +214,10 @@ remain separate truths.
   - whether the model uses classifier-free guidance (relevant to some image/diffusion models)
 - `generator_revision`
   - optional version of the card generator used to produce a curated card; it is metadata about card production, not a mutable model revision
+- `min_skulk_version`
+  - optional oldest Skulk release that can serve the card, a plain release such as `"2.5.0"`; set it when the card depends on engine or runner behavior that release added
+  - a node below the floor skips the card wherever it loads it (signed registry, installed record, custom file) with one warning, and `POST /models/add-card` refuses it; builds older than the field skip it as vocabulary they do not know, so a floored card never reaches a release that cannot serve it
+  - a floor only, never a ceiling: newer releases always serve the card; pre-releases and development builds count as their release
 
 ### Catalog metadata
 
@@ -276,11 +295,11 @@ is also valid vocabulary: nodes advertise it alongside their compound tags, so a
 card written against the original `{"mlx"}` set keeps matching.
 
 - `compatible_backends`
-  - the declared backend set, combined with exact supported matches from the signed engine-support matrix and then filtered by live node and runner support. The planner excludes nodes that match no effective backend. The default is `{"mlx"}` (so an unannotated card stays on MLX nodes); a GGUF card lists the llama.cpp tags. This keeps MLX artifacts on nodes with MLX support and GGUF artifacts on a compatible GGUF engine; the artifact format does not by itself exclude a Mac.
+  - the declared engines/backends, optionally expanded by upstream architecture/engine compatibility mappings, then filtered by actual node/package and runner requirements. Qualification coverage does not restrict this set. The planner excludes nodes that match no effective backend. The default is `{"mlx"}` (so an unannotated card stays on MLX nodes); a GGUF card lists the llama.cpp tags. This keeps MLX artifacts on nodes with MLX support and GGUF artifacts on a compatible GGUF engine; the artifact format does not by itself exclude a Mac.
 - `backend_preference`
   - the soft score: an ordered list of preferred tags. When several compatible nodes qualify, the planner prefers the node whose backend ranks earliest, with graceful fallback to the rest. This lets a card say "fastest on Vulkan, but ROCm is fine."
 - `min_vram_gib`
-  - optional minimum accelerator memory a node must have to be eligible.
+  - legacy reference accelerator-memory figure; actual engine/workload estimates determine fit, rather than a universal eligibility minimum.
 - `max_context_tokens`
   - optional cap on the admission context for this model, independent of the model's trained context length.
 - `max_pipeline_split_layer`
@@ -306,6 +325,12 @@ Declares advanced reasoning behavior:
   - reasoning effort used when thinking is enabled without an explicit effort
 - `disabled_effort`
   - reasoning effort used when thinking is explicitly disabled
+- `effort_levels`
+  - the reasoning efforts the model's chat template accepts while thinking, lowest first. Set it for a model that takes only part of Skulk's scale (`minimal`, `low`, `medium`, `high`, `xhigh`) and refuses the rest. A request for any other effort is served at the lowest accepted level at or above it, or at the highest accepted level when it asks for more than the model has. Absent means every effort is passed through unchanged.
+- `preserve_in_history`
+  - whether earlier assistant turns keep their reasoning in the conversation the model sees. Set it to `true` for a model trained that way. Absent or `false` keeps earlier reasoning out of the prompt, which is the default for every card. The `llama_server` engine reads it to start the server with `--reasoning-preserve`; the other engines leave the template's own default.
+
+Qwen 4 needs neither field written out: Skulk recognizes the family by model id and applies `effort_levels = ["low", "high", "xhigh"]`, a default effort of `high` and `preserve_in_history = true`. So `minimal` is served as `low` and `medium` as `high`. A card's own `[reasoning]` values override the family default.
 
 ### `[modalities]`
 
@@ -367,9 +392,10 @@ flags false.
 
 ### `[music]`
 
-Declares text-to-music model truth. A music card has `tasks = ["TextToMusic"]`
-as its sole task, a complete `artifact_bundle`, and no speech `[audio]`
-section. The registry derives `music.generate` from that task; it does not
+Declares music model truth, separate from speech `[audio]`. GGUF music cards
+have `tasks = ["TextToMusic"]` as their sole task and a complete
+`artifact_bundle`. Native ACE base cards declare both `TextToMusic` and
+`MusicEditing`, with the component contract below. The registry derives `music.generate` from that task; it does not
 classify every upstream `text-to-audio` repository as music.
 
 - `family`
@@ -389,25 +415,131 @@ classify every upstream `text-to-audio` repository as music.
 
 MiniMax's selected language model is also the card's `gguf_file`. Its bundle
 contains that model, the selected RVQ decoder and flow transformer, plus the
-required conditioner, vocoder, tokenizer, and configuration files. ACE-Step
+required conditioner, vocoder, tokenizer, and configuration files. ACE-Step GGUF
 selects one GGUF as `gguf_file`; its bundle contains only that file. See the
 registry's complete [MiniMax Q4](https://github.com/Foxlight-Foundation/foxlight-model-registry/blob/main/seed/cards/music_model_cards/audio-cpp--MiniMax-Music3-GGUF-Q4.toml)
 and [ACE-Step Turbo BF16](https://github.com/Foxlight-Foundation/foxlight-model-registry/blob/main/seed/cards/music_model_cards/audio-cpp--ACE-Step1.5-Turbo-BF16.toml)
 cards for exact component identities and sizes. Each other quant or selected
 variant requires its own card.
 
-Both initial music cards set `placement.compatible_backends = []`. That means
-they do not claim legacy backend compatibility. A signed `supported` claim
-must match the exact card, audio.cpp build, `music.generate` capability,
-architecture, and applicable hardware class after load and generation
-qualification. The node must also report that same ready build before Skulk
-will place it. Installing the audio.cpp package alone grants no model support.
-Music placement resolves a concrete `audio_cpp-cpu`, `audio_cpp-metal`,
-`audio_cpp-vulkan`, `audio_cpp-cuda`, or `audio_cpp-rocm` lane. The bare
-`audio_cpp` tag reports engine availability but cannot select a music runner.
-The [Strix Vulkan qualification record](audio-cpp-strix-qualification.md)
-documents the exact build, hardware class, and initial card results behind
-that lane's claims.
+GGUF music cards declare `placement.compatible_backends = ["audio_cpp"]`. Placement
+resolves an available concrete `audio_cpp-cpu`, `audio_cpp-metal`,
+`audio_cpp-vulkan`, `audio_cpp-cuda` or `audio_cpp-rocm` lane. First-use preparation
+can install a compatible engine; its ready probe and actual package requirements
+establish runtime availability. Managed CUDA packages retain their compiled SM
+requirements and current single-device binding limitation. Qualification records
+are scoped observations, not prerequisites for loading or publication. The
+[Strix Vulkan qualification record](audio-cpp-strix-qualification.md) reports one
+tested configuration without excluding other compatible hardware.
+
+### `[music.native]`
+
+Native ACE-Step 1.5 base uses **safetensors**, independently of audio.cpp's
+Turbo GGUF. The reader preserves its intrinsic generation and editing truth;
+this metadata does not assert that a native runner or editing endpoint is
+available. Current audio.cpp and MLX runners cannot load this selection.
+Master placement and manual/legacy worker startup refuse that mismatch.
+Downloads group all selected files by immutable repository/revision. A shared
+text-encoder/autoencoder source is one required `music_component` transaction;
+components mirrored into the primary source are included in its base transfer.
+Installed records bind each complete source to its sizes and object pins. Offline
+completeness requires every source, its revision marker and installed record;
+a cached primary bundle alone is never considered download-complete. Preservation
+exports and restores this complete closure while retaining each role's loader
+root. Downloaded bytes do not advertise a ready engine or enable placement.
+
+| Field | Meaning |
+| --- | --- |
+| `variant` | `base`; Turbo is not admitted as a native lego checkpoint. |
+| `sample_rate` / `audio_channels` | Native output geometry, 48,000 Hz / stereo. |
+| `editing_modes` | Unique closed values `add_part`, `repaint`, `continue`. Continue means temporal outpainting, not native track completion. |
+| `part_classes` | Unique native track classes: `woodwinds`, `brass`, `fx`, `synth`, `strings`, `percussion`, `keyboard`, `guitar`, `bass`, `drums`, `backing_vocals`, `vocals`. Finer instrumentation belongs in the prompt. |
+| `text_encoder` / `autoencoder` | Each has its own `repo`, immutable 40-character `revision`, `license`, and complete `artifact_bundle`. |
+| `tensor_layouts` | Optional all-three-role serialized tensor facts. Does not prescribe loaded precision, peak RAM or hardware qualification. |
+
+When `tensor_layouts` is present, it contains exactly `base`, `text_encoder` and
+`autoencoder`. Each role describes its one selected safetensors object:
+
+| Role field | Contract |
+| --- | --- |
+| `header_bytes` | Complete prefix size, including its eight-byte little-endian length word; 10 bytes through 8 MiB. |
+| `header_sha256` | Lowercase SHA-256 of that exact prefix, including original JSON whitespace/padding. |
+| `dtypes` | One through twenty unique scalar groups, each with `dtype`, positive `tensor_count`, and nonnegative logical `element_count`. |
+
+Scalar names follow the pinned Safetensors format: `BOOL`, `F4`, `F6_E2M3`,
+`F6_E3M2`, `U8`, `I8`, `F8_E5M2`, `F8_E4M3`, `F8_E8M0`, `I16`, `U16`,
+`F16`, `BF16`, `I32`, `U32`, `F32`, `C64`, `F64`, `I64`, `U64`.
+Complete groups must be byte-aligned and their serialized bytes plus the header
+must equal the exact selected object's size. Header projection rejects duplicate
+keys, invalid shapes, unindexed tails, holes and overlaps; it does not checksum
+the tensor body. The worker separately verifies every complete selected object
+and compares its actual header facts before loading.
+
+Omitting the section preserves historical card serialization and identities.
+Adding it changes declarative metadata without changing model files or granting
+an engine/hardware support permission. Runtime policy binds actual library-probed
+component precision independently. For example, BF16 checkpoint state expands
+when the selected loader uses FP32. Integer, packed and complex buffer/casting
+semantics remain explicit memory-estimation unknowns. Even a complete floating
+state projection excludes initialized buffers, libraries, loading copies and
+inference workspace; it is not a peak-memory admission threshold.
+
+The primary bundle contains only `config.json`, `model.safetensors` and
+`silence_latent.pt`. The 24-layer / 2048-wide base geometry must match the
+card. The text-encoder bundle contains its model, config, tokenizer and
+supporting vocabulary/template files; the autoencoder contains config and
+safetensors weights. All files require positive byte sizes and immutable
+object identities; tensor/latent weights require SHA-256. Each bundle keeps
+its own canonical source-relative loader root. Mirrors may use different
+roots without changing component roles. Components sharing a repository pin
+the same revision. `storage_size` includes all three complete selections.
+
+External native data sources use a deterministic `skulk-native/<digest>` cache
+alias. The digest binds the source repository, immutable revision and complete
+grouped file selection. Identical encoder/VAE data can serve different cards;
+different selections at one commit have independent transfers and directories.
+The alias conveys no model-code trust. Each owning card retains its own signed
+identity, loader roots, licenses and execution policy. Existing repository-only
+caches remain readable only when their recorded complete selection matches.
+For roles sharing the primary repository, the physical transfer generation binds
+the entire source group, while the card's primary bundle and loader root retain
+their original meaning. Explicit bundle members remain selected even under
+legacy `original/` or `metal/` repository prefixes; unrelated files stay excluded.
+
+Repository-supplied Python is excluded from these file sets, and
+`trust_remote_code` must be false: the separately pinned engine package owns
+its reviewed implementation. No language-model planner checkpoint is implied
+by this profile. Existing GGUF card serialization omits `music.native`
+entirely, preserving installed identities. `/v1/models` projects the native
+variant, geometry, editing modes and part classes separately from readiness.
+
+### `[separation]`
+
+Native source separation uses `tasks = ["AudioSeparation"]` and a typed
+`[separation]` section. The initial `htdemucs` profile declares only this task,
+with no speech `[audio]` or generation `[music]` section. Its ordered stems are
+`drums`, `bass`, `other`, and `vocals`, each natively stereo at 44,100 Hz.
+The registry derives `audio.separate` only from this explicit task; a generic
+upstream audio pipeline tag does not establish source separation.
+
+| Field | Model truth |
+| --- | --- |
+| `family` | `htdemucs` |
+| `stems` | The exact ordered native four-role list above |
+| `sample_rate`, `audio_channels` | 44,100 Hz and two channels per stem |
+| `weights_file` | Canonical relative `.safetensors` path beneath the artifact loader root |
+| `encoder_depth` | Actual hybrid encoder depth |
+| `transformer_layers_per_branch`, `transformer_channels` | Actual per-branch transformer depth and width; top-level `n_layers` and `hidden_size` must match |
+| `trained_segment_seconds` | Positive finite training window, independent of source duration and requested split size |
+
+The inspected HTDemucs artifact has encoder depth four, five transformer layers
+per branch at width 512, and a 7.8-second trained window. Its exact artifact
+bundle contains only the selected safetensors object with its SHA-256 identity;
+`storage_size.in_bytes` equals the bundle's complete download size. Weights are
+a separate download from the engine runtime. The section does not choose a
+device, precision policy, split size, overlap, shifts or export encoding, and
+does not declare a ready model. These remain serving/admission contracts.
+`/v1/models` exposes this typed metadata as `separation`.
 
 ### `[video]`
 
@@ -417,7 +549,17 @@ those modes. Duration bounds, `fps`, frame-grid and canvas multiples, aspect
 ratios, pixel limits, and sampling defaults constrain requests. `audio_output`
 requires `audio_sample_rate` and `audio_channels`. `ref2va` requires typed
 `reference_limits`. `companions` pin adapters, patches, embeddings, or graph
-templates to their source revision and declared modes. The generated
+templates to their source revision and declared modes. Source-audio conditioning
+and editing require at least one aggregate reference-file slot: `max_files = 0`
+is invalid for either feature, while an omitted bound or a positive limit is
+valid. For a selected `artifact_bundle`, local `latent_upscaler`, `duration_head`
+and `video_decoder` companions must name an exact manifest path. A declared
+companion size must match that file, and an explicit local revision must match
+`source_revision`. Naming the base artifact repository explicitly follows the
+same rule. Independently pinned external repositories retain separate download
+transactions; legacy repository-wide cards do not gain a bundle requirement.
+These are artifact/input consistency checks, independent of GPU qualification.
+The generated
 `VideoCardConfig` schema in the [API reference](/api/skulk-api) lists every
 field and its type.
 
@@ -443,6 +585,8 @@ Declares tool-calling behavior:
 
 Declares runtime integration preferences:
 
+- `video_memory_budget_bytes`
+  - optional per-instance video working-set reservation in bytes for `mlx_video-metal` and `comfy` placements; raises, never lowers, the artifact estimate. Set it from a measured render at the card's largest accepted request. Use a larger reservation for larger canvases or timelines, then recreate the placement. Both placement and the worker require live capacity for it. The MLX video renderer also checks each request's workspace against it; Comfy does not check per request, so the budget must cover the largest request the card accepts. This is a resource setting, independent of GPU qualification. Omitting it preserves existing card authorization bytes and the automatic estimate.
 - `prompt_renderer`
   - prompt renderer to use, such as `tokenizer`, `gemma4`, or `dsml`
 - `output_parser`
@@ -523,6 +667,31 @@ The sidecar path above is MLX-only. GGUF cards that run under the served
 fields: `served_spec_type`, `served_spec_n_max`, `served_spec_draft_repo`, and
 `served_spec_draft_file`. See [Speculative Decoding](speculative-decoding) for
 how those fields map to the served backend.
+
+### Weights read from disk on demand
+
+Some GGUF models carry a large lookup table whose rows are fetched by index
+rather than multiplied as a whole. Qwen 4's n-gram embedding table is one: a
+single 11.5 GB tensor, a third of the file. llama.cpp can read those rows from
+disk as they are needed, but its default keeps the table in memory on a GPU
+backend that cannot map files.
+
+`served_lazy_weight_bytes` in `[runtime]` names the size of such weights in
+bytes:
+
+```toml
+[runtime]
+served_lazy_weight_bytes = 11520258048
+```
+
+With the field set, the `llama_server` engine starts the server with
+`--lazy-mode on`, and memory admission for that engine leaves these bytes out of
+the model's resident weights. `storage_size` stays the full download. The
+saving is counted only for a shard whose resolved backend is a `llama_server`
+lane, which is where the flag is passed; the in-process `llama_cpp` engine and
+an unresolved backend count the whole file. Set it only for a table looked up
+by row, with a measured speed on the engine. It must be smaller than
+`storage_size` and requires `gguf_file`. Cards without the field are unchanged.
 
 ## Declarative vs Resolved
 
@@ -652,3 +821,55 @@ Extend a card when:
 - the dashboard or API needs to expose richer behavior safely
 
 For concrete examples, see [Model Capabilities](model-capabilities) and the per-family notes in [Model Behaviors](model-behaviors/gemma4).
+
+## Native image cards
+
+The optional `[image]` section describes a complete pinned image workload. Its
+`family` selects `qwen_image_21`, `qwen_image_21_turbo`, `flux_2_klein_4b`,
+`flux_3_klein`, `flux_3_klein_base`, `moss_image`, `z_image_turbo`, or `sdxl`. `TextToImage` is required; `ImageToImage` must agree
+with a positive `max_reference_images`. These are intrinsic artifact facts;
+engine support remains in the exact-build, artifact-bound signed matrix.
+
+| Field | Contract |
+| --- | --- |
+| `components` | One source per unique role: `diffusion`, `vae`, `text_encoder`, and for Qwen editing `text_encoder_vision`; SDXL instead requires `model` and may add `vae`. MOSS additionally requires the external `tokenizer` role. Each source pins a repository, full commit, entry file and complete file list with sizes and immutable object IDs. |
+| Component `tensor_format`, `parameter_count` | Optional intrinsic serialization and logical scalar geometry. Formats are `native` (default), `flux3_diffusers`, `modelopt_fp8`, `modelopt_nvfp4`. Non-native formats require a diffusion component and positive logical count. They describe downloaded weights, not guaranteed GPU execution precision. |
+| `default_width`, `default_height`, `dimension_multiple`, `max_pixels` | Default canvas and accepted area/alignment bounds; each dimension is bounded at 4096. |
+| `default_steps`, `default_guidance`, `fixed_sigmas` | Model sampling defaults and optional decreasing schedule with terminal zero. Turbo fixes eight steps, guidance 1 and its nine-value sigma grid. |
+| `max_reference_images`, `supports_alpha` | Ordered reference limit (0–10) and model RGBA truth. Z-Image has no references; Klein/SDXL accept one. Runtime and media limits may be stricter. |
+
+The selected `gguf_file` and root source must occur in the image components.
+`storage_size.in_bytes` equals the deduplicated total of all component files;
+shared paths cannot claim conflicting identities. Components may span separate
+repositories, but no mutable revision, guessed companion or filename glob is
+valid. Single-host execution is a runner policy rather than intrinsic card truth.
+New strict fields require compatible registry and Skulk readers before publication.
+
+Skulk verifies component revisions, sizes and immutable object IDs before native
+load. Browsing a card does not install an engine: accepted placement selects an
+eligible published package using actual ABI, CPU and compiled GPU requirements,
+then preparation installs and probes it in an isolated cache. Qualification is
+representative evidence and is not an installation or publication prerequisite. The runner repeats verification at load.
+Operator-facing license metadata continues to describe the model's terms.
+
+
+FLUX.3 Diffusers bundles are prepared locally with native tensor names while
+preserving their dense bytes. ModelOpt FP8 retains channel scaling; estimates
+reserve 16-bit fallback when the backend expands its weights. ModelOpt NVFP4 is
+expanded to a verified local BF16 cache, so its smaller download does not imply
+FP4 execution or FP4 resident memory. Preparation requires room for both the
+original artifact and derived weights. A new reader must understand these fields;
+older strict readers skip incompatible cards independently.
+
+### SDXL UNet structure
+
+Native SDXL cards declare `[image.unet_structure]`, with positive
+`input_block_channels`, `middle_block_channels`, `output_block_channels` arrays
+in checkpoint order and `input_channels`/`output_channels` for the boundary
+convolutions. The selected SDXL base artifacts have nine input modules, three
+middle modules and nine output modules, with maximum module output width 1280.
+Their generic `n_layers` is 21 and `hidden_size` is 1280. These describe the
+mixed UNet rather than a uniform transformer. The reader rejects declared
+structure that disagrees with the generic dimensions; registry publication
+additionally requires the explicit structure for SDXL. No text KV layout or
+multi-node image support follows from this metadata.

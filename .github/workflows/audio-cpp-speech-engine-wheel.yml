@@ -1,0 +1,643 @@
+# Build the separately installed audio.cpp speech engine from one immutable
+# source. This is a different pinned revision and a different package from the
+# audio.cpp music engine (audio-cpp-engine-wheel.yml); neither replaces the
+# other. A built wheel is a candidate: publication promotes the exact bytes of
+# an earlier successful run, and model support is decided by hardware runs.
+name: audio-cpp-speech-engine-wheel
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    paths:
+      - "packaging/skulk-audio-cpp-speech/**"
+      - "scripts/verify_audio_cpp_speech_promotion.py"
+      - ".github/workflows/audio-cpp-speech-engine-wheel.yml"
+  push:
+    # A wheel that will be published is built by a push or a manual run, never
+    # by a pull request: publication checks the wheel's attestation against
+    # the commit its run was started from, and a pull request run attests a
+    # temporary merge commit instead.
+    branches: ["initiative/**", dev]
+    paths:
+      - "packaging/skulk-audio-cpp-speech/**"
+      - "scripts/verify_audio_cpp_speech_promotion.py"
+      - ".github/workflows/audio-cpp-speech-engine-wheel.yml"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish wheels of an earlier successful run to the Foxlight engine index"
+        type: boolean
+        default: false
+      publish_run_id:
+        description: "Successful earlier run of this workflow that built the wheels"
+        type: string
+        default: ""
+      publish_sha256:
+        description: "JSON object mapping each wheel filename to publish to its SHA-256"
+        type: string
+        default: ""
+
+jobs:
+  build:
+    if: github.event_name != 'workflow_dispatch' || !inputs.publish
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            platform: linux-amd64
+            variant: cpu
+            vulkan: "OFF"
+          - runner: ubuntu-22.04-arm
+            platform: linux-arm64
+            variant: cpu
+            vulkan: "OFF"
+          - runner: ubuntu-22.04
+            platform: linux-amd64
+            variant: vulkan
+            vulkan: "ON"
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      VARIANT: ${{ matrix.variant }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the pin
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          import json
+          pin = json.load(open("packaging/skulk-audio-cpp-speech/pin.json"))
+          print(f"AUDIO_CPP_REF={pin['source_revision']}")
+          print(f"AUDIO_CPP_MODELS={','.join(pin['families'])}")
+          PY
+      - name: Install Linux build prerequisites
+        run: |
+          install_prerequisites() {
+            # Discard stale security-package metadata before a build, and
+            # refresh it again if a mirror retires a package during install.
+            sudo rm -rf /var/lib/apt/lists/*
+            sudo apt-get update -qq -o APT::Update::Error-Mode=any -o Acquire::Retries=3 || return
+            sudo apt-get install -y -qq -o Acquire::Retries=3 "$@"
+          }
+          install_prerequisites build-essential cmake libcurl4-openssl-dev \
+            || install_prerequisites build-essential cmake libcurl4-openssl-dev
+      - name: Install Vulkan build prerequisites
+        if: matrix.variant == 'vulkan'
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq libvulkan-dev xz-utils
+          # Jammy has no glslc package. Keep its glibc 2.35 wheel baseline by
+          # using the same SHA-pinned LunarG build-time compiler as the music
+          # engine; an older SDK missed ggml's integer-dot shader path.
+          curl --fail --location --retry 3 --output /tmp/vulkan-sdk.tar.xz \
+            https://sdk.lunarg.com/sdk/download/1.4.357.1/linux/vulkansdk-linux-x86_64-1.4.357.1.tar.xz
+          echo '4b41e3b30e8aedaa5dac7c136561ab463eb316a25a54e2c6245f2c299ea1fb85  /tmp/vulkan-sdk.tar.xz' \
+            | sha256sum --check
+          mkdir -p /tmp/vulkan-sdk
+          tar -xf /tmp/vulkan-sdk.tar.xz -C /tmp/vulkan-sdk
+          glslc_path=$(find /tmp/vulkan-sdk -type f -path '*/bin/glslc' -print -quit)
+          test -n "$glslc_path"
+          "$glslc_path" --version
+          sdk_root=$(dirname "$(dirname "$glslc_path")")
+          test -f "$sdk_root/include/vulkan/vulkan.hpp"
+          echo "VULKAN_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
+          echo "$(dirname "$glslc_path")" >> "$GITHUB_PATH"
+      - name: Fetch pinned audio.cpp source
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none https://github.com/0xShug0/audio.cpp /tmp/audio-cpp-src
+          git -C /tmp/audio-cpp-src checkout --detach "$AUDIO_CPP_REF"
+          test "$(git -C /tmp/audio-cpp-src rev-parse HEAD)" = "$AUDIO_CPP_REF"
+      - name: Build the server with the speech families only
+        run: |
+          set -eo pipefail
+          vulkan_include_args=()
+          if [ "$VARIANT" = vulkan ]; then
+            # Jammy's libvulkan loader is usable, but its 1.3.204 headers lack
+            # the ggml extension types. Bind both headers and glslc explicitly:
+            # CMake can otherwise select the system glslc despite PATH order.
+            vulkan_include_args=(
+              -DVulkan_INCLUDE_DIR="$VULKAN_SDK_ROOT/include"
+              -DVulkan_GLSLC_EXECUTABLE="$VULKAN_SDK_ROOT/bin/glslc"
+            )
+          fi
+          cmake -S /tmp/audio-cpp-src -B /tmp/audio-cpp-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAUDIOCPP_MODEL_SET=custom \
+            -DAUDIOCPP_MODELS="$AUDIO_CPP_MODELS" \
+            -DAUDIOCPP_BUILD_NATIVE_MODEL_MANAGER=OFF \
+            -DAUDIOCPP_BUILD_SERVER_FRONTENDS=OFF \
+            -DAUDIOCPP_DEPLOYMENT_BUILD=OFF \
+            -DENGINE_ENABLE_NATIVE_CPU=OFF \
+            -DENGINE_ENABLE_OPENMP=ON \
+            -DENGINE_ENABLE_CUDA=OFF \
+            -DENGINE_ENABLE_HIP=OFF \
+            -DENGINE_ENABLE_VULKAN=${{ matrix.vulkan }} \
+            "${vulkan_include_args[@]}" 2>&1 | tee /tmp/audio-cpp-configure.log
+          if [ "$VARIANT" = vulkan ]; then
+            grep -Fq 'GL_EXT_integer_dot_product supported by glslc' /tmp/audio-cpp-configure.log
+          fi
+          cmake --build /tmp/audio-cpp-build --target audiocpp_server --parallel 4
+      - name: Smoke-test the built server
+        run: |
+          set -euo pipefail
+          server=/tmp/audio-cpp-build/bin/audiocpp_server
+          "$server" --version
+          "$server" --list-devices
+          "$server" --version | grep -q "git: ${AUDIO_CPP_REF:0:7}"
+          if [ "$VARIANT" = vulkan ]; then
+            "$server" --version | grep -q 'backends:.*vulkan'
+            ldd "$server"
+          fi
+      - uses: astral-sh/setup-uv@v6
+      - name: Assemble and build wheel
+        run: |
+          set -euo pipefail
+          python3 packaging/skulk-audio-cpp-speech/assemble.py \
+            --variant "$VARIANT" \
+            --source /tmp/audio-cpp-src \
+            --binary /tmp/audio-cpp-build/bin/audiocpp_server \
+            --out /tmp/audio-cpp-speech-package
+          uv build --wheel /tmp/audio-cpp-speech-package --out-dir dist
+      - name: Verify wheel payload and record digest
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import os
+          import sys
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          sys.path.insert(0, "packaging/skulk-audio-cpp-speech")
+          import assemble
+
+          variant = os.environ["VARIANT"]
+          wheel, = Path("dist").glob("*.whl")
+          with ZipFile(wheel) as archive:
+              names = set(archive.namelist())
+          required = assemble.required_wheel_members(variant, assemble.load_pin())
+          assert required <= names, sorted(required - names)
+          print(f"{wheel.name} sha256:{hashlib.sha256(wheel.read_bytes()).hexdigest()}")
+          PY
+      - name: Smoke-test installed entry point
+        run: |
+          set -euo pipefail
+          uv venv /tmp/audio-cpp-smoke --python 3.13
+          uv pip install --python /tmp/audio-cpp-smoke/bin/python dist/*.whl
+          "/tmp/audio-cpp-smoke/bin/skulk-audio-cpp-speech-$VARIANT" --version
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*.whl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audio-cpp-speech-${{ matrix.platform }}-${{ matrix.variant }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  build-cuda:
+    if: github.event_name != 'workflow_dispatch' || !inputs.publish
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Each list names the GPU generations the binary carries code for. A
+          # hosted runner has no GPU, so the target is never inferred from it.
+          - runner: ubuntu-22.04
+            platform: linux-amd64
+            cuda_arch: "75-real;80-real;86-real;89-real;120-real"
+          - runner: ubuntu-22.04-arm
+            platform: linux-arm64
+            cuda_arch: "121-real"
+    runs-on: ${{ matrix.runner }}
+    container: nvidia/cuda:12.9.1-devel-ubuntu22.04
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Install Linux build prerequisites
+        run: |
+          set -euo pipefail
+          apt-get update -qq -o APT::Update::Error-Mode=any -o Acquire::Retries=3
+          apt-get install -y -qq -o Acquire::Retries=3 \
+            git build-essential cmake libcurl4-openssl-dev python3 ca-certificates
+      - uses: actions/checkout@v4
+      - name: Read the pin
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          import json
+          pin = json.load(open("packaging/skulk-audio-cpp-speech/pin.json"))
+          print(f"AUDIO_CPP_REF={pin['source_revision']}")
+          print(f"AUDIO_CPP_MODELS={','.join(pin['families'])}")
+          PY
+      - name: Fetch pinned audio.cpp source
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none https://github.com/0xShug0/audio.cpp /tmp/audio-cpp-src
+          git -C /tmp/audio-cpp-src checkout --detach "$AUDIO_CPP_REF"
+          test "$(git -C /tmp/audio-cpp-src rev-parse HEAD)" = "$AUDIO_CPP_REF"
+      - name: Build the CUDA server with the speech families only
+        run: |
+          set -euo pipefail
+          cmake -S /tmp/audio-cpp-src -B /tmp/audio-cpp-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            "-DCMAKE_CUDA_ARCHITECTURES=${{ matrix.cuda_arch }}" \
+            -DAUDIOCPP_MODEL_SET=custom \
+            -DAUDIOCPP_MODELS="$AUDIO_CPP_MODELS" \
+            -DAUDIOCPP_BUILD_NATIVE_MODEL_MANAGER=OFF \
+            -DAUDIOCPP_BUILD_SERVER_FRONTENDS=OFF \
+            -DAUDIOCPP_DEPLOYMENT_BUILD=OFF \
+            -DENGINE_ENABLE_NATIVE_CPU=OFF \
+            -DENGINE_ENABLE_OPENMP=ON \
+            -DENGINE_ENABLE_CUDA=ON \
+            -DENGINE_ENABLE_HIP=OFF \
+            -DENGINE_ENABLE_VULKAN=OFF \
+            -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined
+          cmake --build /tmp/audio-cpp-build --target audiocpp_server --parallel 4
+      - name: Check the server's library needs
+        run: |
+          set -euo pipefail
+          server=/tmp/audio-cpp-build/bin/audiocpp_server
+          # Hosted builders have no NVIDIA driver, and the toolkit image may
+          # omit its link-only driver stub. Loading on a real GPU is checked on
+          # hardware before a wheel is pinned.
+          ldd "$server" | tee /tmp/audio-cpp-cuda-ldd.txt
+          missing=$(awk '/not found/ {print $1}' /tmp/audio-cpp-cuda-ldd.txt)
+          if [[ -n "$missing" && "$missing" != 'libcuda.so.1' ]]; then
+            echo "CUDA server has an unresolved library beyond the host driver: $missing" >&2
+            exit 1
+          fi
+          driver_stub=$(find /usr/local/cuda -name libcuda.so -print -quit)
+          if [[ -n "$driver_stub" ]]; then
+            mkdir -p /tmp/cuda-driver-stub
+            ln -s "$driver_stub" /tmp/cuda-driver-stub/libcuda.so.1
+            export LD_LIBRARY_PATH="/tmp/cuda-driver-stub:${LD_LIBRARY_PATH:-}"
+            "$server" --version | grep -q 'backends:.*cuda'
+            "$server" --version | grep -q "git: ${AUDIO_CPP_REF:0:7}"
+          fi
+      - uses: astral-sh/setup-uv@v6
+      - name: Assemble, build and verify wheel
+        run: |
+          set -euo pipefail
+          python3 packaging/skulk-audio-cpp-speech/assemble.py \
+            --variant cuda \
+            --source /tmp/audio-cpp-src \
+            --binary /tmp/audio-cpp-build/bin/audiocpp_server \
+            --out /tmp/audio-cpp-speech-package
+          uv build --wheel /tmp/audio-cpp-speech-package --out-dir dist
+          python3 - <<'PY'
+          import hashlib
+          import sys
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          sys.path.insert(0, "packaging/skulk-audio-cpp-speech")
+          import assemble
+
+          wheel, = Path("dist").glob("*.whl")
+          with ZipFile(wheel) as archive:
+              names = set(archive.namelist())
+          required = assemble.required_wheel_members("cuda", assemble.load_pin())
+          assert required <= names, sorted(required - names)
+          print(f"{wheel.name} sha256:{hashlib.sha256(wheel.read_bytes()).hexdigest()}")
+          PY
+          uv venv /tmp/audio-cpp-smoke --python 3.13
+          uv pip install --python /tmp/audio-cpp-smoke/bin/python dist/*.whl
+          /tmp/audio-cpp-smoke/bin/python - <<'PY'
+          from importlib.resources import files
+          from pathlib import Path
+
+          binary = Path(str(files('skulk_audio_cpp_speech_cuda').joinpath('bin/audiocpp_server')))
+          assert binary.is_file() and binary.stat().st_size > 0
+          PY
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*.whl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audio-cpp-speech-${{ matrix.platform }}-cuda
+          path: dist/*.whl
+          if-no-files-found: error
+
+  build-windows:
+    if: github.event_name != 'workflow_dispatch' || !inputs.publish
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: cpu
+          - variant: vulkan
+          - variant: cuda
+            cuda_arch: "75-real;80-real;86-real;89-real;120-real"
+    runs-on: windows-2025
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      VARIANT: ${{ matrix.variant }}
+      CUDA_ARCH: ${{ matrix.cuda_arch }}
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Read the pin
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pin = Get-Content -Raw -Encoding utf8 'packaging/skulk-audio-cpp-speech/pin.json' | ConvertFrom-Json
+          Add-Content -Encoding utf8 -Path $env:GITHUB_ENV -Value "AUDIO_CPP_REF=$($pin.source_revision)"
+          Add-Content -Encoding utf8 -Path $env:GITHUB_ENV -Value "AUDIO_CPP_MODELS=$($pin.families -join ',')"
+      - name: Fetch pinned audio.cpp source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git clone --filter=blob:none https://github.com/0xShug0/audio.cpp audio-cpp-src
+          git -C audio-cpp-src checkout --detach $env:AUDIO_CPP_REF
+          if ((git -C audio-cpp-src rev-parse HEAD).Trim() -ne $env:AUDIO_CPP_REF) {
+            throw 'audio.cpp checkout revision mismatch'
+          }
+      - name: Build Windows audio.cpp speech server and assemble wheel
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cmakeArgs = @(
+            '-S', 'audio-cpp-src',
+            '-B', 'audio-cpp-build',
+            '-DAUDIOCPP_MODEL_SET=custom',
+            "-DAUDIOCPP_MODELS=$env:AUDIO_CPP_MODELS",
+            '-DAUDIOCPP_BUILD_NATIVE_MODEL_MANAGER=OFF',
+            '-DAUDIOCPP_BUILD_SERVER_FRONTENDS=OFF',
+            '-DAUDIOCPP_DEPLOYMENT_BUILD=OFF',
+            '-DENGINE_ENABLE_NATIVE_CPU=OFF',
+            '-DENGINE_ENABLE_OPENMP=ON',
+            '-DENGINE_ENABLE_HIP=OFF'
+          )
+          if ($env:VARIANT -eq 'cpu') {
+            $cmakeArgs += @('-A', 'x64', '-DENGINE_ENABLE_CUDA=OFF', '-DENGINE_ENABLE_VULKAN=OFF')
+          } elseif ($env:VARIANT -eq 'vulkan') {
+            $cmakeArgs += @('-A', 'x64')
+            curl.exe --fail --location --retry 3 `
+              https://sdk.lunarg.com/sdk/download/1.4.357.0/windows/vulkansdk-windows-X64-1.4.357.0.exe `
+              -o vulkansdk.exe
+            $actual = (Get-FileHash vulkansdk.exe -Algorithm SHA256).Hash.ToLower()
+            if ($actual -ne '81f474711e9042f4cd22b31b2f7a8870db2e428b21586fb43dd80150be97310d') {
+              throw "Vulkan SDK SHA-256 mismatch: $actual"
+            }
+            $proc = Start-Process -FilePath .\vulkansdk.exe -ArgumentList '--root','C:\VulkanSDK\1.4.357.0','--accept-licenses','--default-answer','--confirm-command','install' -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "Vulkan SDK installer exited $($proc.ExitCode)" }
+            $env:VULKAN_SDK = 'C:\VulkanSDK\1.4.357.0'
+            $env:PATH = "$env:VULKAN_SDK\Bin;$env:PATH"
+            $cmakeArgs += @(
+              '-DENGINE_ENABLE_CUDA=OFF',
+              '-DENGINE_ENABLE_VULKAN=ON',
+              "-DVulkan_INCLUDE_DIR=$env:VULKAN_SDK\Include",
+              "-DVulkan_LIBRARY=$env:VULKAN_SDK\Lib\vulkan-1.lib",
+              "-DVulkan_GLSLC_EXECUTABLE=$env:VULKAN_SDK\Bin\glslc.exe"
+            )
+          } elseif ($env:VARIANT -eq 'cuda') {
+            $vsPath = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if (-not $vsPath) { throw 'Visual Studio C++ x64 tools not found' }
+            $msvc144 = Get-ChildItem "$vsPath\VC\Tools\MSVC" -Directory -Filter '14.4*' | Sort-Object Name -Descending | Select-Object -First 1
+            if (-not $msvc144) {
+              Get-ChildItem "$vsPath\VC\Tools\MSVC" -Directory | ForEach-Object { Write-Host "Installed MSVC: $($_.Name)" }
+              throw 'MSVC 14.4x toolset required for CUDA 12.9 not found'
+            }
+            cmd.exe /c "`"$vsPath\VC\Auxiliary\Build\vcvars64.bat`" -vcvars_ver=$($msvc144.Name) >nul && set" | ForEach-Object {
+              if ($_ -match '^([^=]+)=(.*)$') {
+                [System.Environment]::SetEnvironmentVariable($matches[1], $matches[2], 'Process')
+              }
+            }
+            $clExe = (Get-Command cl.exe).Source -replace '\\', '/'
+            Write-Host "Using MSVC host compiler for CUDA: $clExe"
+            curl.exe --fail --location --retry 3 `
+              https://developer.download.nvidia.com/compute/cuda/12.9.1/network_installers/cuda_12.9.1_windows_network.exe `
+              -o cuda_net.exe
+            $actual = (Get-FileHash cuda_net.exe -Algorithm SHA256).Hash.ToLower()
+            if ($actual -ne 'de45c336ab4e9825018b546357dc9de5ded9f89c4f5200ef52b8eeac3b1b4072') {
+              throw "CUDA network installer SHA-256 mismatch: $actual"
+            }
+            $proc = Start-Process -FilePath .\cuda_net.exe -ArgumentList '-s','nvcc_12.9','cudart_12.9','cublas_12.9','cublas_dev_12.9','cufft_12.9','cufft_dev_12.9','curand_12.9','curand_dev_12.9' -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "CUDA installer exited $($proc.ExitCode)" }
+            $cudaRoot = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.9'
+            $cudaRootPosix = $cudaRoot -replace '\\', '/'
+            $env:CUDA_PATH = $cudaRoot
+            $env:PATH = "$cudaRoot\bin;$env:PATH"
+            $cmakeArgs += @(
+              '-G', 'Ninja',
+              '-DCMAKE_BUILD_TYPE=Release',
+              "-DCMAKE_C_COMPILER=$clExe",
+              "-DCMAKE_CXX_COMPILER=$clExe",
+              "-DCMAKE_CUDA_HOST_COMPILER=$clExe",
+              '-DENGINE_ENABLE_CUDA=ON',
+              '-DENGINE_ENABLE_VULKAN=OFF',
+              '-DCMAKE_CUDA_RUNTIME_LIBRARY=Static',
+              "-DCMAKE_CUDA_COMPILER=$cudaRootPosix/bin/nvcc.exe",
+              '-DCMAKE_CUDA_FLAGS=-Xcompiler=/bigobj',
+              "-DCMAKE_CUDA_ARCHITECTURES=$env:CUDA_ARCH",
+              "-DCUDAToolkit_ROOT=$cudaRootPosix"
+            )
+          }
+          cmake @cmakeArgs 2>&1 | Tee-Object -FilePath audio-cpp-configure.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:VARIANT -eq 'vulkan') {
+            if (-not (Select-String -Path audio-cpp-configure.log -SimpleMatch -Quiet 'GL_EXT_integer_dot_product supported by glslc')) {
+              throw 'Vulkan glslc lacks GL_EXT_integer_dot_product support'
+            }
+          }
+          cmake --build audio-cpp-build --config Release --target audiocpp_server --parallel 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $builtExe = @(
+            'audio-cpp-build\bin\Release\audiocpp_server.exe',
+            'audio-cpp-build\bin\audiocpp_server.exe',
+            'audio-cpp-build\Release\audiocpp_server.exe',
+            'audio-cpp-build\audiocpp_server.exe'
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $builtExe) {
+            $found = Get-ChildItem -Path audio-cpp-build -Recurse -Filter 'audiocpp_server.exe' | Select-Object -First 1
+            if ($found) { $builtExe = $found.FullName }
+          }
+          if (-not $builtExe) { throw 'audiocpp_server.exe was not found in build output' }
+          $runtimeArgs = @()
+          if ($env:VARIANT -eq 'cuda') {
+            New-Item -ItemType Directory -Force -Path cuda-runtime-libs | Out-Null
+            if (Test-Path "$cudaRoot\EULA.txt") {
+              Copy-Item "$cudaRoot\EULA.txt" "cuda-runtime-libs\CUDA_TOOLKIT_EULA.txt"
+              $runtimeArgs += @('--runtime-library', (Resolve-Path 'cuda-runtime-libs\CUDA_TOOLKIT_EULA.txt').Path)
+            }
+            $queue = [System.Collections.Generic.Queue[string]]::new()
+            $visited = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+            $queue.Enqueue((Resolve-Path $builtExe).Path)
+            while ($queue.Count -gt 0) {
+              $current = $queue.Dequeue()
+              if (-not $visited.Add($current)) { continue }
+              $lines = & dumpbin.exe /dependents $current
+              if ($LASTEXITCODE -ne 0) { throw "dumpbin /dependents failed on $current" }
+              foreach ($line in $lines) {
+                if ($line -match '^\s+([A-Za-z0-9_.-]+\.dll)\s*$') {
+                  $dll = $Matches[1]
+                  if ($dll -match '^(api-ms-win-|ext-ms-win-)' -or $dll -ieq 'nvcuda.dll') { continue }
+                  $bundled = Join-Path 'cuda-runtime-libs' $dll
+                  $cudaCandidate = Join-Path "$cudaRoot\bin" $dll
+                  $sysCandidate = Join-Path $env:SystemRoot "System32\$dll"
+                  if (Test-Path $bundled) {
+                    $queue.Enqueue((Resolve-Path $bundled).Path)
+                  } elseif (Test-Path $cudaCandidate) {
+                    Copy-Item $cudaCandidate -Destination $bundled
+                    $resolvedDll = (Resolve-Path $bundled).Path
+                    $runtimeArgs += @('--runtime-library', $resolvedDll)
+                    $queue.Enqueue($resolvedDll)
+                  } elseif (-not (Test-Path $sysCandidate)) {
+                    throw "Unresolved runtime DLL dependency '$dll' required by '$current'"
+                  }
+                }
+              }
+            }
+          }
+          uv run --no-project --python 3.13 python packaging/skulk-audio-cpp-speech/assemble.py `
+            --variant $env:VARIANT `
+            --source audio-cpp-src `
+            --binary $builtExe `
+            --out audio-cpp-speech-package `
+            @runtimeArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv build --wheel audio-cpp-speech-package --out-dir dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          @'
+          import hashlib
+          import os
+          import sys
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          sys.path.insert(0, "packaging/skulk-audio-cpp-speech")
+          import assemble
+
+          variant = os.environ["VARIANT"]
+          wheel, = Path("dist").glob("*.whl")
+          with ZipFile(wheel) as archive:
+              names = set(archive.namelist())
+              exe_bytes = archive.read(f"skulk_audio_cpp_speech_{variant}/bin/audiocpp_server.exe")
+          required = assemble.required_wheel_members(variant, assemble.load_pin(), windows=True)
+          assert required <= names, sorted(required - names)
+          print(f"{wheel.name} sha256:{hashlib.sha256(wheel.read_bytes()).hexdigest()} binary_sha256:{hashlib.sha256(exe_bytes).hexdigest()}")
+          '@ | uv run --no-project --python 3.13 python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv venv audio-cpp-smoke --python 3.13
+          $wheelFile = (Get-ChildItem 'dist\*.whl' | Select-Object -First 1).FullName
+          uv pip install --python audio-cpp-smoke\Scripts\python.exe $wheelFile
+          if ($env:VARIANT -eq 'cuda') {
+            Remove-Item Env:CUDA_PATH -ErrorAction SilentlyContinue
+            $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -and ($_ -notlike '*NVIDIA GPU Computing Toolkit*') }) -join ';'
+            $installedLib = ( & audio-cpp-smoke\Scripts\python.exe -c "from importlib.resources import files; print(files('skulk_audio_cpp_speech_cuda').joinpath('lib'))" ).Trim()
+            $installedExe = ( & audio-cpp-smoke\Scripts\python.exe -c "from importlib.resources import files; print(files('skulk_audio_cpp_speech_cuda').joinpath('bin/audiocpp_server.exe'))" ).Trim()
+            if (-not (Test-Path $installedExe)) { throw 'Installed CUDA speech wheel missing audiocpp_server.exe' }
+            foreach ($target in @($installedExe) + @(Get-ChildItem $installedLib -Filter '*.dll' | ForEach-Object { $_.FullName })) {
+              $lines = & dumpbin.exe /dependents $target
+              if ($LASTEXITCODE -ne 0) { throw "dumpbin /dependents failed on installed $target" }
+              foreach ($line in $lines) {
+                if ($line -match '^\s+([A-Za-z0-9_.-]+\.dll)\s*$') {
+                  $dll = $Matches[1]
+                  if ($dll -match '^(api-ms-win-|ext-ms-win-)' -or $dll -ieq 'nvcuda.dll') { continue }
+                  if (-not (Test-Path (Join-Path $installedLib $dll)) -and -not (Test-Path (Join-Path $env:SystemRoot "System32\$dll"))) {
+                    throw "Installed CUDA speech wheel missing DLL '$dll' required by '$target'"
+                  }
+                }
+              }
+            }
+            if (Test-Path (Join-Path $env:SystemRoot 'System32\nvcuda.dll')) {
+              & audio-cpp-smoke\Scripts\skulk-audio-cpp-speech-cuda.exe --version
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          } else {
+            $ver = & "audio-cpp-smoke\Scripts\skulk-audio-cpp-speech-$($env:VARIANT).exe" --version
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Write-Host $ver
+            $shortRef = $env:AUDIO_CPP_REF.Substring(0, 7)
+            if (($ver -join "`n") -notmatch "git:\s*$shortRef") {
+              throw "Installed speech server did not report git: $shortRef"
+            }
+          }
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*.whl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audio-cpp-speech-windows-amd64-${{ matrix.variant }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  publish-index:
+    # The wheel index keys live in this environment, which admits dev, main,
+    # initiative/* and release/* only (security initiative, F-011).
+    environment: wheel-index
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      attestations: read
+      contents: read
+    concurrency:
+      group: foxlight-engine-wheel-index-publication
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Check the source run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: ${{ inputs.publish_run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_RUN_ID" =~ ^[0-9]+$ ]]
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN_ID")
+          test "$(jq -r '.conclusion' <<< "$run")" = success
+          test "$(jq -r '.path' <<< "$run")" = .github/workflows/audio-cpp-speech-engine-wheel.yml
+          jq -r '.head_sha' <<< "$run" > source-head.txt
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: audio-cpp-speech-*
+          merge-multiple: true
+          path: dist
+          run-id: ${{ inputs.publish_run_id }}
+          github-token: ${{ github.token }}
+      - name: Verify the selected wheels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_SHA256: ${{ inputs.publish_sha256 }}
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_audio_cpp_speech_promotion.py dist "$EXPECTED_SHA256" > verified-wheels.txt
+          # The attestation must come from this workflow, on a hosted runner,
+          # at the commit the source run was started from.
+          while IFS= read -r wheel; do
+            gh attestation verify "$wheel" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/audio-cpp-speech-engine-wheel.yml" \
+              --source-digest "$(cat source-head.txt)" --deny-self-hosted-runners > /dev/null
+          done < verified-wheels.txt
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - name: Publish exact wheels to the Foxlight index
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          set -euo pipefail
+          mapfile -t wheels < verified-wheels.txt
+          test "${#wheels[@]}" -gt 0
+          uv run --no-project --with boto3 python scripts/publish_wheel_index.py "${wheels[@]}"

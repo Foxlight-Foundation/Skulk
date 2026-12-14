@@ -1,11 +1,18 @@
 """OpenAI Chat Completions API adapter for converting requests/responses."""
 
 import base64
+import os
 import re
+import socket
+import ssl
 import time
 from collections.abc import AsyncGenerator
-from typing import Any, cast
+from typing import Any, Final, cast
+from urllib.parse import urljoin, urlsplit
 
+import aiohttp
+import certifi
+from aiohttp.abc import AbstractResolver, ResolveResult
 from fastapi import HTTPException
 from loguru import logger
 
@@ -13,6 +20,7 @@ from skulk.api.types import (
     ChatCompletionChoice,
     ChatCompletionChunkResponse,
     ChatCompletionMessage,
+    ChatCompletionMessageFile,
     ChatCompletionMessageImageUrl,
     ChatCompletionMessageText,
     ChatCompletionRequest,
@@ -29,7 +37,6 @@ from skulk.api.types import (
     ToolCall,
     Usage,
 )
-from skulk.download.download_utils import create_http_session
 from skulk.shared.constants import (
     CONTEXT_LENGTH_EXCEEDED_PREFIX,
     preferred_env_value,
@@ -94,15 +101,186 @@ def extract_base64_from_data_url(data_url: str) -> str:
     return data_url
 
 
+_MAX_REMOTE_IMAGE_BYTES: Final[int] = 20 * 1024 * 1024
+_MAX_IMAGE_REDIRECTS: Final[int] = 5
+
+
+def _normalize_pinned_hostname(host: str) -> str:
+    """Normalize a hostname or IP literal using yarl's IDNA2008 encoding.
+
+    ``urllib.parse.urlsplit`` preserves Unicode hostnames and Python's stdlib
+    ``idna`` codec uses IDNA2003 (mapping ``ß`` to ``ss``), whereas ``aiohttp``
+    uses ``yarl``'s IDNA2008 ``raw_host`` (mapping ``faß.example`` to
+    ``xn--fa-hia.example``). Using ``yarl`` keeps DNS validation and pinned
+    resolution byte-for-byte identical to ``aiohttp``.
+    """
+    import yarl
+
+    stripped = host.strip().rstrip(".")
+    if not stripped:
+        return ""
+    try:
+        encoded = yarl.URL.build(scheme="http", host=stripped).raw_host
+        if encoded is not None:
+            return encoded.rstrip(".").lower()
+    except ValueError:
+        pass
+    return stripped.lower()
+
+
+class _PinnedHostResolver(AbstractResolver):
+    """Resolver pinned to pre-validated endpoints for a single HTTP hop."""
+
+    def __init__(
+        self,
+        expected_host: str,
+        endpoints: tuple[tuple[int, int, str, int], ...],
+    ) -> None:
+        self._expected_host = _normalize_pinned_hostname(expected_host)
+        self._endpoints = endpoints
+
+    async def resolve(
+        self,
+        host: str,
+        port: int = 0,
+        family: socket.AddressFamily = socket.AF_INET,
+    ) -> list[ResolveResult]:
+        normalized = _normalize_pinned_hostname(host)
+        if normalized != self._expected_host:
+            raise OSError(f"Unexpected host during pinned fetch: {host}")
+        results: list[ResolveResult] = []
+        for ep_family, proto, ip_str, ep_port in self._endpoints:
+            if family not in (0, socket.AF_UNSPEC) and ep_family != family:
+                continue
+            results.append(
+                ResolveResult(
+                    hostname=host,
+                    host=ip_str,
+                    port=port or ep_port,
+                    family=ep_family,
+                    proto=proto,
+                    flags=socket.AI_NUMERICHOST | socket.AI_NUMERICSERV,
+                )
+            )
+        if not results:
+            raise OSError(f"No validated address matched family {family} for {host}")
+        return results
+
+    async def close(self) -> None:
+        return None
+
+
+def _create_pinned_image_session(
+    expected_host: str,
+    endpoints: tuple[tuple[int, int, str, int], ...],
+) -> aiohttp.ClientSession:
+    """Create a short-timeout aiohttp session pinned to validated endpoints.
+
+    Disables environment proxies (``trust_env=False``) and DNS caching so
+    outbound connections can neither re-resolve via DNS rebinding nor bypass
+    validation through proxy-side resolution, while preserving original
+    ``Host`` headers and TLS SNI/certificate hostname verification.
+    """
+    ssl_context = ssl.create_default_context(
+        cafile=os.getenv("SSL_CERT_FILE") or certifi.where()
+    )
+    connector = aiohttp.TCPConnector(
+        ssl=ssl_context,
+        resolver=_PinnedHostResolver(expected_host, endpoints),
+        use_dns_cache=False,
+    )
+    return aiohttp.ClientSession(
+        connector=connector,
+        trust_env=False,
+        timeout=aiohttp.ClientTimeout(
+            total=30,
+            connect=10,
+            sock_read=30,
+            sock_connect=10,
+        ),
+    )
+
+
 async def fetch_image_url(url: str) -> str:
+    """Fetch a remote HTTP(S) image with SSRF validation and bounded size.
+
+    Validates the initial URL and every redirect hop against public-network
+    restrictions, pins each outbound connection to the verified IP addresses
+    without proxy bypass (preserving ``Host`` and TLS SNI verification), and
+    streams the response with a 20 MiB cap to prevent memory exhaustion.
+
+    Args:
+        url: Remote HTTP or HTTPS image URL.
+
+    Returns:
+        Base64-encoded image bytes.
+
+    Raises:
+        HTTPException: 400 if the URL or a redirect target is rejected, or 413
+            if the remote image exceeds the size cap.
+    """
+    from skulk.tools.web_search import resolve_public_http_target
+
     headers = {"User-Agent": "skulk/1.0"}
-    async with (
-        create_http_session(timeout_profile="short") as session,
-        session.get(url, headers=headers) as resp,
-    ):
-        resp.raise_for_status()
-        data = await resp.read()
-        return base64.b64encode(data).decode("ascii")
+    current_url = url
+    for _ in range(_MAX_IMAGE_REDIRECTS + 1):
+        try:
+            validated_url, endpoints = await resolve_public_http_target(current_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        hostname = urlsplit(validated_url).hostname
+        if hostname is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Only absolute http:// and https:// URLs are supported.",
+            )
+        async with (
+            _create_pinned_image_session(hostname, endpoints) as session,
+            session.get(
+                validated_url, headers=headers, allow_redirects=False
+            ) as resp,
+        ):
+            if 300 <= resp.status < 400:
+                location = resp.headers.get("Location")
+                if not location:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Image redirect response missing Location header.",
+                    )
+                current_url = urljoin(validated_url, location)
+                continue
+            resp.raise_for_status()
+            content_length = resp.headers.get("Content-Length")
+            if content_length is not None:
+                try:
+                    if int(content_length) > _MAX_REMOTE_IMAGE_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=(
+                                "Remote image exceeds maximum allowed size "
+                                f"of {_MAX_REMOTE_IMAGE_BYTES} bytes."
+                            ),
+                        )
+                except ValueError:
+                    pass
+            chunks: list[bytes] = []
+            total_bytes = 0
+            async for chunk in resp.content.iter_chunked(65_536):
+                total_bytes += len(chunk)
+                if total_bytes > _MAX_REMOTE_IMAGE_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            "Remote image exceeds maximum allowed size "
+                            f"of {_MAX_REMOTE_IMAGE_BYTES} bytes."
+                        ),
+                    )
+                chunks.append(chunk)
+            return base64.b64encode(b"".join(chunks)).decode("ascii")
+    raise HTTPException(
+        status_code=400,
+        detail="Image URL exceeded maximum redirect limit.",
+    )
 
 
 def _forced_function_name(
@@ -198,11 +376,48 @@ def resolve_tool_choice(
     return named, tool_choice
 
 
+def reject_native_document_attachments(request: ChatCompletionRequest) -> None:
+    """Reject document parts before native history normalization or other I/O.
+
+    Args:
+        request: A native chat or Steward request, with any supported history shape.
+
+    Raises:
+        HTTPException: A document attachment requires a supporting capability.
+    """
+    for message in request.messages:
+        if isinstance(message.content, ChatCompletionMessageFile) or (
+            isinstance(message.content, list)
+            and any(
+                isinstance(part, ChatCompletionMessageFile) for part in message.content
+            )
+        ):
+            raise HTTPException(
+                400, "This native inference path does not accept document attachments"
+            )
+
+
 async def chat_request_to_text_generation(
     request: ChatCompletionRequest,
     *,
     model_card: ModelCard | None = None,
 ) -> TextGenerationTaskParams:
+    """Normalize native chat history, tools and images into task parameters.
+
+    Args:
+        request: The chat request; document attachments are refused.
+        model_card: Optional model truth used to resolve reasoning controls.
+
+    Returns:
+        Text/vision task parameters preserving message and tool history.
+
+    Raises:
+        HTTPException: Documents or invalid tool choices cannot be served.
+
+    Remote image URLs may be fetched after unsupported input is rejected.
+    """
+    # Reject files before normalization can fetch an earlier remote image.
+    reject_native_document_attachments(request)
     # Resolved before message normalization on purpose: normalization may
     # fetch HTTP images, and a request whose forced tool choice is invalid
     # must get its documented 400 without first paying (or failing on) that
@@ -235,12 +450,16 @@ async def chat_request_to_text_generation(
                     images.append(extract_base64_from_data_url(url))
                 has_images = True
             content = ""
+        elif isinstance(msg.content, ChatCompletionMessageFile):
+            raise HTTPException(
+                400, "This native inference path does not accept document attachments"
+            )
         else:
             text_parts: list[str] = []
             for part in msg.content:
                 if isinstance(part, ChatCompletionMessageText):
                     text_parts.append(part.text)
-                else:
+                elif isinstance(part, ChatCompletionMessageImageUrl):
                     url = part.image_url.get("url", "")
                     if url:
                         if url.startswith(("http://", "https://")):
@@ -248,6 +467,11 @@ async def chat_request_to_text_generation(
                         else:
                             images.append(extract_base64_from_data_url(url))
                         has_images = True
+                else:
+                    raise HTTPException(
+                        400,
+                        "This native inference path does not accept document attachments",
+                    )
             content = "\n".join(text_parts)
 
         # Extract system message as instructions
@@ -336,6 +560,9 @@ async def chat_request_to_text_generation(
         stream=request.stream,
         tools=resolved_tools,
         tool_choice=resolved_tool_choice,
+        parallel_tool_calls=(
+            request.parallel_tool_calls if resolved_tools else None
+        ),
         reasoning_effort=resolved_effort,
         enable_thinking=resolved_thinking,
         chat_template_messages=chat_template_messages
@@ -391,7 +618,9 @@ def chunk_to_response(
     """Convert a TokenChunk to one streaming chat-completion chunk."""
     # Build logprobs if available
     logprobs: Logprobs | None = None
-    if chunk.logprob is not None:
+    if chunk.logprobs_content:
+        logprobs = Logprobs(content=list(chunk.logprobs_content))
+    elif chunk.logprob is not None:
         logprobs = Logprobs(
             content=[
                 LogprobsContentItem(
@@ -567,7 +796,9 @@ async def collect_chat_response(
                     thinking_parts.append(chunk.text)
                 else:
                     text_parts.append(chunk.text)
-                if chunk.logprob is not None:
+                if chunk.logprobs_content:
+                    logprobs_content.extend(chunk.logprobs_content)
+                elif chunk.logprob is not None:
                     logprobs_content.append(
                         LogprobsContentItem(
                             token=chunk.text,

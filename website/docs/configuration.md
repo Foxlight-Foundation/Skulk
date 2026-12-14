@@ -98,6 +98,25 @@ smaller than the default included. The change applies to the next placement;
 running models keep the window they loaded with. MLX grows its cache per request
 and is not affected.
 
+## Add-on engines
+
+An add-on engine is an engine that is not part of Skulk. A machine installs one
+by itself the first time a model placed there needs it. Expand **Add-on
+engines** to change two settings, which apply to every machine:
+
+- **Use add-on engines** is on by default. When you turn it off, every machine
+  stops using its add-on engines within about a minute and installs no new
+  ones. The engines stay on disk, and a model already running on one keeps
+  running until you stop it.
+- **Install test builds** is off by default. When on, machines also install
+  engine builds that are still being tested. An engine a machine already has is
+  never replaced by this setting.
+
+**Engines on your machines** in the same section opens the list of add-on
+engines per machine, where you can switch a machine to another build it already
+has or remove one. [Add-on engines](add-on-engines) explains first use, how
+Skulk chooses an engine, and what happens when an engine refuses a model.
+
 ## HuggingFace
 
 Expand **HuggingFace**, enter **API Token**, and choose **Save changes**. A token
@@ -134,6 +153,27 @@ This setting enables the Skulk conversation; it does not approve proposed
 operations or purchases. Plugin proposal configuration and explicit approval
 remain separate. See [Talk to Skulk](steward) and
 [Capabilities and plugins](capability-nodes).
+
+## Restart recovery
+
+**Bring models back after a restart** is on by default. After a reboot or a
+whole-cluster restart, Skulk places the models that were running again, on the
+same machines when they are back and otherwise wherever they fit. A model you
+stopped before the restart stays stopped, and one that no longer fits is
+reported in the placement failure history instead of being retried. While it
+runs, the dashboard shows how many models are coming back.
+
+The same setting covers a restart of one machine while the rest of the cluster
+keeps running. Skulk removes the models on a machine that has been gone for
+about a minute. When that machine is back within ten minutes, Skulk places
+those models on it again. It does not move them to another machine, and it
+leaves a model alone that you placed again yourself in the meantime.
+
+Turning it off means models stay stopped after a restart until you place them
+again; steward proposal history still survives the restart. Skulk keeps
+recording what runs either way, so turning it back on applies from the next
+restart. The choice is synced to every node. To turn the whole feature off on one machine at
+launch, set `SKULK_NO_RESTART_RECOVERY=1`.
 
 ## Telemetry
 

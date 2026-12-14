@@ -26,9 +26,13 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from typing import Literal
+from typing import Literal, final
 
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from skulk.extensions.managed_limits import MAX_MANAGED_DESCRIPTORS
+from skulk.extensions.native_contracts import NativeDescriptor
+from skulk.extensions.native_inference_contracts import InferenceDescriptor
 
 CapabilityIoMode = Literal[
     "unary", "server_streaming", "client_streaming", "bidirectional"
@@ -161,21 +165,13 @@ class CapabilityDescriptor(BaseModel):
         needs_input_chunks = self.io_mode in ("client_streaming", "bidirectional")
         needs_output_chunks = self.io_mode in ("server_streaming", "bidirectional")
         if needs_input_chunks and self.input_chunk_schema is None:
-            raise ValueError(
-                f"io_mode {self.io_mode!r} requires input_chunk_schema"
-            )
+            raise ValueError(f"io_mode {self.io_mode!r} requires input_chunk_schema")
         if not needs_input_chunks and self.input_chunk_schema is not None:
-            raise ValueError(
-                f"io_mode {self.io_mode!r} forbids input_chunk_schema"
-            )
+            raise ValueError(f"io_mode {self.io_mode!r} forbids input_chunk_schema")
         if needs_output_chunks and self.output_chunk_schema is None:
-            raise ValueError(
-                f"io_mode {self.io_mode!r} requires output_chunk_schema"
-            )
+            raise ValueError(f"io_mode {self.io_mode!r} requires output_chunk_schema")
         if not needs_output_chunks and self.output_chunk_schema is not None:
-            raise ValueError(
-                f"io_mode {self.io_mode!r} forbids output_chunk_schema"
-            )
+            raise ValueError(f"io_mode {self.io_mode!r} forbids output_chunk_schema")
         return self
 
     @property
@@ -184,7 +180,9 @@ class CapabilityDescriptor(BaseModel):
         return f"{self.id}@{self.version}"
 
 
-def descriptor_revision(descriptor: CapabilityDescriptor) -> str:
+def descriptor_revision(
+    descriptor: CapabilityDescriptor | NativeDescriptor | InferenceDescriptor,
+) -> str:
     """Content digest of a descriptor, detecting any drift in its shape.
 
     Calls carry this revision alongside ``id@version`` so discovery and
@@ -197,8 +195,11 @@ def descriptor_revision(descriptor: CapabilityDescriptor) -> str:
         descriptor: The descriptor to digest.
 
     Returns:
-        A short hex SHA-256 digest of the canonical JSON form.
+        The legacy sixteen-character canonical SHA-256 digest, or the full
+        domain-separated native descriptor identity for an explicit native view.
     """
+    if isinstance(descriptor, (NativeDescriptor, InferenceDescriptor)):
+        return descriptor.revision
     canonical = json.dumps(
         descriptor.model_dump(mode="json"),
         sort_keys=True,
@@ -206,3 +207,65 @@ def descriptor_revision(descriptor: CapabilityDescriptor) -> str:
         ensure_ascii=True,
     )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+@final
+class RegisteredCapabilitySummary(BaseModel):
+    """One bounded declared operation; its digest locates the full contract."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+    qualified_id: str = Field(max_length=256, description="Declared id@version.")
+    revision: str = Field(
+        pattern=r"^(?:[a-f0-9]{16}|[a-f0-9]{64})$",
+        description="Exact legacy or full native descriptor digest.",
+    )
+    title: str = Field(max_length=128, description="Bounded declared title.")
+    purpose: str = Field(
+        max_length=256, description="Bounded declared purpose, possibly shortened."
+    )
+    io_mode: CapabilityIoMode = Field(description="Declared invocation media contract.")
+
+
+@final
+class InstalledCapabilityRegistration(BaseModel):
+    """Declared contracts from selected staged metadata, independent of readiness.
+
+    This display record grants no authority. Its purpose and operations are the
+    descriptor descriptions and schemas; requirements retain declared runtime
+    constraints, never current settings or credential values.
+    """
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+    capabilities: tuple[RegisteredCapabilitySummary, ...] = Field(
+        max_length=MAX_MANAGED_DESCRIPTORS,
+        description="Installed operation purposes, versions and contract digests. Full schemas require an exact-capability read.",
+    )
+    skulk_requires: str = Field(
+        max_length=128, description="Declared Skulk version range."
+    )
+    python_requires: str = Field(
+        max_length=128, description="Declared Python version range."
+    )
+    platforms: tuple[str, ...] = Field(
+        max_length=3, description="Declared runtime platforms."
+    )
+    configuration_required: bool = Field(
+        default=False,
+        description="Whether the installed manifest declares ordinary configuration.",
+    )
+    required_credential_ids: tuple[str, ...] = Field(
+        default=(),
+        max_length=16,
+        description="Declared required credential identifiers only; no values, fingerprints, configuration or backend paths.",
+    )
+
+    @model_validator(mode="after")
+    def bounded_contracts(self) -> "InstalledCapabilityRegistration":
+        """Reject ambiguous or oversized contracts without using them for admission."""
+        if len({value.qualified_id for value in self.capabilities}) != len(
+            self.capabilities
+        ):
+            raise ValueError("ambiguous installed contracts")
+        if len(self.model_dump_json().encode()) > 8192:
+            raise ValueError("installed contracts exceed metadata bound")
+        return self

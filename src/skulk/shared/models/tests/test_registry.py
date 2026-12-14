@@ -299,6 +299,86 @@ def test_registry_skips_a_card_whose_vocabulary_this_build_lacks() -> None:
         registry_model_cards(RegistryCatalog.model_validate(wrong_shape, strict=False))
 
 
+def test_registry_skips_a_card_this_release_is_too_old_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A signed card whose min_skulk_version is above this build is skipped.
+
+    Like unknown vocabulary, it must not take the rest of the signed catalog
+    away; a card whose floor this build meets loads as usual."""
+    from loguru import logger
+
+    def this_release() -> str:
+        return "2.0.3"
+
+    monkeypatch.setattr(model_cards_module, "get_skulk_version", this_release)
+    monkeypatch.setattr(model_cards_module, "_card_floor_warnings", set[tuple[str, str]]())
+    payload = _with_second_card(
+        cast("dict[str, object]", json.loads(_catalog_payload())),
+        f"card_{'w' * 52}",
+        "org/needs-newer",
+        min_skulk_version="9.0",
+    )
+    payload = _with_second_card(
+        payload,
+        f"card_{'v' * 52}",
+        "org/needs-this-release",
+        min_skulk_version="2.0.3",
+    )
+    warnings: list[str] = []
+    handler = logger.add(lambda message: warnings.append(str(message)), level="WARNING")
+    try:
+        loaded = registry_model_cards(RegistryCatalog.model_validate(payload, strict=False))
+    finally:
+        logger.remove(handler)
+    assert sorted(str(card.model_id) for card in loaded) == [
+        "org/multi-gguf@q4-k-m",
+        "org/needs-this-release",
+    ]
+    assert any(
+        "card_" + "w" * 52 in line and "requires Skulk 9.0 or newer" in line
+        for line in warnings
+    )
+
+
+def test_installed_card_this_release_is_too_old_for_is_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An installed record needing a newer release is neither cached nor served."""
+
+    def this_release() -> str:
+        return "2.0.3"
+
+    monkeypatch.setattr(model_cards_module, "get_skulk_version", this_release)
+    monkeypatch.setattr(model_cards_module, "_card_floor_warnings", set[tuple[str, str]]())
+    served = registry_model_cards(
+        RegistryCatalog.model_validate_json(_catalog_payload(), strict=False)
+    )[0]
+    floored = served.model_copy(update={"min_skulk_version": "9.0"})
+    artifact = tmp_path / served.model_id.normalize()
+    artifact.mkdir()
+    (artifact / "model-Q4_K_M.gguf").write_bytes(b"weights")
+    for name in (
+        "_card_cache",
+        "_installed_card_cache",
+        "_installed_current_registry_ids",
+        "_installed_card_mutation_versions",
+    ):
+        monkeypatch.setattr(model_cards_module, name, {})
+
+    model_cards_module._apply_installed_card_snapshot(
+        [build_installed_card_record(artifact, floored)], 0
+    )
+    assert model_cards_module.get_installed_card_record(served.model_id) is None
+    assert model_cards_module.get_card(served.model_id) is None
+
+    # The same record without a floor is served, so the skip above is the floor.
+    model_cards_module._apply_installed_card_snapshot(
+        [build_installed_card_record(artifact, served)], 0
+    )
+    assert model_cards_module.get_card(served.model_id) == served
+
+
 def test_registry_checks_bundle_agreement_before_skipping_unknown_vocabulary() -> None:
     """A card this build cannot read still cannot carry a mismatched bundle."""
     payload = _with_second_card(
@@ -720,19 +800,6 @@ def test_registry_rejects_catalog_metadata_outside_card_identity() -> None:
         registry_model_cards(catalog)
 
 
-def test_offline_mode_disables_registry_network_refresh(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Air-gapped nodes use bundled cards without contacting public TUF."""
-    from skulk.shared import constants
-
-    monkeypatch.delenv("SKULK_TESTS", raising=False)
-    monkeypatch.setattr(model_cards_module, "SKULK_MODEL_REGISTRY_ENABLED", True)
-    monkeypatch.setattr(constants, "SKULK_OFFLINE", True)
-
-    assert not model_cards_module._registry_enabled()
-
-
 @pytest.mark.asyncio
 async def test_air_gap_restart_loads_installed_card_without_registry_lkg(
     tmp_path: Path,
@@ -1132,11 +1199,63 @@ def test_client_retains_hash_bound_engine_support_for_offline_clusters(
 
 def test_embedded_roots_match_release_resources() -> None:
     """Package and frozen-app trust anchors cannot drift independently."""
-    package_root = registry_module.EMBEDDED_REGISTRY_ROOT.read_bytes()
-    release_root = (
-        Path(__file__).parents[5] / "resources/model_registry/root.json"
-    ).read_bytes()
-    assert package_root == release_root
+    resources = Path(__file__).parents[5] / "resources/model_registry"
+    assert (
+        registry_module.EMBEDDED_REGISTRY_ROOT.read_bytes()
+        == (resources / "root.json").read_bytes()
+    )
+    assert (
+        registry_module.REGISTRY_PROOF_ANCHOR.read_bytes()
+        == (resources / "1.root.json").read_bytes()
+    )
+
+
+def test_shipped_root_history_is_a_consecutive_signed_chain() -> None:
+    """Every shipped root is signed by its predecessor and itself; the newest starts refreshes."""
+    from tuf.api.metadata import (
+        Metadata,
+        Root,  # pyright: ignore[reportPrivateImportUsage]
+    )
+
+    history = [
+        Metadata[Root].from_bytes(path.read_bytes())
+        for path in registry_module.EMBEDDED_REGISTRY_ROOT_HISTORY
+    ]
+    assert [item.signed.version for item in history] == list(range(1, len(history) + 1))
+    for previous, successor in zip(history, history[1:], strict=False):
+        previous.signed.verify_delegate(
+            "root", successor.signed_bytes, successor.signatures
+        )
+        successor.signed.verify_delegate(
+            "root", successor.signed_bytes, successor.signatures
+        )
+    assert (
+        registry_module.EMBEDDED_REGISTRY_ROOT_HISTORY[-1]
+        is registry_module.EMBEDDED_REGISTRY_ROOT
+    )
+    assert (
+        registry_module.EMBEDDED_REGISTRY_ROOT_HISTORY[0]
+        is registry_module.REGISTRY_PROOF_ANCHOR
+    )
+    assert sorted(registry_module.shipped_registry_roots()) == list(
+        range(1, len(history) + 1)
+    )
+
+
+def test_a_root_chain_cannot_substitute_a_shipped_root() -> None:
+    """A retired root key's alternative successor is refused; newer roots pass."""
+    shipped = registry_module.shipped_registry_roots()
+    newest = max(shipped)
+    registry_module.check_root_chain_against_shipped(shipped.values())
+    document = cast(dict[str, dict[str, object]], json.loads(shipped[newest]))
+    document["signed"]["expires"] = "2099-01-01T00:00:00Z"
+    forged = json.dumps(document).encode()
+    with pytest.raises(ValueError, match="differs from the root this release ships"):
+        registry_module.check_root_chain_against_shipped((forged,))
+    document["signed"]["version"] = newest + 1
+    registry_module.check_root_chain_against_shipped((json.dumps(document).encode(),))
+    with pytest.raises(ValueError, match="integer version"):
+        registry_module.check_root_chain_against_shipped((b'{"signed": {}}',))
 
 
 @pytest.mark.asyncio
@@ -1664,6 +1783,99 @@ def test_signed_header_projects_geometry_without_changing_canonical_card() -> No
     )
 
 
+_QWEN4_GEOMETRY = {
+    "attention_layers": 10,
+    "recurrent_layers": 30,
+    "nextn_layers": 0,
+    "key_width": 768,
+    "value_width": 512,
+    "convolution_width": 24576,
+    "recurrent_width": 524288,
+    "extra_state_width": 73728,
+}
+
+
+def _qwen4_catalog() -> RegistryCatalog:
+    """A signed card that declares the Qwen 4 geometry its header evidence cannot."""
+    document = cast(
+        "dict[str, list[dict[str, dict[str, object]]]]", json.loads(_catalog_payload())
+    )
+    document["cards"][0]["card"] |= {
+        "n_layers": 40,
+        "hidden_size": 2048,
+        "gguf_cache_geometry": _QWEN4_GEOMETRY,
+    }
+    return RegistryCatalog.model_validate_json(json.dumps(document), strict=False)
+
+
+def _qwen4_header_metadata() -> RegistryGgufMetadata:
+    """The fields the signed evidence format can hold for a Qwen 4 header."""
+    document = cast(
+        "dict[str, dict[str, dict[str, dict[str, object]]]]",
+        json.loads(_gguf_metadata_payload()),
+    )
+    document["artifacts"][f"card_{'a' * 52}"]["header"] |= {
+        "architecture": "qwen4exp",
+        "scalars": {
+            "block_count": 40,
+            "embedding_length": 2048,
+            "attention.head_count_kv": 2,
+            "attention.key_length": 256,
+            "attention.value_length": 256,
+            "full_attention_interval": 4,
+            "ssm.conv_kernel": 4,
+            "ssm.inner_size": 4096,
+            "ssm.state_size": 128,
+            "ssm.group_count": 16,
+        },
+        "has_recurrent_layer_override": True,
+    }
+    return RegistryGgufMetadata.model_validate_json(json.dumps(document))
+
+
+def test_signed_card_declares_the_geometry_its_header_evidence_cannot() -> None:
+    """Qwen 4's layer vector and indexer width are not in the evidence format."""
+    catalog = _qwen4_catalog()
+    card = registry_model_cards(catalog)[0]
+    assert card.gguf_cache_geometry is not None
+    assert card.gguf_cache_geometry.model_dump() == _QWEN4_GEOMETRY
+    # Evidence that cannot resolve the layout must not erase the declaration.
+    with_evidence = registry_model_cards(
+        catalog.with_gguf_metadata(_qwen4_header_metadata())
+    )[0]
+    assert with_evidence.registry_gguf_metadata is not None
+    assert with_evidence.gguf_cache_geometry == card.gguf_cache_geometry
+    assert with_evidence.n_layers == 40
+    assert ModelCard.model_validate_json(with_evidence.model_dump_json()) == (
+        with_evidence
+    )
+
+
+def test_resolvable_header_evidence_still_overrides_a_card_declaration() -> None:
+    """Where the evidence resolves a layout, it decides, as before."""
+    document = cast(
+        "dict[str, list[dict[str, dict[str, object]]]]", json.loads(_catalog_payload())
+    )
+    document["cards"][0]["card"]["gguf_cache_geometry"] = _QWEN4_GEOMETRY | {
+        "attention_layers": 2,
+        "recurrent_layers": 2,
+        "extra_state_width": 0,
+    }
+    catalog = RegistryCatalog.model_validate_json(json.dumps(document), strict=False)
+    metadata = RegistryGgufMetadata.model_validate_json(_gguf_metadata_payload())
+    card = registry_model_cards(catalog.with_gguf_metadata(metadata))[0]
+    assert card.gguf_cache_geometry is not None
+    assert card.gguf_cache_geometry.attention_layers == 8
+    assert card.gguf_cache_geometry.recurrent_layers == 24
+    with pytest.raises(ValueError, match="disagrees with signed header evidence"):
+        ModelCard.model_validate(
+            card.model_dump()
+            | {"gguf_cache_geometry": card.gguf_cache_geometry.model_copy(
+                update={"key_width": 1}
+            )}
+        )
+
+
 @pytest.mark.parametrize("field", ["repository", "revision", "selected_file"])
 def test_header_metadata_rejects_cross_artifact_binding(field: str) -> None:
     """A same-name artifact or copied card ID cannot supply another file's geometry."""
@@ -1846,11 +2058,23 @@ class _CatalogState:
             model_cards_module._installed_current_registry_ids
         )
         self.current = dict(model_cards_module._registry_current_cards)
-        self.store = dict(model_cards_module._store_installed_identities)
+        self.store = dict(model_cards_module._store_installed_cards)
+        self.dirty = model_cards_module._card_cache_dirty
 
     @classmethod
     def capture(cls) -> "_CatalogState":
         return cls()
+
+    @classmethod
+    def capture_and_clear(cls) -> "_CatalogState":
+        """Capture the caches and leave them empty for one test."""
+        saved = cls()
+        model_cards_module._card_cache.clear()
+        model_cards_module._installed_card_cache.clear()
+        model_cards_module._installed_current_registry_ids.clear()
+        model_cards_module._registry_current_cards.clear()
+        model_cards_module._store_installed_cards.clear()
+        return saved
 
     def restore(self) -> None:
         model_cards_module._card_cache.clear()
@@ -1863,8 +2087,19 @@ class _CatalogState:
         )
         model_cards_module._registry_current_cards.clear()
         model_cards_module._registry_current_cards.update(self.current)
-        model_cards_module._store_installed_identities.clear()
-        model_cards_module._store_installed_identities.update(self.store)
+        model_cards_module._store_installed_cards.clear()
+        model_cards_module._store_installed_cards.update(self.store)
+        model_cards_module._card_cache_dirty = self.dirty
+
+
+def _installed_copy(tmp_path: Path, name: str, card: ModelCard) -> InstalledCardRecord:
+    """Write one complete copy of ``card`` and return its installed record."""
+    artifact = tmp_path / name
+    artifact.mkdir()
+    (artifact / "model-Q4_K_M.gguf").write_bytes(b"weights")
+    if card.source_revision is not None:
+        (artifact / ".skulk-source-revision").write_text(f"{card.source_revision}\n")
+    return build_installed_card_record(artifact, card)
 
 
 def _stale_and_current(tmp_path: Path) -> tuple[ModelCard, ModelCard, InstalledCardRecord]:
@@ -1872,11 +2107,7 @@ def _stale_and_current(tmp_path: Path) -> tuple[ModelCard, ModelCard, InstalledC
         RegistryCatalog.model_validate_json(_catalog_payload(), strict=False)
     )[0]
     stale = current.model_copy(update={"registry_card_id": f"card_{'z' * 52}"})
-    artifact = tmp_path / "staged-stale"
-    artifact.mkdir()
-    (artifact / "model-Q4_K_M.gguf").write_bytes(b"old weights")
-    (artifact / ".skulk-source-revision").write_text(f"{stale.source_revision}\n")
-    return current, stale, build_installed_card_record(artifact, stale)
+    return current, stale, _installed_copy(tmp_path, "staged-stale", stale)
 
 
 @pytest.mark.parametrize("store_holds", ["current", "stale", "nothing"])
@@ -1891,23 +2122,14 @@ def test_an_update_the_store_committed_supersedes_a_stale_staged_copy(
     generation (or none) leaves the node's own installed generation active.
     """
     current, stale, record = _stale_and_current(tmp_path)
-    saved = _CatalogState.capture()
-    model_cards_module._card_cache.clear()
-    model_cards_module._installed_card_cache.clear()
-    model_cards_module._installed_current_registry_ids.clear()
-    model_cards_module._registry_current_cards.clear()
-    model_cards_module._store_installed_identities.clear()
+    saved = _CatalogState.capture_and_clear()
     model_cards_module._registry_current_cards[current.model_id] = current
     model_cards_module._card_cache[current.model_id] = current
-    held = {
-        "current": current.registry_card_id,
-        "stale": stale.registry_card_id,
-        "nothing": None,
-    }[store_holds]
+    held = {"current": current, "stale": stale, "nothing": None}[store_holds]
     try:
         if held is not None:
-            model_cards_module.record_store_installed_identities(
-                {current.model_id: str(held)}
+            model_cards_module.record_store_installed_cards(
+                {current.model_id: _installed_copy(tmp_path, "store", held)}
             )
         # The node's inventory pass re-registers the staged copy it finds.
         model_cards_module.register_installed_card_record(record)
@@ -1920,18 +2142,144 @@ def test_an_update_the_store_committed_supersedes_a_stale_staged_copy(
         saved.restore()
 
 
+def test_a_node_with_no_copy_places_with_the_card_the_store_holds(
+    tmp_path: Path,
+) -> None:
+    """Every node uses the store's generation, not only nodes that hold a copy.
+
+    The registry published a newer card for a model the store already holds.
+    A node with no copy of its own used the newer card while the store host
+    used the store's, and the master refused every launch between the two.
+    """
+    current, stale, _ = _stale_and_current(tmp_path)
+    store_record = _installed_copy(tmp_path, "store", stale)
+    saved = _CatalogState.capture_and_clear()
+    model_cards_module._registry_current_cards[current.model_id] = current
+    model_cards_module._card_cache[current.model_id] = current
+    try:
+        model_cards_module.record_store_installed_cards(
+            {current.model_id: store_record}
+        )
+        # Applied at once, and again by the rebuild the read asks for.
+        assert model_cards_module.get_card(current.model_id) == stale
+        assert model_cards_module._card_cache_dirty is True
+        # The newer signed card stays known as the update on offer.
+        assert model_cards_module.get_current_registry_card(current.model_id) == current
+
+        # The store takes the update: the node follows it.
+        model_cards_module.record_store_installed_cards(
+            {current.model_id: _installed_copy(tmp_path, "store-new", current)}
+        )
+        assert model_cards_module.get_card(current.model_id) == current
+
+        # The store drops the model: the registry's card is the card again.
+        model_cards_module.record_store_installed_cards(
+            {current.model_id: store_record}
+        )
+        assert model_cards_module.get_card(current.model_id) == stale
+        model_cards_module.record_store_installed_cards({})
+        assert model_cards_module.get_card(current.model_id) == current
+    finally:
+        saved.restore()
+
+
+def test_a_staged_copy_of_another_generation_does_not_outrank_the_store(
+    tmp_path: Path,
+) -> None:
+    """A node's copy that is newer than the store's does not win either."""
+    current, stale, _ = _stale_and_current(tmp_path)
+    own_copy = _installed_copy(tmp_path, "staged-current", current)
+    saved = _CatalogState.capture_and_clear()
+    model_cards_module._registry_current_cards[current.model_id] = current
+    try:
+        model_cards_module.register_installed_card_record(own_copy)
+        assert model_cards_module.get_card(current.model_id) == current
+
+        model_cards_module.record_store_installed_cards(
+            {current.model_id: _installed_copy(tmp_path, "store", stale)}
+        )
+        assert model_cards_module.get_card(current.model_id) == stale
+        # A later registration of the same copy changes nothing.
+        model_cards_module.register_installed_card_record(own_copy)
+        assert model_cards_module.get_card(current.model_id) == stale
+
+        # When the store drops the model the node's own copy is active again.
+        model_cards_module.record_store_installed_cards({})
+        assert model_cards_module.get_card(current.model_id) == current
+    finally:
+        saved.restore()
+
+
+def test_a_custom_card_outranks_the_store_and_a_custom_store_copy_is_ignored(
+    tmp_path: Path,
+) -> None:
+    """The store never replaces an operator's override or supplies one."""
+    current, stale, _ = _stale_and_current(tmp_path)
+    override = current.model_copy(
+        update={
+            "is_custom": True,
+            "registry_card_id": None,
+            "registry_snapshot_id": None,
+            "registry_provenance": None,
+        }
+    )
+    other = ModelId("org/custom-only")
+    custom_store_card = override.model_copy(update={"model_id": other})
+    custom_store_copy = _installed_copy(tmp_path, "store-custom", custom_store_card)
+    assert custom_store_copy.verification == "custom"
+    saved = _CatalogState.capture_and_clear()
+    model_cards_module._registry_current_cards[current.model_id] = current
+    model_cards_module._card_cache[current.model_id] = override
+    try:
+        model_cards_module.record_store_installed_cards(
+            {
+                current.model_id: _installed_copy(tmp_path, "store", stale),
+                other: custom_store_copy,
+            }
+        )
+        assert model_cards_module.get_card(current.model_id) == override
+        assert model_cards_module.get_card(other) is None
+    finally:
+        saved.restore()
+
+
+def test_a_store_card_this_build_is_too_old_for_is_not_adopted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A node below a card's release floor does not take that card from the store."""
+    current, stale, _ = _stale_and_current(tmp_path)
+
+    def too_new(card: ModelCard) -> str | None:
+        return "needs a newer release" if card == stale else None
+
+    monkeypatch.setattr(model_cards_module, "card_requires_newer_skulk", too_new)
+    saved = _CatalogState.capture_and_clear()
+    model_cards_module._registry_current_cards[current.model_id] = current
+    model_cards_module._card_cache[current.model_id] = current
+    try:
+        model_cards_module.record_store_installed_cards(
+            {current.model_id: _installed_copy(tmp_path, "store", stale)}
+        )
+        assert model_cards_module.get_card(current.model_id) == current
+    finally:
+        saved.restore()
+
+
 async def test_startup_scan_follows_the_store_over_a_stale_installed_copy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The directory scan applies the same rule as a live registration."""
     current, stale, record = _stale_and_current(tmp_path)
     write_installed_card(tmp_path / "staged-stale", record)
-    saved = _CatalogState.capture()
-    model_cards_module._card_cache.clear()
-    model_cards_module._installed_card_cache.clear()
-    model_cards_module._installed_current_registry_ids.clear()
-    model_cards_module._registry_current_cards.clear()
-    model_cards_module._store_installed_identities.clear()
+    store_root = tmp_path.parent / f"{tmp_path.name}-store"
+    store_root.mkdir()
+    other = current.model_copy(
+        update={
+            "model_id": ModelId("org/store-only"),
+            "registry_card_id": f"card_{'y' * 52}",
+        }
+    )
+    saved = _CatalogState.capture_and_clear()
     model_cards_module._registry_current_cards[current.model_id] = current
     monkeypatch.setattr(constants_module, "SKULK_MODELS_DIR", tmp_path)
     monkeypatch.setattr(constants_module, "SKULK_MODELS_PATH", None)
@@ -1939,10 +2287,87 @@ async def test_startup_scan_follows_the_store_over_a_stale_installed_copy(
         await model_cards_module._refresh_installed_cards()
         assert model_cards_module.get_card(current.model_id) == stale
 
-        model_cards_module.record_store_installed_identities(
-            {current.model_id: str(current.registry_card_id)}
+        model_cards_module.record_store_installed_cards(
+            {
+                current.model_id: _installed_copy(store_root, "store", current),
+                other.model_id: _installed_copy(store_root, "store-only", other),
+            }
         )
+        # A rebuild starts from the signed cards alone; the scan puts the
+        # store's generations back, the one this node holds no copy of too.
+        model_cards_module._card_cache.clear()
         await model_cards_module._refresh_installed_cards()
         assert model_cards_module.get_card(current.model_id) == current
+        assert model_cards_module.get_card(other.model_id) == other
     finally:
         saved.restore()
+
+
+def test_registry_metadata_carries_a_licence_and_tolerates_new_fields() -> None:
+    """A licence is optional metadata; a field this build lacks is ignored."""
+    payload = cast("dict[str, object]", json.loads(_catalog_payload()))
+    metadata = cast("dict[str, dict[str, object]]", payload["card_metadata"])
+    entry = metadata[f"card_{'a' * 52}"]
+    entry["license"] = "apache-2.0"
+    entry["a_field_from_a_newer_registry"] = {"anything": True}
+    catalog = RegistryCatalog.model_validate_json(json.dumps(payload))
+    parsed = catalog.card_metadata[f"card_{'a' * 52}"]
+    assert parsed.license == "apache-2.0"
+    assert registry_model_cards(catalog)
+
+    entry["license"] = "Not An Identifier"
+    with pytest.raises(ValueError):
+        RegistryCatalog.model_validate_json(json.dumps(payload))
+
+
+async def test_failed_refresh_keeps_the_last_verified_engine_support(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A node that cannot read the registry keeps its verified support claims.
+
+    The support matrix is what makes an installed engine package eligible for
+    an installed model whose card does not name it, so losing it on a failed
+    refresh would stop that model launching though both are still installed.
+    """
+    support = RegistryEngineSupport.model_validate_json(
+        _engine_support_payload(), strict=False
+    )
+
+    class UnreachableClient:
+        def load_catalog(self, _catalog_validator: object = None) -> RegistryCatalog:
+            raise ConnectionError("registry unreachable")
+
+        def load_cached_engine_support(self) -> RegistryEngineSupport:
+            return support
+
+    monkeypatch.setattr(model_cards_module, "_registry_enabled", lambda: True)
+    monkeypatch.setattr(model_cards_module, "_registry_client", UnreachableClient())
+    monkeypatch.setattr(model_cards_module, "_registry_engine_support", ())
+    monkeypatch.setattr(model_cards_module, "_registry_current_cards", {})
+    monkeypatch.setattr(model_cards_module, "_card_cache", {})
+    monkeypatch.delenv("SKULK_TESTS", raising=False)
+
+    assert await model_cards_module._load_cards_from_registry() is False
+    assert model_cards_module._registry_engine_support == support.active_claims()
+
+
+async def test_failed_refresh_without_a_verified_cache_has_no_support(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no verified copy on disk, a failed refresh leaves no support claims."""
+
+    class UnreachableClient:
+        def load_catalog(self, _catalog_validator: object = None) -> RegistryCatalog:
+            raise ConnectionError("registry unreachable")
+
+        def load_cached_engine_support(self) -> RegistryEngineSupport:
+            raise FileNotFoundError("no verified engine support cache")
+
+    monkeypatch.setattr(model_cards_module, "_registry_enabled", lambda: True)
+    monkeypatch.setattr(model_cards_module, "_registry_client", UnreachableClient())
+    monkeypatch.setattr(model_cards_module, "_registry_current_cards", {})
+    monkeypatch.setattr(model_cards_module, "_card_cache", {})
+    monkeypatch.delenv("SKULK_TESTS", raising=False)
+
+    assert await model_cards_module._load_cards_from_registry() is False
+    assert model_cards_module._registry_engine_support == ()

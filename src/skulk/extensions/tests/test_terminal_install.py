@@ -1080,6 +1080,33 @@ async def test_download_failure_requires_explicit_same_operation_recovery(
         assert sum(isinstance(r, InstallSubmission) for r in fixture.requests) == 1
 
 
+async def test_a_path_found_too_long_after_the_download_is_named_in_the_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stopped install says what to change, when it stops and when it is read again."""
+    from skulk.extensions.runtime_integrity import path_refusal_sentence
+
+    def too_deep_only_with_the_wheels(
+        _generation: Path, _names: tuple[str, ...], wheels: tuple[bytes, ...] = ()
+    ) -> int:
+        return 9 if wheels else 0
+
+    async with journey(tmp_path, monkeypatch) as fixture:
+        monkeypatch.setattr(
+            "skulk.extensions.runtime_install.runtime_path_excess",
+            too_deep_only_with_the_wheels,
+        )
+        with pytest.raises(ValueError, match="explicit recovery"):
+            await fixture.terminal(fixture.fields("y", "y")).run()
+        assert fixture.output.count(path_refusal_sentence(9)) == 1
+        stopped = fixture.manager.downloads[fixture.identifier].current()
+        assert stopped is not None and stopped.path_excess == 9
+        # Reading the retained install later names it again before asking.
+        await fixture.terminal(iter(["n"])).run(fixture.identifier)
+        assert fixture.output.count(path_refusal_sentence(9)) == 2
+        assert fixture.manager.downloads[fixture.identifier].current() == stopped
+
+
 async def test_invalid_source_credential_and_unknown_identifier_are_not_disclosed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1187,6 +1214,22 @@ async def test_the_terminal_names_a_protocol_refusal_from_its_vocabulary() -> No
     catalog_protocol = protocol_refusal({**refusal, "kind": "catalog"})
     assert catalog_protocol is not None
     assert "choose a catalog published for it" in catalog_protocol
+
+
+async def test_the_terminal_names_a_path_that_is_too_long() -> None:
+    """The installer says what to change about the folder, and names no path."""
+    from skulk.extensions.runtime_integrity import path_refusal_sentence
+
+    output: list[str] = []
+
+    async def request(_: ManagerRequest) -> dict[str, JsonValue]:
+        return {"error": "runtime_path_too_long", "excess": 9}
+
+    terminal = TerminalInstaller(request, lambda _: "", lambda _: "", output.append)
+    with pytest.raises(ValueError, match="manager request incomplete"):
+        await terminal.run("managed." + "a" * 32)
+    assert path_refusal_sentence(9) in output
+    assert "9 characters longer than Windows allows" in path_refusal_sentence(9)
 
 
 async def test_the_terminal_names_a_catalog_refusal() -> None:

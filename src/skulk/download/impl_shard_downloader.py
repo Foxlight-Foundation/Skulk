@@ -34,6 +34,7 @@ from skulk.store.installed_cards import (
     companion_owner_matches,
     installed_artifact_directory,
     read_installed_card_with_fallback,
+    verify_installed_card,
     write_installed_card,
 )
 from skulk.store.staging_eviction import MINIMUM_STAGING_FREE_DISK_BYTES
@@ -136,12 +137,8 @@ def _has_local_download_state(model_card: ModelCard) -> bool:
     return any(path.is_file() for path in model_directory.rglob("*"))
 
 
-def skulk_shard_downloader(
-    max_parallel_downloads: int = 8, offline: bool = False
-) -> ShardDownloader:
-    return SingletonShardDownloader(
-        ResumableShardDownloader(max_parallel_downloads, offline=offline)
-    )
+def skulk_shard_downloader(max_parallel_downloads: int = 8) -> ShardDownloader:
+    return SingletonShardDownloader(ResumableShardDownloader(max_parallel_downloads))
 
 
 async def build_base_shard(model_id: ModelId) -> ShardMetadata:
@@ -205,9 +202,8 @@ class SingletonShardDownloader(ShardDownloader):
 
 
 class ResumableShardDownloader(ShardDownloader):
-    def __init__(self, max_parallel_downloads: int = 8, offline: bool = False):
+    def __init__(self, max_parallel_downloads: int = 8):
         self.max_parallel_downloads = max_parallel_downloads
-        self.offline = offline
         self._direct_transfer_lock = asyncio.Lock()
         self.on_progress_callbacks: list[
             Callable[[ShardMetadata, RepoDownloadProgress], Awaitable[None]]
@@ -261,7 +257,6 @@ class ResumableShardDownloader(ShardDownloader):
                     self.on_progress_wrapper,
                     max_parallel_downloads=self.max_parallel_downloads,
                     allow_patterns=allow_patterns,
-                    skip_internet=self.offline,
                     capacity_preflight=preflight,
                     replacement_identity=replacement_identity,
                 )
@@ -270,7 +265,6 @@ class ResumableShardDownloader(ShardDownloader):
                 self.on_progress_wrapper,
                 max_parallel_downloads=self.max_parallel_downloads,
                 allow_patterns=allow_patterns,
-                skip_internet=self.offline,
                 capacity_preflight=preflight,
             )
 
@@ -289,6 +283,7 @@ class ResumableShardDownloader(ShardDownloader):
     async def ensure_shard(
         self, shard: ShardMetadata, config_only: bool = False
     ) -> Path:
+        """Ensure supported shard artifacts, refusing unsupported layouts before effects."""
         bundle_root = (
             shard.model_card.artifact_bundle.root
             if shard.model_card.artifact_bundle is not None
@@ -308,18 +303,19 @@ class ResumableShardDownloader(ShardDownloader):
         # without them is broken), while MTP sidecars and assistants are
         # best-effort (the runtime degrades to run-without-speculation;
         # failures log loudly instead).
-        if not config_only and not self.offline:
+        if not config_only:
             for companion_shard, allow, required in companion_download_specs(
                 shard.model_card
             ):
                 try:
-                    repository = str(companion_shard.model_card.model_id)
+                    alias = str(companion_shard.model_card.model_id)
+                    repository = str(companion_shard.model_card.artifact_repository)
                     role = companion_artifact_role(shard.model_card, repository)
                     replacement_identity = _replacement_identity_for_installed_card(
                         SKULK_MODELS_DIR
                         / companion_shard.model_card.model_id.normalize(),
                         shard.model_card,
-                        artifact_model_id=repository,
+                        artifact_model_id=alias,
                         artifact_role=role,
                     )
                     (
@@ -346,12 +342,25 @@ class ResumableShardDownloader(ShardDownloader):
                             companion_shard.model_card.model_id,
                             companion_path,
                         )
+                        if role == "music_component":
+                            try:
+                                retained = await asyncio.to_thread(read_installed_card_with_fallback, companion_directory)
+                            except (OSError, ValueError):
+                                retained = None
+                            if retained is not None and (
+                                retained.artifact_role == role
+                                and retained.artifact_model_id == alias
+                                and companion_owner_matches(retained, shard.model_card)
+                                and await asyncio.to_thread(verify_installed_card, companion_directory, retained, verify_hashes=True)
+                            ):
+                                register_installed_card_record(retained)
+                                continue
                         record = await asyncio.to_thread(
                             build_installed_card_record,
                             companion_directory,
                             shard.model_card,
                             artifact_role=role,
-                            artifact_model_id=repository,
+                            artifact_model_id=alias,
                             owner_model_id=str(shard.model_card.model_id),
                             owner_card_id=shard.model_card.registry_card_id,
                             artifact_repository=repository,
@@ -423,7 +432,6 @@ class ResumableShardDownloader(ShardDownloader):
                 shard,
                 self.on_progress_wrapper,
                 skip_download=True,
-                skip_internet=self.offline,
             )
 
         semaphore = asyncio.Semaphore(self.max_parallel_downloads)
@@ -460,7 +468,6 @@ class ResumableShardDownloader(ShardDownloader):
             shard,
             self.on_progress_wrapper,
             skip_download=True,
-            skip_internet=self.offline,
         )
         # A base cached before its card declared companion repos
         # (mtp_sidecar_repo / assistant_model_repo) reports complete here and
@@ -468,23 +475,13 @@ class ResumableShardDownloader(ShardDownloader):
         # never fetched (phase-c spec gotcha, flagged on PR #185). Degrade
         # the reported status when a declared companion is missing on disk
         # so the download path runs and pulls it.
-        # Offline mode degrades only for LOAD-BEARING companions (split
-        # vision weights): optional companions can never be fetched there
-        # and load_mlx_items degrades to run-without-speculation, so
-        # degrading for them would turn a perfectly loadable cached base
-        # into DownloadFailed on air-gapped nodes — but a vision model
-        # without its weights is broken and must not report complete.
-        if progress.status == "complete" and self._missing_companion(
-            shard, required_only=self.offline
-        ):
+        if progress.status == "complete" and self._missing_companion(shard):
             return progress.model_copy(update={"status": "in_progress"})
         return progress
 
     @staticmethod
-    def _missing_companion(shard: ShardMetadata, required_only: bool = False) -> bool:
+    def _missing_companion(shard: ShardMetadata) -> bool:
         """True when the card declares a companion repo absent from disk."""
         from skulk.download.download_utils import model_companions_present_on_disk
 
-        return not model_companions_present_on_disk(
-            shard.model_card, required_only=required_only
-        )
+        return not model_companions_present_on_disk(shard.model_card)

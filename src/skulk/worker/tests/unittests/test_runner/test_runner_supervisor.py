@@ -3,7 +3,7 @@ from typing import cast
 
 import anyio
 import pytest
-from anyio import to_thread
+from anyio import WouldBlock, to_thread
 
 from skulk.api.types import ImageGenerationTaskParams
 from skulk.routing.trace_data import TraceDataPacket
@@ -313,10 +313,12 @@ class _ReapTrackingProcess:
     pid = 123
     exitcode = 0
 
-    def __init__(self) -> None:
+    def __init__(self, *, reap_on_join: int = 1) -> None:
         self.joins = 0
+        self.join_timeouts: list[float | None] = []
         self.closed = False
         self._alive = True
+        self._reap_on_join = reap_on_join
 
     def start(self) -> None:
         return None
@@ -326,7 +328,8 @@ class _ReapTrackingProcess:
 
     def join(self, _timeout: float | None = None) -> None:
         self.joins += 1
-        self._alive = False
+        self.join_timeouts.append(_timeout)
+        self._alive = self.joins < self._reap_on_join
 
     def terminate(self) -> None:
         self._alive = False
@@ -349,7 +352,14 @@ class _FailingRealtimeSender:
 
 
 @pytest.mark.asyncio
-async def test_teardown_reaps_runner_process_under_cancellation() -> None:
+@pytest.mark.parametrize("forced", [False, True])
+@pytest.mark.parametrize(
+    ("backend", "expected_grace", "interrupt_grace"),
+    [(None, 5, 5), ("stable_diffusion_cpp-cuda", 50, 5), ("example_engine-cpu", 45, 10)],
+)
+async def test_teardown_reaps_runner_process_under_cancellation(
+    backend: str | None, expected_grace: int, interrupt_grace: int, forced: bool
+) -> None:
     """The runner process must be reaped even when run() is cancelled.
 
     Regression: on a master-election transition the worker is torn down via
@@ -377,9 +387,11 @@ async def test_teardown_reaps_runner_process_under_cancellation() -> None:
         node_id=NodeId("node-a"),
     )
 
-    proc = _ReapTrackingProcess()
+    proc = _ReapTrackingProcess(reap_on_join=2 if forced else 1)
     supervisor = RunnerSupervisor(
-        shard_metadata=bound_instance.bound_shard,
+        shard_metadata=bound_instance.bound_shard.model_copy(
+            update={"resolved_backend": backend}
+        ),
         bound_instance=bound_instance,
         runner_process=cast("mp.Process", cast(object, proc)),
         initialize_timeout=400,
@@ -402,6 +414,9 @@ async def test_teardown_reaps_runner_process_under_cancellation() -> None:
     # despite the cancellation, the teardown must have reaped the process so its
     # GPU memory is reclaimed before the replacement worker admits a new runner.
     assert proc.joins >= 1, "process was not joined during cancelled teardown"
+    assert proc.join_timeouts[0] == expected_grace
+    if forced:
+        assert proc.join_timeouts[1] == interrupt_grace
     assert not proc.is_alive()
     assert proc.closed, "process.close() was skipped during cancelled teardown"
 
@@ -1280,6 +1295,83 @@ async def test_cancelled_task_event_clears_in_progress_and_emits_delete() -> Non
     assert forwarded_delete.task_id == task.task_id
     assert task.task_id not in supervisor.in_progress
     assert task.task_id in supervisor.cancelled
+
+    event_sender.close()
+    with anyio.move_on_after(0.1):
+        await event_receiver.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("terminal", [TaskStatus.Failed, TaskStatus.TimedOut])
+async def test_failed_task_is_remembered_and_never_submitted_again(
+    terminal: TaskStatus,
+) -> None:
+    """A task the runner failed is not sent to the runner a second time.
+
+    The cluster state shows the task as running until the terminal status has
+    made the round trip through the master, so the planner can ask for it
+    again. The runner drops a repeat without acknowledging it, and a second
+    submit therefore waited forever and stopped the worker.
+    """
+    event_sender, event_receiver = channel[Event]()
+    task_sender, task_receiver = mp_channel[Task]()
+    cancel_sender, _ = mp_channel[TaskId]()
+    ev_send, ev_recv = mp_channel[Event]()
+    _, diag_recv = mp_channel[RunnerDiagnosticUpdate]()
+
+    bound_instance: BoundInstance = get_bound_mlx_ring_instance(
+        instance_id=InstanceId("instance-a"),
+        model_id=ModelId("mlx-community/Llama-3.2-1B-Instruct-4bit"),
+        runner_id=RunnerId("runner-a"),
+        node_id=NodeId("node-a"),
+    )
+    supervisor = RunnerSupervisor(
+        shard_metadata=bound_instance.bound_shard,
+        bound_instance=bound_instance,
+        runner_process=cast("mp.Process", cast(object, _DeadProcess())),
+        initialize_timeout=400,
+        _ev_recv=ev_recv,
+        _diag_recv=diag_recv,
+        _task_sender=task_sender,
+        _event_sender=event_sender,
+        _cancel_sender=cancel_sender,
+    )
+    supervisor.status = RunnerRunning()
+    task = TextGeneration(
+        task_id=TaskId("task-a"),
+        instance_id=bound_instance.instance.instance_id,
+        command_id=CommandId("cmd-a"),
+        task_params=TextGenerationTaskParams(
+            model=bound_instance.bound_shard.model_card.model_id,
+            input=[InputMessage(role="user", content="hi")],
+            stream=True,
+        ),
+    )
+    supervisor.in_progress[task.task_id] = task
+    forwarded: Event | None = None
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(supervisor._forward_events)  # pyright: ignore[reportPrivateUsage]
+        ev_send.send(TaskStatusUpdated(task_id=task.task_id, task_status=terminal))
+        forwarded = await event_receiver.receive()
+        tg.cancel_scope.cancel()
+
+    ev_send.close()
+
+    assert isinstance(forwarded, TaskStatusUpdated)
+    assert forwarded.task_status == terminal
+    assert task.task_id not in supervisor.in_progress
+    assert task.task_id in supervisor.failed
+    assert task.task_id not in supervisor.completed
+
+    # The planner asks for the same task again. The submit must return at
+    # once, send nothing to the runner and leave nothing waiting.
+    with anyio.fail_after(2):
+        await supervisor.start_task(task)
+    with pytest.raises(WouldBlock):
+        task_receiver.receive_nowait()
+    assert task.task_id not in supervisor.pending
+    assert task.task_id not in supervisor.in_progress
 
     event_sender.close()
     with anyio.move_on_after(0.1):

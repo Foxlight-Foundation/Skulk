@@ -89,6 +89,7 @@ from skulk.download.download_utils import (
     companion_download_specs,
     create_http_session,
     same_repo_served_draft_files,
+    selected_gguf_group_complete,
 )
 from skulk.download.shard_downloader import ShardDownloader
 from skulk.shared.models.remote_code_approval import require_remote_code_approval
@@ -491,12 +492,20 @@ def _declared_companion_files(
     owner_card: ModelCard | None,
     artifact_role: InstalledArtifactRole,
 ) -> tuple[tuple[str, int | None], ...]:
-    """The exact files, with sizes when known, an owner names from a video companion.
+    """The exact files, with sizes when known, an owner names from an image or video artifact.
 
-    A video companion repository is staged as the files its owning card names
-    from it, not as a model directory, so the ordinary layout probes cannot
-    tell it is complete. Empty for every other artifact.
+    Image and video files are selected by their owning card, so an ordinary
+    model-layout probe cannot prove their completeness. Other artifacts return
+    no additional manifest files.
     """
+    image_card = owner_card or shard.model_card
+    native_files = image_card.native_music_files_for_source(
+        str(shard.model_card.artifact_repository), shard.model_card.source_revision
+    )
+    if native_files and artifact_role in ("base", "music_component"):
+        return tuple((item.path, item.size_bytes) for item in native_files)
+    if image_card.image is not None and artifact_role in ("base", "image_component"):
+        return tuple((item.path, item.size_bytes) for item in image_card.image.files_for_source(str(shard.model_card.artifact_repository), shard.model_card.source_revision))
     if (
         artifact_role != "video_companion"
         or owner_card is None
@@ -672,35 +681,7 @@ def _staged_pinned_gguf_missing(shard: ShardMetadata, directory: Path) -> bool:
     Returns:
         ``True`` when a selected GGUF path is unsafe, absent, or incomplete.
     """
-    pinned = shard.model_card.gguf_file
-    if not pinned:
-        return False
-
-    relative_path = Path(pinned)
-    if relative_path.is_absolute() or ".." in relative_path.parts:
-        return True
-    selected_path = directory.joinpath(*relative_path.parts)
-    if not selected_path.is_file():
-        return True
-
-    stem_parts = selected_path.stem.rsplit("-", 3)
-    if not (
-        len(stem_parts) == 4
-        and stem_parts[1].isdigit()
-        and stem_parts[2] == "of"
-        and stem_parts[3].isdigit()
-    ):
-        return False
-
-    base, index_token, _, total_token = stem_parts
-    total_shards = int(total_token)
-    return any(
-        not (
-            selected_path.parent
-            / (f"{base}-{index:0{len(index_token)}d}-of-{total_token}.gguf")
-        ).is_file()
-        for index in range(1, total_shards + 1)
-    )
+    return not selected_gguf_group_complete(directory, shard.model_card.gguf_file)
 
 
 def _same_repo_draft_files(card: "ModelCard") -> list[str]:
@@ -1419,8 +1400,16 @@ class ModelStoreClient:
                 session.post(url, **post_kwargs) as resp,  # pyright: ignore[reportArgumentType]
             ):
                 if resp.status not in (200, 201):
+                    # Keep the store's own explanation. This message is what
+                    # the node logs and what the master records for a failed
+                    # staging; a bare "HTTP 409" does not say that the store
+                    # holds a newer card than the placement named.
+                    detail = (await resp.text()).strip()
                     raise RuntimeError(
-                        f"Store download request failed: HTTP {resp.status}"
+                        f"Store download request failed: HTTP {resp.status}: "
+                        f"{detail[:300]}"
+                        if detail
+                        else f"Store download request failed: HTTP {resp.status}"
                     )
                 data: object = await resp.json()
                 if not isinstance(data, dict) or data.get("status") != "complete":
@@ -1894,7 +1883,7 @@ class ModelStoreDownloader(ShardDownloader):
 
     Wrapping pattern (mirrors how Skulk wraps its own downloaders)::
 
-        base = skulk_shard_downloader(offline=args.offline)
+        base = skulk_shard_downloader()
         downloader = ModelStoreDownloader(
             inner=base,
             store_client=store_client,
@@ -1937,6 +1926,48 @@ class ModelStoreDownloader(ShardDownloader):
         self._on_progress_callbacks: list[
             Callable[[ShardMetadata, RepoDownloadProgress], Awaitable[None]]
         ] = []
+
+    @property
+    def staging_enabled(self) -> bool:
+        """Return whether this downloader must stage Store bytes before loading."""
+        return self._staging_config.enabled
+
+    @property
+    def staging_cache_path(self) -> Path:
+        """Return the configured node cache root, even when staging is disabled."""
+        return Path(self._staging_config.node_cache_path).expanduser()
+
+    def is_store_owned_path(self, directory: Path) -> bool:
+        """Return whether a path belongs to this node's authoritative Store.
+
+        Args:
+            directory: Directory being classified for local cache deletion.
+
+        Returns:
+            True for the Store root or a resolved descendant, independently of
+            whether the artifact is complete. False on non-Store nodes.
+
+        This custody check does not grant artifact or loader readiness.
+        """
+        root = self._store_client.local_store_path
+        return root is not None and directory.expanduser().resolve().is_relative_to(
+            root.expanduser().resolve()
+        )
+
+    def contains_store_root(self, directory: Path) -> bool:
+        """Return whether deleting a directory would delete this node's Store.
+
+        Args:
+            directory: Directory about to be removed as a whole.
+
+        Returns:
+            True when the authoritative Store root is the directory itself or
+            lies anywhere below it. False on non-Store nodes.
+        """
+        root = self._store_client.local_store_path
+        return root is not None and root.expanduser().resolve().is_relative_to(
+            directory.expanduser().resolve()
+        )
 
     def set_staging_capacity_callback(
         self,

@@ -7,15 +7,19 @@ binary override (#462), a Strix Halo with a Vulkan llama-server, a Mac, and
 the declared-override-vs-observed-hardware disagreements in between.
 """
 
+import pytest
+
 from skulk.facts.derive import derive_node_backends
 from skulk.facts.testing import (
     AMD_STRIX,
+    APPLE_GPU,
     NVIDIA_A40,
     NVIDIA_PRESENCE_ONLY,
     bad_bin,
     make_facts,
     ok_bin,
 )
+from skulk.shared.backends import package_engine_of
 from skulk.shared.types.node_facts import (
     CapabilityConflictCode,
     GpuDeviceFact,
@@ -252,6 +256,50 @@ def test_served_derives_from_binary_device_list() -> None:
     assert "llama_server-cuda" in derivation.backends
     assert "llama_server-cpu" not in derivation.backends
     assert derivation.conflicts == ()
+
+
+def test_served_derives_metal_from_the_binary_device_list_on_macos() -> None:
+    # The managed macOS build reports its Metal device; the served engine
+    # advertises the Metal lane (gated to embeddings in placement) with no
+    # conflict, since Apple GPUs are not a degradation signal.
+    derivation = derive_node_backends(
+        make_facts(
+            platform="darwin",
+            llama_server_bin=ok_bin("SKULK_LLAMA_SERVER_BIN"),
+            device_probe=LlamaServerDeviceProbe(outcome="devices", computes=("metal",)),
+        )
+    )
+    # Exactly the Metal lane: no bare engine tag and no CPU floor, either of
+    # which would let a GGUF chat card resolve onto the Mac's CPU.
+    assert {tag for tag in derivation.backends if tag.startswith("llama_server")} == {
+        "llama_server-metal"
+    }
+    assert derivation.conflicts == ()
+
+
+@pytest.mark.parametrize(
+    "probe",
+    [
+        LlamaServerDeviceProbe(outcome="devices", computes=()),
+        LlamaServerDeviceProbe(outcome="unsupported"),
+        LlamaServerDeviceProbe(outcome="failed", detail="boom"),
+    ],
+)
+def test_macos_without_a_metal_device_advertises_no_llama_server(
+    probe: LlamaServerDeviceProbe,
+) -> None:
+    derivation = derive_node_backends(
+        make_facts(
+            platform="darwin",
+            llama_server_bin=ok_bin("SKULK_LLAMA_SERVER_BIN"),
+            device_probe=probe,
+        )
+    )
+    assert not any(tag.startswith("llama_server") for tag in derivation.backends)
+    # Only a binary that failed the probe is a node-health problem; a build
+    # without Metal or without the flag is a quiet absence, as on Linux.
+    expected = ["invalid_engine_binary"] if probe.outcome == "failed" else []
+    assert [conflict.code for conflict in derivation.conflicts] == expected
 
 
 def test_served_derives_from_nvidia_hardware_when_probe_unsupported() -> None:
@@ -559,3 +607,162 @@ def test_comfy_skips_inherited_declarations_it_cannot_use() -> None:
     )
     assert "comfy" not in explicit.backends
     assert any(c.code == "backend_override_conflict" and "comfy" in c.message for c in explicit.conflicts)
+
+
+# --- installed engine packages -------------------------------------------------
+
+_PACKAGE_BUILD = "a" * 64
+
+
+def _representative_nodes() -> list[NodeFacts]:
+    return [
+        make_facts(),
+        make_facts(platform="darwin", gpus=(APPLE_GPU,), mlx_audio_importable=True),
+        make_facts(gpus=(AMD_STRIX,), llama_cpp_importable=True, llama_cpp_gpu_offload=True),
+        make_facts(gpus=(NVIDIA_A40,), pynvml_importable=True),
+        make_facts(gpus=(NVIDIA_A40,), comfy_on_demand_variants=("cuda",)),
+    ]
+
+
+def test_a_node_without_engine_packages_reports_what_it_did_before() -> None:
+    """The package fields default to empty and an empty record changes nothing."""
+    for facts in _representative_nodes():
+        assert facts.engine_package_builds == {}
+        assert facts.engine_package_problems == ()
+        explicit = facts.model_copy(
+            update={"engine_package_builds": {}, "engine_package_problems": ()}
+        )
+        assert derive_node_backends(explicit) == derive_node_backends(facts)
+        assert not {
+            tag
+            for tag in derive_node_backends(facts).backends
+            if package_engine_of(tag) is not None
+        }
+
+
+def test_an_installed_package_adds_its_tag_and_nothing_else() -> None:
+    """Every built-in tag, conflict, note and on-demand entry stays as it was."""
+    lanes = {"darwin": "tensorfold-metal", "linux": "tensorfold-vulkan"}
+    for facts in _representative_nodes():
+        before = derive_node_backends(facts)
+        tag = lanes[facts.platform]
+        if facts.platform == "linux" and not facts.gpus:
+            tag = "tensorfold-cpu"
+        after = derive_node_backends(
+            facts.model_copy(update={"engine_package_builds": {tag: _PACKAGE_BUILD}})
+        )
+
+        assert after.backends == before.backends | {tag}
+        assert after.conflicts == before.conflicts
+        assert after.notes == before.notes
+        assert after.on_demand_backends == before.on_demand_backends
+        # The bare engine name is never offered: a placement must be stamped
+        # with a tag the node's package inventory can look up.
+        assert "tensorfold" not in after.backends
+
+
+@pytest.mark.parametrize(
+    ("facts", "tag"),
+    [
+        (make_facts(gpus=(NVIDIA_A40,), pynvml_importable=True), "tensorfold-rocm"),
+        (make_facts(gpus=(AMD_STRIX,)), "tensorfold-cuda"),
+        (make_facts(gpus=(AMD_STRIX,)), "tensorfold-metal"),
+        (make_facts(), "tensorfold-vulkan"),
+    ],
+)
+def test_a_package_for_hardware_the_node_lacks_is_loud_and_not_offered(
+    facts: NodeFacts, tag: str
+) -> None:
+    before = derive_node_backends(facts)
+
+    after = derive_node_backends(
+        facts.model_copy(update={"engine_package_builds": {tag: _PACKAGE_BUILD}})
+    )
+
+    assert after.backends == before.backends
+    added = [conflict for conflict in after.conflicts if conflict not in before.conflicts]
+    assert [conflict.code for conflict in added] == ["invalid_engine_binary"]
+    assert repr(tag) in added[0].message
+
+
+def test_an_unusable_package_is_loud_and_offers_nothing() -> None:
+    facts = make_facts(gpus=(AMD_STRIX,))
+    before = derive_node_backends(facts)
+
+    after = derive_node_backends(
+        facts.model_copy(
+            update={
+                "engine_package_problems": (
+                    "foxlight.tensorfold (rocm): installation_damaged",
+                )
+            }
+        )
+    )
+
+    assert after.backends == before.backends
+    added = [conflict for conflict in after.conflicts if conflict not in before.conflicts]
+    assert [conflict.code for conflict in added] == ["invalid_engine_binary"]
+    assert "installation_damaged" in added[0].message
+
+
+@pytest.mark.parametrize("tag", ["mlx-metal", "llama_server-rocm", "rocm", "tensorfold", ""])
+def test_a_record_naming_a_built_in_or_bare_tag_offers_nothing(tag: str) -> None:
+    """Only ``<package engine>-<lane>`` is a package tag, whatever the record holds."""
+    facts = make_facts(gpus=(AMD_STRIX,))
+
+    after = derive_node_backends(
+        facts.model_copy(update={"engine_package_builds": {tag: _PACKAGE_BUILD}})
+    )
+
+    assert after == derive_node_backends(facts)
+
+
+def test_a_package_the_node_could_install_is_offered_on_demand_and_nothing_else_moves() -> None:
+    """The tag is advertised and marked on demand; every built-in result stays."""
+    for facts in _representative_nodes():
+        before = derive_node_backends(facts)
+        assert facts.engine_package_installable_builds == {}
+        after = derive_node_backends(
+            facts.model_copy(
+                update={
+                    "engine_package_installable_builds": {
+                        "tensorfold-cpu": _PACKAGE_BUILD
+                    }
+                }
+            )
+        )
+
+        assert after.backends == before.backends | {"tensorfold-cpu"}
+        assert after.on_demand_backends == before.on_demand_backends | {
+            "tensorfold-cpu"
+        }
+        assert after.installed_backends == before.installed_backends
+        assert after.conflicts == before.conflicts
+        assert after.notes == before.notes
+
+
+def test_a_package_the_node_holds_is_never_also_on_demand() -> None:
+    facts = _representative_nodes()[0].model_copy(
+        update={
+            "engine_package_builds": {"tensorfold-cpu": _PACKAGE_BUILD},
+            "engine_package_installable_builds": {"tensorfold-cpu": "b" * 64},
+        }
+    )
+
+    derived = derive_node_backends(facts)
+
+    assert "tensorfold-cpu" in derived.installed_backends
+    assert "tensorfold-cpu" not in derived.on_demand_backends
+
+
+def test_an_offer_under_a_built_in_engine_tag_is_ignored() -> None:
+    facts = _representative_nodes()[0]
+    before = derive_node_backends(facts)
+
+    after = derive_node_backends(
+        facts.model_copy(
+            update={"engine_package_installable_builds": {"vllm-cuda": _PACKAGE_BUILD}}
+        )
+    )
+
+    assert after == before

@@ -431,3 +431,45 @@ async def test_check_reachable_bounds_probe_concurrency(
 
     assert len(results) == total
     assert peak <= net_profile.MAX_CONCURRENT_PROBES
+
+
+@pytest.mark.anyio
+async def test_first_reachable_ip_probes_only_admitted_addresses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    self_node_id = NodeId("self")
+    remote_node_id = NodeId("remote")
+    topology = Topology()
+    topology.add_node(self_node_id)
+    topology.add_node(remote_node_id)
+    node_network = {
+        remote_node_id: NodeNetworkInfo(
+            interfaces=[
+                NetworkInterfaceInfo(name="bridge0", ip_address="169.254.12.34"),
+                NetworkInterfaceInfo(name="utun4", ip_address="100.88.129.94"),
+            ]
+        )
+    }
+    probed: list[str] = []
+
+    async def fake_check_reachability(
+        target_ip: str,
+        expected_node_id: NodeId,
+        out: dict[NodeId, set[str]],
+        _client: object,
+    ) -> None:
+        probed.append(target_ip)
+        out.setdefault(expected_node_id, set()).add(target_ip)
+
+    monkeypatch.setattr(net_profile, "check_reachability", fake_check_reachability)
+
+    result = await net_profile.first_reachable_ip(
+        topology,
+        self_node_id,
+        node_network,
+        remote_node_id,
+        admit=lambda address: not address.startswith("169.254."),
+    )
+
+    assert result == "100.88.129.94"
+    assert probed == ["100.88.129.94"]

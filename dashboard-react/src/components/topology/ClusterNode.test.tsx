@@ -111,6 +111,43 @@ describe('ClusterNode interaction surface', () => {
     const badge = container.querySelector('[data-hardware-badge-side="right"]');
     expect(badge).toHaveAttribute('transform', 'translate(56, -17)');
   });
+
+  it('renders a Windows hardware badge when os_version identifies Windows', async () => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(
+        <ThemeProvider theme={darkTheme}>
+          <svg>
+            <ClusterNode
+              nodeId="win-node"
+              nodeInfo={{
+                ...nodeInfo,
+                friendly_name: 'win-nuc',
+                os_build_version: '26200.9974',
+                os_version: 'Windows 11 Pro 25H2',
+                system_info: {
+                  accelerator_name: 'Intel(R) Graphics',
+                  accelerator_vendor: 'intel',
+                  chip: 'Intel(R) N150',
+                  model_id: 'Mini PC',
+                },
+              }}
+              x={0}
+              y={0}
+            />
+          </svg>
+        </ThemeProvider>,
+      );
+    });
+
+    const badge = container.querySelector('[data-hardware-badge]');
+    expect(badge).toHaveAttribute('data-hardware-model', 'windows-pc');
+    expect(badge?.querySelector('path')).not.toBeNull();
+    expect(badge?.querySelector('text')).toBeNull();
+  });
 });
 
 const studioNode: CapabilityNodeSummary = {

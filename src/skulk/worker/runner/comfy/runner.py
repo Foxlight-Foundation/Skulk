@@ -18,6 +18,7 @@ import os
 import shutil
 import time
 from collections.abc import Iterable
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, cast, final
 
@@ -29,6 +30,7 @@ from skulk.shared.backends import (
     COMFY_BIN_ENV,
     COMFY_ROOT_ENV,
     ENGINE_UNAVAILABLE_FAILURE_MARKER,
+    _is_executable_file,  # pyright: ignore[reportPrivateUsage]
 )
 from skulk.shared.constants import (
     SKULK_CACHE_HOME,
@@ -62,6 +64,7 @@ from skulk.shared.types.video import (
     VideoOutputManifest,
     VideoStage,
 )
+from skulk.shared.types.video_motion import MAX_MOTION_TRACK_BYTES, VideoMotionTrackData
 from skulk.shared.types.worker.instances import BoundInstance
 from skulk.shared.types.worker.runners import (
     RunnerConnected,
@@ -79,9 +82,12 @@ from skulk.utils.channels import MpReceiver, MpSender
 from skulk.worker.runner.comfy.graph import (
     NODE_SAVE_THUMBNAIL,
     NODE_SAVE_VIDEO,
+    ComfyModelSearchRoot,
     ComfyRenderPlan,
     bind_references,
     build_prompt,
+    companion_file,
+    companion_model_folder,
     extra_model_paths_yaml,
     plan_comfy_render,
     resolve_model_files,
@@ -94,6 +100,12 @@ from skulk.worker.runner.comfy.server import (
     run_prompt,
 )
 from skulk.worker.runner.served_concurrency import ServedConcurrentDispatch
+from skulk.worker.runner.video_input import (
+    MAX_SOURCE_VIDEO_BYTES,
+    MediaInputRequest,
+    VerifiedMediaInput,
+)
+from skulk.worker.runner.video_input_process import prepare_media_input
 
 _HASH_CHUNK: Final = 1 << 20
 _THUMBNAIL_QUALITY: Final = 85
@@ -106,9 +118,9 @@ ROCM_LAUNCH_FLAGS: Final[tuple[str, ...]] = ("--bf16-vae",)
 the transformer. Weights are memory-mapped (below ``ROCM_MMAP_CEILING_BYTES``)
 and models stay resident between renders under ComfyUI's RAM-pressure cache,
 with the headroom from ``ROCM_CACHE_RAM_HEADROOM_FRACTION`` added at launch.
-No attention flag: ComfyUI's default SDPA path already selects the wheel
-set's flash-class kernel on gfx1151 (measured against the math path on the
-hardware).
+H3 keeps ComfyUI's default SDPA path, which already selects the wheel set's
+flash-class kernel on gfx1151. Family-specific attention policy is added
+separately by ``launch_flags``.
 """
 
 
@@ -176,20 +188,43 @@ def launch_flags(
     resolved_backend: str | None,
     weight_files: Iterable[Path] = (),
     total_ram_bytes: int | None = None,
+    *,
+    model_family: str | None = None,
 ) -> tuple[str, ...]:
-    """Extra ComfyUI flags for the node's compute backend and the card's weights.
+    """Return launch flags for the backend, selected weights and model family.
 
-    The ROCm lane adds ``ROCM_LAUNCH_FLAGS``, the RAM-pressure cache headroom
+    The H3 ROCm lane adds ``ROCM_LAUNCH_FLAGS``. Every ROCm family adds the RAM-pressure cache headroom
     (``ROCM_CACHE_RAM_HEADROOM_FRACTION`` of ``total_ram_bytes``, the host's
     RAM when omitted, in whole GiB), and ``--disable-mmap`` when any of
     ``weight_files`` is larger than ``ROCM_MMAP_CEILING_BYTES``; every other
-    lane, CUDA, adds ``CUDA_LAUNCH_FLAGS``.
+    lane, CUDA, adds ``CUDA_LAUNCH_FLAGS``. An ``ltx-2.5`` family CUDA server
+    also uses disk-backed dynamic loading so CPU weight staging competes less
+    with GPU allocations on unified-memory systems. It still executes on the
+    GPU and retains ordinary memory admission. LTX on ROCm instead selects the
+    engine's split attention path to preserve prompt subject adherence and
+    leaves VAE precision to each component's supported dtypes. This also
+    executes on the GPU. No files or settings are changed.
     """
     if not _is_rocm_lane(resolved_backend):
+        if model_family == "ltx-2.5":
+            # Keeping the large LTX encoder and transformer in RAM offload
+            # storage can exhaust a unified-memory host before sampling.
+            # The pinned engine's disk-backed path avoids that residency;
+            # low-VRAM mode would instead move text encoding onto the CPU.
+            return (*CUDA_LAUNCH_FLAGS, "--fast-disk")
         return CUDA_LAUNCH_FLAGS
     ram = total_ram_bytes if total_ram_bytes is not None else psutil.virtual_memory().total
     headroom_gib = max(1, int(ram * ROCM_CACHE_RAM_HEADROOM_FRACTION / 1024**3))
-    flags = (*ROCM_LAUNCH_FLAGS, "--cache-ram", str(headroom_gib))
+    # Forcing BF16 overrides the LTX audio VAE's FP32-only working dtype;
+    # its mel preprocessor returns FP32 and source encoding then fails in
+    # the first BF16 convolution. Let Comfy select each LTX VAE's dtype.
+    vae_flags = () if model_family == "ltx-2.5" else ROCM_LAUNCH_FLAGS
+    flags = (*vae_flags, "--cache-ram", str(headroom_gib))
+    if model_family == "ltx-2.5":
+        # The pinned ROCm default produced unrelated subjects in matched LTX
+        # renders; split attention recovered the requested subjects with the
+        # same weights, graph and seed while keeping inference on the GPU.
+        flags = (*flags, "--use-split-cross-attention")
     if any(path.stat().st_size > ROCM_MMAP_CEILING_BYTES for path in weight_files):
         return (*flags, "--disable-mmap")
     return flags
@@ -223,7 +258,7 @@ def _configured_install(resolved_backend: str | None = None) -> tuple[Path, Path
         )
     interpreter_path = Path(interpreter)
     root_path = Path(root)
-    if not (interpreter_path.is_file() and os.access(interpreter_path, os.X_OK)):
+    if not _is_executable_file(str(interpreter_path)):
         raise RuntimeError(f"{COMFY_BIN_ENV}={interpreter!r} is not an executable interpreter")
     if not (root_path / "main.py").is_file():
         raise RuntimeError(f"{COMFY_ROOT_ENV}={root!r} holds no ComfyUI main.py")
@@ -241,8 +276,8 @@ def _model_directory(card: ModelCard) -> Path:
     return artifact_install_directory(load_directory, root)
 
 
-def _companion_directories(card: ModelCard) -> tuple[Path, ...]:
-    """The staged directory of each companion repository hosted outside the card's.
+def _companion_search_roots(card: ModelCard) -> tuple[ComfyModelSearchRoot, ...]:
+    """Resolve each external companion's exact staged path and loader search root.
 
     Every file the card names from such a repository must be present: the
     downloader fetches them with the card and treats them as load-bearing, so
@@ -253,7 +288,7 @@ def _companion_directories(card: ModelCard) -> tuple[Path, ...]:
 
     if card.video is None:
         return ()
-    roots: list[Path] = []
+    roots: list[ComfyModelSearchRoot] = []
     for repository, revision in card.external_video_companions():
         for item in card.video.companions:
             if item.repo is None or str(item.repo) != repository or item.revision != revision:
@@ -263,9 +298,13 @@ def _companion_directories(card: ModelCard) -> tuple[Path, ...]:
                 raise RuntimeError(
                     f"{card.model_id}: companion {item.name} ({repository} {item.path}) is not staged"
                 )
-            # The file keeps its repository-relative path, so the staged root
-            # sits as many levels up as that path is deep.
-            root = found.parents[len(PurePosixPath(item.path).parts) - 1]
+            # Root files and conventional loras/foo layouts must produce the
+            # same loader name while retaining their immutable upstream paths.
+            name = companion_file(item, card.artifact_repository)
+            root = ComfyModelSearchRoot(
+                folder=companion_model_folder(item),
+                directory=found.parents[len(PurePosixPath(name).parts) - 1],
+            )
             if root not in roots:
                 roots.append(root)
     return tuple(roots)
@@ -298,6 +337,8 @@ def _saved_file(outputs: dict[str, Any], node_id: str, output_root: Path) -> Pat
 @final
 class Runner(ServedConcurrentDispatch):
     """ComfyUI-backed video runner; same constructor shape as the image runner."""
+
+    _teardown_before_pool_drain = True
 
     def __init__(
         self,
@@ -428,6 +469,7 @@ class Runner(ServedConcurrentDispatch):
         except ValueError as error:
             # The request or the plan was refused (ComfyRenderError included):
             # the task fails with its reason and the runner lives on.
+            self._mark_generation_failed(task.task_id)
             self.event_sender.send(
                 ChunkGenerated(
                     command_id=command_id,
@@ -441,9 +483,12 @@ class Runner(ServedConcurrentDispatch):
             # keeps the loop alive past this thread, so the server goes here
             # and the loop's next liveness check, on the next task or the idle
             # poll, ends the runner for the supervisor to restart.
+            self._mark_generation_failed(task.task_id)
             shutil.rmtree(SKULK_VIDEO_OUTPUT_DIR / str(command_id), ignore_errors=True)
             self._teardown_server()
             raise
+        finally:
+            (SKULK_VIDEO_INPUT_DIR / f"_prepared_{command_id}.wav").unlink(missing_ok=True)
 
     # --- model load -----------------------------------------------------------
 
@@ -451,6 +496,14 @@ class Runner(ServedConcurrentDispatch):
         if self.card.video is None:
             raise RuntimeError(f"{self.model_id} has no [video] section")
         interpreter, root = _configured_install(self.shard_metadata.resolved_backend)
+        from skulk.provisioning.comfy_extension import verified_comfy_extension
+
+        try:
+            extension = verified_comfy_extension(self.shard_metadata.resolved_engine_build, interpreter, root)
+        except ValueError as error:
+            # Load cannot repair missing engine bytes. Mark this terminal so
+            # the worker explains the failed engine rather than crash-looping.
+            raise RuntimeError(f"{ENGINE_UNAVAILABLE_FAILURE_MARKER}: {error}") from error
         model_dir = _model_directory(self.card)
         files = resolve_model_files(self.card)
         weight_files: list[Path] = []
@@ -467,7 +520,7 @@ class Runner(ServedConcurrentDispatch):
             weight_files.append(model_dir / folder / name)
         self.work_dir.mkdir(parents=True, exist_ok=True)
         extra_paths = self.work_dir / "extra_model_paths.yaml"
-        extra_paths.write_text(extra_model_paths_yaml(model_dir, _companion_directories(self.card)))
+        extra_paths.write_text(extra_model_paths_yaml(model_dir, _companion_search_roots(self.card)))
         server = ComfyServer(
             interpreter=interpreter,
             root=root,
@@ -477,7 +530,12 @@ class Runner(ServedConcurrentDispatch):
             temp_dir=self.work_dir / "temp",
             user_dir=self.work_dir / "user",
             log_path=self.work_dir / "server.log",
-            extra_args=launch_flags(self.shard_metadata.resolved_backend, weight_files),
+            trusted_extension=extension,
+            extra_args=launch_flags(
+                self.shard_metadata.resolved_backend,
+                weight_files,
+                model_family=self.card.family,
+            ),
         )
         server.start()
         self.server = server
@@ -489,11 +547,75 @@ class Runner(ServedConcurrentDispatch):
         server = self.server
         assert server is not None and server.base_url is not None
         started = time.monotonic()
-        render = plan_comfy_render(params, self.card)
+        render = plan_comfy_render(params, self.card, engine_build=self.shard_metadata.resolved_engine_build)
         bindings = bind_references(params.references, SKULK_VIDEO_INPUT_DIR)
-        prompt = build_prompt(render, params, bindings, str(command_id))
         output_dir = SKULK_VIDEO_OUTPUT_DIR / str(command_id)
         output_dir.mkdir(parents=True, exist_ok=True)
+        if render.motion_tracks is not None:
+            source = next(binding for binding in bindings if binding.spec.role == "motion_tracks")
+            path = SKULK_VIDEO_INPUT_DIR / source.input_name
+            if path.stat().st_size > MAX_MOTION_TRACK_BYTES:
+                raise ValueError("Motion Track data exceeds the four-MiB bound")
+            tracks = VideoMotionTrackData.model_validate_json(path.read_bytes())
+            if tracks.frame_count != render.plan.frame_count:
+                raise ValueError("Motion Track data must match the complete requested frame count")
+        if render.union_control is not None:
+            source = next(binding for binding in bindings if binding.spec.role == "control")
+            # Validate every frame before Comfy materializes the IMAGE batch.
+            # Exact alignment avoids an implicit retime, loop or held last frame.
+            prepared = prepare_media_input(server.interpreter, MediaInputRequest(
+                operation="video", source=str(SKULK_VIDEO_INPUT_DIR / source.input_name),
+                duration_seconds=render.plan.frame_count / render.plan.fps,
+                width=render.plan.width, height=render.plan.height, fps=render.plan.fps,
+                maximum_frames=render.plan.frame_count, exact_frames=True,
+            ), output_dir, is_cancelled=lambda: self._is_cancelled(task_id))
+            if prepared is None:
+                shutil.rmtree(output_dir, ignore_errors=True)
+                return
+        if render.editing is not None:
+            source = next(binding for binding in bindings if binding.spec.kind == "video" and binding.spec.role == "source")
+            if render.plan.width * render.plan.height * render.plan.frame_count * 12 > MAX_SOURCE_VIDEO_BYTES:
+                raise ValueError("editing output exceeds the bounded decoded-pixel budget; reduce its size or duration")
+            prepared = prepare_media_input(server.interpreter, MediaInputRequest(
+                operation="video", source=str(SKULK_VIDEO_INPUT_DIR / source.input_name),
+                duration_seconds=render.plan.frame_count / render.plan.fps,
+                width=render.plan.width, height=render.plan.height, fps=render.plan.fps,
+                maximum_frames=render.plan.frame_count,
+                exact_frames=render.editing.operation == "retake",
+                require_audio=render.plan.audio and not render.editing.regenerate_audio,
+            ), output_dir, is_cancelled=lambda: self._is_cancelled(task_id))
+            if prepared is None:
+                shutil.rmtree(output_dir, ignore_errors=True)
+                return
+            if prepared.audio_channels not in (None, 1, 2):
+                raise ValueError("LTX temporal editing requires mono or stereo source audio")
+            if render.editing.operation == "extend" and prepared.frames >= render.plan.frame_count:
+                raise ValueError("extension output must exceed the complete source clip")
+            render = replace(render, source_frames=prepared.frames)
+        if render.inpainting is not None:
+            from skulk.worker.runner.comfy.inpaint_input import prepare_inpaint_media
+
+            def prepare_inpaint(request: MediaInputRequest) -> VerifiedMediaInput | None:
+                return prepare_media_input(server.interpreter, request, output_dir, is_cancelled=lambda: self._is_cancelled(task_id))
+
+            facts = prepare_inpaint_media(render.plan, render.inpainting, bindings, SKULK_VIDEO_INPUT_DIR, prepare=prepare_inpaint)
+            if facts is None:
+                shutil.rmtree(output_dir, ignore_errors=True)
+                return
+            render = replace(render, inpaint_inputs=facts)
+        if params.audio_conditioning is not None:
+            source = next(binding for binding in bindings if binding.spec.kind == "audio")
+            destination = SKULK_VIDEO_INPUT_DIR / f"_prepared_{command_id}.wav"
+            prepared = prepare_media_input(server.interpreter, MediaInputRequest(
+                operation="audio", source=str(SKULK_VIDEO_INPUT_DIR / source.input_name),
+                destination=str(destination), start_seconds=params.audio_conditioning.start_seconds,
+                duration_seconds=render.plan.frame_count / render.plan.fps,
+            ), output_dir, is_cancelled=lambda: self._is_cancelled(task_id))
+            if prepared is None:
+                shutil.rmtree(output_dir, ignore_errors=True)
+                return
+            bindings = tuple(replace(binding, input_name=destination.name) if binding is source else binding for binding in bindings)
+        prompt = build_prompt(render, params, bindings, str(command_id))
         logger.info(
             f"comfy engine rendering {render.mode.value} {render.plan.frame_count} frames at "
             f"{render.plan.width}x{render.plan.height} over {render.plan.steps} steps for {command_id}"
@@ -513,7 +635,8 @@ class Runner(ServedConcurrentDispatch):
             run_prompt(
                 server.base_url,
                 prompt,
-                total_steps=render.plan.steps,
+                total_steps=render.steps,
+                sampler_steps=render.sampler_steps,
                 on_progress=progress,
                 is_cancelled=lambda: self._is_cancelled(task_id),
                 server_alive=server.alive,
@@ -524,12 +647,12 @@ class Runner(ServedConcurrentDispatch):
             shutil.rmtree(output_dir, ignore_errors=True)
             return
         manifest = self._collect_output(result, render, output_dir)
-        steps_done = result.steps_observed or render.plan.steps
+        steps_done = result.steps_observed or render.steps
         stats = VideoGenerationStats(
-            steps=render.plan.steps,
+            steps=render.steps,
             seconds_per_step=result.sampling_seconds / max(1, steps_done),
             total_generation_time=time.monotonic() - started,
-            engine=render.engine_settings(),
+            engine=render.engine_settings().model_copy(update={"frame_count": manifest.frame_count}),
         )
         self.event_sender.send(
             ChunkGenerated(
@@ -558,14 +681,22 @@ class Runner(ServedConcurrentDispatch):
         frame.unlink(missing_ok=True)
         thumbnail_sha256, thumbnail_size = _sha256_and_size(thumbnail)
         plan = render.plan
+        actual_frames, actual_seconds = plan.frame_count, plan.seconds
+        if render.duration == "auto":
+            from skulk.worker.runner.video_probe import probe_video_output
+
+            server = self.server
+            assert server is not None
+            actual = probe_video_output(final, plan, codec=render.codec, interpreter=server.interpreter, minimum_frames=render.minimum_frames)
+            actual_frames, actual_seconds = actual.frame_count, actual.seconds
         return VideoOutputManifest(
             sha256=sha256,
             size_bytes=size,
             width=plan.width,
             height=plan.height,
-            frame_count=plan.frame_count,
+            frame_count=actual_frames,
             fps=plan.fps,
-            seconds=plan.seconds,
+            seconds=actual_seconds,
             audio_sample_rate=plan.sample_rate if plan.audio else None,
             audio_channels=plan.channels if plan.audio else None,
             thumbnail_sha256=thumbnail_sha256,

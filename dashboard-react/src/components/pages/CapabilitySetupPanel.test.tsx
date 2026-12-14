@@ -123,6 +123,20 @@ it('reads a plugin that reports ready and opens its screen in a new tab', async 
   expect(onDone).toHaveBeenCalledTimes(1);
 });
 
+it('says a plugin service that is not answering is not a settings problem', async () => {
+  // The restart after a Skulk update: the last report may even say it needs setup.
+  summaries = [summary({ ownerAvailable: false, status: 'configuration_invalid', surfaces: [] })];
+  await render(vi.fn());
+  await contains('Its plugin service is not answering. After a Skulk update that takes a few minutes; this page updates by itself.');
+  await contains('The plugin service on this host is not answering. It reports again once it is back.');
+  await contains('Not answering');
+  expect(host.textContent).not.toContain('Needs settings');
+  expect(host.textContent).not.toContain('It needs its settings before it can run.');
+  expect(button('Open settings')).toBeNull();
+  expect(button('Settings')).toBeNull();
+  expect(button('Turn on')).toBeNull();
+});
+
 it('says what a plugin waiting for setup needs, with its own checks and the one setting to open', async () => {
   summaries = [summary({ status: 'configuration_invalid', surfaces: [] })];
   const onManage = vi.fn();
@@ -148,7 +162,7 @@ it('turns a plugin that is only off on with one action, whatever its settings fo
   summaries = [summary({ status: 'disabled', surfaces: [] })];
   await render(() => undefined, () => undefined, false);
   await contains('It is turned off. Turn it on to start it.');
-  await contains('Turning it on runs its setup checks again. It cannot spend money.');
+  await contains('Turning it on runs its setup checks again. This release does not declare billable actions. Review its settings and any connected provider account before enabling it.');
   // No checks until something more than turning on is needed.
   expect(button('Check setup')).toBeNull();
   await act(async () => { await vi.waitFor(() => expect(button('Turn on')).not.toBeNull(), { timeout: 5000 }); });
@@ -159,7 +173,7 @@ it('turns a plugin that is only off on with one action, whatever its settings fo
   expect(button('Turn on')).toBeNull();
 });
 
-it('says nothing about money when the release is not known to be unable to spend it', async () => {
+it('does not infer free usage when the release declares billable actions', async () => {
   summaries = [summary({ status: 'disabled', surfaces: [] })];
   await render(() => undefined, () => undefined, true);
   await contains('Turning it on runs its setup checks again.');

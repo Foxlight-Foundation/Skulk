@@ -204,10 +204,8 @@ def test_same_repo_vision_is_not_a_companion(models_dir: Path) -> None:
     assert model_companions_present_on_disk(card)
 
 
-def test_required_only_checks_vision_but_not_speculation(models_dir: Path) -> None:
-    """Offline mode: optional companions never block (they can't arrive),
-    but missing split-vision weights still do — a vision model without
-    them is broken, not degraded."""
+def test_missing_vision_or_speculation_companion_blocks(models_dir: Path) -> None:
+    """Missing split-vision weights block, and so does a missing sidecar."""
     from skulk.shared.models.model_cards import VisionCardConfig
 
     card = ModelCard(
@@ -226,8 +224,7 @@ def test_required_only_checks_vision_but_not_speculation(models_dir: Path) -> No
             mtp_heads=True, mtp_sidecar_repo=_SIDECAR_REPO
         ),
     )
-    # Vision missing: blocked in both modes.
-    assert not model_companions_present_on_disk(card, required_only=True)
+    # Vision missing: blocked.
     assert not model_companions_present_on_disk(card)
 
     vision_dir = models_dir / "test-org--test-base-vision"
@@ -235,8 +232,7 @@ def test_required_only_checks_vision_but_not_speculation(models_dir: Path) -> No
     (vision_dir / "config.json").write_text("{}")
     (vision_dir / "model.safetensors").write_bytes(b"fake")
 
-    # Vision present, sidecar missing: required-only passes, full check blocks.
-    assert model_companions_present_on_disk(card, required_only=True)
+    # Vision present, sidecar missing: still blocked.
     assert not model_companions_present_on_disk(card)
 
 
@@ -360,14 +356,13 @@ def test_video_preprocessors_download_as_exact_files() -> None:
 def test_a_video_card_missing_a_preprocessor_file_is_incomplete(
     models_dir: Path,
 ) -> None:
-    """Preprocessor weights are load-bearing, offline included."""
+    """Preprocessor weights are load-bearing."""
     card = _video_card()
     staged = models_dir / f"test-org--pose--revision-{'5' * 40}"
     (staged / "checkpoints").mkdir(parents=True)
     (staged / "checkpoints" / "pose.safetensors").write_bytes(b"w")
     (staged / download_utils_module._SOURCE_REVISION_MARKER).write_text("5" * 40)
     assert not model_companions_present_on_disk(card)
-    assert not model_companions_present_on_disk(card, required_only=True)
     (staged / "diffusion_models").mkdir()
     (staged / "diffusion_models" / "person.safetensors").write_bytes(b"w")
     assert model_companions_present_on_disk(card)

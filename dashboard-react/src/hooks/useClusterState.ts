@@ -166,6 +166,15 @@ export function transformTopology(
       }
     }
 
+    const hasUnmeasuredTemp =
+      sys?.accelerator != null &&
+      sys.accelerator.temperatureCelsius == null &&
+      (sys.temp ?? 0) === 0;
+    const hasUnmeasuredPower =
+      sys?.accelerator != null &&
+      sys.accelerator.powerWatts == null &&
+      (sys.sysPower ?? 0) === 0;
+
     nodes[nodeId] = {
       system_info: {
         model_id: identity?.modelId,
@@ -182,13 +191,16 @@ export function transformTopology(
           ram_total: unifiedTotal,
           is_vram: isDiscreteGpu || undefined,
         },
-        temp: sys?.temp != null ? { gpu_temp_avg: Math.max(30, sys.temp) } : undefined,
+        temp:
+          !hasUnmeasuredTemp && sys?.temp != null
+            ? { gpu_temp_avg: Math.max(30, sys.temp) }
+            : undefined,
         // `sys.gpuUsage` is a 0–100 percent; MactopInfo.gpu_usage[1] (and the
         // stories) carry a 0–1 fraction that ClusterNode re-multiplies by 100.
         // Divide here so the GPU bar isn't rendered 100× too high.
         gpu_usage:
           sys?.gpuUsage != null && sys.gpuUsage > 0 ? [0, sys.gpuUsage / 100] : undefined,
-        sys_power: sys?.sysPower,
+        sys_power: hasUnmeasuredPower ? undefined : sys?.sysPower,
       },
       last_mactop_update: Date.now() / 1000,
       friendly_name: identity?.friendlyName,
@@ -354,6 +366,11 @@ export interface RawInstanceInner {
   instanceId?: string;
   shardAssignments?: RawShardAssignments;
   /**
+   * Context window, in tokens, the placement was stamped with: the window a
+   * served engine loaded with, and the most context the API admits for it.
+   */
+  contextTokenLimit?: number | null;
+  /**
    * Fabric-maintained system placement marker ("steward" = the
    * intelligent-fabric resident). System placements are hidden from
    * ordinary instance surfaces; the steward has its own chat surface.
@@ -422,6 +439,10 @@ export interface ClusterState {
   /** Instances waiting for their node to install an on-demand engine, with
    *  each install's approximate download in bytes. */
   engineInstallBytesByInstance: ReadonlyMap<string, number>;
+  /** True while a cluster that started cold is still restoring from its record. */
+  restartRecoveryPending: boolean;
+  /** Models the restore is bringing back, once chosen; null otherwise. */
+  restartRecoveryPlacements: number | null;
 }
 
 const CAPABILITY_NODE_STATUSES: ReadonlySet<string> = new Set([
@@ -613,5 +634,7 @@ export function useClusterState(): ClusterState {
     capabilityNodes,
     thunderboltBridgeCycles: data?.thunderboltBridgeCycles ?? [],
     engineInstallBytesByInstance: installingEngine,
+    restartRecoveryPending: data?.restartRecoveryPending ?? false,
+    restartRecoveryPlacements: data?.restartRecoveryPlacements ?? null,
   };
 }

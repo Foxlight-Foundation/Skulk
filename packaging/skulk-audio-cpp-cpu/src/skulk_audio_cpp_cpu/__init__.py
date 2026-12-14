@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -14,7 +15,8 @@ _PACKAGE_ROOT = Path(__file__).resolve().parent
 
 def binary_path() -> Path:
     """Return the packaged server binary, or fail for an incomplete wheel."""
-    binary = _PACKAGE_ROOT / "bin" / "audiocpp_server"
+    name = "audiocpp_server.exe" if sys.platform == "win32" else "audiocpp_server"
+    binary = _PACKAGE_ROOT / "bin" / name
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise FileNotFoundError(f"audio.cpp server payload is missing: {binary}")
     return binary
@@ -36,5 +38,7 @@ def main() -> int:
     args = [str(binary), *sys.argv[1:]]
     if "--no-ui" not in args:
         args.append("--no-ui")
+    if sys.platform == "win32":
+        raise SystemExit(subprocess.call(args))
     os.execv(str(binary), args)
     return 1

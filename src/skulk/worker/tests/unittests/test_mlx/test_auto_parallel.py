@@ -1,9 +1,16 @@
+from __future__ import annotations
+
 import json
 import multiprocessing as mp
 import os
 import tempfile
+import time
 from collections.abc import Callable
-from typing import Any, cast
+from multiprocessing.process import BaseProcess
+from multiprocessing.queues import Queue
+from multiprocessing.synchronize import Event
+from queue import Empty
+from typing import cast
 
 import mlx.core as mx
 import mlx.nn as mlx_nn
@@ -17,6 +24,8 @@ from skulk.worker.engines.mlx.auto_parallel import (
     patch_pipeline_model,
 )
 from skulk.worker.tests.unittests.test_mlx.conftest import MockLayer
+
+type PipelineResult = tuple[int, bool, mx.array | str]
 
 
 class _FakeCacheEntry:
@@ -35,8 +44,17 @@ def run_pipeline_device(
     rank: int,
     world_size: int,
     hostfile_path: str,
-    result_queue: Any,  # pyright: ignore[reportAny]
+    result_queue: Queue[PipelineResult],
+    startup_queue: Queue[int],
+    start_computation: Event,
 ) -> None:
+    """Run one real ring rank and report its computed array or exception.
+
+    ``rank`` and the host file select the two-process ring. Results travel to
+    the parent's bounded wait through ``result_queue``; model execution remains
+    in the child process. ``startup_queue`` reports completed cold imports;
+    ``start_computation`` separates that setup from the real ring deadline.
+    """
     import os
 
     os.environ["MLX_HOSTFILE"] = hostfile_path
@@ -61,6 +79,9 @@ def run_pipeline_device(
             return x
 
     try:
+        startup_queue.put(rank)
+        if not start_computation.wait(timeout=120):
+            raise TimeoutError("Parent did not admit the prepared ring ranks")
         group = mx.distributed.init(backend="ring", strict=True)
 
         mock = MockLayerInner()
@@ -75,9 +96,9 @@ def run_pipeline_device(
         result = model(x)
         mx.eval(result)
         success = result.shape == x.shape
-        result_queue.put((rank, success, result))  # pyright: ignore[reportAny]
+        result_queue.put((rank, success, result))
     except Exception as e:
-        result_queue.put((rank, False, str(e)))  # pyright: ignore[reportAny]
+        result_queue.put((rank, False, str(e)))
 
 
 def test_single_wrapper_delegates_attributes() -> None:
@@ -119,44 +140,96 @@ def test_composed_call_works() -> None:
         json.dump(hosts, f)
         hostfile_path = f.name
 
+    result_queue: Queue[PipelineResult] = ctx.Queue()
+    startup_queue: Queue[int] = ctx.Queue()
+    start_computation = ctx.Event()
+    processes: list[BaseProcess] = []
+    # Spawn imports the inference modules and their strict schemas before it
+    # can join the ring. Short joins plus Queue.empty() raced that startup and
+    # removed the host file while valid ranks were still importing.
+    startup_deadline = time.monotonic() + 120
     try:
-        result_queue: Any = ctx.Queue()
-
-        processes: list[Any] = []
         for rank in range(world_size):
-            p = ctx.Process(
+            process = ctx.Process(
                 target=run_pipeline_device,
-                args=(rank, world_size, hostfile_path, result_queue),
+                args=(
+                    rank,
+                    world_size,
+                    hostfile_path,
+                    result_queue,
+                    startup_queue,
+                    start_computation,
+                ),
             )
-            p.start()
-            processes.append(p)
+            process.start()
+            processes.append(process)
 
-        for p in processes:  # pyright: ignore[reportAny]
-            p.join(timeout=10)  # pyright: ignore[reportAny]
-
-        results: dict[int, Any] = {}
+        prepared: set[int] = set()
+        for _ in range(world_size):
+            try:
+                rank = startup_queue.get(
+                    timeout=max(0.0, startup_deadline - time.monotonic())
+                )
+            except Empty:
+                pytest.fail(
+                    f"Timed out importing MLX ranks; prepared={sorted(prepared)}, "
+                    f"exitcodes={[process.exitcode for process in processes]}"
+                )
+            assert rank in range(world_size) and rank not in prepared
+            prepared.add(rank)
+        # Both real interpreters have imported the inference stack. Preserve
+        # the original60s ring/compute/result bound after that handshake.
+        deadline = time.monotonic() + 60
+        start_computation.set()
+        results: dict[int, mx.array] = {}
         errors: dict[int, str] = {}
-        while not result_queue.empty():  # pyright: ignore[reportAny]
-            rank, success, value = result_queue.get()  # pyright: ignore[reportAny]
+        for _ in range(world_size):
+            try:
+                rank, success, value = result_queue.get(
+                    timeout=max(0.0, deadline - time.monotonic())
+                )
+            except Empty:
+                pytest.fail(
+                    f"Timed out collecting {world_size} MLX rank results; "
+                    f"received={sorted(results)}, errors={errors}, "
+                    f"exitcodes={[process.exitcode for process in processes]}"
+                )
             if success:
+                assert isinstance(value, mx.array)
                 results[rank] = value
             else:
-                errors[rank] = value
+                errors[rank] = str(value)
 
+        for process in processes:
+            process.join(timeout=max(0.0, deadline - time.monotonic()))
+            assert process.exitcode == 0
         assert len(results) == world_size, (
             f"Expected {world_size} results, got {len(results)}. Errors: {errors}"
         )
-
         for rank in range(world_size):
             assert rank in results, (
                 f"Device {rank} failed: {errors.get(rank, 'unknown')}"
             )
-            result_array = results[rank]
-            # Both devices see the final result (4.0) after all_gather
-            assert (result_array == 4.0).all(), (
-                f"Device {rank}: expected 4.0, got {result_array}"
+            # Both devices see the final result (4.0) after all_gather.
+            assert (results[rank] == 4.0).all(), (
+                f"Device {rank}: expected 4.0, got {results[rank]}"
             )
     finally:
+        # A failed integration assertion must not leave ranks or their ring
+        # sockets alive, nor remove rendezvous data before the ranks stop.
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5)
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=5)
+            assert not process.is_alive()
+            process.close()
+        result_queue.close()
+        result_queue.join_thread()
+        startup_queue.close()
+        startup_queue.join_thread()
         os.unlink(hostfile_path)
 
 
@@ -181,7 +254,9 @@ def test_patch_pipeline_model_patches_nested_language_model(
         depends_calls.append((lhs, rhs))
         return lhs
 
-    monkeypatch.setattr("skulk.worker.engines.mlx.auto_parallel.mx.depends", _fake_depends)
+    monkeypatch.setattr(
+        "skulk.worker.engines.mlx.auto_parallel.mx.depends", _fake_depends
+    )
 
     model = FakeOuterModel()
     patch_pipeline_model(model, mx.distributed.init())

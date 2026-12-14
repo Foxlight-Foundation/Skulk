@@ -1,8 +1,12 @@
 import os
 import sys
 from pathlib import Path
+from typing import Final
 
 from skulk.utils.dashboard_path import find_dashboard_optional, find_resources
+
+NATIVE_MUSIC_RENDER_SECONDS: Final = 2 * 60 * 60
+"""Finite shared API, native cooperative and runner hard render ceiling."""
 
 
 def _env(key: str, default: str | None = None) -> str | None:
@@ -89,6 +93,13 @@ def _get_xdg_dir(env_var: str, fallback: str) -> Path:
         return Path(xdg_value) / "skulk"
     return Path.home() / fallback / "skulk"
 
+
+SKULK_HOME_IS_SET = bool(_SKULK_HOME_ENV and _SKULK_HOME_ENV.strip())
+"""Whether ``SKULK_HOME`` names a folder this node's data was moved to.
+
+A node started that way is usually a second node on a machine that already
+runs one, so a default that names a fixed place outside its home would be
+shared between the two."""
 
 SKULK_CONFIG_HOME = _get_xdg_dir("XDG_CONFIG_HOME", ".config")
 SKULK_DATA_HOME = _get_xdg_dir("XDG_DATA_HOME", ".local/share")
@@ -245,41 +256,22 @@ SKULK_VIDEO_OUTPUT_DIR = SKULK_CACHE_HOME / "video_output"
 SKULK_VIDEO_STORE_DIR = SKULK_CACHE_HOME / "videos"
 SKULK_MUSIC_OUTPUT_DIR = SKULK_CACHE_HOME / "music_output"
 SKULK_MUSIC_STORE_DIR = SKULK_CACHE_HOME / "music"
+SKULK_MUSIC_EDIT_STORE_DIR = SKULK_CACHE_HOME / "music_edits"
+SKULK_NATIVE_MUSIC_INPUT_DIR = SKULK_CACHE_HOME / "native_music_input"
+SKULK_NATIVE_MUSIC_OUTPUT_DIR = SKULK_CACHE_HOME / "native_music_output"
+SKULK_SEPARATION_INPUT_DIR = SKULK_CACHE_HOME / "separation_input"
+SKULK_SEPARATION_OUTPUT_DIR = SKULK_CACHE_HOME / "separation_output"
+SKULK_SEPARATION_STORE_DIR = SKULK_CACHE_HOME / "separations"
 # Ceiling on finished video artifacts one API node keeps on disk; the store
 # evicts the oldest completed jobs when a new artifact would exceed it.
 SKULK_VIDEO_STORE_MAX_BYTES = int(
     _env("SKULK_VIDEO_STORE_MAX_BYTES", str(32 * 1024**3)) or 32 * 1024**3
 )
 
-SKULK_OFFLINE = (_env("SKULK_OFFLINE", "false") or "false").lower() == "true"
-
-# ``skulk --offline`` switches this on at startup. The environment variable is
-# read once at import, so modules that ask ``offline_mode()`` at call time see
-# either way of going offline.
-_offline_flag = False
-
-
-def offline_mode() -> bool:
-    """Whether this node runs air-gapped: ``SKULK_OFFLINE`` or ``--offline``.
-
-    Returns:
-        ``True`` when either the environment variable or the command-line
-        flag asked for offline operation.
-    """
-
-    return SKULK_OFFLINE or _offline_flag
-
-
-def set_offline_mode() -> None:
-    """Put this process in offline mode, as ``skulk --offline`` does.
-
-    Side effects:
-        Every later ``offline_mode()`` call returns ``True``; nothing reaches
-        for the model registry after this.
-    """
-
-    global _offline_flag  # noqa: PLW0603
-    _offline_flag = True
+# Restart recovery brings placed models and steward proposal history back
+# after a single-node reboot or a whole-cluster restart. ``1`` turns it off at
+# launch: the node neither keeps its recovery record nor restores from it.
+SKULK_NO_RESTART_RECOVERY = (_env("SKULK_NO_RESTART_RECOVERY", "0") or "0") == "1"
 
 SKULK_TRACING_ENABLED = (
     _env("SKULK_TRACING_ENABLED", "false") or "false"

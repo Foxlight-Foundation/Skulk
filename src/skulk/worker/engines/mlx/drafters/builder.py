@@ -30,6 +30,10 @@ from skulk.worker.engines.mlx.drafters.gemma4_assistant import (
     build_gemma4_assistant_drafter,
 )
 from skulk.worker.engines.mlx.drafters.protocol import Drafter
+from skulk.worker.engines.mlx.drafters.qwen4_sidecar import (
+    QWEN4_REQUIRED_KEYS,
+    build_qwen4_sidecar_drafter,
+)
 from skulk.worker.engines.mlx.drafters.qwen_sidecar import (
     QWEN35_REQUIRED_KEYS,
     ConcatOrder,
@@ -79,6 +83,9 @@ def build_drafter(
     if mtp_weights is None:
         return None
 
+    if mtp_weights.keys() >= QWEN4_REQUIRED_KEYS:
+        return build_qwen4_sidecar_drafter(model, mtp_weights)
+
     if mtp_weights.keys() >= QWEN35_REQUIRED_KEYS:
         norm_convention: NormConvention = (
             runtime.mtp_norm_convention
@@ -102,7 +109,8 @@ def build_drafter(
 
     logger.warning(
         "MTP sidecar loaded but key layout not recognised — expected the "
-        "Qwen3.5 'mtp.{pre_fc_norm_*,fc,norm}' + 'mtp.layers.0.*' layout or "
+        "native Qwen4 'mtp.{fc_embedding,fc_hidden,pre_fc_norm_*}' layout, "
+        "the Qwen3.5 'mtp.{pre_fc_norm_*,fc,norm}' + 'mtp.layers.0.*' layout or "
         "the DeepSeek 'mtp.0.{enorm,hnorm,eh_proj}' layout; running without MTP"
     )
     return None

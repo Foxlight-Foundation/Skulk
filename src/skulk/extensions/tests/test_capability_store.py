@@ -21,6 +21,8 @@ from skulk.extensions import service_snapshot
 from skulk.extensions.capability_store import (
     CAPABILITY_STORE_CATALOG_DOCUMENT,
     CAPABILITY_STORE_CATALOG_URL,
+    CAPABILITY_STORE_EXTENDED_CATALOG_DOCUMENT,
+    CAPABILITY_STORE_NATIVE_CATALOG_DOCUMENT,
     EMBEDDED_CAPABILITY_STORE_ROOT,
     StoreTrustClient,
     StoreTrustUnavailableError,
@@ -148,7 +150,11 @@ async def test_first_use_lists_the_store_with_nothing_to_configure(
     verified = await store.catalog.fetch()
     assert verified.claims.publisher == "fixture"
     assert [entry.bundle_id for entry in verified.entries] == ["example.studio"]
-    assert [str(request.url) for request in store.catalog_requests] == [STORE_CATALOG]
+    assert [str(request.url) for request in store.catalog_requests] == [
+        CAPABILITY_STORE_CATALOG_URL + CAPABILITY_STORE_NATIVE_CATALOG_DOCUMENT,
+        CAPABILITY_STORE_CATALOG_URL + CAPABILITY_STORE_EXTENDED_CATALOG_DOCUMENT,
+        STORE_CATALOG,
+    ]
     assert "authorization" not in store.catalog_requests[0].headers
     status = store.catalog.source_status()
     assert status.builtin_store and status.configured
@@ -540,6 +546,28 @@ def test_the_shipped_store_root_is_signed_by_every_root_key(
     assert client.available
 
 
+async def test_the_trusted_root_is_kept_where_an_ordinary_account_can_write_it(
+    tmp_path: Path,
+) -> None:
+    """``root.json`` is the current trusted root on every platform.
+
+    python-tuf makes it a symbolic link. An ordinary Windows account may not
+    create one, so there it is a copy, and reading the store does not depend
+    on the account's privileges.
+    """
+    store = _Store(tmp_path)
+    store.publish(1)
+    await store.catalog.fetch()
+    metadata = tmp_path / "manager" / "store-trust" / "metadata"
+    current = metadata / "root.json"
+    history = metadata / "root_history" / "1.root.json"
+    assert current.read_bytes() == history.read_bytes()
+    assert current.is_symlink() == (sys.platform != "win32")
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="the service snapshot is not ported to Windows"
+)
 def test_the_manager_snapshot_stages_package_data_beside_its_module(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -930,3 +958,408 @@ async def test_the_host_assigns_the_next_revision_of_an_address(tmp_path: Path) 
     )
     with pytest.raises(ValueError, match="requires the trust"):
         CatalogSourceUpdate(expected_revision=4, assign_trust_revision=True)
+
+
+def _extended_catalog(key: Ed25519PrivateKey, *, revision: int = 1) -> bytes:
+    """Sign the full sixteen-identifier listing using the explicit new protocol."""
+    document = TypeAdapter(dict[str, JsonValue]).validate_json(
+        _catalog(key, revision=revision)
+    )
+    claims = document["catalog"]
+    assert isinstance(claims, dict)
+    claims["protocol"] = 3
+    entries = claims["entries"]
+    assert isinstance(entries, list) and isinstance(entries[0], dict)
+    entries[0]["descriptors"] = [f"example.op{i}@1.0.0" for i in range(16)]
+    entries[0]["skulk_requires"] = ">=2.0.3,<3"
+    return json.dumps(
+        {"catalog": claims, "signature": key.sign(canonical_json(claims)).hex()}
+    ).encode()
+
+
+async def test_store_upgrade_preserves_legacy_floor_and_never_falls_back_after_acceptance(
+    tmp_path: Path,
+) -> None:
+    """A genuine initial 404 is safe; an accepted v3 catalog cannot disappear silently."""
+    store = _Store(tmp_path)
+    store.publish(1)
+    store.served[0] = _catalog(store.publisher, revision=3)
+    await store.catalog.fetch()
+    assert store.catalog.source().document_filename == CAPABILITY_STORE_CATALOG_DOCUMENT
+    extended_url = (
+        CAPABILITY_STORE_CATALOG_URL + CAPABILITY_STORE_EXTENDED_CATALOG_DOCUMENT
+    )
+    served = [_extended_catalog(store.publisher, revision=2)]
+    status = [200]
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        if request.url.path.endswith("catalog-v4.json"):
+            return httpx.Response(404)
+        if str(request.url) == extended_url:
+            return httpx.Response(status[0], content=served[0])
+        return httpx.Response(200, content=store.served[0])
+
+    root = tmp_path / "manager"
+    catalog = HostCatalog(
+        root, store=store.client, transport=httpx.MockTransport(respond)
+    )
+    with pytest.raises(CatalogRefusedError, match="rollback"):
+        await catalog.fetch()
+    assert catalog.source().document_filename == CAPABILITY_STORE_CATALOG_DOCUMENT
+    served[0] = _extended_catalog(store.publisher, revision=3)
+    verified = await catalog.fetch()
+    assert (
+        catalog.source().document_filename == CAPABILITY_STORE_EXTENDED_CATALOG_DOCUMENT
+    )
+    assert catalog.source_status().builtin_store
+    assert len(verified.entries[0].descriptors) == 16
+    assert (
+        catalog.accepted(verified.sha256, now=int(time.time())).sha256
+        == verified.sha256
+    )
+    state = (root / "catalog-state.json").read_bytes()
+    assert b"catalog.json" in state and b"catalog-v3.json" in state
+    status[0] = 404
+    calls.clear()
+    reopened = HostCatalog(
+        root, store=store.client, transport=httpx.MockTransport(respond)
+    )
+    with pytest.raises(CatalogRefusedError) as refused:
+        await reopened.fetch()
+    assert refused.value.status == 404 and calls == [
+        CAPABILITY_STORE_CATALOG_URL + CAPABILITY_STORE_NATIVE_CATALOG_DOCUMENT,
+        extended_url,
+    ]
+    assert (root / "catalog-state.json").read_bytes() == state
+
+
+@pytest.mark.parametrize(
+    "fault", ["signature", "malformed", "forbidden", "redirect", "protocol"]
+)
+async def test_store_upgrade_never_downgrades_an_invalid_extended_listing(
+    tmp_path: Path, fault: str
+) -> None:
+    """Only genuine absence may use the older document; trust failures stay failures."""
+    store = _Store(tmp_path)
+    store.publish(1)
+    await store.catalog.fetch()
+    before = (tmp_path / "manager/catalog-state.json").read_bytes()
+    calls: list[str] = []
+    raw = _extended_catalog(store.publisher)
+    code = 200
+    if fault == "signature":
+        raw = raw.replace(b'"signature": "', b'"signature": "00', 1)
+    elif fault == "malformed":
+        raw = b"{"
+    elif fault == "forbidden":
+        code = 403
+    elif fault == "redirect":
+        code = 302
+    elif fault == "protocol":
+        raw = _catalog(store.publisher)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        if request.url.path.endswith("catalog-v4.json"):
+            return httpx.Response(404)
+        return httpx.Response(code, content=raw)
+
+    catalog = HostCatalog(
+        tmp_path / "manager", store=store.client, transport=httpx.MockTransport(respond)
+    )
+    with pytest.raises(ValueError):
+        await catalog.fetch()
+    assert calls == [
+        CAPABILITY_STORE_CATALOG_URL + CAPABILITY_STORE_NATIVE_CATALOG_DOCUMENT,
+        CAPABILITY_STORE_CATALOG_URL + CAPABILITY_STORE_EXTENDED_CATALOG_DOCUMENT,
+    ]
+    assert (tmp_path / "manager/catalog-state.json").read_bytes() == before
+
+
+async def test_store_upgrade_does_not_reset_after_switching_to_a_private_catalog(
+    tmp_path: Path,
+) -> None:
+    """Returning to Store keeps the accepted version and its own trust history."""
+    store = _Store(tmp_path)
+    store.publish(1)
+    extended_url = (
+        CAPABILITY_STORE_CATALOG_URL + CAPABILITY_STORE_EXTENDED_CATALOG_DOCUMENT
+    )
+
+    # A signed revision must retain identical bytes across repeated downloads.
+    raw = _extended_catalog(store.publisher)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == extended_url:
+            return httpx.Response(200, content=raw)
+        return httpx.Response(404)
+
+    catalog = HostCatalog(
+        tmp_path / "manager", store=store.client, transport=httpx.MockTransport(respond)
+    )
+    await catalog.fetch()
+    revision = catalog.source_status().revision
+    trust = catalog.trust()
+    await catalog.configure(
+        CatalogSourceUpdate(
+            expected_revision=revision,
+            base_url="https://private.example.test/",
+            document_filename="catalog.json",
+            trust=trust,
+        )
+    )
+    await catalog.use_builtin_store(revision + 1)
+    assert (
+        catalog.source().document_filename == CAPABILITY_STORE_EXTENDED_CATALOG_DOCUMENT
+    )
+    assert catalog.source_status().builtin_store
+    await catalog.fetch()
+
+
+async def test_store_upgrade_keeps_version_and_floor_when_retaining_bytes_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A crash between accepting v3 and retaining its bytes cannot restore v2."""
+    from skulk.extensions import runtime_catalog
+
+    store = _Store(tmp_path)
+    store.publish(1)
+    root = tmp_path / "manager"
+    raw = _extended_catalog(store.publisher)
+    status = [200]
+    requests: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        if request.url.path.endswith("catalog-v4.json"):
+            return httpx.Response(404)
+        return httpx.Response(status[0], content=raw)
+
+    transport = httpx.MockTransport(respond)
+    catalog = HostCatalog(root, store=store.client, transport=transport)
+    write = runtime_catalog.write_private
+
+    def fail_saved_document(path: Path, content: bytes) -> None:
+        if path.parent == root / "catalog":
+            raise OSError("synthetic retained-document failure")
+        write(path, content)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime_catalog, "write_private", fail_saved_document)
+        with pytest.raises(OSError, match="retained-document"):
+            await catalog.fetch()
+    reopened = HostCatalog(root, store=store.client, transport=transport)
+    assert (
+        reopened.source().document_filename
+        == CAPABILITY_STORE_EXTENDED_CATALOG_DOCUMENT
+    )
+    status[0] = 404
+    requests.clear()
+    with pytest.raises(CatalogRefusedError) as refused:
+        await reopened.fetch()
+    assert refused.value.status == 404
+    assert requests == ["/catalog/catalog-v4.json", "/catalog/catalog-v3.json"]
+    status[0] = 200
+    verified = await reopened.fetch()
+    assert reopened.accepted(verified.sha256, now=int(time.time())).document == raw
+
+
+def _native_catalog(key: Ed25519PrivateKey, *, revision: int = 3) -> bytes:
+    """Sign the independent catalog-four domain with unchanged legacy entries."""
+    document = TypeAdapter(dict[str, JsonValue]).validate_json(
+        _extended_catalog(key, revision=revision)
+    )
+    claims = document["catalog"]
+    assert isinstance(claims, dict)
+    claims["protocol"] = 4
+    return canonical_json(
+        {
+            "catalog": claims,
+            "signature": key.sign(b"skulk.catalog/4\0" + canonical_json(claims)).hex(),
+        }
+    )
+
+
+@pytest.mark.parametrize("fault", ["missing", "signature", "protocol", "rollback"])
+async def test_native_store_version_and_floor_survive_restart_and_source_switch(
+    tmp_path: Path,
+    fault: str,
+) -> None:
+    """Native acceptance is durable; neither absence nor a forged reply downgrades it."""
+    store = _Store(tmp_path)
+    store.publish(1)
+    raw = [_native_catalog(store.publisher)]
+    status = [200]
+    requests: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        if request.url.path.endswith("catalog-v4.json"):
+            return httpx.Response(status[0], content=raw[0])
+        return httpx.Response(200, content=_extended_catalog(store.publisher))
+
+    root = tmp_path / "manager"
+    transport = httpx.MockTransport(respond)
+    catalog = HostCatalog(root, store=store.client, transport=transport)
+    verified = await catalog.fetch()
+    assert verified.claims.protocol == 4
+    assert requests == ["/catalog/catalog-v4.json"]
+    revision = catalog.source_status().revision
+    await catalog.configure(
+        CatalogSourceUpdate(
+            expected_revision=revision,
+            base_url="https://private.example.test/",
+            document_filename="catalog.json",
+            trust=catalog.trust(),
+        )
+    )
+    await catalog.use_builtin_store(revision + 1)
+    assert (
+        catalog.source().document_filename == CAPABILITY_STORE_NATIVE_CATALOG_DOCUMENT
+    )
+    before = (root / "catalog-state.json").read_bytes()
+    if fault == "missing":
+        status[0] = 404
+    elif fault == "signature":
+        fields = TypeAdapter(dict[str, JsonValue]).validate_json(raw[0])
+        claims = fields["catalog"]
+        assert isinstance(claims, dict)
+        fields["signature"] = store.publisher.sign(canonical_json(claims)).hex()
+        raw[0] = canonical_json(fields)
+    elif fault == "protocol":
+        raw[0] = _extended_catalog(store.publisher)
+    else:
+        raw[0] = _native_catalog(store.publisher, revision=2)
+    requests.clear()
+    reopened = HostCatalog(root, store=store.client, transport=transport)
+    with pytest.raises(CatalogRefusedError):
+        await reopened.fetch()
+    assert requests == ["/catalog/catalog-v4.json"]
+    assert (root / "catalog-state.json").read_bytes() == before
+
+
+async def test_native_store_probe_authentication_failure_never_uses_legacy(
+    tmp_path: Path,
+) -> None:
+    """Before first acceptance, only an actual 404 permits an older catalog."""
+    store = _Store(tmp_path)
+    store.publish(1)
+    calls: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(200, content=_extended_catalog(store.publisher))
+
+    catalog = HostCatalog(
+        tmp_path / "manager", store=store.client, transport=httpx.MockTransport(respond)
+    )
+    with pytest.raises(CatalogRefusedError):
+        await catalog.fetch()
+    assert calls == ["/catalog/catalog-v4.json"]
+
+
+SECOND_TRUST_TARGET = "v1/second-authority-trust.json"
+
+
+def _two_authorities(
+    root: Path,
+) -> tuple[StoreRepository, StoreTrustClient, StoreTrustClient]:
+    """One repository and two clients that share a cache directory."""
+    repository = StoreRepository()
+    embedded = root / "capability_store_root.json"
+    embedded.write_bytes(repository.embedded_root)
+    shared = root / "trust"
+    capability = StoreTrustClient(
+        shared, embedded_root=embedded, fetcher=repository.fetcher
+    )
+    second = StoreTrustClient(
+        shared,
+        embedded_root=embedded,
+        fetcher=repository.fetcher,
+        trust_target=SECOND_TRUST_TARGET,
+    )
+    return repository, capability, second
+
+
+def test_a_second_trust_target_is_a_separate_authority(tmp_path: Path) -> None:
+    repository, capability, second = _two_authorities(tmp_path)
+    repository.publish_trust(
+        trust_document(Ed25519PrivateKey.generate(), revision=3, publisher="apps")
+    )
+    repository.publish_trust(
+        trust_document(Ed25519PrivateKey.generate(), revision=1, publisher="other"),
+        trust_target=SECOND_TRUST_TARGET,
+    )
+
+    assert set(capability.load(offline=False).publishers) == {"apps"}
+    assert set(second.load(offline=False).publishers) == {"other"}
+    # The capability copy keeps the name hosts already hold.
+    assert capability.retained_path.name == "last-known-good-trust.json"
+    assert second.retained_path != capability.retained_path
+    assert capability.load(offline=True).revision == 3
+    assert second.load(offline=True).revision == 1
+
+
+def test_an_unsigned_trust_target_never_borrows_another_authority(
+    tmp_path: Path,
+) -> None:
+    repository, capability, second = _two_authorities(tmp_path)
+    repository.publish_trust(
+        trust_document(Ed25519PrivateKey.generate(), revision=1, publisher="apps")
+    )
+    assert set(capability.load(offline=False).publishers) == {"apps"}
+
+    # The capability trust is verified and retained in the same directory,
+    # and the second authority still has nothing.
+    for offline in (False, True):
+        with pytest.raises(StoreTrustUnavailableError):
+            second.load(offline=offline)
+    assert not second.retained_path.exists()
+
+
+def test_each_trust_target_keeps_its_own_revision_floor(tmp_path: Path) -> None:
+    repository, capability, second = _two_authorities(tmp_path)
+    key = Ed25519PrivateKey.generate()
+    repository.publish_trust(trust_document(key, revision=5, publisher="apps"))
+    repository.publish_trust(
+        trust_document(key, revision=2, publisher="other"),
+        trust_target=SECOND_TRUST_TARGET,
+    )
+    assert capability.load(offline=False).revision == 5
+    assert second.load(offline=False).revision == 2
+
+    # An older document for the second target is refused on its own floor;
+    # the capability target's higher revision plays no part.
+    repository.publish_trust(
+        trust_document(key, revision=1, publisher="other"),
+        trust_target=SECOND_TRUST_TARGET,
+    )
+    assert second.load(offline=False).revision == 2
+    assert capability.load(offline=False).revision == 5
+
+    repository.publish_trust(
+        trust_document(key, revision=3, publisher="other"),
+        trust_target=SECOND_TRUST_TARGET,
+    )
+    assert second.load(offline=False).revision == 3
+    assert capability.load(offline=False).revision == 5
+
+
+@pytest.mark.parametrize(
+    "trust_target",
+    [
+        "second-authority-trust.json",
+        "../v1/second-authority-trust.json",
+        "v1/nested/second-authority-trust.json",
+        "v1/Second-Authority-Trust.json",
+        "v1/second-authority-trust.txt",
+        "https://example.invalid/v1/second-authority-trust.json",
+    ],
+)
+def test_a_trust_target_must_be_a_versioned_json_path(
+    tmp_path: Path, trust_target: str
+) -> None:
+    with pytest.raises(ValueError, match="versioned JSON target path"):
+        StoreTrustClient(tmp_path / "trust", trust_target=trust_target)

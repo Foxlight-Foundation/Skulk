@@ -41,6 +41,16 @@ from skulk.shared.types.events import IndexedEvent
 from skulk.utils.channels import channel
 
 
+@pytest.fixture(autouse=True)
+def _dashboard_hostname_is_known(monkeypatch: pytest.MonkeyPatch) -> None:  # pyright: ignore[reportUnusedFunction]
+    """Treat the test client's host as one of this node's own hostnames.
+
+    The WebSocket Origin check trusts hostnames the node knows as its own,
+    never a mere Origin/Host match, which a DNS-rebound page also satisfies.
+    """
+    monkeypatch.setattr(API, "_self_host_names", {"testserver", "localhost"})
+
+
 def _pcm16_bytes(values: list[int]) -> bytes:
     samples = array("h", values)
     if sys.byteorder != "little":
@@ -270,9 +280,7 @@ def test_realtime_websocket_translates_pcm_and_transcript_lifecycle() -> None:
         created_transcription = _mapping(created_input["transcription"])
         assert created_session["type"] == "transcription"
         assert created_format == {"type": "audio/pcm", "rate": 24_000}
-        assert created_transcription["model"] == (
-            "org/realtime-stt"
-        )
+        assert created_transcription["model"] == ("org/realtime-stt")
 
         websocket.send_json(
             {
@@ -334,9 +342,7 @@ def test_fabric_speech_chain_uses_typed_realtime_session_contract() -> None:
         created_session = _mapping(created["session"])
         created_audio = _mapping(created_session["audio"])
         created_input = _mapping(created_audio["input"])
-        assert _mapping(created_input["transcription"])["model"] == (
-            "org/realtime-stt"
-        )
+        assert _mapping(created_input["transcription"])["model"] == ("org/realtime-stt")
         websocket.send_json(
             {
                 "type": "session.update",
@@ -398,6 +404,36 @@ def test_realtime_websocket_rejects_invalid_response_token_limit(
         error = _receive_json(websocket)
         assert error["type"] == "error"
         assert _mapping(error["error"])["code"] == "invalid_event"
+
+
+def test_realtime_websocket_denies_dns_rebound_origin_matching_host() -> None:
+    """An Origin equal to Host is not trust: a rebound page satisfies both."""
+
+    api = _build_api()
+    opened = Event()
+
+    async def open_session(model: str, sample_rate: int) -> CapabilityStreamSession:
+        del model, sample_rate
+        opened.set()
+        return CapabilityStreamSession(
+            open_result=call_failure("unexpected", "provider_error", "unexpected"),
+            frames=_empty_frames(),
+        )
+
+    api._open_realtime_transcription_session = open_session
+    client = TestClient(api.app, base_url="http://attacker.example:52415")
+
+    with (
+        pytest.raises(WebSocketDisconnect) as disconnect,
+        client.websocket_connect(
+            "/v1/realtime?model=org%2Frealtime-stt",
+            headers={"origin": "http://attacker.example:52415"},
+        ),
+    ):
+        pass
+
+    assert disconnect.value.code == 1008
+    assert not opened.is_set()
 
 
 def test_fabric_speech_chain_denies_cross_origin_browser_connection() -> None:
@@ -474,9 +510,7 @@ def test_realtime_websocket_generates_text_and_streams_tts_audio() -> None:
             input=input_stream,
         )
 
-    generated_requests: list[
-        tuple[tuple[ConversationMessage, ...], int, bool]
-    ] = []
+    generated_requests: list[tuple[tuple[ConversationMessage, ...], int, bool]] = []
 
     async def generate_assistant(
         model: str,
@@ -584,7 +618,7 @@ def test_realtime_websocket_generates_text_and_streams_tts_audio() -> None:
             "response.done",
         ]
 
-    assert generated_requests == [((('user', 'hello'),), 64, True)]
+    assert generated_requests == [((("user", "hello"),), 64, True)]
     assert speech_requests == [("org/tts", "Hello back", "coral")]
 
 
@@ -1079,7 +1113,11 @@ def test_realtime_websocket_server_vad_auto_commits(
                 direction="provider_to_caller",
                 sequence=1,
                 kind="completed",
-                payload={"model": "org/realtime-stt", "text": "hello", "is_partial": False},
+                payload={
+                    "model": "org/realtime-stt",
+                    "text": "hello",
+                    "is_partial": False,
+                },
             )
 
         return CapabilityStreamSession(
@@ -1133,7 +1171,9 @@ def test_realtime_websocket_server_vad_auto_commits(
         assert _mapping(overlap["error"])["code"] == "turn_in_progress"
         release_output.set()
         completed = _receive_json(websocket)
-        assert completed["type"] == "conversation.item.input_audio_transcription.completed"
+        assert (
+            completed["type"] == "conversation.item.input_audio_transcription.completed"
+        )
         assert completed["transcript"] == "hello"
         websocket.send_json(
             {
@@ -1687,9 +1727,7 @@ def test_realtime_websocket_rejects_invalid_audio_without_forwarding() -> None:
     input_frames: list[CapabilityStreamFrame] = []
     provider_opened = False
 
-    async def open_session(
-        model: str, sample_rate: int
-    ) -> CapabilityStreamSession:
+    async def open_session(model: str, sample_rate: int) -> CapabilityStreamSession:
         nonlocal provider_opened
         provider_opened = True
         del model, sample_rate
@@ -2239,6 +2277,7 @@ def test_realtime_websocket_disconnect_cancels_provider_input() -> None:
 
     async def open_session(model: str, sample_rate: int) -> CapabilityStreamSession:
         del model, sample_rate
+
         async def send_input(frame: CapabilityStreamFrame) -> None:
             input_frames.append(frame)
 

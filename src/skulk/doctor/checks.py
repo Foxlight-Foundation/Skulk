@@ -21,16 +21,22 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, final
+from typing import TYPE_CHECKING, Literal, cast, final, get_args
 
 from pydantic import ConfigDict
 
 from skulk.facts import derive_node_backends
+from skulk.shared.backends import engine_of
 from skulk.shared.types.node_facts import (
     CONFLICT_ERROR_CODES,
     NodeFacts,
 )
 from skulk.utils.pydantic_ext import CamelCaseModel
+
+if TYPE_CHECKING:
+    from skulk.provisioning.engine_install import InstalledEngine
+    from skulk.provisioning.engine_packages import EngineLane
+    from skulk.shared.types.engine_packages import NodeEnginePackage
 
 CheckVerdict = Literal["ok", "degraded", "fail"]
 """Outcome of one doctor check.
@@ -111,14 +117,14 @@ def _provisioning_fix_applicable(facts: NodeFacts) -> bool:
     """Whether --fix can actually provision an engine on this node.
 
     Mirrors ensure_llama_server's own gates so the doctor never promises a
-    remediation that would inevitably fail: Linux only, no explicit override
-    (valid or not; an invalid override is its own conflict, not something to
-    paper over), and auto-provisioning not opted out.
+    remediation that would inevitably fail: Linux or Windows, no explicit
+    override (valid or not; an invalid override is its own conflict, not
+    something to paper over), and auto-provisioning not opted out.
     """
     from skulk.provisioning.llama_server import AUTOPROVISION_OPT_OUT_ENV
 
     return (
-        facts.platform == "linux"
+        facts.platform in ("linux", "win32")
         and _declared_participation() == "full"
         and facts.llama_server_binary.state == "not_configured"
         and os.environ.get(AUTOPROVISION_OPT_OUT_ENV, "").strip() != "1"
@@ -153,7 +159,8 @@ def _check_engine_available(facts: NodeFacts) -> Sequence[CheckResult]:
         engines.append("mlx_audio (speech)")
     if "llama_cpp" in derived:
         engines.append("llama_cpp (in-process GGUF)")
-    if "llama_server" in derived:
+    if any(engine_of(tag) == "llama_server" for tag in derived):
+        # By any tag: macOS advertises only the Metal lane, no bare tag.
         engines.append(f"llama_server ({facts.llama_server_binary.configured_path})")
     if "vllm" in derived:
         engines.append(f"vllm ({facts.vllm_binary.configured_path})")
@@ -186,13 +193,11 @@ def _check_engine_available(facts: NodeFacts) -> Sequence[CheckResult]:
                     configured_path=str(dormant),
                     state="ok",
                 ),
-                "llama_server_device_probe": probe_llama_server_devices(
-                    str(dormant)
-                ),
+                "llama_server_device_probe": probe_llama_server_devices(str(dormant)),
             }
         )
         replay = derive_node_backends(hypothetical)
-        if "llama_server" in replay.backends:
+        if any(engine_of(tag) == "llama_server" for tag in replay.backends):
             # Derivation can advertise the engine AND raise conflicts (the
             # #609 cpu-only-on-GPU shape keeps llama_server-cpu with an
             # error-level gpu_serving_disabled). The capability-conflicts
@@ -247,7 +252,7 @@ def _check_engine_available(facts: NodeFacts) -> Sequence[CheckResult]:
             ),
             remediation=(
                 "`skulk doctor --fix` provisions the pinned llama-server build "
-                "on Linux (on an NVIDIA node this installs the "
+                "on Linux and Windows (on Linux NVIDIA nodes this installs the "
                 "skulk-llama-server-cuda wheel from the Foxlight index, then "
                 "falls back to the managed Vulkan/CPU lanes); alternatively install "
                 "a llama-cpp-python build, set SKULK_LLAMA_SERVER_BIN to a "
@@ -401,13 +406,13 @@ def _check_comfy_engine(facts: NodeFacts) -> Sequence[CheckResult]:
             ),
             remediation=(
                 "`skulk doctor --fix` provisions the pinned ComfyUI checkout and "
-                "torch wheel set on a Linux NVIDIA or AMD node (several gigabytes); "
-                "alternatively set SKULK_COMFY_BIN and SKULK_COMFY_ROOT to a "
-                "hand-built install"
+                "torch wheel set on a Linux or Windows NVIDIA node or Linux AMD "
+                "node (several gigabytes); alternatively set SKULK_COMFY_BIN and "
+                "SKULK_COMFY_ROOT to a hand-built install"
                 if fix_available
                 else "this machine has no recorded ComfyUI wheel set (Linux NVIDIA "
-                "aarch64 or x86_64, or Linux AMD x86_64 today); set SKULK_COMFY_BIN "
-                "and SKULK_COMFY_ROOT to a hand-built install"
+                "aarch64 or x86_64, Windows NVIDIA x86_64, or Linux AMD x86_64 "
+                "today); set SKULK_COMFY_BIN and SKULK_COMFY_ROOT to a hand-built install"
             ),
             fix_available=fix_available,
         )
@@ -425,10 +430,238 @@ def _fix_comfy_engine(facts: NodeFacts) -> str | None:
     if "comfy" in derive_node_backends(facts).installed_backends:
         return None
     from skulk.provisioning.comfy import install_comfy_on_demand
-    from skulk.shared.constants import offline_mode
 
-    root = install_comfy_on_demand(facts, offline=offline_mode())
+    root = install_comfy_on_demand(facts)
     return f"provisioned pinned ComfyUI at {root}"
+
+
+# --- add-on engines (engine packages) ---------------------------------------
+
+_ENGINE_PACKAGE_UNFIT = frozenset(
+    {
+        "skulk_version_unsupported",
+        "protocol_unsupported",
+        "adapter_python_unsupported",
+    }
+)
+_ENGINE_PACKAGES_NAMED = 6
+
+
+def _engine_packages_root() -> Path:
+    """Where this node keeps its installed engine packages."""
+    from skulk.provisioning.engine_install import ENGINE_PACKAGES_DIR
+
+    return ENGINE_PACKAGES_DIR
+
+
+def _engine_package_name(package: NodeEnginePackage) -> str:
+    return f"{package.engine_id} ({package.lane})"
+
+
+def _replacement_engine_builds(
+    package: NodeEnginePackage,
+) -> list[InstalledEngine]:
+    """Other builds of one engine on this node's disk that new launches could use.
+
+    Each is checked quickly (names, sizes and executable bits, no hashing),
+    belongs to this engine and accelerator class, and can be run by the Skulk
+    that is running. The build that was in use before comes first, because a
+    person already ran it here; the rest follow, newest package first.
+    """
+    from skulk.engines.inventory import engine_build_fit_refusal
+    from skulk.provisioning.engine_install import (
+        active_engine_generation,
+        installed_engine_generation,
+    )
+    from skulk.provisioning.engine_packages import (
+        EngineLane,
+        EnginePackageRefusedError,
+    )
+
+    if package.lane not in get_args(EngineLane):
+        return []
+    lane = cast("EngineLane", package.lane)
+    root = _engine_packages_root()
+    in_use = active_engine_generation(package.engine_id, lane, root=root)
+    usable: list[InstalledEngine] = []
+    for build in package.installed_builds:
+        if build == in_use:
+            continue
+        try:
+            installed = installed_engine_generation(
+                package.engine_id, lane, build, root=root
+            )
+        except (EnginePackageRefusedError, OSError, ValueError):
+            continue
+        claims = installed.claims
+        if (
+            claims.engine_id == package.engine_id
+            and claims.lane == lane
+            and engine_build_fit_refusal(claims) is None
+        ):
+            usable.append(installed)
+    return sorted(
+        usable,
+        key=lambda installed: (
+            installed.digest != package.rollback_build,
+            -installed.claims.generation,
+            installed.digest,
+        ),
+    )
+
+
+def _engine_package_problem(package: NodeEnginePackage) -> str:
+    """What is wrong with the build new launches would use, in one clause."""
+    reason = package.problem or ""
+    if reason == "installation_damaged":
+        return "the build new launches use has missing or changed files"
+    if reason == "generation_missing":
+        return "the build recorded as the one new launches use is not on disk"
+    if reason in _ENGINE_PACKAGE_UNFIT:
+        return "this Skulk version cannot run the build new launches use"
+    if reason == "backend_tag_ambiguous":
+        return (
+            f"its backend name {package.backend_tag} is reserved or claimed by "
+            "another installed engine"
+        )
+    return f"the build new launches use cannot be used ({reason or 'no reason given'})"
+
+
+def _check_engine_packages(facts: NodeFacts) -> Sequence[CheckResult]:
+    """Every add-on engine this node holds can be used for a new launch.
+
+    Read from the facts snapshot, which compares each engine's files with the
+    record taken at install by name, size and executable bit. Nothing is
+    hashed and no engine is started, so the check is as cheap on a running
+    node's diagnostics as it is from the terminal.
+    """
+    from skulk.shared.backends import (
+        engine_packages_disabled,
+        engine_packages_off_phrase,
+    )
+
+    check_id = "engine-packages"
+    title = "Add-on engines"
+    if engine_packages_disabled():
+        return [
+            _ok(
+                check_id,
+                title,
+                f"turned off ({engine_packages_off_phrase()}); any on this "
+                "node's disk are ignored",
+            )
+        ]
+    held = [package for package in facts.engine_packages if package.status != "offered"]
+    offered = len(facts.engine_packages) - len(held)
+    usable = [package for package in held if package.status == "active"]
+    staged = [package for package in held if package.status == "staged"]
+    results: list[CheckResult] = []
+    if usable or staged or not held:
+        named = ", ".join(
+            f"{_engine_package_name(package)} {package.engine_version or ''}".strip()
+            for package in usable[:_ENGINE_PACKAGES_NAMED]
+        )
+        more = len(usable) - _ENGINE_PACKAGES_NAMED
+        detail = (
+            f"usable: {named}" + (f" and {more} more" if more > 0 else "")
+            if usable
+            else f"{len(staged)} staged on disk (none active yet)"
+            if staged
+            else "none installed"
+        )
+        if offered:
+            detail += (
+                f"; {offered} more can be installed the first time a model needs one"
+            )
+        results.append(_ok(check_id, title, detail))
+    for package in held:
+        if package.status != "unusable":
+            continue
+        name = _engine_package_name(package)
+        ambiguous = package.problem == "backend_tag_ambiguous"
+        replacements = [] if ambiguous else _replacement_engine_builds(package)
+        if replacements:
+            best = replacements[0]
+            remediation = (
+                f"`skulk doctor --fix` switches new launches to build "
+                f"{best.digest[:12]} (version {best.claims.engine_version}), which "
+                "is on this node's disk; nothing is deleted and a running model "
+                "keeps its build"
+            )
+        elif ambiguous:
+            remediation = (
+                "remove one of the engines that claim the name, from the "
+                "dashboard (Settings, Add-on engines, Engines on your machines) "
+                "or with `skulk engines remove <engine id>`"
+            )
+        else:
+            remediation = (
+                "remove it from the dashboard (Settings, Add-on engines, Engines "
+                f"on your machines) or with `skulk engines remove {package.engine_id} "
+                f"--lane {package.lane}`; this node installs the engine again the "
+                "first time a model placed here needs it, if a build this Skulk "
+                "version can run is published"
+            )
+        results.append(
+            CheckResult(
+                check_id=check_id,
+                title=f"Add-on engine: {name}",
+                verdict="degraded",
+                detail=f"{name}: {_engine_package_problem(package)}",
+                consequence=(
+                    "this node does not offer the engine, so a model that can "
+                    "only run on it is not placed here; the built-in engines "
+                    "are unaffected"
+                ),
+                remediation=remediation,
+                fix_available=bool(replacements),
+            )
+        )
+    return results
+
+
+def _fix_engine_packages(facts: NodeFacts) -> str | None:
+    """Switch new launches to another intact build of an engine that cannot be used.
+
+    Only which build new launches use is changed, the same change a person
+    makes with "Use this build". Nothing is deleted: only the running node
+    knows which build a model is using, so removal stays with it. A candidate
+    is hashed in full before it is activated, and one that fails is passed
+    over for the next.
+    """
+    from skulk.provisioning.engine_install import activate_engine_generation
+    from skulk.provisioning.engine_packages import EnginePackageRefusedError
+    from skulk.shared.backends import engine_packages_disabled
+
+    if engine_packages_disabled():
+        return None
+    root = _engine_packages_root()
+    done: list[str] = []
+    for package in facts.engine_packages:
+        if package.status != "unusable" or package.problem == "backend_tag_ambiguous":
+            continue
+        candidates = _replacement_engine_builds(package)
+        if not candidates:
+            continue
+        name = _engine_package_name(package)
+        for candidate in candidates:
+            try:
+                activate_engine_generation(
+                    candidate.claims.engine_id,
+                    candidate.claims.lane,
+                    candidate.digest,
+                    root=root,
+                )
+            except EnginePackageRefusedError:
+                continue
+            done.append(
+                f"{name}: new launches now use build {candidate.digest[:12]} "
+                f"(version {candidate.claims.engine_version})"
+            )
+            break
+        else:
+            done.append(f"{name}: no other build on disk passed a full check")
+    return "; ".join(done) or None
 
 
 # --- capability conflicts --------------------------------------------------
@@ -475,9 +708,7 @@ def _check_capability_conflicts(facts: NodeFacts) -> Sequence[CheckResult]:
 
 def _fix_capability_conflicts(facts: NodeFacts) -> str | None:
     """Install nvidia-ml-py when detection is degraded by its absence."""
-    degraded = any(
-        gpu.detection_source == "nvidia_device_node" for gpu in facts.gpus
-    )
+    degraded = any(gpu.detection_source == "nvidia_device_node" for gpu in facts.gpus)
     if not degraded or facts.pynvml_importable:
         return None
     # uv-managed environments ship no pip module in the interpreter, so
@@ -685,13 +916,14 @@ def _check_installed_card_records(facts: NodeFacts) -> Sequence[CheckResult]:
                 f"{names}{f' and {more} more' if more > 0 else ''}{ignored}"
             ),
             consequence=(
-                "offline, this node cannot serve these: Skulk ships no model "
+                "without network access, this node cannot serve these: Skulk "
+                "ships no model "
                 "cards, so a model's own card record is what keeps it "
                 "servable without the network"
             ),
             remediation=(
-                "start Skulk once with network access, or offline with a "
-                "cached registry catalog: it records the card for every "
+                "start Skulk once with network access, or without it but "
+                "with a cached registry catalog: it records the card for every "
                 "complete model a current or cached signed card recognizes. A "
                 "model no card recognizes can be downloaded again or added as "
                 "a custom card"
@@ -752,17 +984,11 @@ def _fetching_role(facts: NodeFacts) -> tuple[bool, str]:
     explain itself instead of asserting a role the operator cannot see.
     """
     del facts
-    from skulk.shared.constants import SKULK_OFFLINE
     from skulk.store.config import (
         load_skulk_config,
         node_matches_store_host,
         resolve_config_path,
     )
-
-    if SKULK_OFFLINE:
-        # Offline mode is an explicit declaration that this node fetches
-        # nothing from the network, so a missing token cannot bite.
-        return False, "this node runs in offline mode and downloads nothing"
 
     participation = _declared_participation()
 
@@ -973,7 +1199,11 @@ def _vllm_include_dir(vllm_binary_path: str) -> Path | None:
         return None
     try:
         completed = subprocess.run(  # noqa: S603 - fixed, known-safe command
-            [str(interpreter), "-c", "import sysconfig;print(sysconfig.get_paths()['include'])"],
+            [
+                str(interpreter),
+                "-c",
+                "import sysconfig;print(sysconfig.get_paths()['include'])",
+            ],
             capture_output=True,
             text=True,
             timeout=30,
@@ -1074,13 +1304,37 @@ REGISTRY: tuple[DoctorCheck, ...] = (
             "installed under the engines directory, or installable on demand: a "
             "Linux node with a supported NVIDIA or AMD GPU installs it (about 7 GB) "
             "the first time a video model is placed there, and `--fix` installs "
-            "it now. A GPU node that cannot install it (opted out, offline, git or "
-            "uv missing, or an unsupported GPU) is degraded: video cards never "
+            "it now. A GPU node that cannot install it (opted out, git or uv "
+            "missing, or an unsupported GPU) is degraded: video cards never "
             "place there. Management nodes and nodes with video models hidden "
             "(SKULK_ENABLE_VIDEO_MODELS=false) pass."
         ),
         run=_check_comfy_engine,
         fix=_fix_comfy_engine,
+    ),
+    DoctorCheck(
+        check_id="engine-packages",
+        title="Add-on engines",
+        docs=(
+            "Verifies every add-on engine this node holds can be used for a new "
+            "launch. An add-on engine is installed separately from Skulk, on the "
+            "machine that needs it. One is reported when its files are missing "
+            "or changed, when this Skulk version can no longer run it, or when "
+            "two installed engines claim the same backend name. The node does "
+            "not offer such an engine, so a model that can only run on it is not "
+            "placed there; the built-in engines are unaffected. Files are "
+            "compared by name, size and executable bit, never hashed, so the "
+            "check stays fast. `--fix` switches new launches to another intact "
+            "build of the same engine that is already on the node's disk, the "
+            "earlier one first; it deletes nothing, because only the running "
+            "node knows which build a model is using. With no other build to "
+            "switch to, remove the engine from the dashboard or with `skulk "
+            "engines remove`, and the node installs it again when a model needs "
+            "it. A node with no add-on engine, or with add-on engines turned "
+            "off, passes."
+        ),
+        run=_check_engine_packages,
+        fix=_fix_engine_packages,
     ),
     DoctorCheck(
         check_id="capability-conflicts",

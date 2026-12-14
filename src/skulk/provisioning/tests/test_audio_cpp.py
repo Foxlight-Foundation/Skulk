@@ -1,9 +1,10 @@
 # pyright: reportPrivateUsage=false
-"""Pinned audio.cpp preparation, cache reuse, and offline failure behavior."""
+"""Pinned audio.cpp preparation, cache reuse, and cache-miss failure behavior."""
 
 import hashlib
 import json
 import os
+import sys
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
@@ -69,10 +70,10 @@ def _fixture_downloader(source: Path) -> Callable[[audio_cpp.AudioCppWheel, Path
     return download
 
 
-def test_prepare_download_then_offline_cache_reuse(
+def test_prepare_download_then_cache_reuse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One verified download gives an offline-ready executable thereafter."""
+    """One verified download gives a cache-ready executable thereafter."""
     wheel, source = _wheel(tmp_path)
     monkeypatch.setattr(audio_cpp, "SKULK_ENGINES_DIR", tmp_path / "cache")
     monkeypatch.setattr(audio_cpp, "audio_cpp_wheel_for_host", lambda: wheel)
@@ -82,17 +83,17 @@ def test_prepare_download_then_offline_cache_reuse(
         _fixture_downloader(source),
     )
     monkeypatch.delenv("SKULK_AUDIO_CPP_BIN", raising=False)
-    installed = audio_cpp.prepare_audio_cpp(allow_download=True, environ={})
+    installed = audio_cpp.prepare_audio_cpp(environ={})
     assert installed.is_file()
     monkeypatch.delenv("SKULK_AUDIO_CPP_BIN", raising=False)
-    assert audio_cpp.prepare_audio_cpp(allow_download=False, environ={}) == installed
+    assert audio_cpp.prepare_audio_cpp(environ={}) == installed
     assert audio_cpp.verified_cached_audio_cpp_binary(installed)
     monkeypatch.delenv("SKULK_AUDIO_CPP_BIN", raising=False)
     assert audio_cpp.rehydrate_cached_audio_cpp(environ={}) == installed
     assert os.environ["SKULK_AUDIO_CPP_BIN"] == str(installed)
 
 
-def test_vulkan_variant_coexists_with_cpu_and_rehydrates_offline(
+def test_vulkan_variant_coexists_with_cpu_and_rehydrates_from_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Preparing the GPU wheel cannot replace a pinned executable in use by CPU."""
@@ -111,9 +112,9 @@ def test_vulkan_variant_coexists_with_cpu_and_rehydrates_offline(
     monkeypatch.setattr(audio_cpp, "_download_wheel", download)
     monkeypatch.delenv("SKULK_AUDIO_CPP_BIN", raising=False)
     monkeypatch.delenv("SKULK_AUDIO_CPP_VULKAN_BIN", raising=False)
-    cpu = audio_cpp.prepare_audio_cpp(allow_download=True, environ={})
+    cpu = audio_cpp.prepare_audio_cpp(environ={})
     vulkan = audio_cpp.prepare_audio_cpp(
-        allow_download=True, variant="vulkan",
+        variant="vulkan",
         environ={"SKULK_AUDIO_CPP_BIN": str(cpu)},
     )
     assert cpu != vulkan
@@ -126,11 +127,11 @@ def test_vulkan_variant_coexists_with_cpu_and_rehydrates_offline(
     assert os.environ["SKULK_AUDIO_CPP_BIN"] == str(cpu)
     assert os.environ["SKULK_AUDIO_CPP_VULKAN_BIN"] == str(vulkan)
     assert audio_cpp.prepare_audio_cpp(
-        allow_download=False, variant="vulkan", environ={}
+        variant="vulkan", environ={}
     ) == vulkan
 
 
-def test_cuda_variant_coexists_and_rehydrates_offline(
+def test_cuda_variant_coexists_and_rehydrates_from_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The GB10 package has its own immutable cache and CUDA declaration."""
@@ -147,8 +148,8 @@ def test_cuda_variant_coexists_and_rehydrates_offline(
     monkeypatch.setattr(audio_cpp, "_download_wheel", download)
     monkeypatch.delenv("SKULK_AUDIO_CPP_BIN", raising=False)
     monkeypatch.delenv("SKULK_AUDIO_CPP_CUDA_BIN", raising=False)
-    cpu = audio_cpp.prepare_audio_cpp(allow_download=True, environ={})
-    cuda = audio_cpp.prepare_audio_cpp(allow_download=True, variant="cuda", environ={})
+    cpu = audio_cpp.prepare_audio_cpp(environ={})
+    cuda = audio_cpp.prepare_audio_cpp(variant="cuda", environ={})
     assert cpu != cuda
     assert audio_cpp.verified_cached_audio_cpp_binary(cpu)
     assert audio_cpp.verified_cached_audio_cpp_binary(cuda)
@@ -157,7 +158,7 @@ def test_cuda_variant_coexists_and_rehydrates_offline(
     assert audio_cpp.rehydrate_cached_audio_cpp(environ={}) == cpu
     assert os.environ["SKULK_AUDIO_CPP_CUDA_BIN"] == str(cuda)
     assert audio_cpp.prepare_audio_cpp(
-        allow_download=False, variant="cuda", environ={}
+        variant="cuda", environ={}
     ) == cuda
 
 
@@ -224,6 +225,24 @@ def test_strix_vulkan_wheel_uses_exact_listening_tested_artifact() -> None:
     assert wheel.sha256 == "a077d3627b96430a8359c707e608296955501bc8042c7b1efe49f3e407fa1071"
 
 
+@pytest.mark.parametrize("machine", ["x86_64", "amd64", "AMD64"])
+def test_windows_audio_cpp_wheels_select_attested_win_amd64_artifacts(
+    machine: str,
+) -> None:
+    """Windows x86_64 aliases select the attested CPU, Vulkan, and CUDA packages."""
+    cpu = audio_cpp.audio_cpp_wheel_for_host(system="win32", machine=machine)
+    assert cpu.filename == "skulk_audio_cpp_cpu-0.8.2.post3-py3-none-win_amd64.whl"
+    assert cpu.sha256 == "537f33cee3afe6f10817ef4ecbefb4185699cc73e5587890a723547bed49a036"
+
+    vulkan = audio_cpp.audio_cpp_vulkan_wheel_for_host(system="win32", machine=machine)
+    assert vulkan.filename == "skulk_audio_cpp_vulkan-0.8.2.post5-py3-none-win_amd64.whl"
+    assert vulkan.sha256 == "b27f3625030e9eec1310c712f0002f0fffa8e03a0c476117af7b8621e40a1341"
+
+    cuda = audio_cpp.audio_cpp_cuda_wheel_for_host(system="win32", machine=machine)
+    assert cuda.filename == "skulk_audio_cpp_cuda-0.8.2.post2-py3-none-win_amd64.whl"
+    assert cuda.sha256 == "a990ce7d1307cd3924d6ea07df16734f6886c342b4e7c6cdefd68c2a4d4ac2bd"
+
+
 def test_audio_cpp_wheel_filename_rejects_unbuilt_variant_versions() -> None:
     """Version validation cannot accept a plausible wheel from another lane."""
     with pytest.raises(ValueError, match="filename"):
@@ -233,22 +252,23 @@ def test_audio_cpp_wheel_filename_rejects_unbuilt_variant_versions() -> None:
         )
 
 
-def test_offline_miss_and_tampered_cache_fail_closed(
+def test_cache_miss_and_tampered_cache_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An offline miss or changed binary cannot become ready by cache presence."""
+    """A miss or changed binary cannot become ready by cache presence."""
     wheel, source = _wheel(tmp_path)
     monkeypatch.setattr(audio_cpp, "SKULK_ENGINES_DIR", tmp_path / "cache")
     monkeypatch.setattr(audio_cpp, "audio_cpp_wheel_for_host", lambda: wheel)
     monkeypatch.delenv("SKULK_AUDIO_CPP_BIN", raising=False)
+    opted_out = {audio_cpp.AUTOPROVISION_OPT_OUT_ENV: "1"}
     with pytest.raises(RuntimeError, match="not in the verified local cache"):
-        audio_cpp.prepare_audio_cpp(allow_download=False, environ={})
+        audio_cpp.prepare_audio_cpp(environ=opted_out)
     monkeypatch.setattr(audio_cpp, "_download_wheel", _fixture_downloader(source))
-    installed = audio_cpp.prepare_audio_cpp(allow_download=True, environ={})
+    installed = audio_cpp.prepare_audio_cpp(environ={})
     installed.write_bytes(b"replaced executable")
     monkeypatch.delenv("SKULK_AUDIO_CPP_BIN", raising=False)
     with pytest.raises(RuntimeError, match="not in the verified local cache"):
-        audio_cpp.prepare_audio_cpp(allow_download=False, environ={})
+        audio_cpp.prepare_audio_cpp(environ=opted_out)
 
 
 def test_editing_cache_record_cannot_approve_replaced_payload(
@@ -260,7 +280,7 @@ def test_editing_cache_record_cannot_approve_replaced_payload(
     monkeypatch.setattr(audio_cpp, "audio_cpp_wheel_for_host", lambda: wheel)
     monkeypatch.setattr(audio_cpp, "_download_wheel", _fixture_downloader(source))
     monkeypatch.delenv("SKULK_AUDIO_CPP_BIN", raising=False)
-    installed = audio_cpp.prepare_audio_cpp(allow_download=True, environ={})
+    installed = audio_cpp.prepare_audio_cpp(environ={})
     installed.write_bytes(b"#!/bin/sh\n# replaced\n")
     record_path = installed.parents[2] / "provisioned.json"
     record = cast("dict[str, object]", json.loads(record_path.read_text()))
@@ -271,14 +291,15 @@ def test_editing_cache_record_cannot_approve_replaced_payload(
     assert not audio_cpp.verified_cached_audio_cpp_binary(installed)
     monkeypatch.delenv("SKULK_AUDIO_CPP_BIN", raising=False)
     with pytest.raises(RuntimeError, match="not in the verified local cache"):
-        audio_cpp.prepare_audio_cpp(allow_download=False, environ={})
+        audio_cpp.prepare_audio_cpp(
+            environ={audio_cpp.AUTOPROVISION_OPT_OUT_ENV: "1"}
+        )
 
 
 def test_explicit_override_cannot_hide_invalid_path(tmp_path: Path) -> None:
     """A bad operator override remains a mount error, without downloading."""
     with pytest.raises(RuntimeError, match="names no executable"):
         audio_cpp.prepare_audio_cpp(
-            allow_download=True,
             environ={"SKULK_AUDIO_CPP_BIN": str(tmp_path / "missing")},
         )
 
@@ -306,15 +327,45 @@ def test_standalone_override_requires_pinned_model_specs(
         "SKULK_AUDIO_CPP_BIN": str(binary),
         "SKULK_AUDIO_CPP_SPECS_DIR": str(specs),
     }
-    assert audio_cpp.prepare_audio_cpp(allow_download=False, environ=env) == binary
+    assert audio_cpp.prepare_audio_cpp(environ=env) == binary
     with pytest.raises(RuntimeError, match="paths must be absolute"):
         audio_cpp.prepare_audio_cpp(
-            allow_download=False,
             environ={**env, "SKULK_AUDIO_CPP_SPECS_DIR": "relative/specs"},
         )
     (specs / "ace_step.json").write_text("{}")
     with pytest.raises(RuntimeError, match="differs from the pin"):
-        audio_cpp.prepare_audio_cpp(allow_download=False, environ=env)
+        audio_cpp.prepare_audio_cpp(environ=env)
+
+
+def _write_probe_stub(directory: Path, *, compute: str, device: str) -> Path:
+    """Create a cross-platform probe executable stub for standalone override tests."""
+    directory.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        binary = directory / "audiocpp_server.cmd"
+        binary.write_text(
+            "@echo off\n"
+            'if "%~1"=="--version" (\n'
+            f"  echo git: {audio_cpp.AUDIO_CPP_SOURCE_REVISION}\n"
+            f"  echo backends: {compute}\n"
+            ") else (\n"
+            '  if "%~1"=="--list-devices" (\n'
+            f"    echo {device}\n"
+            "  )\n"
+            ")\n"
+        )
+    else:
+        binary = directory / "audiocpp_server"
+        binary.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "--version" ]; then\n'
+            f"  echo 'git: {audio_cpp.AUDIO_CPP_SOURCE_REVISION}'\n"
+            f"  echo 'backends: {compute}'\n"
+            'elif [ "$1" = "--list-devices" ]; then\n'
+            f"  echo '{device}'\n"
+            "fi\n"
+        )
+        binary.chmod(0o755)
+    return binary
 
 
 @pytest.mark.parametrize("compute", ["vulkan", "cpu"])
@@ -322,23 +373,14 @@ def test_primary_override_preserves_qualified_vulkan_route(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compute: str,
 ) -> None:
     """A standalone primary Vulkan build remains usable after adding the GPU wheel."""
-    binary = tmp_path / "operator" / "bin" / "audiocpp_server"
-    binary.parent.mkdir(parents=True)
-    specs = binary.parent.parent / "model_specs"
-    specs.mkdir()
+    specs = tmp_path / "operator" / "model_specs"
+    specs.mkdir(parents=True)
     for source in _SPECS_SOURCE.glob("*.json"):
         (specs / source.name).write_bytes(source.read_bytes())
     device = "VK:0 Radeon" if compute == "vulkan" else "CPU:0 Host"
-    binary.write_text(
-        "#!/bin/sh\n"
-        'if [ "$1" = "--version" ]; then\n'
-        f"  echo 'git: {audio_cpp.AUDIO_CPP_SOURCE_REVISION}'\n"
-        f"  echo 'backends: {compute}'\n"
-        'elif [ "$1" = "--list-devices" ]; then\n'
-        f"  echo '{device}'\n"
-        "fi\n"
+    binary = _write_probe_stub(
+        tmp_path / "operator" / "bin", compute=compute, device=device
     )
-    binary.chmod(0o755)
 
     def managed_fallback(**_kwargs: object) -> Path:
         raise RuntimeError("managed Vulkan fallback invoked")
@@ -347,12 +389,12 @@ def test_primary_override_preserves_qualified_vulkan_route(
     environment = {"SKULK_AUDIO_CPP_BIN": str(binary)}
     if compute == "vulkan":
         assert audio_cpp.prepare_audio_cpp(
-            allow_download=False, variant="vulkan", environ=environment,
+            variant="vulkan", environ=environment,
         ) == binary
     else:
         with pytest.raises(RuntimeError, match="managed Vulkan fallback invoked"):
             audio_cpp.prepare_audio_cpp(
-                allow_download=False, variant="vulkan", environ=environment,
+                variant="vulkan", environ=environment,
             )
 
 
@@ -367,33 +409,24 @@ def test_standalone_vulkan_override_outweighs_cached_vulkan_wheel(
     monkeypatch.delenv("SKULK_AUDIO_CPP_BIN", raising=False)
     monkeypatch.delenv("SKULK_AUDIO_CPP_VULKAN_BIN", raising=False)
     cached = audio_cpp.prepare_audio_cpp(
-        allow_download=True, variant="vulkan", environ={}
+        variant="vulkan", environ={}
     )
     assert cached.is_file()
     monkeypatch.delenv("SKULK_AUDIO_CPP_VULKAN_BIN", raising=False)
 
-    binary = tmp_path / "operator" / "bin" / "audiocpp_server"
-    binary.parent.mkdir(parents=True)
-    specs = binary.parent.parent / "model_specs"
-    specs.mkdir()
+    specs = tmp_path / "operator" / "model_specs"
+    specs.mkdir(parents=True)
     for pinned in _SPECS_SOURCE.glob("*.json"):
         (specs / pinned.name).write_bytes(pinned.read_bytes())
-    binary.write_text(
-        "#!/bin/sh\n"
-        'if [ "$1" = "--version" ]; then\n'
-        f"  echo 'git: {audio_cpp.AUDIO_CPP_SOURCE_REVISION}'\n"
-        "  echo 'backends: vulkan'\n"
-        'elif [ "$1" = "--list-devices" ]; then\n'
-        "  echo 'VK:0 Radeon'\n"
-        "fi\n"
+    binary = _write_probe_stub(
+        tmp_path / "operator" / "bin", compute="vulkan", device="VK:0 Radeon"
     )
-    binary.chmod(0o755)
     environment = {"SKULK_AUDIO_CPP_BIN": str(binary)}
 
     assert audio_cpp.rehydrate_cached_audio_cpp(environ=environment) is None
     assert "SKULK_AUDIO_CPP_VULKAN_BIN" not in os.environ
     assert audio_cpp.prepare_audio_cpp(
-        allow_download=False, variant="vulkan", environ=environment,
+        variant="vulkan", environ=environment,
     ) == binary
 
 
@@ -406,10 +439,9 @@ def test_cached_spec_mutation_invalidates_even_selected_binary(
     monkeypatch.setattr(audio_cpp, "audio_cpp_wheel_for_host", lambda: wheel)
     monkeypatch.setattr(audio_cpp, "_download_wheel", _fixture_downloader(source))
     monkeypatch.delenv("SKULK_AUDIO_CPP_BIN", raising=False)
-    installed = audio_cpp.prepare_audio_cpp(allow_download=True, environ={})
+    installed = audio_cpp.prepare_audio_cpp(environ={})
     (installed.parent.parent / "model_specs" / "ace_step.json").write_text("tampered")
     with pytest.raises(RuntimeError, match="integrity verification"):
         audio_cpp.prepare_audio_cpp(
-            allow_download=False,
             environ={"SKULK_AUDIO_CPP_BIN": str(installed)},
         )

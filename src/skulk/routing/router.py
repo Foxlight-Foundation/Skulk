@@ -1,14 +1,14 @@
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import count
 from math import inf
 from os import PathLike
 from pathlib import Path
-from typing import cast
+from typing import cast, final
 
 from anyio import (
     BrokenResourceError,
@@ -20,6 +20,7 @@ from anyio import (
     move_on_after,
     sleep_forever,
 )
+from anyio.lowlevel import checkpoint
 from filelock import FileLock
 from loguru import logger
 from pydantic import ValidationError
@@ -45,6 +46,8 @@ from skulk.shared.types.diagnostics import (
     DataPlaneEgressDiagnostics,
     TelemetryPlaneDiagnostics,
 )
+from skulk.shared.types.events import LocalForwarderEvent
+from skulk.shared.types.state_sync import LocalEventReceipt
 from skulk.shared.types.telemetry import NodeTelemetry
 from skulk.utils.channels import Receiver, Sender, channel
 from skulk.utils.pydantic_ext import CamelCaseModel
@@ -65,6 +68,8 @@ from .topics import (
     CONNECTION_MESSAGES,
     DATA,
     ELECTION_MESSAGES,
+    LOCAL_EVENT_RECEIPTS,
+    LOCAL_EVENTS,
     OUTPUT_MEDIA,
     PROVIDER_DATA,
     REALTIME_AUDIO,
@@ -139,6 +144,9 @@ _AUTHORITY_OUTBOUND_BUFFER = 128
 # Telemetry holds at most one serialized packet beyond the in-flight publish.
 # Newer values remain in the keyed admission map and replace stale values there.
 _TELEMETRY_OUTBOUND_BUFFER = 1
+# The reliable local-event outbox owns retention. Serialized retry copies must
+# not accumulate in the ordinary unbounded egress path during a stalled publish.
+_LOCAL_EVENTS_OUTBOUND_BUFFER = 1
 _TELEMETRY_ADMISSION_CAPACITY = 256
 
 
@@ -203,6 +211,131 @@ class TelemetrySender:
         self._closed = True
 
 
+@final
+@dataclass(eq=False)
+class _LocalControlSender[T: CamelCaseModel](Sender[T]):
+    """Keep self-master admission independent of an obsolete peer publication."""
+
+    publish_local: Callable[[T], Awaitable[bool]] = field(kw_only=True)
+
+    @classmethod
+    def adopt_control(
+        cls, stream: Sender[T], publisher: Callable[[T], Awaitable[bool]]
+    ) -> "_LocalControlSender[T]":
+        """Take stream ownership with its independently routed local publisher."""
+        adopted = cls(_state=stream._state, publish_local=publisher)
+        stream.close()
+        return adopted
+
+    async def send(self, item: T) -> None:
+        """Deliver self-master control directly, otherwise use bounded admission."""
+        if self._closed:
+            raise ClosedResourceError
+        if not self._state.open_receive_channels:
+            raise BrokenResourceError
+        if not await self.publish_local(item):
+            await super().send(item)
+
+    def clone(self) -> "_LocalControlSender[T]":
+        """Clone the stream while preserving its local admission policy."""
+        if self._closed:
+            raise ClosedResourceError
+        return _LocalControlSender(_state=self._state, publish_local=self.publish_local)
+
+
+_LOCAL_RECEIPT_ADMISSION_CAPACITY = 256
+_MAX_LOCAL_RECEIPT_WIRE_BYTES = 4096
+
+
+@final
+@dataclass(eq=False)
+class _CoalescingReceiptSender[T: CamelCaseModel](Sender[tuple[str | None, T]]):
+    """Retain bounded receipt progress without blocking shared reception."""
+
+    @classmethod
+    def adopt_receipts(
+        cls, stream: Sender[tuple[str | None, T]]
+    ) -> "_CoalescingReceiptSender[T]":
+        """Take ownership of a bounded receipt subscription's send endpoint."""
+        adopted = cls(_state=stream._state)
+        stream.close()
+        return adopted
+
+    def send_nowait(self, item: tuple[str | None, T]) -> None:
+        """Coalesce lineage progress or evict its oldest retry when capacity is full.
+
+        Args:
+            item: Authenticated transport origin and validated receipt payload.
+
+        Returns:
+            None. Oversized metadata is dropped; ordinary idempotent retry repairs
+            eviction. Each subscription retains at most 256 frames of 4 KiB.
+        """
+        if self._closed:
+            raise ClosedResourceError
+        if not self._state.open_receive_channels:
+            raise BrokenResourceError
+        origin, receipt = item
+        if not isinstance(receipt, LocalEventReceipt):
+            raise TypeError("Receipt admission requires LocalEventReceipt")
+        size = len(receipt.model_dump_json().encode("utf-8")) + len(
+            (origin or "").encode("utf-8")
+        )
+        if size > _MAX_LOCAL_RECEIPT_WIRE_BYTES:
+            return
+        key = (
+            origin,
+            receipt.kind,
+            receipt.requester,
+            receipt.source,
+            receipt.session_id,
+        )
+        for index, (previous_origin, previous) in enumerate(self._state.buffer):
+            if isinstance(previous, LocalEventReceipt) and key == (
+                previous_origin,
+                previous.kind,
+                previous.requester,
+                previous.source,
+                previous.session_id,
+            ):
+                if receipt.kind == "response":
+                    # Arrival order is not progress order. Retain both maxima
+                    # exactly as the consumer would after receiving both, or a
+                    # stale response can erase the last missing replay target.
+                    receipt = receipt.model_copy(
+                        update={
+                            "through_idx": max(previous.through_idx, receipt.through_idx),
+                            "next_global_idx": max(
+                                previous.next_global_idx, receipt.next_global_idx
+                            ),
+                        }
+                    )
+                    if (
+                        len(receipt.model_dump_json().encode("utf-8"))
+                        + len((origin or "").encode("utf-8"))
+                        > _MAX_LOCAL_RECEIPT_WIRE_BYTES
+                    ):
+                        # Even coalescing malformed oversized counters must
+                        # preserve the same fixed per-frame admission bound.
+                        return
+                    item = (origin, receipt)
+                self._state.buffer[index] = item
+                return
+        try:
+            super().send_nowait(item)
+        except WouldBlock:
+            # This queue is disposable retry metadata, not ordered decisions.
+            # A full consumer must never block unrelated network reception.
+            self._state.buffer.popleft()
+            super().send_nowait(item)
+
+    def clone(self) -> "_CoalescingReceiptSender[T]":
+        """Clone ownership while preserving bounded coalescing admission."""
+        if self._closed:
+            raise ClosedResourceError
+        return _CoalescingReceiptSender(_state=self._state)
+
+
 # A significant current limitation of the TopicRouter is that it is not capable
 # of preventing feedback, as it does not ask for a system id so cannot tell
 # which message is coming/going to which system.
@@ -218,6 +351,7 @@ class TopicRouter[T: CamelCaseModel]:
     ):
         self.topic: TypedTopic[T] = topic
         self.senders: set[Sender[T]] = set()
+        self.receiver_predicates: dict[Sender[T], Callable[[T], bool]] = {}
         self.origin_senders: set[Sender[tuple[str | None, T]]] = set()
         receiver_buffer_size = (
             0
@@ -233,9 +367,32 @@ class TopicRouter[T: CamelCaseModel]:
         self._data_plane_egress_observer = data_plane_egress_observer
 
     async def run(self):
+        """Forward admitted topic messages to local consumers and transport egress.
+
+        Preserves same-node short circuits and each topic delivery policy. Returns
+        on producer closure, releasing its receive endpoint; cancellation and
+        publication failures propagate to the owning router.
+        """
         logger.debug(f"Topic Router {self.topic} ready to send")
         with self.receiver as items:
             async for item in items:
+                if (
+                    self.topic.topic == LOCAL_EVENTS.topic
+                    and isinstance(item, LocalForwarderEvent)
+                    and str(item.session.master_node_id) == self.local_routing_key
+                ):
+                    # Only the master consumes local control events. A local
+                    # master's own decisions must not wait for peer egress.
+                    await self.publish(item, origin=None)
+                    continue
+                if (
+                    self.topic.topic == LOCAL_EVENT_RECEIPTS.topic
+                    and isinstance(item, LocalEventReceipt)
+                    and str(item.requester) == self.local_routing_key
+                    and str(item.session_id.master_node_id) == self.local_routing_key
+                ):
+                    await self.publish(item, origin=None)
+                    continue
                 if (
                     self.topic.routing_key is not None
                     and self.topic.publish_policy is PublishPolicy.Always
@@ -283,19 +440,36 @@ class TopicRouter[T: CamelCaseModel]:
         """
         to_clear: set[Sender[T]] = set()
         for sender in copy(self.senders):
+            predicate = self.receiver_predicates.get(sender)
+            if predicate is not None and not predicate(item):
+                continue
             try:
                 await sender.send(item)
             except (ClosedResourceError, BrokenResourceError):
                 to_clear.add(sender)
         self.senders -= to_clear
+        for sender in to_clear:
+            self.receiver_predicates.pop(sender, None)
 
         origin_to_clear: set[Sender[tuple[str | None, T]]] = set()
         for sender in copy(self.origin_senders):
             try:
-                await sender.send((origin, item))
+                if self.topic.topic == LOCAL_EVENT_RECEIPTS.topic:
+                    # Receipt consumers may be stalled on remote reply egress.
+                    # Their bounded coalescing admission cannot hold this loop.
+                    try:
+                        sender.send_nowait((origin, item))
+                    except WouldBlock:
+                        continue
+                else:
+                    await sender.send((origin, item))
             except (ClosedResourceError, BrokenResourceError):
                 origin_to_clear.add(sender)
         self.origin_senders -= origin_to_clear
+        if self.topic.topic == LOCAL_EVENT_RECEIPTS.topic:
+            # Nonblocking offers still yield under a sustained probe stream;
+            # admission must not trade memory pressure for event-loop starvation.
+            await checkpoint()
 
     async def publish_bytes(self, data: bytes, origin: str | None):
         # Wire-format payloads are deserialized strictly (extra="forbid"). During
@@ -326,7 +500,48 @@ class TopicRouter[T: CamelCaseModel]:
         await self._send_out(item)
 
     def new_sender(self) -> Sender[T]:
+        """Create admission with a direct self-master path for local control."""
+        if self.topic.topic in (LOCAL_EVENTS.topic, LOCAL_EVENT_RECEIPTS.topic):
+            # The serial topic loop may still be blocked publishing a frame
+            # from before promotion. Self-master admission cannot wait for it.
+            return _LocalControlSender[T].adopt_control(
+                self._sender.clone(), self._publish_self_control,
+            )
         return self._sender.clone()
+
+    def new_receiver(
+        self,
+        *,
+        max_buffer_size: float = inf,
+        accept: Callable[[T], bool] | None = None,
+    ) -> Receiver[T]:
+        """Subscribe after a pure packet predicate, retaining bulk rendezvous bounds."""
+        receiver_buffer_size = (
+            0
+            if self.topic.topic in (VISION_MEDIA.topic, OUTPUT_MEDIA.topic)
+            and max_buffer_size == inf
+            else max_buffer_size
+        )
+        send, receive = channel[T](receiver_buffer_size)
+        self.senders.add(send)
+        if accept is not None:
+            self.receiver_predicates[send] = accept
+        return receive
+
+    async def _publish_self_control(self, item: T) -> bool:
+        local = (
+            isinstance(item, LocalForwarderEvent)
+            and self.topic.topic == LOCAL_EVENTS.topic
+            and str(item.session.master_node_id) == self.local_routing_key
+        ) or (
+            isinstance(item, LocalEventReceipt)
+            and self.topic.topic == LOCAL_EVENT_RECEIPTS.topic
+            and str(item.requester) == self.local_routing_key
+            and str(item.session_id.master_node_id) == self.local_routing_key
+        )
+        if local:
+            await self.publish(item, origin=None)
+        return local
 
     def _routes_to_local_node(self, item: T) -> bool:
         if self.local_routing_key is None or self.topic.routing_key is None:
@@ -419,7 +634,7 @@ class TelemetryTopicRouter(TopicRouter[NodeTelemetry]):
             pending=len(self._pending),
             network_queue=(self.networking_sender.statistics().current_buffer_used),
         )
-        with suppress(WouldBlock):
+        with suppress(BrokenResourceError, ClosedResourceError, WouldBlock):
             self._wake_send.send_nowait(None)
 
     def _send_out_nowait(self, item: NodeTelemetry) -> bool:
@@ -457,7 +672,7 @@ class TelemetryTopicRouter(TopicRouter[NodeTelemetry]):
     def wake_egress(self) -> None:
         """Wake pending latest values after one network packet leaves the queue."""
 
-        with suppress(ClosedResourceError, WouldBlock):
+        with suppress(BrokenResourceError, ClosedResourceError, WouldBlock):
             self._wake_send.send_nowait(None)
 
     async def run(self) -> None:
@@ -498,6 +713,49 @@ class TelemetryTopicRouter(TopicRouter[NodeTelemetry]):
         """Number of distinct latest-value keys awaiting egress."""
 
         return len(self._pending)
+
+
+PEER_LISTENER_REFUSED = "could not listen for peers on "
+"""How the network layer's error begins when it could not listen for peers.
+
+``LISTEN_FAILURE_PREFIX`` in ``rust/networking/src/swarm.rs`` is the same
+text; the two change together.
+"""
+
+
+def peer_listener_refused(said: str, port: int) -> str:
+    """Put the network layer's reason before the owner, with what to do about it.
+
+    The network layer names the port it could not listen on and gives
+    libp2p's own reason, which is the operating system's. The usual reason is
+    that another program holds the port: the default lies inside the range an
+    operating system hands out to programs that ask for any free port, on
+    Windows, macOS and Linux alike.
+
+    Bindings before 0.2.12 passed libp2p's error on as it was, and it prints
+    as nothing, so a node ended with a ``RuntimeError`` that had no message.
+    For a while this module then asked the operating system about the port a
+    second time, with a plain bind. That could find the port free again, it
+    would have blamed the port for any other failure that came without words,
+    and its answer was not libp2p's: on Windows a plain bind to a held port is
+    refused with error 10048 and libp2p's bind with 10013.
+
+    Args:
+        said: The network layer's error, which begins with
+            ``PEER_LISTENER_REFUSED``.
+        port: The TCP port the node was told to listen on; 0 for one chosen
+            by the operating system.
+
+    Returns:
+        The same words as a sentence for the owner, and, where the owner
+        chose the port, what to do.
+    """
+    if port == 0:
+        return f"Skulk {said}."
+    return (
+        f"Skulk {said}. If another program is using that port, stop it, or "
+        "give Skulk another port with --libp2p-port or SKULK_LIBP2P_PORT."
+    )
 
 
 class Router:
@@ -548,11 +806,14 @@ class Router:
         # so the Router subscribes only to its own id; default to the keypair's
         # node id when the caller doesn't override it.
         resolved_node_id = node_id if node_id is not None else identity.to_node_id()
-        return cls(
-            handle=NetworkingHandle(identity, list(bootstrap_peers), listen_port),
-            zenoh=zenoh,
-            node_id=resolved_node_id,
-        )
+        try:
+            handle = NetworkingHandle(identity, list(bootstrap_peers), listen_port)
+        except RuntimeError as failure:
+            said = str(failure)
+            if not said.startswith(PEER_LISTENER_REFUSED):
+                raise
+            raise RuntimeError(peer_listener_refused(said, listen_port)) from failure
+        return cls(handle=handle, zenoh=zenoh, node_id=resolved_node_id)
 
     def __init__(
         self,
@@ -595,6 +856,11 @@ class Router:
         )
         self._telemetry_out_send = telemetry_send
         self._telemetry_out_recv = telemetry_recv
+        local_events_send, local_events_recv = channel[OutboundPacket](
+            _LOCAL_EVENTS_OUTBOUND_BUFFER
+        )
+        self._local_events_out_send = local_events_send
+        self._local_events_out_recv = local_events_recv
         self._telemetry_plane_observer = TelemetryPlaneObserver(
             admission_capacity=_TELEMETRY_ADMISSION_CAPACITY,
             network_queue_capacity=_TELEMETRY_OUTBOUND_BUFFER,
@@ -692,6 +958,15 @@ class Router:
         return self._zenoh.scouting_address()
 
     async def register_topic[T: CamelCaseModel](self, topic: TypedTopic[T]):
+        """Register a typed topic with its designated transport and admission bounds.
+
+        Args:
+            topic: Topic contract selecting payload validation and delivery policy.
+
+        Returns:
+            None. Stores the topic router and subscribes immediately when running;
+            otherwise subscription is deferred to router startup.
+        """
         if topic.topic == VISION_MEDIA.topic:
             send = self._zenoh_vision_out_send.clone()
         elif topic.topic == OUTPUT_MEDIA.topic:
@@ -707,13 +982,20 @@ class Router:
             send = self._authority_out_send.clone()
         elif topic.topic == TELEMETRY.topic:
             send = self._telemetry_out_send.clone()
+        elif topic.topic in (LOCAL_EVENTS.topic, LOCAL_EVENT_RECEIPTS.topic):
+            send = self._local_events_out_send.clone()
         else:
             send = self._tmp_networking_sender
             if send:
                 self._tmp_networking_sender = None
             else:
                 send = self.networking_receiver.clone_sender()
-        local_routing_key = self._node_id if topic.routing_key is not None else None
+        local_routing_key = (
+            self._node_id
+            if topic.routing_key is not None
+            or topic.topic in (LOCAL_EVENTS.topic, LOCAL_EVENT_RECEIPTS.topic)
+            else None
+        )
         if topic.topic == TELEMETRY.topic:
             router = cast(
                 TopicRouter[T],
@@ -724,9 +1006,14 @@ class Router:
                 ),
             )
         else:
-            if topic.topic in (VISION_MEDIA.topic, OUTPUT_MEDIA.topic):
-                # Bulk media admission is a rendezvous: retention lives only
-                # in the bounded, observable egress and stream queues.
+            if topic.topic in (
+                VISION_MEDIA.topic,
+                OUTPUT_MEDIA.topic,
+                LOCAL_EVENTS.topic,
+                LOCAL_EVENT_RECEIPTS.topic,
+            ):
+                # Local control and bulk media use rendezvous admission;
+                # retention belongs to their bounded downstream queues.
                 producer_buffer_size = 0
             elif topic.topic == AUTHORITY_MESSAGES.topic:
                 # Authority admission must be bounded before serialization as
@@ -777,7 +1064,14 @@ class Router:
         topic: TypedTopic[T],
         *,
         max_buffer_size: float = inf,
+        accept: Callable[[T], bool] | None = None,
     ) -> Receiver[T]:
+        """Subscribe with bounded admission and an optional pure packet predicate.
+
+        Predicates run before the receiver's queue. This lets consumers share a
+        rendezvous topic without an ignored reverse packet waiting on the
+        consumer that is still sending it.
+        """
         router = self.topic_routers.get(topic.topic, None)
         # There's gotta be a way to do this without THIS many asserts
 
@@ -785,30 +1079,42 @@ class Router:
         assert router.topic == topic
         assert router.topic.model_type == topic.model_type
 
-        receiver_buffer_size = (
-            0
-            if topic.topic in (VISION_MEDIA.topic, OUTPUT_MEDIA.topic)
-            and max_buffer_size == inf
-            else max_buffer_size
+        return cast(TopicRouter[T], router).new_receiver(
+            max_buffer_size=max_buffer_size, accept=accept
         )
-        send, recv = channel[T](receiver_buffer_size)
-        router.senders.add(cast(Sender[CamelCaseModel], send))
-
-        return recv
 
     def receiver_with_origin[T: CamelCaseModel](
         self, topic: TypedTopic[T]
     ) -> Receiver[tuple[str | None, T]]:
+        """Subscribe with transport origin and the topic's ingress policy.
+
+        Receipt subscriptions coalesce disposable retries in at most 256 frames
+        of 4 KiB each. Their publication never blocks shared network reception;
+        ordinary origin-aware topics keep their existing delivery semantics.
+        """
         router = self.topic_routers.get(topic.topic, None)
         assert router is not None
         assert router.topic == topic
         assert router.topic.model_type == topic.model_type
 
-        send, recv = channel[tuple[str | None, T]]()
+        capacity = (
+            _LOCAL_RECEIPT_ADMISSION_CAPACITY
+            if topic.topic == LOCAL_EVENT_RECEIPTS.topic
+            else inf
+        )
+        send, recv = channel[tuple[str | None, T]](capacity)
+        if topic.topic == LOCAL_EVENT_RECEIPTS.topic:
+            send = _CoalescingReceiptSender[T].adopt_receipts(send)
         router.origin_senders.add(cast(Sender[tuple[str | None, CamelCaseModel]], send))
         return recv
 
     async def run(self):
+        """Run topic routers and independent transport loops until cancellation.
+
+        Subscribes registered topics before waiting for shutdown. On exit, attempts
+        bounded unsubscription and closes networking and owned transport resources.
+        Returns after cancellation drains the task group; transport failures propagate.
+        """
         logger.debug("Starting Router")
         try:
             async with self._tg as tg:
@@ -819,6 +1125,7 @@ class Router:
                 tg.start_soon(self._networking_publish)
                 tg.start_soon(self._election_networking_publish)
                 tg.start_soon(self._authority_networking_publish)
+                tg.start_soon(self._local_events_networking_publish)
                 tg.start_soon(self._telemetry_networking_publish)
                 tg.start_soon(self._vision_networking_publish)
                 tg.start_soon(self._output_networking_publish)
@@ -1047,6 +1354,12 @@ class Router:
 
         with self._authority_out_recv as authority_items:
             async for packet in authority_items:
+                await self._publish_gossipsub_packet(packet)
+
+    async def _local_events_networking_publish(self) -> None:
+        """Backpressure local control egress without blocking other topic lanes."""
+        with self._local_events_out_recv as local_events:
+            async for packet in local_events:
                 await self._publish_gossipsub_packet(packet)
 
     async def _telemetry_networking_publish(self) -> None:
@@ -1288,7 +1601,7 @@ class Router:
                                 False,
                             )
                         continue
-                    except ClosedResourceError:
+                    except (BrokenResourceError, ClosedResourceError):
                         observer.record_dropped(owner)
                         logger.warning(
                             "Zenoh DATA command queue closed before a late frame; "

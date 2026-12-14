@@ -7,6 +7,7 @@ import type { TopologyData } from '../../types/topology';
 import { detectDeviceModel } from '../../types/topology';
 import type { PlacementPreview } from '../../types/models';
 import { ModelCard } from '../models/ModelCard';
+import { InferenceAssessmentPanel } from '../models/InferenceAssessmentPanel';
 import { Button } from '../common/Button';
 import { useSkulkTranslation } from '../../i18n/tolgee';
 
@@ -445,13 +446,17 @@ export function PlacementManager({ modelId, modelSizeMb, topology, open, onClose
         map[nodeId] = previewHosts.has(nodeId);
         continue;
       }
-      const isAmd =
-        detectDeviceModel(
-          info.system_info?.model_id,
-          info.system_info?.chip,
-          info.system_info?.accelerator_vendor,
-        ) === 'amd-strix';
-      map[nodeId] = isGguf ? isAmd : !isAmd;
+      const detectedModel = detectDeviceModel(
+        info.system_info?.model_id,
+        info.system_info?.chip,
+        info.system_info?.accelerator_vendor,
+        info.os_version,
+      );
+      const isGgufHost =
+        detectedModel === 'amd-strix' ||
+        detectedModel === 'nvidia-gpu' ||
+        detectedModel === 'windows-pc';
+      map[nodeId] = isGguf ? isGgufHost : !isGgufHost;
     }
     return map;
   }, [topology?.nodes, isGguf, previewsLoaded, previewHosts, excludedNodes]);
@@ -798,6 +803,8 @@ export function PlacementManager({ modelId, modelSizeMb, topology, open, onClose
                   </NodePillHint>
                 </Section>
               )}
+
+              {!isEmbedding && <InferenceAssessmentPanel key={modelId} modelId={modelId} contextTokens={contextChoice} excludedNodeIds={[...excludedNodes]} />}
 
               {/* Context window: the window the engine serves. Engines that
                   reserve it at load commit its memory whether or not requests

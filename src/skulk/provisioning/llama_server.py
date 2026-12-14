@@ -14,7 +14,10 @@ The provisioning contract (#614 Phase 3):
   it). The facts probe then validates the managed binary exactly like any
   other: ``--list-devices`` ground truth, loud conflicts when the build
   cannot drive visible hardware.
-- macOS provisions nothing (in-process MLX owns Apple GPUs).
+- Apple Silicon macOS provisions the upstream Metal build for the embedding
+  lane (GGUF embedding cards); MLX keeps owning chat on the Apple GPU, and the
+  platform gate keeps other cards off the Metal lane. Intel Macs provision
+  nothing.
 
 Opt out with ``SKULK_NO_ENGINE_AUTOPROVISION=1`` (node-local launch policy).
 """
@@ -33,6 +36,8 @@ import sys
 import sysconfig
 import tarfile
 import tempfile
+import time
+import zipfile
 from importlib.metadata import distributions
 from importlib.util import find_spec
 from pathlib import Path
@@ -53,17 +58,27 @@ from skulk.provisioning.manifest import (
     LLAMA_SERVER_ARTIFACTS,
     LLAMA_SERVER_CUDA_MIN_REVISION,
     LLAMA_SERVER_PIN,
+    WINDOWS_LLAMA_SERVER_ARTIFACTS,
     EngineArtifact,
     EngineVariant,
 )
 from skulk.shared.backends import LLAMA_SERVER_BIN_ENV, RPC_SERVER_BIN_ENV
 from skulk.shared.constants import SKULK_ENGINES_DIR
 from skulk.shared.types.node_facts import NodeFacts
+from skulk.utils.info_gatherer.system_info import host_architecture
 
 AUTOPROVISION_OPT_OUT_ENV = "SKULK_NO_ENGINE_AUTOPROVISION"
 """Set to ``1`` to disable engine auto-provisioning on this node."""
 
 _DOWNLOAD_TIMEOUT_SECONDS = 300.0
+
+# httpx's timeout bounds each read, not the transfer: a server trickling a few
+# kilobytes a second never trips it. Node startup provisions before the API
+# starts, so an unbounded transfer kept a fresh node's dashboard down for 16
+# minutes over a 17 MB archive. A transfer past this budget fails like any
+# other download error: startup continues without the engine and the next
+# start (or ``skulk doctor --fix``) retries.
+_DOWNLOAD_DEADLINE_SECONDS = 300.0
 
 # The CUDA engine wheel is large (hundreds of MB) and pip resolution adds
 # overhead on slow pipes; give its one-time install a generous budget before
@@ -87,20 +102,30 @@ _PYPI_INDEX = "https://pypi.org/simple/"
 def select_variant_chain(facts: NodeFacts) -> tuple[EngineVariant, ...]:
     """Pick the managed build variants to try, most capable first.
 
-    An NVIDIA GPU prefers the Foxlight-built CUDA build (container GPU clouds
-    inject compute-only driver stacks where the Vulkan ICD cannot create an
-    instance, so Vulkan-on-NVIDIA only works on bare metal with a full driver
-    install), falling back to Vulkan where the CUDA artifact is unavailable
-    for this architecture. An AMD GPU uses the Vulkan build (RADV is the
-    fleet-proven path). No GPU means the CPU build. Empty off Linux: macOS
-    serves through in-process MLX and provisions nothing.
+    An NVIDIA GPU prefers CUDA (on Linux via the Foxlight CUDA wheel; on
+    Windows via the pinned CUDA + cudart zip pair), falling back to Vulkan
+    where CUDA is unavailable or unusable on this driver. AMD and Intel GPUs
+    use the Vulkan build (falling back to CPU when Vulkan cannot initialize on
+    an integrated or driverless host). No GPU means the CPU build. Apple
+    Silicon macOS takes the Metal build, which serves only the embedding lane;
+    any other platform provisions nothing.
     """
+    if facts.platform == "darwin":
+        return ("metal",) if platform_module.machine() == "arm64" else ()
+    if facts.platform == "win32":
+        if facts.gpus_of("nvidia"):
+            return ("cuda", "vulkan", "cpu")
+        if facts.gpus_of("amd") or facts.gpus_of("intel"):
+            return ("vulkan", "cpu")
+        return ("cpu",)
     if facts.platform != "linux":
         return ()
     if facts.gpus_of("nvidia"):
         return ("cuda", "vulkan")
     if facts.gpus_of("amd"):
         return ("vulkan",)
+    if facts.gpus_of("intel"):
+        return ("vulkan", "cpu")
     return ("cpu",)
 
 
@@ -267,9 +292,7 @@ def wheel_llama_server(
     ):
         if find_spec(module) is None:
             continue
-        if distribution == "skulk-llama-server-cuda" and not _cuda_capability_ok(
-            facts
-        ):
+        if distribution == "skulk-llama-server-cuda" and not _cuda_capability_ok(facts):
             continue
         if not _wheel_version_matches_pin(distribution):
             continue
@@ -316,6 +339,23 @@ def _user_cuda_engine_dir() -> Path:
     running user under the engines directory instead, one directory per pin.
     """
     return SKULK_ENGINES_DIR / "wheels" / _CUDA_DISTRIBUTION / LLAMA_SERVER_PIN
+
+
+def user_cuda_runtime_library_dirs() -> tuple[Path, ...]:
+    """NVIDIA's runtime library folders in this user's CUDA engine install.
+
+    Empty when the CUDA engine is not installed for the user. Other engines
+    that link the same CUDA runtime, cuBLAS and NCCL (the speech server) put
+    these on their loader path: on a read-only Skulk install they are the
+    only copy of those libraries Skulk has.
+    """
+    return tuple(
+        sorted(
+            library
+            for library in _user_cuda_engine_dir().glob("nvidia/*/lib")
+            if library.is_dir()
+        )
+    )
 
 
 def _installed_version_in(directory: Path, distribution: str) -> str | None:
@@ -629,8 +669,7 @@ def try_install_cuda_wheel(facts: NodeFacts) -> bool:
         return _install_cuda_wheel_for_user(facts)
     pin = LLAMA_SERVER_PIN.removeprefix("b")
     specifier = (
-        f"skulk-llama-server-cuda==0.{pin}.*,"
-        f">=0.{pin}.{LLAMA_SERVER_CUDA_MIN_REVISION}"
+        f"skulk-llama-server-cuda==0.{pin}.*,>=0.{pin}.{LLAMA_SERVER_CUDA_MIN_REVISION}"
     )
     # The remediation mirrors the automated uv invocation exactly, because
     # the resolution semantics are load-bearing: uv consults extra indexes
@@ -747,12 +786,23 @@ def try_install_cuda_wheel(facts: NodeFacts) -> bool:
     return True
 
 
-def managed_llama_server_path() -> Path | None:
+def _server_binary_name(platform: str = sys.platform) -> str:
+    """Return the platform-specific ``llama-server`` executable filename."""
+    return "llama-server.exe" if platform == "win32" else "llama-server"
+
+
+def _rpc_binary_name(platform: str = sys.platform) -> str:
+    """Return the platform-specific ``ggml-rpc-server`` executable filename."""
+    return "ggml-rpc-server.exe" if platform == "win32" else "ggml-rpc-server"
+
+
+def managed_llama_server_path(*, platform: str = sys.platform) -> Path | None:
     """Return the already-provisioned pinned binary, or ``None``."""
     root = SKULK_ENGINES_DIR / "llama-server" / LLAMA_SERVER_PIN
     if not root.is_dir():
         return None
-    for candidate in sorted(root.rglob("llama-server")):
+    binary_name = _server_binary_name(platform)
+    for candidate in sorted(root.rglob(binary_name)):
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
     return None
@@ -773,7 +823,14 @@ def _verify_sha256(path: Path, expected: str) -> None:
 
 
 def _download(artifact: EngineArtifact, destination: Path) -> None:
-    """Stream one release artifact to disk."""
+    """Stream one release artifact to disk within the transfer deadline.
+
+    Raises:
+        TimeoutError: When the whole transfer outlasts
+            ``_DOWNLOAD_DEADLINE_SECONDS``, however steadily bytes arrive.
+        httpx.HTTPError: On a connection, read, or HTTP status failure.
+    """
+    deadline = time.monotonic() + _DOWNLOAD_DEADLINE_SECONDS
     with httpx.stream(
         "GET",
         artifact.url(),
@@ -782,21 +839,87 @@ def _download(artifact: EngineArtifact, destination: Path) -> None:
     ) as response:
         response.raise_for_status()
         with destination.open("wb") as handle:
-            for chunk in response.iter_bytes(1 << 20):
+            # No fixed chunk size: a sized iterator buffers a whole chunk
+            # before yielding, so a trickle would reach the deadline check
+            # only once per megabyte.
+            for chunk in response.iter_bytes():
                 handle.write(chunk)
+                if time.monotonic() > deadline:
+                    raise TimeoutError(
+                        f"{artifact.asset_name} did not finish downloading "
+                        f"within {_DOWNLOAD_DEADLINE_SECONDS:.0f} s; continuing "
+                        "without this engine (the next start retries)"
+                    )
+
+
+def _safe_extract_zip(archive: Path, destination: Path) -> None:
+    """Extract a verified ``.zip`` archive, refusing traversal and symlink entries."""
+    resolved_root = destination.resolve()
+    with zipfile.ZipFile(archive, "r") as zf:
+        infos = zf.infolist()
+        for info in infos:
+            raw_name = info.filename.replace("\\", "/")
+            parts = [part for part in raw_name.split("/") if part not in ("", ".")]
+            if (
+                not parts
+                and not info.is_dir()
+                or raw_name.startswith("/")
+                or any(part == ".." or ":" in part for part in parts)
+                or ((info.external_attr >> 16) & 0o170000) == 0o120000
+            ):
+                raise RuntimeError(
+                    f"unsafe member {info.filename!r} in archive {archive.name}"
+                )
+            if not parts:
+                continue
+            target = (destination / Path(*parts)).resolve()
+            if not target.is_relative_to(resolved_root):
+                raise RuntimeError(
+                    f"unsafe member {info.filename!r} in archive {archive.name}"
+                )
+        for info in infos:
+            raw_name = info.filename.replace("\\", "/")
+            parts = [part for part in raw_name.split("/") if part not in ("", ".")]
+            if not parts:
+                continue
+            target = destination / Path(*parts)
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as source, target.open("wb") as output:
+                shutil.copyfileobj(source, output, length=1 << 20)
 
 
 def _safe_extract(archive: Path, destination: Path) -> None:
-    """Extract a verified archive, refusing path-traversal members."""
+    """Extract a verified ``.tar.gz`` or ``.zip`` archive safely."""
+    if archive.name.lower().endswith(".zip"):
+        _safe_extract_zip(archive, destination)
+        return
     with tarfile.open(archive, "r:gz") as tar:
         tar.extractall(destination, filter="data")
 
 
-def provision_llama_server(variant: EngineVariant) -> Path:
+def _artifacts_for_platform(
+    variant: EngineVariant, platform: str
+) -> tuple[str, tuple[EngineArtifact, ...] | None]:
+    """Return ``(machine_label, artifacts_or_None)`` for ``(platform, variant)``."""
+    if platform == "win32":
+        arch = host_architecture(current_platform="win32")
+        return arch, WINDOWS_LLAMA_SERVER_ARTIFACTS.get((arch, variant))
+    machine = platform_module.machine()
+    single = LLAMA_SERVER_ARTIFACTS.get((machine, variant))
+    return machine, ((single,) if single is not None else None)
+
+
+def provision_llama_server(
+    variant: EngineVariant, *, platform: str | None = None
+) -> Path:
     """Download, verify, and install the pinned llama-server build.
 
     Args:
         variant: The compute variant to install.
+        platform: Target platform tag (defaults to ``sys.platform``).
 
     Returns:
         The path of the installed ``llama-server`` binary.
@@ -805,37 +928,37 @@ def provision_llama_server(variant: EngineVariant) -> Path:
         RuntimeError: On unsupported architecture, checksum mismatch, or an
             archive missing the binary.
     """
-    machine = platform_module.machine()
-    artifact = LLAMA_SERVER_ARTIFACTS.get((machine, variant))
-    if artifact is None:
+    active_platform = sys.platform if platform is None else platform
+    machine, artifacts = _artifacts_for_platform(variant, active_platform)
+    if not artifacts:
         raise RuntimeError(
-            f"no pinned llama-server artifact for machine={machine} "
-            f"variant={variant}; set {LLAMA_SERVER_BIN_ENV} to a custom build"
+            f"no pinned llama-server artifact for platform={active_platform} "
+            f"machine={machine} variant={variant}; set {LLAMA_SERVER_BIN_ENV} "
+            "to a custom build"
         )
     target_dir = SKULK_ENGINES_DIR / "llama-server" / LLAMA_SERVER_PIN / variant
-    existing = _binary_in(target_dir)
+    existing = _binary_in(target_dir, platform=active_platform)
     if existing is not None:
         return existing
 
-    logger.info(
-        f"provisioning llama-server {LLAMA_SERVER_PIN} ({variant}) from "
-        f"{artifact.url()}"
-    )
+    urls = ", ".join(artifact.url() for artifact in artifacts)
+    logger.info(f"provisioning llama-server {LLAMA_SERVER_PIN} ({variant}) from {urls}")
     # Download, verify, and extract into a staging directory, then rename it
     # into place: the variant directory either exists complete or not at all,
     # so an interrupted install can never satisfy the fast path above with a
     # partial (unverified) tree on the next start.
     target_dir.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target_dir.parent) as staging:
-        archive = Path(staging) / artifact.asset_name
-        _download(artifact, archive)
-        _verify_sha256(archive, artifact.sha256)
         extracted = Path(staging) / "extracted"
         extracted.mkdir()
-        _safe_extract(archive, extracted)
-        if _binary_in(extracted) is None:
+        for artifact in artifacts:
+            archive = Path(staging) / artifact.asset_name
+            _download(artifact, archive)
+            _verify_sha256(archive, artifact.sha256)
+            _safe_extract(archive, extracted)
+        if _binary_in(extracted, platform=active_platform) is None:
             raise RuntimeError(
-                f"pinned archive {artifact.asset_name} contained no "
+                f"pinned archive {artifacts[0].asset_name} contained no "
                 "llama-server binary; report this as a skulk bug"
             )
         if not target_dir.exists():
@@ -846,30 +969,50 @@ def provision_llama_server(variant: EngineVariant) -> Path:
                 # loser falls through to the winner's completed install.
                 if not target_dir.exists():
                     raise
-    binary = _binary_in(target_dir)
+    binary = _binary_in(target_dir, platform=active_platform)
     if binary is None:
         raise RuntimeError(
-            f"pinned archive {artifact.asset_name} contained no llama-server "
+            f"pinned archive {artifacts[0].asset_name} contained no llama-server "
             "binary; report this as a skulk bug"
         )
-    binary.chmod(binary.stat().st_mode | 0o111)
-    rpc_sibling = binary.parent / "ggml-rpc-server"
-    if rpc_sibling.is_file():
-        # Same umask/extraction guard as the server binary: a donor spawn
-        # must not fail on a stripped exec bit after a successful provision.
-        rpc_sibling.chmod(rpc_sibling.stat().st_mode | 0o111)
+    if active_platform != "win32":
+        binary.chmod(binary.stat().st_mode | 0o111)
+        rpc_sibling = binary.parent / _rpc_binary_name(active_platform)
+        if rpc_sibling.is_file():
+            # Same umask/extraction guard as the server binary: a donor spawn
+            # must not fail on a stripped exec bit after a successful provision.
+            rpc_sibling.chmod(rpc_sibling.stat().st_mode | 0o111)
     logger.info(f"provisioned llama-server at {binary}")
     return binary
 
 
-def _binary_in(target_dir: Path) -> Path | None:
+def _binary_in(target_dir: Path, *, platform: str = sys.platform) -> Path | None:
     """Find an executable llama-server under one installed variant dir."""
     if not target_dir.is_dir():
         return None
-    for candidate in sorted(target_dir.rglob("llama-server")):
+    binary_name = _server_binary_name(platform)
+    for candidate in sorted(target_dir.rglob(binary_name)):
         if candidate.is_file():
             return candidate
     return None
+
+
+def _windows_gpu_variant_usable(binary: Path, variant: EngineVariant) -> bool:
+    """Verify a Windows GPU ``llama-server.exe`` loads its DLLs and sees ``variant``."""
+    if variant == "cpu":
+        return True
+    from skulk.facts.probe import probe_llama_server_devices
+
+    probe = probe_llama_server_devices(str(binary))
+    if probe.outcome == "devices" and variant in probe.computes:
+        return True
+    detail = probe.detail or f"computes={list(probe.computes)}"
+    logger.warning(
+        f"Windows {variant} llama-server at {binary} did not enumerate a "
+        f"{variant} device ({probe.outcome}: {detail}); falling back to the "
+        "next variant"
+    )
+    return False
 
 
 def dormant_llama_server(facts: NodeFacts) -> Path | None:
@@ -898,7 +1041,9 @@ def dormant_llama_server(facts: NodeFacts) -> Path | None:
     if not select_variant_chain(facts):
         return None
     vendor = (
-        "nvidia"
+        None
+        if facts.platform != "linux"
+        else "nvidia"
         if facts.gpus_of("nvidia")
         else "amd"
         if facts.gpus_of("amd")
@@ -910,16 +1055,15 @@ def dormant_llama_server(facts: NodeFacts) -> Path | None:
             return wheel[0]
     for variant in select_variant_chain(facts):
         existing = _binary_in(
-            SKULK_ENGINES_DIR / "llama-server" / LLAMA_SERVER_PIN / variant
+            SKULK_ENGINES_DIR / "llama-server" / LLAMA_SERVER_PIN / variant,
+            platform=facts.platform,
         )
         if existing is not None and os.access(existing, os.X_OK):
             return existing
     return None
 
 
-def ensure_llama_server(
-    facts: NodeFacts, *, allow_download: bool = True
-) -> Path | None:
+def ensure_llama_server(facts: NodeFacts) -> Path | None:
     """Ensure a usable llama-server for this node, honoring overrides.
 
     Called at node startup (before the first serving decision) and by
@@ -929,16 +1073,12 @@ def ensure_llama_server(
 
     Args:
         facts: The current facts snapshot (decides variant and applicability).
-        allow_download: When ``False`` (an ``--offline`` node), never touch
-            the network: an already-provisioned managed install still wires,
-            so offline restarts keep their served GGUF capability, but a
-            missing build is simply absent.
 
     Returns:
         The managed binary path when provisioning happened or an existing
         managed install was wired, else ``None`` (override present, opted
-        out, non-Linux, nothing on disk while offline, or provisioning
-        failed).
+        out, non-Linux, or provisioning failed, for example without internet
+        access and nothing on disk).
     """
     if os.environ.get(AUTOPROVISION_OPT_OUT_ENV, "").strip() == "1":
         return None
@@ -949,7 +1089,9 @@ def ensure_llama_server(
     if not select_variant_chain(facts):
         return None
     vendor = (
-        "nvidia"
+        None
+        if facts.platform != "linux"
+        else "nvidia"
         if facts.gpus_of("nvidia")
         else "amd"
         if facts.gpus_of("amd")
@@ -962,7 +1104,6 @@ def ensure_llama_server(
         if (
             vendor == "nvidia"
             and not _cuda_lane_ready(facts)
-            and allow_download
             and try_install_cuda_wheel(facts)
         ):
             # Completing the CUDA lane on demand (#661): the tarball chain
@@ -988,27 +1129,20 @@ def ensure_llama_server(
             if not rpc_override and rpc_shim is not None:
                 os.environ[RPC_SERVER_BIN_ENV] = str(rpc_shim)
             return server_shim
-    if not allow_download:
-        # Prefer the same variant order a download would use: with multiple
-        # variants on disk (a cpu install from a pre-GPU run plus a later
-        # vulkan/cuda one), an offline restart must not wire the weakest
-        # build just because it sorts first.
-        for variant in select_variant_chain(facts):
-            existing = _binary_in(
-                SKULK_ENGINES_DIR / "llama-server" / LLAMA_SERVER_PIN / variant
-            )
-            if existing is not None and os.access(existing, os.X_OK):
-                os.environ[LLAMA_SERVER_BIN_ENV] = str(existing)
-                return existing
-        return None
     binary: Path | None = None
     last_error: Exception | None = None
     for variant in select_variant_chain(facts):
         try:
-            binary = provision_llama_server(variant)
-            break
+            candidate = provision_llama_server(variant, platform=facts.platform)
         except Exception as error:  # noqa: BLE001 - try the next variant
             last_error = error
+            continue
+        if facts.platform == "win32" and not _windows_gpu_variant_usable(
+            candidate, variant
+        ):
+            continue
+        binary = candidate
+        break
     if binary is None:
         if last_error is not None:
             # A node must start without network; provisioning failure

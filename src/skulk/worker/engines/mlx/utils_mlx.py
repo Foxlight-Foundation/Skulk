@@ -43,6 +43,7 @@ from skulk.shared.models.model_cards import (
     get_card,
     multi_node_speculation_disabled,
 )
+from skulk.shared.models.remote_code_approval import MODEL_TRUST_FAILURE_MARKER
 from skulk.worker.engines.mlx.constants import TRUST_REMOTE_CODE
 
 try:
@@ -189,7 +190,16 @@ def _guard_converted_qwen_norm_sanitizer(
             and any(key.endswith(suffix) for suffix in _QWEN_CONVERTED_NORM_SUFFIXES)
         }
         sanitized = sanitizer(model, weights)
-        sanitized.update(converted_norm_weights)
+        # Restore only keys upstream kept: mlx-vlm 0.7.8 drops every `mtp.`
+        # key before sanitizing (the MTP draft is a separate shard), and
+        # re-adding one would hand a strict weight load an unexpected key.
+        sanitized.update(
+            {
+                key: value
+                for key, value in converted_norm_weights.items()
+                if key in sanitized
+            }
+        )
         return sanitized
 
     return guarded
@@ -720,6 +730,7 @@ def load_mlx_items(
         )
 
     set_wired_limit_for_model(get_weights_size(bound_instance.bound_shard))
+    limit_mlx_buffer_cache()
 
     mx.clear_cache()
 
@@ -1027,13 +1038,32 @@ def load_tokenizer_for_model_id(
     Args:
         model_id: The HuggingFace model ID (e.g., "moonshotai/Kimi-K2-Instruct")
         model_path: Local path where the model/tokenizer files are stored
+        model_card: Authorized card, when available; its explicit code refusal
+            remains binding even when the caller uses permissive defaults.
+        trust_remote_code: Caller permission for repository tokenizer code,
+            additionally limited by the supplied card's code setting.
 
     Returns:
         TokenizerWrapper instance configured for the model
+
+    Raises:
+        PermissionError: A family-specific repository tokenizer requires code
+            that the card or caller has declined.
     """
     model_id_lower = model_id.lower()
     eos_token_ids = get_eos_token_ids_for_model(model_id)
     model_card = model_card or get_card(model_id)
+    # The caller's permissive default cannot override an explicit card refusal.
+    # The family-specific loader executes repository Python without going
+    # through Transformers, so it needs the same decision as that loader.
+    trust_remote_code = trust_remote_code and (
+        model_card is None or model_card.trust_remote_code
+    )
+    if "kimi-k2" in model_id_lower and not trust_remote_code:
+        raise PermissionError(
+            f"{MODEL_TRUST_FAILURE_MARKER}: repository tokenizer code is disabled "
+            f"by the model card or caller: {model_id}"
+        )
     capability_profile = resolve_model_capability_profile(
         model_id,
         model_card=model_card,
@@ -1105,6 +1135,7 @@ def load_tokenizer_for_model_id(
         else:
             tokenizer.eos_token_ids = [gemma_eos_id, gemma_end_of_turn_id]
 
+
     # Llama 3.1+ ends a tool-calling turn with <|eom_id|> ("end of message",
     # handing off to a tool) and a user-facing turn with <|eot_id|> ("end of
     # turn"). Only <|eot_id|> reaches us from tokenizer_config, because
@@ -1146,6 +1177,9 @@ def load_tokenizer_for_model_id(
         object.__setattr__(tokenizer, "_tool_call_start", "<|tool_call>")
         object.__setattr__(tokenizer, "_tool_call_end", "<tool_call|>")
         object.__setattr__(tokenizer, "_tool_parser", _parse_gemma4_tool_calls)
+        # Gated with the parser, on the resolved format rather than the id's
+        # spelling, so every model read as Gemma 4 also stops at its hand-off.
+        stop_on_gemma4_tool_handoff(tokenizer)
 
     if capability_profile.tool_call_format == ToolCallFormat.Generic and (
         "[TOOL_CALLS]" in (getattr(tokenizer, "chat_template", None) or "")
@@ -1320,6 +1354,52 @@ def _patch_lossy_chat_template(template: str) -> str | None:
     return patched if n > 0 else None
 
 
+def prepare_tool_template(
+    tokenizer: TokenizerWrapper,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """Ready chat history and template arguments for a tokenizer-rendered prompt.
+
+    Shared by the text and vision prompt paths so a request renders its tools
+    the same way whichever path it takes. Tool-call history in ``messages`` is
+    normalized in place: JSON-string arguments become objects, which some
+    templates require (Gemma 4 raises on a string), and a Mistral template gets
+    the tool-call id form it validates. The returned keyword arguments carry
+    ``tools`` and, when a known lossy guard would drop nested tool schemas, a
+    patched ``chat_template``.
+
+    Args:
+        tokenizer: Tokenizer whose chat template renders the prompt.
+        messages: Chat messages about to be rendered; normalized in place.
+        tools: The request's tool definitions, or ``None``.
+
+    Returns:
+        Keyword arguments for ``tokenizer.apply_chat_template``.
+    """
+    for msg in messages:
+        _normalize_tool_calls(msg)
+    if "[TOOL_CALLS]" in (getattr(tokenizer, "chat_template", None) or ""):
+        _normalize_mistral_tool_call_ids(messages)
+    template_kwargs: dict[str, Any] = {"tools": tools}
+    if tools:
+        original_template: str | None = getattr(tokenizer, "chat_template", None)
+        if isinstance(original_template, str):
+            patched_template = _patch_lossy_chat_template(original_template)
+            if patched_template is not None:
+                logger.info(
+                    "Patched lossy chat template (removed inner_type length guard)"
+                )
+                template_kwargs["chat_template"] = patched_template
+    return template_kwargs
+
+
+def warn_if_tool_schemas_lost(prompt: str, tools: list[dict[str, Any]] | None) -> None:
+    """Log when a rendered prompt is missing nested tool schema properties."""
+    if tools and _schemas_lost_in_prompt(prompt, tools):
+        logger.warning("Chat template lost nested tool schemas even after patching")
+
+
 def _log_rendered_prompt_shape(
     renderer: PromptRendererType,
     prompt: str,
@@ -1419,11 +1499,9 @@ def apply_chat_template(
         )
         return prompt
 
-    for msg in formatted_messages:
-        _normalize_tool_calls(msg)
-
-    if "[TOOL_CALLS]" in (getattr(tokenizer, "chat_template", None) or ""):
-        _normalize_mistral_tool_call_ids(formatted_messages)
+    template_kwargs = prepare_tool_template(
+        tokenizer, formatted_messages, task_params.tools
+    )
 
     extra_kwargs: dict[str, Any] = {}
     if task_params.enable_thinking is not None:
@@ -1439,27 +1517,15 @@ def apply_chat_template(
         muse_glimmer_template_kwargs(capability_profile, task_params.reasoning_effort)
     )
 
-    patched_template: str | None = None
-    if task_params.tools:
-        original_template: str | None = getattr(tokenizer, "chat_template", None)
-        if isinstance(original_template, str):
-            patched_template = _patch_lossy_chat_template(original_template)
-            if patched_template is not None:
-                logger.info(
-                    "Patched lossy chat template (removed inner_type length guard)"
-                )
-
     prompt: str = tokenizer.apply_chat_template(
         formatted_messages,
         tokenize=False,
         add_generation_prompt=True,
-        tools=task_params.tools,
-        **({"chat_template": patched_template} if patched_template is not None else {}),
+        **template_kwargs,
         **extra_kwargs,
     )
 
-    if task_params.tools and _schemas_lost_in_prompt(prompt, task_params.tools):
-        logger.warning("Chat template lost nested tool schemas even after patching")
+    warn_if_tool_schemas_lost(prompt, task_params.tools)
 
     if partial_assistant_content:
         prompt += partial_assistant_content
@@ -1558,13 +1624,15 @@ class NullKVCache(KVCache):
         self.offset = 0
 
     @property
-    def state(self) -> tuple[mx.array, mx.array]:
-        # matches what mx.save_safetensors / mx.eval expect
+    def state(self) -> tuple[mx.array, mx.array, int]:
+        # Same serialization shape as KVCache in mlx-lm 0.32.2 (keys, values,
+        # offset; upstream #1778), so code that unpacks or saves a cache
+        # entry handles the null entry like any other.
         assert self.keys is not None and self.values is not None
-        return self.keys, self.values
+        return self.keys, self.values, self.offset
 
     @state.setter
-    def state(self, v: tuple[mx.array, mx.array]) -> None:
+    def state(self, v: tuple[mx.array, mx.array, int]) -> None:
         raise NotImplementedError("We should not be setting a NullKVCache.")
 
 
@@ -1609,6 +1677,70 @@ def set_wired_limit_for_model(model_size: Memory):
     logger.info(f"Wired limit set to {max_rec_size}.")
 
 
+MLX_CACHE_LIMIT_ENV = "SKULK_MLX_CACHE_LIMIT_MIB"
+"""Operator override, in MiB, for MLX's freed-buffer cache (0 disables it)."""
+
+_DEFAULT_CACHE_FRACTION = 0.10
+_MINIMUM_DEFAULT_CACHE = Memory.from_mb(512)
+
+
+def mlx_buffer_cache_limit(max_recommended: Memory, override: str | None) -> Memory:
+    """Return how much freed buffer memory MLX may keep for reuse.
+
+    MLX keeps freed buffers for reuse and, unless told otherwise, lets that
+    cache grow to its memory limit, about one and a half times the device's
+    recommended working set. Skulk's generation allocates buffers of many
+    sizes, so a 12B model on a 24 GB Mac (7.7 GB active, 7.9 GB peak) was
+    measured holding 9.5 GB of cache after one 400-token generation: memory
+    no other app could use. The default keeps a tenth of the recommended
+    working set, never less than 512 MiB, which still covers the transient
+    buffers a decode step reuses.
+
+    Args:
+        max_recommended: The device's recommended working set size.
+        override: The ``SKULK_MLX_CACHE_LIMIT_MIB`` value, or ``None`` when unset.
+            A blank value counts as unset.
+
+    Returns:
+        The cache limit to apply.
+
+    Raises:
+        ValueError: If the override is not a non-negative whole number of MiB.
+    """
+    if override is not None and override.strip():
+        mebibytes = int(override.strip())
+        if mebibytes < 0:
+            raise ValueError(f"{MLX_CACHE_LIMIT_ENV} must not be negative")
+        return Memory.from_mb(mebibytes)
+    return max(_MINIMUM_DEFAULT_CACHE, max_recommended * _DEFAULT_CACHE_FRACTION)
+
+
+def limit_mlx_buffer_cache() -> None:
+    """Cap MLX's freed-buffer cache for this runner process.
+
+    Side effects:
+        Calls ``mx.set_cache_limit``. An invalid ``SKULK_MLX_CACHE_LIMIT_MIB``
+        is logged and the default applies, so a typo never stops a model
+        from loading.
+    """
+    if not mx.metal.is_available():
+        return
+    max_recommended = Memory.from_bytes(
+        int(mx.device_info()["max_recommended_working_set_size"])
+    )
+    override = os.environ.get(MLX_CACHE_LIMIT_ENV)
+    try:
+        limit = mlx_buffer_cache_limit(max_recommended, override)
+    except ValueError:
+        logger.warning(
+            f"Ignoring {MLX_CACHE_LIMIT_ENV}={override!r}: expected a whole "
+            "number of MiB, 0 or more; using the default cache limit."
+        )
+        limit = mlx_buffer_cache_limit(max_recommended, None)
+    mx.set_cache_limit(limit.in_bytes)
+    logger.info(f"MLX buffer cache limit set to {limit}.")
+
+
 def mlx_cleanup(
     model: Model | None, tokenizer: TokenizerWrapper | None, group: Group | None
 ) -> None:
@@ -1646,6 +1778,27 @@ def mx_barrier(group: Group | None):
             "mx_barrier", {"group_size": group.size()}, is_prefill=False
         ),
     )
+
+
+def stop_on_gemma4_tool_handoff(tokenizer: TokenizerWrapper) -> None:
+    """Make Gemma 4's tool hand-off token end generation.
+
+    Gemma 4 hands its turn to a tool with ``<|tool_response>``. Google's own
+    generation_config stops on it (``eos_token_id`` [1, 106, 50]) and the
+    tokenizer's response template closes content there, but only ``<eos>``
+    reaches us from the tokenizer, so without this the marker detokenizes into
+    visible content after every tool call. Looked up by vocabulary, as for
+    Llama's ``<|eom_id|>``, so a conversion without the token is untouched.
+
+    Args:
+        tokenizer: The loaded Gemma 4 tokenizer; its stop set gains the token.
+    """
+    tool_response_id = _token_id_or_none(tokenizer, "<|tool_response>")
+    if tool_response_id is None:
+        return
+    existing = list(tokenizer.eos_token_ids or [])
+    if tool_response_id not in existing:
+        tokenizer.eos_token_ids = existing + [tool_response_id]
 
 
 def _token_id_or_none(tokenizer: object, token: str) -> int | None:

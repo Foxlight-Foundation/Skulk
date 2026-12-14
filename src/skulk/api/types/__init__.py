@@ -26,6 +26,7 @@ from .api import ChatCompletionChoice as ChatCompletionChoice
 from .api import ChatCompletionChunkResponse as ChatCompletionChunkResponse
 from .api import ChatCompletionContentPart as ChatCompletionContentPart
 from .api import ChatCompletionMessage as ChatCompletionMessage
+from .api import ChatCompletionMessageFile as ChatCompletionMessageFile
 from .api import ChatCompletionMessageImageUrl as ChatCompletionMessageImageUrl
 from .api import ChatCompletionMessageText as ChatCompletionMessageText
 from .api import ChatCompletionRequest as ChatCompletionRequest
@@ -62,10 +63,14 @@ from .api import ImageGenerationTaskParams as ImageGenerationTaskParams
 from .api import ImageListItem as ImageListItem
 from .api import ImageListResponse as ImageListResponse
 from .api import ImageSize as ImageSize
+from .api import InstanceChatCompletionRequest as InstanceChatCompletionRequest
+from .api import InstanceImageGenerationRequest as InstanceImageGenerationRequest
 from .api import LicenseSection as LicenseSection
 from .api import Logprobs as Logprobs
 from .api import LogprobsContentItem as LogprobsContentItem
 from .api import ModalitiesCapabilitySection as ModalitiesCapabilitySection
+from .api import ModelEngineOrder as ModelEngineOrder
+from .api import ModelEngineOrdersResponse as ModelEngineOrdersResponse
 from .api import ModelList as ModelList
 from .api import ModelListModel as ModelListModel
 from .api import ModelRequirements as ModelRequirements
@@ -80,6 +85,7 @@ from .api import OpenUrlToolRequest as OpenUrlToolRequest
 from .api import OpenUrlToolResponse as OpenUrlToolResponse
 from .api import PlaceInstanceParams as PlaceInstanceParams
 from .api import PlacementEngineInstall as PlacementEngineInstall
+from .api import PlacementEnginePick as PlacementEnginePick
 from .api import PlacementPreview as PlacementPreview
 from .api import PlacementPreviewResponse as PlacementPreviewResponse
 from .api import PowerUsage as PowerUsage
@@ -91,6 +97,8 @@ from .api import ReconciliationStatus as ReconciliationStatus
 from .api import RemoteCodeApprovalView as RemoteCodeApprovalView
 from .api import ResolvedModelCapabilities as ResolvedModelCapabilities
 from .api import RuntimeCapabilitySection as RuntimeCapabilitySection
+from .api import SeparationCapabilitySection as SeparationCapabilitySection
+from .api import SetModelEngineOrderRequest as SetModelEngineOrderRequest
 from .api import StartDownloadParams as StartDownloadParams
 from .api import StartDownloadResponse as StartDownloadResponse
 from .api import StoreDownloadRequest as StoreDownloadRequest
@@ -130,3 +138,7 @@ from .api import WebSearchResult as WebSearchResult
 from .api import WebSearchToolRequest as WebSearchToolRequest
 from .api import WebSearchToolResponse as WebSearchToolResponse
 from .api import normalize_image_size as normalize_image_size
+from .separation import SeparationDeletedResponse as SeparationDeletedResponse
+from .separation import SeparationListResponse as SeparationListResponse
+from .separation import SeparationResource as SeparationResource
+from .separation import separation_resource as separation_resource

@@ -35,6 +35,7 @@ from skulk.shared.types.worker.downloads import (
     DownloadAttemptId,
     DownloadCompleted,
     DownloadFailed,
+    DownloadPending,
 )
 from skulk.shared.types.worker.shards import PipelineShardMetadata, ShardMetadata
 from skulk.store.installed_cards import (
@@ -348,7 +349,6 @@ async def test_purge_all_unregisters_only_companion_artifact_alias(
         download_command_receiver=command_receive,
         event_sender=event_send,
         telemetry_sender=telemetry_send,
-        offline=True,
     )
     owner_card = _make_shard(ModelId("org/base")).model_card
     companion_id = ModelId("org/base-mtp")
@@ -380,7 +380,9 @@ async def test_purge_all_unregisters_only_companion_artifact_alias(
     assert not companion_directory.exists()
 
 
-async def test_revision_change_restarts_failed_download_state() -> None:
+async def test_revision_change_restarts_failed_download_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A failed attempt for an old pin must not suppress a corrected pin."""
 
     _command_send, command_receive = channel[ForwarderDownloadCommand]()
@@ -392,7 +394,6 @@ async def test_revision_change_restarts_failed_download_state() -> None:
         download_command_receiver=command_receive,
         event_sender=event_send,
         telemetry_sender=telemetry_send,
-        offline=True,
     )
     old_shard = _make_shard(source_revision="0" * 40)
     new_shard = _make_shard(source_revision="1" * 40)
@@ -402,15 +403,27 @@ async def test_revision_change_restarts_failed_download_state() -> None:
         error_message="old revision failed",
         model_directory="/missing",
     )
+    started: list[ShardMetadata] = []
+
+    def record_download_start(
+        shard: ShardMetadata,
+        _progress: RepoDownloadProgress,
+    ) -> None:
+        started.append(shard)
+
+    monkeypatch.setattr(coordinator, "_start_download_task", record_download_start)
 
     await coordinator._start_download(new_shard)
 
     status = coordinator.download_status[MODEL_ID]
-    assert isinstance(status, DownloadFailed)
+    assert isinstance(status, DownloadPending)
     assert status.shard_metadata.model_card.source_revision == "1" * 40
+    assert started == [new_shard]
 
 
-async def test_registry_identity_change_restarts_same_revision_status() -> None:
+async def test_registry_identity_change_restarts_same_revision_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A new signed quant cannot inherit stale same-alias completion state."""
     _command_send, command_receive = channel[ForwarderDownloadCommand]()
     event_send, _event_receive = channel[Event]()
@@ -421,7 +434,6 @@ async def test_registry_identity_change_restarts_same_revision_status() -> None:
         download_command_receiver=command_receive,
         event_sender=event_send,
         telemetry_sender=telemetry_send,
-        offline=True,
     )
     old_shard = _make_shard(
         source_revision="a" * 40,
@@ -439,22 +451,30 @@ async def test_registry_identity_change_restarts_same_revision_status() -> None:
         error_message="old artifact failed",
         model_directory="/missing",
     )
+    started: list[ShardMetadata] = []
+
+    def record_download_start(
+        shard: ShardMetadata,
+        _progress: RepoDownloadProgress,
+    ) -> None:
+        started.append(shard)
+
+    monkeypatch.setattr(coordinator, "_start_download_task", record_download_start)
 
     await coordinator._start_download(new_shard)
 
     status = coordinator.download_status[MODEL_ID]
-    assert isinstance(status, DownloadFailed)
+    assert isinstance(status, DownloadPending)
     assert status.shard_metadata.model_card.registry_card_id == f"card_{'b' * 52}"
     assert status.shard_metadata.model_card.gguf_file == "model-q5.gguf"
+    assert started == [new_shard]
 
 
-@pytest.mark.parametrize("offline", [False, True])
 async def test_complete_byte_probe_refreshes_signed_card_without_transfer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    offline: bool,
 ) -> None:
-    """A stale same-artifact sidecar refreshes locally, including offline."""
+    """A stale same-artifact sidecar refreshes locally without a transfer."""
 
     import skulk.shared.constants as constants
 
@@ -468,7 +488,6 @@ async def test_complete_byte_probe_refreshes_signed_card_without_transfer(
         download_command_receiver=command_receive,
         event_sender=event_send,
         telemetry_sender=telemetry_send,
-        offline=offline,
     )
     revision = "a" * 40
     old_shard = _make_shard(
@@ -552,7 +571,6 @@ async def test_startup_complete_probe_refreshes_signed_card_before_terminal_stat
         download_command_receiver=command_receive,
         event_sender=event_send,
         telemetry_sender=telemetry_send,
-        offline=True,
     )
     revision = "a" * 40
     old_shard = _make_shard(
@@ -939,3 +957,72 @@ async def _wait_for_download_completed(
                     return event.download_progress
     except TimeoutError:
         return None
+
+
+@pytest.mark.parametrize("relative_file", ["model.gguf", "nested/model.gguf"])
+async def test_file_valued_default_cache_download_can_be_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative_file: str,
+) -> None:
+    """Flat and nested GGUF results remain writable node caches after completion.
+
+    Transfer is injected. The coordinator completion, real file-valued return,
+    command dispatch and default-cache deletion execute their actual paths.
+    """
+    import skulk.download.download_utils as download_utils
+
+    cache = tmp_path / "downloads"
+    monkeypatch.setattr(download_utils, "SKULK_MODELS_DIR", cache)
+    monkeypatch.setattr(coordinator_module, "SKULK_MODELS_DIR", cache)
+    output = cache / MODEL_ID.normalize() / relative_file
+
+    class FileDownloader(FakeShardDownloader):
+        """Return the same file geometry as a direct GGUF download."""
+
+        async def ensure_shard(
+            self, shard: ShardMetadata, config_only: bool = False,
+        ) -> Path:
+            """Write the injected complete file before emitting real progress."""
+            output.parent.mkdir(parents=True)
+            output.write_bytes(b"GGUF cached transfer fixture")
+            await super().ensure_shard(shard, config_only)
+            return output
+
+    async def catalog() -> list[ModelCard]:
+        return []
+
+    monkeypatch.setattr(coordinator_module, "get_model_cards", catalog)
+    commands, receiver = channel[ForwarderDownloadCommand]()
+    events, received = channel[Event]()
+    telemetry, _ = channel[NodeTelemetry]()
+    coordinator = DownloadCoordinator(
+        node_id=NODE_ID, shard_downloader=FileDownloader(),
+        download_command_receiver=receiver, event_sender=events,
+        telemetry_sender=telemetry,
+    )
+    work = asyncio.create_task(coordinator.run())
+    try:
+        await commands.send(ForwarderDownloadCommand(
+            origin=SystemId("test"), command=StartDownload(
+                target_node_id=NODE_ID,
+                shard_metadata=_make_shard(gguf_file=relative_file),
+            ),
+        ))
+        completed = await _wait_for_download_completed(received, MODEL_ID)
+        assert completed is not None and not completed.read_only
+        assert Path(completed.model_directory) == output.parent and output.is_file()
+        await commands.send(ForwarderDownloadCommand(
+            origin=SystemId("test"), command=DeleteDownload(
+                target_node_id=NODE_ID, model_id=MODEL_ID,
+            ),
+        ))
+        with anyio.fail_after(2):
+            # Off-thread rmtree unlinks the leaf before removing its parents.
+            # Wait for the complete cache contract before asserting or shutdown.
+            while (cache / MODEL_ID.normalize()).exists():
+                await anyio.sleep(0.01)
+        assert not (cache / MODEL_ID.normalize()).exists()
+    finally:
+        await coordinator.shutdown()
+        work.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await work

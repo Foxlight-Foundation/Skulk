@@ -1,3 +1,5 @@
+from uuid import UUID
+
 import pytest
 
 import skulk.master.placement as placement_module
@@ -325,7 +327,7 @@ def test_placement_stamps_resolved_backend() -> None:
     )
     instance = next(iter(placements.values()))
     shard = next(iter(instance.shard_assignments.runner_to_shard.values()))
-    assert shard.resolved_backend == "mlx"
+    assert shard.resolved_backend == "mlx-metal"
 
 
 def test_placement_leaves_resolved_backend_none_without_node_resources() -> None:
@@ -429,6 +431,53 @@ def test_excluding_one_node_routes_placement_to_the_other() -> None:
     instance = next(iter(placements.values()))
     assigned_nodes = set(instance.shard_assignments.node_to_runner.keys())
     assert assigned_nodes == {node_b}
+
+
+def test_a_machine_excluded_by_install_id_is_excluded_under_its_current_node_id() -> None:
+    """An exclusion kept by install ID (the machine was absent when it was made)
+    narrows the search once the machine is back, without becoming a node ID."""
+    topology, node_a, node_b, node_memory, node_network = _two_node_topology()
+    absent_then = UUID("33333333-3333-4333-8333-333333333333")
+    command = place_instance_command(_small_model_card()).model_copy(
+        update={"excluded_install_ids": [absent_then]}
+    )
+
+    placements = place_instance(
+        command,
+        topology,
+        {},
+        node_memory,
+        node_network,
+        node_install_ids={node_a: absent_then, node_b: UUID(int=2)},
+    )
+
+    instance = next(iter(placements.values()))
+    assert set(instance.shard_assignments.node_to_runner) == {node_b}
+    assert instance.excluded_nodes == []
+    assert instance.excluded_install_ids == [absent_then]
+
+
+def test_a_placement_is_stamped_with_the_machines_it_runs_on() -> None:
+    """A node ID lasts one process; the install ID says which machine it was."""
+    topology, node_a, node_b, node_memory, node_network = _two_node_topology()
+    machine_a, machine_b = UUID(int=1), UUID(int=2)
+    command = place_instance_command(_small_model_card())
+
+    placements = place_instance(
+        command,
+        topology,
+        {},
+        node_memory,
+        node_network,
+        excluded_nodes={node_a},
+        node_install_ids={node_a: machine_a, node_b: machine_b},
+    )
+    unidentified = place_instance(
+        command, topology, {}, node_memory, node_network, excluded_nodes={node_a}
+    )
+
+    assert next(iter(placements.values())).host_install_ids == {node_b: machine_b}
+    assert next(iter(unidentified.values())).host_install_ids == {}
 
 
 def test_excluding_all_candidate_nodes_fails_to_place() -> None:
@@ -1719,7 +1768,7 @@ def test_video_model_on_a_mac_only_cluster_names_the_missing_hardware() -> None:
 
     with pytest.raises(
         PlacementNoCapableMachineError,
-        match="it needs a Linux machine with an NVIDIA GPU or an AMD Strix Halo GPU",
+        match="it needs a Linux or Windows machine with an NVIDIA GPU, or a Linux machine with an AMD Strix Halo GPU",
     ):
         place_instance(
             place_instance_command(_video_engine_card()),
@@ -1732,8 +1781,8 @@ def test_video_model_on_a_mac_only_cluster_names_the_missing_hardware() -> None:
 
 
 def test_gpu_node_without_the_video_engine_keeps_the_detailed_message() -> None:
-    """An NVIDIA node that cannot install the video engine right now (offline,
-    say) owns the hardware, so the planner does not claim the cluster lacks it."""
+    """An NVIDIA node that cannot install the video engine right now (opted
+    out, say) owns the hardware, so the planner does not claim the cluster lacks it."""
     topology, node_a, node_b, node_memory, node_network = _two_node_topology()
 
     with pytest.raises(PlacementError) as raised:
@@ -1869,15 +1918,15 @@ def test_signed_engine_support_adds_backend_without_card_replacement(
             "engine_build": "vllm@9.9.9",
             "architecture": "future_architecture_v1",
             "artifact_format": "safetensors",
-            "artifact_card_id": "card_" + "a" * 52,
+            "artifact_card_id": None,
             "quantization": "",
             "capability_id": "text.generate",
             "status": "supported",
-            "evidence_kind": "load_qualification",
+            "evidence_kind": "upstream_compatibility",
             "evidence_trust": "foxlight_observed",
             "source_url": "https://evidence.example/load",
             "source_sha256": "c" * 64,
-            "rationale": "Exact engine build loaded the exact artifact.",
+            "rationale": "Upstream declares architecture compatibility independently of physical qualification.",
             "hardware_classes": ["nvidia"],
             "supersedes_claim_id": None,
             "recorded_by": "operator@example.com",
@@ -1914,33 +1963,35 @@ def test_signed_engine_support_adds_backend_without_card_replacement(
         for shard in instance.shard_assignments.runner_to_shard.values()
     } <= {"vllm", "vllm-cuda"}
 
-    with pytest.raises(PlacementError, match="No candidate cycle"):
-        place_instance(
-            place_instance_command(card),
-            topology,
-            {},
-            node_memory,
-            node_network,
-            required_nodes={node_b},
-            node_resources={
-                node_a: NodeResources(
-                    backends=frozenset({"vllm", "vllm-cuda"}),
-                    engine_builds={
-                        "vllm": "vllm@9.9.9",
-                        "vllm-cuda": "vllm@9.9.9",
-                    },
-                    hardware_classes=frozenset({"nvidia"}),
-                ),
-                node_b: NodeResources(
-                    backends=frozenset({"vllm", "vllm-cuda"}),
-                    engine_builds={
-                        "vllm": "vllm@9.9.8",
-                        "vllm-cuda": "vllm@9.9.8",
-                    },
-                    hardware_classes=frozenset({"nvidia"}),
-                ),
-            },
-        )
+    alternative = place_instance(
+        place_instance_command(card),
+        topology,
+        {},
+        node_memory,
+        node_network,
+        required_nodes={node_b},
+        node_resources={
+            node_a: NodeResources(
+                backends=frozenset({"vllm", "vllm-cuda"}),
+                engine_builds={
+                    "vllm": "vllm@9.9.9",
+                    "vllm-cuda": "vllm@9.9.9",
+                },
+                hardware_classes=frozenset({"nvidia"}),
+            ),
+            node_b: NodeResources(
+                backends=frozenset({"vllm", "vllm-cuda"}),
+                engine_builds={
+                    "vllm": "vllm@9.9.8",
+                    "vllm-cuda": "vllm@9.9.8",
+                },
+                hardware_classes=frozenset({"nvidia"}),
+            ),
+        },
+    )
+    assert set(next(iter(alternative.values())).shard_assignments.node_to_runner) == {
+        node_b
+    }
 
 
 def test_missing_node_resources_is_treated_as_eligible() -> None:
@@ -2566,6 +2617,19 @@ def test_repair_commands_preserve_original_exclusions() -> None:
         instance, {node_ids[1]}
     )
     assert set(download_failed.excluded_nodes) == {operator_excluded, node_ids[1]}
+
+    # Exclusions kept by install ID ride every repair shape too.
+    absent_machine = UUID("33333333-3333-4333-8333-333333333333")
+    with_absent = instance.model_copy(update={"excluded_install_ids": [absent_machine]})
+    assert replacement_command_for_refused_instance(with_absent).excluded_install_ids == [
+        absent_machine
+    ]
+    assert fallback_command_for_refused_instance(
+        with_absent, refusing_node
+    ).excluded_install_ids == [absent_machine]
+    assert replacement_command_for_download_failed_instance(
+        with_absent, {node_ids[1]}
+    ).excluded_install_ids == [absent_machine]
 
     # A repair re-placement searches with the union but stamps only the
     # ORIGINAL intent on the new instance, so a transiently failed node is

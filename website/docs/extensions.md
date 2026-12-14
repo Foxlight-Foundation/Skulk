@@ -806,8 +806,13 @@ the same range, so the catalog marks a release as fitting by this host's version
 a protocol 1 listing, which predates the range, fits only the exact build it was
 published for. Plugin-specific manifest policy stays
 opaque but is covered by the signature. Trust comes from owner-provisioned
-protected local storage, not the release. Revoked or expired artifacts and
-incompatible hosts are refused. Compatibility across releases is a window, not a pin: the release
+protected local storage, not the release. Revoked artifacts and publishers
+and incompatible hosts are always refused. Trust and release expiry dates gate
+admission only: reviewing, downloading and staging a release, and activating a
+generation other than the one already selected (a first install, an update or
+a rollback). An installed release keeps running, restarting and re-enabling
+after its dates pass, the way an installed application keeps working after its
+publisher's certificate expires; revocation is how a publisher stops it. Compatibility across releases is a window, not a pin: the release
 record and the isolated runtime envelope each carry a protocol number, and the
 host accepts the current protocol and, once there is one, the previous, so a
 capability published against the previous protocol keeps installing for one
@@ -1055,7 +1060,7 @@ the owner configures in its place. Skulk verifies which publishers the built-in
 store trusts through the store's TUF repository, from a root shipped inside
 Skulk, and renews that trust by itself on each catalog read: a newer trust
 revision is applied, an older one never, and the store's revocations apply
-exactly as its current trust lists them. A host that cannot reach the store, or runs offline, uses the trust it
+exactly as its current trust lists them. A host that cannot reach the store uses the trust it
 last verified until that trust expires. A private catalog
 (`POST /v1/plugins/managed/catalog/source`) replaces the store, and
 `POST /v1/plugins/managed/catalog/source/builtin` switches back. A build that
@@ -1086,8 +1091,8 @@ every hour and after each store catalog read; the manager raises the
 installation's own trust revision without touching its source. The owner's
 periodic verification then reads the renewed trust, so a renewal keeps the
 capability running past its earlier expiry, and a store revocation of its
-publisher or release stops it. Offline, or when the store cannot be reached,
-the installation keeps running on the trust it holds until that expires. An
+publisher or release stops it. When the store cannot be reached, the
+installation keeps running on the trust it holds until that expires. An
 installation bound from a private catalog, or whose source its owner
 configured directly, keeps the trust it was given, as before.
 

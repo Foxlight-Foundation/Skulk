@@ -1,7 +1,8 @@
 from datetime import datetime
 from enum import Enum
 from hashlib import sha256
-from typing import Final, Literal, cast
+from typing import Annotated, Final, Literal, cast
+from uuid import UUID
 
 from pydantic import Field, field_validator, model_validator
 
@@ -13,6 +14,7 @@ from skulk.shared.models.memory_estimate import (
 )
 from skulk.shared.models.model_cards import ModelTask
 from skulk.shared.types.common import Host, Id, ModelId, NodeId
+from skulk.shared.types.engine_orders import engine_order_problem
 from skulk.shared.types.worker.runners import RunnerId, ShardAssignments, ShardMetadata
 from skulk.utils.pydantic_ext import CamelCaseModel, FrozenModel, TaggedModel
 
@@ -171,6 +173,31 @@ class BaseInstance(TaggedModel):
             "empty for instances replayed from older event logs."
         ),
     )
+    # FastAPI validates decoded JSON as Python data, where strict UUID fields
+    # otherwise reject their own serialized string representation. Only UUID
+    # members accept this representation; the enclosing model stays strict.
+    excluded_install_ids: list[Annotated[UUID, Field(strict=False)]] = Field(
+        default_factory=list,
+        description=(
+            "Caller-supplied stable machine exclusions, retained even while "
+            "those machines are connected. Placement resolves them to current "
+            "node IDs; repairs and restart recovery carry them so a new "
+            "session or a fresh recorder cannot lose an exclusion. Sorted; "
+            "empty when none were supplied and for legacy instances."
+        ),
+    )
+    host_install_ids: dict[NodeId, Annotated[UUID, Field(strict=False)]] = Field(
+        default_factory=dict,
+        description=(
+            "The stable install ID of each machine the placement runs on, "
+            "stamped by the master when it places the instance. A node ID "
+            "lasts one process, so this is how a later master, which may "
+            "never have seen that node's identity, recognizes the same "
+            "machine when it returns under a new node ID. Machines whose "
+            "install ID was not known at placement are left out; empty for "
+            "legacy instances."
+        ),
+    )
     system_role: Literal["steward"] | None = Field(
         default=None,
         description=(
@@ -195,6 +222,25 @@ class BaseInstance(TaggedModel):
             "the operator chose rather than falling back to the fleet default."
         ),
     )
+
+    engine_order: list[str] = Field(
+        default_factory=list,
+        description=(
+            "An engine order given for this launch only: backend tags, most "
+            "preferred first. Placement consulted it ahead of the person's "
+            "order for the model and the card's default. Repair re-placements "
+            "carry it so a repair ranks engines the way the launch did. "
+            "Empty for an ordinary launch and for instances from older logs."
+        ),
+    )
+
+    @field_validator("engine_order")
+    @classmethod
+    def _require_well_formed_engine_order(cls, value: list[str]) -> list[str]:
+        """Refuse a malformed order on an instance a caller supplies whole."""
+        if value and (problem := engine_order_problem(value)) is not None:
+            raise ValueError(problem)
+        return value
 
     def shard(self, runner_id: RunnerId) -> ShardMetadata | None:
         return self.shard_assignments.runner_to_shard.get(runner_id, None)
@@ -332,6 +378,11 @@ class BoundInstance(CamelCaseModel):
     def is_music_model(self) -> bool:
         """Whether this instance runs a separate text-to-music engine."""
         return ModelTask.TextToMusic in self.bound_shard.model_card.tasks
+
+    @property
+    def is_separation_model(self) -> bool:
+        """Whether this single-host instance loads a native source separator."""
+        return ModelTask.AudioSeparation in self.bound_shard.model_card.tasks
 
     @property
     def is_embedding_model(self) -> bool:

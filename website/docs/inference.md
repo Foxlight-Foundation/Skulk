@@ -21,7 +21,7 @@ automatically compatible with every model or workload.
 | Speech recognition and translation | `/v1/audio/transcriptions`, `/v1/audio/translations` | A placed STT card; translation requires declared translation support. |
 | Realtime speech | `/v1/realtime` WebSocket and Fabric speech chain | Ready realtime STT capacity; optional VAD, chat and TTS compose the voice loop. |
 | Video with optional synchronized audio | `/v1/videos` jobs | Video models enabled, a compatible video card and ComfyUI capacity. |
-| Text-to-music | `/v1/music` jobs | A mounted `TextToMusic` card, a verified audio.cpp engine build, and an exact signed support claim for its hardware class. |
+| Text-to-music | `/v1/music` jobs | A mounted `TextToMusic` card, a ready compatible audio.cpp engine and sufficient live resources. Qualification coverage does not restrict otherwise compatible hardware. |
 
 See the [API guide](api-guide.md) for request schemas, streaming events, limits and
 examples. Compatibility adapters expose supported subsets of their upstream APIs;
@@ -57,7 +57,8 @@ runner limitations. A model family name alone cannot establish support. See
 | `llama_cpp` | In-process GGUF text on a single node with a compatible CPU/GPU backend. |
 | `llama_server` | Managed external llama-server for GGUF text, including supported native speculative decoding and driver/donor RPC placements. |
 | `vllm` | External GPU text serving with continuous batching and paged attention on supported CUDA/ROCm nodes. |
-| `mlx_audio` | Single-node MLX Audio TTS and STT. |
+| `mlx_audio` | Single-node MLX Audio TTS and STT on Apple Silicon. |
+| `audio_cpp_speech` | Separately installed, single-node audio.cpp server for TTS and STT on Linux and Windows AMD, NVIDIA and CPU nodes. |
 | `comfy` | Managed headless ComfyUI for card-defined video and audio-video generation. |
 | `audio_cpp` | Separately installed, single-node audio.cpp server for card-defined music generation. |
 
@@ -131,13 +132,14 @@ the pinned engine package, then waits for fresh node resources before ordinary
 placement. Apple Silicon macOS, Linux `amd64`, and Linux `arm64` have CPU-capable
 packages. Linux `amd64` has separate Vulkan and CUDA packages; its CUDA
 package targets NVIDIA compute 8.9. Linux `arm64` has a CUDA package compiled
-for NVIDIA GB10 compute 12.1. A GPU package is selected
-only when a signed claim covers the exact card, engine build, and hardware class.
+for NVIDIA GB10 compute 12.1. GPU selection uses declared engine compatibility,
+actual package/compute requirements and observed runtime availability. Missing
+representative qualification does not prohibit compatible hardware.
 The pinned CPU/Metal package is `0.8.2.post2`; its MiniMax depth sampler starts
 a fresh random stream for each audio frame. The Linux Vulkan and native CUDA
 pins remain `0.8.2.post4` and `0.8.2.post1`, respectively. Registry support
-matches the executable digest, so claims for an older CPU/Metal build do not
-authorize the new package.
+matches the executable digest. Qualification for an older build retains its
+original scope; real package compatibility determines the new package's eligibility.
 The CUDA packages require CUDA 12 runtime, cuBLAS, and NCCL libraries in
 the host loader path; its probe reports missing libraries before the lane can
 be advertised. The package contains the server, model specs, and licenses;
@@ -148,16 +150,17 @@ node serving its other workloads. `SKULK_AUDIO_CPP_BIN`,
 separate operator-installed builds, each of which must pass the same source
 and device probes. Preparing a GPU wheel does not replace another music
 instance's executable or build identity.
-Managed CUDA preparation requires the package's compiled GPU class in both
-live node facts and the signed support claim: `nvidia:sm-8.9` for Linux
+Managed CUDA preparation requires the package's actual compiled GPU class in
+live node facts: `nvidia:sm-8.9` for Linux
 `amd64`, or `nvidia:sm-12.1` for Linux `arm64`. These describe compute
 architectures shared by matching GPUs, independent of node identity. A cached
 package or a generic NVIDIA claim cannot widen a managed build's target.
-The claim must also name the selected platform's exact managed executable.
+The selected managed executable's identity is verified independently of qualification.
 Managed packages require one observed NVIDIA device with a known matching
 compute class. Multiple devices, mixed classes, and unknown classes are rejected
 until the runner can bind execution and memory accounting to a selected device.
-Operator-provided primary CUDA binaries can use their own build claims. If a
+Operator-provided primary CUDA binaries use their own measured build identities
+and runtime probes. If a
 dedicated CUDA wheel is already cached, set `SKULK_AUDIO_CPP_CUDA_BIN` to the
 operator binary as well; startup cache rehydration otherwise prefers that
 dedicated build over a primary-only override.
@@ -207,6 +210,36 @@ Speech uses the same placement and model-store lifecycle as text, with distinct
 cards and runners. Voice catalogs, bundled reference profiles, uploaded reference
 audio, streaming and realtime support are model-specific. Start with
 [Speech providers and realtime transcription](speech-fabric-realtime.md).
+
+Two engines serve speech, and the API is the same on both. Macs run the MLX
+build of a model through `mlx_audio`. Linux nodes with an AMD or NVIDIA GPU, or
+with only a CPU, run the audio.cpp GGUF build of a model through
+`audio_cpp_speech`: the node starts a local audio.cpp server for the model and
+sends each request to it. A model card names which engine its files are for,
+so the Apple build and the GGUF build of one model are two cards.
+
+The speech server is a separate package from the audio.cpp music engine, built
+from a later audio.cpp release with the speech model families (Qwen3-TTS, Fish
+Audio, Parakeet TDT, Canary and Voxtral Realtime). Installing it never changes
+the music engine. A node installs the package the first time a speech model is
+placed on it, once a package is published for its platform and GPU. To use a
+server you built yourself, set `SKULK_AUDIO_CPP_SPEECH_BIN` to its path, or
+`SKULK_AUDIO_CPP_SPEECH_VULKAN_BIN` or `SKULK_AUDIO_CPP_SPEECH_CUDA_BIN` for
+one GPU lane; it must be built from the same audio.cpp release and have that
+release's `model_specs` directory beside its `bin` directory (or named by
+`SKULK_AUDIO_CPP_SPEECH_SPECS_DIR`).
+
+What differs on this engine:
+
+- It holds one copy of the model. A transcription model that also streams
+  switches between its whole-file and streaming modes on demand, and the first
+  request after a switch waits for a reload.
+- Translation is not available.
+- Uploads that are not WAV, the bundled reference voices, and MP3, FLAC, Ogg
+  or Opus responses are converted with ffmpeg. Skulk installs one; a system
+  `ffmpeg` on the `PATH` is used first.
+- Cancelling a request that is not streaming restarts the model's server,
+  because the server cannot stop a computation it has started.
 
 Applications can use the HTTP APIs directly. Extensions can call typed Fabric
 providers, including `tts`, `stt`, `stt.realtime` and `vad`, with admission,

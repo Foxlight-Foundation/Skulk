@@ -30,6 +30,12 @@ const config: Config = {
   onBrokenLinks: "throw",
   onBrokenMarkdownLinks: "warn",
 
+  // Render ```mermaid code blocks as diagrams; without this they show as raw
+  // source (the architecture pages use them).
+  markdown: {
+    mermaid: true,
+  },
+
   i18n: {
     defaultLocale: "en",
     locales: ["en"],
@@ -114,7 +120,7 @@ const config: Config = {
     ],
   ],
 
-  themes: ["docusaurus-theme-openapi-docs"],
+  themes: ["docusaurus-theme-openapi-docs", "@docusaurus/theme-mermaid"],
 
   themeConfig: {
     // Cross-link the two live sites. On the "next" (dev) build this points back
@@ -125,13 +131,13 @@ const config: Config = {
         ? {
             id: "channel-next",
             content:
-              'You are viewing the <b>development (next)</b> docs. For the latest release, see the <a href="/Skulk/">stable docs</a>.',
+              'You are viewing the <b>development (next)</b> docs. For the latest release, see the <a href="https://docs.foxlight.ai/skulk/">stable docs</a>.',
             isCloseable: false,
           }
         : {
             id: "channel-stable",
             content:
-              'You are viewing the <b>stable</b> docs. For unreleased changes, see the <a href="/Skulk/next/">development docs</a>.',
+              'You are viewing the <b>stable</b> docs. For unreleased changes, see the <a href="https://docs.foxlight.ai/skulk/next/">development docs</a>.',
             isCloseable: true,
           },
     navbar: {
@@ -180,11 +186,11 @@ const config: Config = {
           items: [
             {
               label: "Stable",
-              href: "https://foxlight-foundation.github.io/Skulk/",
+              href: "https://docs.foxlight.ai/skulk/",
             },
             {
               label: "Next (dev)",
-              href: "https://foxlight-foundation.github.io/Skulk/next/",
+              href: "https://docs.foxlight.ai/skulk/next/",
             },
           ],
         },

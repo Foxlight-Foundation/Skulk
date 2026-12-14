@@ -1,3 +1,4 @@
+import { capabilityChatChoices, useChatModelCatalog } from './hooks/useChatModelCatalog';
 import { FiMaximize2 } from 'react-icons/fi';
 import { MdAutoAwesome } from 'react-icons/md';
 import { ReadyModelSelect } from './components/chat/ReadyModelSelect';
@@ -23,6 +24,7 @@ import { useIsMobile, useCompactHeader, MOBILE_BREAKPOINT_PX } from './hooks/use
 import { TopologyGraph } from './components/topology/TopologyGraph';
 // ClusterWarnings replaced by inline header warning indicator
 import { ConnectionBanner } from './components/status/ConnectionBanner';
+import { RestartRecoveryBanner } from './components/status/RestartRecoveryBanner';
 import { ToastContainer } from './components/status/ToastContainer';
 import { NetworkMesh } from './components/common/NetworkMesh';
 import { SceneBackdrop } from './components/common/SceneBackdrop';
@@ -146,6 +148,7 @@ interface StoreDownload {
 
 
 export function App() {
+  const chatCatalog = useChatModelCatalog();
   const { t } = useSkulkTranslation();
   const {
     topology,
@@ -162,6 +165,8 @@ export function App() {
     nodeResources,
     thunderboltBridgeCycles,
     engineInstallBytesByInstance,
+    restartRecoveryPending,
+    restartRecoveryPlacements,
   } = useClusterState();
   const realtimeTranscriptionAvailable = Boolean(
     localNodeId && nodeCapabilities[localNodeId]?.includes('stt.realtime'),
@@ -578,11 +583,16 @@ export function App() {
         isEmbedding,
         supportsTextChat,
         speculation,
+        contextTokenLimit: inner.contextTokenLimit ?? null,
       });
     }
     return cards;
   }, [visibleInstances, runners, topology, t, engineInstallBytesByInstance]);
 
+  const chatModels = useMemo(() => [
+    ...instanceCards.filter(instance => (instance.status === 'ready' || instance.status === 'running') && instance.supportsTextChat && !instance.isEmbedding),
+    ...capabilityChatChoices(chatCatalog.models),
+  ], [instanceCards, chatCatalog.models]);
   const hasInstances = instanceCards.length > 0;
 
   const handleDeleteInstance = useCallback(async (instanceId: string) => {
@@ -609,6 +619,7 @@ export function App() {
       <StewardControllerProvider readyInstances={instanceCards}>
       <Shell>
         <ConnectionBanner connected={connected} />
+        <RestartRecoveryBanner pending={restartRecoveryPending} placements={restartRecoveryPlacements} />
         <HeaderAnchor>
         <HeaderNav
           showHome
@@ -687,9 +698,10 @@ export function App() {
                 onChat={(modelId) => { dispatch(chatActions.selectModel(modelId)); setActiveRoute('chat'); }}
               />
             ) : activeRoute === 'chat' && selectedModelId === STEWARD_MODEL_ID ? (
-              stewardOpen ? <ReadyModelSelect value={STEWARD_MODEL_ID} onChange={value => dispatch(chatActions.selectModel(value))} fabricEnabled models={instanceCards.filter(instance => (instance.status === 'ready' || instance.status === 'running') && instance.supportsTextChat && !instance.isEmbedding)} /> : <StewardChatView modelSelector={<ReadyModelSelect value={STEWARD_MODEL_ID} onChange={value => dispatch(chatActions.selectModel(value))} fabricEnabled models={instanceCards.filter(instance => (instance.status === 'ready' || instance.status === 'running') && instance.supportsTextChat && !instance.isEmbedding)} />} />
+              stewardOpen ? <ReadyModelSelect value={STEWARD_MODEL_ID} onChange={value => dispatch(chatActions.selectModel(value))} fabricEnabled models={chatModels} /> : <StewardChatView modelSelector={<ReadyModelSelect value={STEWARD_MODEL_ID} onChange={value => dispatch(chatActions.selectModel(value))} fabricEnabled models={chatModels} />} />
             ) : activeRoute === 'chat' ? (
               <ChatView
+                catalog={chatCatalog}
                 readyInstances={instanceCards}
                 realtimeTranscriptionAvailable={realtimeTranscriptionAvailable}
               />

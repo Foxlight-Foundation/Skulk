@@ -214,3 +214,25 @@ async def test_tailscale_peer_rejects_explicitly_unauthorized_machine(
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
 
     assert await tailscale_module.is_tailscale_peer("100.101.102.103") is False
+
+
+def test_resolve_tailscale_binary_includes_windows_default_install(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows MSI installs place tailscale.exe under Program Files."""
+    win_path = r"C:\Program Files\Tailscale\tailscale.exe"
+    assert win_path in tailscale_module._TAILSCALE_BINARY_CANDIDATES  # pyright: ignore[reportPrivateUsage]
+
+    def no_which(_name: str) -> str | None:
+        return None
+
+    def is_win_file(path: str) -> bool:
+        return path == win_path
+
+    def can_exec(path: str, _mode: int) -> bool:
+        return path == win_path
+
+    monkeypatch.setattr(tailscale_module.shutil, "which", no_which)
+    monkeypatch.setattr(tailscale_module.os.path, "isfile", is_win_file)
+    monkeypatch.setattr(tailscale_module.os, "access", can_exec)
+    assert tailscale_module._resolve_tailscale_binary() == win_path  # pyright: ignore[reportPrivateUsage]

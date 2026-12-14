@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Coroutine
 from typing import Literal
 
 import anyio
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
@@ -16,6 +16,12 @@ from skulk.api.operator_auth import (
     TailnetPeerVerifier,
     authorize_plugin_owner_request,
     authorize_plugin_request,
+)
+from skulk.extensions.installed_capabilities import (
+    InstalledCapabilities,
+    InstalledContract,
+    read_installed_capabilities,
+    read_installed_contract,
 )
 from skulk.extensions.loader import LoadedExtensions
 from skulk.extensions.managed_services import (
@@ -48,6 +54,10 @@ from skulk.extensions.runtime_download import (
     SourceStatus,
     SourceUpdate,
 )
+from skulk.extensions.runtime_integrity import (
+    RuntimePathTooLongError,
+    path_refusal_sentence,
+)
 from skulk.extensions.runtime_manager import (
     CatalogInstall,
     CatalogInstallation,
@@ -57,6 +67,7 @@ from skulk.extensions.runtime_manager import (
     CatalogRequest,
     CatalogStoreRequest,
     InstallationRequest,
+    InstalledContractRequest,
     InstallRecoveryRequest,
     InstallSubmission,
     OperationRequest,
@@ -71,7 +82,6 @@ from skulk.extensions.service_autosetup import (
 )
 from skulk.operator.pairing import OperatorPairingService
 from skulk.operator.plugin_scopes import PluginScope
-from skulk.shared.constants import offline_mode
 
 _FIRST_OBSERVATION_SECONDS = 15.0
 """How long the first service status read after a start waits for the manager.
@@ -211,6 +221,10 @@ def create_managed_plugins_router(
                 status_code=409,
                 detail=catalog_refusal_sentence(refused.code, refused.status),
             ) from None
+        except RuntimePathTooLongError as refused:
+            raise HTTPException(
+                status_code=409, detail=path_refusal_sentence(refused.excess)
+            ) from None
         except ValueError:
             raise HTTPException(
                 status_code=409,
@@ -231,6 +245,46 @@ def create_managed_plugins_router(
         return await invoke(services.refresh)
 
     setup_runner = ServiceSetupRunner()
+
+    @router.get(
+        "/capabilities",
+        response_model=InstalledCapabilities,
+        summary="Read installed capability declarations",
+        description="Read selected purposes, versions, operation digests and declared runtime requirements independently of child enablement and readiness. Scope is this API host's local manager. Does not attach, repair setup, enable children or call providers. Requires plugins:read or direct owner authority. Missing metadata remains unknown; retained uninstalled selections do not imply usable capacity.",
+    )
+    async def installed_capabilities(
+        request: Request, response: Response
+    ) -> InstalledCapabilities:
+        """Authorize a bounded local metadata read without activating an installation."""
+        services = await authorized(request, response, "plugins:read")
+        return await invoke(lambda: read_installed_capabilities(services))
+
+    @router.get(
+        "/{plugin_id}/capabilities/{qualified_id}",
+        response_model=InstalledContract,
+        summary="Read one installed capability contract",
+        description="Read the full selected descriptor and input/output/media schemas for an exact installed id@version and required revision. Reads are bounded to 256 KiB per descriptor and do not require the child to be enabled or reachable. A changed or unavailable declaration is refused. Requires plugins:read or direct owner authority; declaration grants no execution permission.",
+    )
+    async def installed_contract(
+        plugin_id: InstallationIdentifier,
+        request: Request,
+        response: Response,
+        qualified_id: str = Path(
+            min_length=1,
+            max_length=256,
+            description="Exact installed id@version from the inventory.",
+        ),
+        revision: str = Query(
+            pattern=r"^(?:[a-f0-9]{16}|[a-f0-9]{64})$",
+            description="Exact legacy (16 hex) or native (64 hex) descriptor digest from the installed inventory.",
+        ),
+    ) -> InstalledContract:
+        """Return the exact selected contract without invoking its operation."""
+        services = await authorized(request, response, "plugins:read")
+        selected = InstalledContractRequest(
+            plugin_id=plugin_id, qualified_id=qualified_id, revision=revision
+        )
+        return await invoke(lambda: read_installed_contract(services, selected))
 
     async def runtime_update() -> RuntimeUpdate | None:
         """Where bringing the manager to this host's Skulk build stands, if anywhere."""
@@ -414,16 +468,14 @@ def create_managed_plugins_router(
         "/catalog",
         response_model=CatalogReview,
         summary="Read the host's signed capability catalog",
-        description="Fetch the host's signed catalog, from the owner-configured private catalog or the built-in capability store, and verify it against the host's discovery trust before listing its releases: identity, sequence, platforms, size and digests, the signed permissions, capability ids, surfaces, durable operations and steward risk classes, and whether each release matches this host. When the source is the built-in store, its publisher trust is first verified and renewed through the store's TUF repository from the root this build ships (a newer revision is applied as published, never an older one; offline, the last verified copy is used). Requires plugins:read. Returns no addresses or credentials; selects, stages and installs nothing. A refused read answers 409 with one sentence naming the cause and the next step, such as an unconfigured or unreachable catalog, the HTTP status the catalog server answered, an untrusted publisher, an expired catalog, or built-in store trust that could not be verified.",
+        description="Fetch the host's signed catalog, from the owner-configured private catalog or the built-in capability store, and verify it against the host's discovery trust before listing its releases: identity, sequence, platforms, size and digests, the signed permissions, capability ids, surfaces, durable operations and steward risk classes, and whether each release matches this host. When the source is the built-in store, its publisher trust is first verified and renewed through the store's TUF repository from the root this build ships (a newer revision is applied as published, never an older one; when the store cannot be reached, the last verified copy is used). Requires plugins:read. Returns no addresses or credentials; selects, stages and installs nothing. A refused read answers 409 with one sentence naming the cause and the next step, such as an unconfigured or unreachable catalog, the HTTP status the catalog server answered, an untrusted publisher, an expired catalog, or built-in store trust that could not be verified.",
     )
     async def catalog(request: Request, response: Response) -> CatalogReview:
         """Read the one host-scoped catalog without touching any installation."""
         services = await authorized(request, response, "plugins:read")
 
         async def action() -> CatalogReview:
-            result = await services.request(
-                CatalogRequest(action="read_catalog", offline=offline_mode())
-            )
+            result = await services.request(CatalogRequest(action="read_catalog"))
             return CatalogRead.from_reply(result).review
 
         return await invoke(action)
@@ -479,9 +531,7 @@ def create_managed_plugins_router(
         services = await authorized(request, response, "plugins:manage")
 
         async def action() -> CatalogSourceStatus:
-            result = await services.request(
-                CatalogStoreRequest(request=body, offline=offline_mode())
-            )
+            result = await services.request(CatalogStoreRequest(request=body))
             return CatalogSourceStatus.model_validate_json(json.dumps(result))
 
         return await invoke(action)

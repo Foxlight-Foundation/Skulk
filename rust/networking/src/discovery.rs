@@ -32,7 +32,16 @@ mod managed {
     use std::time::Duration;
 
     const MDNS_RECORD_TTL: Duration = Duration::from_secs(2_500);
-    const MDNS_QUERY_INTERVAL: Duration = Duration::from_secs(1_500);
+    /// How often a node repeats its mDNS query.
+    ///
+    /// libp2p stops its start-up probing at the first answer, so on a
+    /// populated LAN a node asks once and then waits this long. Multicast is
+    /// unreliable, most of all over Wi-Fi: a measured LAN lost between one in
+    /// ten and one in two query/answer exchanges. At the previous 1,500 s a
+    /// lost packet left two nodes unaware of each other for 25 minutes. One
+    /// minute bounds that to a few rounds, and each round costs one small
+    /// multicast packet per node plus one answer from every other node.
+    const MDNS_QUERY_INTERVAL: Duration = Duration::from_secs(60);
     const PING_TIMEOUT: Duration = Duration::from_secs(5);
     const PING_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -67,6 +76,21 @@ mod managed {
         Ok(mdns_behaviour?)
     }
 
+    #[cfg(test)]
+    mod tests {
+        use super::{MDNS_QUERY_INTERVAL, MDNS_RECORD_TTL};
+        use std::time::Duration;
+
+        #[test]
+        fn mdns_repeats_its_query_often_enough_to_survive_lost_packets() {
+            // A node that misses a peer must ask again soon, and a record
+            // must outlive many lost refreshes so a known peer is not expired
+            // by ordinary multicast loss.
+            assert!(MDNS_QUERY_INTERVAL <= Duration::from_secs(120));
+            assert!(MDNS_RECORD_TTL >= MDNS_QUERY_INTERVAL * 10);
+        }
+    }
+
     fn ping_behaviour() -> ping::Behaviour {
         ping::Behaviour::new(
             ping::Config::new()
@@ -92,6 +116,17 @@ pub enum Event {
         remote_tcp_port: u16,
     },
 }
+
+/// Whether outbound dials bind a fresh local port instead of the listening port.
+///
+/// libp2p dials from the listening port by default. Windows refuses to rebind
+/// that port for a second attempt to the same peer while the first socket's
+/// address pair is still held (error 10048), so every redial after one failed
+/// dial fails, and two peers that dial each other at once from their listening
+/// ports can cross as a TCP simultaneous open in which both act as the
+/// handshake initiator. A fresh port avoids both. POSIX keeps port reuse: its
+/// peers rely on it and it is unchanged behaviour there.
+const DIAL_FROM_FRESH_PORT: bool = cfg!(windows);
 
 /// Discovery behavior that wraps mDNS to produce truly discovered durable peer-connections.
 ///
@@ -151,9 +186,25 @@ impl Behaviour {
     }
 
     fn dial(&mut self, peer_id: PeerId, addr: Multiaddr) {
-        self.pending_events.push_back(ToSwarm::Dial {
-            opts: DialOpts::peer_id(peer_id).addresses(vec![addr]).build(),
-        })
+        let opts = DialOpts::peer_id(peer_id).addresses(vec![addr]);
+        let opts = if DIAL_FROM_FRESH_PORT {
+            opts.allocate_new_port()
+        } else {
+            opts
+        };
+        self.pending_events
+            .push_back(ToSwarm::Dial { opts: opts.build() })
+    }
+
+    fn dial_bootstrap(&mut self, addr: Multiaddr) {
+        let opts = DialOpts::unknown_peer_id().address(addr);
+        let opts = if DIAL_FROM_FRESH_PORT {
+            opts.allocate_new_port()
+        } else {
+            opts
+        };
+        self.pending_events
+            .push_back(ToSwarm::Dial { opts: opts.build() })
     }
 
     fn close_connection(&mut self, peer_id: PeerId, connection: ConnectionId) {
@@ -470,9 +521,7 @@ impl NetworkBehaviour for Behaviour {
                 .cloned()
                 .collect();
             for addr in bootstrap_to_dial {
-                self.pending_events.push_back(ToSwarm::Dial {
-                    opts: DialOpts::unknown_peer_id().address(addr).build(),
-                })
+                self.dial_bootstrap(addr);
             }
             self.retry_delay.reset(RETRY_CONNECT_INTERVAL) // reset timeout
         }

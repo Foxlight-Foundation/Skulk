@@ -1,4 +1,4 @@
-"""Tests for offline/air-gapped mode."""
+"""Tests for the cache-only (`skip_internet`) download path."""
 
 from collections.abc import AsyncIterator
 from pathlib import Path

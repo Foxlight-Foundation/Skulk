@@ -10,6 +10,7 @@ import json
 from datetime import datetime, timezone
 from typing import cast
 from unittest.mock import AsyncMock
+from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
@@ -21,15 +22,17 @@ from skulk.shared.election import ElectionMessage
 from skulk.shared.models.model_cards import ModelCard, ModelTask
 from skulk.shared.models.registry import RegistryEngineSupportClaim
 from skulk.shared.types.commands import (
+    CreateInstance,
     ForwarderCommand,
     ForwarderDownloadCommand,
     PlaceInstance,
 )
 from skulk.shared.types.common import ModelId, NodeId
+from skulk.shared.types.engine_packages import NodeEnginePackage
 from skulk.shared.types.events import IndexedEvent
 from skulk.shared.types.memory import Memory
 from skulk.shared.types.profiling import NodeResources
-from skulk.shared.types.telemetry import NodeTelemetry
+from skulk.shared.types.telemetry import NodeTelemetry, TelemetryView
 from skulk.shared.types.worker.instances import (
     Instance,
     InstanceId,
@@ -42,7 +45,7 @@ from skulk.utils.channels import channel
 _MODEL_ID = ModelId("unsloth/preview-alt-test-GGUF")
 
 
-def _build_api(node_id: str = "local-node") -> API:
+def _build_api(node_id: str = "local-node", *, telemetry_view: TelemetryView | None = None) -> API:
     command_sender, _ = channel[ForwarderCommand]()
     download_sender, _ = channel[ForwarderDownloadCommand]()
     _, event_receiver = channel[IndexedEvent]()
@@ -56,6 +59,7 @@ def _build_api(node_id: str = "local-node") -> API:
         election_receiver=election_receiver,
         enable_event_log=False,
         mount_dashboard=False,
+        telemetry_view=telemetry_view,
     )
 
 
@@ -75,6 +79,7 @@ def _single_node_instance(
     *,
     model_card: ModelCard | None = None,
     resolved_backend: str | None = None,
+    resolved_engine_build: str | None = None,
 ) -> MlxRingInstance:
     runner = RunnerId(f"runner-{node}")
     card = _card() if model_card is None else model_card
@@ -86,6 +91,7 @@ def _single_node_instance(
         end_layer=8,
         n_layers=8,
         resolved_backend=resolved_backend,
+        resolved_engine_build=resolved_engine_build,
     )
     return MlxRingInstance(
         instance_id=InstanceId(f"instance-{node}"),
@@ -97,6 +103,48 @@ def _single_node_instance(
         hosts_by_node={},
         ephemeral_port=0,
     )
+
+
+@pytest.mark.parametrize(
+    ("exclusions", "status"),
+    [
+        (["11111111-1111-4111-8111-111111111111"], 200),
+        (["not-a-uuid"], 422),
+        ([123], 422),
+        ("11111111-1111-4111-8111-111111111111", 422),
+    ],
+)
+async def test_exact_instance_json_preserves_persistent_exclusions(
+    monkeypatch: pytest.MonkeyPatch,
+    exclusions: object,
+    status: int,
+) -> None:
+    """JSON UUID exclusions survive HTTP admission without relaxing invalid input."""
+    api = _build_api()
+    instance = _single_node_instance("allowed-node")
+    payload = instance.model_dump(mode="json", by_alias=True)
+    payload["MlxRingInstance"]["excludedInstallIds"] = exclusions
+    send = AsyncMock()
+    monkeypatch.setattr(api, "_send", send)
+    monkeypatch.setattr(
+        api, "_load_authorized_model_card", AsyncMock(return_value=_card())
+    )
+    monkeypatch.setattr(
+        api, "_calculate_total_available_memory", lambda: Memory.from_gb(1)
+    )
+
+    response = TestClient(api.app).post("/instance", json={"instance": payload})
+
+    assert response.status_code == status, response.text
+    if status == 200:
+        send.assert_awaited_once()
+        command = cast(CreateInstance, send.call_args.args[0])
+        assert command.instance.excluded_install_ids == [
+            UUID("11111111-1111-4111-8111-111111111111")
+        ]
+        assert response.json()["instance_id"] == instance.instance_id
+    else:
+        send.assert_not_awaited()
 
 
 async def test_quick_launch_rejects_unknown_model_without_hub_discovery(
@@ -143,6 +191,132 @@ async def test_preview_preserves_unknown_model_not_found_response(
 
     assert response.status_code == 404
     assert "Unknown model attacker/repository" in response.json()["error"]["message"]
+
+
+@pytest.mark.parametrize("exact", [False, True])
+async def test_preview_can_select_current_signed_card_over_installed_revision(
+    monkeypatch: pytest.MonkeyPatch, exact: bool,
+) -> None:
+    """An exact qualification preview bypasses only the stale installed alias."""
+    api = _build_api()
+    node = NodeId("preview-node")
+    api.state.topology.add_node(node)
+    old = _card().model_copy(update={"source_revision": "a" * 40})
+    current = _card().model_copy(update={
+        "source_revision": "b" * 40,
+        "registry_card_id": "card_" + "c" * 52,
+    })
+    monkeypatch.setattr(ModelCard, "load", AsyncMock(return_value=old))
+    monkeypatch.setattr(api_main, "get_model_cards", AsyncMock(return_value=[current]))
+    def current_card(_model_id: ModelId) -> ModelCard:
+        return current
+
+    monkeypatch.setattr(api_main, "get_current_registry_card", current_card)
+    selected: list[ModelCard] = []
+
+    def placements(command: PlaceInstance, **_kwargs: object) -> dict[InstanceId, MlxRingInstance]:
+        selected.append(command.model_card)
+        instance = _single_node_instance(str(node), model_card=command.model_card)
+        return {instance.instance_id: instance}
+
+    monkeypatch.setattr(api_main, "get_instance_placements", placements)
+    params = {"model_id": str(_MODEL_ID)}
+    if exact:
+        params["registry_card_id"] = current.registry_card_id or ""
+    response = TestClient(api.app).get("/instance/previews", params=params)
+    assert response.status_code == 200, response.text
+    assert selected
+    assert all(card == (current if exact else old) for card in selected)
+
+
+@pytest.mark.parametrize("identity", [None, "card_" + "d" * 52])
+async def test_exact_signed_preview_refuses_missing_or_replaced_card(
+    monkeypatch: pytest.MonkeyPatch, identity: str | None,
+) -> None:
+    """An exact selector never falls back to another card under the alias."""
+    api = _build_api()
+    api.state.topology.add_node(NodeId("preview-node"))
+    current = _card().model_copy(update={"registry_card_id": identity})
+    monkeypatch.setattr(api_main, "get_model_cards", AsyncMock(return_value=[current]))
+    def current_card(_model_id: ModelId) -> ModelCard:
+        return current
+
+    monkeypatch.setattr(api_main, "get_current_registry_card", current_card)
+    load = AsyncMock(return_value=_card())
+    monkeypatch.setattr(ModelCard, "load", load)
+    response = TestClient(api.app).get("/instance/previews", params={
+        "model_id": str(_MODEL_ID), "registry_card_id": "card_" + "c" * 52,
+    })
+    assert response.status_code == 409
+    load.assert_not_awaited()
+
+
+async def test_assessment_reads_authorized_artifact_without_commands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An external-required assessment has zero placement/provisioning effects."""
+    api = _build_api()
+    card = _card().model_copy(update={"source_revision": "a" * 40, "num_key_value_heads": 8})
+    load = AsyncMock(return_value=card)
+    send = AsyncMock()
+    monkeypatch.setattr(ModelCard, "load", load)
+    monkeypatch.setattr(api, "_send", send)
+    client = TestClient(api.app)
+    response = client.get("/models/assessment", params={
+        "model_id": str(_MODEL_ID), "context_tokens": 16384, "concurrent_requests": 2,
+    })
+    assert response.status_code == 200
+    payload = cast(dict[str, object], response.json())
+    assert payload["status"] == "external_required"
+    assert payload["workload"] == {"contextTokens": 16384, "concurrentRequests": 2}
+    assert payload["sourceRevision"] == "a" * 40
+    assert payload["externalConfigurations"]
+    assert payload["provisioning"] == "recommendation_only"
+    send.assert_not_awaited()
+    assert not api.state.instances
+    assert not list(api.state.topology.list_nodes())
+
+
+async def test_assessment_tool_available_without_mutation_authority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Steward reads the same assessment contract in a read-only turn."""
+    from skulk.api.steward import StewardHarness, steward_tool_definitions
+    api = _build_api()
+    card = _card().model_copy(update={"source_revision": "a" * 40, "num_key_value_heads": 8})
+    monkeypatch.setattr(ModelCard, "load", AsyncMock(return_value=card))
+    definitions = steward_tool_definitions(include_proposals=False)
+    assert any(tool["function"]["name"] == "assess_inference" for tool in definitions)
+    result = await StewardHarness(api, proposals_allowed=False).execute_tool(
+        "assess_inference", {"model_id": str(_MODEL_ID), "context_tokens": 8192, "concurrent_requests": 1},
+    )
+    payload = cast(dict[str, object], json.loads(result))
+    assert payload["status"] == "external_required"
+    assert cast(dict[str, object], payload["workload"])["context_tokens"] == 8192
+    assert payload["readiness"] == "not_observed"
+
+
+async def test_large_assessment_tool_retains_a_structured_verdict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bound detail records without hiding workload/verdict in a string preview."""
+    from skulk.api.steward import MAX_TOOL_RESULT_CHARS, StewardHarness
+    api = _build_api()
+    card = _card().model_copy(update={"source_revision": "a" * 40, "num_key_value_heads": 8})
+    monkeypatch.setattr(ModelCard, "load", AsyncMock(return_value=card))
+    original = await api.get_inference_assessment(_MODEL_ID)
+    large = original.model_copy(update={
+        "external_configurations": tuple(config.model_copy(update={"hardware_classes": tuple("hardware-class-" + str(index) + "x" * 200 for index in range(16))}) for config in original.external_configurations) * 3,
+    })
+    monkeypatch.setattr(api, "get_inference_assessment", AsyncMock(return_value=large))
+    result = await StewardHarness(api, proposals_allowed=False).execute_tool(
+        "assess_inference", {"model_id": str(_MODEL_ID), "context_tokens": 8192, "concurrent_requests": 1},
+    )
+    payload = cast(dict[str, object], json.loads(result))
+    assert len(result) <= MAX_TOOL_RESULT_CHARS
+    assert payload["status"] == "external_required"
+    assert "preview" not in payload
+    assert cast(dict[str, object], payload["coverage"])["external_configurations"] == 3
 
 
 async def test_exact_instance_creation_accepts_publication_authorization(
@@ -309,8 +483,21 @@ async def test_explicit_download_rejects_forged_same_alias_card(
     ]
 
 
-async def test_preview_exposes_exact_signed_engine_support(
+@pytest.mark.parametrize(
+    ("claimed_engine", "node_backends", "stamped_backend"),
+    [
+        ("vllm", ("vllm", "vllm-cuda"), "vllm-cuda"),
+        # An engine package has no built-in name and advertises lanes only; a
+        # signed entry may name the engine or one lane.
+        ("tensorfold", ("tensorfold-cuda",), "tensorfold-cuda"),
+        ("tensorfold-cuda", ("tensorfold-cuda",), "tensorfold-cuda"),
+    ],
+)
+async def test_preview_exposes_upstream_engine_compatibility(
     monkeypatch: pytest.MonkeyPatch,
+    claimed_engine: str,
+    node_backends: tuple[str, ...],
+    stamped_backend: str,
 ) -> None:
     """Operators can distinguish matrix-admitted placements from legacy cards."""
     api = _build_api()
@@ -321,11 +508,8 @@ async def test_preview_exposes_exact_signed_engine_support(
         NodeTelemetry(
             node_id=node_id,
             info=NodeResources(
-                backends=frozenset({"vllm", "vllm-cuda"}),
-                engine_builds={
-                    "vllm": "vllm@9.9.9",
-                    "vllm-cuda": "vllm@9.9.9",
-                },
+                backends=frozenset(node_backends),
+                engine_builds=dict.fromkeys(node_backends, "vllm@9.9.9"),
                 hardware_classes=frozenset({"nvidia"}),
             ),
         ),
@@ -358,14 +542,14 @@ async def test_preview_exposes_exact_signed_engine_support(
     support = RegistryEngineSupportClaim.model_validate(
         {
             "claim_id": "support_" + "b" * 52,
-            "engine": "vllm",
+            "engine": claimed_engine,
             "engine_build": "vllm@9.9.9",
             "architecture": "future_architecture_v1",
             "artifact_format": "safetensors",
-            "artifact_card_id": "card_" + "a" * 52,
+            "artifact_card_id": None,
             "capability_id": "text.generate",
             "status": "supported",
-            "evidence_kind": "load_qualification",
+            "evidence_kind": "upstream_compatibility",
             "evidence_trust": "foxlight_observed",
             "source_url": "https://evidence.example/load",
             "source_sha256": "c" * 64,
@@ -383,9 +567,7 @@ async def test_preview_exposes_exact_signed_engine_support(
     def _fake_placements(
         _command: PlaceInstance, **_kwargs: object
     ) -> dict[InstanceId, MlxRingInstance]:
-        instance = _single_node_instance(
-            str(node_id), resolved_backend="vllm-cuda"
-        )
+        instance = _single_node_instance(str(node_id), resolved_backend=stamped_backend)
         return {instance.instance_id: instance}
 
     def _support_for_card(_card: ModelCard) -> tuple[RegistryEngineSupportClaim, ...]:
@@ -406,8 +588,7 @@ async def test_preview_exposes_exact_signed_engine_support(
         for preview in successful
     )
     assert all(
-        preview["support_claim_ids"] == [support.claim_id]
-        for preview in successful
+        preview["support_claim_ids"] == [support.claim_id] for preview in successful
     )
     assert all(preview["trust_requirement"] is None for preview in successful)
 
@@ -686,6 +867,143 @@ def test_preview_names_the_engine_a_placement_installs() -> None:
     )
 
 
+def test_preview_quotes_the_size_the_installing_node_reports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A node that keeps no package list still quotes the size the installer reported."""
+    import skulk.engines.on_demand as on_demand_module
+
+    api = _build_api()
+    installer = NodeId("installer-node")
+    build = "d" * 64
+    other_build = "e" * 64
+
+    def offer(
+        digest: str, size: int | None, tag: str = "tensorfold-rocm"
+    ) -> NodeEnginePackage:
+        return NodeEnginePackage(
+            engine_id="foxlight.tensorfold",
+            lane=tag.rpartition("-")[2],
+            backend_tag=tag,
+            status="offered",
+            build=digest,
+            download_bytes=size,
+        )
+
+    api._telemetry_view.apply(  # pyright: ignore[reportPrivateUsage]
+        NodeTelemetry(
+            node_id=installer,
+            info=NodeResources(
+                backends=frozenset({"tensorfold-rocm"}),
+                on_demand_backends=frozenset({"tensorfold-rocm"}),
+                installable_engine_builds={"tensorfold-rocm": build},
+                engine_packages=(
+                    offer(build, 1500 * 1024**2, "tensorfold-cuda"),
+                    offer(other_build, None),
+                    offer(build, 612 * 1024**2),
+                ),
+            ),
+        )
+    )
+
+    def kept_list_size(digest: str | None) -> int:
+        return 7 * 1024**2 if digest == other_build else 0
+
+    monkeypatch.setattr(
+        on_demand_module, "engine_package_download_bytes", kept_list_size
+    )
+
+    def quoted(digest: str) -> int:
+        notice = api._engine_install_for_instance(  # pyright: ignore[reportPrivateUsage]
+            _single_node_instance(
+                str(installer),
+                resolved_backend="tensorfold-rocm",
+                resolved_engine_build=digest,
+            )
+        )
+        assert notice is not None
+        return notice.approximate_download_bytes
+
+    # The size is the one reported for this tag and this build, not another
+    # lane's; a report without a size falls back to this node's kept list.
+    assert quoted(build) == 612 * 1024**2
+    assert quoted(other_build) == 7 * 1024**2
+    assert quoted("f" * 64) == 0
+
+
+def test_preview_names_the_engine_package_a_placement_installs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A package the node will install first is announced like a built-in engine."""
+    import skulk.engines.on_demand as on_demand_module
+
+    api = _build_api()
+    installer = NodeId("installer-node")
+    holder = NodeId("holder-node")
+    build = "d" * 64
+    api._telemetry_view.apply(  # pyright: ignore[reportPrivateUsage]
+        NodeTelemetry(
+            node_id=installer,
+            info=NodeResources(
+                backends=frozenset({"tensorfold-rocm"}),
+                on_demand_backends=frozenset({"tensorfold-rocm"}),
+                installable_engine_builds={"tensorfold-rocm": build},
+            ),
+        )
+    )
+    api._telemetry_view.apply(  # pyright: ignore[reportPrivateUsage]
+        NodeTelemetry(
+            node_id=holder,
+            info=NodeResources(
+                backends=frozenset({"tensorfold-rocm"}),
+                engine_builds={"tensorfold-rocm": build},
+            ),
+        )
+    )
+    def known_size(digest: str | None) -> int:
+        return 924 * 1024**2 if digest == build else 0
+
+    monkeypatch.setattr(
+        on_demand_module, "engine_package_download_bytes", known_size
+    )
+
+    notice = api._engine_install_for_instance(  # pyright: ignore[reportPrivateUsage]
+        _single_node_instance(
+            str(installer),
+            resolved_backend="tensorfold-rocm",
+            resolved_engine_build=build,
+        )
+    )
+    unsized = api._engine_install_for_instance(  # pyright: ignore[reportPrivateUsage]
+        _single_node_instance(
+            str(installer),
+            resolved_backend="tensorfold-rocm",
+            resolved_engine_build="e" * 64,
+        )
+    )
+
+    assert notice is not None and unsized is not None
+    assert notice.engine == "tensorfold"
+    assert notice.node_ids == [str(installer)]
+    assert notice.approximate_download_bytes == 924 * 1024**2
+    assert notice.detail == (
+        "The tensorfold engine (about 924 MB) will be installed with this "
+        "model, so placement will take longer."
+    )
+    assert unsized.approximate_download_bytes == 0
+    assert "tensorfold engine will be installed" in unsized.detail
+    assert (
+        api._engine_install_for_instance(  # pyright: ignore[reportPrivateUsage]
+            _single_node_instance(
+                str(holder),
+                resolved_backend="tensorfold-rocm",
+                resolved_engine_build=build,
+            )
+        )
+        is None
+    )
+
+
 @pytest.mark.parametrize("installs", [True, False])
 def test_quick_launch_returns_the_engine_install_notice(
     monkeypatch: pytest.MonkeyPatch, installs: bool
@@ -743,3 +1061,40 @@ def test_quick_launch_documents_its_response_in_openapi() -> None:
     schemas = cast(dict[str, object], schema["components"]["schemas"])
     assert '"engine_install"' in json.dumps(schemas["CreateInstanceResponse"])
 
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_quick_launch_quotes_the_overlay_without_claiming_the_base_is_absent(monkeypatch: pytest.MonkeyPatch, installed: bool) -> None:
+    """The ordinary placement response discloses the small renderer update."""
+    from skulk.provisioning import comfy_extension
+    from skulk.provisioning.manifest import COMFY_PIN
+
+    wheel = comfy_extension.ComfyExtensionWheel(filename="skulk_comfy_ltx-0.1.0-py3-none-any.whl", sha256="a" * 64, payload_sha256="b" * 64, size_bytes=40115, comfy_revision=COMFY_PIN, ltx_revision=comfy_extension.LTX_REFERENCE_REVISION, features=("res2s",))
+    monkeypatch.setattr(comfy_extension, "PUBLISHED_EXTENSIONS", (wheel,))
+    base = f"comfy@{COMFY_PIN}/torch@2.14.0+cu130"
+    target = wheel.build_identity(base)
+    node = NodeId("video-node")
+    telemetry = TelemetryView()
+    telemetry.apply(NodeTelemetry(node_id=node, info=NodeResources(backends=frozenset({"comfy-cuda"}), engine_builds={"comfy-cuda": target if installed else base}, installable_engine_builds={"comfy-cuda": target})))
+    api = _build_api(telemetry_view=telemetry)
+
+    async def load(_model_id: object) -> ModelCard:
+        return _card()
+
+    def dry_run(command: PlaceInstance, **_kwargs: object) -> dict[InstanceId, Instance]:
+        return {InstanceId(str(command.command_id)): _single_node_instance(str(node), resolved_backend="comfy-cuda", resolved_engine_build=target)}
+
+    async def send(_command: object) -> None:
+        return None
+
+    monkeypatch.setattr(ModelCard, "load", staticmethod(load))
+    monkeypatch.setattr(api_main, "get_instance_placements", dry_run)
+    monkeypatch.setattr(api, "_send", send)
+    response = TestClient(api.app).post("/place_instance", json={"model_id": str(_MODEL_ID)})
+    assert response.status_code == 200, response.text
+    body = cast(dict[str, object], response.json())
+    if installed:
+        assert body["engine_install"] is None
+    else:
+        notice = cast(dict[str, object], body["engine_install"])
+        assert notice["engine"] == "comfy" and notice["approximate_download_bytes"] == 40115
+        assert "renderer update" in str(notice["detail"]) and "39 KB" in str(notice["detail"])

@@ -24,26 +24,52 @@ This module provides the shared pieces those engines need:
 
 from __future__ import annotations
 
-import resource
 import sys
 import time
 from pathlib import Path
-from typing import Callable, cast, final
+from typing import Any, Callable, cast, final
 
-from skulk.api.types import GenerationStats
+import psutil
+from loguru import logger
+
+from skulk.api.types import (
+    CompletionTokensDetails,
+    GenerationStats,
+    PromptTokensDetails,
+    Usage,
+)
 from skulk.shared.types.memory import Memory
+
+if sys.platform != "win32":
+    # POSIX-only; the guard keeps this module loadable on Windows.
+    import resource
+
+
+def _windows_peak_working_set(pid: int | None = None) -> Memory | None:
+    """Read Win32 ``PeakWorkingSetSize`` via ``psutil`` on Windows."""
+    try:
+        info = psutil.Process(pid).memory_info()
+    except (psutil.Error, OSError):
+        return None
+    peak: object = getattr(info, "peak_wset", None)
+    if isinstance(peak, int) and peak > 0:
+        return Memory.from_bytes(peak)
+    rss = int(info.rss)
+    return Memory.from_bytes(rss) if rss > 0 else None
 
 
 def process_peak_memory() -> Memory:
     """Peak resident set size of this process as a :class:`Memory`.
 
-    ``ru_maxrss`` is reported in bytes on macOS and kilobytes on Linux; the
-    llama.cpp engines run on both (CPU on macOS in tests, GPU on Linux in
-    production), so normalize here. Correct for the in-process ``llama_cpp``
-    engine only; the served ``llama_server`` proxy must measure its child
-    instead (:func:`subprocess_peak_memory`), because the model and KV cache
-    live there, not in the proxy.
+    ``ru_maxrss`` is reported in bytes on macOS and kilobytes on Linux; on
+    Windows ``psutil`` exposes ``PeakWorkingSetSize`` directly in bytes.
+    Correct for the in-process ``llama_cpp`` engine only; the served
+    ``llama_server`` proxy must measure its child instead
+    (:func:`subprocess_peak_memory`), because the model and KV cache live
+    there, not in the proxy.
     """
+    if sys.platform == "win32":
+        return _windows_peak_working_set() or Memory.from_bytes(0)
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     if sys.platform != "darwin":
         peak *= 1024
@@ -68,14 +94,16 @@ def parse_vm_hwm(status_text: str) -> Memory | None:
 
 
 def subprocess_peak_memory(pid: int) -> Memory | None:
-    """Peak RSS of another process via ``/proc/<pid>/status`` (Linux only).
+    """Peak RSS of another process (Linux ``/proc/<pid>/status`` or Win32 ``peak_wset``).
 
     The served ``llama_server`` engine holds its weights and KV cache in an
     external subprocess, so the proxy's own RSS would misattribute memory in
-    telemetry (PR #536 review). Returns ``None`` off-Linux or when the proc
-    entry is unreadable (process exited); callers report unmeasured (zero)
-    rather than a misleading proxy figure.
+    telemetry (PR #536 review). Returns ``None`` when unmeasurable or when the
+    process has already exited; callers report unmeasured (zero) rather than a
+    misleading proxy figure.
     """
+    if sys.platform == "win32":
+        return _windows_peak_working_set(pid)
     try:
         status_text = Path(f"/proc/{pid}/status").read_text()
     except OSError:
@@ -172,7 +200,9 @@ def stats_from_llama_server_timings(
     # only (prompt_ms measures exactly that work).
     cache_n = _number("cache_n") or 0.0
     prompt_tps = (
-        prompt_n / (prompt_ms / 1000.0) if prompt_ms is not None and prompt_ms > 0 else 0.0
+        prompt_n / (prompt_ms / 1000.0)
+        if prompt_ms is not None and prompt_ms > 0
+        else 0.0
     )
     generation_tps = (
         predicted_n / (predicted_ms / 1000.0)
@@ -236,9 +266,7 @@ def served_stream_stats(
             prompt_tokens=processed_prompt,
             generation_tokens=from_timings.generation_tokens,
         )
-        return wall.model_copy(
-            update={"prompt_tokens": from_timings.prompt_tokens}
-        )
+        return wall.model_copy(update={"prompt_tokens": from_timings.prompt_tokens})
     return clock.stats(prompt_tokens=0, generation_tokens=clock.pieces)
 
 
@@ -312,3 +340,139 @@ def resolve_stream_token_counts(
     if context_tokens > 0:
         return max(context_tokens - pieces, 0), pieces
     return 0, pieces
+
+
+def usage_count(usage: dict[str, Any] | None, key: str) -> int | None:
+    """A non-negative integer token count from a usage object, or ``None``."""
+    value = None if usage is None else usage.get(key)
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _detail_count(usage: dict[str, Any], section: str, key: str, total: int) -> int:
+    """One count from a usage detail section, or zero when absent or impossible.
+
+    A count above the total it is part of cannot be true, so it is dropped
+    rather than clamped into a number the engine never reported.
+    """
+    details = usage.get(section)
+    if not isinstance(details, dict):
+        return 0
+    value = usage_count(cast("dict[str, Any]", details), key)
+    return value if value is not None and value <= total else 0
+
+
+def engine_usage(usage: dict[str, Any] | None) -> Usage | None:
+    """Turn the engine's own usage report into the standard usage object.
+
+    The engine counts tokens exactly, including how many of a reply's tokens
+    were thinking and how much of the prompt it reused. That report is passed
+    on as it stands: the stream cannot be counted instead, because one delta
+    carries several tokens when the engine drafts. A report without a
+    measured prompt gives ``None``, so an unknown count is never published
+    as zero and the chat adapter falls back to the generation's stats.
+    """
+    prompt = usage_count(usage, "prompt_tokens")
+    completion = usage_count(usage, "completion_tokens")
+    if usage is None or not prompt or completion is None:
+        return None
+    return Usage(
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=prompt + completion,
+        prompt_tokens_details=PromptTokensDetails(
+            cached_tokens=_detail_count(
+                usage, "prompt_tokens_details", "cached_tokens", prompt
+            )
+        ),
+        completion_tokens_details=CompletionTokensDetails(
+            reasoning_tokens=_detail_count(
+                usage, "completion_tokens_details", "reasoning_tokens", completion
+            )
+        ),
+    )
+
+
+@final
+class ReasoningText:
+    """The thinking text of one reply, kept so its tokens can be counted.
+
+    llama.cpp does not say how many of a reply's tokens were thinking: its
+    usage holds one completion count, and the runner sees thinking only as
+    text. The text is therefore collected as it is sent and counted once, when
+    the reply ends, with the model's own tokenizer. The markers around a
+    thinking block are not part of the text and are not counted.
+    """
+
+    def __init__(self) -> None:
+        self._pieces: list[str] = []
+
+    def add(self, text: str) -> None:
+        """Keep one piece of thinking text.
+
+        Args:
+            text: Thinking text sent to the caller.
+        """
+        if text:
+            self._pieces.append(text)
+
+    def count(self, count_tokens: Callable[[str], int]) -> int:
+        """Count the tokens of the collected text.
+
+        Args:
+            count_tokens: Gives the number of tokens in a text under the
+                model's own tokenizer.
+
+        Returns:
+            The token count, or zero when no thinking text was sent or the
+            tokenizer could not be asked. The reply is already complete by
+            then, so a count that cannot be made is logged and reported as
+            zero instead of failing the reply.
+        """
+        text = "".join(self._pieces)
+        if not text:
+            return 0
+        try:
+            return max(count_tokens(text), 0)
+        except Exception as error:  # noqa: BLE001 - the reply must still end
+            logger.warning(
+                f"thinking tokens not counted ({type(error).__name__}: {error}); "
+                + "reporting zero"
+            )
+            return 0
+
+
+def usage_with_reasoning(
+    stats: GenerationStats | None, reasoning_tokens: int
+) -> Usage | None:
+    """Build the standard usage object from a reply's stats and thinking count.
+
+    Follows the chat adapter's own rule for stats: a zero prompt count means
+    the prompt was not measured, and no usage is built from it, so an unknown
+    count is never published as zero.
+
+    Args:
+        stats: The finished generation's stats, or ``None``.
+        reasoning_tokens: Tokens of the reply that were thinking.
+
+    Returns:
+        The usage object, or ``None`` when the stats cannot support one. A
+        thinking count above the reply's own token count cannot be true and
+        is cut to it.
+    """
+    if stats is None:
+        return None
+    prompt = max(stats.prompt_tokens, 0)
+    completion = max(stats.generation_tokens, 0)
+    if prompt == 0:
+        return None
+    return Usage(
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=prompt + completion,
+        prompt_tokens_details=PromptTokensDetails(),
+        completion_tokens_details=CompletionTokensDetails(
+            reasoning_tokens=min(max(reasoning_tokens, 0), completion)
+        ),
+    )

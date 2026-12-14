@@ -24,6 +24,12 @@ class CamelCaseModel(BaseModel):
         # so in-code field docs (e.g. on ModelCard) become the published OpenAPI
         # reference instead of needing a parallel hand-maintained description.
         use_attribute_docstrings=True,
+        # Build each model's validator and serializer on first use, not when the
+        # class is defined. Built eagerly, every class carried its own copy of
+        # every nested schema (State inside each event and command), so merely
+        # importing the event definitions took 500 MB in each runner and the
+        # node took 746 MB at startup; deferred, they take about 120 and 200.
+        defer_build=True,
     )
 
 
@@ -35,6 +41,8 @@ class FrozenModel(BaseModel):
         strict=True,
         frozen=True,
         use_attribute_docstrings=True,
+        # See CamelCaseModel: schemas are built on first use.
+        defer_build=True,
     )
 
 

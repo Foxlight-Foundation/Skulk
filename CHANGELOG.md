@@ -7,6 +7,849 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-14
+
+- The model registry's trust root moved to root version 2, whose root key is
+  held offline; version 1's key was kept on the registry server. Skulk now
+  starts every catalog refresh from version 2, so a stolen copy of the retired
+  key cannot vouch for a forged successor on a new install. Earlier releases
+  follow the chain to version 2 by themselves. Preservation proofs stay
+  anchored at version 1, so kits move between this release and earlier ones in
+  both directions, and a proof that carries a version 2 other than the real one
+  is refused.
+- Installed capabilities no longer stop when a date passes. Skulk re-checks a
+  running capability every 30 seconds, and until now that check included the
+  expiry dates on the store's publisher trust and on the capability's own
+  release: once either passed, the capability shut down and could not start
+  again, and the dashboard blamed a build mismatch. Dates now apply when a
+  release is reviewed, downloaded, installed, updated or rolled back to. An
+  installed release keeps running, restarting and re-enabling after them, the
+  way installed engines already did; a revoked publisher or release still stops
+  it. The dashboard's message for a release that fails verification now names
+  the real causes.
+- A web page can no longer make a node act on its behalf. The API listens on
+  the LAN, and CORS only kept other sites from reading its answers: a page in
+  a browser on the same network could still restart a node, stop models or
+  delete downloads by submitting a request, or reach every route after
+  rebinding its own hostname to the node's address. Requests that change
+  something, and realtime WebSockets, now need a browser origin the node
+  trusts: a private-network address, its own hostname or MagicDNS name, a
+  loopback page on the same machine, or an origin listed in
+  `SKULK_CORS_ALLOWED_ORIGINS`. The dashboard, the CLI, SDKs, other nodes and
+  the phone app are unaffected. A browser UI served from another domain needs
+  its origin in that list, as it already did to read responses.
+- Security updates: a connected peer can no longer grow a node's gossipsub
+  backoff state without bound by sending PRUNE for topics the node never
+  joined (a backport of libp2p-gossipsub 0.50.1's fix; bindings 0.2.15).
+  Patched releases of tokio, h2, quinn, rustls, rustls-webpki, snow,
+  serde_json, url and rustix;
+  Pillow 13 for image parsing; current certificate roots (certifi); filelock,
+  setuptools and uv; KaTeX 0.18 in the dashboard; and patched dashboard and
+  docs-site tooling. Every node rebuilds its networking library on update.
+- Security: python-tuf moves to 7.0.1 (GHSA-qp9x-wp8f-qgjj). python-tuf 6
+  matched TUF delegation path patterns without regard to letter case on
+  Windows. Skulk's model registry, capability store and engine trust clients
+  already pass their embedded root explicitly, so behavior is unchanged. The
+  preservation core moves from 0.38.0 to 0.41.0 to allow python-tuf 7.
+- Large transfers between nodes no longer arrive up to 2.5 seconds late. The
+  end of a large message on the data plane (a speech or image upload, a
+  generated image, a finished video or music file) could stay in the sending
+  node's TLS buffer until that connection's next keep-alive. It showed on the
+  first large transfers over a new connection. Nothing was lost. The cause is in Zenoh's TLS link, which
+  returned from a write without flushing; Skulk now carries Zenoh's own fix
+  for it, which no Zenoh release contains yet. Every node rebuilds its
+  networking library on update, and Windows nodes get a new signed wheel
+  (bindings 0.2.14).
+- Launching a model again after its download failed now tries the download
+  again. Before, a node kept the failure in memory and replayed it at once on
+  every later launch of that model, so the launch kept failing with "A node
+  could not stage the model" after the cause was gone (a full disk that had
+  been freed, a missing Hugging Face token that had been added, a network
+  outage that had ended), until the node was restarted. Each new launch now
+  makes one fresh attempt.
+- A Linux PC with an AMD processor's integrated graphics and an NVIDIA card
+  can run GPU models without any setting. Before, the node reported the
+  integrated chip (about half a gigabyte) as its GPU, so every GPU model was
+  refused for lack of GPU memory unless `SKULK_GPU_TELEMETRY_VENDOR=nvidia`
+  was set. The node now reports the NVIDIA card. Machines with only an AMD
+  GPU or only an NVIDIA GPU are unchanged.
+- Speech models can run on Linux and Windows nodes with an AMD, Intel or NVIDIA
+  GPU, or with only a CPU, through a new engine, `audio_cpp_speech`. Before,
+  text to speech and transcription ran only on Macs. The node starts a local
+  audio.cpp server for the model; the speech, transcription and realtime APIs
+  are unchanged. The engine is a separate package from the audio.cpp music
+  engine and leaves it untouched. A node downloads the engine with the first
+  speech model placed on it: for the CPU on Linux (`x86_64`, `ARM64`) and
+  Windows (`x86_64`), for AMD and Intel GPUs through Vulkan on Linux and
+  Windows (`x86_64`), and for NVIDIA GPUs through CUDA: GB10 on Linux `ARM64`,
+  and on Linux and Windows `x86_64` the RTX 20, 30, 40 and 50 series and their
+  workstation and data-center relatives (compute capability 7.5, 8.0, 8.6, 8.9
+  or 12.0). An NVIDIA GPU of another generation serves speech on the CPU. An
+  operator can also point `SKULK_AUDIO_CPP_SPEECH_BIN` (or the `_VULKAN_BIN` /
+  `_CUDA_BIN` form) at a server built from audio.cpp v0.9.7. Translation is not
+  available on this engine. A speech request with `temperature` 0 decodes
+  greedily, as it does on Macs, instead of being refused.
+- Linux and Windows installs now include `imageio-ffmpeg`, which the new speech
+  engine uses to convert audio when the node has no `ffmpeg` of its own.
+- On an NVIDIA GB10, placement now lets models use the machine's memory less
+  16 GB for the system, instead of 75% of it. The 75% rule comes from Apple's
+  GPU limit and held back about 30 GiB on a 128 GB GB10, where the system and
+  Skulk use about 8 GiB. Comfy video placements now reserve a card's
+  `runtime.video_memory_budget_bytes` the way MLX video already did: a Comfy
+  LTX render at 20 seconds and 1080p measured about 60 GiB, more than its
+  weights alone.
+
+- A model can be launched as soon as the model store has finished updating
+  it. Before, a launch in the seconds after the store took a newer signed
+  card for a model still named the older card: every node that tried to
+  fetch the model was refused by the store, the launch failed with "A node
+  could not stage the model", and the automatic retry failed the same way.
+  A launch now reads the store before it picks the model's card, and the
+  master reads it once more before it refuses a card that differs from its
+  own. When a node is refused by the store while fetching a model, its log
+  and the recorded failure now carry the store's reason and not only
+  "HTTP 409".
+
+- Every part of Skulk now has its own architecture page, linked from the
+  system map. The steward's documentation search now reads those pages too,
+  so it keeps its knowledge of the system as the long narrative page shrinks.
+  Exact music placement no longer tells the caller a "signed support claim"
+  is missing: no such claim is checked, and the message now asks for a ready
+  audio.cpp build for the requested lane.
+
+- The per-node `--offline` flag and the `SKULK_OFFLINE` environment variable
+  no longer do anything. They were set on one node at a time in a system that
+  works as a cluster, and the cluster did not honor them everywhere (the model
+  store and some engine downloads ignored them), so they promised more than
+  they kept. Both are still accepted for now, so an existing launch
+  configuration keeps starting, and the node logs a warning at startup when
+  either is set; they will be removed in a later release. A node without
+  internet access now behaves like any other: downloads and registry refreshes
+  fail, and installed and cached models keep working. A setting that keeps the
+  whole cluster off the internet is planned. Phone pairing no longer reports
+  `offline` as a reason a node cannot register with the relay.
+
+- A Linux GPU node's startup can no longer be held indefinitely by the
+  llama.cpp binding's self-heal rebuild. The rebuild is watched for progress:
+  an early attempt that is still downloading slowly after two minutes is
+  started over (a fresh connection is usually fast), an attempt that makes no
+  progress for five minutes is stopped, and all attempts together get 45
+  minutes (`SKULK_LLAMA_WHEEL_REBUILD_MAX_SECONDS`). A healthy rebuild is
+  unaffected. A stopped one leaves the node without the in-process GGUF
+  engine until its next start, when it is tried again.
+
+- Clearing a node's staging (`POST /store/purge-staging`) no longer
+  deletes the model store's copies. A node can point its staging folder at the
+  store to load models straight from it, on the store host or through a shared
+  volume; clearing staging there removed every model folder in the store. The
+  purge now keeps any folder that is the store, lies inside it, or holds its
+  `registry.json` index, and logs that it kept it. Ordinary staging and the
+  node's own models folder are cleared as before. Staging eviction follows the
+  same rule: it used to protect the store only on the store host, so a node
+  whose staging folder was a shared store mount could evict the store's copies
+  when it made room. Such a node now evicts nothing there; a download that
+  needs the space fails before writing instead.
+
+- A Mac run as a service no longer tries to rebuild the llama.cpp Python
+  binding at every start. The rebuild compiles with CUDA or Vulkan, so it
+  failed on a Mac each time, and a stalled download inside it could hold the
+  node's startup for many minutes. Linux nodes keep the check.
+
+- The chat header shows the context window the loaded model serves. It used to
+  show the model card's maximum, which for Qwen 4 read "1024K ctx" while the
+  loaded instance served 32K.
+
+- MLX image generation works with Pillow 13. mflux 0.22.0 imported a
+  private Pillow module that Pillow 13 no longer provides on Python 3.13, so
+  every MLX image runner failed at start (and the worker reported it as a
+  memory crash). Macs now use mflux 0.24.0. The full Mac stack is listed
+  under **Changed** below.
+
+- The dashboard chat follows each model's own reasoning controls. A model
+  that accepts only part of the effort scale (Qwen 4: low, high and max)
+  gets an effort picker beside the Thinking button, and the chosen level is
+  sent with each message. For a model trained to see its earlier reasoning
+  (Qwen 4), the chat now sends that reasoning back on later turns; before, it
+  was dropped. Other models keep the plain on and off toggle and are sent no
+  earlier reasoning.
+
+- Qwen 4 needs about a third less memory on the `llama_server` engine. A third
+  of its file is one lookup table that llama.cpp can read from disk as it is
+  needed, and llama.cpp's default keeps it in memory on GPU backends. A card
+  can now name such weights (`runtime.served_lazy_weight_bytes`); Skulk starts
+  the server with `--lazy-mode on` and no longer counts them as resident.
+  Measured on a 64 GB AMD machine: 21.2 GB taken at load against 31.9 GB, at
+  48.1 against 48.6 tokens per second over a seven-minute session. Cards
+  without the field are unchanged.
+
+- The managed llama.cpp served engine advances from b11669 to b12977, the
+  build behind upstream's stable release v1.1.1. This covers the CUDA and
+  Vulkan wheels (0.12977.0), the verified Linux, macOS and Windows archives
+  and the prebaked CUDA pod image. The new build reads GGUF files of newer
+  model architectures (among them Qwen4-35B-A3B, DeepSeek V4.1 Flash, Mistral
+  Large 4, MiniMax-M3.1 and LFM3) and FP8 and FP4 tensors, and carries
+  upstream's server security fixes. `ggml-rpc-server` advances with
+  `llama-server`, so every machine in a multi-node GGUF pool must upgrade
+  together. On Windows ARM64 the CUDA build now uses the CUDA 13.5 runtime.
+
+- Prepare Skulk for Qwen 4 (`Qwen/Qwen4-35B-A3B`) on the `llama_server`
+  engine. Three things changed. Requests map onto the efforts the model's chat
+  template accepts (`low`, `high`, `xhigh`): `minimal` is served as `low` and
+  `medium` as `high`, where the server used to answer those with an error.
+  Earlier turns keep their thinking in the prompt for this model, as it was
+  trained; every other model still has it left out. Memory admission knows the
+  model's cache layout (25.6 KB per token of context and 66 MB per slot) in
+  place of the generic estimate.
+  Cards can declare the first two for any model with `reasoning.effort_levels`
+  and `reasoning.preserve_in_history`. A card may also count MTP layers that
+  ship as a separate draft file, as Qwen 4's head does. The model itself needs
+  llama.cpp b12977 or later and a card from the registry.
+
+- Count the thinking of a Gemma 4 tool call on `llama_server`. Gemma 4 is
+  served without the server's own reasoning split, so its thinking is inside
+  `content`, beside a tool call as much as in a prose answer. The tools path
+  counted it only for a prose answer, and a tool call reported 0
+  `reasoning_tokens`.
+
+- Report thinking tokens on the llama.cpp and vLLM engines.
+  `usage.completion_tokens_details.reasoning_tokens` was always 0 on
+  `llama_server`, `llama_cpp` and `vllm`, for streamed replies, replies to a
+  request with tools, and tool calls. llama.cpp reports no thinking count, so
+  Skulk now counts the reply's thinking text with the model's own tokenizer
+  when the reply ends. vLLM reports the count itself, with the number of
+  prompt tokens it reused, and Skulk now passes both on instead of rebuilding
+  usage without them.
+
+- Count thinking tokens on the built-in MLX engine when the prompt opens the
+  thinking block. A reasoning template can end the prompt with the opening
+  marker, so the model never emits it; the count waited for that marker and
+  `usage.completion_tokens_details.reasoning_tokens` was 0 for a reply that
+  was all reasoning. The count now starts in the state the prompt left, on
+  the single-request, batched and native-vision paths, and recognizes the
+  markers by token ID: the streamed text of a closing marker can arrive
+  joined to a space the detokenizer held back, which a text comparison
+  missed.
+
+- Start an answer at its text on the built-in MLX engine. A model writes blank
+  lines between the end of its thinking and its answer, and the MLX engine
+  passed them on, so `content` began with `\n\n` after a thinking block. The
+  visible text that follows a closed thinking block now starts at its first
+  character that is not whitespace, as it does on the llama.cpp engines.
+  Whitespace inside the answer, thinking text, and replies without a thinking
+  block are unchanged.
+
+- Bring a model back when the one machine it ran on restarts. Restart recovery
+  only ran when the whole cluster started cold. When a single machine of a
+  running cluster restarted, it came back under a new node ID after the master
+  had removed its models, and nothing placed them again; only the steward
+  returned. The master now keeps each model it removes because a machine went
+  away and places it on that machine again when the machine is back within
+  ten minutes. It does this once, does not move the model to another machine,
+  and skips a model someone placed again in the meantime. The **Bring models
+  back after a restart** setting turns this off too. `/state` gains
+  `departedPlacements`, and each instance gains `hostInstallIds`.
+
+- Answer a launch that named its engines with the engine the master placed it
+  on. The answer's `engine_pick` came from the answering node's own plan, and
+  the master, which decides, can differ: an order for one machine's engine was
+  answered "used" while the model started on another machine's engine. Such a
+  launch now waits up to five seconds for the master's placement, and
+  `engine_pick.basis` says whether the answer is the placement, the node's
+  plan, or a refusal.
+
+- Launch a model the cluster's store holds with the store's card on every
+  node. After the registry published a card again, a node with no copy of the
+  model used the new card while the store host kept the one the model was
+  installed with, and the master refused every launch sent through a node that
+  disagreed with it ("Quick placement failed current admission checks").
+  A node's staged copy of another generation no longer keeps its own card
+  active either. The store also no longer goes back to an older card when a
+  launch made just after an update still names it.
+
+- Never send a task to a runner a second time after that runner failed it.
+  A request that failed at once on a node other than the master could be
+  dispatched again before its failure reached the cluster state; the runner
+  dropped the repeat unanswered and that node's worker stopped planning until
+  it was restarted. A repeated task is now also acknowledged.
+
+- End an already-assigned remote text request with an actionable error when
+  fresh telemetry proves its required output path is isolated. Cancel active
+  work and release request state without limiting healthy time to first token.
+
+- Close packaged engines and their child processes even when unload is
+  interrupted; allow the supported control, unload and process-group cleanup
+  deadlines before escalating runner shutdown.
+
+- Admit the issued native7 inference/discovery cohort while retaining older signed closures; installed probes check each version's exact profile inventory, and scoped discovery omits unenrolled runtime generations while preserving other exact-granted destinations.
+
+### SDK 1 candidate composition
+
+- Keep delegated-inference gateway identity private on POSIX and Windows through
+  the shared protected-file implementation. Preserve one stable key across
+  concurrent first use and refuse unsafe existing keys without rotating them.
+- Admit the stable native kernel `0.7.0` with its exact published receipt and
+  discovery profile. Preserve every earlier signed cohort and include the new
+  receipt in frozen packaging. Requires the matching SDK1 and owner runtime.
+- Add protected invocation-scoped directory queries under the original caller's
+  narrowed permissions. Keep observation separate from execution authority,
+  recheck policy at delivery, and preserve cancellation and independent metadata
+  progress when root and stream lanes are full. Requires a matching owner/SDK.
+- Adopt the issued native author runtime 0.7.0rc5 with its exact binary and
+  source receipts. Retain the 0.7.0rc3 and 0.7.0rc4 signed closures, refuse
+  crossed source/binary claims, and include every receipt in frozen packaging.
+- Forward delegated server, client and bidirectional streams through the
+  protected owner/Core bridge under the original caller's current authority.
+  Preserve binary packets, narrow optional target ceilings, and retain call
+  ownership through cancellation and remote cleanup. Requires the matching
+  owner candidate; issued native contract and signature bytes are unchanged.
+- Advance the coordinated networking bindings to 0.2.11 so upgrades include
+  both the accepted discovery fixes and interpreter-exit cleanup.
+### Two nodes on one machine
+
+- A node started with `SKULK_HOME` now stages models in a `staging` folder inside that home
+  when its settings name no staging folder. Before, it staged into `~/.skulk/staging` whatever
+  `SKULK_HOME` said, so a second node on a machine shared the first node's staged models: a
+  fresh second node's own model store imported every one of them, and either node's cleanup
+  could delete the other's copies. Nothing changes for a node started without `SKULK_HOME`
+  (its default stays `~/.skulk/staging` on macOS and Linux), and a `node_cache_path` written
+  in `skulk.yaml` is used as written.
+- A store host no longer writes a staging folder nobody chose into every node's `skulk.yaml`
+  when it shares its settings, so each node keeps its own default. A node override that names
+  only some staging settings is now shared as written and goes on inheriting the rest from
+  the base section; before, one broadcast filled in every default and the override stopped
+  inheriting. A staging folder a person wrote is still shared as written.
+
+### Add-on engines
+
+- Cancel silent engine-package streams through the independent control path;
+  retire an adapter that cannot confirm cancellation before reusing its slot.
+  Settle remaining work after an interrupted HTTP stream, and report incomplete
+  responses as failures instead of successful answers.
+
+- A machine can now run a model on an engine that is not part of Skulk. An add-on engine is
+  published separately, signed by its publisher, and installed by the machine itself the first
+  time a model placed there needs it. The launch preview says when an engine will be installed
+  and how much there is to download. Add-on engines serve text generation on one machine.
+- An add-on engine runs a model when the model's card names it, or when the Foxlight model
+  registry lists it for the model. The model behind Talk to Skulk (the steward) is never
+  placed on an add-on engine, because add-on engines do not carry tool calls.
+- Skulk chooses among the engines that can run a model by the order a person set for the
+  model, then the order on the model's card, then a built-in order that puts add-on engines
+  last. An order only ranks; it never makes a model impossible to launch.
+- When an add-on engine refuses to load a model, Skulk places the model again on the next
+  engine that can run it, on the same machine when it has one. An engine that says it cannot
+  run the model at all is not given that model again until the machine restarts or the engine
+  is replaced.
+- The publisher of an add-on engine build can say that the build drafts. Skulk then loads
+  models on it with drafting on, so a model that ships with a draft head uses it.
+- An add-on engine build declares what it supports. A Protocol 1 build serves text and
+  answers one request at a time. A Protocol 2 build can also declare tool calls, images and
+  per-token log probabilities, and can answer several requests at once (up to its declared
+  limit, at most 256). Further requests wait their turn, and a request whose caller has gone
+  while it waited is no longer generated.
+- A request goes to an add-on engine instance only when its build supports what the request
+  asks for. When every running instance of the model is on an add-on engine that cannot
+  carry the request (tools, an image, or per-token log probabilities), it is refused with a
+  400 and a message that says what to leave out. Built-in engines keep their own checks.
+- The usage figures of a reply from an add-on engine are the engine's own: how many of the
+  reply's tokens were thinking, and how many prompt tokens it reused from the reply before.
+- **Settings** has a new **Add-on engines** section: **Use add-on engines** (on by default),
+  **Install test builds** (off by default), and **Engines on your machines**, where you can
+  switch a machine to another build it already has or remove one. `skulk engines` does the
+  same from a terminal, and `skulk doctor` reports an add-on engine a machine cannot use.
+- A cluster that uses no add-on engine behaves as before. See
+  [Add-on engines](website/docs/add-on-engines.md).
+
+### Windows nodes
+
+- **Skulk for Windows**, a signed per-user installer (`.msi`) for Windows 11
+  (`x86_64`). It installs under `%LOCALAPPDATA%\Programs\Skulk` without
+  administrator rights, and every executable and native library in it is
+  Authenticode-signed by FoxlightAI Inc. Skulk runs as a notification-area app with
+  **Start Skulk**, **Open Dashboard**, **Check for Updates**, **Cluster
+  Settings** and an optional **Start Skulk When I Sign In**, and needs no Git,
+  Python, Node.js or compiler. See [Install Skulk](website/docs/install.md#windows).
+- A Windows 11 (`x86_64`) PC can join a cluster as a full inference node, or as a management
+  node with `--no-worker` or `SKULK_NODE_PARTICIPATION=management`. A full node serves GGUF
+  text, vision and embedding models through the pinned `llama-server` build (CUDA on NVIDIA
+  GPUs, Vulkan on AMD and Intel GPUs, or CPU). When a media model is placed on it, it fetches
+  and verifies the pinned `win_amd64` engine package: `audio.cpp` 0.9.7 for speech,
+  `audio.cpp`, ACE-Step and Demucs for music and stem separation, `stable-diffusion.cpp`
+  (Vulkan or CUDA) for images, and ComfyUI for LTX video on NVIDIA GPUs. Every engine server
+  is bound to a kill-on-close Windows Job Object, so none outlives its runner. MLX and vLLM
+  models stay on macOS and Linux nodes.
+- A Windows node serves the dashboard and the API and takes part in master election like any
+  other node. It runs its own plugin service, which installs capabilities published for
+  `windows-x86_64`. Local preservation byte jobs still need a macOS or
+  Linux model-store host. Ctrl-Break requests the same orderly shutdown that SIGTERM does on
+  macOS and Linux. There is no machine-wide Windows service.
+- No compiler is needed: the Rust networking bindings install as a published, signed wheel
+  (CPython 3.13). See [Windows nodes](website/docs/windows-nodes.md).
+- Installs on macOS and Linux resolve the same packages as before, with one exception: the
+  `foxlight-model-preservation` pin moves from 0.29.0 to 0.38.0 on every platform, because
+  0.38.0 is the first release that imports on Windows.
+- The Windows bindings wheel workflow no longer rebuilds when it publishes. It promotes the
+  wheel of an earlier tested run, after checking that the Rust sources are unchanged and
+  that the wheel has the expected SHA-256.
+
+### Management nodes and the master role
+
+- A management node (started with `--no-worker`, or declaring
+  `SKULK_NODE_PARTICIPATION=management`) is now a last-resort master candidate. It loses the
+  master election to any inference node and becomes master only when the cluster has no
+  inference node. A newly elected master's `skulk.yaml` replaces every follower's, including
+  the model-store host, so before this a freshly installed management machine could win an
+  election on node ID alone and repoint the whole cluster's model store at itself. Among
+  management nodes the election works as it does among inference nodes: a master that has
+  already won against another node keeps the role when a further one joins, and two nodes
+  that each started alone are still decided by commands seen and then node ID.
+  `--force-master` still makes any node the master.
+
+### Clean shutdown
+
+- A node no longer prints a Rust panic (`The Python interpreter is not initialized`) when it
+  shuts down. The networking layer's background threads could try to log, or to hand a result
+  back to Python, after the interpreter had already exited; this happened in roughly half of
+  clean shutdowns of a connected node with verbose logging. The exit code was already 0 and
+  nothing was lost, so this removes noise from logs and crash reporters, not a failure.
+
+### Engine builds
+
+- Fix the CUDA image build, which had started failing: `llama-server` is now built without
+  llama.cpp's built-in chat page. Skulk never served that page, and fetching it at build time
+  made the image and the engine wheels depend on whatever upstream published that day.
+
+### Peer discovery
+
+- The coordinated networking build includes the one-minute discovery query,
+  subscription reannouncement and bounded telemetry diagnostics together.
+  The bindings version advances so normal upgrades rebuild the combined fixes.
+
+- Nodes on the same network find each other more reliably. Each node now repeats its
+  discovery query every minute instead of every 25 minutes, so a lost multicast packet
+  (common over Wi-Fi) delays discovery by a minute or two instead of leaving two nodes
+  unaware of each other for up to 25 minutes. Explicit `--bootstrap-peers` are unchanged.
+
+### Capability store install links
+
+- Open a capability's review from a store install link: `/plugins?install=<bundle>&version=<version>`
+  (opened by Skulk Desktop from `skulk://install`) and links pasted into **Browse** resolve the
+  bundle against the host's own verified catalog and show the ordinary review, or explain why
+  not (already installed, unfinished, not built for this host, not listed). The link carries
+  only the two identifiers; nothing installs without the existing consent.
+
+### Preservation supervision
+
+- Retain a completed mirror worker's final observation when an event-loop
+  delay overlaps the process-exit poll. Drain inherited pipe writers before
+  consuming the final record and EOF, while preserving bounded cancellation.
+
+### Native music editing
+
+- Allow slower CPU edits to remain active for the native runner's finite
+  two-hour render budget, including the configured native cooperative timeout.
+  Preserve separate placement and result-delivery
+  deadlines, terminal cleanup, cancellation and no-replay recovery.
+
+### Native engine preparation
+
+- Explain insufficient worker disk space when native music or separation engine
+  preparation fails, with a storage cleanup and retry remedy. Keep private cache
+  paths and command details out of the public response.
+
+### Native music model metadata
+
+- Read native ACE-Step base generation and editing capabilities with complete,
+  independently pinned base, text-encoder and audio-autoencoder file manifests.
+  Report intrinsic native modes and audio geometry in model metadata, while
+  rejecting incompatible existing runners. Existing music-card identities and
+  audio.cpp behavior are preserved; this reader adds no native editing endpoint.
+
+### Separation result delivery
+
+- Prevent same-node stem transfers from blocking on their own reverse
+  acknowledgments. Each role is acknowledged before the next begins; separation
+  subscriber predicates preserve zero-buffer bounds and existing video/music
+  admission.
+
+- Keep separation acknowledgements and cancellation terminals independent of
+  the media consumer across concurrent jobs, with bounded control ownership
+  and admission held until senders drain. Propagate separation control
+  admission failures so a dropped final acknowledgement cannot report a
+  completed job.
+
+- Verify replayed stem completion packets against the result manifest before
+  acknowledging them, and retry settlement when manifest recording finishes.
+  Reordered duplicate terminals cannot strand a fully delivered result.
+
+### Chat continuity
+
+- Preserve conflicting local edits as separately reviewable versions, with explicit
+  fork/adopt controls and independent conversation progress. Migrate document
+  staging into the history transaction so cleanup cannot race a committed or
+  retained reference; preserve active foreign uploads and expire abandoned staging.
+- Return a fixed uncertainty response when receipt lookup loses transport or
+  cleanup, and still cancel the provider if closing its output iterator fails.
+- Coordinate conversation ownership across browser tabs and commit public history,
+  pending attempts and receipts through transactional browser storage. Preserve
+  drafts on refused submission, retain recovery/reset controls after a model
+  disappears, and keep the last submitted attempt when stopped during a tool.
+  Keep ordinary private-network HTTP chat working, retain local edits across
+  temporary database failures, and require an explicit selection after another
+  tab deletes the active conversation or changes its model. Keep conversation
+  model identity stable even while empty and recheck receipt recovery against
+  the history refreshed under writer ownership. Preserve live generated images
+  when another tab updates metadata without changing their messages.
+
+### Offline model availability
+
+- Recognize complete installed artifact bundles without a safetensors shard
+  index, GGUF file or cached Hub listing, including model aliases that select
+  artifacts from a differently named repository. Preserve revision and selected
+  file checks; incomplete bundle members remain unavailable offline.
+- Treat retained inventories for a different revision, file selection, size or
+  pinned object as unavailable instead of failing the download status processor.
+
+### Model preservation
+
+- Bring Sovereign sharing to Core's persistent mirror. Upload caps are optional
+  (`null` is no cap; uploads are still counted and shown). A standing intake
+  policy keeps the owner's share mode and licence list on Core, and a newly kept
+  public copy it covers joins a running mirror under the existing grant with no
+  new consent; nothing joins while stopped, and private, withheld or uncovered
+  copies are left alone. Copies can be withheld and released without clearing
+  the grant. An announced public address waits for a recorded disclosure, the
+  page reports what is announced and why not, and a best-effort Check address
+  reads the owner's own address from this host only. Catalog withdrawals are
+  advisory by default; following them is an operator-only policy choice, and
+  blocking stays the operator's takedown. Receive plans list each member's
+  licence, and restricted or unidentified terms need explicit acceptance, which
+  Core records before any download. Not legal advice; a public mirror is not
+  anonymous. The standalone dependency moves to a core with licence families,
+  opt-in upload caps, standing intake and advisory withdrawal; Core still keeps
+  preservation-v1 public copies and refuses PMF invitations on receive.
+
+- Describe installed model inputs, outputs and reasoning from attributed registry
+  claims in Library, using the installed file list for companion warnings. Exact
+  selected projectors satisfy alternative-precision inventories; unrelated missing
+  files remain visible. These display projections retain receiver trust and
+  original-card boundaries. The standalone dependency also preserves complete
+  signed multimodal selections, refusing incomplete companion maps.
+
+- Include bounded installed-card and authenticated saved-archive descriptions in
+  Library, plus source-declared tasks in Find results. These read-only excerpts
+  preserve original cards, durable copy receipts and independent trust checks;
+  disconnected or unavailable metadata never blocks recovery controls.
+  Isolate optional description reads from storage-availability capacity so a
+  stalled mount cannot make healthy destinations appear disconnected; retain
+  journal ownership until outstanding description reads drain on shutdown.
+
+- Export one portable model handoff with HTTP routes or a finite, explicitly
+  opted-in peer share. Core supervises a fresh mirror and its actual process
+  group, keeps upload monitoring active during preparation, and retains the
+  archive, handoff and native cache on stop. Cache cleanup remains explicit.
+  Peer preparation checks simultaneous staging/cache space on their actual
+  volumes and rechecks remaining native space immediately before import.
+- Review model/source handoffs offline with contact suggestions, preserving
+  original signed references, all card data, companion recovery and independent
+  model, registry, network and repository-code checks. Standalone recipients
+  need no Skulk; no public service is replayed after restart.
+
+### Security
+
+- A logged error no longer includes the values of local variables. Skulk's
+  logging library prints, under each line of an error traceback, the values
+  of the variables on that line unless told not to, and Skulk had not told
+  it. A request that failed (for example a prompt longer than the model's
+  context window) therefore wrote the start of the request's text into the
+  node's log file and its console output, which a service install captures to
+  a file. Every log destination now withholds those values: the console, the
+  log file, the JSON output used for log shipping, and the output of model
+  runner processes and of command-line tools. Tracebacks still show the
+  error, its message and where it happened. Log files written before this
+  release are not rewritten, so remove old ones if that matters to you.
+- Updated primp, the HTTP client behind web search, from 1.2.2 to 1.3.1.
+  1.2.2 was withdrawn by its maintainer: two web searches that were the first
+  in a process and started together could freeze the whole node, because the
+  stuck thread held Python's interpreter lock. 1.3.1 also stops credentials
+  being forwarded on HTTPS-to-HTTP redirects.
+- Updated the dashboard's dependencies with published security fixes. Its
+  router (react-router 7.18.4) no longer lets a link or navigation target
+  written with a backslash or a leading `//` lead to another site. The build
+  and test tooling (Vite 8.0.16, Vitest 4.1.11, PostCSS, nanoid, ws and
+  others) closes file-read and code-execution issues in the development server
+  and the browser test runner.
+- Nodes are no longer exposed to remote crashes through their peer-to-peer
+  connections. Updated network libraries fix a gossipsub backoff overflow that
+  let a peer crash a node, unbounded subscriptions, and panics or unbounded
+  memory from malformed yamux, QUIC and TLS input (libp2p-gossipsub 0.49.5,
+  yamux 0.13.10, quinn-proto 0.11.15, libp2p-quic 0.13.1, rustls 0.23.45,
+  rustls-webpki 0.103.15). The network protocol is unchanged, so nodes on this
+  release still form a cluster with each other as before; the bindings rebuild
+  on upgrade.
+- Updated dependencies with published security fixes. The API's form and
+  multipart parsing (python-multipart 0.0.32, starlette 1.7.0) now enforces
+  the limits it was meant to and is protected against oversized or slow
+  requests from any client that can reach a node. Outbound HTTP and TLS
+  libraries (aiohttp 3.14.4, urllib3 2.8.0, httpx2 and httpcore2 2.13.1,
+  h2 4.4.1, idna 3.20) and cryptography 50.0.2, whose wheels bundle a patched
+  OpenSSL, carry their fixes too, as do lxml, multidict, yarl and the
+  benchmark tooling's nltk.
+- Updated anyio to 4.14.2, which fixes certificate matching for
+  internationalized host names on TLS connections, including those the
+  web-fetch tool opens to model-supplied URLs. Skulk's internal channels now
+  build on anyio's public memory streams instead of a state class anyio made
+  private in 4.12; channel behavior is unchanged.
+
+### Added
+
+- Embeddings run on every node type. A GGUF embedding card now places on any
+  node with a llama-server engine (Vulkan, CUDA, or CPU on Linux, and Metal on
+  Apple Silicon, where Skulk now fetches the pinned upstream macOS build) and
+  is served by a dedicated llama-server in embeddings mode, with the model's
+  own pooling and normalized vectors. Inputs longer than the card's declared
+  `context_length` are truncated, as on the Mac runner. The Metal lane serves
+  only embedding cards; MLX keeps serving chat on Macs.
+- Model cards can name the oldest Skulk release that can serve them
+  (`min_skulk_version`). A node below that release skips the card instead of
+  listing a model it cannot load, and releases older than the field already
+  skip it as card vocabulary they do not know. This lets the registry publish
+  a card that needs new engine behavior, such as the GGUF embedding cards,
+  without breaking nodes on earlier releases.
+- Models now come back on their own after a reboot or a whole-cluster restart.
+  Each machine keeps a small record of what the cluster was running. After a
+  restart, Skulk uses the most recently confirmed record from any machine and
+  places each model again, on the same machines when they are back and
+  otherwise wherever it fits. A model you stopped stays stopped, and one that
+  no longer fits is reported in the placement failure history instead of
+  being retried. Exclusions you set are kept, including for machines that
+  have not come back yet. Machines that shut down minutes apart still bring
+  everything back. While it runs, the dashboard shows how many models are
+  coming back. Steward proposal history survives too: a proposal still
+  pending at the restart comes back expired and is never re-armed. Turn it
+  off with **Bring models back after a restart** in Settings, or on one
+  machine at launch with `SKULK_NO_RESTART_RECOVERY=1`.
+- Steward proposals now say what happened to them. A proposal whose target
+  changes while it waits (the instance moved, was replaced or now serves a
+  different model, the download finished or was retried, the model card
+  changed) is marked out of date within about ten seconds, with what changed,
+  and can no longer be approved. A download cancellation is marked only when
+  the cluster can see what happened to that download, so a change of master,
+  which briefly hides download progress, does not mark it. A refused approval names what changed instead
+  of "no longer matches current state", and the dashboard keeps each decided
+  proposal on screen for ten minutes with its result and reason instead of
+  showing a success message while the action was refused. Dismissing a
+  decided proposal is remembered in that browser, so it stays gone after a
+  reload. Those ten minutes are measured on the server's clock, so a browser
+  whose clock is off neither hides cards early nor keeps them too long.
+
+### Changed
+
+- The managed llama.cpp served engine advances from b10753 to b11669, the
+  build behind upstream's first stable release, v0.7.0. This covers the CUDA
+  and Vulkan wheels (0.11669.0), the verified Linux archives and the prebaked
+  CUDA pod image. `ggml-rpc-server` advances with `llama-server` because the
+  RPC protocol changed again, so every machine in a multi-node GGUF pool must
+  upgrade together. This build keeps earlier turns' reasoning in multi-turn
+  prompts by default; Skulk asks it to leave that reasoning out, so the
+  upgrade does not make multi-turn prompts longer. The Vulkan wheel is now
+  built for a portable CPU baseline
+  instead of the build machine's CPU, so it no longer risks an
+  illegal-instruction crash on processors without AVX-512.
+
+- vLLM now installs itself the first time a model needs it. A Linux node with an NVIDIA GPU
+  (CUDA 12.9, `x86_64` and `aarch64`) or an AMD GPU (ROCm 7.2.3, `x86_64`) advertises vLLM
+  as installable. Placing a vLLM model there installs a pinned vLLM 0.32.0 runtime, with its
+  own Python 3.12, in a separate environment beside the model download, then loads the
+  model. Every package in that runtime is hash-pinned. vLLM itself and the runtime recipe
+  come from Foxlight's wheel index; other dependencies download from their recorded upstream
+  indexes, so first use needs access to those too. `install.sh --with-vllm` prepares the same runtime ahead of time. vLLM 0.32 runs newer
+  families such as Qwen3.8-Flash-Next and GLM-5.3-Flash once their model cards are
+  published. A node where an earlier `install.sh --with-vllm` wrote `SKULK_VLLM_BIN` to
+  `~/.skulk/skulk.env` keeps that vLLM 0.28.0, because an explicit `SKULK_VLLM_BIN` always
+  wins; remove that line to move to the managed runtime. See
+  [The vLLM engine](website/docs/vllm-engine.md).
+
+- The Apple Silicon (MLX) engine stack moves forward: mlx 0.32.5 (from
+  0.32.2), mlx-lm 0.32.2 (Foxlight's build, from 0.32.0, which keeps the fix
+  for a decode-time memory leak that upstream still has: about 55 MB per
+  20,000 generated tokens in batched decoding), mlx-vlm 0.8.3 (from 0.6.17),
+  mlx-audio 0.6.9 (from 0.5.1) and mflux 0.24.0 (from 0.19.1). mflux now comes
+  from its regular release instead of a Foxlight copy, and Linux nodes no
+  longer install it, which also drops several gigabytes of CUDA libraries it
+  pulled in there. Linux nodes move to the matching `mlx[cpu]` 0.32.5.
+
+### Fixed
+
+- Skulk processes start with far less memory. Every message, command and state
+  type built its validation code when Skulk started, each class with its own
+  copy of every nested type, so loading the event definitions alone took about
+  500 MB in each model's runner process and the node took about 750 MB. They
+  now build on first use: measured on an Apple Silicon Mac, a runner starts at
+  about 120 MB instead of 500 MB and the node at about 200 MB instead of
+  750 MB (2.0.2 used about 350 and 475). Startup is also about twice as fast;
+  the first use of a type takes a few milliseconds more, once.
+
+- After a cold restart, the steward waits for restart recovery to bring the
+  cluster's models back before it is placed. It used to be placed during
+  recovery's settling minute, and could take the memory a recorded model
+  needed on the same machine, so that model failed to return ("Could not
+  bring back ... after the restart"). This affected only clusters with the
+  steward turned on.
+
+- A slow download of the llama.cpp engine no longer keeps a node's dashboard
+  down. Startup fetches the engine before the API starts, and the download's
+  timeout covered only pauses between bytes, so a connection trickling a few
+  kilobytes a second held a new Mac's dashboard down for 16 minutes. The whole
+  transfer now stops after five minutes: the node starts without that engine
+  and the next start, or `skulk doctor --fix`, retries.
+
+- A Windows node records the same file manifest for a model as macOS and
+  Linux do. Windows ordered a model's files without regard to case, so the
+  same files had another digest there: the model store's import of a node's
+  copy failed every five minutes with "peer export manifest digest mismatch",
+  and Windows copies never matched the records of macOS and Linux nodes.
+  Serving was not affected. Model copies a Windows node recorded before this
+  fix keep their old digest; no released Skulk for Windows wrote any.
+
+- `install.sh --with-vllm` now builds the vLLM environment on uv's own Python
+  3.12. It used to take an installed system Python first, and on GPU-cloud
+  images that ship one without its development headers, vLLM failed at
+  startup when its Triton helper could not compile against `Python.h`.
+- Embedding vectors match each model's reference. The embeddings runner
+  always mean-pooled, normalized, and truncated at 512 tokens, so bge-small
+  (which pools its first token) returned wrong vectors and MiniLM (which stops
+  at 256 tokens) disagreed on long inputs. The runner now reads the pooling
+  mode, normalization, and truncation length from the model's own metadata,
+  refuses pipelines it cannot reproduce, and embeds large requests in bounded
+  chunks. An embedding card that names an engine without an embedding runner
+  is refused at placement instead of crashing at load, and `embed_texts`
+  without a model id picks the same model on every call.
+- vLLM serves Qwen3.5 and Qwen3.6 models again. vLLM 0.31 refuses to start a
+  hybrid model when its sequence cap (default 256) exceeds the Mamba cache it
+  can hold, one block per sequence, and at its placement-sized memory share a
+  Qwen3.6-27B-FP8 had room for 161. The runner now sets `--max-num-seqs` to
+  its own admission bound (`SKULK_VLLM_MAX_CONCURRENT_REQUESTS`, default 32),
+  since vLLM never sees more requests than that.
+- A fresh Linux install starts again. The node imports Pillow at startup, and
+  Linux received it only through mflux; making mflux macOS-only removed it, so
+  the node failed with `No module named 'PIL'`. Pillow is now a declared
+  dependency on every platform. Nodes upgraded in place kept their old copy
+  and were unaffected.
+- AMD Strix Halo nodes set up as AMD recommends (a 512 MB carve) can run GPU
+  models again. Skulk decided whether the GPU shares system memory by
+  comparing memory sizes, and on a 64 GB node whose GPU limit sat just below
+  its RAM it counted only the 512 MB carve, refusing even a 2.6 GB model.
+  It now reads what the kernel reports, the same limit `amd-ttm` shows, so it
+  no longer depends on how the kernel parameters are tuned.
+
+- A vLLM model's reasoning is no longer lost when a request with tools gets a
+  plain answer instead of a tool call. Skulk read the reasoning from a field
+  vLLM does not send, so the thinking never reached the caller.
+
+- Rolling a cluster back to an earlier build no longer stops its nodes from
+  starting over a settings section the newer build added. Nodes used to
+  write every section into `skulk.yaml`, including ones nobody had set, as
+  `name: null`. An older build, which does not know the new section, then
+  refused the file at startup. Unset sections are now left out of the file,
+  and a section written as null loads as unset. A section someone actually
+  set that the build does not know still fails loudly, since ignoring it
+  would silently drop that setting.
+- Repeated or edited chats on a single Mac no longer skip prompt tokens when MLX reuses earlier work.
+
+- Gemma 4 models on the MLX engine no longer end every tool-calling reply with
+  a stray `<|tool_response>` in the text. That token is how Gemma 4 hands its
+  turn to the tool, and Google's own configuration stops on it; Skulk now does
+  too, so the reply carries only the tool call.
+- A vision request whose tool definitions contain the model's own image
+  placeholder text now fails with an error naming the problem. That text would
+  have taken the place of the first image, so the model would have answered
+  about a picture it was never shown.
+- A model on the in-process llama.cpp engine that quotes another model's
+  tool-call format before making its own call no longer has the quoted example
+  run as a call. The engine now reads which tool-call format the model's own
+  chat template writes and recognizes only that one in its output; a template
+  that names none of them is read as before.
+- A vision model on the MLX engine now sees the tools a request offers along
+  with its images. The image path rendered the prompt without them, so a model
+  asked about a screenshot with a tool to call could not reliably call it.
+  Tools now reach the image prompt exactly as they reach a text prompt,
+  including the history fixes some templates need; Gemma 4 requests with tools
+  render through the model's own template, keeping each image's label.
+- A capability that stopped at "needs settings" because a check failed while
+  it was starting, for example while Skulk was updating, can now be started
+  again from its setup checks. It stayed stopped even after its checks passed,
+  with no action on the page short of turning it off and on. Once its checks
+  pass, the checks panel offers **Start it again**, which reruns them and
+  starts it, or shows the host's reason if it still cannot start.
+- A capability whose plugin service is not answering, as for a few minutes
+  after every Skulk update while the service restarts, no longer reads as
+  needing setup. Its Browse card offered **Set up** and its setup page said it
+  needed its settings and offered **Open settings**, although nothing was wrong
+  with them. It now shows **Not answering** and says the page updates once the
+  service is back; its screen is not offered until then.
+- Turning a capability on or off from the Plugins page no longer flashes "This
+  node changed elsewhere" or briefly disables the switch. The page took the
+  host's answer at once while its settings read still showed the older
+  revision, and counted that as someone else's change.
+- MLX now releases completed chat requests so their messages no longer accumulate in memory.
+
+- Skulk on a Mac no longer keeps gigabytes of freed GPU memory to itself. MLX
+  keeps freed buffers for reuse and Skulk set no limit on them, so on a 24 GB
+  Mac a 12B model held about 9.5 GB of such buffers after a single response,
+  on top of the 7.7 GB the model needs, and other apps were pushed into swap.
+  Each runner now caps that cache at a tenth of the Mac's recommended GPU
+  working set (about 1.8 GB on a 24 GB Mac), with the same generation speed.
+  `SKULK_MLX_CACHE_LIMIT_MIB` overrides the cap on a node.
+- Sizes in Skulk's logs name their unit once ("17.76 GiB", not "17.76 GiB GiB").
+- A node now reports the commit it started from. It used to re-read its
+  checkout every time it refreshed its identity, so after a checkout moved, a
+  node that had not restarted yet claimed the new commit while still running
+  the old code, and the cluster could not warn about the mixed build
+  (`version_mismatch`).
+- The startup warning and the dashboard's Node tab now describe a blank cluster
+  name correctly. The warning said "with the default namespace" even when the
+  name was set but blank, which is just as public but derives a different key;
+  it now says "without a private namespace". The Node tab shows the cluster
+  name as private or public instead of custom or default.
+- Cancelling a chat before the only runner starts it now clears the task from the cluster.
+
+- After a model download fails, each replacement now avoids every node whose
+  download already failed for that placement, not only the latest one, so
+  recovery ends after at most one failure per node. A failure that happens on
+  every node (offline, an access error, a missing revision) used to keep
+  re-placing the model under new instance ids until someone deleted it; it now
+  stops with the placement torn down and the failure recorded. This holds
+  through a memory refusal in the middle of the chain, and a placement that
+  recovered and is serving starts afresh if it ever fails again.
+- Speculative decoding on Gemma 4 models on a Mac is much faster:
+  `gemma-4-12B-it-4bit` with its assistant on an M4 Mac mini went from about
+  13 to about 20 tokens per second, in line with mlx-vlm running the same
+  model and assistant. The Gemma 4 model Skulk loads has no rollback of its
+  own, so every round that rejected a draft copied every sliding-window cache
+  and then ran the model once more to catch the cache up. Skulk now removes
+  rejected positions from those caches directly. Drafting a round and checking
+  it now also run as a single GPU submission instead of waiting on the host
+  between steps.
+- Sampled requests (temperature above 0) to Gemma 4 models with an assistant
+  now check drafts against the logits the model really samples from. The
+  check skipped Gemma's final logit soft-capping, so it compared drafts with
+  a sharper distribution than the model's own.
+- Re-running a capability install right after one finished, or changing a
+  capability's release source, could fail with a generic "manager request
+  incomplete" error. Right after an activation, and briefly at each periodic
+  check, the running capability verifies its installed files while holding the
+  installation's lock, and the source change refused instead of waiting. It now
+  waits up to ten seconds for that check to finish.
+- Speculative decoding on Gemma 4 and other sliding-window models no longer
+  leaves gigabytes of freed GPU memory behind. Every speculative round rebuilt
+  each sliding-window cache one round larger, so a 400-token response from
+  `gemma-4-12B-it-4bit` on a 24 GB Mac left about 9.5 GB of buffers MLX could
+  not reuse. The runner now uses mlx-vlm's buffered sliding-window cache while
+  it speculates, which leaves about 0.5 GB and decodes 2 to 5 percent faster
+  (20.4 instead of 20.0 tokens per second at 400 tokens, 19 instead of 18 at
+  1,400).
+
 ## [2.0.2] - 2026-10-09
 
 ### Security

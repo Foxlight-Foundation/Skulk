@@ -2,6 +2,7 @@
 
 # pyright: reportAny=false, reportPrivateUsage=false
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -14,9 +15,11 @@ from skulk.api.main import API
 from skulk.download.coordinator import DownloadCoordinator
 from skulk.main import Node
 from skulk.routing.event_router import EventRouter
+from skulk.routing.output_media import OutputMediaPacket, output_media_for_worker
 from skulk.routing.router import Router
+from skulk.routing.topics import OUTPUT_MEDIA
 from skulk.shared.election import Election, ElectionResult
-from skulk.shared.types.common import NodeId, SessionId
+from skulk.shared.types.common import NodeId, SessionId, SystemId
 from skulk.shared.types.state import State
 from skulk.shared.types.state_sync import StateSnapshot, StateSyncMessage
 from skulk.shared.types.telemetry import NodeTelemetry, TelemetryView
@@ -39,13 +42,26 @@ class _FakeTaskGroup:
 
 
 class _FakeRouter:
+    def __init__(self) -> None:
+        """Track the subscription roles installed during worker replacement."""
+        self.output_media_receivers: list[Callable[[OutputMediaPacket], bool]] = []
+
     def sender(self, _topic: object) -> object:
         return object()
 
     def telemetry_sender(self) -> object:
         return object()
 
-    def receiver(self, _topic: object) -> object:
+    def receiver(
+        self,
+        _topic: object,
+        *,
+        accept: Callable[[OutputMediaPacket], bool] | None = None,
+    ) -> object:
+        """Record output admission while retaining the fixture's channel identities."""
+        if accept is not None:
+            assert _topic is OUTPUT_MEDIA
+            self.output_media_receivers.append(accept)
         return object()
 
     def receiver_with_origin(self, _topic: object) -> object:
@@ -53,6 +69,16 @@ class _FakeRouter:
 
     def current_session_connections(self) -> dict[str, tuple[str, int, int]]:
         return {}
+
+
+class _ConsumptionAwareEventRouter:
+    """Expose the production callback seam without running fake actors."""
+
+    async def acknowledge_master_consumption(
+        self, _source: SystemId, _through_idx: int, _next_global_idx: int
+    ) -> None:
+        """Fail if a wiring-only election test unexpectedly indexes events."""
+        raise AssertionError("Election setup must only wire the consumption effect")
 
 
 class _OldEventRouter:
@@ -115,6 +141,9 @@ class _FakeApi:
     def refresh_config_dependent_capabilities(self) -> None:
         self._events.append("api.refresh_config_dependent_capabilities")
 
+    def set_preservation_provider(self, _provider: object) -> None:
+        """Retain the test API's supported provider seam without byte effects."""
+
     def set_model_store_runtime(
         self,
         _skulk_config: SkulkConfig | None,
@@ -129,7 +158,7 @@ async def test_election_restarts_event_router_after_receivers_are_rewired(
 ) -> None:
     order_events: list[str] = []
 
-    class NewEventRouter:
+    class NewEventRouter(_ConsumptionAwareEventRouter):
         def __init__(self, *_args: Any, **_kwargs: Any) -> None:
             order_events.append("new_event_router.created")
 
@@ -162,16 +191,16 @@ async def test_election_restarts_event_router_after_receivers_are_rewired(
 
     monkeypatch.setattr("skulk.main.EventRouter", NewEventRouter)
     monkeypatch.setattr("skulk.main.Worker", NewWorker)
-    async def _fake_request_cluster_config(
-        *_args: Any, **_kwargs: Any
-    ) -> str | None:
+
+    async def _fake_request_cluster_config(*_args: Any, **_kwargs: Any) -> str | None:
         return None
 
     monkeypatch.setattr(Node, "_request_cluster_config", _fake_request_cluster_config)
 
     election_sender, election_receiver = channel[ElectionResult]()
+    router = _FakeRouter()
     node = Node(
-        router=cast(Router, cast(object, _FakeRouter())),
+        router=cast(Router, cast(object, router)),
         event_router=cast(EventRouter, cast(object, _OldEventRouter(order_events))),
         download_coordinator=None,
         worker=cast(Worker, cast(object, _OldWorker(order_events))),
@@ -180,7 +209,6 @@ async def test_election_restarts_event_router_after_receivers_are_rewired(
         master=None,
         api=cast(API, cast(object, _FakeApi(order_events))),
         node_id=NodeId("self"),
-        offline=False,
         skulk_config=None,
         store_client=None,
         store_server=None,
@@ -199,6 +227,7 @@ async def test_election_restarts_event_router_after_receivers_are_rewired(
     election_sender.close()
 
     await node._elect_loop()
+    assert router.output_media_receivers == [output_media_for_worker]
 
     assert order_events.index("new_event_router.receiver") < order_events.index(
         "api.reset"
@@ -218,7 +247,7 @@ async def test_election_attaches_capacity_guard_before_coordinator_start(
     """Wire staging admission before the replacement coordinator can receive."""
     order_events: list[str] = []
 
-    class NewEventRouter:
+    class NewEventRouter(_ConsumptionAwareEventRouter):
         def __init__(self, *_args: Any, **_kwargs: Any) -> None:
             pass
 
@@ -286,18 +315,14 @@ async def test_election_attaches_capacity_guard_before_coordinator_start(
         _fake_shard_downloader,
     )
 
-    async def _fake_request_cluster_config(
-        *_args: Any, **_kwargs: Any
-    ) -> str | None:
+    async def _fake_request_cluster_config(*_args: Any, **_kwargs: Any) -> str | None:
         return None
 
     async def _skip_config_broadcast(*_args: Any, **_kwargs: Any) -> None:
         return
 
     monkeypatch.setattr(Node, "_request_cluster_config", _fake_request_cluster_config)
-    monkeypatch.setattr(
-        Node, "_broadcast_config_if_store_host", _skip_config_broadcast
-    )
+    monkeypatch.setattr(Node, "_broadcast_config_if_store_host", _skip_config_broadcast)
 
     election_sender, election_receiver = channel[ElectionResult]()
     node = Node(
@@ -312,7 +337,6 @@ async def test_election_attaches_capacity_guard_before_coordinator_start(
         master=None,
         api=cast(API, cast(object, _FakeApi(order_events))),
         node_id=NodeId("self"),
-        offline=False,
         skulk_config=SkulkConfig(
             model_store=ModelStoreConfig(
                 store_host="store",
@@ -348,7 +372,7 @@ async def test_new_master_does_not_wait_on_unavailable_state_sync_config(
 ) -> None:
     order_events: list[str] = []
 
-    class NewEventRouter:
+    class NewEventRouter(_ConsumptionAwareEventRouter):
         def __init__(self, *_args: Any, **_kwargs: Any) -> None:
             order_events.append("new_event_router.created")
 
@@ -364,6 +388,9 @@ async def test_new_master_does_not_wait_on_unavailable_state_sync_config(
     class NewMaster:
         def __init__(self, *_args: Any, **_kwargs: Any) -> None:
             order_events.append("new_master.created")
+            assert _kwargs["local_event_consumed"] == (
+                node.event_router.acknowledge_master_consumption
+            )
 
         async def run(self) -> None:
             return
@@ -408,7 +435,6 @@ async def test_new_master_does_not_wait_on_unavailable_state_sync_config(
         master=None,
         api=cast(API, cast(object, _FakeApi(order_events))),
         node_id=NodeId("self"),
-        offline=False,
         skulk_config=None,
         store_client=None,
         store_server=None,
@@ -442,7 +468,7 @@ async def test_api_only_promotion_seeds_master_from_replicated_trust_state(
     replicated_identity = "card_" + ("b" * 52)
     captured_initial_states: list[State | None] = []
 
-    class NewEventRouter:
+    class NewEventRouter(_ConsumptionAwareEventRouter):
         def __init__(self, *_args: Any, **_kwargs: Any) -> None:
             pass
 
@@ -458,6 +484,9 @@ async def test_api_only_promotion_seeds_master_from_replicated_trust_state(
     class NewMaster:
         def __init__(self, *_args: Any, **kwargs: Any) -> None:
             captured_initial_states.append(kwargs.get("initial_state"))
+            assert kwargs["local_event_consumed"] == (
+                node.event_router.acknowledge_master_consumption
+            )
 
         async def run(self) -> None:
             return
@@ -475,8 +504,11 @@ async def test_api_only_promotion_seeds_master_from_replicated_trust_state(
     )
 
     election_sender, election_receiver = channel[ElectionResult]()
+    # Trust decisions only arrive through indexed events, so a view that holds
+    # one has applied at least one event.
     api_state = State(
-        model_trust_approved_remote_code_identities=(replicated_identity,)
+        model_trust_approved_remote_code_identities=(replicated_identity,),
+        last_event_applied_idx=4,
     )
     node = Node(
         router=cast(Router, cast(object, _FakeRouter())),
@@ -488,7 +520,6 @@ async def test_api_only_promotion_seeds_master_from_replicated_trust_state(
         master=None,
         api=cast(API, cast(object, _FakeApi(order_events, state=api_state))),
         node_id=NodeId("self"),
-        offline=False,
         skulk_config=SkulkConfig(
             model_trust=ModelTrustConfig(
                 approved_remote_code_identities=[stale_identity]
@@ -520,6 +551,87 @@ async def test_api_only_promotion_seeds_master_from_replicated_trust_state(
     )
 
 
+@pytest.mark.asyncio
+async def test_never_synced_promotion_is_a_cold_start_with_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A winner whose view never applied an event restores from its record."""
+
+    order_events: list[str] = []
+    captured: list[dict[str, Any]] = []
+
+    class NewEventRouter(_ConsumptionAwareEventRouter):
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def sender(self) -> object:
+            return object()
+
+        def receiver(self) -> object:
+            return object()
+
+        async def run(self) -> None:
+            return
+
+    class NewMaster:
+        def __init__(self, *_args: Any, **kwargs: Any) -> None:
+            captured.append(kwargs)
+            assert kwargs["local_event_consumed"] == (
+                node.event_router.acknowledge_master_consumption
+            )
+
+        async def run(self) -> None:
+            return
+
+    monkeypatch.setattr("skulk.main.EventRouter", NewEventRouter)
+    monkeypatch.setattr("skulk.main.Master", NewMaster)
+    monkeypatch.setattr("skulk.main.RESTART_RECOVERY_ENABLED", True)
+    monkeypatch.setattr("skulk.main._load_restart_recovery_record", lambda: None)
+
+    async def _unexpected_request_cluster_config(
+        *_args: Any, **_kwargs: Any
+    ) -> str | None:
+        raise AssertionError("new master should not request config before startup")
+
+    monkeypatch.setattr(
+        Node, "_request_cluster_config", _unexpected_request_cluster_config
+    )
+
+    election_sender, election_receiver = channel[ElectionResult]()
+    node = Node(
+        router=cast(Router, cast(object, _FakeRouter())),
+        event_router=cast(EventRouter, cast(object, _OldEventRouter(order_events))),
+        download_coordinator=None,
+        worker=None,
+        election=cast(Election, object()),
+        election_result_receiver=election_receiver,
+        master=None,
+        api=cast(API, cast(object, _FakeApi(order_events, state=State()))),
+        node_id=NodeId("self"),
+        skulk_config=SkulkConfig(),
+        store_client=None,
+        store_server=None,
+        telemetry_view=TelemetryView(),
+        telemetry_receiver=channel[NodeTelemetry]()[1],
+    )
+    node._tg = _FakeTaskGroup(order_events)  # pyright: ignore[reportAttributeAccessIssue]
+
+    await election_sender.send(
+        ElectionResult(
+            session_id=SessionId(master_node_id=NodeId("self"), election_clock=2),
+            won_clock=2,
+            is_new_master=True,
+        )
+    )
+    election_sender.close()
+
+    await node._elect_loop()
+
+    assert len(captured) == 1
+    assert captured[0]["initial_state"] is None
+    assert captured[0]["restart_recovery_enabled"] is True
+
+
 class _StateSyncOnlyRouter:
     def __init__(self) -> None:
         self.request_sender, self.request_receiver = channel[StateSyncMessage]()
@@ -548,7 +660,6 @@ async def test_request_cluster_config_ignores_non_master_origin() -> None:
         master=None,
         api=None,
         node_id=NodeId("self"),
-        offline=False,
         skulk_config=None,
         store_client=None,
         store_server=None,
@@ -621,7 +732,6 @@ async def test_request_cluster_config_survives_delayed_master_readiness(
         master=None,
         api=None,
         node_id=NodeId("self"),
-        offline=False,
         skulk_config=None,
         store_client=None,
         store_server=None,
@@ -709,7 +819,6 @@ async def test_authoritative_config_rewires_api_and_stops_superseded_store(
         master=None,
         api=cast(API, cast(object, _FakeApi(events))),
         node_id=NodeId("worker"),
-        offline=False,
         skulk_config=SkulkConfig(
             model_store=ModelStoreConfig(
                 store_host="worker",
