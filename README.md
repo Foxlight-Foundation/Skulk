@@ -717,7 +717,7 @@ Highlights:
 - [Thunderbolt clustering](https://docs.foxlight.ai/skulk/thunderbolt-clustering/) and [RDMA on macOS](https://docs.foxlight.ai/skulk/build-and-runtime/)
 - [Speculative decoding](https://docs.foxlight.ai/skulk/speculative-decoding/)
 - [API guide](https://docs.foxlight.ai/skulk/api-guide/) and [architecture](https://docs.foxlight.ai/skulk/architecture/)
-- [Release notes](https://docs.foxlight.ai/skulk/release-notes/2.0.2/)
+- [Release notes](https://docs.foxlight.ai/skulk/release-notes/2.5.0/)
 - [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## Contributing
