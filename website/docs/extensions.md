@@ -984,7 +984,14 @@ An installation keeps its bundle identity and stable state directory across
 generations. Expanded permissions need explicit acceptance. Lower release
 sequences need explicit rollback, and the highest selected sequence is retained
 even after rollback. State changes require declared compatibility; configuration
-schema changes require migration tooling. Existing development manifests cannot
+schema changes must retain every previously accepted setting. The selector admits
+annotation-only edits (including the documented `x-skulk` form hints), optional
+fields added to closed objects, relaxed required fields, and scalar fields made
+nullable with their complete original constraints retained. It refuses removed
+fields, changed constraints, unknown keywords, and nullable changes under negation
+or exclusive alternatives. Owners must preserve saved policy choices and old
+implicit defaults when carrying settings; compatibility does not authorize
+dropping spending limits. Other changes require migration tooling. Existing development manifests cannot
 be mixed into a managed selection. Disable retains the selected release, files,
 identities, configuration, credential history and cleanup obligations, and remains
 available when release trust is invalid.

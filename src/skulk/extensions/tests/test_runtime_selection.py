@@ -450,7 +450,12 @@ async def test_a_compatible_settings_schema_upgrades_in_place_at_protocol_3(
     reworded = _settings(
         limit={"type": "integer", "minimum": 60, "default": 86400},
         note={"type": "string"},
+        region={
+            "anyOf": [{"type": "string", "enum": ["one", "two"]}, {"type": "null"}],
+            "x-skulk-advanced": True,
+        },
     )
+    reworded["x-skulk-setup-credentials"] = ["connection-key"]
     releases = {
         name: artifacts(
             tmp_path / name,
@@ -521,3 +526,65 @@ async def test_dates_gate_a_new_release_but_never_re_enabling_the_selected_one(
     assert re_enabled.state == "complete"
     assert re_enabled.selection.enabled
     assert selector.current() == re_enabled.selection
+
+
+@pytest.mark.parametrize(
+    ("candidate", "compatible"),
+    [
+        ({"anyOf": [{"type": "string", "pattern": "^safe$"}, {"type": "null"}]}, True),
+        (
+            {
+                "anyOf": [{"type": "null"}, {"type": "string", "pattern": "^safe$"}],
+                "x-skulk-advanced": True,
+            },
+            True,
+        ),
+        (
+            {"anyOf": [{"type": "string", "pattern": "^different$"}, {"type": "null"}]},
+            False,
+        ),
+        (
+            {
+                "anyOf": [{"type": "string", "pattern": "^safe$"}, {"type": "null"}],
+                "maxLength": 1,
+            },
+            False,
+        ),
+        ({"oneOf": [{"type": "string", "pattern": "^safe$"}, {"type": "null"}]}, False),
+        (
+            {
+                "anyOf": [{"type": "string", "pattern": "^safe$"}, {"type": "null"}],
+                "x-unknown-constraint": True,
+            },
+            False,
+        ),
+    ],
+)
+def test_nullable_scalar_preserves_the_entire_original_constraint(
+    candidate: dict[str, JsonValue], compatible: bool
+) -> None:
+    original: dict[str, JsonValue] = {"type": "string", "pattern": "^safe$"}
+    assert configuration_schema_compatible(original, candidate) is compatible
+    assert not configuration_schema_compatible(candidate, original)
+    # Negation and exclusive alternatives reverse or invalidate the widening.
+    for keyword in ("not", "if"):
+        assert not configuration_schema_compatible(
+            {keyword: original}, {keyword: candidate}
+        )
+    assert not configuration_schema_compatible(
+        {"oneOf": [original]}, {"oneOf": [candidate]}
+    )
+
+
+def test_known_dashboard_annotations_do_not_change_configuration_admission() -> None:
+    candidate: dict[str, JsonValue] = {
+        **SETTINGS,
+        "x-skulk-setup-credentials": ["connection-key"],
+        "x-skulk-guided": True,
+        "x-skulk-unit": "seconds",
+    }
+    assert configuration_schema_compatible(SETTINGS, candidate)
+    assert configuration_schema_compatible(candidate, SETTINGS)
+    assert not configuration_schema_compatible(
+        SETTINGS, {**SETTINGS, "x-unknown": True}
+    )
