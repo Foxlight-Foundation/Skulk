@@ -2967,7 +2967,7 @@ aggregate before reporting availability and withdraws readiness until a valid
 inventory returns. Discovery, dynamic dispatch and host callbacks share this
 aggregate bound, preventing a ready owner whose contracts cannot be dispatched.
 
-Expanded SDK manifests require a compatible Skulk 2.0.3 reader. Deploy readers
+Expanded SDK manifests require a compatible Skulk 2.5.0 reader. Deploy readers
 before publishing larger signed records; declared contracts and successful
 metadata verification do not establish live provider readiness or authorize
 execution. Legacy descriptor revisions and signed identities remain unchanged.

@@ -73,9 +73,11 @@ For most Windows 11 (`x86_64`) PCs, install the signed per-user **Skulk for
 Windows** `.msi` from [Install Skulk](install.md#windows). Every executable and
 native DLL in `%LOCALAPPDATA%\Programs\Skulk` is Authenticode-signed by
 FoxlightAI Inc. (with Microsoft's signed Visual C++ and OpenMP runtime DLLs
-bundled directly inside the packaged runtime), so you do not need Git, `uv`,
-Node.js, a separate VC++ Redistributable download, or Smart App Control
-workarounds for unsigned virtual-environment launchers.
+bundled inside the packaged runtime), so you do not need Git, `uv`, Node.js,
+a separate Visual C++ Redistributable download, or Smart App Control
+workarounds for unsigned virtual-environment launchers. The engines Skulk
+downloads later, such as `llama-server.exe` and `audiocpp_server.exe`, use
+those bundled runtime DLLs too.
 
 ### Source checkout (for contributors and custom branches)
 

@@ -10,7 +10,7 @@
 
 [![Documentation](https://img.shields.io/badge/docs-documentation-2ea44f?style=flat-square&logo=readthedocs&logoColor=white)](https://docs.foxlight.ai/skulk/)
 [![Install Skulk](https://img.shields.io/badge/docs-install_skulk-2ea44f?style=flat-square&logo=readthedocs&logoColor=white)](https://docs.foxlight.ai/skulk/install/)
-[![Release Notes](https://img.shields.io/badge/release_notes-v2.0.2-2ea44f?style=flat-square&logo=readthedocs&logoColor=white)](https://docs.foxlight.ai/skulk/release-notes/2.0.2/)
+[![Release Notes](https://img.shields.io/badge/release_notes-v2.5.0-2ea44f?style=flat-square&logo=readthedocs&logoColor=white)](https://docs.foxlight.ai/skulk/release-notes/2.5.0/)
 [![Architecture](https://img.shields.io/badge/docs-architecture-2ea44f?style=flat-square&logo=readthedocs&logoColor=white)](https://docs.foxlight.ai/skulk/architecture/)
 
   <br>
@@ -55,7 +55,7 @@ desktop control for starting the node, opening the dashboard, and viewing logs.
 
 **Apple Silicon macOS 15 or newer:**
 
-[Download the signed and notarized Skulk 2.5.0 DMG](https://releases.foxlight.ai/desktop/macos/2.5.0/1/Skulk-2.5.0-1-macOS-arm64.dmg), or install with Homebrew:
+[Download the signed and notarized Skulk 2.5.0 DMG](https://releases.foxlight.ai/desktop/macos/2.5.0/3/Skulk-2.5.0-3-macOS-arm64.dmg), or install with Homebrew:
 
 ```bash
 brew install --cask Foxlight-Foundation/skulk/skulk
@@ -70,9 +70,17 @@ sudo apt update
 sudo apt install skulk
 ```
 
+**Windows 11 (`x86_64`):**
+
+Download the signed per-user **Skulk for Windows** installer (`.msi`) from the
+[installation guide](https://docs.foxlight.ai/skulk/install/#windows). It
+installs without administrator rights and runs as a notification-area app.
+
 Open **Skulk**. On macOS, click the Skulk fox in the menu bar; the app does not
-keep a Dock window open. Choose **Start Skulk**, approve **Local Network** access
-on macOS, wait for **Ready**, and open the dashboard from the app. A single
+keep a Dock window open. On Windows, click the Skulk icon in the notification
+area near the clock. Choose **Start Skulk**, approve **Local Network** access
+on macOS (on Windows, allow **Private networks** if Windows Firewall asks), wait
+for **Ready** (**Running** on Windows), and open the dashboard from the app. A single
 machine is already a valid one-node cluster. Skulk never requires Screen &
 System Audio Recording.
 See the [installation guide](https://docs.foxlight.ai/skulk/install/)
@@ -281,6 +289,7 @@ Build/runtime note:
 | AMD / Linux GPU (for example Strix Halo) | Supported. Joins a cluster and serves GGUF models on its GPU, alongside Apple Silicon nodes, through two engines: in-process `llama_cpp` (Vulkan or ROCm), and a served `llama_server` engine that unlocks llama.cpp's **native multi-token prediction** (`--spec-type draft-mtp`) so speculative decoding runs on AMD too. The installer wires the pinned `skulk-llama-server-vulkan` engine wheel automatically. See the [AMD / Strix Halo node guide](https://docs.foxlight.ai/skulk/amd-strix-halo-nodes/). |
 | NVIDIA / Linux GPU (CUDA) | Supported, with parity to AMD. Serves GGUF through the served `llama_server` engine via the `skulk-llama-server-cuda` wheel (installed automatically) or an in-process CUDA `llama_cpp` build, and can additionally serve through vLLM (`SKULK_VLLM_BIN`, or the installer's `--with-vllm`) for high-concurrency GPU serving. |
 | Linux (CPU only) | Supported as a control/API node; GGUF serving on CPU is possible but slow. |
+| Windows 11 (`x86_64`) | Supported through the signed per-user Skulk for Windows app (`.msi`) or a source checkout. Joins a cluster as a full node: serves GGUF text, vision, and embedding models through `llama-server` (CUDA on NVIDIA, Vulkan on AMD and Intel GPUs, or CPU), and fetches speech, music, stem-separation, image, and (on NVIDIA) LTX video engines on demand. MLX and vLLM models stay on macOS and Linux nodes. Can also run as a management-only node. See [Windows nodes](https://docs.foxlight.ai/skulk/windows-nodes/). |
 
 ## Core Features
 
