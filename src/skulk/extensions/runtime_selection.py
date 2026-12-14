@@ -239,7 +239,18 @@ an identical schema to keep them.
 """
 
 _ANNOTATIONS = frozenset(
-    {"title", "description", "default", "examples", "$comment", "deprecated"}
+    {
+        "title",
+        "description",
+        "default",
+        "examples",
+        "$comment",
+        "deprecated",
+        "x-skulk-advanced",
+        "x-skulk-unit",
+        "x-skulk-guided",
+        "x-skulk-setup-credentials",
+    }
 )
 """JSON Schema keywords that describe a value without constraining it."""
 
@@ -277,7 +288,8 @@ def configuration_schema_compatible(installed: JsonValue, candidate: JsonValue) 
     """Whether every setting the installed schema accepts, the candidate accepts too.
 
     A release may reword a setting, change its default, or add an optional
-    setting to a closed object, and an installation keeps its settings. Anything
+    setting to a closed object, or make a scalar nullable without changing its
+    existing constraints, and an installation keeps its settings. Anything
     that could refuse a stored value (another type, a changed bound, pattern or
     enum, a removed or newly required setting, a property added to an open
     object or to one whose patterns may already admit it) still needs migration.
@@ -349,6 +361,34 @@ def _object_compatible(
 ) -> bool:
     old = {key: value for key, value in installed.items() if key not in _ANNOTATIONS}
     new = {key: value for key, value in candidate.items() if key not in _ANNOTATIONS}
+    # Pydantic represents optional scalar fields as anyOf rather than a type
+    # list. Retain the complete old scalar branch, and admit only a null sibling;
+    # refs, applicators and outer constraints need a separate migration proof.
+    scalar_keywords = {
+        "type",
+        "enum",
+        "const",
+        "pattern",
+        "minLength",
+        "maxLength",
+        "format",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+    }
+    branches = new.get("anyOf")
+    if (
+        old.get("type") in ("string", "integer", "number", "boolean")
+        and set(old) <= scalar_keywords
+        and set(new) == {"anyOf"}
+        and isinstance(branches, list)
+        and len(branches) == 2
+        and any(_same_constraints(old, branch) for branch in branches)
+        and any(_same_constraints({"type": "null"}, branch) for branch in branches)
+    ):
+        return True
     handled = {"properties", "required", "$defs", "definitions"}
     if set(old) - handled != set(new) - handled:
         return False
