@@ -715,6 +715,10 @@ class KVPrefixCache:
         self._access_counter += 1
         self._last_used[index] = self._access_counter
         logger.info(f"KV cache updated (index {index}): {len(prompt_tokens)} tokens")
+        # Evict stale LRU entries if growing this conversation pushed memory
+        # past threshold; keep the freshly updated slot protected just as
+        # add_kv_cache() keeps the newly added slot.
+        self._evict_if_needed(protect_index=index)
 
     def _get_snapshot(
         self, entry_index: int, target_token_count: int
@@ -893,23 +897,33 @@ class KVPrefixCache:
 
         return match_length
 
-    def _evict_if_needed(self):
+    def _evict_if_needed(self, *, protect_index: int | None = None) -> None:
         """Evict least recently used entries while memory usage is high."""
-        if len(self.caches) == 0:
+        protected = protect_index
+        min_remaining = 1 if protected is not None else 0
+        if len(self.caches) <= min_remaining:
             return
 
         # Evict LRU entries until below threshold
         while (
-            len(self.caches) > 0
+            len(self.caches) > min_remaining
             and self.get_memory_used_percentage() > _MEMORY_THRESHOLD
         ):
-            lru_index = self._last_used.index(min(self._last_used))
+            lru_index = min(
+                (i for i in range(len(self._last_used)) if i != protected),
+                key=lambda i: self._last_used[i],
+            )
             evicted_tokens = len(self.prompts[lru_index])
             self.prompts.pop(lru_index)
             self.caches.pop(lru_index)
             self._snapshots.pop(lru_index)
             self._media_regions.pop(lru_index)
             self._last_used.pop(lru_index)
+            if protected is not None and lru_index < protected:
+                protected -= 1
+            # Return freed Metal buffers before re-measuring memory pressure,
+            # otherwise the loop can thrash and evict the entire prefix cache.
+            mx.clear_cache()
             logger.info(
                 f"KV cache evicted LRU entry ({evicted_tokens} tokens) due to memory usage"
             )

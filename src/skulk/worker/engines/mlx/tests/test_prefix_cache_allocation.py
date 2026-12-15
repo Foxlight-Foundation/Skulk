@@ -130,3 +130,41 @@ def test_group_keeps_original_buffer_layout() -> None:
     saved = prefixes.caches[0][0]
     assert isinstance(saved, KVCache)
     _check(saved, mx.arange(50), 256)
+
+
+def test_update_evicts_stale_entries_without_dropping_updated_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prefixes = KVPrefixCache(None)
+    pressure = 0.0
+    monkeypatch.setattr(prefixes, "get_memory_used_percentage", lambda: pressure)
+
+    clear_calls = 0
+    real_clear_cache = mx.clear_cache
+
+    def _counting_clear_cache() -> None:
+        nonlocal clear_calls
+        clear_calls += 1
+        real_clear_cache()
+
+    monkeypatch.setattr(mx, "clear_cache", _counting_clear_cache)
+
+    stale = KVCache()
+    _write(stale, mx.arange(10), 1)
+    prefixes.add_kv_cache(mx.arange(10), [stale])
+
+    active = KVCache()
+    _write(active, mx.arange(100, 150), 1)
+    prefixes.add_kv_cache(mx.arange(100, 150), [active])
+    assert len(prefixes.caches) == 2
+
+    # Simulate memory pressure during in-place growth of the second entry:
+    # the stale entry must be evicted with mx.clear_cache(), while the freshly
+    # updated slot stays protected even if pressure remains above threshold.
+    pressure = 0.99
+    _write(active, mx.arange(150, 200), 1)
+    prefixes.update_kv_cache(1, mx.arange(100, 200), [active], None, restore_pos=50)
+
+    assert len(prefixes.caches) == 1
+    assert clear_calls == 1
+    assert mx.array_equal(prefixes.prompts[0], mx.arange(100, 200))
