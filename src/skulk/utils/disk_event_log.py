@@ -12,10 +12,10 @@ import zstandard
 from loguru import logger
 from pydantic import Field, TypeAdapter
 
-from skulk.shared.types.events import Event
+from skulk.shared.types.events import Event, WireEvent
 from skulk.utils.pydantic_ext import CamelCaseModel
 
-_EVENT_ADAPTER: TypeAdapter[Event] = TypeAdapter(Event)
+_EVENT_ADAPTER: TypeAdapter[Event] = TypeAdapter(WireEvent)
 
 _HEADER_SIZE = 4  # uint32 big-endian
 _OFFSET_CACHE_SIZE = 128

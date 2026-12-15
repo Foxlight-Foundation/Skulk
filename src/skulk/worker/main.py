@@ -377,6 +377,8 @@ _VISION_MEDIA_PENDING_TTL_SECONDS = 5 * 60.0
 _VISION_MEDIA_ACK_SEND_TIMEOUT_SECONDS = 2.0
 
 
+_PLAN_POLL_SECONDS = 0.1
+
 _RUNNER_FIRST_REPORT_DEADLINE_SECONDS = 120.0
 """How long a spawned runner has to report its first status before the worker
 gives up on its instance (#272). A runner frozen between spawn and its first
@@ -1225,9 +1227,7 @@ def _local_unified_memory_gpu() -> bool:
             return False
         accelerator = read_nvidia_accelerator_metrics(nvml)
         return (
-            gb10_unified_memory_pool(
-                accelerator, MemoryUsage.from_local_gpu_wireable()
-            )
+            gb10_unified_memory_pool(accelerator, MemoryUsage.from_local_gpu_wireable())
             is not None
         )
     accelerator = read_accelerator_metrics(device)
@@ -1518,7 +1518,9 @@ def _reference_media_extension(spec: VideoReferenceSpec) -> str:
     guessed = mimetypes.guess_extension(spec.media_type)
     if guessed:
         return guessed
-    return {"image": ".img", "video": ".video", "audio": ".audio", "data": ".json"}[spec.kind]
+    return {"image": ".img", "video": ".video", "audio": ".audio", "data": ".json"}[
+        spec.kind
+    ]
 
 
 def _inject_reference_paths(
@@ -1716,6 +1718,7 @@ class Worker:
         # consumer, whose heartbeats keep otherwise healthy placements alive.
         self._queued_forwarded_info: dict[type[GatheredInfo], GatheredInfo] = {}
         self._control_info_wakeup = anyio.Event()
+        self._plan_wakeup = anyio.Event()
         self.runners: dict[RunnerId, RunnerSupervisor] = {}
         # Staging DIRECTORY NAMES (forward-sanitized) of models evicted by
         # startup reconciliation whose DownloadCompleted entries may still
@@ -1832,12 +1835,18 @@ class Worker:
             self._fail_separation,
         )
         self._native_music_media = NativeMusicMediaOwner(
-            self.node_id, lambda: self.state,
-            SKULK_NATIVE_MUSIC_INPUT_DIR, SKULK_NATIVE_MUSIC_OUTPUT_DIR,
-            self._send_native_music_source_packet, self._send_separation_output_packet,
-            self._fail_native_music, self._native_music_reader_drained,
+            self.node_id,
+            lambda: self.state,
+            SKULK_NATIVE_MUSIC_INPUT_DIR,
+            SKULK_NATIVE_MUSIC_OUTPUT_DIR,
+            self._send_native_music_source_packet,
+            self._send_separation_output_packet,
+            self._fail_native_music,
+            self._native_music_reader_drained,
         )
-        self._engine_install_jobs: dict[str | tuple[str, str | None, str | None], _EngineInstallJob] = {}
+        self._engine_install_jobs: dict[
+            str | tuple[str, str | None, str | None], _EngineInstallJob
+        ] = {}
         # Process-wide, so what this node learned about its engine package
         # builds survives the worker being replaced at an election change.
         self._engine_load_results: EngineLoadResults = PROCESS_ENGINE_LOAD_RESULTS
@@ -1926,24 +1935,35 @@ class Worker:
             original = probe.memory_capacity if probe is not None else None
             capacity = observation.capacity
             if (
-                probe is None or original is None
+                probe is None
+                or original is None
                 or observation.payload_sha256 != probe.payload_sha256
                 or observation.device != probe.device
                 or capacity.sampled_at_unix_ms <= original.sampled_at_unix_ms
-                or any(getattr(capacity, field) != getattr(original, field) for field in (
-                    "host_total_bytes", "device_index", "device_memory_kind",
-                    "device_total_bytes", "shared_total_bytes",
-                ))
+                or any(
+                    getattr(capacity, field) != getattr(original, field)
+                    for field in (
+                        "host_total_bytes",
+                        "device_index",
+                        "device_memory_kind",
+                        "device_total_bytes",
+                        "shared_total_bytes",
+                    )
+                )
             ):
                 continue
             # Refresh only actual free capacity of the same physical pools.
             # Native RSS/allocator observations never become allocation credit,
             # and no sample can restore a withdrawn library or change its math.
-            native_probes[policy.backend] = probe.model_copy(update={"memory_capacity": capacity})
-        ready.update({
-            lane: "ace_step@sha256:" + probe.payload_sha256
-            for lane, probe in native_probes.items()
-        })
+            native_probes[policy.backend] = probe.model_copy(
+                update={"memory_capacity": capacity}
+            )
+        ready.update(
+            {
+                lane: "ace_step@sha256:" + probe.payload_sha256
+                for lane, probe in native_probes.items()
+            }
+        )
         installable: dict[str, str] = {}
         devices: tuple[Literal["cpu", "mps"], ...] = ("cpu", "mps")
         for device in devices:
@@ -1954,7 +1974,10 @@ class Worker:
                 continue
             installable[lane] = package.build_identity
         native_devices: tuple[Literal["cpu", "mps", "cuda", "rocm"], ...] = (
-            "cpu", "mps", "cuda", "rocm"
+            "cpu",
+            "mps",
+            "cuda",
+            "rocm",
         )
         for device in native_devices:
             lane = "ace_step-metal" if device == "mps" else f"ace_step-{device}"
@@ -1968,7 +1991,8 @@ class Worker:
         assembled = resources.model_copy(
             update={
                 "backends": frozenset(
-                    lane for lane in resources.backends
+                    lane
+                    for lane in resources.backends
                     if not lane.startswith(("demucs", "ace_step"))
                 )
                 | frozenset(ready),
@@ -2030,7 +2054,9 @@ class Worker:
         """
         remaining = expires_at - time.time()
         if not math.isfinite(remaining) or not 0 < remaining <= 2 * 60 * 60:
-            raise TimeoutError("Native music preparation requires a live finite deadline")
+            raise TimeoutError(
+                "Native music preparation requires a live finite deadline"
+            )
         owner = object()
         try:
             self._native_music_preparation_capacity.acquire_on_behalf_of_nowait(owner)
@@ -2062,7 +2088,9 @@ class Worker:
         await self._demucs_preparation.restore_cached()
         await self._publish_fresh_node_resources()
 
-    async def _prepare_ace_step_engine(self, request: AceStepPreparationRequested) -> None:
+    async def _prepare_ace_step_engine(
+        self, request: AceStepPreparationRequested
+    ) -> None:
         """Verify fixed native libraries off-loop and publish their ordered barrier."""
         resources: NodeResources | None = None
         error: str | None = None
@@ -2071,15 +2099,25 @@ class Worker:
                 self._ace_step_platforms, device=request.device
             )
             if package.sha256 != request.package_sha256:
-                raise ValueError("requested native music package is outside the fixed inventory")
+                raise ValueError(
+                    "requested native music package is outside the fixed inventory"
+                )
             async with self._native_music_preparation_scope(request.expires_at):
                 await self._ace_step_preparation.prepare(
-                    request.request_id, package, device=request.device,
+                    request.request_id,
+                    package,
+                    device=request.device,
                     expires_at=request.expires_at,
-                    progress=lambda phase: logger.debug("native music preparation: {}", phase),
+                    progress=lambda phase: logger.debug(
+                        "native music preparation: {}", phase
+                    ),
                 )
                 resources = await self._gather_node_resources()
-                lane = "ace_step-metal" if request.device == "mps" else f"ace_step-{request.device}"
+                lane = (
+                    "ace_step-metal"
+                    if request.device == "mps"
+                    else f"ace_step-{request.device}"
+                )
                 observed = resources.native_music_probes.get(lane)
                 if (
                     lane not in resources.backends
@@ -2088,10 +2126,14 @@ class Worker:
                     or observed.payload_sha256 != package.payload_sha256
                     or observed.device != request.device
                 ):
-                    raise RuntimeError("native music verification returned no matching library observation")
+                    raise RuntimeError(
+                        "native music verification returned no matching library observation"
+                    )
                 if self._telemetry_sender is None:
                     raise RuntimeError("node resource telemetry is unavailable")
-                await self._telemetry_sender.send(NodeTelemetry(node_id=self.node_id, info=resources))
+                await self._telemetry_sender.send(
+                    NodeTelemetry(node_id=self.node_id, info=resources)
+                )
         except Exception as failure:  # noqa: BLE001 - settle only this preparation
             resources = None
             # Classify the known storage refusal without publishing exception
@@ -2111,12 +2153,18 @@ class Worker:
                 logger.opt(exception=withdrawal).warning(
                     "native music resource withdrawal publication failed"
                 )
-        await self.event_sender.send(AceStepPreparationCompleted(
-            request_id=request.request_id, target_node=self.node_id,
-            owner_node=request.owner_node, package_sha256=request.package_sha256,
-            device=request.device, success=resources is not None, error=error,
-            resources=resources,
-        ))
+        await self.event_sender.send(
+            AceStepPreparationCompleted(
+                request_id=request.request_id,
+                target_node=self.node_id,
+                owner_node=request.owner_node,
+                package_sha256=request.package_sha256,
+                device=request.device,
+                success=resources is not None,
+                error=error,
+                resources=resources,
+            )
+        )
 
     async def _prepare_demucs_engine(self, request: DemucsPreparationRequested) -> None:
         """Verify exact package/device off-loop before publishing an ordered barrier."""
@@ -2188,9 +2236,7 @@ class Worker:
         error: str | None = None
         resources: NodeResources | None = None
         try:
-            await to_thread.run_sync(
-                lambda: prepare_audio_cpp(variant=request.variant)
-            )
+            await to_thread.run_sync(lambda: prepare_audio_cpp(variant=request.variant))
             await to_thread.run_sync(refresh_node_facts)
             resources = await self._gather_node_resources()
             ready_lanes = {
@@ -2231,14 +2277,16 @@ class Worker:
         except Exception as failure:  # noqa: BLE001 - report preparation boundary
             error = str(failure)[:1024]
             logger.warning(f"audio.cpp preparation failed: {error}")
-        await self.event_sender.send(AudioCppPreparationCompleted(
-            request_id=request.request_id,
-            target_node=self.node_id,
-            owner_node=request.owner_node,
-            success=success,
-            error=error,
-            resources=resources if success else None,
-        ))
+        await self.event_sender.send(
+            AudioCppPreparationCompleted(
+                request_id=request.request_id,
+                target_node=self.node_id,
+                owner_node=request.owner_node,
+                success=success,
+                error=error,
+                resources=resources if success else None,
+            )
+        )
 
     async def _change_engine_package(
         self, request: EnginePackageChangeRequested
@@ -2365,7 +2413,9 @@ class Worker:
 
         effective_pin = (
             None
-            if request.pin_action != "keep" or request.engine_id is None or request.lane is None
+            if request.pin_action != "keep"
+            or request.engine_id is None
+            or request.lane is None
             else (
                 request.effective_pinned_build
                 or active_pinned_build(
@@ -2574,7 +2624,9 @@ class Worker:
             from skulk.shared.models.separation_runtime import resolve_demucs_policy
 
             try:
-                policy = resolve_demucs_policy(shard.model_card, shard.resolved_backend or "")
+                policy = resolve_demucs_policy(
+                    shard.model_card, shard.resolved_backend or ""
+                )
             except ValueError:
                 return "Native separation has no implemented explicit engine policy; replan this configuration"
             if shard.separation_policy != policy:
@@ -3089,7 +3141,6 @@ class Worker:
                     runner.shutdown()
                 self._stopped.set()
 
-
     async def _run_tasks(self) -> None:
         """Prepare runtime resources and start the worker's supervised task group."""
         logger.info("Starting Worker")
@@ -3113,9 +3164,7 @@ class Worker:
             reconcile_engine_installations,
         )
 
-        repaired_engine_lanes = await to_thread.run_sync(
-            reconcile_engine_installations
-        )
+        repaired_engine_lanes = await to_thread.run_sync(reconcile_engine_installations)
         if repaired_engine_lanes > 0 and known_node_facts() is not None:
             await to_thread.run_sync(refresh_node_facts)
 
@@ -3179,7 +3228,6 @@ class Worker:
                 or self._realtime_audio_packet_receiver is not None
             ):
                 tg.start_soon(self._realtime_audio_janitor)
-
 
     async def _realtime_audio_ingress(self) -> None:
         """Route bounded non-event PCM frames to the selected local runner."""
@@ -4044,9 +4092,13 @@ class Worker:
 
     async def _fail_native_music(self, task: NativeMusicTask, message: str) -> None:
         """Settle one native operation without changing other engines or models."""
-        await self.event_sender.send(TaskFailed(
-            task_id=task.task_id, error_type="native_music_failed", error_message=message,
-        ))
+        await self.event_sender.send(
+            TaskFailed(
+                task_id=task.task_id,
+                error_type="native_music_failed",
+                error_message=message,
+            )
+        )
 
     async def _send_native_music_source_packet(self, packet: VisionMediaPacket) -> None:
         """Use the existing node-addressed original-media plane."""
@@ -4060,22 +4112,37 @@ class Worker:
         task = local_native_music_task(self.state, self.node_id, command)
         if task is None:
             return
-        if self._vision_media_packet_sender is None or self._output_media_packet_sender is None:
-            await self._fail_native_music(task, "Native music requires addressed source and output media transport.")
+        if (
+            self._vision_media_packet_sender is None
+            or self._output_media_packet_sender is None
+        ):
+            await self._fail_native_music(
+                task,
+                "Native music requires addressed source and output media transport.",
+            )
             return
         try:
             await self._native_music_media.begin(command)
         except (OSError, ValueError, RuntimeError) as error:
             logger.opt(exception=error).warning("Native music media admission failed")
-            await self._fail_native_music(task, "Native music media storage is unavailable or held by a prior reader; inspect diagnostics and retry.")
+            await self._fail_native_music(
+                task,
+                "Native music media storage is unavailable or held by a prior reader; inspect diagnostics and retry.",
+            )
 
     def _native_music_reader_drained(
-        self, task: NativeMusicTask, runner_id: RunnerId, root: Path,
+        self,
+        task: NativeMusicTask,
+        runner_id: RunnerId,
+        root: Path,
     ) -> bool:
         """Prove actual task drain or acquire the inherited reader fence after a crash."""
         supervisor = self.runners.get(runner_id)
         if supervisor is not None:
-            if task.task_id in supervisor.in_progress or task.task_id in supervisor.pending:
+            if (
+                task.task_id in supervisor.in_progress
+                or task.task_id in supervisor.pending
+            ):
                 return False
             if isinstance(supervisor.status, RunnerReady):
                 return True
@@ -4087,7 +4154,10 @@ class Worker:
         return True
 
     def _schedule_music_edit_output_transfer(
-        self, command: CommandId, owner: NodeId | None, chunk: MusicEditingChunk,
+        self,
+        command: CommandId,
+        owner: NodeId | None,
+        chunk: MusicEditingChunk,
     ) -> None:
         """Bind a complete native edit to its admitted source and addressed result owner."""
         if chunk.output is None:
@@ -4098,9 +4168,11 @@ class Worker:
             return
         output = result.output
         manifest = MusicOutputManifest(
-            size_bytes=output.size_bytes, sha256=output.sha256,
+            size_bytes=output.size_bytes,
+            sha256=output.sha256,
             duration_seconds=output.frames / output.sample_rate,
-            sample_rate=output.sample_rate, channels=output.channels,
+            sample_rate=output.sample_rate,
+            channels=output.channels,
         )
         native = self._native_music_media
         try:
@@ -4116,7 +4188,9 @@ class Worker:
             try:
                 await self._native_music_media.reconcile()
             except (OSError, ValueError) as error:
-                logger.opt(exception=error).warning("Native music media cleanup remains reserved for retry")
+                logger.opt(exception=error).warning(
+                    "Native music media cleanup remains reserved for retry"
+                )
 
     def _schedule_video_output_transfer(
         self, command_id: CommandId, owner_node: NodeId | None, chunk: VideoChunk
@@ -4153,16 +4227,22 @@ class Worker:
         manifest = chunk.output
         if manifest is None:
             return
-        native: NativeMusicMediaOwner | None = getattr(self, "_native_music_media", None)
+        native: NativeMusicMediaOwner | None = getattr(
+            self, "_native_music_media", None
+        )
         if native is not None and native.owns(command_id):
             try:
-                if native.register_output(command_id, owner_node, str(chunk.model), manifest):
+                if native.register_output(
+                    command_id, owner_node, str(chunk.model), manifest
+                ):
                     self._tg.start_soon(native.outputs.deliver, command_id)
             except ValueError:
                 self._tg.start_soon(native.reject_output, command_id)
             return
         if owner_node is None or self._output_media_packet_sender is None:
-            logger.error(f"Cannot deliver music output for {command_id}: no owner or transport")
+            logger.error(
+                f"Cannot deliver music output for {command_id}: no owner or transport"
+            )
             shutil.rmtree(SKULK_MUSIC_OUTPUT_DIR / str(command_id), ignore_errors=True)
             return
         self._output_media_pending[command_id] = (
@@ -4171,8 +4251,12 @@ class Worker:
             {"music"},
         )
         self._tg.start_soon(
-            self._send_music_output, command_id, owner_node, chunk.model,
-            manifest.size_bytes, manifest.sha256,
+            self._send_music_output,
+            command_id,
+            owner_node,
+            chunk.model,
+            manifest.size_bytes,
+            manifest.sha256,
         )
 
     async def _send_music_output(
@@ -4196,24 +4280,37 @@ class Worker:
             await self._send_output_packet(
                 sender,
                 OutputMediaPacket(
-                    source_node=self.node_id, target_node=owner_node,
-                    command_id=command_id, model=model, purpose="music",
-                    sequence=0, kind="opened", total_chunks=total_chunks,
-                    total_bytes=size_bytes, content_type="audio/wav",
+                    source_node=self.node_id,
+                    target_node=owner_node,
+                    command_id=command_id,
+                    model=model,
+                    purpose="music",
+                    sequence=0,
+                    kind="opened",
+                    total_chunks=total_chunks,
+                    total_bytes=size_bytes,
+                    content_type="audio/wav",
                 ),
             )
             sequence = 0
             with path.open("rb") as handle:
-                while data := await to_thread.run_sync(handle.read, SKULK_MAX_CHUNK_SIZE):
+                while data := await to_thread.run_sync(
+                    handle.read, SKULK_MAX_CHUNK_SIZE
+                ):
                     if command_id in self._output_media_aborted:
                         return
                     sequence += 1
                     await self._send_output_packet(
                         sender,
                         OutputMediaPacket(
-                            source_node=self.node_id, target_node=owner_node,
-                            command_id=command_id, model=model, purpose="music",
-                            sequence=sequence, kind="chunk", data=data,
+                            source_node=self.node_id,
+                            target_node=owner_node,
+                            command_id=command_id,
+                            model=model,
+                            purpose="music",
+                            sequence=sequence,
+                            kind="chunk",
+                            data=data,
                             total_chunks=total_chunks,
                         ),
                     )
@@ -4222,24 +4319,40 @@ class Worker:
             await self._send_output_packet(
                 sender,
                 OutputMediaPacket(
-                    source_node=self.node_id, target_node=owner_node,
-                    command_id=command_id, model=model, purpose="music",
-                    sequence=total_chunks + 1, kind="completed",
-                    total_chunks=total_chunks, total_bytes=size_bytes, sha256=sha256,
+                    source_node=self.node_id,
+                    target_node=owner_node,
+                    command_id=command_id,
+                    model=model,
+                    purpose="music",
+                    sequence=total_chunks + 1,
+                    kind="completed",
+                    total_chunks=total_chunks,
+                    total_bytes=size_bytes,
+                    sha256=sha256,
                 ),
             )
         except anyio.get_cancelled_exc_class():
             raise
         except Exception as error:  # noqa: BLE001 - transport boundary
-            logger.opt(exception=error).warning(f"Music output delivery failed for {command_id}")
+            logger.opt(exception=error).warning(
+                f"Music output delivery failed for {command_id}"
+            )
             with suppress(BrokenResourceError, ClosedResourceError, WouldBlock):
                 with anyio.move_on_after(2, shield=True):
-                    await sender.send(OutputMediaPacket(
-                        source_node=self.node_id, target_node=owner_node,
-                        command_id=command_id, model=model, purpose="music",
-                        sequence=0, kind="transport_failed",
-                        error_message=f"music output delivery failed: {error}"[:1024],
-                    ))
+                    await sender.send(
+                        OutputMediaPacket(
+                            source_node=self.node_id,
+                            target_node=owner_node,
+                            command_id=command_id,
+                            model=model,
+                            purpose="music",
+                            sequence=0,
+                            kind="transport_failed",
+                            error_message=f"music output delivery failed: {error}"[
+                                :1024
+                            ],
+                        )
+                    )
             self._finish_video_output(command_id)
         finally:
             self._output_media_aborted.discard(command_id)
@@ -4304,7 +4417,9 @@ class Worker:
                 sequence = 0
                 with path.open("rb") as handle:
                     while True:
-                        data = await to_thread.run_sync(handle.read, SKULK_MAX_CHUNK_SIZE)
+                        data = await to_thread.run_sync(
+                            handle.read, SKULK_MAX_CHUNK_SIZE
+                        )
                         if not data:
                             break
                         sequence += 1
@@ -4453,11 +4568,15 @@ class Worker:
                     and task.command_id not in self._reference_media_ready
                     and task.instance_id in self.state.instances
                     and self.node_id
-                    in self.state.instances[task.instance_id].shard_assignments.node_to_runner
+                    in self.state.instances[
+                        task.instance_id
+                    ].shard_assignments.node_to_runner
                 ):
                     awaiting.add(task.command_id)
                     self._reference_media_awaited.setdefault(task.command_id, now)
-            for command_id in [key for key in self._reference_media_awaited if key not in awaiting]:
+            for command_id in [
+                key for key in self._reference_media_awaited if key not in awaiting
+            ]:
                 self._reference_media_awaited.pop(command_id, None)
             for command_id, since in list(self._reference_media_awaited.items()):
                 if now - since < _VISION_MEDIA_PENDING_TTL_SECONDS:
@@ -4808,13 +4927,21 @@ class Worker:
                 previous_tasks = self.state.tasks
                 self.state = apply(self.state, event=event)
                 event = event.event
-                for instance_id, request in tuple(self._native_music_creation_requests.items()):
+                for instance_id, request in tuple(
+                    self._native_music_creation_requests.items()
+                ):
                     creation = self._native_music_creations.get(instance_id)
-                    if creation is None or self.state.instances.get(instance_id) != creation.bound_instance.instance:
+                    if (
+                        creation is None
+                        or self.state.instances.get(instance_id)
+                        != creation.bound_instance.instance
+                    ):
                         # Stop an owned download/probe when its authoritative
                         # creation disappears, including snapshot replacement.
                         self._ace_step_preparation.cancel(request)
-                        creation_scope = self._native_music_creation_scopes.get(instance_id)
+                        creation_scope = self._native_music_creation_scopes.get(
+                            instance_id
+                        )
                         if creation_scope is not None:
                             # A queued owner has not entered the controller yet.
                             # Release that owner too; active work still joins its
@@ -4840,18 +4967,14 @@ class Worker:
                     and event.target_node == self.node_id
                     and event.expires_at > time.time()
                 ):
-                    self._tg.start_soon(
-                        self._run_engine_package_operation, event
-                    )
+                    self._tg.start_soon(self._run_engine_package_operation, event)
 
                 if (
                     isinstance(event, EnginePackageOperationCancelRequested)
                     and event.target_node == self.node_id
                     and event.expires_at > time.time()
                 ):
-                    self._tg.start_soon(
-                        self._cancel_engine_package_operation, event
-                    )
+                    self._tg.start_soon(self._cancel_engine_package_operation, event)
 
                 if (
                     isinstance(event, EnginePackagePinSet)
@@ -4939,14 +5062,39 @@ class Worker:
                             self._acknowledge_vision_media_if_admitted,
                             event.task.command_id,
                         )
+                        # Workers also emit TaskCreated when dispatching. Only the
+                        # first admission of local, text-only work should wake us.
+                        task = event.task
+                        instance = self.state.instances.get(task.instance_id)
+                        if (
+                            isinstance(task, TextGeneration)
+                            and task.task_id not in previous_tasks
+                            and task.task_status == TaskStatus.Pending
+                            and not task.task_params.total_input_chunks
+                            and not task.task_params.image_hashes
+                            and instance is not None
+                            and self.node_id
+                            in instance.shard_assignments.node_to_runner
+                        ):
+                            self._plan_wakeup.set()
 
-                if isinstance(event, TaskCreated) and isinstance(
-                    event.task, (MusicGeneration, MusicEditing)
-                ) and local_native_music_task(self.state, self.node_id, event.task.command_id) is not None:
-                    self._tg.start_soon(self._begin_native_music_task, event.task.command_id)
+                if (
+                    isinstance(event, TaskCreated)
+                    and isinstance(event.task, (MusicGeneration, MusicEditing))
+                    and local_native_music_task(
+                        self.state, self.node_id, event.task.command_id
+                    )
+                    is not None
+                ):
+                    self._tg.start_soon(
+                        self._begin_native_music_task, event.task.command_id
+                    )
                 elif isinstance(event, StateSnapshotHydrated) and any(
                     isinstance(task, (MusicGeneration, MusicEditing))
-                    and local_native_music_task(self.state, self.node_id, task.command_id) is not None
+                    and local_native_music_task(
+                        self.state, self.node_id, task.command_id
+                    )
+                    is not None
                     for task in self.state.tasks.values()
                 ):
                     self._tg.start_soon(self._native_music_media.fail_recovered)
@@ -4976,7 +5124,8 @@ class Worker:
                             # input records for healthy work placed elsewhere.
                             and local_separation_input_task(
                                 self.state, self.node_id, task.command_id
-                            ) == task
+                            )
+                            == task
                             and task.task_status
                             in (TaskStatus.Pending, TaskStatus.Running)
                         ):
@@ -5104,15 +5253,23 @@ class Worker:
         return True
 
     async def plan_step(self):
+        """Run the same planner on its periodic tick or when a local chat arrives."""
         while True:
-            await anyio.sleep(0.1)
+            # Coalesce arrivals into one scan. The task table remains the queue,
+            # so readiness, cancellation and dispatch still have a single owner.
+            with anyio.move_on_after(_PLAN_POLL_SECONDS):
+                await self._plan_wakeup.wait()
+            if self._plan_wakeup.is_set():
+                self._plan_wakeup = anyio.Event()
             # Bound the crash breaker's memory: drop entries for instances that
             # no longer exist. We deliberately don't clear on give-up (that would
             # let a lingering instance re-trip and re-send FailInstance), so
             # this is where dead-instance keys are reclaimed.
             self._crash_breaker.retain(self.state.instances)
             self._refresh_in_use_markers()
-            self._terminal_load_failures_handled.intersection_update(self.state.instances)
+            self._terminal_load_failures_handled.intersection_update(
+                self.state.instances
+            )
             if self._note_engine_package_loads():
                 # A load just ended on an engine package. Say so now: the
                 # routine resource reading may be a minute away, and a person
@@ -5441,7 +5598,8 @@ class Worker:
                         or completed.source_node != task.owner_node
                         or completed.total_chunks != task.task_params.total_input_chunks
                         or completed.image_count != task.task_params.input_image_count
-                        or {chunk.image_index for chunk in chunks.values()} != set(range(task.task_params.input_image_count))
+                        or {chunk.image_index for chunk in chunks.values()}
+                        != set(range(task.task_params.input_image_count))
                     ):
                         self._clear_vision_media(cmd_id)
                         await self.event_sender.send(
@@ -5456,7 +5614,11 @@ class Worker:
                         )
                         continue
                     references = tuple(
-                        "".join(chunk.data for _, chunk in sorted(chunks.items()) if chunk.image_index == slot)
+                        "".join(
+                            chunk.data
+                            for _, chunk in sorted(chunks.items())
+                            if chunk.image_index == slot
+                        )
                         for slot in range(task.task_params.input_image_count)
                     )
                     assembled = references[0]
@@ -5472,9 +5634,13 @@ class Worker:
                     # #310 review).
                     modified_task = _inject_assembled_image_edit(task, assembled)
                     if len(references) > 1:
-                        modified_task = modified_task.model_copy(update={"task_params": modified_task.task_params.model_copy(
-                            update={"reference_image_data": references}
-                        )})
+                        modified_task = modified_task.model_copy(
+                            update={
+                                "task_params": modified_task.task_params.model_copy(
+                                    update={"reference_image_data": references}
+                                )
+                            }
+                        )
                     # Cleanup buffers
                     if cmd_id in self.input_chunk_buffer:
                         del self.input_chunk_buffer[cmd_id]
@@ -5732,7 +5898,14 @@ class Worker:
         await self.event_sender.send(
             TaskStatusUpdated(task_id=task.task_id, task_status=TaskStatus.Running)
         )
-        key = (task.engine, task.resolved_backend, task.expected_build) if task.engine in {"stable_diffusion_cpp", "mlx_video", "vllm", "audio_cpp_speech"} or (task.engine == "comfy" and task.expected_build is not None) or package_engine_of(task.engine) == task.engine else task.engine
+        key = (
+            (task.engine, task.resolved_backend, task.expected_build)
+            if task.engine
+            in {"stable_diffusion_cpp", "mlx_video", "vllm", "audio_cpp_speech"}
+            or (task.engine == "comfy" and task.expected_build is not None)
+            or package_engine_of(task.engine) == task.engine
+            else task.engine
+        )
         job = self._engine_install_jobs.get(key)
         if job is not None and job.finished and job.succeeded:
             await self.event_sender.send(
@@ -5740,7 +5913,11 @@ class Worker:
             )
             return
         if job is None or job.finished:
-            job = _EngineInstallJob(engine=task.engine, resolved_backend=task.resolved_backend, expected_build=task.expected_build)
+            job = _EngineInstallJob(
+                engine=task.engine,
+                resolved_backend=task.resolved_backend,
+                expected_build=task.expected_build,
+            )
             self._engine_install_jobs[key] = job
             self._tg.start_soon(self._run_engine_install, job)
         job.waiters[task.instance_id] = task.task_id
@@ -5808,7 +5985,12 @@ class Worker:
                 # again for any instance still waiting.
                 if job.engine == "vllm":
                     await to_thread.run_sync(
-                        lambda: install_vllm_on_demand(facts, stop=stop, run=stoppable_runner(stop), expected_build=job.expected_build),
+                        lambda: install_vllm_on_demand(
+                            facts,
+                            stop=stop,
+                            run=stoppable_runner(stop),
+                            expected_build=job.expected_build,
+                        ),
                         abandon_on_cancel=True,
                     )
                 elif job.engine == "audio_cpp_speech":
@@ -5821,7 +6003,10 @@ class Worker:
                 elif job.engine == "mlx_video":
                     backend, build = job.resolved_backend, job.expected_build
                     if backend is None or build is None:
-                        raise MlxVideoInstallError("the placement check", "native video placement lacks backend/build identity")
+                        raise MlxVideoInstallError(
+                            "the placement check",
+                            "native video placement lacks backend/build identity",
+                        )
                     await to_thread.run_sync(
                         lambda: install_mlx_video(backend, build, stop=stop),
                         abandon_on_cancel=True,
@@ -5829,22 +6014,37 @@ class Worker:
                 elif job.engine == "stable_diffusion_cpp":
                     backend, build = job.resolved_backend, job.expected_build
                     if backend is None or build is None:
-                        raise ImageEngineInstallError("the placement check", "native image placement lacks backend/build identity")
+                        raise ImageEngineInstallError(
+                            "the placement check",
+                            "native image placement lacks backend/build identity",
+                        )
                     await to_thread.run_sync(
-                        lambda: install_native_image(backend, build, hardware_class_inventory(facts), stop=stop),
+                        lambda: install_native_image(
+                            backend, build, hardware_class_inventory(facts), stop=stop
+                        ),
                         abandon_on_cancel=True,
                     )
-                elif job.engine == "comfy" and extension_payload(job.expected_build) is not None:
+                elif (
+                    job.engine == "comfy"
+                    and extension_payload(job.expected_build) is not None
+                ):
                     backend, build = job.resolved_backend, job.expected_build
                     if backend is None or build is None:
-                        raise ComfyInstallError("the placement check", "Comfy overlay placement lacks backend/build identity")
+                        raise ComfyInstallError(
+                            "the placement check",
+                            "Comfy overlay placement lacks backend/build identity",
+                        )
                     await to_thread.run_sync(
-                        lambda: prepare_comfy_extension(facts, build, backend, stop=stop, run=stoppable_runner(stop)),
+                        lambda: prepare_comfy_extension(
+                            facts, build, backend, stop=stop, run=stoppable_runner(stop)
+                        ),
                         abandon_on_cancel=True,
                     )
                 else:
                     await to_thread.run_sync(
-                        lambda: install_comfy_on_demand(facts, run=stoppable_runner(stop)),
+                        lambda: install_comfy_on_demand(
+                            facts, run=stoppable_runner(stop)
+                        ),
                         abandon_on_cancel=True,
                     )
             except anyio.get_cancelled_exc_class():
@@ -5877,13 +6077,21 @@ class Worker:
                         "the installed speech engine does not report the placed "
                         "lane and build on this node",
                     )
-            elif job.engine != "stable_diffusion_cpp" and (still_on_demand or not installed):
+            elif job.engine != "stable_diffusion_cpp" and (
+                still_on_demand or not installed
+            ):
                 raise ComfyInstallError(
                     "the engine check",
                     "the installed engine does not report as usable on this node",
                 )
-            if job.engine == "mlx_video" and refreshed_facts.mlx_video_build_identity != job.expected_build:
-                raise MlxVideoInstallError("the engine check", "installed video build differs from the exact placement identity")
+            if (
+                job.engine == "mlx_video"
+                and refreshed_facts.mlx_video_build_identity != job.expected_build
+            ):
+                raise MlxVideoInstallError(
+                    "the engine check",
+                    "installed video build differs from the exact placement identity",
+                )
             self._on_demand_backends = derivation.on_demand_backends
             await self._publish_fresh_node_resources()
             job.succeeded = True
@@ -5895,7 +6103,9 @@ class Worker:
             VllmInstallError,
         ) as error:
             failure_step = error.step
-            logger.error(f"Engine {job.engine} install failed at {error.step}: {error.detail}")
+            logger.error(
+                f"Engine {job.engine} install failed at {error.step}: {error.detail}"
+            )
         except Exception as error:  # noqa: BLE001 - each waiter gets one explained failure
             failure_step = "the engine install"
             logger.opt(exception=error).error("Engine install failed")
@@ -6104,7 +6314,8 @@ class Worker:
                 self._speech_media_ready,
                 self._reference_media_ready,
                 on_demand_backends=self._on_demand_backends,
-                runner_creation_pending=frozenset(self._demucs_creations) | frozenset(self._native_music_creations),
+                runner_creation_pending=frozenset(self._demucs_creations)
+                | frozenset(self._native_music_creations),
                 separation_media_ready=self._separation_inputs.ready_commands()
                 if self._separation_inputs is not None
                 else frozenset(),
@@ -6211,85 +6422,148 @@ class Worker:
             expires_at = time.time() + 30 * 60
             self._native_music_creation_requests[task.instance_id] = preparation_request
             try:
-                if self.state.instances.get(task.instance_id) != task.bound_instance.instance:
-                    await self.event_sender.send(TaskStatusUpdated(
-                        task_id=task.task_id, task_status=TaskStatus.Cancelled,
-                    ))
+                if (
+                    self.state.instances.get(task.instance_id)
+                    != task.bound_instance.instance
+                ):
+                    await self.event_sender.send(
+                        TaskStatusUpdated(
+                            task_id=task.task_id,
+                            task_status=TaskStatus.Cancelled,
+                        )
+                    )
                     return
                 bound = task.bound_instance
                 shard = bound.bound_shard
-                backend, build, policy = shard.resolved_backend, shard.resolved_engine_build, shard.native_music_policy
+                backend, build, policy = (
+                    shard.resolved_backend,
+                    shard.resolved_engine_build,
+                    shard.native_music_policy,
+                )
                 if (
-                    policy is None or backend is None or build is None or backend != policy.backend
+                    policy is None
+                    or backend is None
+                    or build is None
+                    or backend != policy.backend
                     or build != "ace_step@sha256:" + policy.payload_sha256
                     or bound.bound_node_id != self.node_id
                 ):
-                    raise ValueError("Native music placement lacks its exact local execution policy")
-                package = select_ace_step_package(self._ace_step_platforms, device=policy.execution.device)
+                    raise ValueError(
+                        "Native music placement lacks its exact local execution policy"
+                    )
+                package = select_ace_step_package(
+                    self._ace_step_platforms, device=policy.execution.device
+                )
                 if package.build_identity != build:
-                    raise ValueError("Native music placement differs from this host's fixed inventory")
+                    raise ValueError(
+                        "Native music placement differs from this host's fixed inventory"
+                    )
                 async with self._native_music_preparation_scope(expires_at):
                     runtime = await self._ace_step_preparation.prepare(
-                        preparation_request, package, device=policy.execution.device,
+                        preparation_request,
+                        package,
+                        device=policy.execution.device,
                         expires_at=expires_at,
-                        progress=lambda phase: logger.debug("Native music creation preparation: {}", phase),
+                        progress=lambda phase: logger.debug(
+                            "Native music creation preparation: {}", phase
+                        ),
                     )
                     await self._publish_fresh_node_resources()
-                    root = self._native_music_media.readers_root / separation_reader_key(task.instance_id, bound.bound_runner_id)
+                    root = (
+                        self._native_music_media.readers_root
+                        / separation_reader_key(task.instance_id, bound.bound_runner_id)
+                    )
                     fence = await self._native_music_media.prepare_reader(root)
                     async with self._staging_runner_transition_lock:
                         observed = await self._gather_node_resources()
                         if self.state.instances.get(task.instance_id) != bound.instance:
-                            await self.event_sender.send(TaskStatusUpdated(
-                                task_id=task.task_id, task_status=TaskStatus.Cancelled,
-                            ))
+                            await self.event_sender.send(
+                                TaskStatusUpdated(
+                                    task_id=task.task_id,
+                                    task_status=TaskStatus.Cancelled,
+                                )
+                            )
                             return
-                        _require_worker_model_execution_identity(shard.model_card, self.state)
+                        _require_worker_model_execution_identity(
+                            shard.model_card, self.state
+                        )
                         # Worker prepares are serialized through this handoff,
                         # but shutdown can still withdraw the manager. Retain the
                         # final exact-identity fence before transferring its path.
-                        if self._ace_step_manager.prepared_runtime(backend, build) != runtime:
-                            raise ValueError("Native music library ownership changed during creation")
+                        if (
+                            self._ace_step_manager.prepared_runtime(backend, build)
+                            != runtime
+                        ):
+                            raise ValueError(
+                                "Native music library ownership changed during creation"
+                            )
                         assessment = assess_native_music_placement(
-                            shard.model_card, backend, self.node_id, observed, self.state.instances,
-                            now_unix_ms=int(time.time() * 1000), excluded_instance=bound.instance,
+                            shard.model_card,
+                            backend,
+                            self.node_id,
+                            observed,
+                            self.state.instances,
+                            now_unix_ms=int(time.time() * 1000),
+                            excluded_instance=bound.instance,
                             package_needs=self.state.engine_package_needs,
                         )
                         if assessment.policy != policy:
-                            raise ValueError("Native music placement policy differs from current card/library math")
+                            raise ValueError(
+                                "Native music placement policy differs from current card/library math"
+                            )
                         if assessment.refusal is not None:
                             raise ValueError(assessment.refusal)
                         context = NativeMusicRunnerContext(
-                            runtime, root, self._native_music_media.source_root, fence,
+                            runtime,
+                            root,
+                            self._native_music_media.source_root,
+                            fence,
                             resource_guard=NativeMusicHostGuard(
                                 budget=assessment.estimate.process_budget(),
                                 host_total_bytes=assessment.capacity.host_total_bytes,
-                                unified=assessment.capacity.device_memory_kind == "unified",
+                                unified=assessment.capacity.device_memory_kind
+                                == "unified",
                             ),
                         )
                         self._create_supervisor(task, native_music_context=context)
                         fence = None  # The supervisor owns the parent descriptor now.
-                await self.event_sender.send(TaskStatusUpdated(
-                    task_id=task.task_id, task_status=TaskStatus.Complete,
-                ))
+                await self.event_sender.send(
+                    TaskStatusUpdated(
+                        task_id=task.task_id,
+                        task_status=TaskStatus.Complete,
+                    )
+                )
             except anyio.get_cancelled_exc_class():
                 raise
             except Exception as error:  # noqa: BLE001 - settle one instance without failing the Worker
-                if self.state.instances.get(task.instance_id) != task.bound_instance.instance:
-                    await self.event_sender.send(TaskStatusUpdated(
-                        task_id=task.task_id, task_status=TaskStatus.Cancelled,
-                    ))
+                if (
+                    self.state.instances.get(task.instance_id)
+                    != task.bound_instance.instance
+                ):
+                    await self.event_sender.send(
+                        TaskStatusUpdated(
+                            task_id=task.task_id,
+                            task_status=TaskStatus.Cancelled,
+                        )
+                    )
                     return
-                logger.opt(exception=error).warning("Native music runner preparation failed")
+                logger.opt(exception=error).warning(
+                    "Native music runner preparation failed"
+                )
                 # Failed revalidation must not leave old readiness advertised.
                 try:
                     await self._publish_fresh_node_resources()
                 except Exception:
-                    logger.exception("Could not publish native music resource withdrawal")
-                await self.event_sender.send(TaskFailed(
-                    task_id=task.task_id, error_type="native_music_unavailable",
-                    error_message="Native music package/device, memory policy or reader ownership failed; inspect worker diagnostics and retry this configuration.",
-                ))
+                    logger.exception(
+                        "Could not publish native music resource withdrawal"
+                    )
+                await self.event_sender.send(
+                    TaskFailed(
+                        task_id=task.task_id,
+                        error_type="native_music_unavailable",
+                        error_message="Native music package/device, memory policy or reader ownership failed; inspect worker diagnostics and retry this configuration.",
+                    )
+                )
                 if task.instance_id in self.state.instances:
                     await self._give_up_on_instance(
                         task.instance_id,
@@ -6303,9 +6577,12 @@ class Worker:
                 self._native_music_creation_requests.pop(task.instance_id, None)
                 self._native_music_creation_scopes.pop(task.instance_id, None)
         if creation_scope.cancelled_caught and task.task_id in self.state.tasks:
-            await self.event_sender.send(TaskStatusUpdated(
-                task_id=task.task_id, task_status=TaskStatus.Cancelled,
-            ))
+            await self.event_sender.send(
+                TaskStatusUpdated(
+                    task_id=task.task_id,
+                    task_status=TaskStatus.Cancelled,
+                )
+            )
 
     async def _prepare_separation_reader(self, root: Path) -> SourceReadFence:
         """Reconcile old sources/results before the new model holds its reader fence.
@@ -6324,7 +6601,9 @@ class Worker:
         await separation_file_effect(self._separation_sources.recover_stale)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise TimeoutError("native source reconciliation exceeded its complete budget")
+            raise TimeoutError(
+                "native source reconciliation exceeded its complete budget"
+            )
         return await acquire_source_read_fence(root, timeout_seconds=remaining)
 
     async def _complete_demucs_runner_creation(self, task: CreateRunner) -> None:
@@ -6425,7 +6704,6 @@ class Worker:
         if self._run_scope is not None:
             self._run_scope.cancel()
         await self._stopped.wait()
-
 
     async def _start_runner_task(self, task: Task):
         if (instance := self.state.instances.get(task.instance_id)) is not None:
