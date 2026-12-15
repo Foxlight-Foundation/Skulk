@@ -73,7 +73,7 @@ def test_stop_sequence_hit_removes_uid_from_mlx_generator() -> None:
             all_prompt_tokens=mx.array([1, 2, 3]),
             prefix_hit_length=0,
             matched_index=None,
-            cache_snapshots=None,
+            prefill=None,
             detokenizer=cast(StreamingDetokenizer, cast(object, _FakeDetokenizer())),
             prefill_tps=10.0,
             generation_time_at_start=0.0,

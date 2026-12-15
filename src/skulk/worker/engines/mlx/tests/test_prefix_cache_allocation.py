@@ -81,3 +81,52 @@ def test_cache_subclass_keeps_its_own_storage_policy() -> None:
     restored, _, _ = prefixes.get_kv_cache(Model(), original[:33])
     assert isinstance(restored[0], CustomCache)
     _check(restored[0], original[:32], 1024)
+
+
+@pytest.mark.parametrize("heads", [1, 4])
+@pytest.mark.parametrize(("length", "capacity"), [(81, 81), (128, 128), (129, 256)])
+def test_short_snapshot_can_grow_independently(
+    heads: int, length: int, capacity: int
+) -> None:
+    prefixes = KVPrefixCache(None)
+    original = mx.arange(length)
+    live = KVCache()
+    _write(live, original, heads)
+    prefixes.add_kv_cache(mx.arange(length + 2), [live])
+    saved = prefixes.caches[0][0]
+    assert isinstance(saved, KVCache)
+    _check(saved, original, capacity)
+    _check(live, original, 256)
+
+    query = mx.arange(300)
+    restored, remaining, index = prefixes.get_kv_cache(Model(), query)
+    assert index == 0 and mx.array_equal(remaining, query[length:])
+    branch = restored[0]
+    assert isinstance(branch, KVCache)
+    _write(branch, remaining, heads)
+    _check(branch, query, length + 256)
+    _check(saved, original, capacity)
+    _check(live, original, 256)
+
+
+def test_update_compacts_only_the_saved_copy() -> None:
+    prefixes = KVPrefixCache(None)
+    live = KVCache()
+    _write(live, mx.arange(50), 1)
+    prefixes.add_kv_cache(mx.arange(50), [live])
+    _write(live, mx.arange(50, 100), 1)
+    prefixes.update_kv_cache(0, mx.arange(100), [live], None, restore_pos=50)
+    saved = prefixes.caches[0][0]
+    assert isinstance(saved, KVCache)
+    _check(saved, mx.arange(100), 100)
+    _check(live, mx.arange(100), 256)
+
+
+def test_group_keeps_original_buffer_layout() -> None:
+    prefixes = KVPrefixCache(cast(mx.distributed.Group, object()))
+    live = KVCache()
+    _write(live, mx.arange(50), 1)
+    prefixes.add_kv_cache(mx.arange(50), [live])
+    saved = prefixes.caches[0][0]
+    assert isinstance(saved, KVCache)
+    _check(saved, mx.arange(50), 256)

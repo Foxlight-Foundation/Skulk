@@ -2403,6 +2403,22 @@ def eos_ids_from_tokenizer(tokenizer: TokenizerWrapper) -> list[int]:
     return eos
 
 
+def should_update_prefix_cache(
+    hit: int,
+    hit_ratio: float,
+    task: TextGenerationTaskParams,
+    tokenizer: TokenizerWrapper,
+) -> bool:
+    """Check if a match covers the system prompt and at least half the input."""
+    # Counting instructions re-encodes their text. Most prompts fail one of
+    # the cheap checks, including every cold request and every short chat.
+    return (
+        hit >= 1000
+        and hit_ratio >= _MIN_PREFIX_HIT_RATIO_TO_UPDATE
+        and hit >= system_prompt_token_count(task, tokenizer)
+    )
+
+
 def resolve_mlx_temperature(
     task: TextGenerationTaskParams, *, has_vision: bool
 ) -> float:
@@ -2920,7 +2936,6 @@ def mlx_generate(
         attrs={"prompt_tokens": len(all_prompt_tokens)},
         task_id=trace_task_id,
     )
-    min_prefix_hit_length = max(1000, system_prompt_token_count(task, tokenizer))
 
     vision: VisionResult | None = None
     if task.images and vision_processor is None:
@@ -3721,8 +3736,10 @@ def mlx_generate(
                 task_id=trace_task_id,
                 include_memory=completion_tokens == 1,
             )
-        generated_text_parts.append(out.text)
-        accumulated_text += out.text
+        if kv_prefix_cache is not None:
+            generated_text_parts.append(out.text)
+        if stop_sequences:
+            accumulated_text += out.text
 
         reasoning.add(int(out.token))
 
@@ -3789,7 +3806,7 @@ def mlx_generate(
         if is_done:
             # Log generation stats
             generation_elapsed = time.perf_counter() - generation_start_time
-            generated_tokens = len(generated_text_parts)
+            generated_tokens = completion_tokens
             generation_tps = (
                 generated_tokens / generation_elapsed if generation_elapsed > 0 else 0.0
             )
@@ -3812,9 +3829,8 @@ def mlx_generate(
                     if len(all_prompt_tokens) > 0
                     else 0.0
                 )
-                if matched_index is not None and (
-                    prefix_hit_length >= min_prefix_hit_length
-                    and hit_ratio >= _MIN_PREFIX_HIT_RATIO_TO_UPDATE
+                if matched_index is not None and should_update_prefix_cache(
+                    prefix_hit_length, hit_ratio, task, tokenizer
                 ):
                     record_runner_phase(
                         "kv_cache_lookup",
@@ -3851,6 +3867,8 @@ def mlx_generate(
                         caches,
                         cache_snapshots,
                         media_regions=media_regions,
+                        matched_index=matched_index,
+                        restore_pos=prefix_hit_length,
                     )
 
         if on_generation_token is not None:

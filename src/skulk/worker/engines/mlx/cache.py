@@ -3,9 +3,11 @@ from __future__ import annotations
 import importlib
 import os
 from copy import deepcopy
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Protocol, cast
 
 import mlx.core as mx
+import numpy as np
 import psutil
 from mlx_lm.models.cache import (
     ArraysCache,
@@ -83,11 +85,7 @@ class CacheSnapshot:
     def __init__(
         self,
         states: list[
-            RotatingKVCache
-            | VlmRotatingKVCache
-            | ArraysCache
-            | VlmArraysCache
-            | None
+            RotatingKVCache | VlmRotatingKVCache | ArraysCache | VlmArraysCache | None
         ],
         token_count: int,
     ):
@@ -272,7 +270,11 @@ def rollback_speculative_positions(cache: KVCacheType, num_tokens: int) -> None:
             rotating.trim(num_tokens)
             keys = rotating.keys
             values = rotating.values
-            if keys is not None and values is not None and rotating._idx < keys.shape[2]:  # pyright: ignore[reportPrivateUsage] - upstream attr
+            if (
+                keys is not None
+                and values is not None
+                and rotating._idx < keys.shape[2]
+            ):  # pyright: ignore[reportPrivateUsage] - upstream attr
                 rotating.keys = keys[..., : rotating._idx, :]  # pyright: ignore[reportPrivateUsage] - upstream attr
                 rotating.values = values[..., : rotating._idx, :]  # pyright: ignore[reportPrivateUsage] - upstream attr
         else:
@@ -370,7 +372,9 @@ def plain_rotating_cache(entry: object) -> object:
     if original is None:
         return entry
     buffered = cast(_BufferedRotatingCache, entry)
-    plain_object = cast(object, original(max_size=buffered.max_size, keep=buffered.keep))
+    plain_object = cast(
+        object, original(max_size=buffered.max_size, keep=buffered.keep)
+    )
     plain = cast(_PlainRotatingCache, plain_object)
     keys, values = buffered.keys, buffered.values
     if keys is not None and values is not None:
@@ -398,7 +402,82 @@ def restore_plain_rotating_caches(cache: KVCacheType) -> None:
             cache[index] = restored
 
 
-def _copy_for_prefix_cache(cache: KVCacheType) -> list[object]:
+@dataclass(frozen=True, slots=True)
+class _SharedKV:
+    """A saved branch references one immutable base and owns only its suffix."""
+
+    keys: mx.array
+    values: mx.array
+    shared: int
+    tail_keys: mx.array
+    tail_values: mx.array
+
+    @property
+    def offset(self) -> int:
+        return self.shared + self.tail_keys.shape[2]
+
+    def restore(self) -> KVCache:
+        # Build fresh arrays for the live generator. Never memoize the join on
+        # the stored entry, which would retain a full copy after the first hit.
+        layer = KVCache()
+        layer.state = (
+            mx.concatenate([self.keys[..., : self.shared, :], self.tail_keys], axis=2),
+            mx.concatenate(
+                [self.values[..., : self.shared, :], self.tail_values], axis=2
+            ),
+            self.offset,
+        )
+        return layer
+
+
+def _share_prefix(
+    previous: KVCacheType, cache: KVCacheType, restored: int
+) -> list[object] | None:
+    """Share a substantial verified prefix across ordinary local KV snapshots."""
+    if restored < 256 or not previous or len(previous) != len(cache):
+        return None
+    stored: list[object] = []
+    checks: list[mx.array] = []
+    tails: list[mx.array] = []
+    for parent, layer in zip(previous, cache, strict=True):
+        if type(layer) is not KVCache:
+            return None
+        keys, values, offset = layer.state
+        if isinstance(parent, _SharedKV):
+            # Flatten nested branches. Keep no references to earlier tails.
+            base_k, base_v = parent.keys, parent.values
+            n = min(restored, parent.shared)
+        elif type(parent) is KVCache:
+            base_k, base_v, length = parent.state
+            n = min(restored, length)
+        else:
+            return None
+        if (
+            keys is None
+            or values is None
+            or base_k is None
+            or base_v is None
+            or n < 256
+            or n >= offset
+            or 2 * n < max(base_k.shape[2], offset)
+            or keys.dtype != base_k.dtype
+            or values.dtype != base_v.dtype
+        ):
+            return None
+        # A stale match or a changed computation must never substitute a
+        # different prefix. Evaluate all layer checks in one synchronization.
+        checks.append(mx.array_equal(base_k[..., :n, :], keys[..., :n, :]))
+        checks.append(mx.array_equal(base_v[..., :n, :], values[..., :n, :]))
+        tail_k = mx.array(keys[..., n:offset, :])
+        tail_v = mx.array(values[..., n:offset, :])
+        tails.extend((tail_k, tail_v))
+        stored.append(_SharedKV(base_k, base_v, n, tail_k, tail_v))
+    same = mx.all(mx.stack(checks))
+    mx.eval(same, *tails)
+    return stored if bool(same) else None
+
+
+def _copy_for_prefix_cache(cache: KVCacheType, *, compact: bool) -> list[object]:
     """Deep-copy a cache for the prefix cache, storing any converted entry plain.
 
     The consumer stores the cache when it sees the final token, while the
@@ -407,7 +486,25 @@ def _copy_for_prefix_cache(cache: KVCacheType) -> list[object]:
     preallocated slack, and it keeps the plain cache's trimming rules: a
     buffered entry reports itself trimmable even past its window.
     """
-    return [plain_rotating_cache(entry) for entry in deepcopy(list(cache))]
+    stored = [plain_rotating_cache(entry) for entry in deepcopy(list(cache))]
+    if compact and all(type(entry) is KVCache for entry in stored):
+        buffers: list[mx.array] = []
+        for layer in cast(list[KVCache], stored):
+            keys, values, offset = layer.state
+            if keys is None or values is None or offset == 0:
+                continue
+            # Only pay for a copy when at least half the allocation is padding.
+            # Leave growth capacity on the live generator, not the saved copy.
+            if 2 * offset <= keys.shape[2]:
+                keys = mx.array(keys[..., :offset, :])
+                values = mx.array(values[..., :offset, :])
+                layer.state = (keys, values, offset)
+            buffers.extend((keys, values))
+        # Even an exact-size snapshot can be a lazy extraction that still
+        # references the entire generation batch until it is evaluated.
+        if buffers:
+            mx.eval(*buffers)
+    return stored
 
 
 def _compact_prefix_branch(entry: KVCache, prompt_length: int) -> None:
@@ -432,19 +529,12 @@ def _compact_prefix_branch(entry: KVCache, prompt_length: int) -> None:
 
 def snapshot_ssm_states(cache: KVCacheType) -> CacheSnapshot:
     states: list[
-        ArraysCache
-        | VlmArraysCache
-        | RotatingKVCache
-        | VlmRotatingKVCache
-        | None
+        ArraysCache | VlmArraysCache | RotatingKVCache | VlmRotatingKVCache | None
     ] = []
     for c in cache:
         if is_non_kv_cache_entry(c):
             c = cast(
-                ArraysCache
-                | VlmArraysCache
-                | RotatingKVCache
-                | VlmRotatingKVCache,
+                ArraysCache | VlmArraysCache | RotatingKVCache | VlmRotatingKVCache,
                 c,
             )
             states.append(_copy_cache_entry(c))
@@ -496,16 +586,79 @@ class KVPrefixCache:
         cache: KVCacheType,
         ssm_snapshots: list[CacheSnapshot] | None = None,
         media_regions: list["MediaRegion"] | None = None,
+        *,
+        matched_index: int | None = None,
+        restore_pos: int = 0,
     ):
         """Add a new cache entry. Evicts LRU entries if memory is high."""
+        count = len(self.caches)
         self._evict_if_needed()
+        # Eviction can shift the indices. Only reuse an unchanged slot.
+        stored = None
+        if (
+            self._group is None
+            and not ssm_snapshots
+            and not media_regions
+            and matched_index is not None
+            and count == len(self.caches)
+            and 0 <= matched_index < count
+            and not self._snapshots[matched_index]
+            and not self._media_regions[matched_index]
+        ):
+            if self._reuse_history(matched_index, prompt_tokens, cache, restore_pos):
+                return
+            stored = _share_prefix(self.caches[matched_index], cache, restore_pos)
+        if stored is None:
+            stored = _copy_for_prefix_cache(
+                cache,
+                compact=self._group is None and not ssm_snapshots and not media_regions,
+            )
         self.prompts.append(prompt_tokens)
-        self.caches.append(_copy_for_prefix_cache(cache))
+        self.caches.append(stored)
         self._snapshots.append(ssm_snapshots)
         self._media_regions.append(media_regions or [])
         self._access_counter += 1
         self._last_used.append(self._access_counter)
         logger.info(f"KV cache added: {len(prompt_tokens)} tokens")
+
+    def _reuse_history(
+        self,
+        index: int,
+        prompt_tokens: mx.array,
+        cache: KVCacheType,
+        restore_pos: int,
+    ) -> bool:
+        """Keep one snapshot when it can serve both local text histories."""
+        parent = self.prompts[index]
+        previous = self.caches[index]
+        if (
+            not previous
+            or len(previous) != len(cache)
+            or restore_pos <= 0
+            or not all(type(layer) in (KVCache, _SharedKV) for layer in previous)
+            or not all(type(layer) is KVCache for layer in cache)
+        ):
+            return False
+
+        # Lookup already refreshed the entry's recency. Replaying an earlier
+        # turn (or retrying this one) need not allocate another copy.
+        if len(prompt_tokens) <= len(parent) and cache_length(cache) <= restore_pos:
+            return all(
+                _entry_length(layer) >= restore_pos for layer in previous
+            ) and bool(mx.array_equal(prompt_tokens, parent[: len(prompt_tokens)]))
+
+        # Replace only a fully preserved history. A match on the computed
+        # positions alone would overlook edits to tokens reserved for decode.
+        computed = cache_length(previous)
+        if (
+            len(parent) > len(prompt_tokens)
+            or computed > restore_pos
+            or any(_entry_length(layer) < computed for layer in cache)
+            or not mx.array_equal(parent, prompt_tokens[: len(parent)])
+        ):
+            return False
+        self.update_kv_cache(index, prompt_tokens, cache, None, restore_pos=restore_pos)
+        return True
 
     def update_kv_cache(
         self,
@@ -524,8 +677,15 @@ class KVPrefixCache:
         if snapshots:
             merged.extend(snapshots)
 
+        compact = self._group is None and not merged and not media_regions
+        previous = self.caches[index]
+        stored = None
+        if compact and previous and isinstance(previous[0], _SharedKV):
+            stored = _share_prefix(previous, cache, restore_pos)
+        if stored is None:
+            stored = _copy_for_prefix_cache(cache, compact=compact)
         self.prompts[index] = prompt_tokens
-        self.caches[index] = _copy_for_prefix_cache(cache)
+        self.caches[index] = stored
         self._snapshots[index] = merged or None
         self._media_regions[index] = media_regions or []
         self._access_counter += 1
@@ -587,7 +747,9 @@ class KVPrefixCache:
             # and the snapshot rules for specialized caches unchanged.
             if self._group is None and length > best_length:
                 layers = self.caches[i]
-                if layers and all(type(layer) is KVCache for layer in layers):
+                if layers and all(
+                    type(layer) in (KVCache, _SharedKV) for layer in layers
+                ):
                     length = min(length, min(_entry_length(layer) for layer in layers))
             if length > 0:
                 length = self._validate_media_match(
@@ -620,7 +782,13 @@ class KVPrefixCache:
         if restore_snap is None and has_ssm:
             return make_kv_cache(model), prompt_tokens, None
 
-        prompt_cache = deepcopy(self.caches[best_index])
+        selected = self.caches[best_index]
+        if selected and isinstance(selected[0], _SharedKV):
+            prompt_cache = [
+                layer.restore() for layer in cast(list[_SharedKV], selected)
+            ]
+        else:
+            prompt_cache = deepcopy(selected)
         cached_length = cache_length(self.caches[best_index])
         tokens_to_trim = cached_length - restore_pos
         if tokens_to_trim > 0:
@@ -796,12 +964,35 @@ def cache_length(cache: KVCacheType) -> int:
     return max(_entry_length(c) for c in cache)
 
 
+# Bound each temporary mismatch mask to 16 KiB, even for long contexts.
+_PREFIX_BLOCK_TOKENS = 16_384
+
+
 def get_prefix_length(prompt: mx.array, cached_prompt: mx.array) -> int:
-    """Find the length of the common prefix between two token arrays."""
+    """Count matching leading tokens, stopping at the shorter prompt."""
     n = min(int(prompt.shape[0]), int(cached_prompt.shape[0]))
     if n == 0:
         return 0
 
+    if (
+        prompt.ndim == cached_prompt.ndim == 1
+        and prompt.dtype == cached_prompt.dtype
+        and mx.issubdtype(prompt.dtype, mx.integer)
+    ):
+        # View the token buffers directly. Launching MLX reductions and reading
+        # a scalar back for every cache entry serializes the search on the GPU.
+        query = np.asarray(prompt)
+        cached = np.asarray(cached_prompt)
+        for start in range(0, n, _PREFIX_BLOCK_TOKENS):
+            end = min(start + _PREFIX_BLOCK_TOKENS, n)
+            different = np.not_equal(query[start:end], cached[start:end])
+            first = int(different.argmax())
+            # argmax also returns zero when the whole block matches.
+            if different[first]:
+                return start + first
+        return n
+
+    # Preserve MLX promotion rules for mixed dtypes and non-token inputs.
     equal = mx.equal(prompt[:n], cached_prompt[:n]).astype(mx.int32)
     prefix_mask = mx.cumprod(equal)  # stays 1 until first mismatch, then 0 forever
     return int(mx.sum(prefix_mask).item())
@@ -884,10 +1075,10 @@ def make_kv_cache(
 
     if backend == "optiq":
         try:
-            optiq_turbo_kv_cache = importlib.import_module(
-                "optiq.core.turbo_kv_cache"
+            optiq_turbo_kv_cache = importlib.import_module("optiq.core.turbo_kv_cache")
+            optiq_turbo_kv_cache_dict = cast(
+                dict[str, object], vars(optiq_turbo_kv_cache)
             )
-            optiq_turbo_kv_cache_dict = cast(dict[str, object], vars(optiq_turbo_kv_cache))
             optiq_kv_cache = cast(
                 _OptiqKVCacheFactory,
                 optiq_turbo_kv_cache_dict["TurboQuantKVCache"],
