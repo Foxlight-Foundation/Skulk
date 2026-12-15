@@ -208,6 +208,10 @@ class Topology:
             if self._graph.get_edge_data_by_index(conn_idx) == conn.edge:
                 self._graph.remove_edge_from_index(conn_idx)
 
+    def get_singleton_cycles(self) -> list[Cycle]:
+        """Return one-node cycles without running exponential ``rx.simple_cycles``."""
+        return [Cycle(node_ids=[node_id]) for node_id in self.list_nodes()]
+
     def get_cycles(self) -> list[Cycle]:
         """Get simple cycles in the graph, including singleton cycles"""
 

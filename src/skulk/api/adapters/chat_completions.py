@@ -236,9 +236,7 @@ async def fetch_image_url(url: str) -> str:
             )
         async with (
             _create_pinned_image_session(hostname, endpoints) as session,
-            session.get(
-                validated_url, headers=headers, allow_redirects=False
-            ) as resp,
+            session.get(validated_url, headers=headers, allow_redirects=False) as resp,
         ):
             if 300 <= resp.status < 400:
                 location = resp.headers.get("Location")
@@ -560,9 +558,7 @@ async def chat_request_to_text_generation(
         stream=request.stream,
         tools=resolved_tools,
         tool_choice=resolved_tool_choice,
-        parallel_tool_calls=(
-            request.parallel_tool_calls if resolved_tools else None
-        ),
+        parallel_tool_calls=(request.parallel_tool_calls if resolved_tools else None),
         reasoning_effort=resolved_effort,
         enable_thinking=resolved_thinking,
         chat_template_messages=chat_template_messages
@@ -613,7 +609,10 @@ def usage_from_stats(stats: GenerationStats | None) -> Usage | None:
 
 
 def chunk_to_response(
-    chunk: TokenChunk, command_id: CommandId
+    chunk: TokenChunk,
+    command_id: CommandId,
+    *,
+    trace_thinking_stream: bool | None = None,
 ) -> ChatCompletionChunkResponse:
     """Convert a TokenChunk to one streaming chat-completion chunk."""
     # Build logprobs if available
@@ -636,7 +635,11 @@ def chunk_to_response(
     else:
         delta = ChatCompletionMessage(role="assistant", content=chunk.text)
 
-    if _thinking_stream_debug_enabled():
+    if (
+        trace_thinking_stream
+        if trace_thinking_stream is not None
+        else _thinking_stream_debug_enabled()
+    ):
         logger.info(
             "[thinking-stream] stage=chat-completions "
             f"model={chunk.model} text={chunk.text!r} is_thinking={chunk.is_thinking} "
@@ -667,6 +670,7 @@ async def generate_chat_stream(
 ) -> AsyncGenerator[str, None]:
     """Generate Chat Completions API streaming events from chunks."""
     last_usage: Usage | None = None
+    trace_thinking_stream = _thinking_stream_debug_enabled()
 
     # Emit the command id immediately so first-party clients can cancel during
     # long prefill/model-load phases before the first visible token arrives.
@@ -726,7 +730,11 @@ async def generate_chat_stream(
             case TokenChunk():
                 last_usage = chunk.usage or last_usage
 
-                chunk_response = chunk_to_response(chunk, command_id)
+                chunk_response = chunk_to_response(
+                    chunk,
+                    command_id,
+                    trace_thinking_stream=trace_thinking_stream,
+                )
                 if chunk.finish_reason is not None:
                     chunk_response = chunk_response.model_copy(
                         update={"usage": last_usage or usage_from_stats(chunk.stats)}

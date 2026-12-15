@@ -304,7 +304,9 @@ class _CoalescingReceiptSender[T: CamelCaseModel](Sender[tuple[str | None, T]]):
                     # stale response can erase the last missing replay target.
                     receipt = receipt.model_copy(
                         update={
-                            "through_idx": max(previous.through_idx, receipt.through_idx),
+                            "through_idx": max(
+                                previous.through_idx, receipt.through_idx
+                            ),
                             "next_global_idx": max(
                                 previous.next_global_idx, receipt.next_global_idx
                             ),
@@ -505,7 +507,8 @@ class TopicRouter[T: CamelCaseModel]:
             # The serial topic loop may still be blocked publishing a frame
             # from before promotion. Self-master admission cannot wait for it.
             return _LocalControlSender[T].adopt_control(
-                self._sender.clone(), self._publish_self_control,
+                self._sender.clone(),
+                self._publish_self_control,
             )
         return self._sender.clone()
 
@@ -549,7 +552,11 @@ class TopicRouter[T: CamelCaseModel]:
         return self.topic.routing_key(item) == self.local_routing_key
 
     async def _send_out(self, item: T):
-        logger.trace(f"TopicRouter {self.topic.topic} sending {item}")
+        logger.opt(lazy=True).trace(
+            "TopicRouter {} sending {}",
+            lambda: self.topic.topic,
+            lambda: item,
+        )
         # The routing key (Zenoh data plane only) addresses this message to a
         # single subscriber; None broadcasts on the bare topic (#279 Phase 2).
         routing_key = (
@@ -1286,11 +1293,14 @@ class Router:
         try:
             while True:
                 from_swarm = await self._net.recv()
-                logger.debug(from_swarm)
+                logger.opt(lazy=True).debug("{}", lambda _m=from_swarm: _m)
                 match from_swarm:
                     case PyFromSwarm.Message(origin, topic, data):
-                        logger.trace(
-                            f"Received message on {topic} from {origin} with payload {data}"
+                        logger.opt(lazy=True).trace(
+                            "Received message on {} from {} ({} bytes)",
+                            lambda _t=topic: _t,
+                            lambda _o=origin: _o,
+                            lambda _d=data: len(_d),
                         )
                         if topic not in self.topic_routers:
                             logger.warning(

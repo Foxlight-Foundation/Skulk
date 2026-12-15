@@ -851,10 +851,17 @@ class InfoGatherer:
     async def _monitor_static_info(self):
         if self.static_info_poll_interval is None:
             return
+        cached: StaticNodeInformation | None = None
         while True:
             try:
                 with fail_after(30):
-                    await self.info_sender.send(await StaticNodeInformation.gather())
+                    # Hardware model/chip and OS build do not change during a
+                    # node's lifetime; gather once per InfoGatherer instance and
+                    # republish the cached reading to avoid spawning
+                    # system_profiler/sysctl/sw_vers every 60 seconds.
+                    if cached is None:
+                        cached = await StaticNodeInformation.gather()
+                    await self.info_sender.send(cached)
             except (ClosedResourceError, BrokenResourceError):
                 # Consumer gone (worker shutdown/replacement): a stop signal,
                 # not a gathering fault — must escape this per-iteration

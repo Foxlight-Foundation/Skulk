@@ -478,9 +478,7 @@ def add_instance_to_placements(
         approved_remote_code_identities,
     )
     if node_resources is not None and engine_package_pins:
-        node_resources = with_engine_package_pins(
-            node_resources, engine_package_pins
-        )
+        node_resources = with_engine_package_pins(node_resources, engine_package_pins)
     if not isinstance(command.instance, LlamaRpcInstance):
         resolved_shards = dict(assignments.runner_to_shard)
         for node_id, runner_id in assignments.node_to_runner.items():
@@ -1440,7 +1438,9 @@ def without_scoped_unsupporting_builds(
         return target_node_resources, frozenset()
     artifact_identity = model_artifact_identity(card)
     resolved_op = (
-        operation if operation is not None else (model_primary_operation(card) or "chat")
+        operation
+        if operation is not None
+        else (model_primary_operation(card) or "chat")
     )
     cluster_descriptors = _collect_cluster_descriptors(
         source_resources, engine_descriptors
@@ -2131,16 +2131,20 @@ def place_instance(
     ):
         _raise_model_code_approval_error(command.model_card)
 
-    cycles = topology.get_cycles()
-    candidate_cycles = list(filter(lambda it: len(it) >= command.min_nodes, cycles))
-    if (
+    single_node_only = (
         command.model_card.music is not None
         or command.model_card.image is not None
         or command.model_card.separation is not None
-    ):
-        # audio.cpp runs one complete model on one host; a larger cycle could
-        # otherwise be selected when no single node passes memory admission.
-        candidate_cycles = [cycle for cycle in candidate_cycles if len(cycle) == 1]
+    )
+    if single_node_only:
+        # Single-host model families never use multi-node cycles; skipping
+        # ``rx.simple_cycles`` avoids super-exponential graph enumeration on meshes.
+        candidate_cycles = (
+            topology.get_singleton_cycles() if command.min_nodes <= 1 else []
+        )
+    else:
+        cycles = topology.get_cycles()
+        candidate_cycles = list(filter(lambda it: len(it) >= command.min_nodes, cycles))
     if command.model_card.separation is not None:
         observations = node_resources or {}
         candidate_cycles = [
@@ -2579,24 +2583,17 @@ def place_instance(
                         if not backend_offloads_to_vram(tag)
                     )
                     if (
-                        (
-                            _card_platform_backends(
-                                command.model_card,
-                                resources.model_copy(
-                                    update={"backends": non_gpu_backends}
-                                ),
-                            )
-                            if engine_descriptors is None
-                            else _card_platform_backends(
-                                command.model_card,
-                                resources.model_copy(
-                                    update={"backends": non_gpu_backends}
-                                ),
-                                engine_descriptors=engine_descriptors,
-                            )
+                        _card_platform_backends(
+                            command.model_card,
+                            resources.model_copy(update={"backends": non_gpu_backends}),
                         )
-                        & non_gpu_backends
-                    ):
+                        if engine_descriptors is None
+                        else _card_platform_backends(
+                            command.model_card,
+                            resources.model_copy(update={"backends": non_gpu_backends}),
+                            engine_descriptors=engine_descriptors,
+                        )
+                    ) & non_gpu_backends:
                         cpu_fallback_resources[node_id] = resources.model_copy(
                             update={"backends": non_gpu_backends}
                         )
