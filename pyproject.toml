@@ -46,7 +46,7 @@ dependencies = [
   "tomlkit>=0.14.0",
   "tuf>=7.0.1,<8",
   # Public preservation core; serving remains an explicit operator action.
-  "foxlight-model-preservation[peer] @ git+https://github.com/Foxlight-Foundation/foxlight-model-preservation.git@057256bedc170329abb639a62f334343e8068475",
+  "foxlight-model-preservation[peer] @ git+https://github.com/Foxlight-Foundation/foxlight-model-preservation.git@78828e3761461f8836e2affed615ac23c055b84d",
   # Native peer wheels are qualified on Python 3.13; other supported Python
   # versions retain HTTP mirrors and receive-only preservation.
   "libtorrent==2.0.14; python_version < '3.14'",

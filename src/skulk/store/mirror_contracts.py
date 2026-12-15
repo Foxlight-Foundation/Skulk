@@ -622,6 +622,11 @@ class MirrorPage(PreservationContract):
         default="skulk.preservation-mirror.v1",
         description="Additive dedicated control contract.",
     )
+    openface_sharing: Literal["sovereign.openface-sharing.v1"] | None = Field(
+        default=None,
+        exclude_if=_omit_absent,
+        description="Optional managed review, approval and independent withdrawal interface.",
+    )
     configured: bool = Field(
         description="Whether Core enrolled its managed mirror directory."
     )

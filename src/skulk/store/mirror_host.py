@@ -31,6 +31,7 @@ from foxlight_model_preservation.mirror_cards import (
     verify_card,
 )
 from foxlight_model_preservation.mirror_models import HeldModel, MirrorState
+from foxlight_model_preservation.mirror_native import sharing_available
 from foxlight_model_preservation.mirror_recovery import (
     inspect_selection,
     selection_status,
@@ -43,7 +44,14 @@ from foxlight_model_preservation.mirror_state import (
     withdrawal_withholds,
 )
 from foxlight_model_preservation.models import Manifest, PreservationError
-from foxlight_model_preservation.operations import failure_code
+from foxlight_model_preservation.openface_cache import OpenFaceCache
+from foxlight_model_preservation.operations import (
+    BudgetExceeded,
+    DeadlineExceeded,
+    OperationCancelled,
+    OperationControl,
+    failure_code,
+)
 from foxlight_model_preservation.signing import encode_record, load_key, public_record
 from foxlight_model_preservation.storage import atomic_bytes, directory
 from foxlight_model_preservation.transfer import (
@@ -53,6 +61,8 @@ from foxlight_model_preservation.transfer import (
 )
 from pydantic import BaseModel, ConfigDict, JsonValue
 
+from skulk.store import mirror_openface
+from skulk.store import mirror_openface_catalog as catalog
 from skulk.store.mirror_contracts import (
     AddressOutcome,
     MirrorAddressCheck,
@@ -109,6 +119,7 @@ class _Admission:
 
     current: str | None = None
     aborted: bool = False
+    openface: bool = False
 
 
 class _Enrollment(BaseModel):
@@ -138,6 +149,12 @@ class MirrorHost:
         secure_directory(self.requests)
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._processes: dict[str, MirrorProcess] = {}
+        self._openface_cache = OpenFaceCache(root / "managed-openface-cache")
+        self._openface_epoch = 0
+        self._openface_changes = asyncio.Lock()
+        self._openface_requests: dict[tuple[str, str], OperationControl] = {}
+        self._openface_approvals: set[asyncio.Task[dict[str, JsonValue]]] = set()
+        self._openface: dict[str, mirror_openface.OpenFaceObservation] = {}
         self._cancellations: dict[str, asyncio.Task[MirrorJob]] = {}
         self._closing: asyncio.Task[None] | None = None
         self._closed = False
@@ -170,6 +187,238 @@ class MirrorHost:
         if ledger.read().identity["."] != selected.identity:
             raise PreservationHostError("mirror_directory_changed")
         return ledger
+
+    def _live_openface(self) -> mirror_openface.OpenFaceObservation | None:
+        for job_id, receipt in self._openface.items():
+            worker = self._processes.get(job_id)
+            if worker is not None and worker.alive():
+                return receipt
+        return None
+
+    def _openface_permission(
+        self, state: MirrorState, owner: str
+    ) -> catalog.Permission | None:
+        """Only a live, standing BitTorrent grant can accept a new offer."""
+        intent = self.journal.setting("mirror-running-intent")
+        if not isinstance(intent, dict) or not state.restart:
+            return None
+        controller = cast(dict[str, JsonValue], intent).get("job_id")
+        if (
+            not isinstance(controller, str)
+            or self._admission is not None
+            or not self._sharing(_Admission(), controller)
+            or (activity := self.job(controller).activity) is None
+            or not activity.running
+            or not state.native_policy
+            or not state.native_policy.torrent
+            or not restart_allowed(state)
+            or self.journal.setting("mirror-approved-resume")
+            != {"policy_id": state.restart.policy_id, "expires": state.restart.expires}
+        ):
+            return None
+        return catalog.Permission(
+            controller,
+            owner,
+            state.restart.policy_id,
+            state.restart.expires,
+            self._openface_epoch,
+        )
+
+    async def openface(
+        self, request: mirror_openface.OpenFaceRequest
+    ) -> mirror_openface.OpenFaceReply:
+        """Control this owner's mirror. Never accept paths, peers or target URLs."""
+        if self._closed:
+            raise PreservationHostError("core_stopped")
+        try:
+            return await self._openface_action(request)
+        except OperationCancelled as error:
+            raise PreservationHostError("openface_cancelled") from error
+        except DeadlineExceeded as error:
+            raise PreservationHostError("openface_deadline_exceeded") from error
+        except BudgetExceeded as error:
+            raise PreservationHostError("openface_metadata_budget_exceeded") from error
+        except PreservationError as error:
+            code = str(error)
+            if not re.fullmatch("openface_[a-z_]{1,64}", code):
+                code = "openface_unavailable"
+            raise PreservationHostError(code) from error
+
+    async def _openface_action(
+        self, request: mirror_openface.OpenFaceRequest
+    ) -> mirror_openface.OpenFaceReply:
+        data = request.input
+        if request.action == "cancel" and isinstance(
+            data, mirror_openface.OpenFaceCancel
+        ):
+            active = self._openface_requests.get((request.owner_id, data.request_id))
+            if active:
+                active.cancel()
+            return request.reply({})
+        if request.action in {"stop", "stop-all"}:
+            binding = (
+                data.binding_id
+                if isinstance(data, mirror_openface.OpenFaceBinding)
+                else None
+            )
+            self._openface_epoch += 1
+            async with self._openface_changes:
+                return await self._withdraw_openface(request, binding)
+        if isinstance(data, mirror_openface.OpenFaceBinding):
+            return request.reply(
+                await self.storage.run(
+                    lambda: mirror_openface.files(
+                        self._ledger(), data.binding_id, data.offset
+                    )
+                )
+            )
+        if request.action == "read":
+            if self._enrollment() is None:
+                return request.reply(
+                    {"available": False, "can_add": False, "choices": []}
+                )
+            state = await self.storage.run(lambda: self._ledger().read())
+            permission = self._openface_permission(state, request.owner_id)
+            return request.reply(
+                mirror_openface.choices(
+                    state, self._live_openface(), can_add=permission is not None
+                )
+            )
+        if isinstance(
+            data, mirror_openface.OpenFaceSearch | mirror_openface.OpenFaceLookup
+        ):
+            key = (request.owner_id, data.request_id)
+            # Reserve before the first await so Cancel can reach a pending read.
+            # Leave the other storage effect slot free for Stop.
+            if self._openface_requests:
+                raise PreservationHostError("openface_busy_try_again")
+            control = OperationControl()
+            self._openface_requests[key] = control
+            try:
+                permission = await self._require_openface(request.owner_id)
+                result = await self.storage.run(
+                    lambda: catalog.discover(
+                        self._ledger(), permission, self._openface_cache, data, control
+                    )
+                )
+                control.checkpoint()
+                return request.reply(result)
+            finally:
+                self._openface_requests.pop(key, None)
+
+        permission = await self._require_openface(request.owner_id)
+        if isinstance(data, mirror_openface.OpenFacePage):
+            return request.reply(
+                await self.storage.run(
+                    lambda: catalog.models(self._ledger(), permission, data.offset)
+                )
+            )
+        if isinstance(data, mirror_openface.OpenFaceReview):
+            return request.reply(
+                await self.storage.run(
+                    lambda: catalog.review(
+                        self._ledger(), permission, self._openface_cache, data
+                    ).view(data.offset)
+                )
+            )
+        if isinstance(data, mirror_openface.OpenFaceApproval):
+            if not data.public_peers:
+                raise PreservationHostError("openface_sharing_consent_required")
+            if self._openface_changes.locked() or self._admission_lock.locked():
+                raise PreservationHostError("sharing_busy_try_again")
+            operation = asyncio.create_task(self._approve_openface(permission, data))
+            self._openface_approvals.add(operation)
+            try:
+                return request.reply(await self._await_control(operation))
+            finally:
+                self._openface_approvals.discard(operation)
+        raise PreservationHostError("invalid_control")
+
+    async def _require_openface(self, owner: str) -> catalog.Permission:
+        state = await self.storage.run(lambda: self._ledger().read())
+        permission = self._openface_permission(state, owner)
+        if permission is None:
+            raise PreservationHostError("community_consent_required")
+        return permission
+
+    async def _approve_openface(
+        self, permission: catalog.Permission, data: mirror_openface.OpenFaceApproval
+    ) -> dict[str, JsonValue]:
+        """Review before draining, then use the same admission and stop fences as intake."""
+        async with self._openface_changes, self._admission_lock:
+            reviewed = await self.storage.run(
+                lambda: catalog.review(
+                    self._ledger(), permission, self._openface_cache, data
+                )
+            )
+            if (
+                reviewed.already_shared()
+                or data.plan_id != permission.plan_id(reviewed.plan)
+                or permission != await self._require_openface(permission.owner)
+                or set(self._tasks) != {permission.controller}
+            ):
+                raise PreservationHostError("openface_sharing_plan_changed")
+            admission = _Admission(current=permission.controller, openface=True)
+            self._admission = admission
+            try:
+                await self._stop(permission.controller, operator=False)
+                if self._halted(admission):
+                    raise PreservationHostError("openface_sharing_plan_changed")
+                try:
+                    if permission.epoch != self._openface_epoch:
+                        raise PreservationHostError("openface_sharing_plan_changed")
+                    before, granted = await self.storage.run(
+                        lambda: catalog.commit(self._ledger(), reviewed)
+                    )
+                    if (
+                        self._halted(admission)
+                        or permission.epoch != self._openface_epoch
+                    ):
+                        await self.storage.run(
+                            lambda: catalog.restore(self._ledger(), before, granted)
+                        )
+                        raise PreservationHostError("openface_sharing_plan_changed")
+                    policy = policy_id(granted)
+                    self.journal.set_setting(
+                        "mirror-approved-resume",
+                        {
+                            "policy_id": policy,
+                            "expires": permission.expires,
+                        },
+                    )
+                finally:
+                    if not self._halted(admission):
+                        await self._resume_admission(admission, "core-openface")
+                if (
+                    self._halted(admission)
+                    or admission.current is None
+                    or not self._sharing(admission, admission.current)
+                ):
+                    raise PreservationHostError("openface_sharing_not_enabled")
+                return {"binding_id": reviewed.plan.share.key, "plan_id": data.plan_id}
+            finally:
+                self._admission = None
+
+    async def _withdraw_openface(
+        self, request: mirror_openface.OpenFaceRequest, binding: str | None
+    ) -> mirror_openface.OpenFaceReply:
+        committed = await self.storage.run(
+            lambda: mirror_openface.revoke(self._ledger(), binding)
+        )
+        # The lock also covers a controller we cannot observe. Never announce
+        # success on a timeout or rely on a sample queued before withdrawal.
+        deadline = time.monotonic() + 5
+        while await self.storage.run(lambda: self._ledger().running()):
+            receipt = self._live_openface()
+            if receipt is not None and receipt.confirms(binding, committed):
+                break
+            if time.monotonic() >= deadline:
+                raise PreservationHostError("mirror_stop_incomplete")
+            await asyncio.sleep(0.2)
+        result: dict[str, JsonValue] = {"withdrawn": True}
+        if binding is not None:
+            result["binding_id"] = binding
+        return request.reply(result)
 
     def _configuration(self, state: MirrorState) -> MirrorConfiguration | None:
         value = self.journal.setting("mirror-configuration")
@@ -238,6 +487,9 @@ class MirrorHost:
         return MirrorPage(
             configured=True,
             available=True,
+            openface_sharing="sovereign.openface-sharing.v1"
+            if offset == 0 and (state.openface or sharing_available())
+            else None,
             policy_id=policy_id(state),
             configuration=self._configuration(state),
             paused=state.paused or self.journal.setting("mirror-stopped") is True,
@@ -617,7 +869,10 @@ class MirrorHost:
             # conflicting decisions, and nothing else needs to wait.
             and self._admission.current is not None
             and not internal
-            and decision.kind not in {"model", "prepare_kit"}
+            and (
+                self._admission.openface
+                or decision.kind not in {"model", "prepare_kit"}
+            )
         )
         if (
             admitting
@@ -931,6 +1186,14 @@ class MirrorHost:
             elif event.event in {"ready", "activity"}:
                 if request.decision.kind != "run" or event.activity is None:
                     raise PreservationHostError("mirror_worker_protocol")
+                if (
+                    event.event == "activity"
+                    and event.activity.running
+                    and event.openface
+                ):
+                    self._openface[job_id] = event.openface
+                else:
+                    self._openface.pop(job_id, None)
                 self.journal.update_mirror_job(
                     job.model_copy(
                         update={
@@ -956,6 +1219,7 @@ class MirrorHost:
         try:
             await process.observations(receive)
         finally:
+            self._openface.pop(job_id, None)
             try:
                 await process.stop()
             finally:
@@ -998,6 +1262,8 @@ class MirrorHost:
             if job.kind == "run":
                 self.journal.set_setting("mirror-running-intent", None)
                 self.journal.set_setting("mirror-stopped", True)
+                for control in self._openface_requests.values():
+                    control.cancel()
             operation = asyncio.create_task(self._cancel(job_id))
             self._cancellations[job_id] = operation
             operation.add_done_callback(lambda _: self._cancellations.pop(job_id, None))
@@ -1221,6 +1487,10 @@ class MirrorHost:
         # Resume even when the retain failed: the controller was stopped only
         # to admit, and a failed retain restores Core's unchanged approval.
         # A policy the retain changed refuses the resume (fail closed).
+        await self._resume_admission(admission, "core-intake")
+
+    async def _resume_admission(self, admission: _Admission, owner: str) -> None:
+        """Resume only with the exact approved policy and before any operator Stop."""
         if self._halted(admission):
             return
         current = await self.storage.run(lambda: self._ledger().read())
@@ -1229,7 +1499,7 @@ class MirrorHost:
         # No await from here until the controller is submitted.
         resumed = await self._start(
             MirrorRequest(
-                owner_id="core-intake",
+                owner_id=owner,
                 operation_id=uuid.uuid4().hex,
                 kind="run",
                 policy_id=policy_id(current),
@@ -1337,6 +1607,8 @@ class MirrorHost:
     async def close(self) -> None:
         """Drain owned work while preserving only previously approved restart intent."""
         self._closed = True
+        for control in self._openface_requests.values():
+            control.cancel()
         if self._closing is None or (
             self._closing.done()
             and (self._closing.cancelled() or self._closing.exception() is not None)
@@ -1377,6 +1649,10 @@ class MirrorHost:
             return_exceptions=True,
         )
         results = await withdrawals
+        if self._openface_approvals:
+            await asyncio.gather(
+                *tuple(self._openface_approvals), return_exceptions=True
+            )
         if offers:
             await asyncio.gather(*offers, return_exceptions=True)
         for result in results:

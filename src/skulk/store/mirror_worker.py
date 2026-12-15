@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import threading
+import time
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -37,6 +38,7 @@ from foxlight_model_preservation.mirror_state import (
     policy_id,
 )
 from foxlight_model_preservation.models import TrustProfile
+from foxlight_model_preservation.openface_sharing import withdraw_all
 from foxlight_model_preservation.operations import (
     OperationControl,
     Progress,
@@ -47,6 +49,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from skulk.store.mirror_contracts import MirrorActivity, MirrorRequest
 from skulk.store.mirror_kits import KIT_FILENAME, KitSeal, seal_kit
+from skulk.store.mirror_openface import OpenFaceObservation
 from skulk.store.preservation_journal import PreservationHostError
 
 
@@ -130,6 +133,7 @@ class MirrorWorkerEvent(BaseModel):
     model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
     event: Literal["ready", "activity", "progress", "result", "error"]
     activity: MirrorActivity | None = None
+    openface: OpenFaceObservation | None = None
     policy_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     mirror_identity: tuple[int, int] | None = None
     manifest_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
@@ -220,6 +224,10 @@ def _configure(request: MirrorWorkerRequest, ledger: MirrorLedger) -> None:
         else None
     )
     with ledger.service_lock():
+        # Reconfiguration replaces the reviewed resource and transport policy.
+        # A future archive grant must never revive a dormant OpenFace offer.
+        if ledger.read().openface:
+            withdraw_all(ledger)
         ledger.update(
             lambda state: state.model_copy(
                 update={
@@ -341,6 +349,10 @@ def run_mirror_worker(request: MirrorWorkerRequest) -> int:
             recover_selection(ledger, decision.manifest_id, control=control)
         elif decision.kind == "run":
             with ledger.service_lock():
+                # A manual run has its own lifetime, independent of the
+                # standing grant the OpenFace review was bound to.
+                if decision.mode == "finite" and ledger.read().openface:
+                    withdraw_all(ledger)
                 ledger.update(lambda state: state.model_copy(update={"paused": False}))
 
             def prepared(port: int | None) -> None:
@@ -353,10 +365,22 @@ def run_mirror_worker(request: MirrorWorkerRequest) -> int:
                     )
                 )
 
+            latest: OpenFaceObservation | None = None
+
+            def observe_openface(ready: frozenset[str], paused: bool) -> None:
+                nonlocal latest
+                latest = OpenFaceObservation(
+                    ready=tuple(sorted(ready)),
+                    paused=paused,
+                    previous_ns=latest.observed_ns if latest else 0,
+                    observed_ns=time.monotonic_ns(),
+                )
+
             def observe(value: MirrorObservation) -> None:
                 _emit(
                     MirrorWorkerEvent(
                         event="activity",
+                        openface=latest if value.running else None,
                         activity=MirrorActivity.model_validate_json(
                             value.model_dump_json()
                         ),
@@ -371,6 +395,7 @@ def run_mirror_worker(request: MirrorWorkerRequest) -> int:
                 control=control,
                 prepared=prepared,
                 observe=observe,
+                observe_openface=observe_openface,
                 # The fixed outer source/frozen worker already owns a group
                 # and an EOF fence. Keep native daemons in that same group;
                 # a second Python supervisor would detach and require -m.
@@ -380,9 +405,22 @@ def run_mirror_worker(request: MirrorWorkerRequest) -> int:
             if decision.resume_expires is None:
                 raise ValueError("standing expiry required")
             with ledger.service_lock():
+                # Reject invalid extensions before narrowing any existing grant.
+                now = int(time.time())
+                if not now < decision.resume_expires <= now + 366 * 86400:
+                    raise ValueError("invalid standing expiry")
+                prior = ledger.read()
+                if prior.openface and (
+                    prior.restart is None
+                    or prior.restart.policy_id != policy_id(prior)
+                    or decision.resume_expires > prior.restart.expires
+                ):
+                    withdraw_all(ledger)
                 grant_restart(ledger, decision.resume_expires)
         elif decision.kind == "revoke_resume":
             with ledger.service_lock():
+                if ledger.read().openface:
+                    withdraw_all(ledger)
                 ledger.update(lambda state: state.model_copy(update={"restart": None}))
         elif decision.kind == "intake":
             # The core refuses beside a running controller (service lock) and

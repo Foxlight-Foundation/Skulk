@@ -669,9 +669,8 @@ async def test_an_operator_stop_at_any_admission_step_is_never_undone(
         else:
             # Hold the admission's own ledger read: the first one after its
             # internal stop, or the last one before it submits the resume.
-            wanted = 1 if point == "after_stop" else 2
+            wanted = "_admit" if point == "after_stop" else "_resume_admission"
             original_run = mirrors.storage.run
-            calls = 0
 
             def run(
                 action: Callable[[], T],
@@ -679,20 +678,17 @@ async def test_an_operator_stop_at_any_admission_step_is_never_undone(
                 discard: Callable[[T], None] | None = None,
                 _cleanup: bool = False,
             ) -> Awaitable[T]:
-                nonlocal calls
                 frame = inspect.currentframe()
                 caller = frame.f_back if frame is not None else None
-                if caller is not None and caller.f_code.co_name == "_admit":
-                    calls += 1
-                    if calls == wanted:
+                if caller is not None and caller.f_code.co_name == wanted:
 
-                        async def held() -> T:
-                            await hold()
-                            return await original_run(
-                                action, discard=discard, _cleanup=_cleanup
-                            )
+                    async def held() -> T:
+                        await hold()
+                        return await original_run(
+                            action, discard=discard, _cleanup=_cleanup
+                        )
 
-                        return held()
+                    return held()
                 return original_run(action, discard=discard, _cleanup=_cleanup)
 
             monkeypatch.setattr(mirrors.storage, "run", run)

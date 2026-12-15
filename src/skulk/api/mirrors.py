@@ -16,6 +16,7 @@ from skulk.store.mirror_contracts import (
     MirrorReview,
     MirrorSelection,
 )
+from skulk.store.mirror_openface import OpenFaceReply, OpenFaceRequest
 from skulk.store.preservation_contracts import Digest, Handle
 from skulk.store.preservation_host import PreservationHost
 
@@ -37,6 +38,20 @@ def install_mirror_routes(
         owner = await host(request)
         try:
             return await owner.mirrors.page(offset)
+        except (ValueError, OSError) as error:
+            raise refusal(error) from error
+
+    @router.post(
+        "/mirror/openface",
+        response_model=OpenFaceReply,
+        summary="Manage exact OpenFace offers on the existing mirror",
+        description="Operators can inspect public holdings, check one exact member against the built-in catalog, review held files offline and approve a public offer within the current BitTorrent grant. Only search and lookup may contact the catalog. Stop one or all offers without removing backups or stopping other sharing.",
+    )
+    async def openface(request: Request, body: OpenFaceRequest) -> OpenFaceReply:
+        """Use the operator gate before opening the managed mirror ledger."""
+        owner = await host(request)
+        try:
+            return await owner.mirrors.openface(body)
         except (ValueError, OSError) as error:
             raise refusal(error) from error
 
@@ -195,6 +210,7 @@ def install_mirror_routes(
 
     _ = (
         mirror,
+        openface,
         check_address,
         selection,
         review,

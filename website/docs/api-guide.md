@@ -7065,6 +7065,43 @@ kits and retained torrent metadata remain intact. Reported logical sizes are
 neither allocated storage nor a promise of reclaimed disk space. Clean stop
 continues to remove normal temporary work automatically.
 
+### Managed OpenFace controls
+
+Use **Sharing → OpenFace → Add a model** to choose a public copy that this
+host already shares over BitTorrent. **Check for a match** sends its repository
+name to OpenFace. A single exact match opens the review directly. Check the
+held files, public visibility, shared upload limits and expiry before choosing
+**Share on OpenFace**. Public peers can see the host's IP address and model
+name. **Stop** removes just that offer. **Stop all on OpenFace** keeps
+the backup and other sharing choices.
+
+A supported, configured host advertises `openface_sharing` on the first
+`GET /preservation/mirror` page. A client hides these controls if the marker
+is absent. Send `POST /preservation/mirror/openface` with `schema_version`
+equal to that marker (`sovereign.openface-sharing.v1`), a 64-character lowercase
+hex `owner_id` for correlation, `action` and the corresponding `input` object.
+Operator authorization is always required. Replies echo the version, caller
+and action and include a bounded `result`.
+
+| Action | Input and result |
+| --- | --- |
+| `read` | Empty object. Returns `available`, `can_add` and up to 32 choices with their live status. A paused offer remains visible and stoppable. |
+| `models` | Optional `offset` (0–100,000). Lists up to 32 eligible public members, their exact revisions, the catalog and `next_offset`. This read stays local. |
+| `search` | Supply `manifest`, `expected_source`, `request_id`, `offline`, `query`, `revision` and optional `offset` (0–10,000). Core compares the signed member's name and revision, then returns matching scopes and selection IDs. |
+| `lookup` | Supply `manifest`, `expected_source`, `request_id`, `offline` and `selection_id`. Checks the original listing and torrent metadata. Only search and lookup can contact the fixed catalog at `https://openface.co`. With `offline: true`, both operations use cached evidence only. |
+| `cancel` | Supply the pending metadata `request_id` for this caller. No other operation is cancelled. |
+| `review` | Supply `manifest`, `selection_id` and optional file `offset` (0–10,000). Rechecks saved metadata and maps the files by path, size and SHA-256. Returns coverage, up to 50 files, `next_offset`, upload limits, expiry and `plan_id`. |
+| `approve` | Supply the same `manifest`, `selection_id`, current `plan_id` and `public_peers: true`. Returns the accepted plan and `binding_id`. A changed review requires a new check. |
+| `files` | Supply `binding_id` and optional `offset` (0–10,000). Lists up to 50 held files with `next_offset` using the retained mapping. |
+| `stop`, `stop-all` | Supply `binding_id` for one offer or an empty object for all. Neither needs discovery or a current grant. A 409 `mirror_stop_incomplete` means withdrawal was recorded but live confirmation is pending. Retry the stop. |
+
+Approval briefly drains and resumes the same mirror. An operator Stop during
+this transition prevents automatic restart. The native worker checks the
+pieces before reporting **Sharing**. Ordinary restarts use the same expiry.
+Replacing the transport configuration, revoking or extending the standing
+grant, or starting a separate finite run ends prior OpenFace offers. Review
+the files again to share them under a new grant.
+
 ### Persistent public mirror controls
 
 Core owns one managed public mirror with up to 1,000 exact model selections.
@@ -7090,6 +7127,7 @@ historical work is never replayed.
 | Method | Path | Parameters and behavior |
 | --- | --- | --- |
 | GET | `/preservation/mirror` | Optional `offset` (0–1,000). Returns `MirrorPage`: configured/available observations, exact `policy_id`, actual resource/transport configuration (`egress_daily`/`egress_monthly` are `null` when uploads are uncapped), `usage` (bytes uploaded today and this month, bytes received today, by the current UTC day and month; a period that has ended reads as zero; counted even when uncapped), pause and standing-permission observations, live controller job/activity and up to twenty sorted model selections (each with `withheld`). `intake` is the saved standing intake policy (share mode, licences, definition version, withheld copies) or `null`. `follow_withdrawals`, up to 100 `withdrawal_advisories` and `withdrawal_advisory_count` report catalog withdrawals (see below). `dht_announcing` and `nostr_publishing` say what the owned controller announces now (only beside its HTTP server, so a native-only mirror reports `not_serving`); `announce_reasons` lists stable codes when announcing is off or limited (`no_public_url`, `announce_disclosure_required`, `not_serving`, `paused`, `dht_not_selected`, `dht_needs_plain_http_root_url`, `dht_unavailable` where the DHT runtime is not installed, `nostr_not_selected`). While a standing-intake admission is between steps, `controller_job_id` names the step in flight; stopping it ends the admission. `next_offset` pages models; pending, retained and removed tombstones are distinct. No network, verification of weight bytes or replay starts on read. |
+| POST | `/preservation/mirror/openface` | Operator only. Inspect, match, review, approve or stop an exact OpenFace offer on the managed mirror. See [OpenFace controls](#managed-openface-controls) for the request and permission rules. |
 | POST | `/preservation/mirror/check-address` | Best effort, from this host only. Fetch the configured `public_url`'s `/.well-known/sovereign/peers.json` with no redirects and plain HTTP allowed. Every connect and read uses only what remains of one thirty-second deadline, across all resolved addresses, and a timer interrupts the socket at the deadline so a trickling or close-delimited response still ends on time; TLS 1.2 or later, and report `MirrorAddressCheck`: `address`, `outcome` (`this_mirror`, `other_mirror`, `no_card`, `not_a_mirror`, `http_error`, `private_address`, `too_slow` or `unreachable`), `http_status` for `http_error`, and `best_effort: true`. The request goes to the owner's own address and to no third-party service; a private or loopback address is not contacted. `this_mirror` shows the address answers here; it cannot prove that people elsewhere can reach it. Nothing is saved, announced or started. Refuses `mirror_address_required` without a configured address, and `address_check_busy` while an earlier check's name lookup is still finishing. |
 | GET | `/preservation/mirror/models/{manifest_id}` | Exact signed digest. Returns `MirrorSelection`, independently of list pages and original Library copy records. `available: true, model: null` means unknown; unavailable/corrupt storage has `available: false`. Previously authenticated name/count/size hints do not replace current custody or byte verification. |
 | GET | `/preservation/mirror/models/{manifest_id}/review` | Authenticates the original retained manifest, accepted capture keys/threshold and every member's terms/notices without weight IO. Returns a complete `MirrorReview` within 48,000 encoded bytes or refuses entirely. This grants no recipient, registry, runtime or network authority; original opaque card data stays in the archive. |
