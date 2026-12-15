@@ -81,6 +81,10 @@ type ServiceProcessState = Literal[
 """Observed local owner process states, independent of desired selection."""
 
 _CHECK_SECONDS = 30.0
+# Periodic deep re-hash interval (in _CHECK_SECONDS ticks) for a running owner.
+# Every tick revalidates trust, revocations, manifest, and selection under lock;
+# every 20th tick (~10 min) also performs a full artifact + venv SHA-256 audit.
+_FULL_VERIFY_INTERVAL_CHECKS = 20
 _SHUTDOWN_SECONDS = 30.0
 # How long a tree that was ended by force is given to let go of its fence.
 _RELEASE_SECONDS = 5.0
@@ -261,7 +265,7 @@ class RuntimeService:
                     # before execution must not consume crash backoff.
                     async with self.selector.installer.locked_generation(
                         self.selection.runtime_digest, wait_for_ownership=True
-                    ):
+                    ) as (_, verified_host):
                         if self.selector.current() != self.selection:
                             raise ValueError("runtime selection changed")
                         RuntimeLock(self.root, "supervisor.lock").close()
@@ -275,6 +279,7 @@ class RuntimeService:
                         self._status("running")
                         waiter = asyncio.create_task(stopped.wait())
                         exited = asyncio.create_task(self.process.wait())
+                        periodic_checks = 0
                         while True:
                             done, _ = await asyncio.wait(
                                 (waiter, exited),
@@ -287,16 +292,22 @@ class RuntimeService:
                             if exited in done:
                                 failure = "owner_exited"
                                 break
+                            full_verify = (
+                                periodic_checks + 1
+                            ) % _FULL_VERIFY_INTERVAL_CHECKS == 0
                             try:
                                 async with self.selector.installer.locked_generation(
-                                    self.selection.runtime_digest
-                                ):
+                                    self.selection.runtime_digest,
+                                    verify_files=full_verify,
+                                    known_host=None if full_verify else verified_host,
+                                ) as (_, verified_host):
                                     if self.selector.current() != self.selection:
                                         raise ValueError("runtime selection changed")
                             except BlockingIOError:
                                 # Offline staging holds this same lock. This is
                                 # contention, not evidence that the owner failed.
                                 continue
+                            periodic_checks += 1
                             self._status("running")
             except BlockingIOError:
                 failure = "ownership_busy"
