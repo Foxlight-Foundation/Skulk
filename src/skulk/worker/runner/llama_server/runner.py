@@ -1420,15 +1420,24 @@ class Runner(ServedConcurrentDispatch):
             with httpx.Client(timeout=timeout) as client:
                 yield client
             return
-        with self._http_client_lock:
-            if self._http_client is None or self._http_client.is_closed:
-                self._http_client = _REAL_HTTPX_CLIENT(limits=_HTTP_POOL_LIMITS)
-            client = self._http_client
+        lock = cast(threading.Lock | None, getattr(self, "_http_client_lock", None))
+        if lock is None:
+            with _REAL_HTTPX_CLIENT(timeout=timeout) as client:
+                yield client
+            return
+        with lock:
+            client = cast(httpx.Client | None, getattr(self, "_http_client", None))
+            if client is None or client.is_closed:
+                client = _REAL_HTTPX_CLIENT(limits=_HTTP_POOL_LIMITS)
+                self._http_client = client
         yield client
 
     def _close_http_client(self) -> None:
-        with self._http_client_lock:
-            client = self._http_client
+        lock = cast(threading.Lock | None, getattr(self, "_http_client_lock", None))
+        if lock is None:
+            return
+        with lock:
+            client = cast(httpx.Client | None, getattr(self, "_http_client", None))
             self._http_client = None
         if client is not None:
             with contextlib.suppress(Exception):
