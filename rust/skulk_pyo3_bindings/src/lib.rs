@@ -166,8 +166,19 @@ fn main_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // The most verbose level any filter above lets through.
     log::set_max_level(log::LevelFilter::Debug);
     exit_safety::register_exit_hook(m)?;
+    // Cap Tokio worker threads: networking runs one libp2p swarm and one Zenoh
+    // session, so spawning 16-32 threads on high-core Apple Silicon / server
+    // hosts wastes thread stacks and causes cross-core contention.
+    let default_workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2);
+    let worker_threads = std::env::var("SKULK_TOKIO_WORKER_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default_workers);
     let mut builder = tokio::runtime::Builder::new_multi_thread();
-    builder.enable_all();
+    builder.worker_threads(worker_threads).enable_all();
     pyo3_async_runtimes::tokio::init(builder);
 
     // TODO: for now this is all NOT a submodule, but figure out how to make the submodule system

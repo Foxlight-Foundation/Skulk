@@ -65,7 +65,13 @@ class NetworkingHandle:
 
         If no peers are found that subscribe to this topic, throws `NoPeersSubscribedToTopicError` exception.
         """
+    def has_connected_peers(self) -> builtins.bool:
+        r"""
+        Lock-free check for whether the underlying libp2p swarm currently has
+        any connected peer.
+        """
     async def recv(self) -> PyFromSwarm: ...
+    async def recv_many(self, limit: builtins.int = 64) -> builtins.list[PyFromSwarm]: ...
 
 @typing.final
 class NoPeersSubscribedToTopicError(builtins.Exception):
@@ -141,6 +147,7 @@ class ZenohHandle:
         does not present the cluster's member certificate never count.
         """
     async def recv(self) -> ZenohMessage: ...
+    async def recv_many(self, limit: builtins.int = 64) -> builtins.list[ZenohMessage]: ...
 
 @typing.final
 class ZenohMessage:

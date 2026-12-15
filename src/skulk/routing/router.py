@@ -32,6 +32,7 @@ from skulk_pyo3_bindings import (
     NoPeersSubscribedToTopicError,
     PyFromSwarm,
     ZenohHandle,
+    ZenohMessage,
 )
 
 from skulk.extensions.host_network import (
@@ -1219,27 +1220,36 @@ class Router:
         downstream in the DATA topic's consumer, exactly as on gossipsub.
         """
         assert self._zenoh is not None
+        recv_many = cast(
+            Callable[[int], Awaitable[list[ZenohMessage]]] | None,
+            getattr(self._zenoh, "recv_many", None),
+        )
         try:
             while True:
-                message = await self._zenoh.recv()
-                # The sample key is data/<owner_node>; the TopicRouter is keyed by
-                # the bare topic, so strip the routing suffix to find it (#279
-                # Phase 2).
-                topic = message.topic.split("/", 1)[0]
-                if topic not in self.topic_routers:
-                    logger.warning(
-                        f"Received zenoh message on unknown or inactive topic "
-                        f"{message.topic}"
-                    )
-                    continue
-                # Vision delivery has its own bounded consumers so image decode
-                # or component backpressure cannot stall generated DATA receive.
-                if topic == VISION_MEDIA.topic:
-                    self._offer_vision_network_packet(message.data, None)
-                    continue
-                # No origin peer id on the zenoh data plane; the data plane does
-                # not use origin (output chunks never mutate State).
-                await self.topic_routers[topic].publish_bytes(message.data, None)
+                messages: list[ZenohMessage] = (
+                    await recv_many(64)
+                    if recv_many is not None
+                    else [await self._zenoh.recv()]
+                )
+                for message in messages:
+                    # The sample key is data/<owner_node>; the TopicRouter is keyed by
+                    # the bare topic, so strip the routing suffix to find it (#279
+                    # Phase 2).
+                    topic = message.topic.split("/", 1)[0]
+                    if topic not in self.topic_routers:
+                        logger.warning(
+                            f"Received zenoh message on unknown or inactive topic "
+                            f"{message.topic}"
+                        )
+                        continue
+                    # Vision delivery has its own bounded consumers so image decode
+                    # or component backpressure cannot stall generated DATA receive.
+                    if topic == VISION_MEDIA.topic:
+                        self._offer_vision_network_packet(message.data, None)
+                        continue
+                    # No origin peer id on the zenoh data plane; the data plane does
+                    # not use origin (output chunks never mutate State).
+                    await self.topic_routers[topic].publish_bytes(message.data, None)
         except Exception as exception:
             logger.opt(exception=exception).error(
                 "Zenoh data-plane receive loop terminated unexpectedly"
@@ -1290,53 +1300,64 @@ class Router:
         }
 
     async def _networking_recv(self):
+        recv_many = cast(
+            Callable[[int], Awaitable[list[PyFromSwarm]]] | None,
+            getattr(self._net, "recv_many", None),
+        )
         try:
             while True:
-                from_swarm = await self._net.recv()
-                logger.opt(lazy=True).debug("{}", lambda _m=from_swarm: _m)
-                match from_swarm:
-                    case PyFromSwarm.Message(origin, topic, data):
-                        logger.opt(lazy=True).trace(
-                            "Received message on {} from {} ({} bytes)",
-                            lambda _t=topic: _t,
-                            lambda _o=origin: _o,
-                            lambda _d=data: len(_d),
-                        )
-                        if topic not in self.topic_routers:
-                            logger.warning(
-                                f"Received message on unknown or inactive topic {topic}"
+                events: list[PyFromSwarm] = (
+                    await recv_many(64)
+                    if recv_many is not None
+                    else [await self._net.recv()]
+                )
+                for from_swarm in events:
+                    logger.opt(lazy=True).debug("{}", lambda _m=from_swarm: _m)
+                    match from_swarm:
+                        case PyFromSwarm.Message(origin, topic, data):
+                            logger.opt(lazy=True).trace(
+                                "Received message on {} from {} ({} bytes)",
+                                lambda _t=topic: _t,
+                                lambda _o=origin: _o,
+                                lambda _d=data: len(_d),
                             )
-                            continue
-                        if topic == VISION_MEDIA.topic:
-                            self._offer_vision_network_packet(data, origin)
-                            continue
-                        router = self.topic_routers[topic]
-                        await router.publish_bytes(data, origin)
-                    case PyFromSwarm.Connection():
-                        message = ConnectionMessage.from_update(from_swarm)
-                        logger.trace(
-                            f"Received message on connection_messages with payload {message}"
-                        )
-                        self._track_session_connection(message)
-                        had_peers = bool(self._connected_swarm_peers)
-                        if message.connected:
-                            self._connected_swarm_peers.add(str(message.node_id))
-                        else:
-                            self._connected_swarm_peers.discard(str(message.node_id))
-                        if not had_peers and self._connected_swarm_peers:
-                            # First connection after a peerless stretch: give
-                            # gossipsub subscription exchange its own grace
-                            # window before any mismatch warning can fire.
-                            self._telemetry_plane_observer.restart_no_peer_window()
-                        if CONNECTION_MESSAGES.topic in self.topic_routers:
-                            router = self.topic_routers[CONNECTION_MESSAGES.topic]
-                            assert router.topic.model_type == ConnectionMessage
-                            router = cast(TopicRouter[ConnectionMessage], router)
-                            await router.publish(message)
-                    case _:
-                        logger.critical(
-                            "failed to exhaustively check FromSwarm messages - logic error"
-                        )
+                            if topic not in self.topic_routers:
+                                logger.warning(
+                                    f"Received message on unknown or inactive topic {topic}"
+                                )
+                                continue
+                            if topic == VISION_MEDIA.topic:
+                                self._offer_vision_network_packet(data, origin)
+                                continue
+                            router = self.topic_routers[topic]
+                            await router.publish_bytes(data, origin)
+                        case PyFromSwarm.Connection():
+                            message = ConnectionMessage.from_update(from_swarm)
+                            logger.trace(
+                                f"Received message on connection_messages with payload {message}"
+                            )
+                            self._track_session_connection(message)
+                            had_peers = bool(self._connected_swarm_peers)
+                            if message.connected:
+                                self._connected_swarm_peers.add(str(message.node_id))
+                            else:
+                                self._connected_swarm_peers.discard(
+                                    str(message.node_id)
+                                )
+                            if not had_peers and self._connected_swarm_peers:
+                                # First connection after a peerless stretch: give
+                                # gossipsub subscription exchange its own grace
+                                # window before any mismatch warning can fire.
+                                self._telemetry_plane_observer.restart_no_peer_window()
+                            if CONNECTION_MESSAGES.topic in self.topic_routers:
+                                router = self.topic_routers[CONNECTION_MESSAGES.topic]
+                                assert router.topic.model_type == ConnectionMessage
+                                router = cast(TopicRouter[ConnectionMessage], router)
+                                await router.publish(message)
+                        case _:
+                            logger.critical(
+                                "failed to exhaustively check FromSwarm messages - logic error"
+                            )
         except Exception as exception:
             logger.opt(exception=exception).error(
                 "Gossipsub receive loop terminated unexpectedly"
@@ -1406,6 +1427,16 @@ class Router:
                 logger.warning(
                     "Sending overlarge payload, network performance may be temporarily degraded"
                 )
+            has_peers = cast(
+                Callable[[], bool] | None,
+                getattr(self._net, "has_connected_peers", None),
+            )
+            if has_peers is not None and not has_peers():
+                if telemetry:
+                    self._telemetry_plane_observer.record_no_peer_publish(
+                        peers_connected=False
+                    )
+                return
             await self._net.gossipsub_publish(packet.topic, packet.data)
             if telemetry:
                 self._telemetry_plane_observer.record_published(len(packet.data))
