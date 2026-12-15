@@ -90,7 +90,7 @@ class TypedTopic[T: CamelCaseModel]:
     def deserialize(self, b: bytes) -> T:
         if self.deserializer is not None:
             return self.deserializer(b)
-        return self.model_type.model_validate_json(b.decode("utf-8"))
+        return self.model_type.model_validate_json(b)
 
 
 GLOBAL_EVENTS = TypedTopic(
@@ -100,7 +100,10 @@ LOCAL_EVENTS = TypedTopic(
     "local_events", PublishPolicy.Always, MessagePlane.Control, LocalForwarderEvent
 )
 LOCAL_EVENT_RECEIPTS = TypedTopic(
-    "local_event_receipts", PublishPolicy.Always, MessagePlane.Control, LocalEventReceipt
+    "local_event_receipts",
+    PublishPolicy.Always,
+    MessagePlane.Control,
+    LocalEventReceipt,
 )
 COMMANDS = TypedTopic(
     "commands", PublishPolicy.Always, MessagePlane.Control, ForwarderCommand

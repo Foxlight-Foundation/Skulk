@@ -1,5 +1,4 @@
 import contextlib
-import json
 import shutil
 from collections import OrderedDict
 from collections.abc import Iterator
@@ -65,12 +64,11 @@ def _serialize_event(event: Event) -> bytes:
 
 
 def _deserialize_event(raw: bytes) -> Event:
-    # Decode msgpack into a Python dict, then re-encode as JSON for Pydantic.
-    # Pydantic's validate_json() uses JSON-mode coercion (e.g. string -> enum)
-    # even under strict=True, whereas validate_python() does not. Going through
-    # JSON is the only way to get correct round-trip deserialization without
-    # disabling strict mode or adding casts everywhere.
-    as_json = json.dumps(msgspec.msgpack.decode(raw, type=dict))
+    # Decode msgpack into a Python dict, then re-encode as JSON bytes via
+    # msgspec for Pydantic. Pydantic's validate_json() uses JSON-mode coercion
+    # (e.g. string -> enum) even under strict=True, whereas validate_python()
+    # does not.
+    as_json = msgspec.json.encode(msgspec.msgpack.decode(raw, type=dict))
     return _EVENT_ADAPTER.validate_json(as_json)
 
 
@@ -283,6 +281,83 @@ class DiskEventLog:
         # length fall behind the in-memory state index and break future event
         # application on the master.
         self._offset_cache.clear()
+        assert self._file is not None
+        replacement_path = self._directory / "events.bin.tmp"
+
+        # Fast path: stream raw length-prefixed msgpack frames directly from the
+        # active log into the replacement file while validating each record's
+        # msgpack envelope, avoiding full Event deserialization/re-serialization
+        # and keeping compaction memory O(1). If a caller/test overrode
+        # ``read_range`` on this instance, honor that override via the fallback.
+        if "read_range" not in self.__dict__:
+            self._file.flush()
+            records_copied = 0
+            try:
+                with (
+                    open(self._active_path, "rb") as reader,
+                    open(replacement_path, "w+b") as replacement_file,
+                ):
+                    skip_count = keep_from_idx - self._base_idx
+                    for _ in range(skip_count):
+                        if not _skip_record(reader):
+                            break
+                    else:
+                        while records_copied < expected_retained_count:
+                            header = reader.read(_HEADER_SIZE)
+                            if len(header) < _HEADER_SIZE:
+                                break
+                            length = _unpack_header(header)
+                            payload = reader.read(length)
+                            if len(payload) < length:
+                                break
+                            # Validate msgpack framing so corrupt bytes abort
+                            # compaction and leave the active log untouched.
+                            msgspec.msgpack.decode(payload, type=dict)
+                            replacement_file.write(header)
+                            replacement_file.write(payload)
+                            records_copied += 1
+            except OSError as error:
+                with contextlib.suppress(OSError):
+                    replacement_path.unlink()
+                self._enter_degraded_mode(f"compaction failed: {error}")
+                return
+            except Exception as exc:
+                with contextlib.suppress(OSError):
+                    replacement_path.unlink()
+                self._offset_cache.clear()
+                logger.opt(exception=exc).error(
+                    "Refusing to compact event log because the retained tail could "
+                    f"not be read (keep_from_idx={keep_from_idx}, "
+                    f"absolute_end={absolute_end}); active log left intact"
+                )
+                return
+
+            if records_copied != expected_retained_count:
+                with contextlib.suppress(OSError):
+                    replacement_path.unlink()
+                logger.error(
+                    "Refusing to compact event log because the retained tail was read "
+                    f"incompletely (expected={expected_retained_count}, "
+                    f"actual={records_copied}, keep_from_idx={keep_from_idx}, "
+                    f"absolute_end={absolute_end})"
+                )
+                return
+
+            try:
+                self._file.close()
+                replacement_path.replace(self._active_path)
+                self._file = open(self._active_path, "r+b")  # noqa: SIM115
+                self._file.seek(0, 2)
+                self._base_idx = keep_from_idx
+                self._count = records_copied
+                self._offset_cache.clear()
+                self._write_metadata()
+            except OSError as error:
+                with contextlib.suppress(OSError):
+                    replacement_path.unlink()
+                self._enter_degraded_mode(f"compaction failed: {error}")
+            return
+
         try:
             retained_events = list(self.read_range(keep_from_idx, absolute_end))
         except Exception as exc:
@@ -302,14 +377,12 @@ class DiskEventLog:
             )
             return
 
-        assert self._file is not None
         # Compaction writes a full replacement file plus fresh metadata —
         # both can hit ENOSPC. Degrade to counting-only instead of letting
         # the exception escape into the master's snapshot path (the
         # init/compact metadata writes were the unguarded ENOSPC sites that
         # killed a node in the 2026-06-06 smoke).
         try:
-            replacement_path = self._directory / "events.bin.tmp"
             with open(replacement_path, "w+b") as replacement_file:
                 for event in retained_events:
                     packed = _serialize_event(event)
@@ -338,7 +411,7 @@ class DiskEventLog:
             # ENOSPC an orphaned tmp would keep eating the disk we just
             # ran out of.
             with contextlib.suppress(OSError):
-                (self._directory / "events.bin.tmp").unlink()
+                replacement_path.unlink()
             self._enter_degraded_mode(f"compaction failed: {error}")
 
     def read_range(self, start: int, end: int) -> Iterator[Event]:

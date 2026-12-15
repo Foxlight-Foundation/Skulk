@@ -1,4 +1,4 @@
-from typing import Literal, Self, final
+from typing import Annotated, Literal, Self, final
 from uuid import UUID
 
 from pydantic import ConfigDict, Field, JsonValue, field_validator, model_validator
@@ -53,7 +53,11 @@ from skulk.shared.types.worker.instances import (
     InstanceMeta,
 )
 from skulk.shared.types.worker.shards import Sharding, ShardMetadata
-from skulk.utils.pydantic_ext import CamelCaseModel, TaggedModel
+from skulk.utils.pydantic_ext import (
+    CamelCaseModel,
+    TaggedModel,
+    tagged_union_dispatch,
+)
 
 
 class BaseCommand(TaggedModel):
@@ -120,8 +124,12 @@ class MusicEditing(BaseCommand):
 
     model_config = ConfigDict(frozen=True)
 
-    task_params: MusicEditingTaskParams = Field(description="Frozen source, caption, lyrics, seed and edit extent.")
-    owner_node: NodeId = Field(description="API retaining the context and completed result.")
+    task_params: MusicEditingTaskParams = Field(
+        description="Frozen source, caption, lyrics, seed and edit extent."
+    )
+    owner_node: NodeId = Field(
+        description="API retaining the context and completed result."
+    )
 
 
 @final
@@ -181,9 +189,12 @@ class PrepareAceStep(BaseCommand):
     package_sha256: str = Field(
         pattern=r"^[a-f0-9]{64}$", description="Exact built-in complete package digest."
     )
-    device: NativeMusicDevice = Field(description="Explicit requested native math lane.")
+    device: NativeMusicDevice = Field(
+        description="Explicit requested native math lane."
+    )
     expires_at: float = Field(
-        gt=0, allow_inf_nan=False,
+        gt=0,
+        allow_inf_nan=False,
         description="Original absolute Unix mount deadline, including all candidate attempts and queue time; the master additionally caps work at thirty minutes.",
     )
 
@@ -250,9 +261,7 @@ class ChangeEnginePackage(BaseCommand):
         pattern=ENGINE_ID_PATTERN,
         description="The publisher.engine identity of the package.",
     )
-    lane: EnginePackageLane = Field(
-        description="The accelerator class of the package."
-    )
+    lane: EnginePackageLane = Field(description="The accelerator class of the package.")
     action: EnginePackageAction = Field(description="What the node is asked to do.")
     build: str | None = Field(
         default=None,
@@ -288,15 +297,15 @@ class SetEnginePackagePin(BaseCommand):
 
     model_config = ConfigDict(frozen=True)
 
-    node_id: NodeId = Field(description="The node whose package lane is pinned or unpinned.")
+    node_id: NodeId = Field(
+        description="The node whose package lane is pinned or unpinned."
+    )
     engine_id: str = Field(
         max_length=64,
         pattern=ENGINE_ID_PATTERN,
         description="The publisher.engine identity.",
     )
-    lane: EnginePackageLane = Field(
-        description="The accelerator class of the package."
-    )
+    lane: EnginePackageLane = Field(description="The accelerator class of the package.")
     pinned_build: str | None = Field(
         default=None,
         pattern=ENGINE_BUILD_PATTERN,
@@ -463,7 +472,10 @@ class SetModelEngineOptions(BaseCommand):
     def _require_well_formed_options(
         cls, value: dict[str, JsonValue] | None
     ) -> dict[str, JsonValue] | None:
-        if value is not None and (problem := engine_options_value_problem(value)) is not None:
+        if (
+            value is not None
+            and (problem := engine_options_value_problem(value)) is not None
+        ):
             raise ValueError(problem)
         return value
 
@@ -537,7 +549,10 @@ class PlaceInstance(BaseCommand):
     def _require_well_formed_launch_options(
         cls, value: dict[str, JsonValue] | None
     ) -> dict[str, JsonValue] | None:
-        if value is not None and (problem := engine_options_value_problem(value)) is not None:
+        if (
+            value is not None
+            and (problem := engine_options_value_problem(value)) is not None
+        ):
             raise ValueError(problem)
         return value
 
@@ -789,9 +804,12 @@ Command = (
 )
 
 
+WireCommand = Annotated[Command, tagged_union_dispatch(Command)]
+
+
 class ForwarderCommand(CamelCaseModel):
     origin: SystemId
-    command: Command
+    command: WireCommand
 
 
 class ForwarderDownloadCommand(CamelCaseModel):
