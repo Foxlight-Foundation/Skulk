@@ -660,6 +660,14 @@ class BatchGenerator(InferenceGenerator):
 
     def agree_on_tasks(self) -> None:
         """Agree between all ranks about the task ordering (some may have received in different order or not at all)."""
+        if self.group is None:
+            # Single-node fast path: avoid per-token MLX array allocation,
+            # host sync, and 3 diagnostic IPCs when no distributed group exists.
+            if not self._maybe_queue:
+                return
+            self._queue.extend(self._maybe_queue)
+            self._maybe_queue.clear()
+            return
         with runner_phase(
             "task_agreement",
             detail="batch_mx_all_gather_tasks",
@@ -692,6 +700,20 @@ class BatchGenerator(InferenceGenerator):
                     event="batch_cancel_pipe_observed",
                     task_id=task_id,
                 )
+
+        if self.group is None:
+            if has_cancel_all:
+                self._cancelled_tasks.add(CANCEL_ALL_TASKS)
+            if self._maybe_cancel:
+                agreed = list(self._maybe_cancel)
+                self._cancelled_tasks.update(task.task_id for task in agreed)
+                self._maybe_cancel.clear()
+                record_runner_phase(
+                    "cancel_observed",
+                    event="batch_cancellations_agreed",
+                    attrs={"task_ids": [str(task.task_id) for task in agreed]},
+                )
+            return
 
         if mx_any(has_cancel_all, self.group):
             self._cancelled_tasks.add(CANCEL_ALL_TASKS)

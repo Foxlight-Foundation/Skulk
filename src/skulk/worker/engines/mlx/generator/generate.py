@@ -1191,9 +1191,9 @@ def _stream_generate_without_lookahead(
                 for processor in logits_processors:
                     logits = processor(token_history, logits)
             quantize_cache_fn(prompt_cache)
-            logprobs = logits.astype(mx.float32) - mx.logsumexp(
-                logits.astype(mx.float32), keepdims=True
-            )
+            # Cast logits to float32 once rather than twice per token.
+            logits_f32 = logits.astype(mx.float32)
+            logprobs = logits_f32 - mx.logsumexp(logits_f32, keepdims=True)
             if token_decider:
                 sampled = sampler(logprobs)
                 mx.eval(sampled, logprobs)
