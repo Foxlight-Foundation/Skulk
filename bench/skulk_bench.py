@@ -42,6 +42,10 @@ from harness import (
     wait_for_instance_ready,
 )
 from loguru import logger
+from streaming_metrics import (
+    sample_local_skulk_rss,
+    summarize_concurrent_batch,
+)
 from transformers import AutoTokenizer
 
 # Monkey-patch for transformers 5.x compatibility
@@ -142,15 +146,44 @@ def parse_int_list(values: list[str]) -> list[int]:
 
 
 def run_one_completion(
-    client: SkulkClient, model_id: str, pp_hint: int, tg: int, prompt_sizer: PromptSizer
+    client: SkulkClient,
+    model_id: str,
+    pp_hint: int,
+    tg: int,
+    prompt_sizer: PromptSizer,
+    *,
+    stream: bool = False,
+    prebuilt_prompt: tuple[str, int] | None = None,
 ) -> tuple[dict[str, Any], int]:
-    content, pp_tokens = prompt_sizer.build(pp_hint)
+    content, pp_tokens = (
+        prebuilt_prompt if prebuilt_prompt is not None else prompt_sizer.build(pp_hint)
+    )
     payload: dict[str, Any] = {
         "model": model_id,
         "messages": [{"role": "user", "content": content}],
-        "stream": False,
+        "stream": stream,
         "max_tokens": tg,
     }
+
+    if stream:
+        metrics = client.post_streaming_chat_completions(payload)
+        return {
+            "elapsed_s": metrics.elapsed_s,
+            "output_text_preview": metrics.output_text_preview,
+            "stream": True,
+            "streaming_metrics": metrics.to_dict(),
+            "stats": {
+                "prompt_tps": (
+                    (metrics.prompt_tokens or pp_tokens) / (metrics.ttft_ms / 1000.0)
+                    if metrics.ttft_ms and metrics.ttft_ms > 0
+                    else 0.0
+                ),
+                "generation_tps": metrics.effective_tps,
+                "prompt_tokens": metrics.prompt_tokens or pp_tokens,
+                "generation_tokens": metrics.completion_tokens,
+                "peak_memory_usage": {"inBytes": 0},
+            },
+        }, pp_tokens
 
     t0 = time.perf_counter()
     out = client.post_bench_chat_completions(payload)
@@ -167,6 +200,7 @@ def run_one_completion(
     return {
         "elapsed_s": elapsed,
         "output_text_preview": preview,
+        "stream": False,
         "stats": stats,
     }, pp_tokens
 
@@ -279,6 +313,16 @@ def main() -> int:
         action="store_true",
         help="Force all pp×tg combinations (cartesian product) even when lists have equal length.",
     )
+    ap.add_argument(
+        "--stream",
+        action="store_true",
+        help="Benchmark SSE streaming via /v1/chat/completions and record TTFT + ITL percentiles.",
+    )
+    ap.add_argument(
+        "--measure-local-rss",
+        action="store_true",
+        help="Sample local Skulk process-tree RSS (node + runners) alongside each run.",
+    )
     args = ap.parse_args()
 
     pp_list = parse_int_list(args.pp)
@@ -314,7 +358,9 @@ def main() -> int:
 
     try:
         prompt_sizer = PromptSizer(tokenizer)
-        logger.debug(f"[skulk-bench] loaded tokenizer: {full_model_id} for prompt sizer")
+        logger.debug(
+            f"[skulk-bench] loaded tokenizer: {full_model_id} for prompt sizer"
+        )
     except Exception:
         logger.error("[skulk-bench] tokenizer usable but prompt sizing failed")
         raise
@@ -380,6 +426,7 @@ def main() -> int:
         )
 
         client.request_json("POST", "/instance", body={"instance": instance})
+        ready_t0 = time.perf_counter()
         try:
             wait_for_instance_ready(client, instance_id)
         except (RuntimeError, TimeoutError) as e:
@@ -387,13 +434,33 @@ def main() -> int:
             with contextlib.suppress(SkulkHttpError):
                 client.request_json("DELETE", f"/instance/{instance_id}")
             continue
+        instance_ready_s = time.perf_counter() - ready_t0
+        logger.info(f"Instance ready in {instance_ready_s:.2f}s")
 
         time.sleep(1)
 
         try:
+            prompt_cache: dict[int, tuple[str, int]] = {}
+
+            def _get_prebuilt_prompt(
+                target_pp: int,
+                _cache: dict[int, tuple[str, int]] = prompt_cache,
+            ) -> tuple[str, int]:
+                cached = _cache.get(target_pp)
+                if cached is None:
+                    cached = prompt_sizer.build(target_pp)
+                    _cache[target_pp] = cached
+                return cached
+
             for i in range(args.warmup):
                 run_one_completion(
-                    client, full_model_id, pp_list[0], tg_list[0], prompt_sizer
+                    client,
+                    full_model_id,
+                    pp_list[0],
+                    tg_list[0],
+                    prompt_sizer,
+                    stream=args.stream,
+                    prebuilt_prompt=_get_prebuilt_prompt(pp_list[0]),
                 )
                 logger.debug(f"  warmup {i + 1}/{args.warmup} done")
 
@@ -405,6 +472,7 @@ def main() -> int:
                 pp_tg_pairs = list(zip(pp_list, tg_list, strict=True))
 
             for pp, tg in pp_tg_pairs:
+                prebuilt = _get_prebuilt_prompt(pp)
                 for concurrency in concurrency_list:
                     logger.info(f"--- pp={pp} tg={tg} concurrency={concurrency} ---")
                     runs: list[dict[str, Any]] = []
@@ -415,11 +483,24 @@ def main() -> int:
                             # Sequential: single request
                             try:
                                 row, actual_pp_tokens = run_one_completion(
-                                    client, full_model_id, pp, tg, prompt_sizer
+                                    client,
+                                    full_model_id,
+                                    pp,
+                                    tg,
+                                    prompt_sizer,
+                                    stream=args.stream,
+                                    prebuilt_prompt=prebuilt,
                                 )
                             except Exception as e:
                                 logger.error(e)
                                 continue
+                            rss_extra = (
+                                {
+                                    "local_process_tree_rss": sample_local_skulk_rss().to_dict()
+                                }
+                                if args.measure_local_rss
+                                else {}
+                            )
                             row.update(
                                 {
                                     "model_short_id": short_id,
@@ -428,10 +509,12 @@ def main() -> int:
                                     "placement_instance_meta": instance_meta,
                                     "placement_nodes": n_nodes,
                                     "instance_id": instance_id,
+                                    "instance_ready_s": instance_ready_s,
                                     "pp_tokens": actual_pp_tokens,
                                     "tg": tg,
                                     "repeat_index": r,
                                     "concurrency": 1,
+                                    **rss_extra,
                                     **(
                                         {"download_duration_s": download_duration_s}
                                         if download_duration_s is not None
@@ -448,15 +531,26 @@ def main() -> int:
                             batch_errors = 0
 
                             def _run_concurrent(
-                                idx: int, *, _pp: int = pp, _tg: int = tg
+                                idx: int,
+                                *,
+                                _pp: int = pp,
+                                _tg: int = tg,
+                                _prebuilt: tuple[str, int] = prebuilt,
                             ) -> tuple[dict[str, Any], int]:
                                 c = SkulkClient(
                                     args.host, args.port, timeout_s=args.timeout
                                 )
                                 return run_one_completion(
-                                    c, full_model_id, _pp, _tg, prompt_sizer
+                                    c,
+                                    full_model_id,
+                                    _pp,
+                                    _tg,
+                                    prompt_sizer,
+                                    stream=args.stream,
+                                    prebuilt_prompt=_prebuilt,
                                 )
 
+                            batch_t0 = time.perf_counter()
                             with ThreadPoolExecutor(max_workers=concurrency) as pool:
                                 futures = {
                                     pool.submit(_run_concurrent, i): i
@@ -468,6 +562,51 @@ def main() -> int:
                                     except Exception as e:
                                         logger.error(f"Concurrent request failed: {e}")
                                         batch_errors += 1
+                            batch_wall_clock_s = time.perf_counter() - batch_t0
+
+                            rss_extra = (
+                                {
+                                    "local_process_tree_rss": sample_local_skulk_rss().to_dict()
+                                }
+                                if args.measure_local_rss
+                                else {}
+                            )
+                            summary = summarize_concurrent_batch(
+                                concurrency=concurrency,
+                                batch_wall_clock_s=batch_wall_clock_s,
+                                completion_tokens_per_request=[
+                                    int(x["stats"]["generation_tokens"])
+                                    for x, _ in batch_results
+                                    if x.get("stats")
+                                ],
+                                per_request_tps=[
+                                    float(x["stats"]["generation_tps"])
+                                    for x, _ in batch_results
+                                    if x.get("stats")
+                                ],
+                                errors=batch_errors,
+                                ttft_samples_ms=[
+                                    float(x["streaming_metrics"]["ttft_ms"])
+                                    for x, _ in batch_results
+                                    if x.get("streaming_metrics")
+                                    and x["streaming_metrics"].get("ttft_ms")
+                                    is not None
+                                ],
+                                itl_p95_samples_ms=[
+                                    float(x["streaming_metrics"]["itl_p95_ms"])
+                                    for x, _ in batch_results
+                                    if x.get("streaming_metrics")
+                                    and x["streaming_metrics"].get("itl_p95_ms")
+                                    is not None
+                                ],
+                                itl_p99_samples_ms=[
+                                    float(x["streaming_metrics"]["itl_p99_ms"])
+                                    for x, _ in batch_results
+                                    if x.get("streaming_metrics")
+                                    and x["streaming_metrics"].get("itl_p99_ms")
+                                    is not None
+                                ],
+                            )
 
                             for idx, (row, actual_pp_tokens) in enumerate(
                                 batch_results
@@ -480,11 +619,14 @@ def main() -> int:
                                         "placement_instance_meta": instance_meta,
                                         "placement_nodes": n_nodes,
                                         "instance_id": instance_id,
+                                        "instance_ready_s": instance_ready_s,
                                         "pp_tokens": actual_pp_tokens,
                                         "tg": tg,
                                         "repeat_index": r,
                                         "concurrency": concurrency,
                                         "concurrent_index": idx,
+                                        "batch_summary": summary.to_dict(),
+                                        **rss_extra,
                                         **(
                                             {"download_duration_s": download_duration_s}
                                             if download_duration_s is not None
@@ -496,26 +638,25 @@ def main() -> int:
                                 all_rows.append(row)
 
                             if batch_results:
-                                valid_gen_tps = [
-                                    x["stats"]["generation_tps"]
-                                    for x, _ in batch_results
-                                    if x["stats"]["generation_tps"] > 0
-                                ]
-                                per_req_tps = (
-                                    mean(valid_gen_tps) if valid_gen_tps else 0.0
-                                )
-                                agg_gen_tps = per_req_tps * concurrency
                                 logger.info(
                                     f"[concurrent {concurrency}x]  "
-                                    f"agg_gen_tps={agg_gen_tps:.2f}  "
-                                    f"per_req_tps={per_req_tps:.2f}  "
+                                    f"wall_agg_gen_tps={summary.wall_agg_gen_tps:.2f}  "
+                                    f"per_req_tps={summary.per_request_mean_tps:.2f}  "
+                                    f"wall_s={summary.batch_wall_clock_s:.2f}  "
                                     f"errors={batch_errors}"
                                 )
 
                     if runs:
                         prompt_tps = mean(x["stats"]["prompt_tps"] for x in runs)
                         per_req_tps = mean(x["stats"]["generation_tps"] for x in runs)
-                        gen_tps = per_req_tps * concurrency
+                        wall_agg_samples = [
+                            x["batch_summary"]["wall_agg_gen_tps"]
+                            for x in runs
+                            if "batch_summary" in x
+                        ]
+                        gen_tps = (
+                            mean(wall_agg_samples) if wall_agg_samples else per_req_tps
+                        )
                         ptok = mean(x["stats"]["prompt_tokens"] for x in runs)
                         gtok = mean(x["stats"]["generation_tokens"] for x in runs)
                         peak = mean(
