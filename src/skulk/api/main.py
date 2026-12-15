@@ -2336,6 +2336,8 @@ class API:
 
         self.paused: bool = False
         self.paused_ev: anyio.Event = anyio.Event()
+        self._cached_state_dump_ref: State | None = None
+        self._cached_state_dump_dict: dict[str, object] | None = None
 
         self.app = _create_fastapi_app()
 
@@ -7075,9 +7077,26 @@ class API:
         effective_downloads = self._telemetry_view.effective_downloads(
             self.state.downloads
         )
-        payload = self.state.model_copy(
-            update={"downloads": effective_downloads}
-        ).model_dump(mode="json", by_alias=True)
+        # ``State`` is frozen/immutable: cache its base JSON dict by object
+        # identity so 1 Hz dashboard polls skip re-dumping instances, runners,
+        # tasks, topology, and embedded ModelCards whenever State is unchanged.
+        if (
+            self._cached_state_dump_ref is self.state
+            and self._cached_state_dump_dict is not None
+        ):
+            base_payload = self._cached_state_dump_dict
+        else:
+            base_payload = self.state.model_dump(mode="json", by_alias=True)
+            self._cached_state_dump_ref = self.state
+            self._cached_state_dump_dict = base_payload
+        payload: dict[str, object] = dict(base_payload)
+        if effective_downloads is not self.state.downloads:
+            payload["downloads"] = {
+                str(node_id): [
+                    entry.model_dump(mode="json", by_alias=True) for entry in entries
+                ]
+                for node_id, entries in effective_downloads.items()
+            }
         payload["nodeMemory"] = {
             str(node_id): usage.model_dump(mode="json", by_alias=True)
             for node_id, usage in self._telemetry_view.node_memory.items()
