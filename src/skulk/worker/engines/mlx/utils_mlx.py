@@ -143,6 +143,8 @@ _QWEN_CONVERTED_NORM_SUFFIXES = (
     ".k_norm.weight",
 )
 _VLM_LOAD_PATCH_LOCK = threading.Lock()
+
+
 def _has_mlx_safetensors(model_path: Path) -> bool:
     """Return whether a local model bundle contains converted MLX weights."""
     for weight_path in sorted(model_path.glob("*.safetensors")):
@@ -240,9 +242,7 @@ def _install_converted_qwen_norm_guard(
         sanitize_key,
     )
     type.__setattr__(model_class, "sanitize", guarded)
-    logger.info(
-        "Applying the mlx-vlm 0.6.5 converted-Qwen norm sanitizer guard"
-    )
+    logger.info("Applying the mlx-vlm 0.6.5 converted-Qwen norm sanitizer guard")
     return model_class, original
 
 
@@ -394,8 +394,7 @@ class _VlmModelWrapper(nn.Module):
         language_model = getattr(inner, "language_model", None)
         if not isinstance(language_model, nn.Module):
             raise ValueError(
-                "Native vision model does not expose a tensor-shardable "
-                "language model"
+                "Native vision model does not expose a tensor-shardable language model"
             )
         return language_model
 
@@ -676,6 +675,10 @@ def load_mlx_items(
     on_timeout: TimeoutCallback | None,
     on_layer_loaded: LayerLoadedCallback | None,
 ) -> "tuple[Model, TokenizerWrapper, VisionProcessor | None, dict[str, mx.array] | None, object | None]":
+    # Bound MLX's freed-buffer cache BEFORE loading/sharding so intermediate
+    # unsharded tensors freed layer-by-layer do not inflate peak RAM.
+    limit_mlx_buffer_cache()
+
     if group is None:
         logger.info(f"Single device used for {bound_instance.instance}")
         card = bound_instance.bound_shard.model_card
@@ -1135,7 +1138,6 @@ def load_tokenizer_for_model_id(
         else:
             tokenizer.eos_token_ids = [gemma_eos_id, gemma_end_of_turn_id]
 
-
     # Llama 3.1+ ends a tool-calling turn with <|eom_id|> ("end of message",
     # handing off to a tool) and a user-facing turn with <|eot_id|> ("end of
     # turn"). Only <|eot_id|> reaches us from tokenizer_config, because
@@ -1218,9 +1220,7 @@ def load_tokenizer_for_model_id(
         # inside arguments or prose, which would truncate a valid call. The
         # sentinel can never occur in detokenized text, so the block closes
         # only at end of generation.
-        object.__setattr__(
-            tokenizer, "_tool_call_end", _MISTRAL_IMPOSSIBLE_END
-        )
+        object.__setattr__(tokenizer, "_tool_call_end", _MISTRAL_IMPOSSIBLE_END)
         object.__setattr__(tokenizer, "_tool_parser", _mistral_with_fallback)
 
     if (
@@ -1272,7 +1272,8 @@ def _normalize_mistral_tool_call_ids(messages: list[dict[str, Any]]) -> None:
         if isinstance(tool_calls, list):
             for tool_call in tool_calls:  # pyright: ignore[reportUnknownVariableType]
                 if isinstance(tool_call, dict) and isinstance(
-                    tool_call.get("id"), str  # pyright: ignore[reportUnknownMemberType]
+                    tool_call.get("id"),
+                    str,  # pyright: ignore[reportUnknownMemberType]
                 ):
                     tool_call["id"] = _mistral_tool_call_id(
                         cast("str", tool_call["id"])
@@ -1878,7 +1879,10 @@ def _parse_gemma4_tool_calls(text: str) -> list[dict[str, Any]]:
     from skulk.worker.runner.llm_inference.tool_text_parser import gemma4_calls
 
     results: list[dict[str, Any]] = [
-        {"name": item.name, "arguments": cast(dict[str, object], json.loads(item.arguments))}
+        {
+            "name": item.name,
+            "arguments": cast(dict[str, object], json.loads(item.arguments)),
+        }
         for item in gemma4_calls(text)
     ]
     if not results:
@@ -1942,6 +1946,7 @@ def mx_all_gather_tasks(
         Agreed local task objects in canonical order and candidates not yet
         observed on every rank.
     """
+
     def encode_task_id(task_id: TaskId) -> list[int]:
         utf8_task_id = task_id.encode()
         return [

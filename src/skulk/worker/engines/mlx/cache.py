@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import sys
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Protocol, cast
@@ -46,19 +47,44 @@ if TYPE_CHECKING:
     from mlx_vlm.models.cache import RotatingKVCache as VlmRotatingKVCache
 
     from skulk.worker.engines.mlx.vision import MediaRegion
-else:
+
+
+def _arrays_cache_types() -> tuple[type[object], ...]:
+    """Return active ``ArraysCache`` classes without eagerly importing ``mlx_vlm``."""
+    vlm_cache = sys.modules.get("mlx_vlm.models.cache")
+    if vlm_cache is not None:
+        vlm_cls: object = getattr(vlm_cache, "ArraysCache", None)
+        if isinstance(vlm_cls, type):
+            return (ArraysCache, vlm_cls)
+    return (ArraysCache,)
+
+
+def _rotating_cache_types() -> tuple[type[object], ...]:
+    """Return active ``RotatingKVCache`` classes without eagerly importing ``mlx_vlm``."""
+    vlm_cache = sys.modules.get("mlx_vlm.models.cache")
+    if vlm_cache is not None:
+        vlm_cls: object = getattr(vlm_cache, "RotatingKVCache", None)
+        if isinstance(vlm_cls, type):
+            return (RotatingKVCache, vlm_cls)
+    return (RotatingKVCache,)
+
+
+def __getattr__(name: str) -> object:
+    """Resolve optional ``mlx_vlm`` cache aliases lazily on attribute access."""
+    if name not in ("VlmArraysCache", "VlmRotatingKVCache"):
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     try:
-        from mlx_vlm.models.cache import ArraysCache as VlmArraysCache
-        from mlx_vlm.models.cache import RotatingKVCache as VlmRotatingKVCache
+        if name == "VlmArraysCache":
+            from mlx_vlm.models.cache import ArraysCache as _VlmArraysCache
+
+            return _VlmArraysCache
+        from mlx_vlm.models.cache import RotatingKVCache as _VlmRotatingKVCache
+
+        return _VlmRotatingKVCache
     except ModuleNotFoundError as error:
         if error.name is None or not error.name.startswith("mlx_vlm"):
             raise
-        # Linux intentionally ships mlx[cpu] without mlx-vlm. No VLM cache
-        # instances can exist there, so aliasing the optional cache classes to
-        # their MLX-LM counterparts keeps text-only imports and isinstance
-        # checks valid without inventing a second fallback implementation.
-        VlmArraysCache = ArraysCache
-        VlmRotatingKVCache = RotatingKVCache
+        return ArraysCache if name == "VlmArraysCache" else RotatingKVCache
 
 
 # Fraction of device memory above which LRU eviction kicks in.
@@ -145,11 +171,7 @@ def _clone_arrays_cache(
     """
     source_view = cast(_MutableCacheState, cast(object, source))
     source_slots = source_view.cache
-    clone = (
-        ArraysCache(len(source_slots))
-        if isinstance(source, ArraysCache)
-        else VlmArraysCache(len(source_slots))
-    )
+    clone = type(source)(len(source_slots))
     clone_view = cast(_MutableCacheState, cast(object, clone))
     # The fresh list IS the isolation point: slot replacements on the live
     # cache must never reach the snapshot, and vice versa.
@@ -170,8 +192,8 @@ def _copy_cache_entry(
     RotatingKVCache writes into preallocated buffers in place, so reference
     sharing would alias live state into the snapshot — it needs a real copy.
     """
-    if isinstance(entry, (ArraysCache, VlmArraysCache)):
-        return _clone_arrays_cache(entry)
+    if isinstance(entry, _arrays_cache_types()):
+        return _clone_arrays_cache(cast("ArraysCache | VlmArraysCache", entry))
     return deepcopy(entry)
 
 
@@ -179,13 +201,14 @@ def is_non_kv_cache_entry(entry: object) -> bool:
     """Return whether an MLX-LM or MLX-VLM cache needs snapshot restoration."""
     return isinstance(
         entry,
-        (ArraysCache, VlmArraysCache, RotatingKVCache, VlmRotatingKVCache),
+        (*_arrays_cache_types(), *_rotating_cache_types()),
     )
 
 
 def has_recurrent_state_caches(cache: KVCacheType) -> bool:
     """Return whether a cache contains recurrent state requiring restoration."""
-    return any(isinstance(entry, (ArraysCache, VlmArraysCache)) for entry in cache)
+    arrays_types = _arrays_cache_types()
+    return any(isinstance(entry, arrays_types) for entry in cache)
 
 
 class _TrimmableRotatingCache(Protocol):
@@ -217,7 +240,7 @@ def _is_plain_rotating_cache(entry: object) -> bool:
     Subclasses (mlx-vlm's buffered variant) keep preallocated slack and
     their own trim semantics; they roll back through their ``trim`` alone.
     """
-    return type(entry) in (RotatingKVCache, VlmRotatingKVCache)
+    return type(entry) in _rotating_cache_types()
 
 
 def supports_positional_rollback(cache: KVCacheType) -> bool:
@@ -231,10 +254,11 @@ def supports_positional_rollback(cache: KVCacheType) -> bool:
     entry types are never assumed safe, so callers keep their snapshot path
     for both.
     """
+    arrays_types = _arrays_cache_types()
     for entry in cache:
         if _is_plain_rotating_cache(entry):
             continue
-        if isinstance(entry, (ArraysCache, VlmArraysCache)):
+        if isinstance(entry, arrays_types):
             return False
         is_trimmable = getattr(entry, "is_trimmable", None)
         if not callable(is_trimmable) or not callable(getattr(entry, "trim", None)):
@@ -273,8 +297,8 @@ def rollback_speculative_positions(cache: KVCacheType, num_tokens: int) -> None:
             if (
                 keys is not None
                 and values is not None
-                and rotating._idx < keys.shape[2]
-            ):  # pyright: ignore[reportPrivateUsage] - upstream attr
+                and rotating._idx < keys.shape[2]  # pyright: ignore[reportPrivateUsage] - upstream attr
+            ):
                 rotating.keys = keys[..., : rotating._idx, :]  # pyright: ignore[reportPrivateUsage] - upstream attr
                 rotating.values = values[..., : rotating._idx, :]  # pyright: ignore[reportPrivateUsage] - upstream attr
         else:
@@ -534,7 +558,7 @@ def snapshot_ssm_states(cache: KVCacheType) -> CacheSnapshot:
     for c in cache:
         if is_non_kv_cache_entry(c):
             c = cast(
-                ArraysCache | VlmArraysCache | RotatingKVCache | VlmRotatingKVCache,
+                "ArraysCache | VlmArraysCache | RotatingKVCache | VlmRotatingKVCache",
                 c,
             )
             states.append(_copy_cache_entry(c))
@@ -918,8 +942,8 @@ def trim_cache(
                 # once (KVPrefixCache reuse), so the live cache must not BE
                 # the snapshot's stored object.
                 cache[i] = _copy_cache_entry(snapshot_state)  # type: ignore
-            elif isinstance(c, (ArraysCache, VlmArraysCache)):
-                cache_view = cast(_MutableCacheState, cast(object, c))
+            elif isinstance(c, _arrays_cache_types()):
+                cache_view = cast(_MutableCacheState, c)
                 cache_view.cache = [None] * len(cache_view.cache)
             else:
                 # Rotating caches have no slot list; without a snapshot the

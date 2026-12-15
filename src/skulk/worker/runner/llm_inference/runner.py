@@ -3,6 +3,7 @@ import os
 import time
 from dataclasses import dataclass
 from enum import Enum
+from typing import TYPE_CHECKING
 
 import mlx.core as mx
 from anyio import WouldBlock
@@ -71,7 +72,9 @@ from skulk.worker.engines.mlx.utils_mlx import (
     initialize_mlx,
     load_mlx_items,
 )
-from skulk.worker.engines.mlx.vision import VisionProcessor
+
+if TYPE_CHECKING:
+    from skulk.worker.engines.mlx.vision import VisionProcessor
 from skulk.worker.runner.bootstrap import (
     GROUP_CONNECT_STALL_DIAGNOSIS,
     deadline_watchdog,
@@ -612,7 +615,9 @@ class Runner:
                             "cancel_observed",
                             event="cancelled_result",
                             task_id=task_id,
-                            command_id=str(task.command_id) if task is not None else None,
+                            command_id=str(task.command_id)
+                            if task is not None
+                            else None,
                             include_memory=True,
                         )
                         self.send_task_status(task_id, TaskStatus.Cancelled)
@@ -627,15 +632,15 @@ class Runner:
                             "completion",
                             event="finished_result",
                             task_id=task_id,
-                            command_id=str(task.command_id) if task is not None else None,
+                            command_id=str(task.command_id)
+                            if task is not None
+                            else None,
                             include_memory=True,
                         )
                         self.send_task_status(task_id, TaskStatus.Complete)
                         finished.append(task_id)
                     case _:
-                        self.send_response(
-                            result, self.active_tasks[task_id]
-                        )
+                        self.send_response(result, self.active_tasks[task_id])
 
             for task_id in finished:
                 task = self.active_tasks.get(task_id)
@@ -789,7 +794,7 @@ class Builder:
     inference_model: Model | None = None
     tokenizer: TokenizerWrapper | None = None
     group: mx.distributed.Group | None = None
-    vision_processor: VisionProcessor | None = None
+    vision_processor: "VisionProcessor | None" = None
     mtp_weights: dict[str, mx.array] | None = None
     assistant_model: object | None = None
     # Static per-instance context ceiling for request admission (#145).
@@ -821,9 +826,7 @@ class Builder:
                     self.tokenizer.tool_call_end,
                 )
             else:
-                chat_template = (
-                    getattr(self.tokenizer, "chat_template", None) or ""
-                )
+                chat_template = getattr(self.tokenizer, "chat_template", None) or ""
                 tool_parser = make_mlx_parser(
                     self.tokenizer.tool_call_start,
                     self.tokenizer.tool_call_end,
@@ -910,7 +913,9 @@ class Builder:
                 )
                 logger.info("using SequentialGenerator (model_family=gemma4)")
             elif force_sequential_for_mtp and not no_batch_requested:
-                logger.info("MTP speculative decoding requires SequentialGenerator; forcing (mtp_heads=true)")
+                logger.info(
+                    "MTP speculative decoding requires SequentialGenerator; forcing (mtp_heads=true)"
+                )
             else:
                 logger.info("using SequentialGenerator (batching disabled)")
             return SequentialGenerator(
