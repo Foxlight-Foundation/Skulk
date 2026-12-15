@@ -588,9 +588,12 @@ class PipelineLastLayer(CustomMlxLayer):
             if cache is not None:
                 # CacheList (used by MLA models like DeepSeekV32, GLM MoE DSA)
                 # doesn't have .keys directly; access via first sub-cache.
+                sub_caches = getattr(cache, "caches", None)
                 _cache: object = (
-                    cast(object, cache[0]) if hasattr(cache, "caches") else cache
-                )  # type: ignore
+                    cast(list[object], sub_caches)[0]
+                    if sub_caches is not None
+                    else cache
+                )
                 if hasattr(_cache, "keys"):
                     _cache.keys = mx.depends(_cache.keys, output)  # type: ignore
             with _hang_debug_watch(

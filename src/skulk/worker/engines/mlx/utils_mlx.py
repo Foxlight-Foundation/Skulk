@@ -1271,13 +1271,11 @@ def _normalize_mistral_tool_call_ids(messages: list[dict[str, Any]]) -> None:
         tool_calls = msg.get("tool_calls")
         if isinstance(tool_calls, list):
             for tool_call in tool_calls:  # pyright: ignore[reportUnknownVariableType]
-                if isinstance(tool_call, dict) and isinstance(
-                    tool_call.get("id"),
-                    str,  # pyright: ignore[reportUnknownMemberType]
-                ):
-                    tool_call["id"] = _mistral_tool_call_id(
-                        cast("str", tool_call["id"])
-                    )
+                if isinstance(tool_call, dict):
+                    tc = cast(dict[str, object], tool_call)
+                    tc_id = tc.get("id")
+                    if isinstance(tc_id, str):
+                        tc["id"] = _mistral_tool_call_id(tc_id)
         tool_call_id = msg.get("tool_call_id")
         if isinstance(tool_call_id, str):
             msg["tool_call_id"] = _mistral_tool_call_id(tool_call_id)
