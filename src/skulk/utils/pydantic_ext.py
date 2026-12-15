@@ -1,5 +1,6 @@
 # pyright: reportAny=false, reportUnknownArgumentType=false, reportUnknownVariableType=false
 
+import os
 from typing import Any, Self, get_args
 
 from pydantic import (
@@ -18,6 +19,12 @@ from pydantic_core.core_schema import (
     ValidatorFunctionWrapHandler,
 )
 
+# Attribute docstrings populate OpenAPI / JSON-schema descriptions in the API
+# node and docs exporter, but AST-parsing every source file costs ~1.7 s per
+# process at import time. Spawned runner subprocesses never serve OpenAPI, so
+# they opt out via ``SKULK_RUNNER_PROCESS=1``.
+_USE_ATTRIBUTE_DOCSTRINGS: bool = os.environ.get("SKULK_RUNNER_PROCESS") != "1"
+
 
 class CamelCaseModel(BaseModel):
     """
@@ -32,7 +39,7 @@ class CamelCaseModel(BaseModel):
         # Include each field's attribute docstring as its JSON-schema description,
         # so in-code field docs (e.g. on ModelCard) become the published OpenAPI
         # reference instead of needing a parallel hand-maintained description.
-        use_attribute_docstrings=True,
+        use_attribute_docstrings=_USE_ATTRIBUTE_DOCSTRINGS,
         # Build each model's validator and serializer on first use, not when the
         # class is defined. Built eagerly, every class carried its own copy of
         # every nested schema (State inside each event and command), so merely
@@ -49,7 +56,7 @@ class FrozenModel(BaseModel):
         extra="forbid",
         strict=True,
         frozen=True,
-        use_attribute_docstrings=True,
+        use_attribute_docstrings=_USE_ATTRIBUTE_DOCSTRINGS,
         # See CamelCaseModel: schemas are built on first use.
         defer_build=True,
     )

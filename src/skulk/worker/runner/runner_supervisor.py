@@ -1,5 +1,6 @@
 import contextlib
 import multiprocessing as mp
+import os
 import signal
 import time
 from collections import deque
@@ -243,7 +244,9 @@ class RunnerSupervisor:
     _active_command_id: str | None = field(default=None, init=False)
     _phase_detail: str | None = field(default=None, init=False)
     _last_mlx_memory: MlxMemorySnapshot | None = field(default=None, init=False)
-    _native_music_memory: tuple[NativeMusicMemoryObservation, float] | None = field(default=None, init=False)
+    _native_music_memory: tuple[NativeMusicMemoryObservation, float] | None = field(
+        default=None, init=False
+    )
     _flight_recorder: deque[RunnerFlightRecorderEntry] = field(
         default_factory=lambda: deque(maxlen=128), init=False
     )
@@ -553,6 +556,12 @@ class RunnerSupervisor:
 
     async def run(self):
         self._record_milestone("process_start_requested")
+        # Mark the spawned child as a runner process so pydantic_ext skips
+        # OpenAPI attribute-docstring AST parsing (~1.7 s) while the parent
+        # API process retains full OpenAPI descriptions. No ``await`` runs
+        # between set and restore, so sibling coroutines never see it.
+        prev_runner_env = os.environ.get("SKULK_RUNNER_PROCESS")
+        os.environ["SKULK_RUNNER_PROCESS"] = "1"
         try:
             self.runner_process.start()
         except BaseException:
@@ -561,6 +570,11 @@ class RunnerSupervisor:
             if self._native_music_context is not None:
                 self._native_music_context.source_fence.close()
             raise
+        finally:
+            if prev_runner_env is None:
+                os.environ.pop("SKULK_RUNNER_PROCESS", None)
+            else:
+                os.environ["SKULK_RUNNER_PROCESS"] = prev_runner_env
         self._record_milestone(
             "process_started",
             f"pid={self.runner_process.pid}",
@@ -1161,7 +1175,12 @@ class RunnerSupervisor:
         if current is None or self._native_music_context is None:
             return None
         observation, received = current
-        if time.monotonic() - received > 5 or not -30_000 <= time.time_ns() // 1_000_000 - observation.capacity.sampled_at_unix_ms <= 5_000:
+        if (
+            time.monotonic() - received > 5
+            or not -30_000
+            <= time.time_ns() // 1_000_000 - observation.capacity.sampled_at_unix_ms
+            <= 5_000
+        ):
             return None
         try:
             if not self.runner_process.is_alive():
@@ -1176,20 +1195,27 @@ class RunnerSupervisor:
         observed = update.native_music_memory
         expected_context = self._diagnostic_context()
         if (
-            context is None or observed is None or expected_context.pid is None
+            context is None
+            or observed is None
+            or expected_context.pid is None
             or update.context != expected_context
         ):
             return
         try:
-            observed = NativeMusicMemoryObservation.model_validate_json(observed.model_dump_json())
+            observed = NativeMusicMemoryObservation.model_validate_json(
+                observed.model_dump_json()
+            )
         except ValueError:
             return
         if (
             observed.payload_sha256 != context.runtime.wheel.payload_sha256
             or observed.device != context.runtime.device
-            or not -30_000 <= time.time_ns() // 1_000_000 - observed.capacity.sampled_at_unix_ms <= 5_000
+            or not -30_000
+            <= time.time_ns() // 1_000_000 - observed.capacity.sampled_at_unix_ms
+            <= 5_000
             or self._native_music_memory is not None
-            and observed.capacity.sampled_at_unix_ms <= self._native_music_memory[0].capacity.sampled_at_unix_ms
+            and observed.capacity.sampled_at_unix_ms
+            <= self._native_music_memory[0].capacity.sampled_at_unix_ms
         ):
             return
         self._native_music_memory = observed, time.monotonic()
