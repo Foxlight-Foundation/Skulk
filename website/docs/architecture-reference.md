@@ -430,21 +430,24 @@ This file is intentionally dense. If you find a stale fact, fix it inline rather
   `memory_estimate.lazy_weight_bytes` returns those bytes only for a
   `llama_server-*` resolved backend, and `engine_parameter_bytes`, the planner's
   `filter_cycles_by_memory` and the exact-create precheck subtract them. `NodeResources.llama_server_settings` carries configured slots,
-  speculation enablement, and `kv_cache_type` (`SKULK_LLAMA_SERVER_KV_CACHE_TYPE`:
+  speculation enablement, and `kv_cache_type` (`skulk.yaml` / `PUT /config`
+  `inference.llama_server_kv_cache_type` or `SKULK_LLAMA_SERVER_KV_CACHE_TYPE`:
   `f16` default omitted on wire, `q8_0` = 34/64 FP16 KV bytes, `q4_0` = 18/64,
   adding `--flash-attn on` for quantized caches). `EngineMemorySettings` carries
-  `vllm_kv_cache_dtype` (`SKULK_VLLM_KV_CACHE_DTYPE`: `auto` default omitted on
-  wire, `fp8`/`fp8_e4m3`/`fp8_e5m2` = 1/2 FP16 KV bytes for `per_token_kv_bytes`
-  and `resolve_gpu_memory_utilization`). Placement copies settings to served shard
-  metadata; `memory_estimate.py` charges rollback rows separately from
-  weights/KV, and the llama-server runner rejects local settings that differ
-  from the stamp. Stamped `llama_server-*` (text + embeddings) and `vllm-*`
-  runners are supervised in-process via `InProcessRunnerHandle` and
-  `local_mp_channel` (`SKULK_INPROCESS_SERVED_RUNNERS=0` restores subprocess
-  supervision), with thread-scoped diagnostics forwarded into
-  `ServedConcurrentDispatch` pool jobs and serialized non-blocking teardown;
-  MLX, `llama_cpp`, `RpcDonorShardMetadata`, native media/speech, and all
-  pluggable engine packages stay on `mp.Process`.
+  `vllm_kv_cache_dtype` (`skulk.yaml` / `PUT /config`
+  `inference.vllm_kv_cache_dtype` or `SKULK_VLLM_KV_CACHE_DTYPE`: `auto` default
+  omitted on wire, `fp8`/`fp8_e4m3`/`fp8_e5m2` = 1/2 FP16 KV bytes for
+  `per_token_kv_bytes` and `resolve_gpu_memory_utilization`). Placement copies
+  settings to served shard metadata; `memory_estimate.py` charges rollback rows
+  separately from weights/KV, and the llama-server runner rejects local settings
+  that differ from the stamp. Stamped external-server proxy runners
+  (`llama_server-*` text + embeddings, `vllm-*`, `RpcDonorShardMetadata`,
+  `audio_cpp-*`, `stable_diffusion_cpp-*`, and `comfy-*`) are supervised
+  in-process via `InProcessRunnerHandle` and `local_mp_channel`
+  (`SKULK_INPROCESS_SERVED_RUNNERS=0` restores subprocess supervision), with
+  thread-scoped diagnostics forwarded into `ServedConcurrentDispatch` pool jobs
+  and serialized non-blocking teardown; MLX, `llama_cpp`, native media/speech,
+  and all pluggable engine packages stay on `mp.Process`.
   `registry_gguf_metadata.py` defines the separate signed header target.
   `TufRegistryClient` binds it to the same catalog snapshot and targets-role
   version. `registry_model_cards` retains the exact-file evidence as
@@ -681,7 +684,7 @@ before resuming workloads.
 - **Role:** HTTP entry point; FastAPI app; OpenAI / Ollama / Claude / Responses / Skulk-native adapters; serves dashboard
 - **Lives in:** `src/skulk/api/main.py`; adapters at `src/skulk/api/adapters/`
 - **Default port:** 52415
-- **Mounts:** dashboard at `/` (skipped when the built assets are absent, e.g. a headless/non-Mac worker node with no `dashboard-react/dist`; `DASHBOARD_DIR` is then `None` and the API serves without the UI, #333); OpenAPI at `/api/openapi.json`
+- **Mounts:** dashboard at `/` (skipped when the built assets are absent, e.g. a headless/non-Mac worker node with no `dashboard-react/dist`; `DASHBOARD_DIR` is then `None` and the API serves without the UI, #333); OpenAPI at `/api/openapi.json` (served by `_CompressedOpenAPIFastAPI`, which caches the generated schema as zlib-compressed UTF-8 JSON bytes instead of retaining the ~8 MB uncompressed Python dict graph and invalidates automatically on route signature changes)
 - **Background tasks:** `_apply_state` (consumes `GLOBAL_EVENTS` and persists merged traces), `_pause_on_new_election`, `_cleanup_expired_images` (image-store TTL), `_prune_old_traces` (hourly trace janitor backed by `prune_old_trace_files`; retention via `tracing.retention_days`)
 - **Chat-completion response models:** non-streaming responses use `ChatCompletionResponse` (`object: "chat.completion"`, choices carry a complete `message`); streaming frames use `ChatCompletionChunkResponse` (`object: "chat.completion.chunk"`, choices carry a `delta`), both in `api/types/api.py`. These were one model until the harness's external-API compatibility suite caught streaming emitting the non-streaming discriminator; strict OpenAI clients validate it and reject the stream, while lenient ones read `choices[0].delta` and never notice. Keep them separate: the shared model is what allowed the drift.
 - **Third-party surface coverage:** the OpenAI, Anthropic and Ollama wire formats are contract-tested by the `external-api-compat` suite in the test harness, and a real client application is driven against them by `client-app-compat`. Wire-shape changes to these surfaces belong with a suite update.
