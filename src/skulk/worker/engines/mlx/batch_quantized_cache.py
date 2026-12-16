@@ -73,6 +73,7 @@ class BatchableQuantizedKVCache(QuantizedKVCache):
     """Single-sequence quantized KV cache that can be merged into a batch."""
 
     def size(self) -> int:
+        """Return the number of valid cached tokens."""
         return int(self.offset)
 
     def update_and_fetch(
@@ -80,6 +81,19 @@ class BatchableQuantizedKVCache(QuantizedKVCache):
         keys: mx.array,
         values: mx.array,
     ) -> tuple[QuantizedTriple, QuantizedTriple]:
+        """Quantize and append ``keys``/``values`` in place, returning active triples.
+
+        Allocates packed ``uint32`` storage using ``(dim * bits) // 32`` so
+        non-power-of-two bit widths (3-bit and 6-bit) match ``mx.quantize``.
+
+        Args:
+            keys: Unquantized key tensor of shape ``(B, H_kv, S, D_k)``.
+            values: Unquantized value tensor of shape ``(B, H_kv, S, D_v)``.
+
+        Returns:
+            Tuple ``(q_keys, q_values)`` of quantized ``(packed, scales, biases)``
+            triples sliced to ``self.offset``.
+        """
         view = _view(self)
         batch_size, n_kv_heads, num_steps, k_head_dim = keys.shape
         v_head_dim = values.shape[-1]
@@ -138,6 +152,14 @@ class BatchableQuantizedKVCache(QuantizedKVCache):
         cls,
         caches: Sequence[QuantizedKVCache],
     ) -> BatchQuantizedKVCache:
+        """Merge single-sequence quantized caches into a left-padded batch cache.
+
+        Args:
+            caches: Non-empty sequence of compatible single-sequence caches.
+
+        Returns:
+            A :class:`BatchQuantizedKVCache` containing all input histories.
+        """
         return BatchQuantizedKVCache.merge(caches)
 
 
@@ -167,6 +189,19 @@ class BatchQuantizedKVCache:
         keys: mx.array,
         values: mx.array,
     ) -> tuple[QuantizedTriple, QuantizedTriple]:
+        """Quantize and append batched ``keys``/``values`` in place.
+
+        Grows internal ``(packed, scales, biases)`` buffers in ``step``-token
+        blocks, updates per-sequence ``offset`` and ``_idx``, and returns the
+        active prefix sliced to ``_idx``.
+
+        Args:
+            keys: Unquantized batched keys ``(B, H_kv, S, D_k)``.
+            values: Unquantized batched values ``(B, H_kv, S, D_v)``.
+
+        Returns:
+            Tuple ``(q_keys, q_values)`` of quantized triples up to ``_idx``.
+        """
         batch_size, n_kv_heads, num_steps, k_head_dim = keys.shape
         v_head_dim = values.shape[-1]
         prev = self._idx
@@ -221,6 +256,7 @@ class BatchQuantizedKVCache:
         return self.keys_and_values()
 
     def keys_and_values(self) -> tuple[QuantizedTriple, QuantizedTriple]:
+        """Return active quantized key/value triples sliced to ``_idx``."""
         assert self.keys is not None and self.values is not None
         idx = self._idx
         return (
@@ -235,6 +271,16 @@ class BatchQuantizedKVCache:
         lengths: list[int] | None = None,
         right_padding: list[int] | None = None,
     ) -> None:
+        """Configure left or right padding before a batched prompt pass.
+
+        Mutates ``left_padding``/``offset`` for empty caches when ``left_padding``
+        is supplied, and records ``right_padding`` for :meth:`finalize`.
+
+        Args:
+            left_padding: Optional per-sequence left-padding counts (empty cache only).
+            lengths: Unused hook parameter kept for upstream cache protocol parity.
+            right_padding: Optional per-sequence right-padding counts to roll after prefill.
+        """
         del lengths
         if left_padding is not None:
             if self.keys is not None:
@@ -249,6 +295,12 @@ class BatchQuantizedKVCache:
             self._right_padding = mx.array(right_padding)
 
     def finalize(self) -> None:
+        """Convert pending right-padded prefill tokens into left padding in place.
+
+        Rolls all quantized key/value tensors along the sequence axis so valid
+        tokens are right-aligned at ``_idx``, updates ``offset``/``left_padding``,
+        and clears ``_right_padding``.
+        """
         if self._right_padding is not None:
             padding = self._right_padding
             if self.keys is not None and self.values is not None:
@@ -275,6 +327,7 @@ class BatchQuantizedKVCache:
         int,
         int,
     ]:
+        """Return serializable/evaluatable cache state tuple."""
         return (
             self.keys,
             self.values,
@@ -309,9 +362,18 @@ class BatchQuantizedKVCache:
         ) = v
 
     def is_trimmable(self) -> bool:
+        """Return ``True`` because quantized KV caches support positional trimming."""
         return True
 
     def trim(self, n: int) -> int:
+        """Trim up to ``n`` tokens from the end of the batch cache in place.
+
+        Args:
+            n: Maximum number of trailing tokens to discard.
+
+        Returns:
+            Actual number of tokens trimmed.
+        """
         n = min(self._idx, n)
         self._idx -= n
         self.offset = self.offset - n
@@ -324,6 +386,17 @@ class BatchQuantizedKVCache:
         window_size: int | None = None,
         right_padding: mx.array | None = None,
     ) -> mx.array:
+        """Build a causal attention mask honoring per-sequence ``left_padding``.
+
+        Args:
+            N: Number of new query tokens in this forward step.
+            return_array: Unused hook flag kept for upstream protocol parity.
+            window_size: Optional sliding-window attention bound.
+            right_padding: Optional per-sequence right-padding mask counts.
+
+        Returns:
+            Boolean causal attention mask array for quantized SDPA.
+        """
         del return_array
         return _create_causal_mask(
             N,
@@ -476,6 +549,19 @@ class BatchQuantizedKVCache:
         cls,
         caches: Sequence[QuantizedKVCache],
     ) -> BatchQuantizedKVCache:
+        """Merge single-sequence quantized caches into one left-padded batch.
+
+        All input caches must share identical ``bits`` and ``group_size``.
+
+        Args:
+            caches: Sequence of single-sequence quantized caches to batch.
+
+        Returns:
+            A :class:`BatchQuantizedKVCache` right-aligned to the longest input.
+
+        Raises:
+            ValueError: If input caches have mismatched ``bits`` or ``group_size``.
+        """
         if not caches:
             return cls([])
         views = [_view(c) for c in caches]
@@ -545,13 +631,16 @@ class BatchQuantizedKVCache:
         return merged
 
     def size(self) -> int:
+        """Return the active sequence length ``_idx`` of the batch cache."""
         return self._idx
 
     def empty(self) -> bool:
+        """Return ``True`` when no quantized key/value buffers are allocated."""
         return self.keys is None
 
     @property
     def nbytes(self) -> int:
+        """Return total byte size across quantized keys, values, scales, and biases."""
         if self.keys is None or self.values is None:
             return 0
         return _triple_nbytes(self.keys) + _triple_nbytes(self.values)
