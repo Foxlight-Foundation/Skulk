@@ -44,13 +44,58 @@ def _bound_instance(
     donor: bool = False,
     tasks: list[ModelTask] | None = None,
 ) -> BoundInstance:
+    runner_id = RunnerId("runner-1")
+    node_id = NodeId("node-1")
+    resolved_tasks = tasks or [ModelTask.TextGeneration]
+    media_task = any(
+        t in (ModelTask.TextToMusic, ModelTask.TextToVideo, ModelTask.TextToImage)
+        for t in resolved_tasks
+    )
+    if media_task:
+        card = ModelCard.model_construct(
+            model_id=ModelId("test/model"),
+            storage_size=Memory.from_mb(100),
+            n_layers=4,
+            hidden_size=256,
+            supports_tensor=False,
+            tasks=resolved_tasks,
+            speech=None,
+            music=None,
+            video=None,
+            image=None,
+            separation=None,
+        )
+        shard = PipelineShardMetadata.model_construct(
+            model_card=card,
+            device_rank=0,
+            world_size=1,
+            start_layer=0,
+            end_layer=4,
+            n_layers=4,
+            resolved_backend=resolved_backend,
+        )
+        instance = MlxRingInstance.model_construct(
+            instance_id=InstanceId("inst-1"),
+            shard_assignments=ShardAssignments.model_construct(
+                model_id=card.model_id,
+                runner_to_shard={runner_id: shard},
+                node_to_runner={node_id: runner_id},
+            ),
+            hosts_by_node={},
+            ephemeral_port=50000,
+        )
+        return BoundInstance.model_construct(
+            instance=instance,
+            bound_runner_id=runner_id,
+            bound_node_id=node_id,
+        )
     card = ModelCard(
         model_id=ModelId("test/model"),
         storage_size=Memory.from_mb(100),
         n_layers=4,
         hidden_size=256,
         supports_tensor=False,
-        tasks=tasks or [ModelTask.TextGeneration],
+        tasks=resolved_tasks,
     )
     shard = (
         RpcDonorShardMetadata(
@@ -138,7 +183,53 @@ def test_inprocess_served_engine_selection_and_isolation(
         )
         == "llama_server"
     )
-    # MLX, llama_cpp, RPC donors, unstamped shards, and pluggable engines stay on mp.Process.
+    # RPC donors, audio_cpp music, stable_diffusion_cpp image, and comfy video also run in-process.
+    assert (
+        inprocess_served_engine(
+            _bound_instance("llama_server-vulkan", donor=True),
+            separation_context=None,
+            native_music_context=None,
+            engine_package_awaited=False,
+        )
+        == "rpc_donor"
+    )
+    assert (
+        inprocess_served_engine(
+            _bound_instance("audio_cpp-vulkan", tasks=[ModelTask.TextToMusic]),
+            separation_context=None,
+            native_music_context=None,
+            engine_package_awaited=False,
+        )
+        == "audio_cpp"
+    )
+    assert (
+        inprocess_served_engine(
+            _bound_instance("stable_diffusion_cpp-cuda", tasks=[ModelTask.TextToImage]),
+            separation_context=None,
+            native_music_context=None,
+            engine_package_awaited=False,
+        )
+        == "stable_diffusion_cpp"
+    )
+    assert (
+        inprocess_served_engine(
+            _bound_instance("comfy-cuda", tasks=[ModelTask.TextToVideo]),
+            separation_context=None,
+            native_music_context=None,
+            engine_package_awaited=False,
+        )
+        == "comfy"
+    )
+    # Native MLX video, MLX, llama_cpp, native music, unstamped shards, and pluggable engines stay on mp.Process.
+    assert (
+        inprocess_served_engine(
+            _bound_instance("mlx_video-metal", tasks=[ModelTask.TextToVideo]),
+            separation_context=None,
+            native_music_context=None,
+            engine_package_awaited=False,
+        )
+        is None
+    )
     assert (
         inprocess_served_engine(
             _bound_instance("mlx-metal"),
@@ -151,15 +242,6 @@ def test_inprocess_served_engine_selection_and_isolation(
     assert (
         inprocess_served_engine(
             _bound_instance("llama_cpp-vulkan"),
-            separation_context=None,
-            native_music_context=None,
-            engine_package_awaited=False,
-        )
-        is None
-    )
-    assert (
-        inprocess_served_engine(
-            _bound_instance("llama_server-vulkan", donor=True),
             separation_context=None,
             native_music_context=None,
             engine_package_awaited=False,
