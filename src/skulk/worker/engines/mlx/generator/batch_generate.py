@@ -560,6 +560,10 @@ class SkulkBatchGenerator:
                         mid_cache = cast(KVCacheType, extracted[uid][0])
                         if cache_length(mid_cache) == state.prefix_hit_length + processed:
                             pending.ssm_snapshots.append(snapshot_ssm_states(mid_cache))
+                            bounded = bound_ssm_snapshots(pending.ssm_snapshots)
+                            pending.ssm_snapshots = (
+                                bounded if bounded is not None else []
+                            )
                             pending.last_snapshot_pos = processed
                 except Exception:
                     logger.debug(

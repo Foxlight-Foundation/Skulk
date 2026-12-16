@@ -46,6 +46,7 @@ class _QuantizedCacheView(Protocol):
     offset: int
     group_size: int
     bits: int
+    step: int
 
 
 _mlx_cache_dict = cast(Mapping[str, object], cast(object, vars(_mlx_cache)))
@@ -73,6 +74,64 @@ class BatchableQuantizedKVCache(QuantizedKVCache):
 
     def size(self) -> int:
         return int(self.offset)
+
+    def update_and_fetch(
+        self,
+        keys: mx.array,
+        values: mx.array,
+    ) -> tuple[QuantizedTriple, QuantizedTriple]:
+        view = _view(self)
+        batch_size, n_kv_heads, num_steps, k_head_dim = keys.shape
+        v_head_dim = values.shape[-1]
+        prev = int(view.offset)
+        step = int(view.step)
+
+        if view.keys is None or (prev + num_steps) > view.keys[0].shape[-2]:
+            bits_per_word = 8 * mx.uint32.size
+            new_steps = (step + num_steps - 1) // step * step
+            shape = (batch_size, n_kv_heads, new_steps)
+
+            def init_quant(dim: int) -> QuantizedTriple:
+                packed_dim = (dim * view.bits) // bits_per_word
+                return (
+                    mx.zeros((*shape, packed_dim), dtype=mx.uint32),
+                    mx.zeros((*shape, dim // view.group_size), dtype=keys.dtype),
+                    mx.zeros((*shape, dim // view.group_size), dtype=keys.dtype),
+                )
+
+            def expand_quant(tensor: mx.array) -> mx.array:
+                new_tensor = mx.zeros((*shape, tensor.shape[-1]), dtype=tensor.dtype)
+                return mx.concatenate([tensor, new_tensor], axis=-2)
+
+            if view.keys is not None and view.values is not None:
+                if prev % step != 0:
+                    view.keys = _map_triple(lambda x: x[..., :prev, :], view.keys)
+                    view.values = _map_triple(lambda x: x[..., :prev, :], view.values)
+                view.keys = _map_triple(expand_quant, view.keys)
+                view.values = _map_triple(expand_quant, view.values)
+            else:
+                view.keys = init_quant(k_head_dim)
+                view.values = init_quant(v_head_dim)
+
+        assert view.keys is not None and view.values is not None
+        view.offset = prev + num_steps
+        end = view.offset
+        q_keys: QuantizedTriple = mx.quantize(
+            keys, group_size=view.group_size, bits=view.bits
+        )
+        q_values: QuantizedTriple = mx.quantize(
+            values, group_size=view.group_size, bits=view.bits
+        )
+        for i in range(3):
+            view.keys[i][..., prev:end, :] = q_keys[i]
+            view.values[i][..., prev:end, :] = q_values[i]
+
+        if end == view.keys[0].shape[2]:
+            return view.keys, view.values
+        return (
+            _map_triple(lambda x: x[..., :end, :], view.keys),
+            _map_triple(lambda x: x[..., :end, :], view.values),
+        )
 
     @classmethod
     def merge(
@@ -113,13 +172,14 @@ class BatchQuantizedKVCache:
         prev = self._idx
 
         if self.keys is None or (prev + num_steps) > self.keys[0].shape[-2]:
-            el_per_int = 8 * mx.uint32.size // self.bits
+            bits_per_word = 8 * mx.uint32.size
             new_steps = (self.step + num_steps - 1) // self.step * self.step
             shape = (batch_size, n_kv_heads, new_steps)
 
             def init_quant(dim: int) -> QuantizedTriple:
+                packed_dim = (dim * self.bits) // bits_per_word
                 return (
-                    mx.zeros((*shape, dim // el_per_int), dtype=mx.uint32),
+                    mx.zeros((*shape, packed_dim), dtype=mx.uint32),
                     mx.zeros((*shape, dim // self.group_size), dtype=keys.dtype),
                     mx.zeros((*shape, dim // self.group_size), dtype=keys.dtype),
                 )

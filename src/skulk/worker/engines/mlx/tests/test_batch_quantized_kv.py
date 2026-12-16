@@ -22,7 +22,11 @@ from skulk.worker.engines.mlx.batch_quantized_cache import (
     BatchableQuantizedKVCache,
     BatchQuantizedKVCache,
 )
-from skulk.worker.engines.mlx.cache import KVPrefixCache, cache_length
+from skulk.worker.engines.mlx.cache import (
+    MAX_SSM_SNAPSHOTS,
+    KVPrefixCache,
+    cache_length,
+)
 from skulk.worker.engines.mlx.generator import batch_generate
 from skulk.worker.engines.mlx.generator.batch_generate import SkulkBatchGenerator
 from skulk.worker.engines.mlx.vision import VisionProcessor
@@ -135,23 +139,32 @@ def _drain(engine: SkulkBatchGenerator, *, max_steps: int = 60) -> dict[int, lis
     pytest.fail("BatchGenerator did not drain")
 
 
-@pytest.mark.parametrize("bits", [8, 4])
+@pytest.mark.parametrize("bits", [8, 6, 4, 3, 2])
 def test_batch_quantized_kv_cache_ops_and_memory_savings(bits: int) -> None:
-    """Verify merge/extend/filter/extract/empty guards and lower nbytes vs FP16."""
+    """Verify merge/extend/filter/extract/update_and_fetch across all MLX bit widths."""
     c1 = BatchableQuantizedKVCache(group_size=64, bits=bits)
     c2 = BatchableQuantizedKVCache(group_size=64, bits=bits)
     fp16 = KVCache()
 
-    k1 = mx.random.normal((1, 2, 16, 64), dtype=mx.float16)
-    v1 = mx.random.normal((1, 2, 16, 64), dtype=mx.float16)
-    k2 = mx.random.normal((1, 2, 10, 64), dtype=mx.float16)
-    v2 = mx.random.normal((1, 2, 10, 64), dtype=mx.float16)
+    # Use head_dim=128 so 3-bit and 6-bit packed word widths exercise non-power-of-2 packing.
+    k1 = mx.random.normal((1, 2, 16, 128), dtype=mx.float16)
+    v1 = mx.random.normal((1, 2, 16, 128), dtype=mx.float16)
+    k2 = mx.random.normal((1, 2, 10, 128), dtype=mx.float16)
+    v2 = mx.random.normal((1, 2, 10, 128), dtype=mx.float16)
     _surface(c1).update_and_fetch(k1, v1)
     _surface(c2).update_and_fetch(k2, v2)
     _surface(fp16).update_and_fetch(k1, v1)
 
     assert c1.size() == 16
     assert _surface(c1).nbytes < _surface(fp16).nbytes
+
+    # Also exercise fresh BatchQuantizedKVCache.update_and_fetch directly for this bit width.
+    fresh_batch = BatchQuantizedKVCache([0, 0], group_size=64, bits=bits)
+    kb = mx.random.normal((2, 2, 4, 128), dtype=mx.float16)
+    vb = mx.random.normal((2, 2, 4, 128), dtype=mx.float16)
+    qk, qv = fresh_batch.update_and_fetch(kb, vb)
+    assert qk[0].shape == (2, 2, 4, (128 * bits) // 32)
+    assert qv[0].shape == (2, 2, 4, (128 * bits) // 32)
 
     merged = BatchableQuantizedKVCache.merge([c1, c2])
     assert isinstance(merged, BatchQuantizedKVCache)
@@ -365,5 +378,45 @@ def test_segmented_prefill_preserves_prefix_history_for_repetition_penalty(
         expected_prefix = _DummyTokenizer().encode("abcdefghij", add_special_tokens=False)[:-1]
         assert seeded_prefix == expected_prefix
         assert len(_drain(eng)[u1]) == 8
+    finally:
+        eng.close()
+
+
+def test_segmented_prefill_bounds_intermediate_ssm_snapshots_incrementally(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Intermediate SSM snapshots stay bounded during long segmented prefills."""
+    model = _tiny_qwen3_5()
+    store = KVPrefixCache(None)
+    monkeypatch.setattr(store, "get_memory_used_percentage", lambda: 0.0)
+    eng = SkulkBatchGenerator(
+        cast(Model, cast(object, model)),
+        cast(TokenizerWrapper, cast(object, _DummyTokenizer())),
+        None,
+        store,
+    )
+    try:
+        uid = eng.submit(TaskId(), _task(max_output_tokens=2), "abcdefghij")
+        state = eng._active_tasks[uid]
+        assert state.prefill is not None
+        fake_cache = model.make_cache()
+        fake_k = mx.zeros((1, 1, 1, 64), dtype=mx.float16)
+        fake_v = mx.zeros((1, 1, 1, 64), dtype=mx.float16)
+
+        def fake_extract(uids: list[int]) -> dict[int, tuple[object, list[int]]]:
+            return {uids[0]: (fake_cache, [])}
+
+        monkeypatch.setattr(eng._mlx_gen, "extract_cache", fake_extract)
+        total = 32 * 512
+        for seg_idx in range(1, 31):
+            processed = seg_idx * 512
+            for layer in fake_cache:
+                if isinstance(layer, KVCache):
+                    layer.offset = processed
+                    layer.keys = fake_k
+                    layer.values = fake_v
+            eng._record_prefill(uid, processed, total)
+            assert state.prefill is not None
+            assert len(state.prefill.ssm_snapshots) <= MAX_SSM_SNAPSHOTS
     finally:
         eng.close()
