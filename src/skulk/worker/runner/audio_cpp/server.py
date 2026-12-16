@@ -137,7 +137,10 @@ class AudioCppServer:
         self._server_job = None
         self._log: BinaryIO | None = None
         self._lock = threading.Lock()
+        self._teardown_lock = threading.Lock()
         self._stopped = threading.Event()
+        self._cancel_watcher: threading.Thread | None = None
+        self._generate_done: threading.Event | None = None
 
     def start(self) -> None:
         """Start the sidecar, requiring a healthy model load before ready."""
@@ -276,6 +279,8 @@ class AudioCppServer:
 
         def watch_cancel() -> None:
             while not done.wait(0.1):
+                if self._stopped.is_set():
+                    return
                 if is_cancelled():
                     self.teardown()
                     return
@@ -283,6 +288,9 @@ class AudioCppServer:
         watcher = threading.Thread(
             target=watch_cancel, name="audio-cpp-cancel", daemon=True
         )
+        with self._lock:
+            self._generate_done = done
+            self._cancel_watcher = watcher
         watcher.start()
         response = bytearray()
         try:
@@ -313,42 +321,65 @@ class AudioCppServer:
             raise RuntimeError(f"audio.cpp generation failed: {error}") from error
         finally:
             done.set()
-            watcher.join(timeout=2.0)
+            # Bound exceeds the 5s SIGTERM + 5s SIGKILL teardown window so a
+            # cancel-triggered teardown finishes before generate() unwinds.
+            watcher.join(timeout=12.0)
+            with self._lock:
+                if self._cancel_watcher is watcher and not watcher.is_alive():
+                    self._cancel_watcher = None
+                if self._generate_done is done:
+                    self._generate_done = None
 
     def _teardown_process(self) -> None:
-        """Terminate the current process/job/log without marking this server stopped."""
-        lock = cast(threading.Lock | None, getattr(self, "_lock", None))
-        with lock if lock is not None else contextlib.nullcontext():
-            process = self.process
-            self.process = None
-            job = self._server_job
-            self._server_job = None
-            log = self._log
-            self._log = None
-        if process is not None and process.poll() is None:
-            if sys.platform == "win32":
-                with contextlib.suppress(OSError):
-                    process.terminate()
-            else:
-                with contextlib.suppress(OSError):
-                    os.killpg(process.pid, signal.SIGTERM)
-            with contextlib.suppress(subprocess.TimeoutExpired, InterruptedError):
-                process.wait(timeout=5)
-            if process.poll() is None:
+        """Terminate the current process/job/log without marking this server stopped.
+
+        Serialized end-to-end through child exit so overlapping teardown callers
+        (for example, a generation cancellation racing with unmount/election)
+        never return while the sidecar still holds GPU memory.
+        """
+        teardown_lock = cast(
+            threading.Lock | None, getattr(self, "_teardown_lock", None)
+        )
+        state_lock = cast(threading.Lock | None, getattr(self, "_lock", None))
+        with teardown_lock if teardown_lock is not None else contextlib.nullcontext():
+            with state_lock if state_lock is not None else contextlib.nullcontext():
+                process = self.process
+                job = self._server_job
+                log = self._log
+            if process is not None and process.poll() is None:
                 if sys.platform == "win32":
                     with contextlib.suppress(OSError):
-                        process.kill()
+                        process.terminate()
                 else:
                     with contextlib.suppress(OSError):
-                        os.killpg(process.pid, signal.SIGKILL)
+                        os.killpg(process.pid, signal.SIGTERM)
                 with contextlib.suppress(subprocess.TimeoutExpired, InterruptedError):
                     process.wait(timeout=5)
-        if job is not None:
-            with contextlib.suppress(Exception):
-                job.close()
-        if log is not None:
-            with contextlib.suppress(OSError):
-                log.close()
+                if process.poll() is None:
+                    if sys.platform == "win32":
+                        with contextlib.suppress(OSError):
+                            process.kill()
+                    else:
+                        with contextlib.suppress(OSError):
+                            os.killpg(process.pid, signal.SIGKILL)
+                    with contextlib.suppress(
+                        subprocess.TimeoutExpired, InterruptedError
+                    ):
+                        process.wait(timeout=5)
+            process_exited = process is None or process.poll() is not None
+            if job is not None and process_exited:
+                with contextlib.suppress(Exception):
+                    job.close()
+            if log is not None:
+                with contextlib.suppress(OSError):
+                    log.close()
+            with state_lock if state_lock is not None else contextlib.nullcontext():
+                if process_exited and self.process is process:
+                    self.process = None
+                if process_exited and self._server_job is job:
+                    self._server_job = None
+                if self._log is log:
+                    self._log = None
 
     def teardown(self) -> None:
         """Terminate this one model server and its process group."""
@@ -356,3 +387,19 @@ class AudioCppServer:
         if stopped is not None:
             stopped.set()
         self._teardown_process()
+        state_lock = cast(threading.Lock | None, getattr(self, "_lock", None))
+        with state_lock if state_lock is not None else contextlib.nullcontext():
+            gen_done = cast(
+                threading.Event | None, getattr(self, "_generate_done", None)
+            )
+            watcher = cast(
+                threading.Thread | None, getattr(self, "_cancel_watcher", None)
+            )
+        if gen_done is not None:
+            gen_done.set()
+        if watcher is not None and watcher is not threading.current_thread():
+            watcher.join(timeout=12.0)
+            if not watcher.is_alive():
+                with state_lock if state_lock is not None else contextlib.nullcontext():
+                    if getattr(self, "_cancel_watcher", None) is watcher:
+                        self._cancel_watcher = None

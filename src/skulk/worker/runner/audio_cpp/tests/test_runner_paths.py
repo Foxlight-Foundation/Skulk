@@ -32,7 +32,8 @@ from skulk.worker.runner.audio_cpp.server import AudioCppServer
 
 
 def test_sidecar_launch_rechecks_stamped_build_and_lane(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """A replaced binary cannot load under the prior signed build claim."""
     binary = tmp_path / "audiocpp_server"
@@ -43,7 +44,8 @@ def test_sidecar_launch_rechecks_stamped_build_and_lane(
         return AudioCppProbe(outcome="ready", computes=("cpu",))
 
     monkeypatch.setattr(
-        "skulk.worker.runner.audio_cpp.runner.probe_audio_cpp", ready_probe,
+        "skulk.worker.runner.audio_cpp.runner.probe_audio_cpp",
+        ready_probe,
     )
     verify_audio_cpp_launch(binary, expected, "cpu")
     with pytest.raises(RuntimeError, match="lane cuda is no longer usable"):
@@ -54,7 +56,8 @@ def test_sidecar_launch_rechecks_stamped_build_and_lane(
 
 
 def test_placed_vulkan_build_selects_its_own_executable(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """The GPU mount survives a separate CPU package and rejects a changed GPU binary."""
     cpu = tmp_path / "cpu" / "audiocpp_server"
@@ -73,7 +76,8 @@ def test_placed_vulkan_build_selects_its_own_executable(
         )
 
     monkeypatch.setattr(
-        "skulk.worker.runner.audio_cpp.runner.probe_audio_cpp", ready_probe,
+        "skulk.worker.runner.audio_cpp.runner.probe_audio_cpp",
+        ready_probe,
     )
     cpu_build = f"audio.cpp@sha256:{sha256(cpu.read_bytes()).hexdigest()}"
     vulkan_build = f"audio.cpp@sha256:{sha256(vulkan.read_bytes()).hexdigest()}"
@@ -85,7 +89,8 @@ def test_placed_vulkan_build_selects_its_own_executable(
 
 
 def test_placed_cuda_build_selects_its_own_executable(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """A GB10 mount cannot silently launch the CPU or Vulkan executable."""
     cpu = tmp_path / "cpu" / "audiocpp_server"
@@ -104,7 +109,8 @@ def test_placed_cuda_build_selects_its_own_executable(
         )
 
     monkeypatch.setattr(
-        "skulk.worker.runner.audio_cpp.runner.probe_audio_cpp", ready_probe,
+        "skulk.worker.runner.audio_cpp.runner.probe_audio_cpp",
+        ready_probe,
     )
     cuda_build = f"audio.cpp@sha256:{sha256(cuda.read_bytes()).hexdigest()}"
     assert audio_cpp_binary_for_lane("cuda", cuda_build) == cuda
@@ -133,16 +139,20 @@ def test_ace_step_server_uses_nested_loader_root(
     monkeypatch.setattr(download_utils, "build_model_path", local_model_path)
     assert model_directory(card) == loader_root
     assert card.artifact_bundle is not None
-    assert download_utils.resolve_artifact_file(
-        loader_root,
-        card.artifact_bundle.root,
-        card.artifact_bundle.files[0].path,
-    ) == artifact
+    assert (
+        download_utils.resolve_artifact_file(
+            loader_root,
+            card.artifact_bundle.root,
+            card.artifact_bundle.files[0].path,
+        )
+        == artifact
+    )
 
 
 @pytest.mark.parametrize("outcome", ["cancelled", "oversized", "http_error"])
 def test_request_stopping_server_restores_it_before_next_admission(
-    monkeypatch: pytest.MonkeyPatch, outcome: str,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str,
 ) -> None:
     """A queued job survives cancellation or an oversized response."""
     first_alive = True
@@ -162,12 +172,17 @@ def test_request_stopping_server_restores_it_before_next_admission(
     runner.model_id = ModelId("audio-cpp/test-music")
     events: list[Event] = []
     runner.event_sender = cast(
-        MpSender[Event], cast(object, SimpleNamespace(send=events.append)),
+        MpSender[Event],
+        cast(object, SimpleNamespace(send=events.append)),
     )
     task = MusicGeneration(
-        instance_id=InstanceId(), command_id=CommandId(), owner_node=NodeId("api"),
+        instance_id=InstanceId(),
+        command_id=CommandId(),
+        owner_node=NodeId("api"),
         task_params=MusicGenerationTaskParams(
-            model=str(runner.model_id), prompt="piano", seconds=20,
+            model=str(runner.model_id),
+            prompt="piano",
+            seconds=20,
         ),
     )
     cancellation_checks = 0
@@ -239,9 +254,7 @@ def test_windows_missing_job_guard_tears_down_server_before_readiness(
 
     monkeypatch.setattr(audio_server.sys, "platform", "win32")
     monkeypatch.setattr(audio_server.subprocess, "Popen", spawn_fake)
-    monkeypatch.setattr(
-        audio_server, "bind_server_to_runner_lifetime", missing_job
-    )
+    monkeypatch.setattr(audio_server, "bind_server_to_runner_lifetime", missing_job)
     sidecar = AudioCppServer(
         binary=binary,
         model_specs=specs,
@@ -254,3 +267,192 @@ def test_windows_missing_job_guard_tears_down_server_before_readiness(
     with pytest.raises(RuntimeError, match="Windows lifetime job"):
         sidecar.start()
     assert torn_down == [True]
+
+
+def test_overlapping_teardown_serializes_through_child_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent teardown() callers must wait until the child process has exited."""
+    import subprocess
+
+    from skulk.worker.runner.audio_cpp import server as audio_server
+
+    card_path = fixture_card_path("audio-cpp/ACE-Step1.5-Turbo-BF16")
+    card = ModelCard.model_validate(tomllib.loads(card_path.read_text()))
+    assert card.music is not None
+    sidecar = AudioCppServer(
+        binary=tmp_path / "audio-server",
+        model_specs=tmp_path / "specs.json",
+        model_dir=tmp_path / "model",
+        music=card.music,
+        backend="cpu",
+        work_dir=tmp_path / "work",
+    )
+
+    wait_entered = threading.Event()
+    allow_exit = threading.Event()
+    exited = threading.Event()
+
+    class _SlowChild:
+        pid = 54321
+
+        def poll(self) -> int | None:
+            return -15 if exited.is_set() else None
+
+        def terminate(self) -> None:
+            return None
+
+        def kill(self) -> None:
+            exited.set()
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            wait_entered.set()
+            assert allow_exit.wait(timeout=3.0)
+            exited.set()
+            return -15
+
+    def _noop_killpg(_pid: int, _sig: int) -> None:
+        return None
+
+    monkeypatch.setattr(audio_server.os, "killpg", _noop_killpg)
+    sidecar.process = cast(subprocess.Popen[bytes], cast(object, _SlowChild()))
+
+    t1 = threading.Thread(target=sidecar.teardown, daemon=True)
+    t1.start()
+    assert wait_entered.wait(timeout=2.0)
+    # While the child is still alive during SIGTERM wait, alive() stays True.
+    assert sidecar.alive()
+
+    t2_returned = threading.Event()
+
+    def _second_teardown() -> None:
+        sidecar.teardown()
+        t2_returned.set()
+
+    t2 = threading.Thread(target=_second_teardown, daemon=True)
+    t2.start()
+    # Second caller must not return early while the child is still alive.
+    assert not t2_returned.wait(timeout=0.15)
+    assert sidecar.alive()
+
+    allow_exit.set()
+    t1.join(timeout=3.0)
+    t2.join(timeout=3.0)
+    assert not t1.is_alive()
+    assert not t2.is_alive()
+    assert t2_returned.is_set()
+    assert exited.is_set()
+    assert not sidecar.alive()
+    assert sidecar.process is None
+
+
+def test_generate_and_concurrent_teardown_join_cancel_watcher_through_slow_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Neither generate() nor unmount teardown() returns while cancel teardown runs."""
+    import contextlib
+    import subprocess
+    from collections.abc import Iterator
+
+    import httpx
+
+    from skulk.worker.runner.audio_cpp import server as audio_server
+
+    card_path = fixture_card_path("audio-cpp/ACE-Step1.5-Turbo-BF16")
+    card = ModelCard.model_validate(tomllib.loads(card_path.read_text()))
+    assert card.music is not None
+    sidecar = AudioCppServer(
+        binary=tmp_path / "audio-server",
+        model_specs=tmp_path / "specs.json",
+        model_dir=tmp_path / "model",
+        music=card.music,
+        backend="cpu",
+        work_dir=tmp_path / "work",
+    )
+    sidecar.base_url = "http://127.0.0.1:9999"
+
+    wait_entered = threading.Event()
+    allow_exit = threading.Event()
+    exited = threading.Event()
+
+    class _SlowChild:
+        pid = 54322
+
+        def poll(self) -> int | None:
+            return -15 if exited.is_set() else None
+
+        def terminate(self) -> None:
+            return None
+
+        def kill(self) -> None:
+            exited.set()
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            wait_entered.set()
+            assert allow_exit.wait(timeout=3.0)
+            exited.set()
+            return -15
+
+    class _FakeClient:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            del args, kwargs
+
+        def __enter__(self) -> "_FakeClient":
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            del args
+
+        @contextlib.contextmanager
+        def stream(self, *args: object, **kwargs: object) -> Iterator[object]:
+            del args, kwargs
+            assert wait_entered.wait(timeout=2.0)
+            raise httpx.ConnectError("connection reset by teardown")
+            yield  # pragma: no cover
+
+    def _noop_killpg(_pid: int, _sig: int) -> None:
+        return None
+
+    monkeypatch.setattr(audio_server.os, "killpg", _noop_killpg)
+    monkeypatch.setattr(audio_server.httpx, "Client", _FakeClient)
+    sidecar.process = cast(subprocess.Popen[bytes], cast(object, _SlowChild()))
+
+    gen_done = threading.Event()
+    unmount_done = threading.Event()
+    gen_result: list[object] = []
+
+    def _run_gen() -> None:
+        gen_result.append(
+            sidecar.generate({"prompt": "piano"}, is_cancelled=lambda: True)
+        )
+        gen_done.set()
+
+    def _run_unmount() -> None:
+        sidecar.teardown()
+        unmount_done.set()
+
+    t_gen = threading.Thread(target=_run_gen, daemon=True)
+    t_gen.start()
+    assert wait_entered.wait(timeout=2.0)
+
+    t_unmount = threading.Thread(target=_run_unmount, daemon=True)
+    t_unmount.start()
+
+    # Neither generate() nor the concurrent unmount teardown() may return early.
+    assert not gen_done.wait(timeout=0.15)
+    assert not unmount_done.wait(timeout=0.15)
+    assert not exited.is_set()
+
+    allow_exit.set()
+    t_gen.join(timeout=3.0)
+    t_unmount.join(timeout=3.0)
+    assert gen_done.is_set()
+    assert unmount_done.is_set()
+    assert exited.is_set()
+    assert gen_result == [None]
+    assert not sidecar.alive()
+    assert sidecar._cancel_watcher is None
