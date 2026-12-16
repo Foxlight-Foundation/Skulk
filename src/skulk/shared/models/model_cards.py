@@ -156,15 +156,19 @@ def _copy_staged_cards(
     *,
     preserve_custom: bool = False,
     clear_first: bool = False,
+    replace_non_custom: bool = False,
 ) -> int:
     if isinstance(target, CompactModelCardMap):
         return target.copy_blobs_from(
             staged,
             preserve_custom=preserve_custom,
             clear_first=clear_first,
+            replace_non_custom=replace_non_custom,
         )
     if clear_first:
         target.clear()
+    elif replace_non_custom:
+        _delete_non_custom(target, registry_only=False)
     count = 0
     for card in staged.values_snapshot():
         existing = target.get(card.model_id)
@@ -631,10 +635,14 @@ async def _load_cards_from_registry() -> bool:
             refreshed_engine_support = support.active_claims()
         except Exception as error:  # noqa: BLE001 - additive compatibility fallback
             logger.warning(f"signed engine support unavailable ({error})")
-        _delete_non_custom(_card_cache, registry_only=False)
         _copy_staged_cards(_registry_current_cards, staged, clear_first=True)
         _registry_engine_support = refreshed_engine_support
-        _copy_staged_cards(_card_cache, staged, preserve_custom=True)
+        _copy_staged_cards(
+            _card_cache,
+            staged,
+            preserve_custom=True,
+            replace_non_custom=True,
+        )
         logger.info(
             f"loaded {staged_count} cards from signed registry snapshot {snapshot_id}"
         )
@@ -1104,6 +1112,12 @@ def get_current_registry_card(model_id: ModelId) -> "ModelCard | None":
     """Return signed current truth even when an older install remains active."""
 
     return _registry_current_cards.get(model_id)
+
+
+def get_current_registry_card_by_id(card_id: str) -> "ModelCard | None":
+    """O(1) indexed lookup in the current verified TUF registry by card ID."""
+
+    return _get_by_registry_card_id(_registry_current_cards, card_id)
 
 
 def get_model_advisories(model_card: "ModelCard") -> tuple[RegistryAdvisory, ...]:

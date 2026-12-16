@@ -163,3 +163,39 @@ def test_compact_card_map_stays_bounded_ram_at_scale() -> None:
     finally:
         staged.close()
         store.close()
+
+
+def test_batched_iteration_stays_consistent_across_concurrent_refresh() -> None:
+    """Mid-traversal refresh swaps to a new generation without tearing active readers."""
+    store = _new_store(lru_maxsize=8)
+    staged1 = _new_store(lru_maxsize=0)
+    staged2 = _new_store(lru_maxsize=0)
+    try:
+        a, b, c, d = _card(1), _card(2), _card(3), _card(4)
+        staged1.bulk_put_cold([a, b, c, d], clear_first=True)
+        store.copy_blobs_from(staged1, replace_non_custom=True, preserve_custom=True)
+
+        it = store.iter_batches(batch_size=2)
+        first_batch = next(it)
+        assert [card.model_id for card in first_batch] == [a.model_id, b.model_id]
+
+        # Concurrent refresh replaces non-custom catalog in reversed order [c, d, a, b].
+        staged2.bulk_put_cold([c, d, a, b], clear_first=True)
+        store.copy_blobs_from(staged2, replace_non_custom=True, preserve_custom=True)
+
+        # Active reader finishes its pinned generation cleanly: [c, d] (no duplicates or skips).
+        second_batch = next(it)
+        assert [card.model_id for card in second_batch] == [c.model_id, d.model_id]
+        assert list(it) == []
+
+        # New reader observes the new generation atomically: [c, d, a, b].
+        assert [card.model_id for card in store.values_snapshot()] == [
+            c.model_id,
+            d.model_id,
+            a.model_id,
+            b.model_id,
+        ]
+    finally:
+        staged1.close()
+        staged2.close()
+        store.close()
