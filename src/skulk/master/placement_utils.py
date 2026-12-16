@@ -1235,6 +1235,7 @@ def filter_cycles_by_memory(
             native_single_host = len(cycle.node_ids) == 1 and (
                 honors_video_memory_budget(backend)
                 or model_card.separation is not None
+                or (policy is not None and policy.file_reservation is not None)
             )
             if native_single_host:
                 # Video and separation workloads are not proportional layer
@@ -1277,6 +1278,13 @@ def filter_cycles_by_memory(
                     if native_cpu
                     else f"min of available and {GPU_WORKING_SET_FRACTION:.0%} of RAM"
                 )
+                if policy and (bounds := policy.file_reservation):
+                    overloaded.append(
+                        f"node {node_id} needs {required_with_overhead.in_gb:.2f} GiB after "
+                        f"{bounds.eligible / (1 << 30):.2f} GiB of disk-backed weights, "
+                        f"but only {available.in_gb:.2f} GiB is usable ({pool})"
+                    )
+                    continue
                 weight_description = "complete native workload reservation" if native_single_host else f"{resident_share.in_gb:.1f}GB weights"
                 overloaded.append(
                     f"node {node_id} needs ~{required_with_overhead.in_gb:.1f}GB "
@@ -1429,6 +1437,7 @@ def _allocate_and_validate_layers(
     model_card: ModelCard,
     node_vram: Mapping[NodeId, Memory] | None = None,
     resolved_backends: Mapping[NodeId, str | None] | None = None,
+    eligible_bytes: int = 0,
 ) -> list[int]:
     node_vram = node_vram or {}
     resolved_backends = resolved_backends or {}
@@ -1449,6 +1458,8 @@ def _allocate_and_validate_layers(
         resident_storage = model_card.storage_size - lazy_weight_bytes(
             model_card, resolved_backend=resolved_backends.get(node_id)
         )
+        if len(node_ids) == 1 and eligible_bytes:
+            resident_storage -= Memory.from_bytes(eligible_bytes)
         required_memory = (resident_storage * node_layers) // total_layers
         usable_memory = _node_usable_memory(
             node_memory[node_id], node_vram.get(node_id)
@@ -1552,6 +1563,7 @@ def get_shard_assignments_for_pipeline_parallel(
     node_memory: Mapping[NodeId, MemoryUsage],
     node_vram: Mapping[NodeId, Memory] | None = None,
     resolved_backends: Mapping[NodeId, str | None] | None = None,
+    eligible_bytes: int = 0,
 ) -> ShardAssignments:
     """Create shard assignments for pipeline parallel execution.
 
@@ -1567,7 +1579,7 @@ def get_shard_assignments_for_pipeline_parallel(
         )
     else:
         return _get_shard_assignments_for_pure_pipeline(
-            model_card, cycle, node_memory, node_vram, resolved_backends
+            model_card, cycle, node_memory, node_vram, resolved_backends, eligible_bytes
         )
 
 
@@ -1641,6 +1653,7 @@ def _get_shard_assignments_for_pure_pipeline(
     node_memory: Mapping[NodeId, MemoryUsage],
     node_vram: Mapping[NodeId, Memory] | None = None,
     resolved_backends: Mapping[NodeId, str | None] | None = None,
+    eligible_bytes: int = 0,
 ) -> ShardAssignments:
     """Create shard assignments for pure pipeline execution."""
     _validate_cycle(cycle)
@@ -1653,6 +1666,7 @@ def _get_shard_assignments_for_pure_pipeline(
         model_card,
         node_vram,
         resolved_backends,
+        eligible_bytes,
     )
 
     runner_to_shard: dict[RunnerId, ShardMetadata] = {}
@@ -1722,6 +1736,7 @@ def get_shard_assignments(
     node_memory: Mapping[NodeId, MemoryUsage],
     node_vram: Mapping[NodeId, Memory] | None = None,
     resolved_backends: Mapping[NodeId, str | None] | None = None,
+    eligible_bytes: int = 0,
 ) -> ShardAssignments:
     match sharding:
         case Sharding.Pipeline:
@@ -1731,6 +1746,7 @@ def get_shard_assignments(
                 node_memory=node_memory,
                 node_vram=node_vram,
                 resolved_backends=resolved_backends,
+                eligible_bytes=eligible_bytes,
             )
         case Sharding.Tensor:
             return get_shard_assignments_for_tensor_parallel(

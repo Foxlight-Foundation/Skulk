@@ -502,6 +502,10 @@ def estimate_weight_runtime_bytes(
     ) * shard_fraction
     package_overhead = declared_package_overhead(memory_settings)
     if package_overhead is not None:
+        bounds = memory_settings.file_reservation if memory_settings else None
+        if bounds and shard_fraction == 1.0 and bounds.backend == resolved_backend:
+            # Context sizing reserves the resident part plus all host overhead.
+            weights -= Memory.from_bytes(bounds.eligible)
         return weights + package_overhead
     footprint = (
         weights * memory_overhead_factor(model_card, resolved_backend=resolved_backend)
@@ -601,6 +605,15 @@ def estimate_shard_footprint(
         and model_card.vision.projector_size is not None
     ):
         footprint += Memory.from_bytes(model_card.vision.projector_size)
+    bounds = memory_settings.file_reservation if memory_settings else None
+    if bounds and shard_fraction == 1.0 and bounds.backend == resolved_backend:
+        if context_budget != bounds.profile.context:
+            # Never apply a projected discount to another window.
+            return footprint + Memory.from_bytes(bounds.eligible)
+        return max(
+            footprint,
+            Memory.from_bytes(max(bounds.profile.load, bounds.profile.steady)),
+        )
     return footprint
 
 
@@ -943,6 +956,21 @@ def memory_estimate_notes(
     memory_settings: EngineMemorySettings | None,
 ) -> tuple[str, ...]:
     """Explain effective cache accounting and conservative unknown-layout fallback."""
+    if memory_settings and (bounds := memory_settings.file_reservation):
+        profile = bounds.profile
+        reserved = estimate_shard_footprint(
+            model_card,
+            1.0,
+            profile.context,
+            resolved_backend=resolved_backend,
+            memory_settings=memory_settings,
+        )
+        return (
+            f"Unified memory for {profile.context} tokens: {model_card.storage_size.in_gb:.2f} GiB on disk, "
+            f"{bounds.eligible / (1 << 30):.2f} GiB read on demand. Reserve {reserved.in_gb:.2f} GiB "
+            f"(load {profile.load / (1 << 30):.2f}, serving {profile.steady / (1 << 30):.2f}). "
+            f"Temporary storage required: {profile.scratch / (1 << 30):.2f} GiB.",
+        )
     if model_card.separation is not None:
         return (
             "Native separation reserves the implemented FP32, two-thread, 7.8-second trained forward window and bounded 120-second source/four-result buffers; no text KV cache is allocated.",

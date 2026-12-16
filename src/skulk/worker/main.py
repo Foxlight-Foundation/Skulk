@@ -2535,6 +2535,7 @@ class Worker:
         *,
         engine_need: Memory | None = None,
         engine_estimate: NormalizedEngineEstimate | None = None,
+        loading: bool = False,
     ) -> str | None:
         """Reason this node cannot hold ``shard``, or ``None`` if it fits.
 
@@ -2619,6 +2620,32 @@ class Worker:
                 )
             if actual.configuration_error is not None:
                 return f"Engine cache configuration is invalid: {actual.configuration_error}"
+            if (reservation := shard.memory_settings.file_reservation) is not None:
+                if (
+                    sys.platform != "darwin"
+                    or not shard.resolved_backend.endswith("-metal")
+                    or shard.world_size != 1
+                    or reservation.backend != shard.resolved_backend
+                    or reservation.build != shard.resolved_engine_build
+                    or reservation.profile.context != context_token_limit
+                    or reservation.profile.options != shard.engine_options_digest
+                ):
+                    return (
+                        "Disk-backed memory reservation changed. Replan this placement."
+                    )
+                if loading or engine_estimate is not None:
+                    pools = engine_estimate.pools if engine_estimate else ()
+                    if (
+                        len(pools) != 1
+                        or pools[0].used_fallback
+                        or not reservation.profile.covers(
+                            pools[0].pool, pools[0].load_bytes, pools[0].steady_bytes
+                        )
+                    ):
+                        return "Disk-backed estimate missing or outside signed bounds. Replan this placement."
+                # The runner must independently reproduce the complete reservation
+                # from the installed descriptor and verified files before conversion.
+                actual = actual.model_copy(update={"file_reservation": reservation})
             if actual != shard.memory_settings:
                 return "Engine/cache settings changed since placement; refresh node resources and retry this configuration"
         kv_context = shard_admission_context_tokens(shard, context_token_limit)
@@ -2756,6 +2783,14 @@ class Worker:
         # is already padded (overhead factor + KV reservation + floor), so a
         # marginal miss is within that pad and within live-vs-gossip jitter on a
         # placement the master already admitted. A gross shortfall still trips.
+        if (
+            shard.memory_settings is not None
+            and shard.memory_settings.file_reservation is not None
+            and footprint > usable
+        ):
+            return (
+                "Disk-backed load exceeds current usable memory. Replan this placement."
+            )
         if footprint_exceeds_usable(footprint, usable, _LOAD_FIT_TOLERANCE):
             return (
                 f"Refusing to load a shard of {shard.model_card.model_id} on "
@@ -6562,6 +6597,7 @@ class Worker:
                     shard,
                     instance.context_token_limit,
                     engine_estimate=engine_estimate,
+                    loading=True,
                 )
                 if fit_error is not None:
                     logger.error(fit_error)

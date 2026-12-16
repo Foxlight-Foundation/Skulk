@@ -25,6 +25,10 @@ from skulk.shared.models.llama_server_settings import (
     LlamaServerSettings,
     resolve_llama_server_settings,
 )
+from skulk.shared.models.package_residency import (
+    RESERVATION_READER,
+    reservations_enabled,
+)
 from skulk.shared.types.engine_packages import (
     MAX_NODE_ENGINE_PACKAGES,
     MAX_REPORTED_ENGINE_OPERATIONS,
@@ -402,7 +406,7 @@ class NodeResources(CamelCaseModel):
     )
     hardware_classes: frozenset[str] = Field(
         default_factory=frozenset,
-        description="Observed hardware identifiers for evidence grouping and actual compiled package requirements.",
+        description="Observed hardware classes and namespaced host reader capabilities for mixed-version planning.",
     )
     participation: NodeParticipation = "full"
     api_available: bool = True
@@ -431,7 +435,7 @@ class NodeResources(CamelCaseModel):
             "One entry per engine package lane this node holds or may "
             "install, for the cluster's engines report (GET /v1/engines). "
             "Placement admits and stamps from backends, engine_builds and "
-            "installable_engine_builds, and reads one thing here: each "
+            "installable_engine_builds. It reads active descriptors and each "
             "entry's unsupported_models, the builds that refused a model and "
             "are therefore not offered it. A placement preview also quotes "
             "an offered build's download size from it."
@@ -632,7 +636,12 @@ class NodeResources(CamelCaseModel):
             engine_memory_settings=node_engine_memory_settings(
                 derivation.backends, facts.engine_package_overhead_bytes, os.environ
             ),
-            hardware_classes=hardware_class_inventory(facts),
+            hardware_classes=hardware_class_inventory(facts)
+            | (
+                frozenset({RESERVATION_READER})
+                if reservations_enabled()
+                else frozenset[str]()
+            ),
             participation=participation,
             api_available=api_available,
             data_transport=data_transport,

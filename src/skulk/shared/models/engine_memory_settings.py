@@ -6,6 +6,7 @@ from typing import Final, Literal, final
 from pydantic import Field
 
 from skulk.shared.backends import memory_settings_key, package_engine_of
+from skulk.shared.models.package_residency import FileReservation
 from skulk.utils.pydantic_ext import FrozenModel
 
 CacheBackend = Literal[
@@ -36,6 +37,11 @@ class EngineMemorySettings(FrozenModel):
     Bit widths describe quantizer precision; they do not imply packed storage.
     """
 
+    file_reservation: FileReservation | None = Field(
+        default=None,
+        exclude_if=_is_none,
+        description="One exact signed whole-file reservation, only on admitted shards.",
+    )
     cache_backend: CacheBackend = Field(
         default="default",
         description="Effective cache implementation, after runner fallback for unknown selectors.",
