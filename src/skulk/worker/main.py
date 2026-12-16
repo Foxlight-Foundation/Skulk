@@ -2686,16 +2686,11 @@ class Worker:
                     return (
                         "Disk-backed memory reservation changed. Replan this placement."
                     )
-                if loading or engine_estimate is not None:
-                    pools = engine_estimate.pools if engine_estimate else ()
-                    if (
-                        len(pools) != 1
-                        or pools[0].used_fallback
-                        or not reservation.profile.covers(
-                            pools[0].pool, pools[0].load_bytes, pools[0].steady_bytes
-                        )
-                    ):
-                        return "Disk-backed estimate missing or outside signed bounds. Replan this placement."
+                if (loading or engine_estimate is not None) and (
+                    engine_estimate is None
+                    or not engine_estimate.fits_file_profile(reservation.profile)
+                ):
+                    return "Disk-backed estimate missing or outside signed bounds. Replan this placement."
                 # The runner must independently reproduce the complete reservation
                 # from the installed descriptor and verified files before conversion.
                 actual = actual.model_copy(update={"file_reservation": reservation})

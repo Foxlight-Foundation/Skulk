@@ -1903,6 +1903,11 @@ while True:
     base = {"type": kind, "sequence": request["sequence"], "build_digest": digest}
     if kind == "hello":
         send({**base, "version": max(request["versions"])})
+    elif kind == "estimate":
+        with open(os.path.join(request["model"]["directory"], "mode.json")) as handle:
+            config.update(json.load(handle))
+        record({"estimate": request})
+        send({**base, **config["estimate"]})
     elif kind == "load":
         with open(os.path.join(request["model"]["directory"], "mode.json")) as handle:
             config.update(json.load(handle))
@@ -2026,6 +2031,87 @@ def _p2_harness(
             ch.close()
 
     return runner, events, task_sender, cancel_sender, record_path, installed, close
+
+
+@pytest.mark.parametrize(
+    ("shape", "accepted"),
+    [
+        ("single", True),
+        ("array", True),
+        ("missing", False),
+        ("partial", False),
+        ("gpu", False),
+        ("multiple", False),
+        ("over_load", False),
+        ("over_steady", False),
+    ],
+)
+def test_whole_file_estimate_before_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str, accepted: bool
+) -> None:
+    """Only an explicit, bounded host pool may reach load in either wire form."""
+    from skulk.shared.models.engine_memory_settings import EngineMemorySettings
+    from skulk.shared.models.package_residency import FileProfile, FileReservation
+    from skulk.worker.runner.engine_package import residency
+
+    runner, _, _, _, records, installed, close = _p2_harness(
+        tmp_path, monkeypatch, features=["text"], max_parallel_streams=1
+    )
+    try:
+        profile = FileProfile(
+            mode="unified_disk_rows",
+            revision="a" * 40,
+            inventory="b" * 64,
+            weight="c" * 64,
+            resident="d" * 64,
+            options="e" * 64,
+            context=8192,
+            load=100,
+            steady=80,
+            scratch=1,
+        )
+        reservation = FileReservation(
+            build=installed.digest, backend="sample-metal", profile=profile, eligible=1
+        )
+        policy = EngineMemorySettings(file_reservation=reservation)
+        runner.shard_metadata = runner.shard_metadata.model_copy(
+            update={"memory_settings": policy}
+        )
+        # The fixture has no Metal hardware or model files. Exercise the real
+        # framed estimate and load exchange after the separate inventory check.
+        def checked_inventory(*_args: object) -> None:
+            pass
+
+        monkeypatch.setattr(residency, "verify_file_load", checked_inventory)
+        host = dict(pool="host", load_bytes=100, steady_bytes=80)
+        if shape == "missing":
+            host = dict(pool="host")
+        elif shape == "partial":
+            host = dict(pool="host", load_bytes=100)
+        elif shape == "over_load":
+            host["load_bytes"] = 101
+        elif shape == "over_steady":
+            host["steady_bytes"] = 81
+        gpu = dict(pool="gpu", load_bytes=1, steady_bytes=1)
+        pools = (
+            [host, gpu] if shape == "multiple" else [gpu if shape == "gpu" else host]
+        )
+        mode = tmp_path / "model-p2" / "mode.json"
+        config = cast("dict[str, object]", json.loads(mode.read_bytes()))
+        config["estimate"] = host if shape == "single" else {"pools": pools}
+        mode.write_text(json.dumps(config))
+        task = LoadModel(instance_id=INSTANCE)
+        if accepted:
+            runner.handle_task(task)
+            assert isinstance(runner.current_status, RunnerReady)
+        else:
+            with pytest.raises(RuntimeError, match="Whole-file estimate changed"):
+                runner.handle_task(task)
+        calls = _read_records(records)
+        assert sum("estimate" in call for call in calls) == 1
+        assert sum("load" in call for call in calls) == int(accepted)
+    finally:
+        close()
 
 
 def _read_records(record_path: Path) -> list[dict[str, object]]:
