@@ -42,6 +42,10 @@ def main() -> None:
 
             sys.exit(doctor_main(sys.argv[2:]))
 
+    from skulk.utils.memory_tuning import apply_linux_malloc_arena_cap
+
+    apply_linux_malloc_arena_cap()
+
     from skulk.main import main as node_main
 
     node_main()

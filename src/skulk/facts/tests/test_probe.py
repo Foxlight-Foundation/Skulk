@@ -429,3 +429,68 @@ def test_amd_instruction_target_is_observed_independently_of_gpu_name(
     assert facts[0].gpu_architecture == "gfx942"
     (node / "properties").write_text("broken")
     assert _amd_gpu_facts(drm, kfd)[0].gpu_architecture is None
+
+
+def test_probe_llama_cpp_uses_subprocess_and_caches_without_importing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Probing llama_cpp must not load GPU driver libs into the main process."""
+    import importlib.machinery
+    import subprocess
+    import sys
+
+    monkeypatch.delitem(sys.modules, "llama_cpp", raising=False)
+    probe._LLAMA_CPP_PROBE_CACHE.clear()
+
+    # Fast-path when llama_cpp is absent: zero subprocesses spawned.
+    spawn_calls: list[list[str]] = []
+
+    def _no_spec(_name: str) -> None:
+        return None
+
+    def _fail_run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        del args, kwargs
+        raise AssertionError("subprocess must not run when llama_cpp is not installed")
+
+    monkeypatch.setattr(probe.importlib.util, "find_spec", _no_spec)
+    monkeypatch.setattr(probe.subprocess, "run", _fail_run)
+    assert probe.probe_llama_cpp({}) == (False, None)
+
+    # Installed llama_cpp: probe runs in subprocess, ignores noisy driver banners,
+    # caches the result, and never adds llama_cpp to sys.modules.
+    spec = importlib.machinery.ModuleSpec(
+        "llama_cpp", None, origin="/fake/llama_cpp/__init__.py"
+    )
+
+    def _fake_spec(_name: str) -> importlib.machinery.ModuleSpec:
+        return spec
+
+    def _fake_run(
+        cmd: list[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        spawn_calls.append(cmd)
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout='ggml_vulkan: Found 1 Vulkan device\n{"importable": true, "gpu_offload": true}\n',
+            stderr="",
+        )
+
+    monkeypatch.setattr(probe.importlib.util, "find_spec", _fake_spec)
+    monkeypatch.setattr(probe.subprocess, "run", _fake_run)
+    assert probe.probe_llama_cpp({"LD_LIBRARY_PATH": "/opt/gpu"}) == (True, True)
+    assert probe.probe_llama_cpp({"LD_LIBRARY_PATH": "/opt/gpu"}) == (True, True)
+    assert len(spawn_calls) == 1
+    assert "-P" in spawn_calls[0]
+    assert "llama_cpp" not in sys.modules
+
+    # Subprocess failure degrades safely without raising.
+    probe._LLAMA_CPP_PROBE_CACHE.clear()
+
+    def _timeout_run(
+        cmd: list[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd, 20.0)
+
+    monkeypatch.setattr(probe.subprocess, "run", _timeout_run)
+    assert probe.probe_llama_cpp({"LD_LIBRARY_PATH": "/opt/gpu"}) == (False, None)

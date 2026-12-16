@@ -2340,6 +2340,9 @@ def main():
         structured_stdout=_structured,
         ingest_url=_log_cfg.ingest_url if _log_cfg else "",
     )
+    from skulk.utils.memory_tuning import apply_linux_malloc_arena_cap
+
+    apply_linux_malloc_arena_cap()
     logger.info("Starting Skulk")
     # The libp2p namespace token seeds the cluster key that authenticates both the
     # control plane (pnet) and the Zenoh data plane (mutual TLS); logging its value

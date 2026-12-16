@@ -8,11 +8,14 @@ produced synthetically in tests without hardware.
 
 from __future__ import annotations
 
+import importlib.util
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal, cast, final
@@ -91,6 +94,102 @@ _AUDIO_CPP_DEVICE_COMPUTES = {
 }
 _AUDIO_CPP_DEVICE_LINE = re.compile(r"^\s*([A-Za-z]+):\d+\s+", re.MULTILINE)
 
+_LLAMA_CPP_PROBE_SCRIPT = (
+    "import json\n"
+    "try:\n"
+    "    import llama_cpp\n"
+    "except Exception:\n"
+    "    print(json.dumps({'importable': False, 'gpu_offload': None}))\n"
+    "else:\n"
+    "    try:\n"
+    "        offload = bool(llama_cpp.llama_supports_gpu_offload())\n"
+    "    except Exception:\n"
+    "        offload = None\n"
+    "    print(json.dumps({'importable': True, 'gpu_offload': offload}))\n"
+)
+_LLAMA_CPP_PROBE_LOCK = threading.Lock()
+_LLAMA_CPP_PROBE_CACHE: dict[tuple[str, str, str, str], tuple[bool, bool | None]] = {}
+
+
+def probe_llama_cpp(
+    env: Mapping[str, str] | None = None,
+) -> tuple[bool, bool | None]:
+    """Probe ``llama_cpp`` availability and GPU offload without loading GPU libs in-process.
+
+    Importing ``llama_cpp`` and calling ``llama_supports_gpu_offload()`` inside
+    the main ``skulk`` process permanently maps ~165–185 MB of CUDA/Vulkan/LLVM
+    driver shared libraries and spawns permanent CUDA driver threads even on
+    nodes that only serve via ``llama-server``. Running the one-shot probe in a
+    short-lived child interpreter reclaims 100% of those driver mappings on exit.
+    """
+    if "llama_cpp" in sys.modules:
+        loaded = cast(object, sys.modules["llama_cpp"])
+        if loaded is None:
+            return False, None
+        try:
+            supports = getattr(loaded, "llama_supports_gpu_offload", None)
+            if callable(supports):
+                return True, bool(supports())
+            return True, None
+        except Exception:  # noqa: BLE001 - binding/ABI quirk means "unverifiable"
+            return True, None
+
+    try:
+        spec = importlib.util.find_spec("llama_cpp")
+    except (ImportError, ValueError, AttributeError):
+        return False, None
+    if spec is None:
+        return False, None
+
+    effective_env = os.environ if env is None else env
+    cache_key = (
+        sys.executable,
+        spec.origin or "",
+        effective_env.get("LD_LIBRARY_PATH", ""),
+        effective_env.get("CUDA_VISIBLE_DEVICES", ""),
+    )
+    with _LLAMA_CPP_PROBE_LOCK:
+        cached = _LLAMA_CPP_PROBE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    result: tuple[bool, bool | None] = (False, None)
+    try:
+        completed = subprocess.run(  # noqa: S603 - fixed probe snippet under current interpreter
+            [sys.executable, "-P", "-c", _LLAMA_CPP_PROBE_SCRIPT],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=_LIST_DEVICES_TIMEOUT_SECONDS,
+            env=dict(effective_env),
+            check=False,
+        )
+        if completed.returncode == 0:
+            for line in reversed(completed.stdout.splitlines()):
+                stripped = line.strip()
+                if not stripped.startswith("{"):
+                    continue
+                parsed = cast(object, json.loads(stripped))
+                if isinstance(parsed, dict):
+                    parsed_map = cast(dict[str, object], parsed)
+                    raw_imp = parsed_map.get("importable")
+                    raw_off = parsed_map.get("gpu_offload")
+                    if isinstance(raw_imp, bool) and (
+                        raw_off is None or isinstance(raw_off, bool)
+                    ):
+                        result = (raw_imp, raw_off)
+                        break
+        else:
+            logger.debug(
+                f"llama_cpp subprocess probe exited with code {completed.returncode}"
+            )
+    except Exception as error:  # noqa: BLE001 - never-raises contract
+        logger.debug(f"llama_cpp subprocess probe failed: {error}")
+
+    with _LLAMA_CPP_PROBE_LOCK:
+        _LLAMA_CPP_PROBE_CACHE[cache_key] = result
+    return result
+
 
 def probe_audio_cpp(binary: str) -> AudioCppProbe:
     """Verify the pinned audio.cpp server answers version and device probes.
@@ -159,7 +258,9 @@ def _probe_audio_cpp_server(
         lib_dir = Path(binary).parent.parent / "lib"
         if lib_dir.is_dir():
             existing = env.get("PATH", "")
-            env["PATH"] = f"{lib_dir}{os.pathsep}{existing}" if existing else str(lib_dir)
+            env["PATH"] = (
+                f"{lib_dir}{os.pathsep}{existing}" if existing else str(lib_dir)
+            )
     try:
         version = subprocess.run(  # noqa: S603 - configured executable
             [binary, "--version"],
@@ -644,20 +745,7 @@ def gather_node_facts(
         gpus.extend(_amd_gpu_facts(drm_root, kfd_root))
         gpus.extend(_intel_gpu_facts(drm_root))
 
-    llama_cpp_importable = False
-    llama_cpp_gpu_offload: bool | None = None
-    try:
-        import llama_cpp  # pyright: ignore[reportMissingImports]
-
-        llama_cpp_importable = True
-        try:
-            # llama_cpp ships no type stubs, so the member + result are Unknown.
-            llama_cpp_gpu_offload = bool(llama_cpp.llama_supports_gpu_offload())  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
-        except Exception:  # noqa: BLE001 - binding/ABI quirk means "unverifiable"
-            llama_cpp_gpu_offload = None
-    except Exception as error:  # noqa: BLE001 - native extension loads can fail
-        # with OSError/ABI errors, not just ImportError; degrade, never raise.
-        logger.debug(f"llama_cpp not importable: {error}")
+    llama_cpp_importable, llama_cpp_gpu_offload = probe_llama_cpp(env)
 
     mlx_audio_importable = False
     if platform == "darwin":
