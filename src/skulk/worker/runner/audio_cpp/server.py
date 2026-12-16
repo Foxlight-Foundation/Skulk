@@ -291,7 +291,7 @@ class AudioCppServer:
         with self._lock:
             self._generate_done = done
             self._cancel_watcher = watcher
-        watcher.start()
+            watcher.start()
         response = bytearray()
         try:
             with (
