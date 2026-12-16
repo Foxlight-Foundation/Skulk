@@ -63,10 +63,13 @@ from skulk.api.types import GenerationStats, Usage
 from skulk.download.download_utils import build_model_path
 from skulk.shared.backends import VLLM_BIN_ENV
 from skulk.shared.models.engine_memory_settings import (
+    VLLM_DEFAULT_KV_CACHE_DTYPE,
     VLLM_DEFAULT_MAX_CONCURRENT_REQUESTS,
     VLLM_MAX_CONCURRENT_REQUESTS_ENV,
     EngineMemorySettings,
+    VllmKvCacheDtype,
     observe_engine_memory_settings,
+    vllm_kv_scale,
 )
 from skulk.shared.models.memory_estimate import (
     VLLM_MAX_MODEL_LEN,
@@ -399,9 +402,18 @@ def resolve_gpu_memory_utilization(
         resolved_backend=resolved_backend,
         memory_settings=memory_settings,
     )
+    kv_dtype = (
+        memory_settings.vllm_kv_cache_dtype
+        if memory_settings is not None
+        else VLLM_DEFAULT_KV_CACHE_DTYPE
+    )
     kv_per_token = max(
-        artifact_kv_per_token,
-        per_token_kv_bytes(model_card, resolved_backend=resolved_backend),
+        vllm_kv_scale(artifact_kv_per_token, kv_dtype),
+        per_token_kv_bytes(
+            model_card,
+            resolved_backend=resolved_backend,
+            memory_settings=memory_settings,
+        ),
     )
     window_kv = Memory.from_bytes(kv_per_token * context_tokens)
     share_bytes = max(
@@ -520,6 +532,7 @@ def build_vllm_serve_args(
     spec_draft_revision: str | None = None,
     tool_call_parser: str | None = None,
     reasoning_parser: str | None = None,
+    kv_cache_dtype: VllmKvCacheDtype = VLLM_DEFAULT_KV_CACHE_DTYPE,
 ) -> list[str]:
     """Build the ``vllm serve`` command line. Pure, so it is unit-testable.
 
@@ -544,7 +557,7 @@ def build_vllm_serve_args(
         "--port",
         str(port),
         "--kv-cache-dtype",
-        "auto",
+        kv_cache_dtype,
         "--max-model-len",
         str(max_model_len),
         "--gpu-memory-utilization",
@@ -1080,6 +1093,13 @@ class Runner(ServedConcurrentDispatch):
             tool_call_parser=self._tool_call_parser,
             reasoning_parser=resolve_vllm_reasoning_parser(
                 self.shard_metadata.model_card
+            ),
+            kv_cache_dtype=(
+                self.shard_metadata.memory_settings.vllm_kv_cache_dtype
+                if self.shard_metadata.memory_settings is not None
+                else observe_engine_memory_settings(
+                    os.environ, engine="vllm"
+                ).vllm_kv_cache_dtype
             ),
         )
         # Deterministic log path keyed by runner_id (matching llama_server), so

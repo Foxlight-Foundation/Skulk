@@ -51,7 +51,11 @@ from skulk.shared.constants import (
 from skulk.shared.models.capabilities import resolve_model_capability_profile
 from skulk.shared.models.llama_server_settings import (
     LLAMA_SERVER_DEFAULT_DRAFT_DEPTH,
+    LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE,
     LLAMA_SERVER_DEFAULT_PARALLEL,
+    LLAMA_SERVER_KV_CACHE_TYPE_ENV,
+    LLAMA_SERVER_KV_CACHE_TYPES,
+    LlamaServerKvCacheType,
     resolve_llama_server_settings,
 )
 from skulk.shared.models.model_cards import (
@@ -329,6 +333,34 @@ def _llama_server_parallel() -> int:
         )
         return _DEFAULT_LLAMA_SERVER_PARALLEL
     return resolve_llama_server_settings(os.environ).parallel_slots
+
+
+def _llama_server_kv_cache_type() -> LlamaServerKvCacheType:
+    """Resolve the node's llama-server KV cache quantization type with warning on invalid values."""
+    raw = os.environ.get(LLAMA_SERVER_KV_CACHE_TYPE_ENV, "").strip().lower()
+    if not raw:
+        return LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE
+    if raw not in LLAMA_SERVER_KV_CACHE_TYPES:
+        logger.warning(
+            f"{LLAMA_SERVER_KV_CACHE_TYPE_ENV}={raw!r} is unsupported "
+            f"(supported: {', '.join(LLAMA_SERVER_KV_CACHE_TYPES)}); "
+            f"using {LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE}"
+        )
+        return LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE
+    return resolve_llama_server_settings(os.environ).kv_cache_type
+
+
+def _kv_cache_server_args(kv_cache_type: LlamaServerKvCacheType) -> list[str]:
+    """Build llama-server KV cache flags.
+
+    At default ``f16``, emits the historical flags byte-identically. For
+    quantized KV caches (``q8_0`` / ``q4_0``), enables Flash Attention
+    (``--flash-attn on``), which llama.cpp requires for quantized V caches.
+    """
+    args = ["--cache-type-k", kv_cache_type, "--cache-type-v", kv_cache_type]
+    if kv_cache_type != "f16":
+        args += ["--flash-attn", "on"]
+    return args
 
 
 def _request_context_reservation(
@@ -1192,7 +1224,12 @@ class Runner(ServedConcurrentDispatch):
         # deterministic command line.
         if self._rpc_donor_endpoints:
             cmd += ["--rpc", ",".join(sorted(self._rpc_donor_endpoints.values()))]
-        cmd += ["--cache-type-k", "f16", "--cache-type-v", "f16"]
+        kv_cache_type = (
+            self.shard_metadata.llama_server_settings.kv_cache_type
+            if self.shard_metadata.llama_server_settings is not None
+            else _llama_server_kv_cache_type()
+        )
+        cmd += _kv_cache_server_args(kv_cache_type)
         cmd += _lazy_mode_server_args(runtime)
         cmd += _projector_server_args(
             projector_path,

@@ -20,10 +20,14 @@ from collections.abc import Set as AbstractSet
 from typing import Final
 
 from skulk.shared.backends import package_engine_of
-from skulk.shared.models.engine_memory_settings import EngineMemorySettings
+from skulk.shared.models.engine_memory_settings import (
+    EngineMemorySettings,
+    vllm_kv_scale,
+)
 from skulk.shared.models.llama_server_settings import (
     LLAMA_SERVER_DEFAULT_DRAFT_DEPTH,
     LlamaServerSettings,
+    llama_server_kv_scale,
 )
 from skulk.shared.models.model_cards import (
     ModelCard,
@@ -121,7 +125,9 @@ def gb10_unified_memory_pool(
         or total is None
         or used is None
         or memory is None
-        or not 9 * memory.ram_total.in_bytes <= 10 * total <= 11 * memory.ram_total.in_bytes
+        or not 9 * memory.ram_total.in_bytes
+        <= 10 * total
+        <= 11 * memory.ram_total.in_bytes
     ):
         return None
     return Memory.from_bytes(
@@ -149,9 +155,7 @@ def gb10_working_set_ceiling(ram_total: Memory) -> Memory:
     Returns:
         The committed-capacity ceiling for the node's GPU placements.
     """
-    return Memory.from_bytes(
-        max(0, ram_total.in_bytes - UMA_GPU_OS_HEADROOM.in_bytes)
-    )
+    return Memory.from_bytes(max(0, ram_total.in_bytes - UMA_GPU_OS_HEADROOM.in_bytes))
 
 
 def amd_unified_memory_limit(
@@ -191,7 +195,10 @@ def amd_unified_memory_limit(
         # real ceiling; take the smaller of the two that are known.
         limits = [
             value
-            for value in (accelerator.addressable_memory_bytes, accelerator.gtt_total_bytes)
+            for value in (
+                accelerator.addressable_memory_bytes,
+                accelerator.gtt_total_bytes,
+            )
             if value is not None and value > 0
         ]
         return min(limits) if limits else None
@@ -397,7 +404,9 @@ def estimate_speech_workspace(
 
 
 def estimate_music_workspace(
-    model_card: ModelCard, *, resolved_backend: str | None,
+    model_card: ModelCard,
+    *,
+    resolved_backend: str | None,
 ) -> Memory:
     """Return transient workspace charged for the selected music engine lane.
 
@@ -419,7 +428,10 @@ def estimate_music_workspace(
             return _ACE_STEP_GPU_WORKSPACE
         if family == MusicModelFamily.MiniMaxMusic3:
             return _MINIMAX_GPU_WORKSPACE
-    if family == MusicModelFamily.MiniMaxMusic3 and resolved_backend == "audio_cpp-metal":
+    if (
+        family == MusicModelFamily.MiniMaxMusic3
+        and resolved_backend == "audio_cpp-metal"
+    ):
         return _MINIMAX_METAL_WORKSPACE
     return Memory()
 
@@ -442,7 +454,8 @@ def estimate_vllm_mtp_workspace(
     layers = model_card.n_layers if model_card.n_layers > 0 else 64
     depth = runtime.vllm_spec_num_tokens or 2
     scale = (
-        width / 5120
+        width
+        / 5120
         * (layers / 64)
         * (policy.vllm_max_concurrent_requests / 32)
         * ((depth + 1) / 3)
@@ -486,7 +499,9 @@ def estimate_weight_runtime_bytes(
         return Memory()
     if model_card.separation is not None:
         if shard_fraction != 1.0:
-            raise ValueError("native source separation requires one complete model shard")
+            raise ValueError(
+                "native source separation requires one complete model shard"
+            )
         return estimate_demucs_peak(model_card, backend=resolved_backend)
     # Native video streams stages rather than retaining the complete selected pack.
     # Every admission caller must charge the same staged resident weights.
@@ -508,7 +523,9 @@ def estimate_weight_runtime_bytes(
         + MEMORY_OVERHEAD_FLOOR
     )
     if resolved_backend is not None and resolved_backend.startswith("vllm"):
-        return max(footprint, weights + VLLM_RUNTIME_ALLOWANCE) + estimate_vllm_mtp_workspace(model_card, memory_settings)
+        return max(
+            footprint, weights + VLLM_RUNTIME_ALLOWANCE
+        ) + estimate_vllm_mtp_workspace(model_card, memory_settings)
     return footprint
 
 
@@ -545,7 +562,9 @@ def estimate_shard_footprint(
         # A separator has no autoregressive context/KV cache. Every admission
         # caller uses the same actual native forward/input/result policy.
         return estimate_weight_runtime_bytes(
-            model_card, shard_fraction, resolved_backend=resolved_backend,
+            model_card,
+            shard_fraction,
+            resolved_backend=resolved_backend,
             memory_settings=memory_settings,
         )
     full_kv = Memory.from_bytes(
@@ -565,7 +584,9 @@ def estimate_shard_footprint(
     kv_share = full_kv * shard_fraction
     footprint = (
         estimate_weight_runtime_bytes(
-            model_card, shard_fraction, resolved_backend=resolved_backend,
+            model_card,
+            shard_fraction,
+            resolved_backend=resolved_backend,
             memory_settings=memory_settings,
         )
         + kv_share
@@ -831,16 +852,25 @@ def per_token_kv_bytes(
         resolved_backend is None
         or resolved_backend.startswith(("llama_cpp", "llama_server"))
     ):
-        mode = _served_speculative_mode(
-            model_card, resolved_backend, llama_server_settings or LlamaServerSettings()
+        server_settings = llama_server_settings or LlamaServerSettings()
+        mode = _served_speculative_mode(model_card, resolved_backend, server_settings)
+        fp16_bytes = geometry.attention_bytes_per_token(
+            embedded_mtp=mode == "draft_mtp"
         )
-        return geometry.attention_bytes_per_token(embedded_mtp=mode == "draft_mtp")
+        if (resolved_backend or "").startswith("llama_server"):
+            return llama_server_kv_scale(fp16_bytes, server_settings.kv_cache_type)
+        return fp16_bytes
     kv_heads = model_card.num_key_value_heads
     if kv_heads is None or model_card.n_layers <= 0:
         return 0
     head_dim = model_card.attention_head_dim or KV_HEAD_DIM_FALLBACK
     full_precision = 2 * model_card.n_layers * kv_heads * head_dim * KV_DTYPE_BYTES
+    if (resolved_backend or "").startswith("llama_server"):
+        server_settings = llama_server_settings or LlamaServerSettings()
+        return llama_server_kv_scale(full_precision, server_settings.kv_cache_type)
     policy = memory_settings or EngineMemorySettings()
+    if (resolved_backend or "").startswith("vllm"):
+        return vllm_kv_scale(full_precision, policy.vllm_kv_cache_dtype)
     if (
         "TextGeneration" not in model_card.tasks
         or not (resolved_backend or "").startswith("mlx")
@@ -915,7 +945,9 @@ def lazy_weight_bytes(model_card: ModelCard, *, resolved_backend: str | None) ->
     )
 
 
-def engine_parameter_bytes(model_card: ModelCard, *, resolved_backend: str | None) -> Memory:
+def engine_parameter_bytes(
+    model_card: ModelCard, *, resolved_backend: str | None
+) -> Memory:
     """Budget the weights an engine keeps resident, without changing download size.
 
     NVFP4 is prepared as BF16. Native FP8 kernels may preserve FP8 or expand
@@ -924,12 +956,19 @@ def engine_parameter_bytes(model_card: ModelCard, *, resolved_backend: str | Non
     the served llama.cpp engine reads on demand are left out (see
     ``lazy_weight_bytes``).
     """
-    if model_card.image is None or (resolved_backend is not None and not resolved_backend.startswith("stable_diffusion_cpp")):
+    if model_card.image is None or (
+        resolved_backend is not None
+        and not resolved_backend.startswith("stable_diffusion_cpp")
+    ):
         return model_card.storage_size - lazy_weight_bytes(
             model_card, resolved_backend=resolved_backend
         )
     expanded = sum(
-        max(0, 2 * component.parameter_count - sum(item.size_bytes for item in component.files))
+        max(
+            0,
+            2 * component.parameter_count
+            - sum(item.size_bytes for item in component.files),
+        )
         for component in model_card.image.components
         if component.tensor_format in {"modelopt_fp8", "modelopt_nvfp4"}
     )
@@ -951,7 +990,16 @@ def memory_estimate_notes(
     if model_card.image is not None:
         return (
             "Native image auto-fit may stream parameters from RAM; effective runtime weight precision and margin are budgeted in system memory while the native engine fits GPU buffers.",
-            *( ("Packed diffusion weights reserve 16-bit expansion; compressed download size is not resident-memory size.",) if any(component.tensor_format in {"modelopt_fp8", "modelopt_nvfp4"} for component in model_card.image.components) else () ),
+            *(
+                (
+                    "Packed diffusion weights reserve 16-bit expansion; compressed download size is not resident-memory size.",
+                )
+                if any(
+                    component.tensor_format in {"modelopt_fp8", "modelopt_nvfp4"}
+                    for component in model_card.image.components
+                )
+                else ()
+            ),
         )
     if (
         model_card.num_key_value_heads is None
@@ -1088,7 +1136,9 @@ def _node_window_tokens(
     kv_budget = (
         working_set
         - estimate_weight_runtime_bytes(
-            model_card, fraction, resolved_backend=shard.resolved_backend,
+            model_card,
+            fraction,
+            resolved_backend=shard.resolved_backend,
             memory_settings=shard.memory_settings,
         )
         - estimate_recurrent_cache_bytes(
@@ -1188,9 +1238,9 @@ def instance_context_token_limit(
                 shard.resolved_backend is not None
                 and not backend_offloads_to_vram(shard.resolved_backend)
             )
-            working_set = (
-                None if in_system_ram else node_vram.get(node_id)
-            ) or (gpu_working_set_ceiling(ram_total) if ram_total is not None else None)
+            working_set = (None if in_system_ram else node_vram.get(node_id)) or (
+                gpu_working_set_ceiling(ram_total) if ram_total is not None else None
+            )
             node_tokens = (
                 _node_window_tokens(
                     model_card,
@@ -1265,8 +1315,7 @@ def instance_context_token_limit(
     # has not happened yet. Deterministic: resolved backends and card
     # backends are both static placement inputs.
     resolved = [
-        shard.resolved_backend
-        for shard in shard_assignments.runner_to_shard.values()
+        shard.resolved_backend for shard in shard_assignments.runner_to_shard.values()
     ]
     if any(r is not None for r in resolved):
         placement_is_vllm = all(
@@ -1278,9 +1327,7 @@ def instance_context_token_limit(
             tag.startswith("vllm") for tag in declared
         )
     if placement_is_vllm:
-        limit = (
-            VLLM_MAX_MODEL_LEN if limit is None else min(limit, VLLM_MAX_MODEL_LEN)
-        )
+        limit = VLLM_MAX_MODEL_LEN if limit is None else min(limit, VLLM_MAX_MODEL_LEN)
 
     # This ceiling is now the value the runner actually serves: the window-committing
     # served engines (llama_cpp / llama_server / vllm, the runners that call
