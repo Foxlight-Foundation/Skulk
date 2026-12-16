@@ -857,10 +857,10 @@ class Builder:
 
         device_rank = 0 if self.group is None else self.group.rank()
         kv_backend = get_kv_cache_backend()
-        # TODO: Remove this forced sequential fallback once quantized KV cache
-        # backends support BatchGenerator history merge/extract semantics.
+        # mlx_quantized now uses BatchableQuantizedKVCache / BatchQuantizedKVCache
+        # and supports full BatchGenerator continuous batching. Remaining
+        # custom quantized backends stay sequential until they implement merge/extract.
         force_sequential_for_kv_backend = kv_backend in (
-            "mlx_quantized",
             "turboquant",
             "turboquant_adaptive",
             "optiq",

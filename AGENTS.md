@@ -187,10 +187,21 @@ A model card's `placement.compatible_backends` selects which engine serves it
   `local_mp_channel` (`SKULK_INPROCESS_SERVED_RUNNERS=0` reverts to subprocess
   supervision).
   Opt-in wire-compatible KV quantization is configured via `skulk.yaml` /
-  `PUT /config` (`inference.llama_server_kv_cache_type`,
-  `inference.vllm_kv_cache_dtype`) or per-node env overrides
-  `SKULK_LLAMA_SERVER_KV_CACHE_TYPE` (`f16`|`q8_0`|`q4_0`) and
-  `SKULK_VLLM_KV_CACHE_DTYPE` (`auto`|`fp8`|`fp8_e4m3`|`fp8_e5m2`).
+  `PUT /config` (`inference.kv_cache_backend`, `inference.kv_cache_bits`,
+  `inference.llama_server_kv_cache_type`, `inference.vllm_kv_cache_dtype`) or
+  per-node env overrides `SKULK_KV_CACHE_BACKEND` / `SKULK_KV_CACHE_BITS`
+  (`2`|`3`|`4`|`6`|`8`), `SKULK_LLAMA_SERVER_KV_CACHE_TYPE`
+  (`f16`|`q8_0`|`q4_0`), and `SKULK_VLLM_KV_CACHE_DTYPE`
+  (`auto`|`fp8`|`fp8_e4m3`|`fp8_e5m2`). On MLX, `mlx_quantized` uses
+  `BatchableQuantizedKVCache` / `BatchQuantizedKVCache`
+  (`src/skulk/worker/engines/mlx/batch_quantized_cache.py`) so quantized KV
+  runs with full `BatchGenerator` continuous batching rather than forcing
+  `SequentialGenerator`; single-rank `SkulkBatchGenerator` also routes VLM-card
+  text-only requests, hybrid `ArraysCache` + KV models, quantized KV caches,
+  non-zero temperature, and `repetition_penalty` requests through MLX's
+  `PromptProcessingBatch` (`insert_segments`) with prefix-history seeding and
+  SSM checkpoint capture so concurrent prompts batch and interleave with active
+  decode streams.
 
 ### Message Flow
 Components communicate via typed pub/sub topics (src/skulk/routing/topics.py):

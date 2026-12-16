@@ -20,6 +20,7 @@ from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 from skulk.shared.types.memory import Memory
 from skulk.shared.types.mlx import KVCacheType, Model
+from skulk.worker.engines.mlx.batch_quantized_cache import BatchableQuantizedKVCache
 from skulk.worker.engines.mlx.constants import (
     CACHE_GROUP_SIZE,
     DEFAULT_KV_CACHE_BACKEND,
@@ -117,6 +118,18 @@ class CacheSnapshot:
     ):
         self.states = states
         self.token_count = token_count
+
+
+class _QuantizedStateCache(Protocol):
+    """Typed view of ``QuantizedKVCache.state`` for strict type checking."""
+
+    state: tuple[
+        tuple[mx.array, mx.array, mx.array] | None,
+        tuple[mx.array, mx.array, mx.array] | None,
+        int,
+        int,
+        int,
+    ]
 
 
 class _OptiqKVCacheFactory(Protocol):
@@ -528,6 +541,33 @@ def _copy_for_prefix_cache(cache: KVCacheType, *, compact: bool) -> list[object]
         # references the entire generation batch until it is evaluated.
         if buffers:
             mx.eval(*buffers)
+    elif any(isinstance(entry, QuantizedKVCache) for entry in stored):
+        # Always realize quantized tensors extracted from BatchQuantizedKVCache
+        # so saved prefix entries never pin the live generation batch buffer.
+        q_buffers: list[mx.array] = []
+        for entry in stored:
+            if not isinstance(entry, QuantizedKVCache):
+                continue
+            view = cast(_QuantizedStateCache, cast(object, entry))
+            keys, values, offset, group_size, bits = view.state
+            if keys is None or values is None or offset == 0:
+                continue
+            if compact and 2 * offset <= keys[0].shape[2]:
+                keys = (
+                    mx.array(keys[0][..., :offset, :]),
+                    mx.array(keys[1][..., :offset, :]),
+                    mx.array(keys[2][..., :offset, :]),
+                )
+                values = (
+                    mx.array(values[0][..., :offset, :]),
+                    mx.array(values[1][..., :offset, :]),
+                    mx.array(values[2][..., :offset, :]),
+                )
+                view.state = (keys, values, offset, group_size, bits)
+            q_buffers.extend(keys)
+            q_buffers.extend(values)
+        if q_buffers:
+            mx.eval(*q_buffers)
     return stored
 
 
@@ -692,8 +732,16 @@ class KVPrefixCache:
             not previous
             or len(previous) != len(cache)
             or restore_pos <= 0
-            or not all(type(layer) in (KVCache, _SharedKV) for layer in previous)
-            or not all(type(layer) is KVCache for layer in cache)
+            or not (
+                (
+                    all(type(layer) in (KVCache, _SharedKV) for layer in previous)
+                    and all(type(layer) is KVCache for layer in cache)
+                )
+                or (
+                    all(isinstance(layer, QuantizedKVCache) for layer in previous)
+                    and all(isinstance(layer, QuantizedKVCache) for layer in cache)
+                )
+            )
         ):
             return False
 
@@ -813,7 +861,9 @@ class KVPrefixCache:
             if self._group is None and length > best_length:
                 layers = self.caches[i]
                 if layers and all(
-                    type(layer) in (KVCache, _SharedKV) for layer in layers
+                    type(layer) in (KVCache, _SharedKV)
+                    or isinstance(layer, QuantizedKVCache)
+                    for layer in layers
                 ):
                     length = min(length, min(_entry_length(layer) for layer in layers))
             if length > 0:
@@ -1111,7 +1161,7 @@ def make_kv_cache(
             for entry in template_cache:
                 if isinstance(entry, KVCache):
                     quantized_caches.append(
-                        QuantizedKVCache(
+                        BatchableQuantizedKVCache(
                             group_size=CACHE_GROUP_SIZE,
                             bits=KV_CACHE_BITS,
                         )
@@ -1120,7 +1170,7 @@ def make_kv_cache(
                     quantized_caches.append(entry)
             return quantized_caches
         return [
-            QuantizedKVCache(group_size=CACHE_GROUP_SIZE, bits=KV_CACHE_BITS)
+            BatchableQuantizedKVCache(group_size=CACHE_GROUP_SIZE, bits=KV_CACHE_BITS)
             for _ in model.layers
         ]
 

@@ -4845,6 +4845,7 @@ Returns the current cluster config and config path. Sensitive values (`hf_token`
 The response also carries an `effective` block describing runtime-resolved values that are not part of the persisted file:
 
 - `kv_cache_backend`: the KV cache backend actually in effect (config value or `SKULK_KV_CACHE_BACKEND` override)
+- `kv_cache_bits`: the MLX KV-cache quantization bit width in effect (`2`, `3`, `4`, `6`, `8`, or `null` when unset; reflects `inference.kv_cache_bits` or a launch-time `SKULK_KV_CACHE_BITS` override)
 - `llama_server_kv_cache_type`: the `llama-server` KV-cache quantization actually in effect (`f16` default, `q8_0`, or `q4_0`; reflects `inference.llama_server_kv_cache_type` or a launch-time `SKULK_LLAMA_SERVER_KV_CACHE_TYPE` override)
 - `vllm_kv_cache_dtype`: the `vLLM` KV-cache dtype actually in effect (`auto` default, `fp8`, `fp8_e4m3`, or `fp8_e5m2`; reflects `inference.vllm_kv_cache_dtype` or a launch-time `SKULK_VLLM_KV_CACHE_DTYPE` override)
 - `has_hf_token`: whether a HuggingFace token is configured (via the file or `HF_TOKEN`), without exposing the token
@@ -4907,6 +4908,7 @@ returns `422`. Important behavior:
   `GET /config` still never returns the token
 - logging changes (enable/disable) take effect immediately on all nodes
 - inference changes affect future launches:
+  - `inference.kv_cache_bits` accepts `2`, `3`, `4`, `6`, `8`, or `null` (when using `inference.kv_cache_backend: "mlx_quantized"`) and propagates across the cluster via config sync; omitting the field in a replacement update clears config-derived `SKULK_KV_CACHE_BITS`, while an operator-exported `SKULK_KV_CACHE_BITS` at node launch always takes precedence on that node
   - `inference.llama_server_kv_cache_type` accepts `f16` (default), `q8_0`, or `q4_0` and propagates across the cluster via config sync; omitting the field in a replacement update resets config-derived values back to `f16`, while an operator-exported `SKULK_LLAMA_SERVER_KV_CACHE_TYPE` at node launch always takes precedence on that node
   - `inference.vllm_kv_cache_dtype` accepts `auto` (default), `fp8`, `fp8_e4m3`, or `fp8_e5m2` and propagates across the cluster via config sync; omitting the field in a replacement update resets config-derived values back to `auto`, while an operator-exported `SKULK_VLLM_KV_CACHE_DTYPE` at node launch always takes precedence on that node
 - historical model-trust commands and state remain wire-compatible but have no
