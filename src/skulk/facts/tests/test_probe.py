@@ -481,6 +481,7 @@ def test_probe_llama_cpp_uses_subprocess_and_caches_without_importing(
     assert probe.probe_llama_cpp({"LD_LIBRARY_PATH": "/opt/gpu"}) == (True, True)
     assert probe.probe_llama_cpp({"LD_LIBRARY_PATH": "/opt/gpu"}) == (True, True)
     assert len(spawn_calls) == 1
+    assert "-P" in spawn_calls[0]
     assert "llama_cpp" not in sys.modules
 
     # Subprocess failure degrades safely without raising.

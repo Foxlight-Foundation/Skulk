@@ -156,7 +156,7 @@ def probe_llama_cpp(
     result: tuple[bool, bool | None] = (False, None)
     try:
         completed = subprocess.run(  # noqa: S603 - fixed probe snippet under current interpreter
-            [sys.executable, "-c", _LLAMA_CPP_PROBE_SCRIPT],
+            [sys.executable, "-P", "-c", _LLAMA_CPP_PROBE_SCRIPT],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
