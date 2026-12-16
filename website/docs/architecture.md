@@ -712,6 +712,13 @@ workers), avoiding a separate Python wrapper subprocess per mounted model; set
 `SKULK_INPROCESS_SERVED_RUNNERS=0` to revert to `multiprocessing.Process`
 supervision. Native engines (MLX, `llama_cpp`, `stable_diffusion_cpp`, native
 media/speech) and all pluggable engine packages remain subprocess-isolated.
+To keep idle node memory low on Linux GPU hosts, `facts/probe.py:probe_llama_cpp`
+runs `llama_cpp` import and GPU-offload detection in a cached one-shot subprocess
+(preventing CUDA/Vulkan/LLVM driver libraries and driver threads from staying
+mapped inside the main `skulk` process), and `skulk.cli` / `skulk.main` cap
+Linux glibc per-thread malloc arenas via `mallopt(M_ARENA_MAX, 2)`
+(`SKULK_MALLOC_ARENA_MAX` overrides or disables with `0`, while honoring an
+operator-exported `MALLOC_ARENA_MAX`).
 
 Cluster-wide or per-node KV-cache quantization is opt-in and wire-compatible
 with older nodes (default values are omitted on the wire). Fleet defaults live

@@ -171,7 +171,12 @@ A model card's `placement.compatible_backends` selects which engine serves it
   the worker assembles them in bounded process-local memory and the runner
   removes its request-scoped temporary file after generation.
 - **`llama_cpp`**: in-process `llama-cpp-python` for GGUF on GPU/Linux nodes.
-  Single-node.
+  Single-node. Capability probing (`facts/probe.py:probe_llama_cpp`) checks
+  `find_spec("llama_cpp")` first and runs the import/offload check in a cached
+  one-shot subprocess so CUDA/Vulkan/LLVM driver libraries never remain mapped
+  in the main `skulk` daemon. On Linux, `skulk.utils.memory_tuning.apply_linux_malloc_arena_cap()`
+  calls glibc `mallopt(M_ARENA_MAX, 2)` before threads spawn (configurable/disableable
+  via `SKULK_MALLOC_ARENA_MAX`, honoring operator `MALLOC_ARENA_MAX`).
 - **`llama_server`**: served-backend engine; the worker launches an external
   `llama-server` subprocess and proxies its OpenAI HTTP API on Linux, Windows
   (auto-provisioning the pinned CUDA+cudart, Vulkan, or CPU `.zip` build and
