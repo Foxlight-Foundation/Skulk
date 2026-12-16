@@ -35,7 +35,7 @@ def test_parse_sse_stream_lines_computes_ttft_itl_and_usage() -> None:
         b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n',
         b'data: {"choices":[{"delta":{"reasoning":"hmm"}}]}\n',
         b'data: {"choices":[{"delta":{"content":"hello"}}]}\n',
-        b'data: {"choices":[{"delta":{"content":" world"}}]}\n',
+        b'data: {"choices":[{"delta":{"content":" world"},"finish_reason":"stop"}]}\n',
         b'data: {"choices":[],"usage":{"prompt_tokens":128,"completion_tokens":3}}\n',
         b"data: [DONE]\n",
     ]
@@ -56,6 +56,36 @@ def test_parse_sse_stream_lines_computes_ttft_itl_and_usage() -> None:
     assert metrics.itl_p95_ms == pytest.approx(39.0, abs=1e-6)
     assert metrics.elapsed_s == pytest.approx(0.200, abs=1e-6)
     assert metrics.effective_tps == pytest.approx(3.0 / 0.060, abs=1e-3)
+
+
+def test_parse_sse_stream_lines_rejects_inband_errors_and_truncation() -> None:
+    """In-band SSE error envelopes and truncated streams must raise."""
+    with pytest.raises(RuntimeError, match="In-band SSE error"):
+        parse_sse_stream_lines(
+            [
+                b'data: {"error":{"message":"context exceeded","type":"server_error"}}\n',
+                b"data: [DONE]\n",
+            ],
+            request_start_s=1.0,
+            clock=lambda: 1.1,
+        )
+
+    with pytest.raises(RuntimeError, match="Truncated SSE stream"):
+        parse_sse_stream_lines(
+            [b'data: {"choices":[{"delta":{"content":"partial"}}]}\n'],
+            request_start_s=1.0,
+            clock=lambda: 1.1,
+        )
+
+    with pytest.raises(RuntimeError, match="Truncated SSE stream"):
+        parse_sse_stream_lines(
+            [
+                b'data: {"choices":[{"delta":{"content":"no finish"}}]}\n',
+                b"data: [DONE]\n",
+            ],
+            request_start_s=1.0,
+            clock=lambda: 1.1,
+        )
 
 
 def test_summarize_concurrent_batch_uses_wall_clock_throughput() -> None:

@@ -322,3 +322,133 @@ async def test_inprocess_runner_crash_emits_runner_failed_without_crashing_paren
     ]
     assert failed and "simulated vllm boom" in (failed[0].error_message or "")
     _ = cast(object, supervisor)
+
+
+def test_inprocess_handle_terminate_is_nonblocking_and_join_awaits_teardown() -> None:
+    """Forced terminate() must not block the event loop while waiting on server teardown."""
+    import time
+
+    from skulk.shared.types.diagnostics import RunnerDiagnosticUpdate
+
+    teardown_started = threading.Event()
+    allow_teardown_exit = threading.Event()
+    runner_unblocked = threading.Event()
+
+    class _SlowTeardownRunner:
+        def main(self) -> None:
+            runner_unblocked.wait(timeout=5.0)
+
+        def _teardown_server(self) -> None:
+            teardown_started.set()
+            allow_teardown_exit.wait(timeout=5.0)
+            runner_unblocked.set()
+
+    ev_send, _ = local_mp_channel[Event]()
+    diag_send, _ = local_mp_channel[RunnerDiagnosticUpdate]()
+    _, task_recv = local_mp_channel[Task]()
+    _, cancel_recv = local_mp_channel[TaskId]()
+
+    handle = InProcessRunnerHandle(
+        engine="llama_server",
+        bound_instance=_bound_instance("llama_server-vulkan"),
+        event_sender=ev_send,
+        diagnostic_sender=diag_send,
+        task_receiver=task_recv,
+        cancel_receiver=cancel_recv,
+        context_token_limit=4096,
+    )
+    handle._runner = _SlowTeardownRunner()  # pyright: ignore[reportPrivateUsage]
+    t0 = time.monotonic()
+    handle.terminate()
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.5
+    assert teardown_started.wait(timeout=2.0)
+    assert handle.is_alive()
+
+    allow_teardown_exit.set()
+    handle.join(timeout=2.0)
+    assert not handle.is_alive()
+    handle.close()
+
+
+def test_served_concurrent_dispatch_propagates_scoped_diagnostics() -> None:
+    """Pool worker threads inherit the in-process runner's scoped diagnostic binding."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from skulk.shared.types.diagnostics import (
+        RunnerDiagnosticContext,
+        RunnerDiagnosticUpdate,
+    )
+    from skulk.shared.types.worker.runners import RunnerReady
+    from skulk.worker.runner.diagnostics import (
+        record_runner_phase,
+        scoped_runner_diagnostics,
+    )
+    from skulk.worker.runner.served_concurrency import ServedConcurrentDispatch
+
+    diag_send, diag_recv = local_mp_channel[RunnerDiagnosticUpdate]()
+    ev_send, _ = local_mp_channel[Event]()
+    bound = _bound_instance("llama_server-vulkan")
+    shard = bound.bound_shard
+    ctx = RunnerDiagnosticContext(
+        instance_id=bound.instance.instance_id,
+        runner_id=bound.bound_runner_id,
+        node_id=bound.bound_node_id,
+        model_id=shard.model_card.model_id,
+        rank=0,
+        world_size=1,
+        start_layer=0,
+        end_layer=1,
+        n_layers=1,
+        pid=1234,
+    )
+
+    class _DummyServed(ServedConcurrentDispatch):
+        def __init__(self) -> None:
+            self.shard_metadata = shard
+            self.event_sender = ev_send
+            self.current_status = RunnerReady()
+            self._init_concurrent_dispatch(2, "test-diag")
+
+        def _generate(self, task: Task) -> None:
+            del task
+            record_runner_phase("task_submission", event="pool_worker_diag")
+
+        def send_task_status(self, task: Task, status: object) -> None:
+            del task, status
+
+        def update_status(self, status: object) -> None:
+            del status
+
+    runner = _DummyServed()
+    from skulk.shared.types.common import CommandId
+    from skulk.shared.types.tasks import TextGeneration
+    from skulk.shared.types.text_generation import (
+        InputMessage,
+        TextGenerationTaskParams,
+    )
+
+    task = TextGeneration(
+        task_id=TaskId("diag-task-1"),
+        command_id=CommandId("cmd-1"),
+        instance_id=bound.instance.instance_id,
+        task_params=TextGenerationTaskParams(
+            model=shard.model_card.model_id,
+            input=[InputMessage(role="user", content="hi")],
+        ),
+    )
+
+    with (
+        scoped_runner_diagnostics(diag_send, ctx),
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        runner._dispatch_permits.acquire()  # pyright: ignore[reportPrivateUsage]
+        runner._dispatch_generation(task, pool)  # pyright: ignore[reportPrivateUsage]
+    diag_send.close()
+    updates: list[RunnerDiagnosticUpdate] = []
+    while True:
+        try:
+            updates.append(diag_recv.receive_nowait())
+        except (ClosedResourceError, EndOfStream):
+            break
+    assert any(u.event == "pool_worker_diag" for u in updates)

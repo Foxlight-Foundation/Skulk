@@ -56,7 +56,11 @@ from skulk.shared.types.worker.runners import (
 from skulk.shared.types.worker.shards import ShardMetadata
 from skulk.utils.channels import MpReceiver, MpSender
 from skulk.worker.runner.bootstrap import logger
-from skulk.worker.runner.diagnostics import record_runner_phase
+from skulk.worker.runner.diagnostics import (
+    current_runner_diagnostics,
+    record_runner_phase,
+    scoped_runner_diagnostics,
+)
 
 # Between tasks the loop wakes at this cadence to verify the server subprocess is
 # still alive (a dead server between requests must crash the runner, not wedge it
@@ -547,8 +551,17 @@ class ServedConcurrentDispatch:
         admitted = self._note_generation_started()
         with self._admission_lock:
             self._admission_inflight[task.task_id] = admitted
+        diag_sender, diag_context = current_runner_diagnostics()
+
+        def _run_with_diagnostics(target: GenerationTask) -> None:
+            if diag_sender is not None and diag_context is not None:
+                with scoped_runner_diagnostics(diag_sender, diag_context):
+                    self._run_one_generation(target)
+                return
+            self._run_one_generation(target)
+
         try:
-            future = pool.submit(self._run_one_generation, task)
+            future = pool.submit(_run_with_diagnostics, task)
         except RuntimeError as exc:
             # The pool rejected the job (already shut down / broken). The
             # done-callback that releases the permit and decrements the in-flight

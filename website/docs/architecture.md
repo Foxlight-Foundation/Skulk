@@ -704,6 +704,23 @@ Thus the shipped 16-slot ceiling supports concurrent bounded traffic without
 allowing a burst of long requests to exhaust and terminate the server.
 `SKULK_LLAMA_SERVER_PARALLEL=1` remains an explicit serial-isolation option.
 
+Both served-backend runners (`llama_server` text/embeddings and `vllm`) run
+in-process on a worker supervision thread (`InProcessRunnerHandle` over
+zero-pickle `local_mp_channel` queues with thread-scoped diagnostics propagated
+to `ServedConcurrentDispatch` pool workers), avoiding a separate Python wrapper
+subprocess per mounted model; set `SKULK_INPROCESS_SERVED_RUNNERS=0` to revert
+to `multiprocessing.Process` supervision. Native engines, `llama_cpp`, RPC
+donors, and all pluggable engine packages remain subprocess-isolated.
+
+Per-node KV-cache quantization is opt-in and wire-compatible with older nodes
+(default values are omitted on the wire): `SKULK_LLAMA_SERVER_KV_CACHE_TYPE`
+(`f16` default, `q8_0`, or `q4_0`) flows through `NodeResources.llama_server_settings`
+into placement/load-guard `per_token_kv_bytes` and launches `llama-server` with
+`--cache-type-k`/`--cache-type-v` plus `--flash-attn on` for quantized caches;
+`SKULK_VLLM_KV_CACHE_DTYPE` (`auto` default, `fp8`, `fp8_e4m3`, or `fp8_e5m2`)
+flows through `EngineMemorySettings` into `--kv-cache-dtype`,
+`per_token_kv_bytes`, and `resolve_gpu_memory_utilization`.
+
 Context sizing for the GGUF engines is dynamic rather than a fixed constant.
 Placement reserves KV cache for an 8192-token admission floor, but the window a
 runner actually serves comes from a memory-fit ceiling the master computes once

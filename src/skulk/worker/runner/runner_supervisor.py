@@ -250,6 +250,8 @@ class InProcessRunnerHandle:
         self._context_token_limit = context_token_limit
         self._runner_lock = threading.Lock()
         self._runner: _TeardownCapableRunner | None = None
+        self._teardown_lock = threading.Lock()
+        self._teardown_thread: threading.Thread | None = None
         self._started = False
         self._closed = False
         self._exitcode: int | None = None
@@ -280,22 +282,48 @@ class InProcessRunnerHandle:
     def is_alive(self) -> bool:
         if self._closed:
             raise ValueError("process object is closed")
-        return self._thread.is_alive()
+        with self._teardown_lock:
+            teardown = self._teardown_thread
+        return self._thread.is_alive() or (teardown is not None and teardown.is_alive())
 
     def join(self, timeout: float | None = None) -> None:
         if self._closed:
             raise ValueError("process object is closed")
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
         if self._started:
             self._thread.join(timeout=timeout)
+        with self._teardown_lock:
+            teardown = self._teardown_thread
+        if teardown is not None and teardown.is_alive():
+            remaining = (
+                None if deadline is None else max(0.0, deadline - time.monotonic())
+            )
+            teardown.join(timeout=remaining)
+
+    def _run_serialized_teardown(self, runner: _TeardownCapableRunner) -> None:
+        with contextlib.suppress(Exception):
+            runner._teardown_server()  # pyright: ignore[reportPrivateUsage]
 
     def _force_stop(self, signal_code: int) -> None:
+        # Must stay non-blocking: RunnerSupervisor.run() invokes terminate()/kill()
+        # directly on the node's asyncio event loop thread, whereas _teardown_server()
+        # waits up to 15s for the external llama-server/vllm subprocess to exit.
         with self._runner_lock:
             runner = self._runner
         with contextlib.suppress(Exception):
             self._task_receiver.close()
         if runner is not None:
-            with contextlib.suppress(Exception):
-                runner._teardown_server()  # pyright: ignore[reportPrivateUsage]
+            with self._teardown_lock:
+                existing = self._teardown_thread
+                if existing is None or not existing.is_alive():
+                    teardown = threading.Thread(
+                        target=self._run_serialized_teardown,
+                        args=(runner,),
+                        name=f"served-teardown-{self._engine}-{str(self._bound_instance.bound_runner_id)[:8]}",
+                        daemon=True,
+                    )
+                    self._teardown_thread = teardown
+                    teardown.start()
         if self._exitcode is None:
             self._exitcode = signal_code
 
@@ -306,7 +334,7 @@ class InProcessRunnerHandle:
         self._force_stop(-int(getattr(signal, "SIGKILL", signal.SIGTERM)))
 
     def close(self) -> None:
-        if self._thread.is_alive():
+        if self.is_alive():
             raise ValueError("Cannot close an alive runner thread")
         self._closed = True
 

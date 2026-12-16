@@ -176,7 +176,12 @@ A model card's `placement.compatible_backends` selects which engine serves it
   `llama-server` subprocess and proxies its OpenAI HTTP API on Linux, Windows
   (auto-provisioning the pinned CUDA+cudart, Vulkan, or CPU `.zip` build and
   binding `llama-server.exe` to a kill-on-close Win32 Job Object), and Apple
-  Silicon macOS (`llama_server-metal` embedding lane).
+  Silicon macOS (`llama_server-metal` embedding lane). Stamped `llama_server-*`
+  and `vllm-*` runners supervise their child server in-process via
+  `InProcessRunnerHandle` + `local_mp_channel` (`SKULK_INPROCESS_SERVED_RUNNERS=0`
+  reverts to subprocess supervision). Opt-in wire-compatible KV quantization is
+  configured via `SKULK_LLAMA_SERVER_KV_CACHE_TYPE` (`f16`|`q8_0`|`q4_0`) and
+  `SKULK_VLLM_KV_CACHE_DTYPE` (`auto`|`fp8`|`fp8_e4m3`|`fp8_e5m2`).
 
 ### Message Flow
 Components communicate via typed pub/sub topics (src/skulk/routing/topics.py):

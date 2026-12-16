@@ -424,15 +424,27 @@ This file is intentionally dense. If you find a stale fact, fix it inline rather
   hold; `card_declares_cache_geometry` marks the layouts whose signed card
   declares the geometry instead. `gguf_cache_geometry_from_header` picks the
   mapping by architecture.
-- **On-demand weights:** `runtime.served_lazy_weight_bytes` names GGUF weights
+- **On-demand weights & served runner controls:** `runtime.served_lazy_weight_bytes` names GGUF weights
   the served engine reads from disk by row. `_lazy_mode_server_args` in the
   `llama_server` runner passes `--lazy-mode on` for such a card;
   `memory_estimate.lazy_weight_bytes` returns those bytes only for a
   `llama_server-*` resolved backend, and `engine_parameter_bytes`, the planner's
-  `filter_cycles_by_memory` and the exact-create precheck subtract them. `NodeResources.llama_server_settings` carries configured slots
-  and speculation enablement. Placement copies it to served shard metadata;
-  `memory_estimate.py` charges rollback rows separately from weights/KV, and the
-  llama-server runner rejects local settings that differ from the stamp.
+  `filter_cycles_by_memory` and the exact-create precheck subtract them. `NodeResources.llama_server_settings` carries configured slots,
+  speculation enablement, and `kv_cache_type` (`SKULK_LLAMA_SERVER_KV_CACHE_TYPE`:
+  `f16` default omitted on wire, `q8_0` = 34/64 FP16 KV bytes, `q4_0` = 18/64,
+  adding `--flash-attn on` for quantized caches). `EngineMemorySettings` carries
+  `vllm_kv_cache_dtype` (`SKULK_VLLM_KV_CACHE_DTYPE`: `auto` default omitted on
+  wire, `fp8`/`fp8_e4m3`/`fp8_e5m2` = 1/2 FP16 KV bytes for `per_token_kv_bytes`
+  and `resolve_gpu_memory_utilization`). Placement copies settings to served shard
+  metadata; `memory_estimate.py` charges rollback rows separately from
+  weights/KV, and the llama-server runner rejects local settings that differ
+  from the stamp. Stamped `llama_server-*` (text + embeddings) and `vllm-*`
+  runners are supervised in-process via `InProcessRunnerHandle` and
+  `local_mp_channel` (`SKULK_INPROCESS_SERVED_RUNNERS=0` restores subprocess
+  supervision), with thread-scoped diagnostics forwarded into
+  `ServedConcurrentDispatch` pool jobs and serialized non-blocking teardown;
+  MLX, `llama_cpp`, `RpcDonorShardMetadata`, native media/speech, and all
+  pluggable engine packages stay on `mp.Process`.
   `registry_gguf_metadata.py` defines the separate signed header target.
   `TufRegistryClient` binds it to the same catalog snapshot and targets-role
   version. `registry_model_cards` retains the exact-file evidence as

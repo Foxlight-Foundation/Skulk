@@ -54,6 +54,13 @@ def _active_diagnostics() -> tuple[
     return _diagnostic_sender, _diagnostic_context
 
 
+def current_runner_diagnostics() -> tuple[
+    MpSender[RunnerDiagnosticUpdate] | None, RunnerDiagnosticContext | None
+]:
+    """Return the active runner diagnostic binding for the current thread or process."""
+    return _active_diagnostics()
+
+
 @contextlib.contextmanager
 def scoped_runner_diagnostics(
     sender: MpSender[RunnerDiagnosticUpdate] | None,

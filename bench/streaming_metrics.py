@@ -177,6 +177,8 @@ def parse_sse_stream_lines(
     preview_len = 0
     prompt_tokens: int | None = None
     usage_completion_tokens: int | None = None
+    saw_done = False
+    saw_finish_reason = False
 
     for raw_line in lines:
         line = (
@@ -188,6 +190,7 @@ def parse_sse_stream_lines(
             continue
         data_str = line[5:].strip()
         if data_str == "[DONE]":
+            saw_done = True
             break
         try:
             parsed_obj = cast(object, json.loads(data_str))
@@ -196,6 +199,20 @@ def parse_sse_stream_lines(
         if not isinstance(parsed_obj, dict):
             continue
         parsed = cast(dict[str, object], parsed_obj)
+
+        error_obj = parsed.get("error")
+        if error_obj is not None:
+            raise RuntimeError(f"In-band SSE error envelope: {error_obj!r}")
+
+        choices_obj = parsed.get("choices")
+        if isinstance(choices_obj, list) and choices_obj:
+            first_choice = cast(list[object], choices_obj)[0]
+            if (
+                isinstance(first_choice, dict)
+                and cast(dict[str, object], first_choice).get("finish_reason")
+                is not None
+            ):
+                saw_finish_reason = True
 
         usage_obj = parsed.get("usage")
         if isinstance(usage_obj, dict):
@@ -215,6 +232,12 @@ def parse_sse_stream_lines(
                 snippet = delta_text[:needed]
                 preview_parts.append(snippet)
                 preview_len += len(snippet)
+
+    if not saw_done or not saw_finish_reason:
+        raise RuntimeError(
+            "Truncated SSE stream: "
+            f"saw_done={saw_done}, saw_finish_reason={saw_finish_reason}"
+        )
 
     end_s = clock()
     elapsed_s = max(0.0, end_s - request_start_s)

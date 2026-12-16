@@ -568,13 +568,14 @@ def snapshot_ssm_states(cache: KVCacheType) -> CacheSnapshot:
     return CacheSnapshot(states=states, token_count=token_count)
 
 
-_MAX_SSM_SNAPSHOTS = 16
+MAX_SSM_SNAPSHOTS = 16
+_MAX_SSM_SNAPSHOTS = MAX_SSM_SNAPSHOTS
 
 
-def _bound_ssm_snapshots(
+def bound_ssm_snapshots(
     snapshots: list[CacheSnapshot] | None,
     *,
-    max_snapshots: int = _MAX_SSM_SNAPSHOTS,
+    max_snapshots: int = MAX_SSM_SNAPSHOTS,
 ) -> list[CacheSnapshot] | None:
     """Keep at most ``max_snapshots`` well-spaced SSM checkpoints per prefix entry.
 
@@ -595,6 +596,9 @@ def _bound_ssm_snapshots(
     indices = sorted({int(round(i * step)) for i in range(max_snapshots - 1)})
     indices.append(len(ordered) - 1)
     return [ordered[i] for i in indices]
+
+
+_bound_ssm_snapshots = bound_ssm_snapshots
 
 
 def _find_nearest_snapshot(

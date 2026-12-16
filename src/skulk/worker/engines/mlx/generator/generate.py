@@ -55,8 +55,10 @@ from skulk.worker.engines.mlx.auto_parallel import (
     set_pipeline_queue_sends,
 )
 from skulk.worker.engines.mlx.cache import (
+    MAX_SSM_SNAPSHOTS,
     CacheSnapshot,
     KVPrefixCache,
+    bound_ssm_snapshots,
     buffer_rotating_caches_for_speculation,
     encode_prompt,
     has_non_kv_caches,
@@ -949,6 +951,14 @@ def prefill(
         )
         if has_ssm:
             snapshots.append(snapshot_ssm_states(cache))
+            if len(snapshots) > MAX_SSM_SNAPSHOTS * 2:
+                # Bound recurrent-state memory during very long hybrid-SSM
+                # prefills while always retaining the final two snapshots used
+                # for post-prefill lookahead rollback.
+                head = bound_ssm_snapshots(
+                    snapshots[:-2], max_snapshots=max(1, MAX_SSM_SNAPSHOTS - 2)
+                )
+                snapshots[:] = [*(head or []), *snapshots[-2:]]
 
         if on_prefill_progress is not None:
             on_prefill_progress(processed, total)

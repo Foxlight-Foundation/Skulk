@@ -1127,15 +1127,16 @@ class Runner(ServedConcurrentDispatch):
                     task.task_params.input_texts,
                     max_text_tokens=self._embedding_text_budget,
                     tokenize=lambda text: server_tokenize(
-                        client, base_url, text, add_special=False
+                        client, base_url, text, add_special=False, timeout=timeout
                     ),
                     detokenize=lambda tokens: server_detokenize(
-                        client, base_url, tokens
+                        client, base_url, tokens, timeout=timeout
                     ),
                 )
                 response = client.post(
                     f"{base_url}/v1/embeddings",
                     json={"input": inputs, "encoding_format": "float"},
+                    timeout=timeout,
                 )
                 raise_for_server_status(response)
                 vectors, token_count = parse_embeddings_response(
@@ -2013,7 +2014,15 @@ class Runner(ServedConcurrentDispatch):
         """
         assert self.base_url is not None
         with self._borrow_http_client(_TOKEN_COUNT_TIMEOUT_S) as client:
-            return len(server_tokenize(client, self.base_url, text, add_special=False))
+            return len(
+                server_tokenize(
+                    client,
+                    self.base_url,
+                    text,
+                    add_special=False,
+                    timeout=_TOKEN_COUNT_TIMEOUT_S,
+                )
+            )
 
     def _server_peak_memory(self) -> Memory:
         """Peak RSS of the llama-server child, or zero when unmeasurable.
