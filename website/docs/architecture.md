@@ -705,14 +705,13 @@ allowing a burst of long requests to exhaust and terminate the server.
 `SKULK_LLAMA_SERVER_PARALLEL=1` remains an explicit serial-isolation option.
 
 External-server proxy runners (`llama_server` text/embeddings, `vllm`,
-`rpc_donor`, `audio_cpp`, `stable_diffusion_cpp`, and `comfy`) run in-process
-on a worker supervision thread (`InProcessRunnerHandle` over zero-pickle
-`local_mp_channel` queues with thread-scoped diagnostics propagated to
-`ServedConcurrentDispatch` pool workers), avoiding a separate Python wrapper
-subprocess per mounted model; set `SKULK_INPROCESS_SERVED_RUNNERS=0` to revert
-to `multiprocessing.Process` supervision. Native engines (MLX, `llama_cpp`,
-native media/speech) and all pluggable engine packages remain
-subprocess-isolated.
+`rpc_donor`, `audio_cpp`, and `comfy`) run in-process on a worker supervision
+thread (`InProcessRunnerHandle` over zero-pickle `local_mp_channel` queues with
+thread-scoped diagnostics propagated to `ServedConcurrentDispatch` pool
+workers), avoiding a separate Python wrapper subprocess per mounted model; set
+`SKULK_INPROCESS_SERVED_RUNNERS=0` to revert to `multiprocessing.Process`
+supervision. Native engines (MLX, `llama_cpp`, `stable_diffusion_cpp`, native
+media/speech) and all pluggable engine packages remain subprocess-isolated.
 
 Cluster-wide or per-node KV-cache quantization is opt-in and wire-compatible
 with older nodes (default values are omitted on the wire). Fleet defaults live

@@ -77,6 +77,7 @@ class Runner(ServedConcurrentDispatch):
     _generation_kinds = (ImageGeneration, ImageEdits)
     _teardown_before_pool_drain = True
     _shutdown_event: threading.Event | None = None
+    _teardown_lock: threading.Lock | None = None
 
     def __init__(
         self,
@@ -95,6 +96,7 @@ class Runner(ServedConcurrentDispatch):
         self.card = self.shard_metadata.model_card
         self.server: NativeImageServer | None = None
         self._shutdown_event = threading.Event()
+        self._teardown_lock = threading.Lock()
         self.current_status: RunnerStatus = RunnerIdle()
         self.seen: set[TaskId] = set()
         self.cancelled_tasks: set[TaskId] = set()
@@ -131,10 +133,18 @@ class Runner(ServedConcurrentDispatch):
     def _teardown_server(self) -> None:
         if self._shutdown_event is not None:
             self._shutdown_event.set()
+        lock = self._teardown_lock
+        if lock is not None:
+            with lock:
+                server = self.server
+                if server is not None:
+                    server.close()
+                    self.server = None
+            return
         server = self.server
-        self.server = None
         if server is not None:
             server.close()
+            self.server = None
 
     def _ensure_server_alive(self) -> None:
         if self.server is not None:

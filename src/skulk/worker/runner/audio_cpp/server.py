@@ -220,8 +220,11 @@ class AudioCppServer:
                         self.teardown()
                         raise RuntimeError("audio.cpp startup cancelled")
                     if not self.alive():
+                        if self._stopped.is_set():
+                            self._teardown_process()
+                            raise RuntimeError("audio.cpp startup cancelled")
                         tail = self.log_tail()
-                        self.teardown()
+                        self._teardown_process()
                         if self._stopped.is_set():
                             raise RuntimeError("audio.cpp startup cancelled")
                         if "address already in use" in tail.lower():
@@ -312,14 +315,15 @@ class AudioCppServer:
             done.set()
             watcher.join(timeout=2.0)
 
-    def teardown(self) -> None:
-        """Terminate this one model server and its process group."""
-        self._stopped.set()
+    def _teardown_process(self) -> None:
+        """Terminate the current process/job/log without marking this server stopped."""
         with self._lock:
             process = self.process
             self.process = None
             job = self._server_job
             self._server_job = None
+            log = self._log
+            self._log = None
         if process is not None and process.poll() is None:
             if sys.platform == "win32":
                 with contextlib.suppress(OSError):
@@ -341,7 +345,11 @@ class AudioCppServer:
         if job is not None:
             with contextlib.suppress(Exception):
                 job.close()
-        log = self._log
-        self._log = None
         if log is not None:
-            log.close()
+            with contextlib.suppress(OSError):
+                log.close()
+
+    def teardown(self) -> None:
+        """Terminate this one model server and its process group."""
+        self._stopped.set()
+        self._teardown_process()

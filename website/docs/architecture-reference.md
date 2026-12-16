@@ -442,12 +442,13 @@ This file is intentionally dense. If you find a stale fact, fix it inline rather
   separately from weights/KV, and the llama-server runner rejects local settings
   that differ from the stamp. Stamped external-server proxy runners
   (`llama_server-*` text + embeddings, `vllm-*`, `RpcDonorShardMetadata`,
-  `audio_cpp-*`, `stable_diffusion_cpp-*`, and `comfy-*`) are supervised
-  in-process via `InProcessRunnerHandle` and `local_mp_channel`
+  `audio_cpp-*`, and `comfy-*`) are supervised in-process via
+  `InProcessRunnerHandle` and `local_mp_channel`
   (`SKULK_INPROCESS_SERVED_RUNNERS=0` restores subprocess supervision), with
   thread-scoped diagnostics forwarded into `ServedConcurrentDispatch` pool jobs
-  and serialized non-blocking teardown; MLX, `llama_cpp`, native media/speech,
-  and all pluggable engine packages stay on `mp.Process`.
+  and serialized non-blocking teardown; MLX, `llama_cpp`,
+  `stable_diffusion_cpp`, native media/speech, and all pluggable engine packages
+  stay on `mp.Process`.
   `registry_gguf_metadata.py` defines the separate signed header target.
   `TufRegistryClient` binds it to the same catalog snapshot and targets-role
   version. `registry_model_cards` retains the exact-file evidence as

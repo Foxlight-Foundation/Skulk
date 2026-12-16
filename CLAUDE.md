@@ -1150,7 +1150,7 @@ A model card's `placement.compatible_backends` selects which engine serves it
 - **`llama_server`** (`worker/runner/llama_server/`): served-backend engine; the
   worker launches an external `llama-server` subprocess and proxies its OpenAI
   HTTP API (supervised in-process via `InProcessRunnerHandle` + `local_mp_channel`
-  alongside `vllm`, `rpc_donor`, `audio_cpp`, `stable_diffusion_cpp`, and `comfy`
+  alongside `vllm`, `rpc_donor`, `audio_cpp`, and `comfy`
   unless `SKULK_INPROCESS_SERVED_RUNNERS=0`; opt-in wire-compatible KV
   quantization via `skulk.yaml` / `PUT /config` `inference.llama_server_kv_cache_type`
   & `inference.vllm_kv_cache_dtype` or env overrides

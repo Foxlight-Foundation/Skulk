@@ -204,15 +204,6 @@ def test_inprocess_served_engine_selection_and_isolation(
     )
     assert (
         inprocess_served_engine(
-            _bound_instance("stable_diffusion_cpp-cuda", tasks=[ModelTask.TextToImage]),
-            separation_context=None,
-            native_music_context=None,
-            engine_package_awaited=False,
-        )
-        == "stable_diffusion_cpp"
-    )
-    assert (
-        inprocess_served_engine(
             _bound_instance("comfy-cuda", tasks=[ModelTask.TextToVideo]),
             separation_context=None,
             native_music_context=None,
@@ -220,7 +211,17 @@ def test_inprocess_served_engine_selection_and_isolation(
         )
         == "comfy"
     )
-    # Native MLX video, MLX, llama_cpp, native music, unstamped shards, and pluggable engines stay on mp.Process.
+    # Native image (file-locked weight repacking), MLX video, MLX, llama_cpp,
+    # native music, unstamped shards, and pluggable engines stay on mp.Process.
+    assert (
+        inprocess_served_engine(
+            _bound_instance("stable_diffusion_cpp-cuda", tasks=[ModelTask.TextToImage]),
+            separation_context=None,
+            native_music_context=None,
+            engine_package_awaited=False,
+        )
+        is None
+    )
     assert (
         inprocess_served_engine(
             _bound_instance("mlx_video-metal", tasks=[ModelTask.TextToVideo]),
@@ -751,3 +752,63 @@ def test_native_image_server_startup_interruptible_via_cancel_event(
     assert not thread.is_alive()
     assert time.monotonic() - t0 < 2.5
     assert errors and "cancelled" in str(errors[0]).lower()
+
+
+def test_audio_cpp_startup_port_collision_retries_and_preserves_crash_tail(
+    tmp_path: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Startup exit without teardown retries port collisions and keeps log tails."""
+    import subprocess
+    from pathlib import Path
+
+    from skulk.shared.models.model_cards import (
+        MusicCardConfig,
+        MusicLyricRequirement,
+        MusicModelFamily,
+    )
+    from skulk.worker.runner.audio_cpp import server as audio_server_mod
+
+    root = Path(str(tmp_path))
+    work_dir = root / "audio_retry"
+    attempts = 0
+
+    class _ExitedProc:
+        pid = 999997
+        returncode = 1
+
+        def poll(self) -> int:
+            return 1
+
+    def _fake_popen(*args: object, **kwargs: object) -> _ExitedProc:
+        nonlocal attempts
+        del args, kwargs
+        attempts += 1
+        log_path = work_dir / "server.log"
+        if attempts == 1:
+            log_path.write_text("bind failed: Address already in use\n")
+        else:
+            log_path.write_text("fatal: incompatible audio model weights\n")
+        return _ExitedProc()
+
+    def _no_job(_proc: object) -> None:
+        return None
+
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(audio_server_mod, "bind_server_to_runner_lifetime", _no_job)
+    srv = audio_server_mod.AudioCppServer(
+        binary=root / "audio-server",
+        model_specs=root / "specs.json",
+        model_dir=root / "model",
+        music=MusicCardConfig(
+            family=MusicModelFamily.AceStep15,
+            lyrics=MusicLyricRequirement.Optional,
+            min_seconds=10,
+            max_seconds=60,
+        ),
+        backend="cpu",
+        work_dir=work_dir,
+    )
+    with pytest.raises(RuntimeError, match="incompatible audio model weights"):
+        srv.start()
+    assert attempts == 2

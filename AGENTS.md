@@ -177,10 +177,10 @@ A model card's `placement.compatible_backends` selects which engine serves it
   (auto-provisioning the pinned CUDA+cudart, Vulkan, or CPU `.zip` build and
   binding `llama-server.exe` to a kill-on-close Win32 Job Object), and Apple
   Silicon macOS (`llama_server-metal` embedding lane). Stamped proxy runners
-  (`llama_server-*`, `vllm-*`, `rpc_donor`, `audio_cpp-*`,
-  `stable_diffusion_cpp-*`, and `comfy-*`) supervise their child server
-  in-process via `InProcessRunnerHandle` + `local_mp_channel`
-  (`SKULK_INPROCESS_SERVED_RUNNERS=0` reverts to subprocess supervision).
+  (`llama_server-*`, `vllm-*`, `rpc_donor`, `audio_cpp-*`, and `comfy-*`)
+  supervise their child server in-process via `InProcessRunnerHandle` +
+  `local_mp_channel` (`SKULK_INPROCESS_SERVED_RUNNERS=0` reverts to subprocess
+  supervision).
   Opt-in wire-compatible KV quantization is configured via `skulk.yaml` /
   `PUT /config` (`inference.llama_server_kv_cache_type`,
   `inference.vllm_kv_cache_dtype`) or per-node env overrides

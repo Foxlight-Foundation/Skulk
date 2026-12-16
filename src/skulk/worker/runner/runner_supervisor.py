@@ -181,7 +181,6 @@ InProcessServedEngine = Literal[
     "vllm",
     "rpc_donor",
     "audio_cpp",
-    "stable_diffusion_cpp",
     "comfy",
 ]
 
@@ -196,12 +195,14 @@ def inprocess_served_engine(
     """Return the served engine name if this runner can supervise in-process.
 
     External-subprocess proxy runners (``llama_server``, ``vllm``, ``rpc_donor``,
-    ``audio_cpp``, ``stable_diffusion_cpp``, and ``comfy``) already isolate their
-    GPU/C++ runtime in a dedicated OS child process. Supervising their thin
-    HTTP/TCP proxy loop on a worker thread with zero-pickle ``local_mp_channel``
-    eliminates ~130–230 MB of duplicate Python RSS and ~2 s of spawn startup per
-    mounted model while keeping MLX, ``llama_cpp``, native media/speech, and all
-    pluggable engine packages on dedicated subprocesses.
+    ``audio_cpp``, and ``comfy``) already isolate their GPU/C++ runtime in a
+    dedicated OS child process and have interruptible startup. Supervising their
+    thin HTTP/TCP proxy loop on a worker thread with zero-pickle
+    ``local_mp_channel`` eliminates ~130–230 MB of duplicate Python RSS and ~2 s
+    of spawn startup per mounted model while keeping MLX, ``llama_cpp``,
+    ``stable_diffusion_cpp`` (which performs file-locked weight hashing/repacking
+    before server launch), native media/speech, and all pluggable engine packages
+    on dedicated subprocesses.
     """
     raw_toggle = os.environ.get("SKULK_INPROCESS_SERVED_RUNNERS", "1").strip().lower()
     if raw_toggle in ("0", "false", "no", "off"):
@@ -213,7 +214,11 @@ def inprocess_served_engine(
     ):
         return None
     shard = bound_instance.bound_shard
-    if bound_instance.is_separation_model or card_serves_speech(shard.model_card):
+    if (
+        bound_instance.is_image_model
+        or bound_instance.is_separation_model
+        or card_serves_speech(shard.model_card)
+    ):
         return None
     if isinstance(shard, RpcDonorShardMetadata):
         return "rpc_donor"
@@ -225,8 +230,6 @@ def inprocess_served_engine(
         return "audio_cpp" if engine == "audio_cpp" else None
     if bound_instance.is_video_model:
         return "comfy" if engine == "comfy" else None
-    if bound_instance.is_image_model:
-        return "stable_diffusion_cpp" if engine == "stable_diffusion_cpp" else None
     if engine == "llama_server":
         return "llama_server"
     if engine == "vllm" and not bound_instance.is_embedding_model:
@@ -421,17 +424,6 @@ class InProcessRunnerHandle:
                     )
 
                     runner = AudioCppRunner(
-                        self._bound_instance,
-                        self._event_sender,
-                        self._task_receiver,
-                        self._cancel_receiver,
-                    )
-                elif self._engine == "stable_diffusion_cpp":
-                    from skulk.worker.runner.stable_diffusion_cpp.runner import (
-                        Runner as StableDiffusionCppRunner,
-                    )
-
-                    runner = StableDiffusionCppRunner(
                         self._bound_instance,
                         self._event_sender,
                         self._task_receiver,
