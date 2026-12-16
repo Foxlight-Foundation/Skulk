@@ -92,7 +92,11 @@ def _descriptor(card: ModelCard, **changes: JsonValue) -> dict[str, JsonValue]:
 
 
 def _place(
-    available: int, legacy: bool = False, /, **changes: JsonValue
+    available: int,
+    legacy: bool = False,
+    management: NodeResources | None = None,
+    /,
+    **changes: JsonValue,
 ) -> ShardMetadata:
     card = _card()
     topology = Topology()
@@ -115,6 +119,11 @@ def _place(
         ),
         engine_memory_settings={TAG: engine_package_memory_settings(2 * GIB)},
     )
+    readers = {NODE: resources}
+    if management is not None:
+        peer = NodeId("management")
+        topology.add_node(peer)
+        readers[peer] = management
     cmd = place_instance_command(card).model_copy(
         update={"requested_context_tokens": 8192}
     )
@@ -124,7 +133,7 @@ def _place(
         {},
         {NODE: create_node_memory(available)},
         {NODE: create_node_network()},
-        node_resources={NODE: resources},
+        node_resources=readers,
     )
     from skulk.master.placement import add_instance_to_placements
     from skulk.master.placement_utils import reserve_system_ram_usage
@@ -142,7 +151,7 @@ def _place(
             topology,
             {},
             {NODE: create_node_memory(available)},
-            node_resources={NODE: resources},
+            node_resources=readers,
         )
         == placements
     )
@@ -153,7 +162,7 @@ def _place(
                 topology,
                 {},
                 {NODE: create_node_memory(available - 1)},
-                node_resources={NODE: resources},
+                node_resources=readers,
             )
         budget = reserve_system_ram_usage(
             {NODE: create_node_memory(available)},
@@ -163,6 +172,18 @@ def _place(
         assert budget[NODE].ram_available.in_bytes == 0
     instance = next(iter(placements.values()))
     return next(iter(instance.shard_assignments.runner_to_shard.values()))
+
+
+def test_management_reader_required_for_preview_and_exact_placement() -> None:
+    """An upgraded management peer preserves savings without providing compute."""
+    old = NodeResources(participation="management", backends=frozenset())
+    with pytest.raises(PlacementError):
+        _place(10 * GIB, False, old)
+    current = old.model_copy(
+        update={"hardware_classes": frozenset({RESERVATION_READER})}
+    )
+    shard = _place(10 * GIB, False, current)
+    assert shard.memory_settings and shard.memory_settings.file_reservation
 
 
 def test_exact_limit_and_overrun() -> None:

@@ -81,7 +81,10 @@ from skulk.engines.dialect import (
     parse_chat_completion_response,
     unsupported_request_reason,
 )
-from skulk.engines.estimate import bind_descriptor_load_settings
+from skulk.engines.estimate import (
+    bind_descriptor_load_settings,
+    normalize_engine_estimate,
+)
 from skulk.engines.launch import (
     ENGINE_STATE_DIR,
     adapter_session,
@@ -773,10 +776,14 @@ class Runner(ServedConcurrentDispatch):
                     report = session.estimate(
                         instance_id=self._instance_key, model=model, settings=settings
                     )
-                    limits = policy.file_reservation.profile
-                    if not limits.covers(
-                        report.pool, report.load_bytes, report.steady_bytes
-                    ):
+                    estimate = normalize_engine_estimate(
+                        report,
+                        lane=installed.claims.lane,
+                        weight_bytes=self.shard_metadata.model_card.storage_size.in_bytes,
+                        conservative_overhead_bytes=installed.claims.conservative_overhead_bytes,
+                        unified_memory=True,
+                    )
+                    if not estimate.fits_file_profile(policy.file_reservation.profile):
                         raise RuntimeError(
                             "Whole-file estimate changed before load. Replan this placement."
                         )

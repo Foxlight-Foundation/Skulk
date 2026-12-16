@@ -35,6 +35,11 @@ Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 PositiveBytes = Annotated[int, Field(gt=0, le=(1 << 60))]
 
 
+def reservation_reader_classes() -> frozenset[str]:
+    """Advertise support for reading reservations independently of compute."""
+    return frozenset({RESERVATION_READER}) if reservations_enabled() else frozenset()
+
+
 class FileProfile(FrozenModel):
     """Publisher's complete limits for one immutable chat configuration."""
 

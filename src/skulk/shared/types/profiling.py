@@ -25,10 +25,7 @@ from skulk.shared.models.llama_server_settings import (
     LlamaServerSettings,
     resolve_llama_server_settings,
 )
-from skulk.shared.models.package_residency import (
-    RESERVATION_READER,
-    reservations_enabled,
-)
+from skulk.shared.models.package_residency import reservation_reader_classes
 from skulk.shared.types.engine_packages import (
     MAX_NODE_ENGINE_PACKAGES,
     MAX_REPORTED_ENGINE_OPERATIONS,
@@ -637,11 +634,7 @@ class NodeResources(CamelCaseModel):
                 derivation.backends, facts.engine_package_overhead_bytes, os.environ
             ),
             hardware_classes=hardware_class_inventory(facts)
-            | (
-                frozenset({RESERVATION_READER})
-                if reservations_enabled()
-                else frozenset[str]()
-            ),
+            | reservation_reader_classes(),
             participation=participation,
             api_available=api_available,
             data_transport=data_transport,

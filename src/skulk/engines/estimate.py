@@ -23,7 +23,7 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Literal, final
+from typing import TYPE_CHECKING, Final, Literal, final
 
 from loguru import logger
 
@@ -49,6 +49,9 @@ from skulk.engines.protocol import (
 )
 from skulk.provisioning.engine_install import InstalledEngine
 from skulk.provisioning.engine_packages import EngineLane, EnginePackageRefusedError
+
+if TYPE_CHECKING:
+    from skulk.shared.models.package_residency import FileProfile
 
 ESTIMATE_DEADLINE_SECONDS: Final = 10.0
 """Time allowed to start the adapter and receive its estimate, together. The
@@ -156,6 +159,15 @@ class NormalizedEngineEstimate:
     gpu_bytes_by_device: dict[int | None, int]
     unified_memory_aliased: bool
     total_bytes: int
+
+    def fits_file_profile(self, profile: "FileProfile") -> bool:
+        """Require exactly one explicit host pool within both signed limits."""
+        if len(self.pools) != 1:
+            return False
+        pool = self.pools[0]
+        return not pool.used_fallback and profile.covers(
+            pool.pool, pool.load_bytes, pool.steady_bytes
+        )
 
     def any_stated(self) -> bool:
         """True when the adapter explicitly stated at least one pool byte figure."""

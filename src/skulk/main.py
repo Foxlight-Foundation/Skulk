@@ -78,6 +78,7 @@ from skulk.shared.models.model_cards import (
     record_store_installed_cards,
     register_installed_card_record,
 )
+from skulk.shared.models.package_residency import reservation_reader_classes
 from skulk.shared.session_carryover import seed_state_for_new_session
 from skulk.shared.types.artifact_inventory import (
     ARTIFACT_INVENTORY_DEBOUNCE_SECONDS,
@@ -247,6 +248,7 @@ async def _publish_management_node_resources(
         try:
             resources = NodeResources(
                 backends=frozenset(),
+                hardware_classes=reservation_reader_classes(),
                 participation="management",
                 api_available=api_available,
                 data_transport=data_transport,
