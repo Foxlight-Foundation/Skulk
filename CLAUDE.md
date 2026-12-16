@@ -1155,7 +1155,10 @@ A model card's `placement.compatible_backends` selects which engine serves it
   quantization via `skulk.yaml` / `PUT /config` `inference.llama_server_kv_cache_type`
   & `inference.vllm_kv_cache_dtype` or env overrides
   `SKULK_LLAMA_SERVER_KV_CACHE_TYPE=f16|q8_0|q4_0` and
-  `SKULK_VLLM_KV_CACHE_DTYPE=auto|fp8|fp8_e4m3|fp8_e5m2`). The only path to llama.cpp's **native MTP** (`--spec-type draft-mtp`),
+  `SKULK_VLLM_KV_CACHE_DTYPE=auto|fp8|fp8_e4m3|fp8_e5m2`; `facts/probe.py:probe_llama_cpp`
+  isolates `llama_cpp` probing in a cached one-shot subprocess to avoid mapping
+  GPU/LLVM drivers into the main daemon, and `utils/memory_tuning.py` caps Linux
+  glibc arenas via `mallopt(M_ARENA_MAX, 2)` / `SKULK_MALLOC_ARENA_MAX`). The only path to llama.cpp's **native MTP** (`--spec-type draft-mtp`),
   whose orchestration lives in the server app, not `libllama` / the Python binding.
   Enabled per node via `SKULK_LLAMA_SERVER_BIN`; configured per model via the card
   `served_spec_type` / `served_spec_n_max` runtime fields. The node's

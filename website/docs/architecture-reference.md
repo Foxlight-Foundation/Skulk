@@ -448,7 +448,12 @@ This file is intentionally dense. If you find a stale fact, fix it inline rather
   thread-scoped diagnostics forwarded into `ServedConcurrentDispatch` pool jobs
   and serialized non-blocking teardown; MLX, `llama_cpp`,
   `stable_diffusion_cpp`, native media/speech, and all pluggable engine packages
-  stay on `mp.Process`.
+  stay on `mp.Process`. `facts/probe.py:probe_llama_cpp` isolates `llama_cpp`
+  import/offload detection in a cached one-shot subprocess so GPU/LLVM shared
+  libraries never remain loaded in the main daemon, and
+  `utils/memory_tuning.py:apply_linux_malloc_arena_cap` bounds Linux glibc
+  per-thread arenas via `mallopt(M_ARENA_MAX, 2)` (`SKULK_MALLOC_ARENA_MAX`,
+  respecting `MALLOC_ARENA_MAX`) before Tokio/worker threads start.
   `registry_gguf_metadata.py` defines the separate signed header target.
   `TufRegistryClient` binds it to the same catalog snapshot and targets-role
   version. `registry_model_cards` retains the exact-file evidence as
