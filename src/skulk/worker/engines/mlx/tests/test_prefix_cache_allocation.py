@@ -168,3 +168,30 @@ def test_update_evicts_stale_entries_without_dropping_updated_slot(
     assert len(prefixes.caches) == 1
     assert clear_calls == 1
     assert mx.array_equal(prefixes.prompts[0], mx.arange(100, 200))
+
+
+def test_group_update_skips_distributed_eviction_collective(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-node update_kv_cache must not enter an extra all_gather collective."""
+    prefixes = KVPrefixCache(cast(mx.distributed.Group, object()))
+    calls = 0
+
+    def _forbid_collective() -> float:
+        nonlocal calls
+        calls += 1
+        return 0.0
+
+    monkeypatch.setattr(prefixes, "get_memory_used_percentage", _forbid_collective)
+
+    first = KVCache()
+    _write(first, mx.arange(10), 1)
+    prefixes.add_kv_cache(mx.arange(10), [first])
+    second = KVCache()
+    _write(second, mx.arange(100, 150), 1)
+    prefixes.add_kv_cache(mx.arange(100, 150), [second])
+    assert calls == 1  # add_kv_cache checked once when len(caches) > 0
+
+    _write(second, mx.arange(150, 200), 1)
+    prefixes.update_kv_cache(1, mx.arange(100, 200), [second], None, restore_pos=50)
+    assert calls == 1  # update_kv_cache must NOT add a distributed collective

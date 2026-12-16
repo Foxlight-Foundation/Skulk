@@ -744,10 +744,14 @@ class KVPrefixCache:
         self._access_counter += 1
         self._last_used[index] = self._access_counter
         logger.info(f"KV cache updated (index {index}): {len(prompt_tokens)} tokens")
-        # Evict stale LRU entries if growing this conversation pushed memory
-        # past threshold; keep the freshly updated slot protected just as
-        # add_kv_cache() keeps the newly added slot.
-        self._evict_if_needed(protect_index=index)
+        # Evict stale LRU entries on single-node instances if growing this
+        # conversation pushed memory past threshold; keep the freshly updated
+        # slot protected just as add_kv_cache() keeps the newly added slot.
+        # Multi-node rings (self._group is not None) intentionally skip
+        # eviction on update so we never introduce an extra distributed
+        # all_gather collective that would deadlock mixed-version peers.
+        if self._group is None:
+            self._evict_if_needed(protect_index=index)
 
     def _get_snapshot(
         self, entry_index: int, target_token_count: int
