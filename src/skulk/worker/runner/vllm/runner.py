@@ -50,8 +50,9 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any, Final, Literal, NamedTuple, cast
 
@@ -62,10 +63,13 @@ from skulk.api.types import GenerationStats, Usage
 from skulk.download.download_utils import build_model_path
 from skulk.shared.backends import VLLM_BIN_ENV
 from skulk.shared.models.engine_memory_settings import (
+    VLLM_DEFAULT_KV_CACHE_DTYPE,
     VLLM_DEFAULT_MAX_CONCURRENT_REQUESTS,
     VLLM_MAX_CONCURRENT_REQUESTS_ENV,
     EngineMemorySettings,
+    VllmKvCacheDtype,
     observe_engine_memory_settings,
+    vllm_kv_scale,
 )
 from skulk.shared.models.memory_estimate import (
     VLLM_MAX_MODEL_LEN,
@@ -130,6 +134,11 @@ from skulk.worker.runner.llm_inference.scaffolding_scrub import (
 from skulk.worker.runner.served_concurrency import ServedConcurrentDispatch
 from skulk.worker.runner.vllm.orphan_sweep import sweep_orphaned_vllm_engines
 from skulk.worker.runner.vllm.server_errors import raise_for_vllm_status
+
+_REAL_HTTPX_CLIENT: Final = httpx.Client
+_HTTP_POOL_LIMITS: Final = httpx.Limits(
+    max_connections=64, max_keepalive_connections=32
+)
 
 # vLLM startup can be slow: weight load + torch.compile + CUDA-graph capture on a
 # large model runs to minutes, and 0.28.0's torch-2.13 AOT compile chain pushed a
@@ -216,7 +225,9 @@ def _max_concurrent_requests() -> int:
             f"using {_DEFAULT_MAX_CONCURRENT_REQUESTS}"
         )
         return _DEFAULT_MAX_CONCURRENT_REQUESTS
-    return observe_engine_memory_settings(os.environ, engine="vllm").vllm_max_concurrent_requests
+    return observe_engine_memory_settings(
+        os.environ, engine="vllm"
+    ).vllm_max_concurrent_requests
 
 
 class _StreamDelta(NamedTuple):
@@ -289,7 +300,9 @@ def artifact_kv_bytes_per_token(config: Mapping[str, object]) -> int | None:
         the layer count, head width and KV-head count.
     """
     nested = config.get("text_config")
-    source = cast("Mapping[str, object]", nested) if isinstance(nested, dict) else config
+    source = (
+        cast("Mapping[str, object]", nested) if isinstance(nested, dict) else config
+    )
 
     def positive(key: str) -> int | None:
         value = source.get(key)
@@ -389,14 +402,28 @@ def resolve_gpu_memory_utilization(
         resolved_backend=resolved_backend,
         memory_settings=memory_settings,
     )
+    kv_dtype = (
+        memory_settings.vllm_kv_cache_dtype
+        if memory_settings is not None
+        else VLLM_DEFAULT_KV_CACHE_DTYPE
+    )
     kv_per_token = max(
-        artifact_kv_per_token,
-        per_token_kv_bytes(model_card, resolved_backend=resolved_backend),
+        vllm_kv_scale(artifact_kv_per_token, kv_dtype),
+        per_token_kv_bytes(
+            model_card,
+            resolved_backend=resolved_backend,
+            memory_settings=memory_settings,
+        ),
     )
     window_kv = Memory.from_bytes(kv_per_token * context_tokens)
     share_bytes = max(
         footprint.in_bytes,
-        (model_card.storage_size + window_kv + VLLM_RUNTIME_ALLOWANCE + estimate_vllm_mtp_workspace(model_card, memory_settings)).in_bytes,
+        (
+            model_card.storage_size
+            + window_kv
+            + VLLM_RUNTIME_ALLOWANCE
+            + estimate_vllm_mtp_workspace(model_card, memory_settings)
+        ).in_bytes,
     )
     units = math.ceil(share_bytes * _SHARE_RESOLUTION / device_total_bytes)
     return GpuMemoryShare(
@@ -505,6 +532,7 @@ def build_vllm_serve_args(
     spec_draft_revision: str | None = None,
     tool_call_parser: str | None = None,
     reasoning_parser: str | None = None,
+    kv_cache_dtype: VllmKvCacheDtype = VLLM_DEFAULT_KV_CACHE_DTYPE,
 ) -> list[str]:
     """Build the ``vllm serve`` command line. Pure, so it is unit-testable.
 
@@ -529,7 +557,7 @@ def build_vllm_serve_args(
         "--port",
         str(port),
         "--kv-cache-dtype",
-        "auto",
+        kv_cache_dtype,
         "--max-model-len",
         str(max_model_len),
         "--gpu-memory-utilization",
@@ -594,8 +622,7 @@ def build_vllm_serve_args(
             # batched default (the shape the #649 cards validated under).
             batched = max(
                 _SPEC_BATCHED_TOKENS_FLOOR,
-                _SPEC_PINNED_BATCH_BASE_TOKENS
-                + max_num_seqs * (spec_num_tokens - 1),
+                _SPEC_PINNED_BATCH_BASE_TOKENS + max_num_seqs * (spec_num_tokens - 1),
                 max_num_seqs * (1 + spec_num_tokens),
             )
             args.extend(["--max-num-batched-tokens", str(batched)])
@@ -855,6 +882,8 @@ class Runner(ServedConcurrentDispatch):
         self.server_log: Any = None
         self.server_log_path: Path | None = None
         self.base_url: str | None = None
+        self._http_client_lock = threading.Lock()
+        self._http_client: httpx.Client | None = None
         # Resolved at spawn; None means the server was launched without the
         # tool-parser pair and tool requests must be rejected loudly.
         self._tool_call_parser: str | None = None
@@ -1013,11 +1042,14 @@ class Runner(ServedConcurrentDispatch):
 
         # The child may predate installation, or inherit a newer managed default
         # after restart. Neither may replace its immutable placement stamp.
-        binary = resolve_vllm_runtime(
-            os.environ.get(VLLM_BIN_ENV, "").strip() or None,
-            self.shard_metadata.resolved_backend,
-            self.shard_metadata.resolved_engine_build,
-        ) or ""
+        binary = (
+            resolve_vllm_runtime(
+                os.environ.get(VLLM_BIN_ENV, "").strip() or None,
+                self.shard_metadata.resolved_backend,
+                self.shard_metadata.resolved_engine_build,
+            )
+            or ""
+        )
         if not binary or not (os.path.isfile(binary) and os.access(binary, os.X_OK)):
             # Validate up front (like the llama_server runner) so a misconfigured or
             # vanished-since-probe binary surfaces as a clear runner error rather
@@ -1048,14 +1080,10 @@ class Runner(ServedConcurrentDispatch):
                 card_runtime.vllm_spec_method if card_runtime is not None else None
             ),
             spec_num_tokens=(
-                card_runtime.vllm_spec_num_tokens
-                if card_runtime is not None
-                else None
+                card_runtime.vllm_spec_num_tokens if card_runtime is not None else None
             ),
             spec_draft_repo=(
-                card_runtime.vllm_spec_draft_repo
-                if card_runtime is not None
-                else None
+                card_runtime.vllm_spec_draft_repo if card_runtime is not None else None
             ),
             spec_draft_revision=(
                 card_runtime.vllm_spec_draft_revision
@@ -1066,6 +1094,13 @@ class Runner(ServedConcurrentDispatch):
             reasoning_parser=resolve_vllm_reasoning_parser(
                 self.shard_metadata.model_card
             ),
+            kv_cache_dtype=(
+                self.shard_metadata.memory_settings.vllm_kv_cache_dtype
+                if self.shard_metadata.memory_settings is not None
+                else observe_engine_memory_settings(
+                    os.environ, engine="vllm"
+                ).vllm_kv_cache_dtype
+            ),
         )
         # Deterministic log path keyed by runner_id (matching llama_server), so
         # postmortem debugging is easy and restarts truncate rather than pile up
@@ -1074,7 +1109,9 @@ class Runner(ServedConcurrentDispatch):
             Path(tempfile.gettempdir()) / f"skulk-vllm-serve-{self.runner_id}.log"
         )
         self.server_log = open(self.server_log_path, "wb")  # noqa: SIM115
-        logger.info(f"spawning vllm serve: {' '.join(args)} (log={self.server_log_path})")
+        logger.info(
+            f"spawning vllm serve: {' '.join(args)} (log={self.server_log_path})"
+        )
         # The vllm CLI lives in its own venv; putting that venv's bin dir at
         # the front of the child's PATH lets tools installed alongside it
         # resolve (vLLM >= 0.24 shells out to `ninja` for FlashInfer JIT
@@ -1107,9 +1144,13 @@ class Runner(ServedConcurrentDispatch):
             shard.model_card,
             n_ctx,
             shard.resolved_backend,
-            None if pinned is not None else _device_memory_total(shard.resolved_backend),
+            None
+            if pinned is not None
+            else _device_memory_total(shard.resolved_backend),
             pinned,
-            None if pinned is not None else _read_artifact_kv_bytes_per_token(model_dir),
+            None
+            if pinned is not None
+            else _read_artifact_kv_bytes_per_token(model_dir),
             memory_settings=shard.memory_settings,
         )
         match share.basis:
@@ -1184,7 +1225,40 @@ class Runner(ServedConcurrentDispatch):
             return "(log unreadable)"
         return "\n".join(text.splitlines()[-lines:])
 
+    @contextlib.contextmanager
+    def _borrow_http_client(
+        self, timeout: httpx.Timeout | float
+    ) -> Iterator[httpx.Client]:
+        """Reuse a persistent pooled ``httpx.Client`` across loopback vLLM calls."""
+        if httpx.Client is not _REAL_HTTPX_CLIENT:
+            with httpx.Client(timeout=timeout) as client:
+                yield client
+            return
+        lock = cast(threading.Lock | None, getattr(self, "_http_client_lock", None))
+        if lock is None:
+            with _REAL_HTTPX_CLIENT(timeout=timeout) as client:
+                yield client
+            return
+        with lock:
+            client = cast(httpx.Client | None, getattr(self, "_http_client", None))
+            if client is None or client.is_closed:
+                client = _REAL_HTTPX_CLIENT(limits=_HTTP_POOL_LIMITS)
+                self._http_client = client
+        yield client
+
+    def _close_http_client(self) -> None:
+        lock = cast(threading.Lock | None, getattr(self, "_http_client_lock", None))
+        if lock is None:
+            return
+        with lock:
+            client = cast(httpx.Client | None, getattr(self, "_http_client", None))
+            self._http_client = None
+        if client is not None:
+            with contextlib.suppress(Exception):
+                client.close()
+
     def _teardown_server(self) -> None:
+        self._close_http_client()
         proc = self.server_proc
         if proc is not None:
             try:
@@ -1280,9 +1354,7 @@ class Runner(ServedConcurrentDispatch):
                     "support. Retry without tools or serve a card that pins "
                     "a parser."
                 )
-            if wants_logprobs(
-                task.task_params.logprobs, task.task_params.top_logprobs
-            ):
+            if wants_logprobs(task.task_params.logprobs, task.task_params.top_logprobs):
                 body.pop("logprobs", None)
                 body.pop("top_logprobs", None)
                 raise RuntimeError(
@@ -1356,8 +1428,10 @@ class Runner(ServedConcurrentDispatch):
         admission_in_flight = self._admission_concurrency(task.task_id)
         timeout = httpx.Timeout(connect=15.0, read=None, write=30.0, pool=None)
         request_started = time.perf_counter()
-        with httpx.Client(timeout=timeout) as client:
-            resp = client.post(f"{self.base_url}/v1/chat/completions", json=body)
+        with self._borrow_http_client(timeout) as client:
+            resp = client.post(
+                f"{self.base_url}/v1/chat/completions", json=body, timeout=timeout
+            )
             raise_for_vllm_status(resp)
             result = cast("dict[str, Any]", resp.json())
         request_seconds = time.perf_counter() - request_started
@@ -1492,16 +1566,17 @@ class Runner(ServedConcurrentDispatch):
         # With no tools offered the server's tool parser never runs, so a model
         # writing a call anyway would leak dialect markers as content (#889).
         # Same invariant the MLX path enforces with emit_calls=False.
-        scrub = (
-            StreamingScaffoldingScrub() if not task.task_params.tools else None
-        )
+        scrub = StreamingScaffoldingScrub() if not task.task_params.tools else None
         # No read timeout: generation can pause between tokens on a busy GPU. The
         # connection is closed (aborting server generation) when we break out.
         timeout = httpx.Timeout(connect=15.0, read=None, write=30.0, pool=None)
         with (
-            httpx.Client(timeout=timeout) as client,
+            self._borrow_http_client(timeout) as client,
             client.stream(
-                "POST", f"{self.base_url}/v1/chat/completions", json=body
+                "POST",
+                f"{self.base_url}/v1/chat/completions",
+                json=body,
+                timeout=timeout,
             ) as resp,
         ):
             raise_for_vllm_status(resp)

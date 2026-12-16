@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import os
 import sys
+import threading
 from collections.abc import Iterator, Sequence
 from datetime import datetime, timezone
 from importlib import import_module
@@ -33,6 +34,48 @@ from skulk.utils.channels import MpSender
 _diagnostic_sender: MpSender[RunnerDiagnosticUpdate] | None = None
 _diagnostic_context: RunnerDiagnosticContext | None = None
 _known_wired_limit_bytes: int | None = None
+_thread_diagnostics = threading.local()
+
+
+def _active_diagnostics() -> tuple[
+    MpSender[RunnerDiagnosticUpdate] | None, RunnerDiagnosticContext | None
+]:
+    """Return thread-scoped diagnostics for in-process runners, else process globals."""
+    thread_sender = cast(
+        MpSender[RunnerDiagnosticUpdate] | None,
+        getattr(_thread_diagnostics, "sender", None),
+    )
+    thread_context = cast(
+        RunnerDiagnosticContext | None,
+        getattr(_thread_diagnostics, "context", None),
+    )
+    if thread_sender is not None and thread_context is not None:
+        return thread_sender, thread_context
+    return _diagnostic_sender, _diagnostic_context
+
+
+def current_runner_diagnostics() -> tuple[
+    MpSender[RunnerDiagnosticUpdate] | None, RunnerDiagnosticContext | None
+]:
+    """Return the active runner diagnostic binding for the current thread or process."""
+    return _active_diagnostics()
+
+
+@contextlib.contextmanager
+def scoped_runner_diagnostics(
+    sender: MpSender[RunnerDiagnosticUpdate] | None,
+    context: RunnerDiagnosticContext,
+) -> Iterator[None]:
+    """Bind runner diagnostics to the current thread without clobbering globals."""
+    prev_sender = getattr(_thread_diagnostics, "sender", None)
+    prev_context = getattr(_thread_diagnostics, "context", None)
+    _thread_diagnostics.sender = sender
+    _thread_diagnostics.context = context
+    try:
+        yield
+    finally:
+        _thread_diagnostics.sender = prev_sender
+        _thread_diagnostics.context = prev_context
 
 
 def _now_utc_iso() -> str:
@@ -125,7 +168,9 @@ def _normalize_attr_value(value: object) -> RunnerDiagnosticValue | None:
     return str(value)
 
 
-def normalize_attrs(attrs: dict[str, object] | None) -> dict[str, RunnerDiagnosticValue]:
+def normalize_attrs(
+    attrs: dict[str, object] | None,
+) -> dict[str, RunnerDiagnosticValue]:
     """Return attrs filtered to values supported by diagnostic models."""
 
     if attrs is None:
@@ -150,15 +195,18 @@ def record_native_music_memory(observation: NativeMusicMemoryObservation) -> Non
     its owning supervisor. A full channel drops a sample without stalling native
     output; later samples refresh it and stale observations grant no capacity.
     """
-    if _diagnostic_sender is None or _diagnostic_context is None:
+    sender, context = _active_diagnostics()
+    if sender is None or context is None:
         return
     update = RunnerDiagnosticUpdate(
-        at=_now_utc_iso(), phase="idle", event="native_music_memory",
-        context=_diagnostic_context.model_copy(update={"pid": os.getpid()}),
+        at=_now_utc_iso(),
+        phase="idle",
+        event="native_music_memory",
+        context=context.model_copy(update={"pid": os.getpid()}),
         native_music_memory=observation,
     )
     with contextlib.suppress(WouldBlock, ClosedResourceError, OSError, ValueError):
-        _diagnostic_sender.send_nowait(update)
+        sender.send_nowait(update)
 
 
 def record_runner_phase(
@@ -173,7 +221,8 @@ def record_runner_phase(
 ) -> None:
     """Emit one non-blocking runner diagnostic update if configured."""
 
-    if _diagnostic_sender is None or _diagnostic_context is None:
+    sender, context = _active_diagnostics()
+    if sender is None or context is None:
         return
 
     update = RunnerDiagnosticUpdate(
@@ -182,13 +231,13 @@ def record_runner_phase(
         event=event,
         detail=detail,
         attrs=normalize_attrs(attrs),
-        context=_diagnostic_context.model_copy(update={"pid": os.getpid()}),
+        context=context.model_copy(update={"pid": os.getpid()}),
         task_id=_task_id_string(task_id),
         command_id=command_id,
         mlx_memory=capture_mlx_memory_snapshot() if include_memory else None,
     )
     with contextlib.suppress(WouldBlock, ClosedResourceError, OSError, ValueError):
-        _diagnostic_sender.send_nowait(update)
+        sender.send_nowait(update)
 
 
 @contextlib.contextmanager

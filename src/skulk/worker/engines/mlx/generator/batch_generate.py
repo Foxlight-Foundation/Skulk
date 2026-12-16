@@ -10,7 +10,7 @@ from mlx_lm.generate import (
 from mlx_lm.generate import (
     generation_stream,
 )
-from mlx_lm.models.cache import RotatingKVCache
+from mlx_lm.models.cache import KVCache, RotatingKVCache
 from mlx_lm.sample_utils import make_logits_processors, make_sampler
 from mlx_lm.tokenizer_utils import StreamingDetokenizer, TokenizerWrapper
 
@@ -22,7 +22,7 @@ from skulk.api.types import (
     TopLogprobItem,
     Usage,
 )
-from skulk.shared.tracing import trace
+from skulk.shared.tracing import now_us, record_shared_span, trace
 from skulk.shared.types.memory import Memory
 from skulk.shared.types.mlx import KVCacheType, Model
 from skulk.shared.types.tasks import TaskId
@@ -31,6 +31,7 @@ from skulk.shared.types.worker.runner_response import GenerationResponse
 from skulk.worker.engines.mlx.cache import (
     CacheSnapshot,
     KVPrefixCache,
+    cache_length,
     encode_prompt,
     make_kv_cache,
 )
@@ -44,13 +45,13 @@ from skulk.worker.engines.mlx.generator.generate import (
     prefill,
     resolve_mlx_temperature,
     set_native_vision_inputs,
+    should_update_prefix_cache,
     slice_native_pixel_values_for_uncached_suffix,
 )
 from skulk.worker.engines.mlx.generator.reasoning_count import ReasoningTokenCount
 from skulk.worker.engines.mlx.utils_mlx import (
     detect_thinking_prompt_suffix,
     fix_unmatched_think_end_tokens,
-    system_prompt_token_count,
 )
 from skulk.worker.engines.mlx.vision import (
     MediaRegion,
@@ -60,8 +61,6 @@ from skulk.worker.engines.mlx.vision import (
     prepare_vision,
 )
 from skulk.worker.runner.bootstrap import logger
-
-_MIN_PREFIX_HIT_RATIO_TO_UPDATE = 0.5
 
 
 def resolve_request_vision(
@@ -159,16 +158,26 @@ def upstream_decode_steps(generator: MlxBatchGenerator) -> int:
 
 
 @dataclass
+class _PromptPrefill:
+    task_id: TaskId
+    rank: int
+    progress: Callable[[int, int], None] | None
+    parent: mx.array | None
+    started_us: int = field(default_factory=now_us)
+
+
+@dataclass
 class _EngineTask:
     uid: int
     task_params: TextGenerationTaskParams
     all_prompt_tokens: mx.array
     prefix_hit_length: int
     matched_index: int | None
-    cache_snapshots: list[CacheSnapshot] | None
+    prefill: _PromptPrefill | None
     detokenizer: StreamingDetokenizer
     on_generation_token: Callable[[], None] | None = None
-    generated_text_parts: list[str] = field(default_factory=list)
+    stop_sequences: list[str] = field(init=False)
+    max_stop_len: int = field(init=False)
     potential_stop_sequence_text: str = ""
     completion_tokens: int = 0
     generation_start_time: float = 0.0
@@ -180,6 +189,10 @@ class _EngineTask:
     )
     prefill_tps: float = 0.0
     media_regions: list[MediaRegion] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.stop_sequences = _stop_sequences(self.task_params)
+        self.max_stop_len = max(map(len, self.stop_sequences), default=0)
 
 
 @dataclass(eq=False)
@@ -308,7 +321,6 @@ class SkulkBatchGenerator:
                     f"KV cache miss: 0/{len(all_prompt_tokens)} tokens cached "
                     f"(media_regions={len(media_regions)})"
                 )
-                cache = make_kv_cache(self.model)
         else:
             cache = make_kv_cache(self.model)
 
@@ -324,6 +336,76 @@ class SkulkBatchGenerator:
             min_p=task_params.min_p if task_params.min_p is not None else 0.05,
             top_k=task_params.top_k if task_params.top_k is not None else 0,
         )
+
+        def register(
+            uid: int, prefill_tps: float, pending: _PromptPrefill | None = None
+        ) -> int:
+            self._active_tasks[uid] = _EngineTask(
+                uid=uid,
+                task_params=task_params,
+                all_prompt_tokens=all_prompt_tokens,
+                prefix_hit_length=prefix_hit_length,
+                matched_index=matched_index,
+                prefill=pending,
+                detokenizer=self.tokenizer.detokenizer,
+                reasoning=ReasoningTokenCount.for_tokenizer(
+                    self.tokenizer,
+                    starts_in_thinking=detect_thinking_prompt_suffix(
+                        prompt, self.tokenizer
+                    ),
+                ),
+                on_generation_token=on_generation_token,
+                generation_start_time=time.perf_counter(),
+                prefill_tps=prefill_tps,
+                generation_time_at_start=self._generation_time(),
+                media_regions=media_regions,
+            )
+
+            return uid
+
+        # Single-rank greedy decoding needs no RNG advancement from the
+        # discarded lookahead in stream_generate. Let MLX prefill directly
+        # in its normal batch loop. Special cache and media contracts keep
+        # the snapshot/rollback path below.
+        if (
+            self.group is None
+            and not has_vision
+            and not is_bench
+            and self.vision_processor is None
+            and task_params.temperature == 0
+            and task_params.repetition_penalty is None
+            and len(prompt_tokens) > 2
+            and cache
+            and all(type(layer) is KVCache for layer in cache)
+        ):
+            # MLX emits a decode step between segments. Keep the larger
+            # default step when no other stream is waiting for a token.
+            width = 512 if self._active_tasks else 4096
+            tokens = cast(list[int], prompt_tokens.tolist())
+            segments = [
+                tokens[i : min(i + width, len(tokens) - 1)]
+                for i in range(0, len(tokens) - 1, width)
+            ]
+            segments.append(tokens[-1:])
+            pending = _PromptPrefill(
+                task_id=task_id,
+                rank=trace_rank,
+                progress=on_prefill_progress,
+                parent=(
+                    self.kv_prefix_cache.prompts[matched_index]
+                    if self.kv_prefix_cache is not None and matched_index is not None
+                    else None
+                ),
+            )
+            if on_prefill_progress is not None:
+                on_prefill_progress(0, len(tokens) - 1)
+            (uid,) = self._mlx_gen.insert_segments(
+                segments=[segments],
+                max_tokens=[max_tokens],
+                caches=[list(cache)],
+                samplers=[sampler],
+            )
+            return register(uid, 0.0, pending)
 
         native_pixel_values: mx.array | list[mx.array] | None = None
         if is_native_vision:
@@ -350,11 +432,14 @@ class SkulkBatchGenerator:
         else:
             vision_ctx = contextlib.nullcontext()
         try:
-            with vision_ctx, trace(
-                "prefill",
-                trace_rank,
-                "prefill",
-                task_id=task_id,
+            with (
+                vision_ctx,
+                trace(
+                    "prefill",
+                    trace_rank,
+                    "prefill",
+                    task_id=task_id,
+                ),
             ):
                 _prefill_tps, _prefill_tokens, cache_snapshots = prefill(
                     self.model,
@@ -388,16 +473,13 @@ class SkulkBatchGenerator:
                 c._idx = c.max_size
 
         if use_prefix_cache:
-            min_prefix_hit_length = max(
-                1000, system_prompt_token_count(task_params, self.tokenizer)
-            )
             self._save_prefix_cache(
                 all_prompt_tokens,
                 list(cache),
                 cache_snapshots,
                 prefix_hit_length,
                 matched_index,
-                min_prefix_hit_length,
+                task_params,
                 media_regions,
             )
 
@@ -421,7 +503,7 @@ class SkulkBatchGenerator:
             logits_processors = [ban_token_ids(eos_ids)] + logits_processors
 
         # max_tokens was resolved by context admission above, before prefill.
-        uids = self._mlx_gen.insert(
+        (uid,) = self._mlx_gen.insert(
             prompts=[last_tokens.tolist()],
             max_tokens=[max_tokens],
             caches=[list(cache)],
@@ -429,32 +511,58 @@ class SkulkBatchGenerator:
             logits_processors=[logits_processors],
         )
 
-        assert len(uids) == 1
+        return register(uid, _prefill_tps)
 
-        uid = uids[0]
+    def _record_prefill(self, uid: int, processed: int, total: int) -> None:
+        state = self._active_tasks.get(uid)
+        if state is None or state.prefill is None:
+            return
+        pending = state.prefill
+        if pending.progress is not None:
+            pending.progress(processed, total - 1)
+        if processed != total - 1:
+            return
 
-        self._active_tasks[uid] = _EngineTask(
-            uid=uid,
-            task_params=task_params,
-            all_prompt_tokens=all_prompt_tokens,
-            prefix_hit_length=prefix_hit_length,
-            matched_index=matched_index,
-            cache_snapshots=cache_snapshots or None,
-            detokenizer=self.tokenizer.detokenizer,
-            reasoning=ReasoningTokenCount.for_tokenizer(
-                self.tokenizer,
-                starts_in_thinking=detect_thinking_prompt_suffix(
-                    prompt, self.tokenizer
-                ),
-            ),
-            on_generation_token=on_generation_token,
-            generation_start_time=time.perf_counter(),
-            prefill_tps=_prefill_tps,
-            generation_time_at_start=self._generation_time(),
-            media_regions=media_regions,
+        # The last token starts generation on the next step. Snapshot only
+        # the actual prompt, before any sampled token can enter the cache.
+        state.prefill = None
+        record_shared_span(
+            [pending.task_id],
+            name="prefill",
+            start_us=pending.started_us,
+            duration_us=max(0, now_us() - pending.started_us),
+            rank=pending.rank,
+            category="prefill",
+            attrs={"prompt_tokens": processed, "segmented": True},
         )
-
-        return uid
+        elapsed = time.perf_counter() - state.generation_start_time
+        state.prefill_tps = processed / elapsed if elapsed > 0 else 0.0
+        if self.kv_prefix_cache is None:
+            return
+        index = state.matched_index
+        prompts = self.kv_prefix_cache.prompts
+        # Another stream may have replaced or evicted this entry in between.
+        if index is not None and (
+            index >= len(prompts) or prompts[index] is not pending.parent
+        ):
+            index = None
+        try:
+            cache = cast(KVCacheType, self._mlx_gen.extract_cache([uid])[uid][0])
+            if cache_length(cache) != state.prefix_hit_length + processed:
+                logger.warning("Skipping prefix snapshot with unexpected length")
+                return
+        except Exception:
+            # A prefix snapshot is optional, just as on the synchronous path.
+            logger.exception("Could not extract the batched prompt cache")
+            return
+        self._save_prefix_cache(
+            state.all_prompt_tokens,
+            cache,
+            None,
+            state.prefix_hit_length,
+            index,
+            state.task_params,
+        )
 
     def step(self) -> list[tuple[int, GenerationResponse]]:
         if not self.has_work:
@@ -464,12 +572,11 @@ class SkulkBatchGenerator:
             t.task_params.logprobs for t in self._active_tasks.values()
         )
         _step_tic = time.perf_counter()
-        # 0.31.3 next() returns (prompt_responses, generation_responses).
-        # Prompt responses are uninteresting here: Skulk prefills each request
-        # itself before insert(), so the prompt phase is a single token.
-        _prompt_responses, responses = self._mlx_gen.next()
+        prompts, responses = self._mlx_gen.next()
         _next_elapsed = time.perf_counter() - _step_tic
         self._next_time_total += _next_elapsed
+        for progress in prompts:
+            self._record_prefill(progress.uid, *progress.progress)
 
         results: list[tuple[int, GenerationResponse]] = []
 
@@ -489,8 +596,6 @@ class SkulkBatchGenerator:
                 state.detokenizer.finalize()
             text = state.detokenizer.last_segment
             state.completion_tokens += 1
-            state.generated_text_parts.append(text)
-            state.potential_stop_sequence_text += text
 
             state.reasoning.add(int(response.token))
 
@@ -498,11 +603,9 @@ class SkulkBatchGenerator:
                 FinishReason | None, response.finish_reason
             )
             task_params = state.task_params
-            stop_sequences = _stop_sequences(task_params)
-            max_stop_len = max((len(s) for s in stop_sequences), default=0)
-
-            if stop_sequences:
-                for stop_seq in stop_sequences:
+            if state.stop_sequences:
+                state.potential_stop_sequence_text += text
+                for stop_seq in state.stop_sequences:
                     if stop_seq in state.potential_stop_sequence_text:
                         stop_index = state.potential_stop_sequence_text.find(stop_seq)
                         text_before_stop = state.potential_stop_sequence_text[
@@ -588,11 +691,11 @@ class SkulkBatchGenerator:
                     self._mlx_gen.remove([response.uid])
                 del self._active_tasks[response.uid]
             elif (
-                max_stop_len > 0
-                and len(state.potential_stop_sequence_text) > max_stop_len
+                state.max_stop_len > 0
+                and len(state.potential_stop_sequence_text) > state.max_stop_len
             ):
                 state.potential_stop_sequence_text = state.potential_stop_sequence_text[
-                    -max_stop_len:
+                    -state.max_stop_len :
                 ]
 
         _step_elapsed = time.perf_counter() - _step_tic
@@ -619,7 +722,7 @@ class SkulkBatchGenerator:
         cache_snapshots: list[CacheSnapshot] | None,
         prefix_hit_length: int,
         matched_index: int | None,
-        min_prefix_hit_length: int = 1000,
+        task_params: TextGenerationTaskParams,
         media_regions: list[MediaRegion] | None = None,
     ) -> None:
         if self.kv_prefix_cache is None:
@@ -631,9 +734,8 @@ class SkulkBatchGenerator:
                 if len(all_prompt_tokens) > 0
                 else 0.0
             )
-            if matched_index is not None and (
-                prefix_hit_length >= min_prefix_hit_length
-                and hit_ratio >= _MIN_PREFIX_HIT_RATIO_TO_UPDATE
+            if matched_index is not None and should_update_prefix_cache(
+                prefix_hit_length, hit_ratio, task_params, self.tokenizer
             ):
                 self.kv_prefix_cache.update_kv_cache(
                     matched_index,
@@ -649,6 +751,8 @@ class SkulkBatchGenerator:
                     cache,
                     cache_snapshots,
                     media_regions=media_regions,
+                    matched_index=matched_index,
+                    restore_pos=prefix_hit_length,
                 )
         except Exception:
             logger.warning("Failed to save prefix cache", exc_info=True)

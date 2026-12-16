@@ -1,5 +1,7 @@
 import contextlib
 import gc
+import importlib.machinery
+import importlib.util
 import os
 import signal
 import sys
@@ -55,6 +57,33 @@ logger: "loguru.Logger" = loguru.logger
 
 # Set by signal handler so the layer-by-layer loading loop can bail early.
 shutdown_requested: bool = False
+
+
+def suppress_torch_discovery_for_mlx_text() -> None:
+    """Hide PyTorch from ``transformers`` inside a text-only MLX runner process.
+
+    Transformers 5 probes ``importlib.util.find_spec("torch")`` at import time
+    and eagerly imports ``torch`` + ``torchgen`` + ``sympy`` (+~230 MB RSS and
+    several seconds of cold-start latency) whenever PyTorch happens to share
+    the virtualenv for unrelated optional engines. Text-only MLX runners never
+    use PyTorch; vision runners skip this guard so torchvision-backed image
+    processors continue to work unchanged.
+    """
+    if "torch" in sys.modules:
+        return
+    orig_find_spec = importlib.util.find_spec
+    if getattr(orig_find_spec, "_skulk_no_torch", False):
+        return
+
+    def _find_spec_without_torch(
+        name: str, package: str | None = None
+    ) -> importlib.machinery.ModuleSpec | None:
+        if name == "torch" or name.startswith("torch."):
+            return None
+        return orig_find_spec(name, package)
+
+    _find_spec_without_torch._skulk_no_torch = True  # type: ignore[attr-defined]
+    importlib.util.find_spec = _find_spec_without_torch
 
 
 FAST_SYNCH_CLUSTER_DEFAULT: bool = False
@@ -1016,6 +1045,8 @@ def entrypoint(
                 )
                 runner.main()
             else:
+                if bound_instance.bound_shard.model_card.vision is None:
+                    suppress_torch_discovery_for_mlx_text()
                 from skulk.worker.engines.mlx.patches import apply_mlx_patches
                 from skulk.worker.runner.llm_inference.runner import Runner
 

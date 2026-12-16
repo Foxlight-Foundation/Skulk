@@ -41,23 +41,29 @@ if TYPE_CHECKING:
     from mlx_vlm.prompt_utils import get_message_json
     from mlx_vlm.utils import load_image_processor
 else:
-    # mlx-vlm ships only on darwin: its mlx floor (>=0.31.2) is unsatisfiable
-    # against the Linux mlx[cpu]==0.30.6 pin. Text-only inference must still
-    # import this module, so the dependency is optional at runtime — the two
-    # vision entry points below raise only when vision is actually used.
-    try:
-        from mlx_vlm.prompt_utils import get_message_json
-        from mlx_vlm.utils import load_image_processor
-    except ImportError:
-
-        def _raise_mlx_vlm_unavailable(*_args, **_kwargs):
+    # Lazily import mlx-vlm on first vision call rather than at module import:
+    # mlx-vlm pulls OpenCV, SciPy, and vision stacks into every text-only MLX
+    # runner process, and is darwin-only (unavailable on Linux).
+    def get_message_json(*args, **kwargs):
+        try:
+            from mlx_vlm.prompt_utils import get_message_json as _impl
+        except ImportError as exc:
             raise RuntimeError(
                 "mlx-vlm is not installed (it is a darwin-only dependency); "
                 "vision/VLM features are unavailable on this platform"
-            )
+            ) from exc
+        return _impl(*args, **kwargs)
 
-        get_message_json = _raise_mlx_vlm_unavailable
-        load_image_processor = _raise_mlx_vlm_unavailable
+    def load_image_processor(*args, **kwargs):
+        try:
+            from mlx_vlm.utils import load_image_processor as _impl
+        except ImportError as exc:
+            raise RuntimeError(
+                "mlx-vlm is not installed (it is a darwin-only dependency); "
+                "vision/VLM features are unavailable on this platform"
+            ) from exc
+        return _impl(*args, **kwargs)
+
 
 from skulk.download.download_utils import build_model_path
 from skulk.shared.constants import SKULK_IMAGE_TRANSPORT_DEBUG
@@ -102,8 +108,7 @@ def _object_dict(value: object) -> JsonDict:
     """
     if isinstance(value, Mapping):
         return {
-            str(key): item
-            for key, item in cast(Mapping[object, object], value).items()
+            str(key): item for key, item in cast(Mapping[object, object], value).items()
         }
     return {}
 
@@ -620,7 +625,6 @@ def _diagnostic_attrs(attrs: dict[str, TraceAttrValue]) -> dict[str, object]:
     return cast(dict[str, object], attrs)
 
 
-
 #: ``vision.model_type`` spellings the registry and cards use for Muse Glimmer.
 MUSE_GLIMMER_VISION_MODEL_TYPES: frozenset[str] = frozenset(
     {"muse_glimmer", "muse-glimmer"}
@@ -656,7 +660,9 @@ def _image_labels_as_text(messages: list[JsonDict]) -> list[JsonDict]:
             label = str(part.get("label", "")).strip()
             if part.get("type") == "image" and label:
                 parts.append({"type": "text", "text": f"{label}:"})
-                parts.append({key: value for key, value in part.items() if key != "label"})
+                parts.append(
+                    {key: value for key, value in part.items() if key != "label"}
+                )
             else:
                 parts.append(raw_part)
         result.append({**message, "content": parts})
@@ -1173,9 +1179,7 @@ class VisionEncoder:
             else self._config.processor_revision
         )
         loader_options: dict[str, object] = (
-            {"revision": processor_revision}
-            if processor_revision is not None
-            else {}
+            {"revision": processor_revision} if processor_revision is not None else {}
         )
         image_proc: _ImageProcessorProtocol | None = None
         load_failures: list[str] = []
@@ -1190,9 +1194,7 @@ class VisionEncoder:
 
         if image_proc is None and self._config.model_type == "gemma3n":
             try:
-                image_proc = _load_gemma3n_pil_image_processor(
-                    repo, processor_revision
-                )
+                image_proc = _load_gemma3n_pil_image_processor(repo, processor_revision)
                 logger.info("Using Transformers PIL SigLIP image processor")
             except (ImportError, OSError, TypeError, ValueError) as exc:
                 load_failures.append(f"Transformers PIL SigLIP processor: {exc}")

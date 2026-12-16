@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 pub(crate) use crate::swarm::transport::data_plane_trust;
@@ -156,6 +158,15 @@ pub struct Swarm {
 
 impl Swarm {
     pub fn into_stream(self) -> Pin<Box<dyn Stream<Item = FromSwarm> + Send>> {
+        self.into_stream_with_peer_count(Arc::new(AtomicUsize::new(0)))
+    }
+
+    /// Drive the swarm as a stream while keeping `connected_peers` updated with
+    /// the live count of connected libp2p peers for lock-free caller checks.
+    pub fn into_stream_with_peer_count(
+        self,
+        connected_peers: Arc<AtomicUsize>,
+    ) -> Pin<Box<dyn Stream<Item = FromSwarm> + Send>> {
         let Swarm {
             mut swarm,
             mut from_client,
@@ -170,6 +181,17 @@ impl Swarm {
                     }
                     event = swarm.next() => {
                         let Some(event) = event else { break };
+                        if matches!(
+                            &event,
+                            SwarmEvent::ConnectionEstablished { .. }
+                                | SwarmEvent::ConnectionClosed { .. }
+                                | SwarmEvent::Behaviour(BehaviourEvent::Discovery(
+                                    discovery::Event::ConnectionEstablished { .. }
+                                        | discovery::Event::ConnectionClosed { .. }
+                                ))
+                        ) {
+                            connected_peers.store(swarm.connected_peers().count(), Ordering::Release);
+                        }
                         if let Some(item) = filter_swarm_event(event) {
                             yield item;
                         }

@@ -413,6 +413,8 @@ class RuntimeInstaller:
         inherit_on_exec: bool = False,
         wait_for_ownership: bool = False,
         check_dates: bool = False,
+        verify_files: bool = True,
+        known_host: QualifiedHost | None = None,
     ) -> AsyncIterator[tuple[VerifiedRuntime, QualifiedHost]]:
         """Hold installation ownership around a fully verified staged generation.
 
@@ -432,6 +434,9 @@ class RuntimeInstaller:
         running and restarting after them and only revocation stops it. Pass
         check_dates=True where a generation is being newly introduced, such as
         activating one that is not the current selection.
+        Pass verify_files=False only during periodic revalidation of an already
+        spawned owner to recheck publisher trust, revocations, and selection
+        without re-hashing every installed venv file every 30 seconds.
         """
         digest = _RUNTIME_DIGEST.validate_python(runtime_digest, strict=True)
         lock = await self._ownership_lock(wait_for_ownership)
@@ -444,7 +449,11 @@ class RuntimeInstaller:
                 private_directory(self.root / "generations")
                 check_generation(generation, digest)
                 private_directory(generation)
-                host = await asyncio.to_thread(measure_host)
+                host = (
+                    known_host
+                    if (not verify_files and known_host is not None)
+                    else await asyncio.to_thread(measure_host)
+                )
                 runtime = self._verify(
                     read_private(
                         generation / "staged.json", MAX_RUNTIME_METADATA_BYTES
@@ -455,6 +464,8 @@ class RuntimeInstaller:
                 if runtime.digest != digest:
                     raise ValueError("staged runtime identity differs")
                 _check_native_manifest(generation, runtime)
+                if not verify_files:
+                    return runtime, host
                 await asyncio.to_thread(
                     verified_artifacts, runtime, generation / "artifacts"
                 )

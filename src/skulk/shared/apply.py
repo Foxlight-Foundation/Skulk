@@ -532,9 +532,7 @@ def apply_model_engine_order_changed(
     return state.model_copy(update={"model_engine_orders": orders})
 
 
-def apply_model_engine_options_set(
-    event: ModelEngineOptionsSet, state: State
-) -> State:
+def apply_model_engine_options_set(event: ModelEngineOptionsSet, state: State) -> State:
     """Set or clear stored engine package options for ``(model_id, backend_key)``."""
     options = {
         model_id: {key: copy.deepcopy(val) for key, val in per_backend.items()}
@@ -552,9 +550,7 @@ def apply_model_engine_options_set(
     return state.model_copy(update={"model_engine_options": options})
 
 
-def apply_engine_package_pin_set(
-    event: EnginePackagePinSet, state: State
-) -> State:
+def apply_engine_package_pin_set(event: EnginePackagePinSet, state: State) -> State:
     """Apply a revisioned pin or explicit unpin tombstone monotonically."""
     pins = put_engine_package_pin(state.engine_package_pins, event.pin)
     if pins == state.engine_package_pins:
@@ -563,7 +559,7 @@ def apply_engine_package_pin_set(
 
 
 def apply_node_timed_out(event: NodeTimedOut, state: State) -> State:
-    topology = copy.deepcopy(state.topology)
+    topology = state.topology.copy()
     topology.remove_node(event.node_id)
     affected_instance_ids = {
         instance_id
@@ -646,9 +642,15 @@ def apply_node_timed_out(event: NodeTimedOut, state: State) -> State:
 
 
 def apply_node_gathered_info(event: NodeGatheredInfo, state: State) -> State:
-    topology = copy.deepcopy(state.topology)
-    topology.add_node(event.node_id)
     info = event.info
+    topology = state.topology
+    # Only discovery and RDMA replacement write to the graph. Even an empty
+    # connections report can remove previously advertised RDMA edges.
+    if not topology.contains_node(event.node_id) or isinstance(
+        info, MacThunderboltConnections
+    ):
+        topology = topology.copy()
+        topology.add_node(event.node_id)
 
     # Build update dict with only the mappings that change
     update: dict[str, object] = {
@@ -767,13 +769,13 @@ def apply_node_gathered_info(event: NodeGatheredInfo, state: State) -> State:
 
 
 def apply_topology_edge_created(event: TopologyEdgeCreated, state: State) -> State:
-    topology = copy.deepcopy(state.topology)
+    topology = state.topology.copy()
     topology.add_connection(event.conn)
     return state.model_copy(update={"topology": topology})
 
 
 def apply_topology_edge_deleted(event: TopologyEdgeDeleted, state: State) -> State:
-    topology = copy.deepcopy(state.topology)
+    topology = state.topology.copy()
     topology.remove_connection(event.conn)
     # TODO: Clean up removing the reverse connection
     # An edge can be the first state event mentioning a peer (a session edge

@@ -44,6 +44,70 @@ use crate::data_plane_trust::DataPlaneTrust;
 /// as the gossipsub path's queue-full drop).
 const INBOUND_BUFFER_CAPACITY: usize = 4096;
 
+/// Upper bound on cached per-key Zenoh publishers. Each live peer uses a handful
+/// of routed data keys (`data/<node>`, `vision_media/<node>`, etc.), so 512 keeps
+/// every active peer resident (preserving single-publisher FIFO ordering) while
+/// preventing dead peer IDs from leaking publishers across restarts.
+const MAX_CACHED_PUBLISHERS: usize = 512;
+
+/// Bounded LRU map of `topic -> value`, keyed by a monotonic access counter.
+struct BoundedLruMap<V> {
+    entries: HashMap<String, (V, u64)>,
+    seq: u64,
+    capacity: usize,
+}
+
+impl<V> BoundedLruMap<V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            seq: 0,
+            capacity: capacity.max(1),
+        }
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1);
+        self.seq
+    }
+
+    fn get_cloned(&mut self, key: &str) -> Option<V>
+    where
+        V: Clone,
+    {
+        let seq = self.next_seq();
+        if let Some((value, last_used)) = self.entries.get_mut(key) {
+            *last_used = seq;
+            return Some(value.clone());
+        }
+        None
+    }
+
+    fn insert_or_get(&mut self, key: String, value: V) -> V
+    where
+        V: Clone,
+    {
+        if let Some(existing) = self.get_cloned(&key) {
+            return existing;
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&lru_key);
+            } else {
+                break;
+            }
+        }
+        let seq = self.next_seq();
+        self.entries.insert(key, (value.clone(), seq));
+        value
+    }
+}
+
 /// The only link protocol the data plane opens or accepts.
 const DATA_PLANE_ENDPOINT_PREFIX: &str = "tls/";
 
@@ -272,8 +336,9 @@ pub struct ZenohSession {
     // under the lock and release the guard BEFORE the `put().await` (#309): the
     // lock then only guards the map, never an in-flight network put, so
     // concurrent publishes to different per-command keys don't serialize and a
-    // `Block`-stalled put can't hold the map lock.
-    publishers: Mutex<HashMap<String, Arc<Publisher<'static>>>>,
+    // `Block`-stalled put can't hold the map lock. Bounded LRU prevents churned
+    // node IDs from leaking declared publishers forever.
+    publishers: Mutex<BoundedLruMap<Arc<Publisher<'static>>>>,
     subscribers: Mutex<HashMap<String, Subscriber<()>>>,
     inbound_tx: mpsc::Sender<(String, Vec<u8>)>,
     inbound_rx: Mutex<mpsc::Receiver<(String, Vec<u8>)>>,
@@ -323,7 +388,7 @@ impl ZenohSession {
         let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_BUFFER_CAPACITY);
         Ok(Self {
             session,
-            publishers: Mutex::new(HashMap::new()),
+            publishers: Mutex::new(BoundedLruMap::new(MAX_CACHED_PUBLISHERS)),
             subscribers: Mutex::new(HashMap::new()),
             inbound_tx,
             inbound_rx: Mutex::new(inbound_rx),
@@ -348,7 +413,7 @@ impl ZenohSession {
         // Fast path: an existing publisher is cloned out under a short-lived
         // lock, which is then released before the put (#309). The guard never
         // spans the `put().await`, so a Block-stalled put can't hold the map.
-        let existing = self.publishers.lock().await.get(topic).cloned();
+        let existing = self.publishers.lock().await.get_cloned(topic);
         let publisher = match existing {
             Some(p) => p,
             None => {
@@ -369,10 +434,7 @@ impl ZenohSession {
                         })?,
                 );
                 let mut publishers = self.publishers.lock().await;
-                publishers
-                    .entry(topic.to_string())
-                    .or_insert(declared)
-                    .clone()
+                publishers.insert_or_get(topic.to_string(), declared)
             }
         };
         publisher
@@ -423,6 +485,17 @@ impl ZenohSession {
     pub async fn recv(&self) -> Option<(String, Vec<u8>)> {
         let mut rx = self.inbound_rx.lock().await;
         rx.recv().await
+    }
+
+    /// Await at least one inbound `(topic, payload)` and drain up to `limit`
+    /// already-queued samples in a single lock acquisition. Returns an empty
+    /// vector once the session is closed and all senders are dropped.
+    pub async fn recv_many(&self, limit: usize) -> Vec<(String, Vec<u8>)> {
+        let limit = limit.max(1);
+        let mut rx = self.inbound_rx.lock().await;
+        let mut batch = Vec::with_capacity(limit.min(64));
+        let _ = rx.recv_many(&mut batch, limit).await;
+        batch
     }
 
     /// Count the cluster members this session currently holds a live,
@@ -775,5 +848,20 @@ mod tests {
         assert_eq!(raw_transports(&stranger).await, 0);
         assert_eq!(raw_transports(&first).await, 1);
         assert_eq!(raw_transports(&second).await, 1);
+    }
+
+    #[test]
+    fn bounded_lru_map_evicts_least_recently_used_entry() {
+        let mut cache = super::BoundedLruMap::new(2);
+        assert_eq!(cache.insert_or_get("a".to_owned(), 1), 1);
+        assert_eq!(cache.insert_or_get("b".to_owned(), 2), 2);
+        // Touch "a" so "b" becomes least recently used.
+        assert_eq!(cache.get_cloned("a"), Some(1));
+        assert_eq!(cache.insert_or_get("c".to_owned(), 3), 3);
+        assert_eq!(cache.get_cloned("a"), Some(1));
+        assert_eq!(cache.get_cloned("b"), None);
+        assert_eq!(cache.get_cloned("c"), Some(3));
+        // Double-check insert returns existing without replacing.
+        assert_eq!(cache.insert_or_get("a".to_owned(), 99), 1);
     }
 }

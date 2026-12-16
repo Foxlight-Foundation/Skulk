@@ -69,6 +69,42 @@ class SkulkClient:
     def post_bench_chat_completions(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self.request_json("POST", "/bench/chat/completions", body=payload)
 
+    def post_streaming_chat_completions(self, payload: dict[str, Any]) -> Any:
+        """Send a streaming ``/v1/chat/completions`` request and return SSE metrics."""
+        from streaming_metrics import parse_sse_stream_lines
+
+        stream_payload = dict(payload)
+        stream_payload["stream"] = True
+        stream_payload.setdefault("stream_options", {"include_usage": True})
+
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout_s)
+        try:
+            encoded = json.dumps(stream_payload).encode("utf-8")
+            headers = {
+                "Accept": "text/event-stream",
+                "Content-Type": "application/json",
+            }
+            request_start_s = time.perf_counter()
+            conn.request("POST", "/v1/chat/completions", body=encoded, headers=headers)
+            resp = conn.getresponse()
+            if resp.status >= 400:
+                raw = resp.read()
+                text = raw.decode("utf-8", errors="replace") if raw else ""
+                raise SkulkHttpError(resp.status, resp.reason, text[:300])
+
+            def _iter_lines():
+                while True:
+                    line = resp.readline()
+                    if not line:
+                        break
+                    yield line
+
+            return parse_sse_stream_lines(
+                _iter_lines(), request_start_s=request_start_s
+            )
+        finally:
+            conn.close()
+
 
 def unwrap_instance(instance: dict[str, Any]) -> dict[str, Any]:
     if len(instance) != 1:

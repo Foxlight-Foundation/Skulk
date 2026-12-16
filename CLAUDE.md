@@ -1149,7 +1149,10 @@ A model card's `placement.compatible_backends` selects which engine serves it
   previous ignore-the-toggle behavior.
 - **`llama_server`** (`worker/runner/llama_server/`): served-backend engine; the
   worker launches an external `llama-server` subprocess and proxies its OpenAI
-  HTTP API. The only path to llama.cpp's **native MTP** (`--spec-type draft-mtp`),
+  HTTP API (supervised in-process via `InProcessRunnerHandle` + `local_mp_channel`
+  alongside `vllm` unless `SKULK_INPROCESS_SERVED_RUNNERS=0`; opt-in wire-compatible
+  KV quantization via `SKULK_LLAMA_SERVER_KV_CACHE_TYPE=f16|q8_0|q4_0` and
+  `SKULK_VLLM_KV_CACHE_DTYPE=auto|fp8|fp8_e4m3|fp8_e5m2`). The only path to llama.cpp's **native MTP** (`--spec-type draft-mtp`),
   whose orchestration lives in the server app, not `libllama` / the Python binding.
   Enabled per node via `SKULK_LLAMA_SERVER_BIN`; configured per model via the card
   `served_spec_type` / `served_spec_n_max` runtime fields. The node's

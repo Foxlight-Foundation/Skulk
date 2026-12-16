@@ -1,4 +1,5 @@
 import contextlib
+import copy
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Iterable
@@ -35,6 +36,16 @@ class Topology:
         init=False, default_factory=rx.PyDiGraph
     )
     _vertex_indices: dict[NodeId, int] = field(init=False, default_factory=dict)
+
+    def copy(self) -> "Topology":
+        """Copy the mutable graph and index, sharing immutable IDs and frozen edges."""
+        topology = Topology()
+        # Like deepcopy, copy.copy reconstructs the graph via its pickle state.
+        # PyDiGraph.copy() instead preserves the removal stack and can change
+        # which vacant index the next node gets, reordering serialized snapshots.
+        topology._graph = copy.copy(self._graph)
+        topology._vertex_indices = self._vertex_indices.copy()
+        return topology
 
     def to_snapshot(self) -> TopologySnapshot:
         return TopologySnapshot(
@@ -196,6 +207,10 @@ class Topology:
         ):
             if self._graph.get_edge_data_by_index(conn_idx) == conn.edge:
                 self._graph.remove_edge_from_index(conn_idx)
+
+    def get_singleton_cycles(self) -> list[Cycle]:
+        """Return one-node cycles without running exponential ``rx.simple_cycles``."""
+        return [Cycle(node_ids=[node_id]) for node_id in self.list_nodes()]
 
     def get_cycles(self) -> list[Cycle]:
         """Get simple cycles in the graph, including singleton cycles"""

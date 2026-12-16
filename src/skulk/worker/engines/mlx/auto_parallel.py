@@ -176,17 +176,23 @@ def _hang_debug_watch(label: str) -> Generator[None]:
 
 def flush_prefill_sends() -> None:
     for output, dst, group in _pending_prefill_sends:
-        with runner_phase(
-            "prefill_pipeline",
-            detail="flush_prefill_send",
-            attrs={"dst": dst, "shape": str(tuple(output.shape))},
-        ), _hang_debug_watch(f"flush_prefill_sends send dst={dst}"):
+        with (
+            runner_phase(
+                "prefill_pipeline",
+                detail="flush_prefill_send",
+                attrs={"dst": dst, "shape": str(tuple(output.shape))},
+            ),
+            _hang_debug_watch(f"flush_prefill_sends send dst={dst}"),
+        ):
             sent = mx.distributed.send(output, dst, group=group)
-        with runner_phase(
-            "prefill_pipeline",
-            detail="flush_prefill_async_eval",
-            attrs={"dst": dst},
-        ), _hang_debug_watch(f"flush_prefill_sends async_eval dst={dst}"):
+        with (
+            runner_phase(
+                "prefill_pipeline",
+                detail="flush_prefill_async_eval",
+                attrs={"dst": dst},
+            ),
+            _hang_debug_watch(f"flush_prefill_sends async_eval dst={dst}"),
+        ):
             mx.async_eval(sent)
     _pending_prefill_sends.clear()
 
@@ -196,36 +202,97 @@ def clear_prefill_sends() -> None:
     _pending_prefill_sends.clear()
 
 
+_watchdog_lock = threading.Lock()
+_watchdog_cond = threading.Condition(_watchdog_lock)
+_watchdog_started = False
+_watchdog_next_token = 0
+# Active eval deadlines: token -> (deadline_monotonic, timeout_seconds, on_timeout)
+_watchdog_active: dict[int, tuple[float, float, TimeoutCallback | None]] = {}
+_watchdog_next_wake: float = float("inf")
+
+
+def _watchdog_loop() -> None:
+    """Single persistent daemon thread enforcing ``eval_with_timeout`` deadlines."""
+    global _watchdog_next_wake
+    with _watchdog_cond:
+        while True:
+            if not _watchdog_active:
+                _watchdog_next_wake = float("inf")
+                _watchdog_cond.wait()
+                continue
+            now = time.monotonic()
+            earliest_deadline = float("inf")
+            expired_token: int | None = None
+            expired: tuple[float, TimeoutCallback | None] | None = None
+            for token, (
+                deadline,
+                timeout_seconds,
+                on_timeout,
+            ) in _watchdog_active.items():
+                if deadline <= now:
+                    expired_token = token
+                    expired = (timeout_seconds, on_timeout)
+                    break
+                if deadline < earliest_deadline:
+                    earliest_deadline = deadline
+            if expired is not None and expired_token is not None:
+                _watchdog_active.pop(expired_token, None)
+                timeout_seconds, on_timeout = expired
+                logger.error(
+                    f"mlx_item evaluation timed out after {timeout_seconds:.0f}s. "
+                    "This may indicate an issue with FAST_SYNCH and tensor parallel sharding. "
+                    "Terminating process."
+                )
+                if on_timeout is not None:
+                    on_timeout()
+                os._exit(1)
+                continue
+            # Cap single wait interval to avoid platform time_t overflow for huge/inf timeouts.
+            wait_s = min(max(0.001, earliest_deadline - now), 60.0)
+            _watchdog_next_wake = now + wait_s
+            _watchdog_cond.wait(timeout=wait_s)
+
+
+def _ensure_watchdog_started() -> None:
+    """Start the singleton eval watchdog thread once per process (caller holds lock)."""
+    global _watchdog_started
+    if not _watchdog_started:
+        thread = threading.Thread(
+            target=_watchdog_loop, name="mlx-eval-watchdog", daemon=True
+        )
+        thread.start()
+        _watchdog_started = True
+
+
 def eval_with_timeout(
     mlx_item: Any,  # pyright: ignore[reportAny]
     timeout_seconds: float = 60.0,
     on_timeout: TimeoutCallback | None = None,
 ) -> None:
-    """Evaluate MLX item with a hard timeout.
+    """Evaluate MLX item with a hard timeout using a shared watchdog thread.
 
-    If on_timeout callback is provided, it will be called before terminating
-    the process. This allows the runner to send a failure event before exit.
+    Reuses one daemon watchdog thread across all calls instead of spawning an OS
+    thread per ``mx.eval`` (which added ~0.35 ms/call, or >2 ms/token in
+    pipeline-parallel decode). If ``on_timeout`` is provided, it runs before
+    terminating the process.
     """
-    completed = threading.Event()
-
-    def watchdog() -> None:
-        if not completed.wait(timeout=timeout_seconds):
-            logger.error(
-                f"mlx_item evaluation timed out after {timeout_seconds:.0f}s. "
-                "This may indicate an issue with FAST_SYNCH and tensor parallel sharding. "
-                "Terminating process."
-            )
-            if on_timeout is not None:
-                on_timeout()
-            os._exit(1)
-
-    watchdog_thread = threading.Thread(target=watchdog, daemon=True)
-    watchdog_thread.start()
+    global _watchdog_next_token
+    deadline = time.monotonic() + timeout_seconds
+    with _watchdog_lock:
+        _ensure_watchdog_started()
+        token = _watchdog_next_token
+        _watchdog_next_token += 1
+        _watchdog_active[token] = (deadline, timeout_seconds, on_timeout)
+        # Only wake the watchdog if this deadline is earlier than its scheduled
+        # wakeup; typical 60s evals finishing in <5 ms avoid any condition notify.
+        if deadline < _watchdog_next_wake:
+            _watchdog_cond.notify()
 
     try:
         mx.eval(mlx_item)  # pyright: ignore[reportAny]
     finally:
-        completed.set()
+        with _watchdog_lock:
+            _watchdog_active.pop(token, None)
 
 
 def pipeline_eval_timeout_seconds() -> float:
@@ -390,51 +457,48 @@ class PipelineFirstLayer(CustomMlxLayer):
         if self.r != 0:
             # We want to avoid GPU timeout errors by evalling the distributed operation
             # so that it stays on CPU, which does not have a timeout.
+            timeout_s = pipeline_eval_timeout_seconds()
             _attrs_input: dict[str, object] = {
                 "rank": self.r,
                 "src": self.r - 1,
             }
-            with runner_phase(
-                "prefill_pipeline" if self.is_prefill else "decode_stream",
-                detail="pipeline_first_eval_input",
-                attrs=_attrs_input,
-            ), _hang_debug_watch(
-                f"pipeline_first eval_input rank={self.r} src={self.r - 1}"
+            phase_ctx = (
+                runner_phase(
+                    "prefill_pipeline",
+                    detail="pipeline_first_eval_input",
+                    attrs=_attrs_input,
+                )
+                if self.is_prefill
+                else contextlib.nullcontext()
+            )
+            with (
+                phase_ctx,
+                _hang_debug_watch(
+                    f"pipeline_first eval_input rank={self.r} src={self.r - 1}"
+                ),
             ):
                 eval_with_timeout(
                     x,
-                    timeout_seconds=pipeline_eval_timeout_seconds(),
+                    timeout_seconds=timeout_s,
                     on_timeout=pipeline_timeout_callback(
                         "pipeline_first_eval_input", _attrs_input, self.is_prefill
                     ),
                 )
-            with runner_phase(
-                "prefill_pipeline" if self.is_prefill else "decode_stream",
-                detail="pipeline_first_recv_like",
-                attrs=_attrs_input,
-            ), _hang_debug_watch(
+            with _hang_debug_watch(
                 f"pipeline_first recv_like rank={self.r} src={self.r - 1}"
             ):
                 x = mx.distributed.recv_like(x, (self.r - 1), group=self.group)
-            with runner_phase(
-                "prefill_pipeline" if self.is_prefill else "decode_stream",
-                detail="pipeline_first_eval_recv",
-                attrs=_attrs_input,
-            ), _hang_debug_watch(
+            with _hang_debug_watch(
                 f"pipeline_first eval_recv rank={self.r} src={self.r - 1}"
             ):
                 eval_with_timeout(
                     x,
-                    timeout_seconds=pipeline_eval_timeout_seconds(),
+                    timeout_seconds=timeout_s,
                     on_timeout=pipeline_timeout_callback(
                         "pipeline_first_eval_recv", _attrs_input, self.is_prefill
                     ),
                 )
-        with runner_phase(
-            "prefill_pipeline" if self.is_prefill else "decode_stream",
-            detail="pipeline_first_original_layer",
-            attrs={"rank": self.r},
-        ), _hang_debug_watch(f"pipeline_first original_layer rank={self.r}"):
+        with _hang_debug_watch(f"pipeline_first original_layer rank={self.r}"):
             return self.original_layer(x, *args, **kwargs)
 
 
@@ -451,19 +515,28 @@ class PipelineLastLayer(CustomMlxLayer):
         self.s: int = s
         self.group = group
         self.original_layer_signature = signature(self.original_layer.__call__)
+        # Pre-compute the positional index of ``cache`` once so every forward
+        # pass avoids ``inspect.Signature.bind_partial`` reflection overhead.
+        param_names = list(self.original_layer_signature.parameters)
+        # Index 0 is ``x``; positional ``args`` start at parameter index 1.
+        self._cache_arg_index: int | None = (
+            param_names.index("cache") - 1
+            if "cache" in param_names and param_names.index("cache") >= 1
+            else None
+        )
         self.is_prefill: bool = False
         self.queue_sends: bool = False
 
     def __call__(self, x: mx.array, *args: object, **kwargs: object) -> mx.array:
-        cache = self.original_layer_signature.bind_partial(
-            x, *args, **kwargs
-        ).arguments.get("cache", None)
+        if "cache" in kwargs:
+            cache: object = kwargs["cache"]
+        elif self._cache_arg_index is not None and self._cache_arg_index < len(args):
+            cache = args[self._cache_arg_index]
+        else:
+            cache = None
 
-        with runner_phase(
-            "prefill_pipeline" if self.is_prefill else "decode_stream",
-            detail="pipeline_last_original_layer",
-            attrs={"rank": self.r, "world_size": self.s, "prefill": self.is_prefill},
-        ), _hang_debug_watch(
+        timeout_s = pipeline_eval_timeout_seconds()
+        with _hang_debug_watch(
             f"pipeline_last original_layer rank={self.r} world={self.s} prefill={self.is_prefill}"
         ):
             raw_output = self.original_layer(x, *args, **kwargs)
@@ -487,16 +560,12 @@ class PipelineLastLayer(CustomMlxLayer):
             "world_size": self.s,
             "prefill": self.is_prefill,
         }
-        with runner_phase(
-            "prefill_pipeline" if self.is_prefill else "decode_stream",
-            detail="pipeline_last_eval_output",
-            attrs=_attrs_eval,
-        ), _hang_debug_watch(
+        with _hang_debug_watch(
             f"pipeline_last eval_output rank={self.r} world={self.s} prefill={self.is_prefill}"
         ):
             eval_with_timeout(
                 output,
-                timeout_seconds=pipeline_eval_timeout_seconds(),
+                timeout_seconds=timeout_s,
                 on_timeout=pipeline_timeout_callback(
                     "pipeline_last_eval_output", _attrs_eval, self.is_prefill
                 ),
@@ -512,26 +581,27 @@ class PipelineLastLayer(CustomMlxLayer):
             if self.queue_sends:
                 _pending_prefill_sends.append((output, _dst, self.group))
             else:
-                with runner_phase(
-                    "prefill_pipeline" if self.is_prefill else "decode_stream",
-                    detail="pipeline_last_send",
-                    attrs=_attrs_send,
-                ), _hang_debug_watch(
+                with _hang_debug_watch(
                     f"pipeline_last send rank={self.r} dst={_dst} prefill={self.is_prefill}"
                 ):
                     output = mx.distributed.send(output, _dst, group=self.group)
             if cache is not None:
                 # CacheList (used by MLA models like DeepSeekV32, GLM MoE DSA)
                 # doesn't have .keys directly; access via first sub-cache.
-                _cache = cache[0] if hasattr(cache, "caches") else cache  # type: ignore
-                if hasattr(_cache, "keys"):  # pyright: ignore[reportAny]
+                sub_caches = getattr(cache, "caches", None)
+                _cache: object = (
+                    cast(list[object], sub_caches)[0]
+                    if sub_caches is not None
+                    else cache
+                )
+                if hasattr(_cache, "keys"):
                     _cache.keys = mx.depends(_cache.keys, output)  # type: ignore
             with _hang_debug_watch(
                 f"pipeline_last eval_send rank={self.r} dst={_dst} prefill={self.is_prefill}"
             ):
                 eval_with_timeout(
                     output,
-                    timeout_seconds=pipeline_eval_timeout_seconds(),
+                    timeout_seconds=timeout_s,
                     on_timeout=pipeline_timeout_callback(
                         "pipeline_last_eval_send", _attrs_send, self.is_prefill
                     ),
@@ -542,7 +612,7 @@ class PipelineLastLayer(CustomMlxLayer):
                 ):
                     eval_with_timeout(
                         _cache.keys,  # type: ignore
-                        timeout_seconds=pipeline_eval_timeout_seconds(),
+                        timeout_seconds=timeout_s,
                         on_timeout=pipeline_timeout_callback(
                             "pipeline_last_eval_cache_dep",
                             _attrs_send,
@@ -566,7 +636,7 @@ class PipelineLastLayer(CustomMlxLayer):
             ):
                 eval_with_timeout(
                     output,
-                    timeout_seconds=pipeline_eval_timeout_seconds(),
+                    timeout_seconds=timeout_s,
                     on_timeout=pipeline_timeout_callback(
                         "pipeline_last_eval_all_gather",
                         _attrs_gather,
@@ -1088,9 +1158,7 @@ def pipeline_auto_parallel(
                 "nor config — cannot re-key the slice"
             )
         gemma_args = cast(_Gemma4ArgsLike, gemma_args_source)
-        gemma_args.layer_types = list(gemma_args.layer_types)[
-            start_layer:end_layer
-        ]
+        gemma_args.layer_types = list(gemma_args.layer_types)[start_layer:end_layer]
         gemma_args.num_hidden_layers = len(layers)
         if hasattr(inner_model_instance, "num_hidden_layers"):
             inner_model_instance.num_hidden_layers = len(layers)
@@ -1777,9 +1845,7 @@ class QwenShardingStrategy(TensorParallelShardingStrategy):
                             next_linear_attn.in_proj_ba
                         )
                     else:
-                        qwen35_linear_attn = cast(
-                            Qwen3_5GatedDeltaNet, linear_attn
-                        )
+                        qwen35_linear_attn = cast(Qwen3_5GatedDeltaNet, linear_attn)
                         # Qwen3.5: separate projections
                         # in_proj_qkv has sections [q(key_dim), k(key_dim), v(value_dim)]
                         # that must be split section-aware, not as a contiguous block
@@ -1800,13 +1866,9 @@ class QwenShardingStrategy(TensorParallelShardingStrategy):
                         qwen35_linear_attn.in_proj_a = self.all_to_sharded_linear(
                             qwen35_linear_attn.in_proj_a
                         )
-                    qwen35_or_next_linear_attn = cast(
-                        _ShardedGdnModule, linear_attn
-                    )
-                    qwen35_or_next_linear_attn.out_proj = (
-                        self.sharded_to_all_linear(
-                            qwen35_or_next_linear_attn.out_proj
-                        )
+                    qwen35_or_next_linear_attn = cast(_ShardedGdnModule, linear_attn)
+                    qwen35_or_next_linear_attn.out_proj = self.sharded_to_all_linear(
+                        qwen35_or_next_linear_attn.out_proj
                     )
 
                     # Shard conv1d: depthwise conv with non-contiguous channel slicing.
@@ -1837,9 +1899,9 @@ class QwenShardingStrategy(TensorParallelShardingStrategy):
                     num_v_shard = qwen35_or_next_linear_attn.num_v_heads // self.N
                     v_start = rank * num_v_shard
                     v_end = v_start + num_v_shard
-                    qwen35_or_next_linear_attn.A_log = (
-                        qwen35_or_next_linear_attn.A_log[v_start:v_end]
-                    )
+                    qwen35_or_next_linear_attn.A_log = qwen35_or_next_linear_attn.A_log[
+                        v_start:v_end
+                    ]
                     qwen35_or_next_linear_attn.dt_bias = (
                         qwen35_or_next_linear_attn.dt_bias[v_start:v_end]
                     )
@@ -1901,9 +1963,7 @@ class QwenShardingStrategy(TensorParallelShardingStrategy):
                     self.all_to_sharded_linear_in_place(
                         sparse_mlp.shared_expert.up_proj
                     )
-                sharded_mlp = ShardedMoE(
-                    cast(_LayerCallable, cast(object, sparse_mlp))
-                )
+                sharded_mlp = ShardedMoE(cast(_LayerCallable, cast(object, sparse_mlp)))
                 sharded_mlp.sharding_group = self.group
                 layer.mlp = sharded_mlp  # pyright: ignore[reportAttributeAccessIssue]
 

@@ -423,7 +423,7 @@ class SequentialGenerator(InferenceGenerator):
             attrs={"batch_size": 1},
         )
         try:
-            mlx_gen = self._build_generator(task)
+            prompt, mlx_gen = self._build_generator(task)
         except Exception as e:
             self._send_error(task, e)
             raise
@@ -440,9 +440,7 @@ class SequentialGenerator(InferenceGenerator):
             ):
                 output_generator = apply_all_parsers(
                     queue.gen(),
-                    apply_chat_template(
-                        self.tokenizer, task.task_params, model_card=self.model_card
-                    ),
+                    prompt,
                     self.tool_parser,
                     self.tokenizer,
                     type(self.model),
@@ -479,22 +477,27 @@ class SequentialGenerator(InferenceGenerator):
                 )
             )
 
-    def _build_generator(self, task: TextGeneration) -> Generator[GenerationResponse]:
+    def _build_generator(
+        self, task: TextGeneration
+    ) -> tuple[str, Generator[GenerationResponse]]:
         _check_for_debug_prompts(task.task_params)
-        with runner_phase(
-            "prompt_build",
-            detail="apply_chat_template",
-            task_id=task.task_id,
-            command_id=str(task.command_id),
-            attrs={
-                "image_count": task.task_params.image_count,
-                "input_messages": len(task.task_params.input),
-            },
-        ), trace(
-            "prompt_build",
-            self.device_rank,
-            "prompt",
-            task_id=task.task_id,
+        with (
+            runner_phase(
+                "prompt_build",
+                detail="apply_chat_template",
+                task_id=task.task_id,
+                command_id=str(task.command_id),
+                attrs={
+                    "image_count": task.task_params.image_count,
+                    "input_messages": len(task.task_params.input),
+                },
+            ),
+            trace(
+                "prompt_build",
+                self.device_rank,
+                "prompt",
+                task_id=task.task_id,
+            ),
         ):
             prompt = apply_chat_template(
                 self.tokenizer, task.task_params, model_card=self.model_card
@@ -546,7 +549,7 @@ class SequentialGenerator(InferenceGenerator):
 
                 self.agree_on_tasks()
 
-        return mlx_generate(
+        return prompt, mlx_generate(
             model=self.model,
             tokenizer=self.tokenizer,
             task=task.task_params,
@@ -617,9 +620,7 @@ class BatchGenerator(InferenceGenerator):
     # The runner reads this when it stamps the terminal stats; entries are pruned
     # at the top of the next step (see step()), by which point the runner has
     # already emitted the completed task's terminal chunk.
-    _admission_concurrency: dict[TaskId, int] = field(
-        default_factory=dict, init=False
-    )
+    _admission_concurrency: dict[TaskId, int] = field(default_factory=dict, init=False)
 
     @property
     def batches(self) -> bool:
@@ -628,9 +629,7 @@ class BatchGenerator(InferenceGenerator):
     def admission_concurrency(self, task_id: TaskId) -> int:
         # Fall back to the live batch size if the admission capture is missing
         # (defensive; a dispatched task always has one), never below 1.
-        return self._admission_concurrency.get(
-            task_id, len(self._active_tasks) or 1
-        )
+        return self._admission_concurrency.get(task_id, len(self._active_tasks) or 1)
 
     def __post_init__(self) -> None:
         self._mlx_gen = SkulkBatchGenerator(
@@ -661,6 +660,14 @@ class BatchGenerator(InferenceGenerator):
 
     def agree_on_tasks(self) -> None:
         """Agree between all ranks about the task ordering (some may have received in different order or not at all)."""
+        if self.group is None:
+            # Single-node fast path: avoid per-token MLX array allocation,
+            # host sync, and 3 diagnostic IPCs when no distributed group exists.
+            if not self._maybe_queue:
+                return
+            self._queue.extend(self._maybe_queue)
+            self._maybe_queue.clear()
+            return
         with runner_phase(
             "task_agreement",
             detail="batch_mx_all_gather_tasks",
@@ -693,6 +700,20 @@ class BatchGenerator(InferenceGenerator):
                     event="batch_cancel_pipe_observed",
                     task_id=task_id,
                 )
+
+        if self.group is None:
+            if has_cancel_all:
+                self._cancelled_tasks.add(CANCEL_ALL_TASKS)
+            if self._maybe_cancel:
+                agreed = list(self._maybe_cancel)
+                self._cancelled_tasks.update(task.task_id for task in agreed)
+                self._maybe_cancel.clear()
+                record_runner_phase(
+                    "cancel_observed",
+                    event="batch_cancellations_agreed",
+                    attrs={"task_ids": [str(task.task_id) for task in agreed]},
+                )
+            return
 
         if mx_any(has_cancel_all, self.group):
             self._cancelled_tasks.add(CANCEL_ALL_TASKS)
@@ -754,7 +775,7 @@ class BatchGenerator(InferenceGenerator):
                 attrs={"batch_size": len(self._active_tasks) + 1},
             )
             try:
-                uid = self._start_task(task)
+                prompt, uid = self._start_task(task)
             except PrefillCancelled:
                 self._release_request(task.task_id)
                 continue
@@ -798,9 +819,7 @@ class BatchGenerator(InferenceGenerator):
             else:
                 output_generator = apply_all_parsers(
                     queue.gen(),
-                    apply_chat_template(
-                        self.tokenizer, task.task_params, model_card=self.model_card
-                    ),
+                    prompt,
                     self.tool_parser,
                     self.tokenizer,
                     type(self.model),
@@ -824,7 +843,9 @@ class BatchGenerator(InferenceGenerator):
         if not self._mlx_gen.has_work:
             return itertools.chain(rejected, self._apply_cancellations())
 
-        shared_task_ids = [active.task.task_id for active in self._active_tasks.values()]
+        shared_task_ids = [
+            active.task.task_id for active in self._active_tasks.values()
+        ]
         decode_step_start_us = now_us()
         results = self._mlx_gen.step()
         decode_step_duration_us = max(now_us() - decode_step_start_us, 0)
@@ -840,7 +861,9 @@ class BatchGenerator(InferenceGenerator):
                 attrs={
                     "shared_span": True,
                     "batch_size": len(shared_task_ids),
-                    "participant_task_ids": [str(task_id) for task_id in shared_task_ids],
+                    "participant_task_ids": [
+                        str(task_id) for task_id in shared_task_ids
+                    ],
                 },
             )
 
@@ -948,22 +971,25 @@ class BatchGenerator(InferenceGenerator):
                 )
             )
 
-    def _start_task(self, task: TextGeneration) -> int:
+    def _start_task(self, task: TextGeneration) -> tuple[str, int]:
         _check_for_debug_prompts(task.task_params)
-        with runner_phase(
-            "prompt_build",
-            detail="batch_apply_chat_template",
-            task_id=task.task_id,
-            command_id=str(task.command_id),
-            attrs={
-                "image_count": task.task_params.image_count,
-                "input_messages": len(task.task_params.input),
-            },
-        ), trace(
-            "prompt_build",
-            self.device_rank,
-            "prompt",
-            task_id=task.task_id,
+        with (
+            runner_phase(
+                "prompt_build",
+                detail="batch_apply_chat_template",
+                task_id=task.task_id,
+                command_id=str(task.command_id),
+                attrs={
+                    "image_count": task.task_params.image_count,
+                    "input_messages": len(task.task_params.input),
+                },
+            ),
+            trace(
+                "prompt_build",
+                self.device_rank,
+                "prompt",
+                task_id=task.task_id,
+            ),
         ):
             prompt = apply_chat_template(
                 self.tokenizer, task.task_params, model_card=self.model_card
@@ -983,6 +1009,10 @@ class BatchGenerator(InferenceGenerator):
             self._logged_first_request_shape = True
 
         def on_prefill_progress(processed: int, total: int) -> None:
+            # A local segmented prompt may take many steps before the first
+            # generation callback. Drain cancels between chunks as well.
+            if self.group is None and 0 < processed < total:
+                self.agree_on_cancellations()
             if self.device_rank == 0:
                 self.event_sender.send(
                     ChunkGenerated(
@@ -1015,7 +1045,7 @@ class BatchGenerator(InferenceGenerator):
 
                 self.agree_on_tasks()
 
-        return self._mlx_gen.submit(
+        return prompt, self._mlx_gen.submit(
             task_id=task.task_id,
             task_params=task.task_params,
             prompt=prompt,
@@ -1073,6 +1103,7 @@ class DualModeGenerator(InferenceGenerator):
     cancel_receiver: MpReceiver[TaskId]
     text_cancel_sender: MpSender[TaskId]
     vision_cancel_sender: MpSender[TaskId]
+    prefer_sequential_for_single_text: bool = False
 
     _cancelled_tasks: set[TaskId] = field(default_factory=set, init=False)
     _maybe_queue: list[TextGeneration] = field(default_factory=list, init=False)
@@ -1081,9 +1112,7 @@ class DualModeGenerator(InferenceGenerator):
     _maybe_cancel: list[TextGeneration] = field(default_factory=list, init=False)
     _active_mode: GenerationMode | None = field(default=None, init=False)
     _active_task_ids: set[TaskId] = field(default_factory=set, init=False)
-    _task_modes: dict[TaskId, GenerationMode] = field(
-        default_factory=dict, init=False
-    )
+    _task_modes: dict[TaskId, GenerationMode] = field(default_factory=dict, init=False)
     _completed_task_ids: set[TaskId] = field(default_factory=set, init=False)
     _step_count: int = field(default=0, init=False)
 
@@ -1269,7 +1298,21 @@ class DualModeGenerator(InferenceGenerator):
         if self._active_mode is None:
             if not self._queue:
                 return
-            self._active_mode = self._mode_for(self._queue[0])
+            head_mode = self._mode_for(self._queue[0])
+            if (
+                head_mode == "text_batch"
+                and self.prefer_sequential_for_single_text
+                and (
+                    len(self._queue) == 1
+                    or self._mode_for(self._queue[1]) != "text_batch"
+                )
+            ):
+                # Single text request on an MTP-capable model: run through the
+                # sequential speculative path for maximum single-stream tok/s;
+                # bursts of 2+ consecutive text requests use BatchGenerator.
+                self._active_mode = "vision_sequential"
+            else:
+                self._active_mode = head_mode
             record_runner_phase(
                 "task_submission",
                 event="dual_mode_cohort_started",
@@ -1280,7 +1323,10 @@ class DualModeGenerator(InferenceGenerator):
             if self._active_task_ids or not self._queue:
                 return
             task = self._queue[0]
-            if self._mode_for(task) != "vision_sequential":
+            if (
+                self._mode_for(task) != "vision_sequential"
+                and not self.prefer_sequential_for_single_text
+            ):
                 return
             self._queue.popleft()
             self._assign(task, "vision_sequential")

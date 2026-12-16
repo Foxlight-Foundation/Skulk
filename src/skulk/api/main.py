@@ -74,7 +74,7 @@ from loguru import logger
 from pydantic import UUID4, JsonValue, ValidationError
 from starlette.datastructures import FormData
 from starlette.datastructures import UploadFile as StarletteUploadFile
-from starlette.types import Scope
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 import skulk.shared.types.tasks as task_types
 from skulk.api.ace_step_preparation import AceStepMountPreparer
@@ -1116,7 +1116,8 @@ def _artifact_inventory_is_tombstoned(
     model_id = item.get("modelId")
     owner_model_id = item.get("ownerModelId")
     return (isinstance(model_id, str) and model_id in tombstones) or (
-        isinstance(owner_model_id, str) and owner_model_id in tombstones
+        isinstance(owner_model_id, str)
+        and owner_model_id in tombstones
         and item.get("artifactRole") != "music_component"
     )
 
@@ -1432,7 +1433,10 @@ def _video_create_multipart_schema() -> dict[str, object]:
         **binary,
         "description": "Source clip for explicit LTX editing, or the clip behind an H3 mask.",
     }
-    properties["motion_track_data"] = {**binary, "description": "Bounded version-one application/json paths for explicit Motion Track controls; one position per path per output frame."}
+    properties["motion_track_data"] = {
+        **binary,
+        "description": "Bounded version-one application/json paths for explicit Motion Track controls; one position per path per output frame.",
+    }
     return {**schema, "title": "VideoCreateMultipart", "properties": properties}
 
 
@@ -2237,9 +2241,9 @@ class API:
         # when it ends; weak values also drop a turn whose response was
         # discarded before it ever started streaming, which no generator
         # cleanup can observe.
-        self._steward_turns: weakref.WeakValueDictionary[
-            CommandId, StewardHarness
-        ] = weakref.WeakValueDictionary()
+        self._steward_turns: weakref.WeakValueDictionary[CommandId, StewardHarness] = (
+            weakref.WeakValueDictionary()
+        )
         self._event_log = DiskEventLog(_API_EVENT_LOG_DIR) if enable_event_log else None
         self._event_log_appends_since_retention_check = 0
         self._system_id = SystemId()
@@ -2332,17 +2336,31 @@ class API:
 
         self.paused: bool = False
         self.paused_ev: anyio.Event = anyio.Event()
+        self._cached_state_dump_ref: State | None = None
+        self._cached_state_dump_dict: dict[str, object] | None = None
 
         self.app = _create_fastapi_app()
 
-        async def log_requests_middleware(
-            request: Request,
-            call_next: Callable[[Request], Awaitable[StreamingResponse]],
-        ) -> StreamingResponse:
-            logger.debug(f"API request: {request.method} {request.url.path}")
-            return await call_next(request)
+        # Pure ASGI request-logging middleware avoids Starlette's BaseHTTPMiddleware
+        # per-request task-group and MemoryObjectStream overhead on SSE streams.
+        class _RequestLoggingMiddleware:
+            def __init__(self, app: ASGIApp) -> None:
+                self.app = app
 
-        self.app.middleware("http")(log_requests_middleware)
+            async def __call__(
+                self, scope: Scope, receive: Receive, send: Send
+            ) -> None:
+                if scope["type"] == "http":
+                    method = str(cast(object, scope.get("method", "")))
+                    path = str(cast(object, scope.get("path", "")))
+                    logger.opt(lazy=True).debug(
+                        "API request: {} {}",
+                        lambda: method,
+                        lambda: path,
+                    )
+                await self.app(scope, receive, send)
+
+        self.app.add_middleware(_RequestLoggingMiddleware)
         # Added before CORS so CORS wraps it: forwarded replies keep CORS headers.
         self.app.add_middleware(
             PreservationForwarding,
@@ -2352,19 +2370,39 @@ class API:
         self._setup_exception_handlers()
         self._setup_cors()
         self._tg: TaskGroup = TaskGroup()
-        self._music_edit_generation_queues: dict[CommandId, Sender[MusicEditingChunk | ErrorChunk]] = {}
+        self._music_edit_generation_queues: dict[
+            CommandId, Sender[MusicEditingChunk | ErrorChunk]
+        ] = {}
         self._music_edit_service = MusicEditAPI(
-            self.node_id, SKULK_MUSIC_EDIT_STORE_DIR, lambda: self.state, self._tg,
-            self._load_authorized_model_card, self._send_music_edit_command,
-            lambda: self._system_id, self._send_separation_source, self._send_separation_output_terminal,
-            self._open_music_edit_queue, self._finalize_music_edit_command, self._close_command_queue,
+            self.node_id,
+            SKULK_MUSIC_EDIT_STORE_DIR,
+            lambda: self.state,
+            self._tg,
+            self._load_authorized_model_card,
+            self._send_music_edit_command,
+            lambda: self._system_id,
+            self._send_separation_source,
+            self._send_separation_output_terminal,
+            self._open_music_edit_queue,
+            self._finalize_music_edit_command,
+            self._close_command_queue,
         )
-        self._separation_generation_queues: dict[CommandId, Sender[SeparationChunk | ErrorChunk]] = {}
+        self._separation_generation_queues: dict[
+            CommandId, Sender[SeparationChunk | ErrorChunk]
+        ] = {}
         self._separation_service = SeparationAPI(
-            self.node_id, SKULK_SEPARATION_STORE_DIR, lambda: self.state, self._tg,
-            self._load_authorized_model_card, self._send_separation_command,
-            lambda: self._system_id, self._send_separation_source, self._send_separation_output_terminal,
-            self._open_separation_queue, self._finalize_separation_command, self._close_command_queue,
+            self.node_id,
+            SKULK_SEPARATION_STORE_DIR,
+            lambda: self.state,
+            self._tg,
+            self._load_authorized_model_card,
+            self._send_separation_command,
+            lambda: self._system_id,
+            self._send_separation_source,
+            self._send_separation_output_terminal,
+            self._open_separation_queue,
+            self._finalize_separation_command,
+            self._close_command_queue,
         )
         self._setup_routes()
         self.app.include_router(
@@ -2525,6 +2563,11 @@ class API:
             # Default by transport: gossipsub reorders (buffer on), Zenoh is
             # per-publisher FIFO (buffer off).
             self._reorder_buffer_enabled = not data_plane_zenoh
+        # Release cached Python source files pulled into linecache by Pydantic's
+        # use_attribute_docstrings AST extraction during route/model setup.
+        import linecache
+
+        linecache.clearcache()
         if data_receiver is None:
             data_plane_transport: DataPlaneTransport = "disabled"
         elif data_plane_zenoh:
@@ -2591,22 +2634,33 @@ class API:
         self._music_jobs = MusicJobRegistry(SKULK_MUSIC_STORE_DIR / "jobs.json")
         adopted_music: set[CommandId] = set()
         for job in self._music_jobs.list(limit=MAX_RETAINED_MUSIC_JOBS):
-            if job.status != "completed" or job.output is None or job.expires_at is None:
+            if (
+                job.status != "completed"
+                or job.output is None
+                or job.expires_at is None
+            ):
                 continue
             if self._music_store.adopt(
-                job.id, "music", content_type="audio/wav",
-                size_bytes=job.output.size_bytes, sha256=job.output.sha256,
+                job.id,
+                "music",
+                content_type="audio/wav",
+                size_bytes=job.output.size_bytes,
+                sha256=job.output.sha256,
                 expires_at=float(job.expires_at),
             ):
                 adopted_music.add(job.id)
             else:
                 self._music_store.delete(job.id)
-                self._music_jobs.invalidate(job.id, "the WAV did not survive an API restart")
+                self._music_jobs.invalidate(
+                    job.id, "the WAV did not survive an API restart"
+                )
         self._music_store.purge_unknown(adopted_music)
         self._music_job_media_deadlines: dict[CommandId, float] = {}
         self._music_output_sources: dict[CommandId, NodeId] = {}
         self._audio_cpp_prepare_events: dict[CommandId, anyio.Event] = {}
-        self._audio_cpp_prepare_results: dict[CommandId, AudioCppPreparationCompleted] = {}
+        self._audio_cpp_prepare_results: dict[
+            CommandId, AudioCppPreparationCompleted
+        ] = {}
         self._engine_change_events: dict[CommandId, anyio.Event] = {}
         self._engine_change_results: dict[CommandId, EnginePackageChangeCompleted] = {}
         self._engine_pin_events: dict[CommandId, anyio.Event] = {}
@@ -2625,7 +2679,10 @@ class API:
             self._send,
         )
         self._ace_step_mount_preparer = AceStepMountPreparer(
-            self.node_id, lambda: self.state, self._telemetry_view, self._send,
+            self.node_id,
+            lambda: self.state,
+            self._telemetry_view,
+            self._send,
         )
 
     def set_runner_diagnostics_provider(
@@ -2740,7 +2797,9 @@ class API:
         for command_id in list(self._music_job_media_deadlines):
             job = self._music_jobs.get(command_id)
             if job is not None and not job.is_terminal:
-                self._finish_music_job(command_id, "the API session reset before music delivery")
+                self._finish_music_job(
+                    command_id, "the API session reset before music delivery"
+                )
         self._music_job_media_deadlines = {}
         self._music_output_sources = {}
         for waiter in self._audio_cpp_prepare_events.values():
@@ -3645,32 +3704,44 @@ class API:
         )(self.cancel_video)
         self._music_edit_service.register(self.app)
         self.app.post(
-            "/v1/music", response_model=MusicResource, tags=["Music"],
+            "/v1/music",
+            response_model=MusicResource,
+            tags=["Music"],
             summary="Create a music generation job",
             description="Start a text-to-music job on a mounted model and return its job status immediately. The requested seconds are a target or budget; MiniMax output duration can differ.",
         )(self.create_music)
         self.app.get(
-            "/v1/music", response_model=MusicListResponse, tags=["Music"],
+            "/v1/music",
+            response_model=MusicListResponse,
+            tags=["Music"],
             summary="List music generation jobs",
             description="List this API node's recent music jobs, newest first, with cursor pagination.",
         )(self.list_music)
         self.app.get(
-            "/v1/music/{music_id}", response_model=MusicResource, tags=["Music"],
+            "/v1/music/{music_id}",
+            response_model=MusicResource,
+            tags=["Music"],
             summary="Retrieve a music generation job",
             description="Return a music job's lifecycle state and measured WAV metadata when complete.",
         )(self.retrieve_music)
         self.app.get(
-            "/v1/music/{music_id}/content", response_class=FileResponse, tags=["Music"],
+            "/v1/music/{music_id}/content",
+            response_class=FileResponse,
+            tags=["Music"],
             summary="Download generated music",
             description="Return the verified WAV after completion. Content expires after 24 hours.",
         )(self.music_content)
         self.app.post(
-            "/v1/music/{music_id}/cancel", response_model=MusicResource, tags=["Music"],
+            "/v1/music/{music_id}/cancel",
+            response_model=MusicResource,
+            tags=["Music"],
             summary="Cancel a music generation job",
             description="Cancel a queued or running music job and discard partial output; a terminal job is unchanged.",
         )(self.cancel_music)
         self.app.delete(
-            "/v1/music/{music_id}", response_model=MusicDeletedResponse, tags=["Music"],
+            "/v1/music/{music_id}",
+            response_model=MusicDeletedResponse,
+            tags=["Music"],
             summary="Delete a music generation job",
             description="Cancel the job if needed, delete its stored WAV, and forget its record.",
         )(self.delete_music)
@@ -4471,7 +4542,9 @@ class API:
             return
         if card.music is not None and card.music.native is not None:
             return await self._ace_step_mount_preparer.prepare(
-                card, excluded_nodes, required_nodes=required_nodes,
+                card,
+                excluded_nodes,
+                required_nodes=required_nodes,
                 requested_backend=requested_backend,
             )
         if (
@@ -4482,6 +4555,7 @@ class API:
                 status_code=400,
                 detail=f"Music instance requested an invalid audio.cpp backend: {requested_backend}",
             )
+
         def pools_for_resources(
             resources_map: dict[NodeId, NodeResources],
         ) -> tuple[
@@ -4505,7 +4579,9 @@ class API:
                     resources_map,
                     node_memory=self._telemetry_view.node_memory,
                 ),
-                gb10_nodes=gb10_node_ids(self._telemetry_view.node_system, self._telemetry_view.node_memory),
+                gb10_nodes=gb10_node_ids(
+                    self._telemetry_view.node_system, self._telemetry_view.node_memory
+                ),
                 node_resources=resources_map,
                 package_needs=self.state.engine_package_needs,
             )
@@ -4650,8 +4726,7 @@ class API:
             supported_host = (
                 ("platform:darwin" in platform_classes and architecture == "arm64")
                 or (
-                    is_linux
-                    and architecture in {"x86_64", "amd64", "aarch64", "arm64"}
+                    is_linux and architecture in {"x86_64", "amd64", "aarch64", "arm64"}
                 )
                 or (is_windows and architecture in {"x86_64", "amd64"})
             )
@@ -4777,9 +4852,7 @@ class API:
                         f"{node_id}: no compatible implemented music runtime is ready after preparation"
                     )
                     continue
-                if supports_with_capacity(
-                    node_id, supported, fresh_resources=fresh
-                ):
+                if supports_with_capacity(node_id, supported, fresh_resources=fresh):
                     disqualified = disqualified_by_node.get(node_id)
                     if disqualified and (fresh.backends & disqualified):
                         fresh = fresh.model_copy(
@@ -4813,7 +4886,9 @@ class API:
                 resources_map,
                 node_memory=self._telemetry_view.node_memory,
             ),
-            gb10_nodes=gb10_node_ids(self._telemetry_view.node_system, self._telemetry_view.node_memory),
+            gb10_nodes=gb10_node_ids(
+                self._telemetry_view.node_system, self._telemetry_view.node_memory
+            ),
             node_resources=resources_map,
             package_needs=self.state.engine_package_needs,
         )
@@ -4904,7 +4979,9 @@ class API:
                     ),
                     approved_remote_code_identities=self._cluster_remote_code_approvals(),
                     model_engine_orders=self.state.model_engine_orders,
-                    model_engine_options=getattr(self.state, "model_engine_options", {}),
+                    model_engine_options=getattr(
+                        self.state, "model_engine_options", {}
+                    ),
                     shared_gpu_memory=self._shared_gpu_memory_for_placement(
                         placement_resources, dry_run_vram
                     ),
@@ -5072,10 +5149,12 @@ class API:
                     detail="Music instances require exactly one specified node",
                 )
             prepared = await self._prepare_music_engine_for_mount(
-                model_card, set(), required_nodes=music_nodes,
-                requested_backend=next(iter(
-                    instance.shard_assignments.runner_to_shard.values()
-                )).resolved_backend,
+                model_card,
+                set(),
+                required_nodes=music_nodes,
+                requested_backend=next(
+                    iter(instance.shard_assignments.runner_to_shard.values())
+                ).resolved_backend,
             )
         else:
             prepared = None
@@ -5419,7 +5498,9 @@ class API:
                     unified_memory_gpu_nodes=placement_unified_memory_gpu_nodes,
                     approved_remote_code_identities=self._cluster_remote_code_approvals(),
                     model_engine_orders=self.state.model_engine_orders,
-                    model_engine_options=getattr(self.state, "model_engine_options", {}),
+                    model_engine_options=getattr(
+                        self.state, "model_engine_options", {}
+                    ),
                     shared_gpu_memory=self._shared_gpu_memory_for_placement(
                         self._telemetry_view.node_resources, placement_node_vram
                     ),
@@ -5585,7 +5666,9 @@ class API:
                             unified_memory_gpu_nodes=placement_unified_memory_gpu_nodes,
                             approved_remote_code_identities=self._cluster_remote_code_approvals(),
                             model_engine_orders=self.state.model_engine_orders,
-                    model_engine_options=getattr(self.state, "model_engine_options", {}),
+                            model_engine_options=getattr(
+                                self.state, "model_engine_options", {}
+                            ),
                             shared_gpu_memory=self._shared_gpu_memory_for_placement(
                                 self._telemetry_view.node_resources,
                                 placement_node_vram,
@@ -5672,23 +5755,36 @@ class API:
             shard = assignments.runner_to_shard.get(runner_id)
             resources = node_resources.get(node_id)
             backend = shard.resolved_backend if shard is not None else None
-            if (
-                resources is None
-                or backend is None
-            ):
+            if resources is None or backend is None:
                 continue
             engine = engine_of(backend)
             if engine is not None:
                 base_missing = backend in resources.on_demand_backends
-                wheel = extension_for_build(shard.resolved_engine_build) if engine == "comfy" and shard is not None else None
-                target_installed = shard is not None and resources.engine_builds.get(backend) == shard.resolved_engine_build
+                wheel = (
+                    extension_for_build(shard.resolved_engine_build)
+                    if engine == "comfy" and shard is not None
+                    else None
+                )
+                target_installed = (
+                    shard is not None
+                    and resources.engine_builds.get(backend)
+                    == shard.resolved_engine_build
+                )
                 if not base_missing and (wheel is None or target_installed):
                     continue
-                size = ON_DEMAND_ENGINE_DOWNLOAD_BYTES.get(engine, 0) if base_missing else 0
+                size = (
+                    ON_DEMAND_ENGINE_DOWNLOAD_BYTES.get(engine, 0)
+                    if base_missing
+                    else 0
+                )
                 if wheel is not None:
                     size += wheel.size_bytes
                 sizes[engine] = max(sizes.get(engine, 0), size)
-                extension_only[engine] = extension_only.get(engine, True) and wheel is not None and not base_missing
+                extension_only[engine] = (
+                    extension_only.get(engine, True)
+                    and wheel is not None
+                    and not base_missing
+                )
                 installing.setdefault(engine, []).append(str(node_id))
                 continue
             package = package_engine_of(backend)
@@ -6435,17 +6531,26 @@ class API:
             HTTPException: 404 when the command is unknown on this node or
                 already completed.
         """
-        if (edit_service := self._music_edit_api()) is not None and command_id in edit_service.active:
+        if (
+            edit_service := self._music_edit_api()
+        ) is not None and command_id in edit_service.active:
             await edit_service.cancel(str(command_id))
-            return CancelCommandResponse(message="Command cancelled.", command_id=command_id)
-        if (service := self._separation_api()) is not None and command_id in service.active:
+            return CancelCommandResponse(
+                message="Command cancelled.", command_id=command_id
+            )
+        if (
+            service := self._separation_api()
+        ) is not None and command_id in service.active:
             await service.cancel(str(command_id))
-            return CancelCommandResponse(message="Command cancelled.", command_id=command_id)
+            return CancelCommandResponse(
+                message="Command cancelled.", command_id=command_id
+            )
         music_job = self._music_jobs.get(command_id)
         if music_job is not None and not music_job.is_terminal:
             await self._cancel_music_job(command_id)
             return CancelCommandResponse(
-                message="Command cancelled.", command_id=command_id,
+                message="Command cancelled.",
+                command_id=command_id,
             )
         if await self.cancel_local_command(command_id):
             return CancelCommandResponse(
@@ -6977,9 +7082,26 @@ class API:
         effective_downloads = self._telemetry_view.effective_downloads(
             self.state.downloads
         )
-        payload = self.state.model_copy(
-            update={"downloads": effective_downloads}
-        ).model_dump(mode="json", by_alias=True)
+        # ``State`` is frozen/immutable: cache its base JSON dict by object
+        # identity so 1 Hz dashboard polls skip re-dumping instances, runners,
+        # tasks, topology, and embedded ModelCards whenever State is unchanged.
+        if (
+            self._cached_state_dump_ref is self.state
+            and self._cached_state_dump_dict is not None
+        ):
+            base_payload = self._cached_state_dump_dict
+        else:
+            base_payload = self.state.model_dump(mode="json", by_alias=True)
+            self._cached_state_dump_ref = self.state
+            self._cached_state_dump_dict = base_payload
+        payload: dict[str, object] = dict(base_payload)
+        if effective_downloads is not self.state.downloads:
+            payload["downloads"] = {
+                str(node_id): [
+                    entry.model_dump(mode="json", by_alias=True) for entry in entries
+                ]
+                for node_id, entries in effective_downloads.items()
+            }
         payload["nodeMemory"] = {
             str(node_id): usage.model_dump(mode="json", by_alias=True)
             for node_id, usage in self._telemetry_view.node_memory.items()
@@ -8019,7 +8141,9 @@ class API:
         if instance is None:
             raise HTTPException(status_code=404, detail="Requested instance not found")
         if instance.shard_assignments.model_id != payload.model:
-            raise HTTPException(status_code=409, detail="Instance does not serve the requested model")
+            raise HTTPException(
+                status_code=409, detail="Instance does not serve the requested model"
+            )
         nodes = instance.shard_assignments.node_to_runner
         allowed = set(payload.allowed_node_install_ids)
         if not nodes or any(
@@ -8065,12 +8189,19 @@ class API:
         else:
             instance = self.state.instances.get(target_instance_id)
             if instance is None:
-                raise HTTPException(status_code=404, detail="Requested instance no longer exists")
+                raise HTTPException(
+                    status_code=404, detail="Requested instance no longer exists"
+                )
             if instance.shard_assignments.model_id != resolved_model:
-                raise HTTPException(status_code=409, detail="Instance does not serve the requested model")
+                raise HTTPException(
+                    status_code=409,
+                    detail="Instance does not serve the requested model",
+                )
             model_card = self._model_card_for_instance(instance)
             if model_card is None:
-                raise HTTPException(status_code=409, detail="Requested instance has no model card")
+                raise HTTPException(
+                    status_code=409, detail="Requested instance has no model card"
+                )
         task_params = await chat_request_to_text_generation(
             payload.model_copy(update={"model": resolved_model}),
             model_card=model_card,
@@ -8216,11 +8347,24 @@ class API:
             )
         return resolved_model
 
-    def _validate_image_request(self, model: ModelId, size: str, n: int, advanced: AdvancedImageParams | None, references: int = 0, *, prompt: str = "", target_instance_id: InstanceId | None = None) -> bool:
+    def _validate_image_request(
+        self,
+        model: ModelId,
+        size: str,
+        n: int,
+        advanced: AdvancedImageParams | None,
+        references: int = 0,
+        *,
+        prompt: str = "",
+        target_instance_id: InstanceId | None = None,
+    ) -> bool:
         """Validate the mounted image contract before admitting downloads or GPU work."""
         card: ModelCard | None = None
         for instance in self.state.instances.values():
-            if target_instance_id is not None and instance.instance_id != target_instance_id:
+            if (
+                target_instance_id is not None
+                and instance.instance_id != target_instance_id
+            ):
                 continue
             if instance.shard_assignments.model_id == model:
                 card = self._model_card_for_instance(instance)
@@ -8229,23 +8373,49 @@ class API:
         profile = card.image if card is not None else None
         if profile is None:
             if size not in LEGACY_IMAGE_SIZES or references > 1:
-                raise HTTPException(status_code=400, detail="This image engine does not support the requested canvas or reference count")
+                raise HTTPException(
+                    status_code=400,
+                    detail="This image engine does not support the requested canvas or reference count",
+                )
             return False
         try:
-            if len(prompt.encode("utf-8")) > 32_768 or (advanced is not None and len((advanced.negative_prompt or "").encode("utf-8")) > 32_768):
+            if len(prompt.encode("utf-8")) > 32_768 or (
+                advanced is not None
+                and len((advanced.negative_prompt or "").encode("utf-8")) > 32_768
+            ):
                 raise ValueError("Native image prompts exceed the 32768-byte limit")
-            if advanced is not None and advanced.seed is not None and advanced.seed > 2**63 - n:
-                raise ValueError("Native image seed exceeds the signed 64-bit range for this image count")
+            if (
+                advanced is not None
+                and advanced.seed is not None
+                and advanced.seed > 2**63 - n
+            ):
+                raise ValueError(
+                    "Native image seed exceeds the signed 64-bit range for this image count"
+                )
             if not 1 <= n <= 4 or references > profile.max_reference_images:
                 raise ValueError("Image count or references exceed this model's limits")
             if profile.family == "sdxl" and references > 1:
-                raise ValueError("The native SDXL runner accepts one initialization image")
-            width, height = (profile.default_width, profile.default_height) if size == "auto" else tuple(int(part) for part in size.split("x", 1))
+                raise ValueError(
+                    "The native SDXL runner accepts one initialization image"
+                )
+            width, height = (
+                (profile.default_width, profile.default_height)
+                if size == "auto"
+                else tuple(int(part) for part in size.split("x", 1))
+            )
             profile.validate_canvas(width, height)
-            if profile.family == "qwen_image_21_turbo" and advanced is not None and (
-                advanced.num_inference_steps not in (None, 8) or advanced.guidance not in (None, 1.0) or advanced.negative_prompt
+            if (
+                profile.family == "qwen_image_21_turbo"
+                and advanced is not None
+                and (
+                    advanced.num_inference_steps not in (None, 8)
+                    or advanced.guidance not in (None, 1.0)
+                    or advanced.negative_prompt
+                )
             ):
-                raise ValueError("Turbo requires eight steps, CFG=1, and no negative prompt")
+                raise ValueError(
+                    "Turbo requires eight steps, CFG=1, and no negative prompt"
+                )
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
         return True
@@ -10554,7 +10724,11 @@ class API:
         return await self._image_generations(request, payload)
 
     async def _image_generations(
-        self, request: Request, payload: ImageGenerationTaskParams, *, target_instance_id: InstanceId | None = None
+        self,
+        request: Request,
+        payload: ImageGenerationTaskParams,
+        *,
+        target_instance_id: InstanceId | None = None,
     ) -> ImageGenerationResponse | StreamingResponse:
         """Handle image generation requests.
 
@@ -10573,7 +10747,14 @@ class API:
             task_params=payload,
             target_instance_id=target_instance_id,
         )
-        native = self._validate_image_request(ModelId(payload.model), payload.size, 1 if payload.n is None else payload.n, payload.advanced_params, prompt=payload.prompt, target_instance_id=target_instance_id)
+        native = self._validate_image_request(
+            ModelId(payload.model),
+            payload.size,
+            1 if payload.n is None else payload.n,
+            payload.advanced_params,
+            prompt=payload.prompt,
+            target_instance_id=target_instance_id,
+        )
         await self._send(command)
 
         # Check if streaming is requested
@@ -10613,7 +10794,9 @@ class API:
         if instance is None:
             raise HTTPException(status_code=404, detail="Requested instance not found")
         if instance.shard_assignments.model_id != payload.model:
-            raise HTTPException(status_code=409, detail="Instance does not serve the requested model")
+            raise HTTPException(
+                status_code=409, detail="Instance does not serve the requested model"
+            )
         allowed = set(payload.allowed_node_install_ids)
         nodes = instance.shard_assignments.node_to_runner
         if not nodes or any(
@@ -10622,14 +10805,22 @@ class API:
             or identity.node_install_id not in allowed
             for node_id in nodes
         ):
-            raise HTTPException(status_code=409, detail="Instance is outside the allowed node installation scope")
+            raise HTTPException(
+                status_code=409,
+                detail="Instance is outside the allowed node installation scope",
+            )
         card = self._model_card_for_instance(instance)
         if card is None or ModelTask.TextToImage not in card.tasks:
-            raise HTTPException(status_code=409, detail="Instance does not support text-to-image generation")
+            raise HTTPException(
+                status_code=409,
+                detail="Instance does not support text-to-image generation",
+            )
         generation = ImageGenerationTaskParams.model_validate(
             payload.model_dump(exclude={"allowed_node_install_ids"})
         )
-        result = await self._image_generations(request, generation, target_instance_id=instance_id)
+        result = await self._image_generations(
+            request, generation, target_instance_id=instance_id
+        )
         response.headers["X-Skulk-Instance-Id"] = str(instance_id)
         if isinstance(result, StreamingResponse):
             result.headers["X-Skulk-Instance-Id"] = str(instance_id)
@@ -10912,7 +11103,13 @@ class API:
             }
         )
 
-        self._validate_image_request(ModelId(payload.model), payload.size, 1 if payload.n is None else payload.n, payload.advanced_params, prompt=payload.prompt)
+        self._validate_image_request(
+            ModelId(payload.model),
+            payload.size,
+            1 if payload.n is None else payload.n,
+            payload.advanced_params,
+            prompt=payload.prompt,
+        )
         command = ImageGeneration(
             owner_node=self.node_id,
             task_params=payload,
@@ -10947,17 +11144,26 @@ class API:
         advanced_params = _ensure_seed(advanced_params)
 
         uploads = image if isinstance(image, list) else [image]
-        native = self._validate_image_request(resolved_model, size, n, advanced_params, len(uploads), prompt=prompt)
+        native = self._validate_image_request(
+            resolved_model, size, n, advanced_params, len(uploads), prompt=prompt
+        )
         reference_data: list[bytes] = []
         encoded_images: list[str] = []
         input_bytes = 0
         for upload in uploads:
-            image_content = await upload.read(_VISION_MEDIA_RAW_IMAGE_BYTES - input_bytes + 1)
+            image_content = await upload.read(
+                _VISION_MEDIA_RAW_IMAGE_BYTES - input_bytes + 1
+            )
             input_bytes += len(image_content)
             if input_bytes > _VISION_MEDIA_RAW_IMAGE_BYTES:
-                raise HTTPException(status_code=413, detail="Reference images exceed the aggregate media limit")
+                raise HTTPException(
+                    status_code=413,
+                    detail="Reference images exceed the aggregate media limit",
+                )
             if not image_content:
-                raise HTTPException(status_code=400, detail="Reference images cannot be empty")
+                raise HTTPException(
+                    status_code=400, detail="Reference images cannot be empty"
+                )
             if native:
                 reference_data.append(image_content)
             encoded_images.append(base64.b64encode(image_content).decode("ascii"))
@@ -10971,9 +11177,11 @@ class API:
 
         image_strength = 0.7 if input_fidelity == "high" else 0.3
 
-        data_chunks = [(slot, data[offset:offset + SKULK_MAX_CHUNK_SIZE])
-                       for slot, data in enumerate(encoded_images)
-                       for offset in range(0, len(data), SKULK_MAX_CHUNK_SIZE)]
+        data_chunks = [
+            (slot, data[offset : offset + SKULK_MAX_CHUNK_SIZE])
+            for slot, data in enumerate(encoded_images)
+            for offset in range(0, len(data), SKULK_MAX_CHUNK_SIZE)
+        ]
         total_chunks = len(data_chunks)
 
         command = ImageEdits(
@@ -11034,7 +11242,10 @@ class API:
     ) -> ImageGenerationResponse | StreamingResponse:
         """Handle image editing requests (img2img)."""
         if (image is None) == (not images):
-            raise HTTPException(status_code=400, detail="Provide one image field or an ordered image[] array")
+            raise HTTPException(
+                status_code=400,
+                detail="Provide one image field or an ordered image[] array",
+            )
         # Parse string form values to proper types
         stream_bool = stream.lower() in ("true", "1", "yes")
         partial_images_int = int(partial_images) if partial_images.isdigit() else 0
@@ -11062,7 +11273,14 @@ class API:
             advanced_params=parsed_advanced_params,
         )
 
-        native = self._validate_image_request(ModelId(command.task_params.model), command.task_params.size, n, command.task_params.advanced_params, command.task_params.input_image_count, prompt=prompt)
+        native = self._validate_image_request(
+            ModelId(command.task_params.model),
+            command.task_params.size,
+            n,
+            command.task_params.advanced_params,
+            command.task_params.input_image_count,
+            prompt=prompt,
+        )
         if stream_bool and (native or partial_images_int > 0):
             return StreamingResponse(
                 self._generate_image_stream(
@@ -11098,7 +11316,10 @@ class API:
     ) -> BenchImageGenerationResponse:
         """Handle benchmark image editing requests with generation stats."""
         if (image is None) == (not images):
-            raise HTTPException(status_code=400, detail="Provide one image field or an ordered image[] array")
+            raise HTTPException(
+                status_code=400,
+                detail="Provide one image field or an ordered image[] array",
+            )
         parsed_advanced_params: AdvancedImageParams | None = None
         if advanced_params:
             with contextlib.suppress(Exception):
@@ -11811,9 +12032,14 @@ class API:
         """
         card = await self._load_authorized_model_card(model_id)
         return assess_inference(
-            card, InferenceWorkload(context_tokens=context_tokens, concurrent_requests=concurrent_requests),
-            topology=self.state.topology, instances=self.state.instances,
-            network=self.state.node_network, telemetry=self._telemetry_view,
+            card,
+            InferenceWorkload(
+                context_tokens=context_tokens, concurrent_requests=concurrent_requests
+            ),
+            topology=self.state.topology,
+            instances=self.state.instances,
+            network=self.state.node_network,
+            telemetry=self._telemetry_view,
             runners=self.state.runners,
             excluded_nodes=set(excluded_node_ids or ()),
             model_engine_orders=self.state.model_engine_orders,
@@ -13454,10 +13680,32 @@ class API:
                     self._note_music_task_terminal(released_task)
                     # Terminal receipts cannot be replaced by later frames; retain
                     # the ordered failure cause before cleanup supplies a fallback.
-                    if isinstance(released_task, task_types.MusicEditing) and released_task.task_status in {task_types.TaskStatus.Failed, task_types.TaskStatus.Cancelled}:
-                        await self._music_edit_service.fail(released_task.command_id, released_task.error_message or "Music edit task failed or was cancelled.", cancel=released_task.task_status == task_types.TaskStatus.Cancelled)
-                    if isinstance(released_task, task_types.AudioSeparation) and released_task.task_status in {task_types.TaskStatus.Failed, task_types.TaskStatus.Cancelled}:
-                        await self._separation_service.fail(released_task.command_id, released_task.error_message or "Separation task failed or was cancelled.", cancel=released_task.task_status == task_types.TaskStatus.Cancelled)
+                    if isinstance(
+                        released_task, task_types.MusicEditing
+                    ) and released_task.task_status in {
+                        task_types.TaskStatus.Failed,
+                        task_types.TaskStatus.Cancelled,
+                    }:
+                        await self._music_edit_service.fail(
+                            released_task.command_id,
+                            released_task.error_message
+                            or "Music edit task failed or was cancelled.",
+                            cancel=released_task.task_status
+                            == task_types.TaskStatus.Cancelled,
+                        )
+                    if isinstance(
+                        released_task, task_types.AudioSeparation
+                    ) and released_task.task_status in {
+                        task_types.TaskStatus.Failed,
+                        task_types.TaskStatus.Cancelled,
+                    }:
+                        await self._separation_service.fail(
+                            released_task.command_id,
+                            released_task.error_message
+                            or "Separation task failed or was cancelled.",
+                            cancel=released_task.task_status
+                            == task_types.TaskStatus.Cancelled,
+                        )
 
                 if isinstance(
                     event,
@@ -14048,7 +14296,10 @@ class API:
             )
         for key, value in form.multi_items():
             if key == "audio_source" and form.get("audio_conditioning") is None:
-                raise HTTPException(status_code=400, detail="audio_source requires explicit audio_conditioning controls")
+                raise HTTPException(
+                    status_code=400,
+                    detail="audio_source requires explicit audio_conditioning controls",
+                )
             if isinstance(value, StarletteUploadFile) and key not in recognized:
                 # A misspelled part would otherwise vanish and the request
                 # would run an expensive unconditioned render.
@@ -14095,7 +14346,12 @@ class API:
                         detail=f"at most {MAX_VIDEO_REFERENCES} attachments are accepted",
                     )
                 media_type = (upload.content_type or "").lower()
-                kind = "data" if field_name == "motion_track_data" and media_type == "application/json" else media_type.split("/", 1)[0]
+                kind = (
+                    "data"
+                    if field_name == "motion_track_data"
+                    and media_type == "application/json"
+                    else media_type.split("/", 1)[0]
+                )
                 if kind not in ("image", "video", "audio", "data"):
                     raise HTTPException(
                         status_code=400,
@@ -14105,8 +14361,16 @@ class API:
                         ),
                     )
                 if field_name == "audio_source" and kind != "audio":
-                    raise HTTPException(status_code=400, detail="audio_source must declare an audio content type")
-                attachment = await self._read_video_attachment(upload, min(remaining, MAX_MOTION_TRACK_BYTES) if role == "motion_tracks" else remaining)
+                    raise HTTPException(
+                        status_code=400,
+                        detail="audio_source must declare an audio content type",
+                    )
+                attachment = await self._read_video_attachment(
+                    upload,
+                    min(remaining, MAX_MOTION_TRACK_BYTES)
+                    if role == "motion_tracks"
+                    else remaining,
+                )
                 if attachment.size_bytes == 0:
                     raise HTTPException(
                         status_code=400, detail=f"{field_name} is empty"
@@ -14197,7 +14461,11 @@ class API:
                 status_code=400, detail=f"{create.model} is not a video model"
             )
         seconds = (
-            create.seconds if create.seconds is not None else card.video.max_seconds if create.duration == "auto" else card.video.min_seconds
+            create.seconds
+            if create.seconds is not None
+            else card.video.max_seconds
+            if create.duration == "auto"
+            else card.video.min_seconds
         )
         try:
             params = VideoGenerationTaskParams(
@@ -14234,7 +14502,9 @@ class API:
                 styles=tuple(create.styles),
                 codec=create.codec,
                 control_strength=create.control_strength,
-                control_start=0.0 if create.control_start is None else create.control_start,
+                control_start=0.0
+                if create.control_start is None
+                else create.control_start,
                 control_end=1.0 if create.control_end is None else create.control_end,
                 control_kind=create.control_kind,
                 references=tuple(references),
@@ -14249,11 +14519,19 @@ class API:
             if spec.role != "motion_tracks":
                 continue
             try:
-                tracks = VideoMotionTrackData.model_validate_json(b"".join(attachment.chunks))
+                tracks = VideoMotionTrackData.model_validate_json(
+                    b"".join(attachment.chunks)
+                )
             except ValueError as error:
-                raise HTTPException(status_code=400, detail="motion_track_data must contain bounded version-1 trajectories on the complete output timeline") from error
+                raise HTTPException(
+                    status_code=400,
+                    detail="motion_track_data must contain bounded version-1 trajectories on the complete output timeline",
+                ) from error
             if tracks.frame_count != card.video.frame_count_for_seconds(seconds):
-                raise HTTPException(status_code=400, detail="motion_track_data frame_count must equal the requested model timeline")
+                raise HTTPException(
+                    status_code=400,
+                    detail="motion_track_data frame_count must equal the requested model timeline",
+                )
         embeddings = {
             companion.name
             for companion in card.video.companions
@@ -14270,14 +14548,24 @@ class API:
                 ),
             )
         steering = [
-            spec.role for spec in params.references
+            spec.role
+            for spec in params.references
             if spec.role in VIDEO_STRUCTURAL_ROLES
-            and not (card.family == "ltx-2.5" and (
-                (spec.role == "source" and params.editing is not None)
-                or (spec.role in ("source", "mask") and params.inpainting is not None)
-                or (spec.role == "control" and params.union_control is not None)
-                or (spec.role == "motion_tracks" and params.motion_tracks is not None)
-            ))
+            and not (
+                card.family == "ltx-2.5"
+                and (
+                    (spec.role == "source" and params.editing is not None)
+                    or (
+                        spec.role in ("source", "mask")
+                        and params.inpainting is not None
+                    )
+                    or (spec.role == "control" and params.union_control is not None)
+                    or (
+                        spec.role == "motion_tracks"
+                        and params.motion_tracks is not None
+                    )
+                )
+            )
         ]
         if steering:
             # A control clip or a mask means nothing without the card's
@@ -14399,10 +14687,16 @@ class API:
         """Project a persisted job onto the public music contract."""
 
         return MusicResource(
-            id=str(job.id), model=job.model, prompt=job.prompt,
-            seconds=job.seconds, status=job.status, created_at=job.created_at,
-            completed_at=job.completed_at, expires_at=job.expires_at,
-            error=job.error, output=job.output,
+            id=str(job.id),
+            model=job.model,
+            prompt=job.prompt,
+            seconds=job.seconds,
+            status=job.status,
+            created_at=job.created_at,
+            completed_at=job.completed_at,
+            expires_at=job.expires_at,
+            error=job.error,
+            output=job.output,
         )
 
     def _music_job_or_404(self, music_id: str) -> MusicJob:
@@ -14418,7 +14712,9 @@ class API:
 
         card = await self._load_authorized_model_card(ModelId(request.model))
         if ModelTask.TextToMusic not in card.tasks or card.music is None:
-            raise HTTPException(status_code=400, detail=f"{request.model} is not a music model")
+            raise HTTPException(
+                status_code=400, detail=f"{request.model} is not a music model"
+            )
         music = card.music
         if not music.min_seconds <= request.seconds <= music.max_seconds:
             raise HTTPException(
@@ -14427,33 +14723,57 @@ class API:
             )
         if music.lyrics == MusicLyricRequirement.Required and not request.lyrics:
             raise HTTPException(status_code=400, detail="this model requires lyrics")
-        if music.lyrics == MusicLyricRequirement.Unsupported and request.lyrics is not None:
-            raise HTTPException(status_code=400, detail="this model does not accept lyrics")
+        if (
+            music.lyrics == MusicLyricRequirement.Unsupported
+            and request.lyrics is not None
+        ):
+            raise HTTPException(
+                status_code=400, detail="this model does not accept lyrics"
+            )
         if self._music_jobs.active_count() >= MAX_ACTIVE_MUSIC_JOBS:
-            raise HTTPException(status_code=503, detail="too many music jobs are active on this API node")
+            raise HTTPException(
+                status_code=503,
+                detail="too many music jobs are active on this API node",
+            )
         params = MusicGenerationTaskParams(
-            model=request.model, prompt=request.prompt, lyrics=request.lyrics,
-            seconds=request.seconds, seed=request.seed,
+            model=request.model,
+            prompt=request.prompt,
+            lyrics=request.lyrics,
+            seconds=request.seconds,
+            seed=request.seed,
         )
         session_id = self._system_id
         command_id = CommandId()
-        job = self._music_jobs.create(MusicJob(
-            id=command_id, model=request.model, prompt=request.prompt,
-            seconds=request.seconds, status="queued", created_at=int(time.time()),
-        ))
+        job = self._music_jobs.create(
+            MusicJob(
+                id=command_id,
+                model=request.model,
+                prompt=request.prompt,
+                seconds=request.seconds,
+                status="queued",
+                created_at=int(time.time()),
+            )
+        )
         receiver = self._open_stream_queue(self._music_generation_queues, command_id)
         self._tg.start_soon(self._drain_music_job, command_id, receiver)
         try:
-            await self._send(MusicGeneration(
-                command_id=command_id, task_params=params, owner_node=self.node_id,
-            ), expected_session=session_id)
+            await self._send(
+                MusicGeneration(
+                    command_id=command_id,
+                    task_params=params,
+                    owner_node=self.node_id,
+                ),
+                expected_session=session_id,
+            )
             if self._system_id != session_id:
                 raise HTTPException(
                     status_code=503,
                     detail="The cluster session changed while submitting music; please retry",
                 )
         except BaseException:
-            self._finish_music_job(command_id, "the generation command could not be sent")
+            self._finish_music_job(
+                command_id, "the generation command could not be sent"
+            )
             raise
         return self._music_resource(job)
 
@@ -14465,12 +14785,15 @@ class API:
         """List recent jobs with a stable last-id cursor."""
 
         jobs = self._music_jobs.list(
-            limit=limit + 1, after=CommandId(after) if after is not None else None,
+            limit=limit + 1,
+            after=CommandId(after) if after is not None else None,
         )
         page = [self._music_resource(job) for job in jobs[:limit]]
         return MusicListResponse(
-            data=page, first_id=page[0].id if page else None,
-            last_id=page[-1].id if page else None, has_more=len(jobs) > limit,
+            data=page,
+            first_id=page[0].id if page else None,
+            last_id=page[-1].id if page else None,
+            has_more=len(jobs) > limit,
         )
 
     async def retrieve_music(self, music_id: str) -> MusicResource:
@@ -14486,9 +14809,13 @@ class API:
             raise HTTPException(status_code=409, detail=f"music job is {job.status}")
         stored = self._music_store.get(job.id, "music")
         if stored is None:
-            raise HTTPException(status_code=404, detail="Music content not found or expired")
+            raise HTTPException(
+                status_code=404, detail="Music content not found or expired"
+            )
         return FileResponse(
-            path=stored.file_path, media_type="audio/wav", filename=f"{music_id}.wav",
+            path=stored.file_path,
+            media_type="audio/wav",
+            filename=f"{music_id}.wav",
         )
 
     async def cancel_music(self, music_id: str) -> MusicResource:
@@ -14524,15 +14851,22 @@ class API:
         job = self._music_jobs.get(command_id)
         source = self._music_output_sources.get(command_id)
         upload_started = job is not None and (
-            job.render_finished or self._music_store.has_open_assembly(command_id, "music")
+            job.render_finished
+            or self._music_store.has_open_assembly(command_id, "music")
         )
         self._finish_music_job(command_id, "the job was cancelled", cancelled=True)
         if upload_started and job is not None and source is not None:
-            await self._send_output_media_terminal(OutputMediaPacket(
-                source_node=self.node_id, target_node=source,
-                command_id=command_id, model=ModelId(job.model), purpose="music",
-                sequence=0, kind="cancelled",
-            ))
+            await self._send_output_media_terminal(
+                OutputMediaPacket(
+                    source_node=self.node_id,
+                    target_node=source,
+                    command_id=command_id,
+                    model=ModelId(job.model),
+                    purpose="music",
+                    sequence=0,
+                    kind="cancelled",
+                )
+            )
 
     def _release_music_job_buffers(self, command_id: CommandId) -> None:
         """Drop music transfer deadlines and held out-of-order media frames."""
@@ -14570,17 +14904,22 @@ class API:
                 async for chunk in receiver:
                     if isinstance(chunk, ErrorChunk):
                         self._finish_music_job(
-                            command_id, chunk.error_message,
+                            command_id,
+                            chunk.error_message,
                             cancelled=command_id in self._cancelled_command_ids,
                         )
                         break
                     if chunk.finish_reason == "error" or chunk.output is None:
                         self._finish_music_job(
-                            command_id, chunk.error_message or "music generation ended without output",
+                            command_id,
+                            chunk.error_message
+                            or "music generation ended without output",
                         )
                         break
                     self._music_jobs.update(
-                        command_id, status="in_progress", render_finished=True,
+                        command_id,
+                        status="in_progress",
+                        render_finished=True,
                         output=chunk.output,
                     )
                     # A terminal task event may have started the short
@@ -14618,7 +14957,9 @@ class API:
             self._finish_music_job(command_id, "music WAV does not match its manifest")
             return
         self._music_jobs.update(
-            command_id, media_delivered=True, expires_at=int(stored.expires_at),
+            command_id,
+            media_delivered=True,
+            expires_at=int(stored.expires_at),
         )
         settled = self._music_jobs.settle(command_id)
         if settled is not None and settled.is_terminal:
@@ -14798,7 +15139,10 @@ class API:
         # A control clip, a mask and its source steer the ControlNet; they are
         # not references and the card's reference limits do not count them.
         conditioning = [
-            spec for spec in params.references if spec.role not in VIDEO_STRUCTURAL_ROLES or (params.editing is not None and spec.role == "source")
+            spec
+            for spec in params.references
+            if spec.role not in VIDEO_STRUCTURAL_ROLES
+            or (params.editing is not None and spec.role == "source")
         ]
         if limits is not None:
             counts = {
@@ -15091,16 +15435,19 @@ class API:
             logger.warning(f"Ignoring music output for {command_id} from unplaced node")
             return
         key = (command_id, "music")
-        if packet.kind in ("chunk", "completed") and not self._music_store.has_open_assembly(
-            command_id, "music"
-        ):
+        if packet.kind in (
+            "chunk",
+            "completed",
+        ) and not self._music_store.has_open_assembly(command_id, "music"):
             early = self._early_output_packets.setdefault(key, [])
             if (
                 len(early) >= _OUTPUT_MEDIA_EARLY_PACKETS
                 or self._early_output_packet_bytes + len(packet.data)
                 > _OUTPUT_MEDIA_EARLY_BYTES_TOTAL
             ):
-                self._finish_music_job(command_id, "music output arrived before its open frame")
+                self._finish_music_job(
+                    command_id, "music output arrived before its open frame"
+                )
                 await self._send_output_media_terminal(
                     packet.transport_failure("output stream opened too late")
                 )
@@ -15121,17 +15468,22 @@ class API:
                 assert packet.total_chunks is not None
                 assert packet.content_type is not None
                 self._music_job_media_deadlines.setdefault(
-                    command_id, time.monotonic() + _VIDEO_JOB_MEDIA_TIMEOUT_SECONDS,
+                    command_id,
+                    time.monotonic() + _VIDEO_JOB_MEDIA_TIMEOUT_SECONDS,
                 )
                 evicted = self._music_store.open_assembly(
-                    command_id, "music", content_type=packet.content_type,
-                    total_bytes=packet.total_bytes, total_chunks=packet.total_chunks,
+                    command_id,
+                    "music",
+                    content_type=packet.content_type,
+                    total_bytes=packet.total_bytes,
+                    total_chunks=packet.total_chunks,
                     keep=self._music_jobs.active_ids(),
                 )
                 for stale in evicted:
                     self._music_jobs.mark_expired(stale)
                 held_frames = sorted(
-                    self._early_output_packets.pop(key, []), key=lambda item: item.sequence,
+                    self._early_output_packets.pop(key, []),
+                    key=lambda item: item.sequence,
                 )
                 for held in held_frames:
                     self._early_output_packet_bytes = max(
@@ -15140,7 +15492,9 @@ class API:
                 for held in held_frames:
                     await self._apply_music_output_media_packet(held)
             elif packet.kind == "chunk":
-                self._music_store.append(command_id, "music", packet.sequence, packet.data)
+                self._music_store.append(
+                    command_id, "music", packet.sequence, packet.data
+                )
                 completion = self._pending_output_completions.get(key)
                 if completion is not None and self._music_store.assembly_complete(
                     command_id, "music"
@@ -15156,7 +15510,9 @@ class API:
                     self._pending_output_completions[key] = packet
                     return
                 stored = self._music_store.commit(
-                    command_id, "music", sha256=packet.sha256,
+                    command_id,
+                    "music",
+                    sha256=packet.sha256,
                     total_chunks=packet.total_chunks,
                 )
                 self._music_jobs.update(command_id, expires_at=int(stored.expires_at))
@@ -15180,7 +15536,9 @@ class API:
             # Native stem streams have their own complete-set owner. They must
             # never mutate the existing video/music assembly on a reused ID.
             await self._send_output_media_terminal(
-                packet.transport_failure("output purpose does not belong to this assembly")
+                packet.transport_failure(
+                    "output purpose does not belong to this assembly"
+                )
             )
             return
         command_id = packet.command_id
@@ -15235,9 +15593,7 @@ class API:
                 assert packet.total_chunks is not None
                 if self._video_store.has_open_assembly(
                     command_id, purpose
-                ) and not self._video_store.assembly_complete(
-                    command_id, purpose
-                ):
+                ) and not self._video_store.assembly_complete(command_id, purpose):
                     # The gossipsub fallback can deliver the completion ahead
                     # of a chunk. Hold it until the assembly fills; the media
                     # deadline fails the job if the chunk never comes.
@@ -15579,9 +15935,13 @@ class API:
                     ),
                 )
 
-    def _music_edit_queues(self) -> dict[CommandId, Sender[MusicEditingChunk | ErrorChunk]]:
+    def _music_edit_queues(
+        self,
+    ) -> dict[CommandId, Sender[MusicEditingChunk | ErrorChunk]]:
         """Return only native edit metadata queues, including lightweight host fixtures."""
-        queues: dict[CommandId, Sender[MusicEditingChunk | ErrorChunk]] = getattr(self, "_music_edit_generation_queues", {})
+        queues: dict[CommandId, Sender[MusicEditingChunk | ErrorChunk]] = getattr(
+            self, "_music_edit_generation_queues", {}
+        )
         return queues
 
     def _music_edit_api(self) -> MusicEditAPI | None:
@@ -15589,27 +15949,42 @@ class API:
         service: MusicEditAPI | None = getattr(self, "_music_edit_service", None)
         return service
 
-    async def _send_music_edit_command(self, command: Command, session: SystemId) -> None:
+    async def _send_music_edit_command(
+        self, command: Command, session: SystemId
+    ) -> None:
         """Keep accepted edits in their original session; cancellation never replays."""
-        if isinstance(command, TaskCancelled) and command.cancelled_command_id in self._music_edit_queues():
+        if (
+            isinstance(command, TaskCancelled)
+            and command.cancelled_command_id in self._music_edit_queues()
+        ):
             self._cancelled_command_ids.add(command.cancelled_command_id)
         await self._send(command, expected_session=session)
 
-    def _open_music_edit_queue(self, identifier: CommandId) -> Receiver[MusicEditingChunk | ErrorChunk]:
+    def _open_music_edit_queue(
+        self, identifier: CommandId
+    ) -> Receiver[MusicEditingChunk | ErrorChunk]:
         """Register edit DATA before submitting its immutable command."""
         return self._open_stream_queue(self._music_edit_queues(), identifier)
 
-    async def _finalize_music_edit_command(self, identifier: CommandId, session: SystemId) -> None:
+    async def _finalize_music_edit_command(
+        self, identifier: CommandId, session: SystemId
+    ) -> None:
         """Retire an edit stream without finishing it against a replacement master."""
         queues = self._music_edit_queues()
         if self._system_id != session:
             queues.pop(identifier, None)
             return
-        await self._finalize_command_stream(identifier, cast(dict[CommandId, Sender[object]], queues))
+        await self._finalize_command_stream(
+            identifier, cast(dict[CommandId, Sender[object]], queues)
+        )
 
-    def _separation_queues(self) -> dict[CommandId, Sender[SeparationChunk | ErrorChunk]]:
+    def _separation_queues(
+        self,
+    ) -> dict[CommandId, Sender[SeparationChunk | ErrorChunk]]:
         """Return this endpoint family's queues, including lightweight API fixtures."""
-        queues: dict[CommandId, Sender[SeparationChunk | ErrorChunk]] = getattr(self, "_separation_generation_queues", {})
+        queues: dict[CommandId, Sender[SeparationChunk | ErrorChunk]] = getattr(
+            self, "_separation_generation_queues", {}
+        )
         return queues
 
     def _separation_api(self) -> SeparationAPI | None:
@@ -15617,9 +15992,14 @@ class API:
         service: SeparationAPI | None = getattr(self, "_separation_service", None)
         return service
 
-    async def _send_separation_command(self, command: Command, session: SystemId) -> None:
+    async def _send_separation_command(
+        self, command: Command, session: SystemId
+    ) -> None:
         """Keep a submitted edit bound to its original cluster session."""
-        if isinstance(command, TaskCancelled) and command.cancelled_command_id in self._separation_queues():
+        if (
+            isinstance(command, TaskCancelled)
+            and command.cancelled_command_id in self._separation_queues()
+        ):
             self._cancelled_command_ids.add(command.cancelled_command_id)
         await self._send(command, expected_session=session)
 
@@ -15629,17 +16009,23 @@ class API:
             raise ClosedResourceError
         await self._vision_media_packet_sender.send(packet)
 
-    def _open_separation_queue(self, identifier: CommandId) -> Receiver[SeparationChunk | ErrorChunk]:
+    def _open_separation_queue(
+        self, identifier: CommandId
+    ) -> Receiver[SeparationChunk | ErrorChunk]:
         """Register metadata output before publishing the separation command."""
         return self._open_stream_queue(self._separation_queues(), identifier)
 
-    async def _finalize_separation_command(self, identifier: CommandId, session: SystemId) -> None:
+    async def _finalize_separation_command(
+        self, identifier: CommandId, session: SystemId
+    ) -> None:
         """Close one metadata stream without finishing it in a replacement session."""
         queues = self._separation_queues()
         if self._system_id != session:
             queues.pop(identifier, None)
             return
-        await self._finalize_command_stream(identifier, cast(dict[CommandId, Sender[object]], queues))
+        await self._finalize_command_stream(
+            identifier, cast(dict[CommandId, Sender[object]], queues)
+        )
 
     def _command_has_queue(self, command_id: CommandId) -> bool:
         return (
@@ -15833,51 +16219,8 @@ class API:
         a closed receiver (client gone) drops the queue so a late chunk can't
         wedge the dispatcher.
         """
-        if queue := self._image_generation_queues.get(command_id, None):
-            # ErrorChunk too: a runner failure on an ImageGeneration/ImageEdits
-            # command emits ErrorChunk (RunnerSupervisor._check_runner), which
-            # must reach the image client instead of crashing the data loop on a
-            # too-narrow assert. The queue is typed ImageChunk | ErrorChunk.
-            assert isinstance(chunk, (ImageChunk, ErrorChunk))
-            try:
-                await queue.send(chunk)
-            except (BrokenResourceError, ClosedResourceError):
-                self._image_generation_queues.pop(command_id, None)
-        if queue := self._video_generation_queues.get(command_id, None):
-            if not isinstance(chunk, (VideoChunk, ErrorChunk)):
-                logger.warning(
-                    "Dropping unsupported output chunk "
-                    f"{type(chunk).__name__} for video command {command_id}"
-                )
-                return
-            try:
-                await queue.send(chunk)
-            except (BrokenResourceError, ClosedResourceError):
-                self._video_generation_queues.pop(command_id, None)
-        if queue := self._music_edit_queues().get(command_id):
-            if not isinstance(chunk, (MusicEditingChunk, ErrorChunk)):
-                return
-            try:
-                await queue.send(chunk)
-            except (BrokenResourceError, ClosedResourceError):
-                self._music_edit_queues().pop(command_id, None)
-        if queue := self._separation_queues().get(command_id):
-            if not isinstance(chunk, (SeparationChunk, ErrorChunk)):
-                return
-            try:
-                await queue.send(chunk)
-            except (BrokenResourceError, ClosedResourceError):
-                self._separation_queues().pop(command_id, None)
-        if queue := self._music_generation_queues.get(command_id, None):
-            if not isinstance(chunk, (MusicChunk, ErrorChunk)):
-                logger.warning(
-                    f"Dropping unsupported {type(chunk).__name__} for music command {command_id}"
-                )
-                return
-            try:
-                await queue.send(chunk)
-            except (BrokenResourceError, ClosedResourceError):
-                self._music_generation_queues.pop(command_id, None)
+        # Check text generation first (the per-token hot path) and short-circuit
+        # via ``elif`` because each CommandId belongs to at most one endpoint queue.
         if queue := self._text_generation_queues.get(command_id, None):
             if not isinstance(
                 chunk, (TokenChunk, ErrorChunk, ToolCallChunk, PrefillProgressChunk)
@@ -15891,19 +16234,64 @@ class API:
                 await queue.send(chunk)
             except (BrokenResourceError, ClosedResourceError):
                 self._text_generation_queues.pop(command_id, None)
-        if queue := self._embedding_queues.get(command_id, None):
+        elif queue := self._image_generation_queues.get(command_id, None):
+            # ErrorChunk too: a runner failure on an ImageGeneration/ImageEdits
+            # command emits ErrorChunk (RunnerSupervisor._check_runner), which
+            # must reach the image client instead of crashing the data loop on a
+            # too-narrow assert. The queue is typed ImageChunk | ErrorChunk.
+            assert isinstance(chunk, (ImageChunk, ErrorChunk))
+            try:
+                await queue.send(chunk)
+            except (BrokenResourceError, ClosedResourceError):
+                self._image_generation_queues.pop(command_id, None)
+        elif queue := self._video_generation_queues.get(command_id, None):
+            if not isinstance(chunk, (VideoChunk, ErrorChunk)):
+                logger.warning(
+                    "Dropping unsupported output chunk "
+                    f"{type(chunk).__name__} for video command {command_id}"
+                )
+                return
+            try:
+                await queue.send(chunk)
+            except (BrokenResourceError, ClosedResourceError):
+                self._video_generation_queues.pop(command_id, None)
+        elif queue := self._music_edit_queues().get(command_id):
+            if not isinstance(chunk, (MusicEditingChunk, ErrorChunk)):
+                return
+            try:
+                await queue.send(chunk)
+            except (BrokenResourceError, ClosedResourceError):
+                self._music_edit_queues().pop(command_id, None)
+        elif queue := self._separation_queues().get(command_id):
+            if not isinstance(chunk, (SeparationChunk, ErrorChunk)):
+                return
+            try:
+                await queue.send(chunk)
+            except (BrokenResourceError, ClosedResourceError):
+                self._separation_queues().pop(command_id, None)
+        elif queue := self._music_generation_queues.get(command_id, None):
+            if not isinstance(chunk, (MusicChunk, ErrorChunk)):
+                logger.warning(
+                    f"Dropping unsupported {type(chunk).__name__} for music command {command_id}"
+                )
+                return
+            try:
+                await queue.send(chunk)
+            except (BrokenResourceError, ClosedResourceError):
+                self._music_generation_queues.pop(command_id, None)
+        elif queue := self._embedding_queues.get(command_id, None):
             assert isinstance(chunk, (EmbeddingChunk, ErrorChunk))
             try:
                 await queue.send(chunk)
             except (BrokenResourceError, ClosedResourceError):
                 self._embedding_queues.pop(command_id, None)
-        if queue := self._audio_speech_queues.get(command_id, None):
+        elif queue := self._audio_speech_queues.get(command_id, None):
             assert isinstance(chunk, (AudioChunk, ErrorChunk))
             try:
                 await queue.send(chunk)
             except (BrokenResourceError, ClosedResourceError):
                 self._audio_speech_queues.pop(command_id, None)
-        if queue := self._audio_transcription_queues.get(command_id, None):
+        elif queue := self._audio_transcription_queues.get(command_id, None):
             assert isinstance(chunk, (TranscriptionChunk, ErrorChunk))
             if command_id in self._realtime_audio_transcription_commands:
                 try:
@@ -16033,11 +16421,19 @@ class API:
             return
         if isinstance(task, task_types.MusicEditing) and not delivered:
             if (edit_service := self._music_edit_api()) is not None:
-                await edit_service.fail(task.command_id, error_message, cancel=task.task_status == task_types.TaskStatus.Cancelled)
+                await edit_service.fail(
+                    task.command_id,
+                    error_message,
+                    cancel=task.task_status == task_types.TaskStatus.Cancelled,
+                )
             return
         if isinstance(task, task_types.AudioSeparation) and not delivered:
             if (service := self._separation_api()) is not None:
-                await service.fail(task.command_id, error_message, cancel=task.task_status == task_types.TaskStatus.Cancelled)
+                await service.fail(
+                    task.command_id,
+                    error_message,
+                    cancel=task.task_status == task_types.TaskStatus.Cancelled,
+                )
             return
         owner = getattr(task, "owner_node", None)
         if not delivered and (owner is None or owner == self.node_id):
@@ -17818,9 +18214,7 @@ class API:
             engines=await self.list_engines(),
         )
 
-    async def get_engine_operation(
-        self, operation_id: str
-    ) -> EnginePackageOperation:
+    async def get_engine_operation(self, operation_id: str) -> EnginePackageOperation:
         """Return current or terminal progress for one engine package operation."""
         operation = self._find_engine_operation(operation_id)
         if operation is None:
@@ -18093,20 +18487,12 @@ class API:
         payload: Annotated[EnginePinClearRequest | None, Body()] = None,
     ) -> EnginePackagePin:
         """Clear a pin by writing a monotonic unpin tombstone."""
-        resolved_node = (
-            payload.node_id if payload is not None else node_id
-        )
+        resolved_node = payload.node_id if payload is not None else node_id
         resolved_lane = payload.lane if payload is not None else lane
         resolved_rev = (
-            payload.expected_revision
-            if payload is not None
-            else expected_revision
+            payload.expected_revision if payload is not None else expected_revision
         )
-        if (
-            resolved_node is None
-            or resolved_lane is None
-            or resolved_rev is None
-        ):
+        if resolved_node is None or resolved_lane is None or resolved_rev is None:
             raise HTTPException(
                 status_code=422,
                 detail="nodeId, lane and expectedRevision are required to clear an engine pin.",
@@ -20049,7 +20435,9 @@ class API:
         # The custom override this adoption may retire is the one in the
         # catalog before the store is asked, so a card replaced while the store
         # request is in flight is never the one retired.
-        override = get_card(requested_model_id) if requested_card_id is not None else None
+        override = (
+            get_card(requested_model_id) if requested_card_id is not None else None
+        )
         result = await self._store_client.request_store_download(
             model_id,
             gguf_file=gguf_file,
@@ -21620,7 +22008,9 @@ class API:
         client = websocket.client
         raw_extra = os.environ.get("SKULK_CORS_ALLOWED_ORIGINS", "")
         allowed = frozenset(
-            origin.strip().rstrip("/") for origin in raw_extra.split(",") if origin.strip()
+            origin.strip().rstrip("/")
+            for origin in raw_extra.split(",")
+            if origin.strip()
         )
         return browser_origin_trusted(
             client.host if client is not None else None,

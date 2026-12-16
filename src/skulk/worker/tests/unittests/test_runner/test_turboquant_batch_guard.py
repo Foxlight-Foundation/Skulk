@@ -174,3 +174,79 @@ def test_builder_uses_dual_mode_for_native_vision(
     assert isinstance(generator.text_generator, BatchGenerator)
     assert isinstance(generator.vision_generator, SequentialGenerator)
     assert not isinstance(generator, BatchGenerator)
+
+
+def test_builder_uses_adaptive_dual_mode_for_single_node_mtp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single-node embedded MTP routes c=1 sequentially and bursts to BatchGenerator."""
+    _, cancel_recv = mp_channel[TaskId]()
+    event_send, _ = mp_channel[Event]()
+
+    monkeypatch.setattr(
+        "skulk.worker.runner.llm_inference.runner.get_kv_cache_backend",
+        lambda: "default",
+    )
+
+    sentinel_mtp = cast(object, {"head": "fake"})
+    builder = Builder(
+        model_id=ModelId("local/qwen3.5-9b-mtp"),
+        event_sender=event_send,
+        cancel_receiver=cancel_recv,
+        inference_model=cast(Model, cast(object, _FakeModel())),
+        tokenizer=cast(TokenizerWrapper, cast(object, _FakeTokenizer())),
+        group=cast(mx.distributed.Group | None, None),
+        mtp_weights=cast(dict[str, mx.array], sentinel_mtp),
+    )
+
+    generator = builder.build()
+
+    assert isinstance(generator, DualModeGenerator)
+    assert generator.prefer_sequential_for_single_text is True
+    assert isinstance(generator.text_generator, BatchGenerator)
+    assert isinstance(generator.vision_generator, SequentialGenerator)
+    assert generator.vision_generator.mtp_weights is sentinel_mtp
+
+
+def test_builder_keeps_sequential_for_multinode_mtp_and_assistant_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-node MTP and assistant-model drafting remain strictly sequential."""
+    _, cancel_recv = mp_channel[TaskId]()
+    event_send, _ = mp_channel[Event]()
+
+    monkeypatch.setattr(
+        "skulk.worker.runner.llm_inference.runner.get_kv_cache_backend",
+        lambda: "default",
+    )
+
+    class _FakeGroup:
+        def rank(self) -> int:
+            return 0
+
+        def size(self) -> int:
+            return 2
+
+    sentinel_mtp = cast(dict[str, mx.array], cast(object, {"head": "fake"}))
+    multinode = Builder(
+        model_id=ModelId("local/qwen3.5-9b-mtp"),
+        event_sender=event_send,
+        cancel_receiver=cancel_recv,
+        inference_model=cast(Model, cast(object, _FakeModel())),
+        tokenizer=cast(TokenizerWrapper, cast(object, _FakeTokenizer())),
+        group=cast(mx.distributed.Group, cast(object, _FakeGroup())),
+        mtp_weights=sentinel_mtp,
+    ).build()
+    assert isinstance(multinode, SequentialGenerator)
+
+    with_assistant = Builder(
+        model_id=ModelId("local/qwen3.5-9b-mtp"),
+        event_sender=event_send,
+        cancel_receiver=cancel_recv,
+        inference_model=cast(Model, cast(object, _FakeModel())),
+        tokenizer=cast(TokenizerWrapper, cast(object, _FakeTokenizer())),
+        group=cast(mx.distributed.Group | None, None),
+        mtp_weights=sentinel_mtp,
+        assistant_model=cast(Model, cast(object, _FakeModel())),
+    ).build()
+    assert isinstance(with_assistant, SequentialGenerator)

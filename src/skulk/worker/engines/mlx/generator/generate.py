@@ -55,8 +55,10 @@ from skulk.worker.engines.mlx.auto_parallel import (
     set_pipeline_queue_sends,
 )
 from skulk.worker.engines.mlx.cache import (
+    MAX_SSM_SNAPSHOTS,
     CacheSnapshot,
     KVPrefixCache,
+    bound_ssm_snapshots,
     buffer_rotating_caches_for_speculation,
     encode_prompt,
     has_non_kv_caches,
@@ -949,13 +951,28 @@ def prefill(
         )
         if has_ssm:
             snapshots.append(snapshot_ssm_states(cache))
+            if len(snapshots) > MAX_SSM_SNAPSHOTS * 2:
+                # Bound recurrent-state memory during very long hybrid-SSM
+                # prefills while always retaining the final two snapshots used
+                # for post-prefill lookahead rollback.
+                head = bound_ssm_snapshots(
+                    snapshots[:-2], max_snapshots=max(1, MAX_SSM_SNAPSHOTS - 2)
+                )
+                snapshots[:] = [*(head or []), *snapshots[-2:]]
 
         if on_prefill_progress is not None:
             on_prefill_progress(processed, total)
 
     is_pipeline = _has_pipeline_communication_layer(model)
 
-    prefill_step_size = 4096
+    # Single-node hybrid SSM/DeltaNet models (e.g. Qwen3.5) cannot trim
+    # ArraysCache backward past a checkpoint, so a 4096-token step left prompts
+    # under 4k with zero intermediate snapshots and 0% shared-prefix reuse.
+    # Stepping at 512 tokens keeps Metal GEMM compute-bound while recording
+    # reference-cloned SSM checkpoints every 512 tokens (bounded in KVPrefixCache).
+    prefill_step_size = (
+        512 if (has_ssm and not is_pipeline and native_pixel_values is None) else 4096
+    )
     effective_prefill_step_size = (
         prefill_step_size // min(4, group_size) if is_pipeline else prefill_step_size
     )
@@ -1191,9 +1208,9 @@ def _stream_generate_without_lookahead(
                 for processor in logits_processors:
                     logits = processor(token_history, logits)
             quantize_cache_fn(prompt_cache)
-            logprobs = logits.astype(mx.float32) - mx.logsumexp(
-                logits.astype(mx.float32), keepdims=True
-            )
+            # Cast logits to float32 once rather than twice per token.
+            logits_f32 = logits.astype(mx.float32)
+            logprobs = logits_f32 - mx.logsumexp(logits_f32, keepdims=True)
             if token_decider:
                 sampled = sampler(logprobs)
                 mx.eval(sampled, logprobs)
@@ -2403,6 +2420,22 @@ def eos_ids_from_tokenizer(tokenizer: TokenizerWrapper) -> list[int]:
     return eos
 
 
+def should_update_prefix_cache(
+    hit: int,
+    hit_ratio: float,
+    task: TextGenerationTaskParams,
+    tokenizer: TokenizerWrapper,
+) -> bool:
+    """Check if a match covers the system prompt and at least half the input."""
+    # Counting instructions re-encodes their text. Most prompts fail one of
+    # the cheap checks, including every cold request and every short chat.
+    return (
+        hit >= 1000
+        and hit_ratio >= _MIN_PREFIX_HIT_RATIO_TO_UPDATE
+        and hit >= system_prompt_token_count(task, tokenizer)
+    )
+
+
 def resolve_mlx_temperature(
     task: TextGenerationTaskParams, *, has_vision: bool
 ) -> float:
@@ -2920,7 +2953,6 @@ def mlx_generate(
         attrs={"prompt_tokens": len(all_prompt_tokens)},
         task_id=trace_task_id,
     )
-    min_prefix_hit_length = max(1000, system_prompt_token_count(task, tokenizer))
 
     vision: VisionResult | None = None
     if task.images and vision_processor is None:
@@ -3721,8 +3753,10 @@ def mlx_generate(
                 task_id=trace_task_id,
                 include_memory=completion_tokens == 1,
             )
-        generated_text_parts.append(out.text)
-        accumulated_text += out.text
+        if kv_prefix_cache is not None:
+            generated_text_parts.append(out.text)
+        if stop_sequences:
+            accumulated_text += out.text
 
         reasoning.add(int(out.token))
 
@@ -3789,7 +3823,7 @@ def mlx_generate(
         if is_done:
             # Log generation stats
             generation_elapsed = time.perf_counter() - generation_start_time
-            generated_tokens = len(generated_text_parts)
+            generated_tokens = completion_tokens
             generation_tps = (
                 generated_tokens / generation_elapsed if generation_elapsed > 0 else 0.0
             )
@@ -3812,9 +3846,8 @@ def mlx_generate(
                     if len(all_prompt_tokens) > 0
                     else 0.0
                 )
-                if matched_index is not None and (
-                    prefix_hit_length >= min_prefix_hit_length
-                    and hit_ratio >= _MIN_PREFIX_HIT_RATIO_TO_UPDATE
+                if matched_index is not None and should_update_prefix_cache(
+                    prefix_hit_length, hit_ratio, task, tokenizer
                 ):
                     record_runner_phase(
                         "kv_cache_lookup",
@@ -3851,6 +3884,8 @@ def mlx_generate(
                         caches,
                         cache_snapshots,
                         media_regions=media_regions,
+                        matched_index=matched_index,
+                        restore_pos=prefix_hit_length,
                     )
 
         if on_generation_token is not None:
