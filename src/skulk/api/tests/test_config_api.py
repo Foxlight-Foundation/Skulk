@@ -808,8 +808,33 @@ def test_served_kv_config_round_trip_and_env_precedence(
     assert eff1["llama_server_kv_cache_type"] == "q8_0"
     assert eff1["vllm_kv_cache_dtype"] == "fp8"
 
-    # Operator-exported launch override is never clobbered by config sync
+    # Replacement PUT omitting served KV fields resets config-derived env to defaults
+    reset_resp = client.put(
+        "/config",
+        json={"config": {"inference": {"served_context_tokens": 32768}}},
+    )
+    assert reset_resp.status_code == 200
+    assert "SKULK_LLAMA_SERVER_KV_CACHE_TYPE" not in os.environ
+    assert "SKULK_VLLM_KV_CACHE_DTYPE" not in os.environ
+    after_reset = _json_object(client.get("/config"))
+    eff_reset = _json_mapping(after_reset["effective"])
+    assert eff_reset["llama_server_kv_cache_type"] == "f16"
+    assert eff_reset["vllm_kv_cache_dtype"] == "auto"
+
+    # SyncConfig omitting inference section also resets config-derived env
+    apply_served_kv_config_to_env(
+        {"llama_server_kv_cache_type": "q8_0", "vllm_kv_cache_dtype": "fp8"}
+    )
+    assert os.environ.get("SKULK_LLAMA_SERVER_KV_CACHE_TYPE") == "q8_0"
+    assert os.environ.get("SKULK_VLLM_KV_CACHE_DTYPE") == "fp8"
+    apply_served_kv_config_to_env({})
+    assert "SKULK_LLAMA_SERVER_KV_CACHE_TYPE" not in os.environ
+    assert "SKULK_VLLM_KV_CACHE_DTYPE" not in os.environ
+
+    # Operator-exported launch override is never clobbered by config sync or omission
     monkeypatch.setenv("SKULK_LLAMA_SERVER_KV_CACHE_TYPE", "q4_0")
     monkeypatch.setenv("_SKULK_LLAMA_SERVER_KV_USER_SET", "1")
     apply_served_kv_config_to_env({"llama_server_kv_cache_type": "f16"})
+    assert os.environ.get("SKULK_LLAMA_SERVER_KV_CACHE_TYPE") == "q4_0"
+    apply_served_kv_config_to_env({})
     assert os.environ.get("SKULK_LLAMA_SERVER_KV_CACHE_TYPE") == "q4_0"

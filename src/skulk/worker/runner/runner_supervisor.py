@@ -262,6 +262,7 @@ class InProcessRunnerHandle:
         self._context_token_limit = context_token_limit
         self._runner_lock = threading.Lock()
         self._runner: _TeardownCapableRunner | None = None
+        self._force_stopped = False
         self._teardown_lock = threading.Lock()
         self._teardown_thread: threading.Thread | None = None
         self._started = False
@@ -321,6 +322,7 @@ class InProcessRunnerHandle:
         # directly on the node's asyncio event loop thread, whereas _teardown_server()
         # waits up to 15s for the external llama-server/vllm subprocess to exit.
         with self._runner_lock:
+            self._force_stopped = True
             runner = self._runner
         with contextlib.suppress(Exception):
             self._task_receiver.close()
@@ -448,6 +450,9 @@ class InProcessRunnerHandle:
                     )
                 with self._runner_lock:
                     self._runner = runner
+                    already_stopped = self._force_stopped
+                if already_stopped:
+                    return
                 runner.main()
                 if self._exitcode is None:
                     self._exitcode = 0

@@ -129,9 +129,7 @@ class AudioCppServer:
         # the runner still admits exactly one generation at a time. Accelerator
         # settings stay fixed so their qualified execution does not change.
         self.threads = (
-            max(1, min(8, (os.process_cpu_count() or 1) - 1))
-            if backend == "cpu"
-            else 1
+            max(1, min(8, (os.process_cpu_count() or 1) - 1)) if backend == "cpu" else 1
         )
         self.work_dir = work_dir
         self.base_url: str | None = None
@@ -139,11 +137,14 @@ class AudioCppServer:
         self._server_job = None
         self._log: BinaryIO | None = None
         self._lock = threading.Lock()
+        self._stopped = threading.Event()
 
     def start(self) -> None:
         """Start the sidecar, requiring a healthy model load before ready."""
         self.work_dir.mkdir(parents=True, exist_ok=True)
         for _ in range(3):
+            if self._stopped.is_set():
+                raise RuntimeError("audio.cpp startup cancelled")
             port = _free_loopback_port()
             config_path = self.work_dir / "server.json"
             config_path.write_text(
@@ -160,15 +161,16 @@ class AudioCppServer:
             )
             self.base_url = f"http://127.0.0.1:{port}"
             log = (self.work_dir / "server.log").open("ab")
-            self._log = log
             command = [str(self.binary), "--config", str(config_path), "--no-ui"]
             env = dict(os.environ)
             if sys.platform == "win32":
                 lib_dir = self.binary.parent.parent / "lib"
                 if lib_dir.is_dir():
                     existing = env.get("PATH", "")
-                    env["PATH"] = f"{lib_dir}{os.pathsep}{existing}" if existing else str(lib_dir)
-                self.process = subprocess.Popen(  # noqa: S603 - pinned executable
+                    env["PATH"] = (
+                        f"{lib_dir}{os.pathsep}{existing}" if existing else str(lib_dir)
+                    )
+                proc = subprocess.Popen(  # noqa: S603 - pinned executable
                     command,
                     cwd=self.work_dir,
                     env=env,
@@ -187,17 +189,26 @@ class AudioCppServer:
                         str(os.getpid()),
                         *command,
                     ]
-                self.process = subprocess.Popen(  # noqa: S603 - pinned executable
+                proc = subprocess.Popen(  # noqa: S603 - pinned executable
                     command,
                     cwd=self.work_dir,
                     env=env,
                     stdout=log,
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
-                    preexec_fn=_parent_death_signal if sys.platform == "linux" else None,
+                    preexec_fn=_parent_death_signal
+                    if sys.platform == "linux"
+                    else None,
                 )
-            self._server_job = bind_server_to_runner_lifetime(self.process)
-            if sys.platform == "win32" and self._server_job is None:
+            job = bind_server_to_runner_lifetime(proc)
+            with self._lock:
+                self.process = proc
+                self._server_job = job
+                self._log = log
+            if self._stopped.is_set():
+                self.teardown()
+                raise RuntimeError("audio.cpp startup cancelled")
+            if sys.platform == "win32" and job is None:
                 self.teardown()
                 raise RuntimeError(
                     "audio.cpp could not be bound to a Windows lifetime job"
@@ -205,21 +216,33 @@ class AudioCppServer:
             deadline = time.monotonic() + _STARTUP_SECONDS
             with httpx.Client(timeout=5.0) as client:
                 while time.monotonic() < deadline:
+                    if self._stopped.is_set():
+                        self.teardown()
+                        raise RuntimeError("audio.cpp startup cancelled")
                     if not self.alive():
                         tail = self.log_tail()
                         self.teardown()
+                        if self._stopped.is_set():
+                            raise RuntimeError("audio.cpp startup cancelled")
                         if "address already in use" in tail.lower():
                             break
                         raise RuntimeError(f"audio.cpp exited during load: {tail}")
                     try:
                         if client.get(f"{self.base_url}/health").status_code == 200:
+                            if self._stopped.is_set():
+                                self.teardown()
+                                raise RuntimeError("audio.cpp startup cancelled")
                             return
                     except httpx.HTTPError:
                         pass
-                    time.sleep(0.5)
+                    if self._stopped.wait(0.5):
+                        self.teardown()
+                        raise RuntimeError("audio.cpp startup cancelled")
                 else:
                     self.teardown()
-                    raise RuntimeError("audio.cpp did not become ready before the load deadline")
+                    raise RuntimeError(
+                        "audio.cpp did not become ready before the load deadline"
+                    )
         raise RuntimeError("audio.cpp could not claim a loopback port")
 
     def alive(self) -> bool:
@@ -231,7 +254,9 @@ class AudioCppServer:
         """Return a bounded diagnostic tail without request bodies."""
         with contextlib.suppress(OSError):
             return "\n".join(
-                (self.work_dir / "server.log").read_text(errors="replace").splitlines()[-30:]
+                (self.work_dir / "server.log")
+                .read_text(errors="replace")
+                .splitlines()[-30:]
             )[-4000:]
         return "(no server log)"
 
@@ -252,13 +277,17 @@ class AudioCppServer:
                     self.teardown()
                     return
 
-        watcher = threading.Thread(target=watch_cancel, name="audio-cpp-cancel", daemon=True)
+        watcher = threading.Thread(
+            target=watch_cancel, name="audio-cpp-cancel", daemon=True
+        )
         watcher.start()
         response = bytearray()
         try:
             with (
                 httpx.Client(timeout=httpx.Timeout(_REQUEST_SECONDS)) as client,
-                client.stream("POST", f"{self.base_url}/v1/tasks/run", json=body) as stream,
+                client.stream(
+                    "POST", f"{self.base_url}/v1/tasks/run", json=body
+                ) as stream,
             ):
                 stream.raise_for_status()
                 for chunk in stream.iter_bytes(1024 * 1024):
@@ -267,7 +296,9 @@ class AudioCppServer:
                         return None
                     if len(response) + len(chunk) > MAX_AUDIO_CPP_RESPONSE_BYTES:
                         self.teardown()
-                        raise ValueError("audio.cpp response exceeds the 90 MiB envelope limit")
+                        raise ValueError(
+                            "audio.cpp response exceeds the 90 MiB envelope limit"
+                        )
                     response.extend(chunk)
             if is_cancelled():
                 self.teardown()
@@ -283,6 +314,7 @@ class AudioCppServer:
 
     def teardown(self) -> None:
         """Terminate this one model server and its process group."""
+        self._stopped.set()
         with self._lock:
             process = self.process
             self.process = None

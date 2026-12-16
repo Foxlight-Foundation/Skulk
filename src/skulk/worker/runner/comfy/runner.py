@@ -16,6 +16,7 @@ import asyncio
 import hashlib
 import os
 import shutil
+import threading
 import time
 from collections.abc import Iterable
 from dataclasses import replace
@@ -180,7 +181,11 @@ def _is_rocm_lane(resolved_backend: str | None) -> bool:
     node advertises itself, so a managed ROCm install never launches without
     the settings it was qualified with.
     """
-    backend = resolved_backend if resolved_backend is not None and "-" in resolved_backend else _local_comfy_backend()
+    backend = (
+        resolved_backend
+        if resolved_backend is not None and "-" in resolved_backend
+        else _local_comfy_backend()
+    )
     return backend is not None and backend.endswith("-rocm")
 
 
@@ -213,7 +218,11 @@ def launch_flags(
             # low-VRAM mode would instead move text encoding onto the CPU.
             return (*CUDA_LAUNCH_FLAGS, "--fast-disk")
         return CUDA_LAUNCH_FLAGS
-    ram = total_ram_bytes if total_ram_bytes is not None else psutil.virtual_memory().total
+    ram = (
+        total_ram_bytes
+        if total_ram_bytes is not None
+        else psutil.virtual_memory().total
+    )
     headroom_gib = max(1, int(ram * ROCM_CACHE_RAM_HEADROOM_FRACTION / 1024**3))
     # Forcing BF16 overrides the LTX audio VAE's FP32-only working dtype;
     # its mel preprocessor returns FP32 and source encoding then fails in
@@ -259,7 +268,9 @@ def _configured_install(resolved_backend: str | None = None) -> tuple[Path, Path
     interpreter_path = Path(interpreter)
     root_path = Path(root)
     if not _is_executable_file(str(interpreter_path)):
-        raise RuntimeError(f"{COMFY_BIN_ENV}={interpreter!r} is not an executable interpreter")
+        raise RuntimeError(
+            f"{COMFY_BIN_ENV}={interpreter!r} is not an executable interpreter"
+        )
     if not (root_path / "main.py").is_file():
         raise RuntimeError(f"{COMFY_ROOT_ENV}={root!r} holds no ComfyUI main.py")
     return interpreter_path, root_path
@@ -272,7 +283,9 @@ def _model_directory(card: ModelCard) -> Path:
     )
 
     root = card.artifact_bundle.root if card.artifact_bundle is not None else None
-    load_directory = build_model_path(ModelId(card.model_id), card.source_revision, root)
+    load_directory = build_model_path(
+        ModelId(card.model_id), card.source_revision, root
+    )
     return artifact_install_directory(load_directory, root)
 
 
@@ -291,7 +304,11 @@ def _companion_search_roots(card: ModelCard) -> tuple[ComfyModelSearchRoot, ...]
     roots: list[ComfyModelSearchRoot] = []
     for repository, revision in card.external_video_companions():
         for item in card.video.companions:
-            if item.repo is None or str(item.repo) != repository or item.revision != revision:
+            if (
+                item.repo is None
+                or str(item.repo) != repository
+                or item.revision != revision
+            ):
                 continue
             found = build_sidecar_path(ModelId(repository), item.path, revision)
             if found is None:
@@ -325,12 +342,18 @@ def _saved_file(outputs: dict[str, Any], node_id: str, output_root: Path) -> Pat
     node_output = cast("dict[str, Any] | None", outputs.get(node_id))
     saved = cast("list[dict[str, Any]]", (node_output or {}).get("images") or [])
     if not saved:
-        raise ComfyRenderError(f"ComfyUI completed the render but node {node_id!r} saved nothing")
+        raise ComfyRenderError(
+            f"ComfyUI completed the render but node {node_id!r} saved nothing"
+        )
     entry = saved[0]
     root = output_root.resolve()
-    candidate = (root / str(entry.get("subfolder") or "") / str(entry.get("filename") or "")).resolve()
+    candidate = (
+        root / str(entry.get("subfolder") or "") / str(entry.get("filename") or "")
+    ).resolve()
     if not candidate.is_relative_to(root) or not candidate.is_file():
-        raise ComfyRenderError(f"ComfyUI reported {entry} for {node_id!r} but no such file exists under the output root")
+        raise ComfyRenderError(
+            f"ComfyUI reported {entry} for {node_id!r} but no such file exists under the output root"
+        )
     return candidate
 
 
@@ -356,7 +379,10 @@ class Runner(ServedConcurrentDispatch):
         self.card: ModelCard = self.shard_metadata.model_card
         self.model_id = self.card.model_id
         self.server: ComfyServer | None = None
-        self.work_dir: Path = SKULK_CACHE_HOME / SKULK_LAUNCH_MARKER_DIR / str(self.runner_id)
+        self._shutdown_event = threading.Event()
+        self.work_dir: Path = (
+            SKULK_CACHE_HOME / SKULK_LAUNCH_MARKER_DIR / str(self.runner_id)
+        )
         self.cancelled_tasks: set[TaskId] = set()
         self.seen: set[TaskId] = set()
         self.current_status: RunnerStatus = RunnerIdle()
@@ -376,11 +402,15 @@ class Runner(ServedConcurrentDispatch):
     def update_status(self, status: RunnerStatus) -> None:
         """Record and publish a runner status."""
         self.current_status = status
-        self.event_sender.send(RunnerStatusUpdated(runner_id=self.runner_id, runner_status=status))
+        self.event_sender.send(
+            RunnerStatusUpdated(runner_id=self.runner_id, runner_status=status)
+        )
 
     def send_task_status(self, task: Task, status: TaskStatus) -> None:
         """Publish a task status transition."""
-        self.event_sender.send(TaskStatusUpdated(task_id=task.task_id, task_status=status))
+        self.event_sender.send(
+            TaskStatusUpdated(task_id=task.task_id, task_status=status)
+        )
 
     def acknowledge_task(self, task: Task) -> None:
         """Tell the supervisor the task was received."""
@@ -389,6 +419,7 @@ class Runner(ServedConcurrentDispatch):
     # --- main loop ------------------------------------------------------------
 
     _generation_kinds = (VideoGeneration,)
+    _shutdown_event: threading.Event | None = None
 
     def main(self) -> None:
         """Serve tasks until shutdown through the shared served-dispatch loop.
@@ -403,10 +434,16 @@ class Runner(ServedConcurrentDispatch):
         """
         self.run_dispatch_loop()
 
+    def _is_shutdown_requested(self) -> bool:
+        return self._shutdown_event is not None and self._shutdown_event.is_set()
+
     def _teardown_server(self) -> None:
-        if self.server is not None:
-            self.server.teardown()
-            self.server = None
+        if self._shutdown_event is not None:
+            self._shutdown_event.set()
+        server = self.server
+        self.server = None
+        if server is not None:
+            server.teardown()
 
     def _ensure_server_alive(self) -> None:
         """Raise if the server the runner should have is gone.
@@ -417,7 +454,9 @@ class Runner(ServedConcurrentDispatch):
         """
         if self.server is None:
             if isinstance(self.current_status, (RunnerReady, RunnerRunning)):
-                raise RuntimeError("the ComfyUI server is not running; log tail:\n(no server)")
+                raise RuntimeError(
+                    "the ComfyUI server is not running; log tail:\n(no server)"
+                )
             return
         if not self.server.alive():
             tail = self.server.log_tail()
@@ -427,11 +466,15 @@ class Runner(ServedConcurrentDispatch):
     def handle_task(self, task: Task) -> None:
         """Apply one task to the runner state machine."""
         match task:
-            case ConnectToGroup() if isinstance(self.current_status, (RunnerIdle, RunnerFailed)):
+            case ConnectToGroup() if isinstance(
+                self.current_status, (RunnerIdle, RunnerFailed)
+            ):
                 self.update_status(RunnerConnecting())
                 self.acknowledge_task(task)
                 self.current_status = RunnerConnected()
-            case LoadModel() if isinstance(self.current_status, (RunnerIdle, RunnerConnected)):
+            case LoadModel() if isinstance(
+                self.current_status, (RunnerIdle, RunnerConnected)
+            ):
                 self.update_status(RunnerLoading())
                 self.acknowledge_task(task)
                 self._load_model()
@@ -445,7 +488,9 @@ class Runner(ServedConcurrentDispatch):
                 self.current_status = RunnerReady()
             case _:
                 # VideoGeneration and Shutdown are the dispatch loop's.
-                raise ValueError(f"unexpected task {type(task).__name__} in state {self.current_status}")
+                raise ValueError(
+                    f"unexpected task {type(task).__name__} in state {self.current_status}"
+                )
 
     def _generate(self, task: Task) -> None:
         """Pool-worker body for one admitted render.
@@ -458,7 +503,9 @@ class Runner(ServedConcurrentDispatch):
         assert isinstance(task, VideoGeneration)
         command_id = task.command_id
         if self._is_cancelled(task.task_id):
-            logger.info(f"comfy engine render skipped (cancelled before it started) for {command_id}")
+            logger.info(
+                f"comfy engine render skipped (cancelled before it started) for {command_id}"
+            )
             return
         self._ensure_server_alive()
         try:
@@ -473,7 +520,11 @@ class Runner(ServedConcurrentDispatch):
             self.event_sender.send(
                 ChunkGenerated(
                     command_id=command_id,
-                    chunk=ErrorChunk(model=self.model_id, finish_reason="error", error_message=str(error)),
+                    chunk=ErrorChunk(
+                        model=self.model_id,
+                        finish_reason="error",
+                        error_message=str(error),
+                    ),
                 )
             )
             shutil.rmtree(SKULK_VIDEO_OUTPUT_DIR / str(command_id), ignore_errors=True)
@@ -488,7 +539,9 @@ class Runner(ServedConcurrentDispatch):
             self._teardown_server()
             raise
         finally:
-            (SKULK_VIDEO_INPUT_DIR / f"_prepared_{command_id}.wav").unlink(missing_ok=True)
+            (SKULK_VIDEO_INPUT_DIR / f"_prepared_{command_id}.wav").unlink(
+                missing_ok=True
+            )
 
     # --- model load -----------------------------------------------------------
 
@@ -499,11 +552,15 @@ class Runner(ServedConcurrentDispatch):
         from skulk.provisioning.comfy_extension import verified_comfy_extension
 
         try:
-            extension = verified_comfy_extension(self.shard_metadata.resolved_engine_build, interpreter, root)
+            extension = verified_comfy_extension(
+                self.shard_metadata.resolved_engine_build, interpreter, root
+            )
         except ValueError as error:
             # Load cannot repair missing engine bytes. Mark this terminal so
             # the worker explains the failed engine rather than crash-looping.
-            raise RuntimeError(f"{ENGINE_UNAVAILABLE_FAILURE_MARKER}: {error}") from error
+            raise RuntimeError(
+                f"{ENGINE_UNAVAILABLE_FAILURE_MARKER}: {error}"
+            ) from error
         model_dir = _model_directory(self.card)
         files = resolve_model_files(self.card)
         weight_files: list[Path] = []
@@ -516,11 +573,17 @@ class Runner(ServedConcurrentDispatch):
             if name is None:
                 continue
             if not (model_dir / folder / name).is_file():
-                raise RuntimeError(f"{self.model_id}: {folder}/{name} is missing from {model_dir}")
+                raise RuntimeError(
+                    f"{self.model_id}: {folder}/{name} is missing from {model_dir}"
+                )
             weight_files.append(model_dir / folder / name)
         self.work_dir.mkdir(parents=True, exist_ok=True)
         extra_paths = self.work_dir / "extra_model_paths.yaml"
-        extra_paths.write_text(extra_model_paths_yaml(model_dir, _companion_search_roots(self.card)))
+        extra_paths.write_text(
+            extra_model_paths_yaml(model_dir, _companion_search_roots(self.card))
+        )
+        if self._is_shutdown_requested():
+            raise RuntimeError("ComfyUI startup cancelled")
         server = ComfyServer(
             interpreter=interpreter,
             root=root,
@@ -537,96 +600,187 @@ class Runner(ServedConcurrentDispatch):
                 model_family=self.card.family,
             ),
         )
-        server.start()
         self.server = server
-        logger.info(f"ComfyUI serving {self.model_id} from {model_dir} at {server.base_url}")
+        if self._is_shutdown_requested():
+            self._teardown_server()
+            raise RuntimeError("ComfyUI startup cancelled")
+        try:
+            server.start()
+        except BaseException:
+            if self.server is server:
+                self.server = None
+                server.teardown()
+            raise
+        logger.info(
+            f"ComfyUI serving {self.model_id} from {model_dir} at {server.base_url}"
+        )
 
     # --- render ---------------------------------------------------------------
 
-    def _render(self, task_id: TaskId, command_id: CommandId, params: VideoGenerationTaskParams) -> None:
+    def _render(
+        self, task_id: TaskId, command_id: CommandId, params: VideoGenerationTaskParams
+    ) -> None:
         server = self.server
         assert server is not None and server.base_url is not None
         started = time.monotonic()
-        render = plan_comfy_render(params, self.card, engine_build=self.shard_metadata.resolved_engine_build)
+        render = plan_comfy_render(
+            params, self.card, engine_build=self.shard_metadata.resolved_engine_build
+        )
         bindings = bind_references(params.references, SKULK_VIDEO_INPUT_DIR)
         output_dir = SKULK_VIDEO_OUTPUT_DIR / str(command_id)
         output_dir.mkdir(parents=True, exist_ok=True)
         if render.motion_tracks is not None:
-            source = next(binding for binding in bindings if binding.spec.role == "motion_tracks")
+            source = next(
+                binding for binding in bindings if binding.spec.role == "motion_tracks"
+            )
             path = SKULK_VIDEO_INPUT_DIR / source.input_name
             if path.stat().st_size > MAX_MOTION_TRACK_BYTES:
                 raise ValueError("Motion Track data exceeds the four-MiB bound")
             tracks = VideoMotionTrackData.model_validate_json(path.read_bytes())
             if tracks.frame_count != render.plan.frame_count:
-                raise ValueError("Motion Track data must match the complete requested frame count")
+                raise ValueError(
+                    "Motion Track data must match the complete requested frame count"
+                )
         if render.union_control is not None:
-            source = next(binding for binding in bindings if binding.spec.role == "control")
+            source = next(
+                binding for binding in bindings if binding.spec.role == "control"
+            )
             # Validate every frame before Comfy materializes the IMAGE batch.
             # Exact alignment avoids an implicit retime, loop or held last frame.
-            prepared = prepare_media_input(server.interpreter, MediaInputRequest(
-                operation="video", source=str(SKULK_VIDEO_INPUT_DIR / source.input_name),
-                duration_seconds=render.plan.frame_count / render.plan.fps,
-                width=render.plan.width, height=render.plan.height, fps=render.plan.fps,
-                maximum_frames=render.plan.frame_count, exact_frames=True,
-            ), output_dir, is_cancelled=lambda: self._is_cancelled(task_id))
+            prepared = prepare_media_input(
+                server.interpreter,
+                MediaInputRequest(
+                    operation="video",
+                    source=str(SKULK_VIDEO_INPUT_DIR / source.input_name),
+                    duration_seconds=render.plan.frame_count / render.plan.fps,
+                    width=render.plan.width,
+                    height=render.plan.height,
+                    fps=render.plan.fps,
+                    maximum_frames=render.plan.frame_count,
+                    exact_frames=True,
+                ),
+                output_dir,
+                is_cancelled=lambda: self._is_cancelled(task_id),
+            )
             if prepared is None:
                 shutil.rmtree(output_dir, ignore_errors=True)
                 return
         if render.editing is not None:
-            source = next(binding for binding in bindings if binding.spec.kind == "video" and binding.spec.role == "source")
-            if render.plan.width * render.plan.height * render.plan.frame_count * 12 > MAX_SOURCE_VIDEO_BYTES:
-                raise ValueError("editing output exceeds the bounded decoded-pixel budget; reduce its size or duration")
-            prepared = prepare_media_input(server.interpreter, MediaInputRequest(
-                operation="video", source=str(SKULK_VIDEO_INPUT_DIR / source.input_name),
-                duration_seconds=render.plan.frame_count / render.plan.fps,
-                width=render.plan.width, height=render.plan.height, fps=render.plan.fps,
-                maximum_frames=render.plan.frame_count,
-                exact_frames=render.editing.operation == "retake",
-                require_audio=render.plan.audio and not render.editing.regenerate_audio,
-            ), output_dir, is_cancelled=lambda: self._is_cancelled(task_id))
+            source = next(
+                binding
+                for binding in bindings
+                if binding.spec.kind == "video" and binding.spec.role == "source"
+            )
+            if (
+                render.plan.width * render.plan.height * render.plan.frame_count * 12
+                > MAX_SOURCE_VIDEO_BYTES
+            ):
+                raise ValueError(
+                    "editing output exceeds the bounded decoded-pixel budget; reduce its size or duration"
+                )
+            prepared = prepare_media_input(
+                server.interpreter,
+                MediaInputRequest(
+                    operation="video",
+                    source=str(SKULK_VIDEO_INPUT_DIR / source.input_name),
+                    duration_seconds=render.plan.frame_count / render.plan.fps,
+                    width=render.plan.width,
+                    height=render.plan.height,
+                    fps=render.plan.fps,
+                    maximum_frames=render.plan.frame_count,
+                    exact_frames=render.editing.operation == "retake",
+                    require_audio=render.plan.audio
+                    and not render.editing.regenerate_audio,
+                ),
+                output_dir,
+                is_cancelled=lambda: self._is_cancelled(task_id),
+            )
             if prepared is None:
                 shutil.rmtree(output_dir, ignore_errors=True)
                 return
             if prepared.audio_channels not in (None, 1, 2):
-                raise ValueError("LTX temporal editing requires mono or stereo source audio")
-            if render.editing.operation == "extend" and prepared.frames >= render.plan.frame_count:
-                raise ValueError("extension output must exceed the complete source clip")
+                raise ValueError(
+                    "LTX temporal editing requires mono or stereo source audio"
+                )
+            if (
+                render.editing.operation == "extend"
+                and prepared.frames >= render.plan.frame_count
+            ):
+                raise ValueError(
+                    "extension output must exceed the complete source clip"
+                )
             render = replace(render, source_frames=prepared.frames)
         if render.inpainting is not None:
             from skulk.worker.runner.comfy.inpaint_input import prepare_inpaint_media
 
-            def prepare_inpaint(request: MediaInputRequest) -> VerifiedMediaInput | None:
-                return prepare_media_input(server.interpreter, request, output_dir, is_cancelled=lambda: self._is_cancelled(task_id))
+            def prepare_inpaint(
+                request: MediaInputRequest,
+            ) -> VerifiedMediaInput | None:
+                return prepare_media_input(
+                    server.interpreter,
+                    request,
+                    output_dir,
+                    is_cancelled=lambda: self._is_cancelled(task_id),
+                )
 
-            facts = prepare_inpaint_media(render.plan, render.inpainting, bindings, SKULK_VIDEO_INPUT_DIR, prepare=prepare_inpaint)
+            facts = prepare_inpaint_media(
+                render.plan,
+                render.inpainting,
+                bindings,
+                SKULK_VIDEO_INPUT_DIR,
+                prepare=prepare_inpaint,
+            )
             if facts is None:
                 shutil.rmtree(output_dir, ignore_errors=True)
                 return
             render = replace(render, inpaint_inputs=facts)
         if params.audio_conditioning is not None:
-            source = next(binding for binding in bindings if binding.spec.kind == "audio")
+            source = next(
+                binding for binding in bindings if binding.spec.kind == "audio"
+            )
             destination = SKULK_VIDEO_INPUT_DIR / f"_prepared_{command_id}.wav"
-            prepared = prepare_media_input(server.interpreter, MediaInputRequest(
-                operation="audio", source=str(SKULK_VIDEO_INPUT_DIR / source.input_name),
-                destination=str(destination), start_seconds=params.audio_conditioning.start_seconds,
-                duration_seconds=render.plan.frame_count / render.plan.fps,
-            ), output_dir, is_cancelled=lambda: self._is_cancelled(task_id))
+            prepared = prepare_media_input(
+                server.interpreter,
+                MediaInputRequest(
+                    operation="audio",
+                    source=str(SKULK_VIDEO_INPUT_DIR / source.input_name),
+                    destination=str(destination),
+                    start_seconds=params.audio_conditioning.start_seconds,
+                    duration_seconds=render.plan.frame_count / render.plan.fps,
+                ),
+                output_dir,
+                is_cancelled=lambda: self._is_cancelled(task_id),
+            )
             if prepared is None:
                 shutil.rmtree(output_dir, ignore_errors=True)
                 return
-            bindings = tuple(replace(binding, input_name=destination.name) if binding is source else binding for binding in bindings)
+            bindings = tuple(
+                replace(binding, input_name=destination.name)
+                if binding is source
+                else binding
+                for binding in bindings
+            )
         prompt = build_prompt(render, params, bindings, str(command_id))
         logger.info(
             f"comfy engine rendering {render.mode.value} {render.plan.frame_count} frames at "
             f"{render.plan.width}x{render.plan.height} over {render.plan.steps} steps for {command_id}"
         )
 
-        def progress(stage: VideoStage, step: int | None, total_steps: int | None, fraction: float) -> None:
+        def progress(
+            stage: VideoStage,
+            step: int | None,
+            total_steps: int | None,
+            fraction: float,
+        ) -> None:
             self.event_sender.send(
                 ChunkGenerated(
                     command_id=command_id,
                     chunk=VideoChunk(
-                        model=self.model_id, stage=stage, step=step, total_steps=total_steps, progress=fraction
+                        model=self.model_id,
+                        stage=stage,
+                        step=step,
+                        total_steps=total_steps,
+                        progress=fraction,
                     ),
                 )
             )
@@ -652,7 +806,9 @@ class Runner(ServedConcurrentDispatch):
             steps=render.steps,
             seconds_per_step=result.sampling_seconds / max(1, steps_done),
             total_generation_time=time.monotonic() - started,
-            engine=render.engine_settings().model_copy(update={"frame_count": manifest.frame_count}),
+            engine=render.engine_settings().model_copy(
+                update={"frame_count": manifest.frame_count}
+            ),
         )
         self.event_sender.send(
             ChunkGenerated(
@@ -668,7 +824,9 @@ class Runner(ServedConcurrentDispatch):
             )
         )
 
-    def _collect_output(self, result: RenderResult, render: ComfyRenderPlan, output_dir: Path) -> VideoOutputManifest:
+    def _collect_output(
+        self, result: RenderResult, render: ComfyRenderPlan, output_dir: Path
+    ) -> VideoOutputManifest:
         """Move ComfyUI's files onto the names the worker streams, and describe them."""
         container = _saved_file(result.outputs, NODE_SAVE_VIDEO, SKULK_VIDEO_OUTPUT_DIR)
         final = output_dir / VIDEO_OUTPUT_FILENAME
@@ -677,7 +835,9 @@ class Runner(ServedConcurrentDispatch):
         frame = _saved_file(result.outputs, NODE_SAVE_THUMBNAIL, SKULK_VIDEO_OUTPUT_DIR)
         thumbnail = output_dir / VIDEO_THUMBNAIL_FILENAME
         with Image.open(frame) as image:
-            image.convert("RGB").save(thumbnail, format="JPEG", quality=_THUMBNAIL_QUALITY)
+            image.convert("RGB").save(
+                thumbnail, format="JPEG", quality=_THUMBNAIL_QUALITY
+            )
         frame.unlink(missing_ok=True)
         thumbnail_sha256, thumbnail_size = _sha256_and_size(thumbnail)
         plan = render.plan
@@ -687,7 +847,13 @@ class Runner(ServedConcurrentDispatch):
 
             server = self.server
             assert server is not None
-            actual = probe_video_output(final, plan, codec=render.codec, interpreter=server.interpreter, minimum_frames=render.minimum_frames)
+            actual = probe_video_output(
+                final,
+                plan,
+                codec=render.codec,
+                interpreter=server.interpreter,
+                minimum_frames=render.minimum_frames,
+            )
             actual_frames, actual_seconds = actual.frame_count, actual.seconds
         return VideoOutputManifest(
             sha256=sha256,

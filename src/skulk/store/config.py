@@ -861,30 +861,46 @@ def apply_served_kv_config_to_env(
 ) -> None:
     """Promote ``llama_server_kv_cache_type`` and ``vllm_kv_cache_dtype`` into env.
 
-    Respects operator-supplied launch overrides stamped by
-    ``stamp_served_kv_env_provenance()``. Unrecognized values are ignored.
+    Replacement-style config updates (``PUT /config`` and cluster
+    ``SyncConfig``) omit fields that return to their schema defaults; missing
+    or ``None`` keys therefore resolve to ``LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE``
+    / ``VLLM_DEFAULT_KV_CACHE_DTYPE`` and clear any previously config-promoted
+    env value. Operator-supplied launch overrides stamped by
+    ``stamp_served_kv_env_provenance()`` are never modified. Unrecognized
+    non-empty values are ignored.
     """
-    if inference is None:
-        return
     if isinstance(inference, InferenceConfig):
         raw_llama: object = inference.llama_server_kv_cache_type
         raw_vllm: object = inference.vllm_kv_cache_dtype
+    elif inference is None:
+        raw_llama = LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE
+        raw_vllm = VLLM_DEFAULT_KV_CACHE_DTYPE
     else:
         raw_llama = inference.get("llama_server_kv_cache_type")
+        if raw_llama is None:
+            raw_llama = LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE
         raw_vllm = inference.get("vllm_kv_cache_dtype")
+        if raw_vllm is None:
+            raw_vllm = VLLM_DEFAULT_KV_CACHE_DTYPE
 
     if (
         isinstance(raw_llama, str)
         and raw_llama in LLAMA_SERVER_KV_CACHE_TYPES
         and not os.environ.get(_LLAMA_SERVER_KV_USER_SET_ENV)
     ):
-        os.environ[LLAMA_SERVER_KV_CACHE_TYPE_ENV] = raw_llama
+        if raw_llama == LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE:
+            os.environ.pop(LLAMA_SERVER_KV_CACHE_TYPE_ENV, None)
+        else:
+            os.environ[LLAMA_SERVER_KV_CACHE_TYPE_ENV] = raw_llama
     if (
         isinstance(raw_vllm, str)
         and raw_vllm in VLLM_KV_CACHE_DTYPES
         and not os.environ.get(_VLLM_KV_USER_SET_ENV)
     ):
-        os.environ[VLLM_KV_CACHE_DTYPE_ENV] = raw_vllm
+        if raw_vllm == VLLM_DEFAULT_KV_CACHE_DTYPE:
+            os.environ.pop(VLLM_KV_CACHE_DTYPE_ENV, None)
+        else:
+            os.environ[VLLM_KV_CACHE_DTYPE_ENV] = raw_vllm
 
 
 @final

@@ -24,6 +24,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -207,18 +208,27 @@ class ComfyServer:
     process: subprocess.Popen[bytes] | None = None
     _log: BinaryIO | None = field(default=None, repr=False)
     _windows_job: _ClosableJob | None = field(default=None, repr=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _stopped: threading.Event = field(default_factory=threading.Event, repr=False)
 
     def start(self) -> None:
         """Spawn the server and wait for it to answer, retrying a lost port race."""
         for attempt in range(1, _PORT_COLLISION_ATTEMPTS + 1):
+            if self._stopped.is_set():
+                raise RuntimeError("ComfyUI startup cancelled")
             self._spawn()
             try:
                 self._await_health()
+                if self._stopped.is_set():
+                    raise RuntimeError("ComfyUI startup cancelled")
                 if self.trusted_extension is not None:
                     self._await_extension_schema()
+                if self._stopped.is_set():
+                    raise RuntimeError("ComfyUI startup cancelled")
             except RuntimeError as error:
                 lost_race = (
-                    _ADDRESS_IN_USE_MARKER in str(error).lower()
+                    not self._stopped.is_set()
+                    and _ADDRESS_IN_USE_MARKER in str(error).lower()
                     and attempt < _PORT_COLLISION_ATTEMPTS
                 )
                 if not lost_race:
@@ -227,7 +237,7 @@ class ComfyServer:
                 logger.warning(
                     f"ComfyUI lost a port race on startup (attempt {attempt}/{_PORT_COLLISION_ATTEMPTS}); retrying"
                 )
-                self.teardown()
+                self._teardown_process()
                 continue
             except (httpx.HTTPError, ValueError) as error:
                 # A failed extension schema/protocol probe happens after
@@ -238,6 +248,8 @@ class ComfyServer:
             return
 
     def _spawn(self) -> None:
+        if self._stopped.is_set():
+            raise RuntimeError("ComfyUI startup cancelled")
         port = pick_free_port()
         self.base_url = f"http://127.0.0.1:{port}"
         for directory in (
@@ -260,9 +272,10 @@ class ComfyServer:
             trusted_extension=self.trusted_extension,
         )
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        self._log = open(self.log_path, "wb")  # noqa: SIM115 - closed in teardown
+        log = open(self.log_path, "wb")  # noqa: SIM115 - closed in teardown
         env = server_environment(self.interpreter)
         logger.info(f"spawning ComfyUI: {' '.join(args)} (log={self.log_path})")
+        windows_job: _ClosableJob | None = None
         if sys.platform == "win32":
             from skulk.utils.process_groups import (
                 WINDOWS_CREATE_SUSPENDED,
@@ -270,50 +283,70 @@ class ComfyServer:
             )
             from skulk.worker.runner._windows_job import attach_kill_on_close_job
 
-            self.process = subprocess.Popen(
+            proc = subprocess.Popen(
                 args,
                 cwd=self.root,
-                stdout=self._log,
+                stdout=log,
                 stderr=subprocess.STDOUT,
                 env=env,
                 creationflags=(
                     subprocess.CREATE_NEW_PROCESS_GROUP | WINDOWS_CREATE_SUSPENDED
                 ),
             )
-            self._windows_job = attach_kill_on_close_job(self.process)
-            if self._windows_job is None:
+            windows_job = attach_kill_on_close_job(proc)
+            with self._lock:
+                self.process = proc
+                self._windows_job = windows_job
+                self._log = log
+            if self._stopped.is_set():
+                self.teardown()
+                raise RuntimeError("ComfyUI startup cancelled")
+            if windows_job is None:
                 self.teardown()
                 raise RuntimeError(
                     "failed to attach ComfyUI server to a Windows kill-on-close Job Object"
                 )
             try:
-                resume_windows_process(self.process)
+                resume_windows_process(proc)
             except BaseException:
                 self.teardown()
                 raise
         else:
-            self.process = subprocess.Popen(
+            proc = subprocess.Popen(
                 args,
                 cwd=self.root,
-                stdout=self._log,
+                stdout=log,
                 stderr=subprocess.STDOUT,
                 env=env,
                 preexec_fn=_set_pdeathsig,
                 start_new_session=True,
             )
+            with self._lock:
+                self.process = proc
+                self._log = log
+            if self._stopped.is_set():
+                self.teardown()
+                raise RuntimeError("ComfyUI startup cancelled")
 
     def alive(self) -> bool:
         """Whether the server process is still running."""
-        return self.process is not None and self.process.poll() is None
+        with self._lock:
+            return self.process is not None and self.process.poll() is None
 
     def _await_health(self) -> None:
-        assert self.process is not None and self.base_url is not None
+        assert self.base_url is not None
         deadline = time.monotonic() + _HEALTH_DEADLINE_SECONDS
         with httpx.Client(timeout=5.0) as client:
             while time.monotonic() < deadline:
-                if self.process.poll() is not None:
+                if self._stopped.is_set():
+                    raise RuntimeError("ComfyUI startup cancelled")
+                with self._lock:
+                    process = self.process
+                if process is None:
+                    raise RuntimeError("ComfyUI startup cancelled")
+                if process.poll() is not None:
                     raise RuntimeError(
-                        f"ComfyUI exited during startup (code {self.process.returncode}); "
+                        f"ComfyUI exited during startup (code {process.returncode}); "
                         f"log tail:\n{self.log_tail()}"
                     )
                 try:
@@ -321,7 +354,8 @@ class ComfyServer:
                         return
                 except httpx.HTTPError:
                     pass
-                time.sleep(1.0)
+                if self._stopped.wait(1.0):
+                    raise RuntimeError("ComfyUI startup cancelled")
         raise RuntimeError(
             f"ComfyUI did not answer within {_HEALTH_DEADLINE_SECONDS:.0f}s; log tail:\n{self.log_tail()}"
         )
@@ -422,14 +456,18 @@ class ComfyServer:
             return "(no log)"
         return "\n".join(text.splitlines()[-lines:])
 
-    def teardown(self) -> None:
-        """Stop the server and its whole process group; always safe to call."""
-        job = self._windows_job
-        self._windows_job = None
+    def _teardown_process(self) -> None:
+        """Stop the current process/job/log without marking this server stopped."""
+        with self._lock:
+            job = self._windows_job
+            self._windows_job = None
+            process = self.process
+            self.process = None
+            log = self._log
+            self._log = None
         if job is not None:
             with contextlib.suppress(Exception):
                 job.close()
-        process = self.process
         if process is not None:
             try:
                 if process.poll() is None:
@@ -451,11 +489,14 @@ class ComfyServer:
                                 process.wait(timeout=5)
             except Exception:  # noqa: BLE001 - teardown is best-effort
                 pass
-            self.process = None
-        if self._log is not None:
+        if log is not None:
             with contextlib.suppress(Exception):
-                self._log.close()
-            self._log = None
+                log.close()
+
+    def teardown(self) -> None:
+        """Stop the server and its whole process group; always safe to call."""
+        self._stopped.set()
+        self._teardown_process()
 
 
 @dataclass(frozen=True, slots=True)

@@ -23,6 +23,7 @@ import signal
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import IO, final
@@ -124,6 +125,8 @@ class Runner:
         self.bind_port = int(port)
         self.runner_id = bound_instance.bound_runner_id
         self.server_proc: subprocess.Popen[bytes] | None = None
+        self._proc_lock = threading.Lock()
+        self._shutdown_event = threading.Event()
         self._server_job = None
         self.server_log: IO[bytes] | None = None
         self.server_log_path: Path | None = None
@@ -268,10 +271,12 @@ class Runner:
         # Capture server output to a log file (mirrors the served runner) so a
         # failed bind / missing shared lib is diagnosable instead of a bare
         # exit code.
+        if self._shutdown_event.is_set():
+            raise RuntimeError("ggml-rpc-server startup cancelled")
         self.server_log_path = (
             Path(tempfile.gettempdir()) / f"skulk-rpc-donor-{self.runner_id}.log"
         )
-        self.server_log = self.server_log_path.open("ab")
+        log = self.server_log_path.open("ab")
         logger.info(
             "launching ggml-rpc-server: "
             + " ".join(cmd)
@@ -282,9 +287,9 @@ class Runner:
             if system == "Windows"
             else 0
         )
-        self.server_proc = subprocess.Popen(  # noqa: S603 - args built here, not user input
+        proc = subprocess.Popen(  # noqa: S603 - args built here, not user input
             cmd,
-            stdout=self.server_log,
+            stdout=log,
             stderr=subprocess.STDOUT,
             env=env,
             creationflags=creationflags,
@@ -292,16 +297,29 @@ class Runner:
                 _set_pdeathsig if system == "Linux" else None
             ),
         )
-        self._server_job = bind_server_to_runner_lifetime(self.server_proc)
+        job = bind_server_to_runner_lifetime(proc)
+        with self._proc_lock:
+            self.server_log = log
+            self.server_proc = proc
+            self._server_job = job
+        if self._shutdown_event.is_set():
+            self._teardown_server()
+            raise RuntimeError("ggml-rpc-server startup cancelled")
 
     def _await_listening(self) -> None:
         """Poll the bound endpoint until it accepts a TCP connection."""
         deadline = time.monotonic() + _HEALTH_DEADLINE_SECONDS
         while time.monotonic() < deadline:
-            if self.server_proc is not None and self.server_proc.poll() is not None:
+            if self._shutdown_event.is_set():
+                raise RuntimeError("ggml-rpc-server startup cancelled")
+            with self._proc_lock:
+                proc = self.server_proc
+            if proc is None:
+                raise RuntimeError("ggml-rpc-server startup cancelled")
+            if proc.poll() is not None:
                 raise RuntimeError(
                     "ggml-rpc-server exited during startup "
-                    f"(code {self.server_proc.returncode}); log tail:\n"
+                    f"(code {proc.returncode}); log tail:\n"
                     f"{self._server_log_tail()}"
                 )
             try:
@@ -310,7 +328,8 @@ class Runner:
                 ):
                     return
             except OSError:
-                time.sleep(_HEALTH_POLL_SECONDS)
+                if self._shutdown_event.wait(_HEALTH_POLL_SECONDS):
+                    raise RuntimeError("ggml-rpc-server startup cancelled") from None
         raise RuntimeError(
             f"ggml-rpc-server did not accept connections on "
             f"{self.bind_host}:{self.bind_port} within "
@@ -329,8 +348,14 @@ class Runner:
 
     def _teardown_server(self) -> None:
         """Terminate the RPC server: SIGTERM, then SIGKILL after a grace."""
-        proc = self.server_proc
-        self.server_proc = None
+        self._shutdown_event.set()
+        with self._proc_lock:
+            proc = self.server_proc
+            self.server_proc = None
+            job = self._server_job
+            self._server_job = None
+            log = self.server_log
+            self.server_log = None
         if proc is not None and proc.poll() is None:
             proc.terminate()
             try:
@@ -341,11 +366,9 @@ class Runner:
                     _ = proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     logger.error("ggml-rpc-server did not die after SIGKILL")
-        if self._server_job is not None:
+        if job is not None:
             with contextlib.suppress(Exception):
-                self._server_job.close()
-            self._server_job = None
-        if self.server_log is not None:
+                job.close()
+        if log is not None:
             with contextlib.suppress(Exception):
-                self.server_log.close()
-            self.server_log = None
+                log.close()

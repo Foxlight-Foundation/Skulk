@@ -76,6 +76,7 @@ class Runner(ServedConcurrentDispatch):
 
     _generation_kinds = (ImageGeneration, ImageEdits)
     _teardown_before_pool_drain = True
+    _shutdown_event: threading.Event | None = None
 
     def __init__(
         self,
@@ -93,6 +94,7 @@ class Runner(ServedConcurrentDispatch):
         self.runner_id = bound_instance.bound_runner_id
         self.card = self.shard_metadata.model_card
         self.server: NativeImageServer | None = None
+        self._shutdown_event = threading.Event()
         self.current_status: RunnerStatus = RunnerIdle()
         self.seen: set[TaskId] = set()
         self.cancelled_tasks: set[TaskId] = set()
@@ -123,11 +125,16 @@ class Runner(ServedConcurrentDispatch):
         """Run serial lifecycle and image dispatch until shutdown or producer failure."""
         self.run_dispatch_loop()
 
+    def _is_shutdown_requested(self) -> bool:
+        return self._shutdown_event is not None and self._shutdown_event.is_set()
+
     def _teardown_server(self) -> None:
+        if self._shutdown_event is not None:
+            self._shutdown_event.set()
         server = self.server
+        self.server = None
         if server is not None:
             server.close()
-            self.server = None
 
     def _ensure_server_alive(self) -> None:
         if self.server is not None:
@@ -175,19 +182,32 @@ class Runner(ServedConcurrentDispatch):
 
                 observed = probe_native_image(Path(binary))
                 if observed.build_identity != build:
-                    raise ValueError("native image executable differs from the placed build")
+                    raise ValueError(
+                        "native image executable differs from the placed build"
+                    )
                 if not native_image_build_supports_family(
-                    build, self.card.image.family, {build: observed.model_families},
+                    build,
+                    self.card.image.family,
+                    {build: observed.model_families},
                 ):
-                    raise ValueError("native image build predates the selected model family")
+                    raise ValueError(
+                        "native image build predates the selected model family"
+                    )
+                if self._is_shutdown_requested():
+                    raise RuntimeError("native image server startup cancelled")
                 self.work_dir.mkdir(parents=True, exist_ok=True)
-                self.server = NativeImageServer(
+                server = NativeImageServer(
                     Path(binary),
                     build,
                     backend,
                     native_component_arguments(self.card, backend=backend),
                     self.work_dir / "native.log",
+                    cancel_event=self._shutdown_event,
                 )
+                self.server = server
+                if self._is_shutdown_requested():
+                    self._teardown_server()
+                    raise RuntimeError("native image server startup cancelled")
                 self.current_status = RunnerLoaded()
             case StartWarmup() if isinstance(self.current_status, RunnerLoaded):
                 self.update_status(RunnerWarmingUp())

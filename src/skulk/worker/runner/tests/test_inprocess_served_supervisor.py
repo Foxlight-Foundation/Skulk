@@ -534,3 +534,220 @@ def test_served_concurrent_dispatch_propagates_scoped_diagnostics() -> None:
         except (ClosedResourceError, EndOfStream):
             break
     assert any(u.event == "pool_worker_diag" for u in updates)
+
+
+def test_audio_cpp_and_comfy_startup_interruptible_on_teardown(
+    tmp_path: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teardown during blocking startup interrupts audio.cpp and ComfyUI immediately."""
+    import subprocess
+    import time
+    from pathlib import Path
+
+    from skulk.shared.models.model_cards import (
+        MusicCardConfig,
+        MusicLyricRequirement,
+        MusicModelFamily,
+    )
+    from skulk.worker.runner.audio_cpp.server import AudioCppServer
+    from skulk.worker.runner.comfy.server import ComfyServer
+
+    root = Path(str(tmp_path))
+
+    class _FakeProc:
+        pid = 999999
+        returncode: int | None = None
+
+        def __init__(self) -> None:
+            self.killed = False
+
+        def poll(self) -> int | None:
+            return 0 if self.killed else None
+
+        def terminate(self) -> None:
+            self.killed = True
+            self.returncode = -15
+
+        def kill(self) -> None:
+            self.killed = True
+            self.returncode = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            self.killed = True
+            return -15
+
+    # 1. AudioCppServer.start() interrupted by teardown() during readiness wait
+    audio_proc = _FakeProc()
+    audio_spawned = threading.Event()
+
+    def _fake_audio_popen(*args: object, **kwargs: object) -> _FakeProc:
+        del args, kwargs
+        audio_spawned.set()
+        return audio_proc
+
+    def _no_job(_proc: object) -> None:
+        return None
+
+    import skulk.worker.runner.audio_cpp.server as audio_server_mod
+
+    monkeypatch.setattr(subprocess, "Popen", _fake_audio_popen)
+    monkeypatch.setattr(audio_server_mod, "bind_server_to_runner_lifetime", _no_job)
+    audio_srv = AudioCppServer(
+        binary=root / "audio-server",
+        model_specs=root / "specs.json",
+        model_dir=root / "model",
+        music=MusicCardConfig(
+            family=MusicModelFamily.AceStep15,
+            lyrics=MusicLyricRequirement.Optional,
+            min_seconds=10,
+            max_seconds=60,
+        ),
+        backend="cpu",
+        work_dir=root / "audio_work",
+    )
+    audio_errors: list[BaseException] = []
+
+    def _run_audio() -> None:
+        try:
+            audio_srv.start()
+        except BaseException as exc:  # noqa: BLE001
+            audio_errors.append(exc)
+
+    t_audio = threading.Thread(target=_run_audio, daemon=True)
+    t_audio.start()
+    assert audio_spawned.wait(timeout=2.0)
+    t0 = time.monotonic()
+    audio_srv.teardown()
+    t_audio.join(timeout=3.0)
+    assert not t_audio.is_alive()
+    assert time.monotonic() - t0 < 2.5
+    assert audio_errors and "cancelled" in str(audio_errors[0]).lower()
+
+    # 2. ComfyServer.start() interrupted by teardown() during health wait
+    comfy_proc = _FakeProc()
+    comfy_spawned = threading.Event()
+
+    def _fake_comfy_popen(*args: object, **kwargs: object) -> _FakeProc:
+        del args, kwargs
+        comfy_spawned.set()
+        return comfy_proc
+
+    def _fake_signal_group(proc: _FakeProc, _sig: int) -> None:
+        proc.terminate()
+
+    import skulk.worker.runner.comfy.server as comfy_server_mod
+
+    monkeypatch.setattr(subprocess, "Popen", _fake_comfy_popen)
+    monkeypatch.setattr(comfy_server_mod, "_signal_group", _fake_signal_group)
+    comfy_srv = ComfyServer(
+        interpreter=root / "python",
+        root=root / "comfy",
+        extra_model_paths=root / "extra.yaml",
+        input_dir=root / "in",
+        output_dir=root / "out",
+        temp_dir=root / "tmp",
+        user_dir=root / "usr",
+        log_path=root / "comfy.log",
+    )
+    comfy_errors: list[BaseException] = []
+
+    def _run_comfy() -> None:
+        try:
+            comfy_srv.start()
+        except BaseException as exc:  # noqa: BLE001
+            comfy_errors.append(exc)
+
+    t_comfy = threading.Thread(target=_run_comfy, daemon=True)
+    t_comfy.start()
+    assert comfy_spawned.wait(timeout=2.0)
+    t1 = time.monotonic()
+    comfy_srv.teardown()
+    t_comfy.join(timeout=3.0)
+    assert not t_comfy.is_alive()
+    assert time.monotonic() - t1 < 2.5
+    assert comfy_proc.killed
+    assert comfy_errors and "cancelled" in str(comfy_errors[0]).lower()
+
+
+def test_native_image_server_startup_interruptible_via_cancel_event(
+    tmp_path: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NativeImageServer.__init__ aborts and cleans up child when cancel_event fires."""
+    import subprocess
+    import time
+    from pathlib import Path
+
+    from skulk.provisioning.stable_diffusion_cpp import NativeImageProbe
+    from skulk.worker.runner.stable_diffusion_cpp import server as sd_server_mod
+
+    root = Path(str(tmp_path))
+    spawned = threading.Event()
+    killed = threading.Event()
+
+    class _FakeProc:
+        pid = 999998
+
+        def poll(self) -> int | None:
+            return -15 if killed.is_set() else None
+
+        def terminate(self) -> None:
+            killed.set()
+
+        def kill(self) -> None:
+            killed.set()
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            killed.set()
+            return -15
+
+    def _fake_popen(*args: object, **kwargs: object) -> _FakeProc:
+        del args, kwargs
+        spawned.set()
+        return _FakeProc()
+
+    probe = NativeImageProbe(
+        source_revision="a" * 40,
+        binary_sha256="b" * 64,
+        devices=("vulkan0",),
+        computes=("vulkan",),
+    )
+
+    def _fake_probe(_binary: Path) -> NativeImageProbe:
+        return probe
+
+    def _no_job(_proc: object) -> None:
+        return None
+
+    monkeypatch.setattr(sd_server_mod, "probe_native_image", _fake_probe)
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(sd_server_mod, "bind_server_to_runner_lifetime", _no_job)
+
+    cancel = threading.Event()
+    errors: list[BaseException] = []
+
+    def _run() -> None:
+        try:
+            sd_server_mod.NativeImageServer(
+                root / "sd-server",
+                probe.build_identity,
+                "stable_diffusion_cpp-vulkan",
+                (),
+                root / "native.log",
+                cancel_event=cancel,
+            )
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+    assert spawned.wait(timeout=2.0)
+    t0 = time.monotonic()
+    cancel.set()
+    thread.join(timeout=3.0)
+    assert not thread.is_alive()
+    assert time.monotonic() - t0 < 2.5
+    assert errors and "cancelled" in str(errors[0]).lower()
