@@ -1,12 +1,13 @@
 import contextlib
 import multiprocessing as mp
+import queue
+import threading
 from collections import deque
 from dataclasses import dataclass, field
 from math import inf
-from multiprocessing.synchronize import Event
 from queue import Empty, Full
 from types import TracebackType
-from typing import Any, Final, Self, cast
+from typing import Any, Final, Protocol, Self, cast
 
 from anyio import (
     CapacityLimiter,
@@ -102,8 +103,43 @@ class _MpEndOfStream:
     pass
 
 
+class _QueueLike[T](Protocol):
+    def put(self, obj: T, block: bool = True, timeout: float | None = None) -> None: ...
+    def put_nowait(self, obj: T) -> None: ...
+    def get(self, block: bool = True, timeout: float | None = None) -> T: ...
+    def close(self) -> None: ...
+    def join_thread(self) -> None: ...
+
+
+class _EventLike(Protocol):
+    def is_set(self) -> bool: ...
+    def set(self) -> None: ...
+
+
+class _LocalQueue[T]:
+    """Thread-safe in-process queue matching the ``mp.Queue`` surface without pickling."""
+
+    def __init__(self, maxsize: int = 0) -> None:
+        self._q: queue.Queue[T] = queue.Queue(maxsize=maxsize)
+
+    def put(self, obj: T, block: bool = True, timeout: float | None = None) -> None:
+        self._q.put(obj, block=block, timeout=timeout)
+
+    def put_nowait(self, obj: T) -> None:
+        self._q.put_nowait(obj)
+
+    def get(self, block: bool = True, timeout: float | None = None) -> T:
+        return self._q.get(block=block, timeout=timeout)
+
+    def close(self) -> None:
+        return None
+
+    def join_thread(self) -> None:
+        return None
+
+
 class MpState[T]:
-    def __init__(self, max_buffer_size: float):
+    def __init__(self, max_buffer_size: float, *, in_process: bool = False):
         if max_buffer_size == inf:
             max_buffer_size = 0
         assert isinstance(max_buffer_size, int), (
@@ -111,8 +147,14 @@ class MpState[T]:
         )
 
         self.max_buffer_size: float = max_buffer_size
-        self.buffer: mp.Queue[T | _MpEndOfStream] = mp.Queue(max_buffer_size)
-        self.closed: Event = mp.Event()
+        if in_process:
+            self.buffer: _QueueLike[T | _MpEndOfStream] = _LocalQueue(max_buffer_size)
+            self.closed: _EventLike = threading.Event()
+        else:
+            self.buffer = cast(
+                _QueueLike[T | _MpEndOfStream], mp.Queue(max_buffer_size)
+            )
+            self.closed = cast(_EventLike, mp.Event())
 
     def __getstate__(self) -> dict[str, object]:
         d = cast(dict[str, object], self.__dict__.copy())
@@ -458,4 +500,20 @@ class mp_channel[T]:  # noqa: N801
                 "max_buffer_size must be either an integer or math.inf. 0-sized buffers are not supported by multiprocessing"
             )
         state = MpState[T](max_buffer_size)
+        return MpSender(_state=state), MpReceiver(_state=state)
+
+
+class local_mp_channel[T]:  # noqa: N801
+    """Create a zero-pickle in-process channel pair matching ``mp_channel``."""
+
+    def __new__(cls, max_buffer_size: float = inf) -> tuple[MpSender[T], MpReceiver[T]]:
+        if (
+            max_buffer_size == 0
+            or max_buffer_size != inf
+            and not isinstance(max_buffer_size, int)
+        ):
+            raise ValueError(
+                "max_buffer_size must be either an integer or math.inf. 0-sized buffers are not supported"
+            )
+        state = MpState[T](max_buffer_size, in_process=True)
         return MpSender(_state=state), MpReceiver(_state=state)

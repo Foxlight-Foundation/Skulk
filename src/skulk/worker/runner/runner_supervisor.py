@@ -2,12 +2,13 @@ import contextlib
 import multiprocessing as mp
 import os
 import signal
+import threading
 import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Self
+from typing import Literal, Protocol, Self
 
 import anyio
 from anyio import (
@@ -19,9 +20,9 @@ from loguru import logger
 
 from skulk.engines.load_results import LoadObservation, observe_load
 from skulk.routing.trace_data import TraceDataPacket
-from skulk.shared.backends import package_engine_of
+from skulk.shared.backends import engine_of, package_engine_of
 from skulk.shared.log_summaries import summarize_task_for_log
-from skulk.shared.models.model_cards import ModelId
+from skulk.shared.models.model_cards import ModelId, card_serves_speech
 from skulk.shared.types.audio import RealtimeAudioInputFrame
 from skulk.shared.types.chunks import (
     DataChunk,
@@ -85,7 +86,13 @@ from skulk.shared.types.worker.runners import (
     RunnerWarmingUp,
 )
 from skulk.shared.types.worker.shards import RpcDonorShardMetadata, ShardMetadata
-from skulk.utils.channels import MpReceiver, MpSender, Sender, mp_channel
+from skulk.utils.channels import (
+    MpReceiver,
+    MpSender,
+    Sender,
+    local_mp_channel,
+    mp_channel,
+)
 from skulk.utils.task_group import TaskGroup
 from skulk.worker.runner.ace_step.context import NativeMusicRunnerContext
 from skulk.worker.runner.bootstrap import (
@@ -94,6 +101,10 @@ from skulk.worker.runner.bootstrap import (
     entrypoint,
 )
 from skulk.worker.runner.demucs.context import SeparationRunnerContext
+from skulk.worker.runner.diagnostics import (
+    record_runner_phase,
+    scoped_runner_diagnostics,
+)
 from skulk.worker.runner.image_models.output import is_primary_image_output_node
 
 _TRACE_ROUTE_CAPACITY = 256
@@ -145,11 +156,262 @@ def _summarize_task(task: Task) -> str:
     return summarize_task_for_log(task)
 
 
+class _RunnerProcessHandle(Protocol):
+    """Minimal process-handle contract shared by ``mp.Process`` and in-process threads."""
+
+    @property
+    def pid(self) -> int | None: ...
+    @property
+    def exitcode(self) -> int | None: ...
+    def start(self) -> None: ...
+    def is_alive(self) -> bool: ...
+    def join(self, timeout: float | None = None) -> None: ...
+    def terminate(self) -> None: ...
+    def kill(self) -> None: ...
+    def close(self) -> None: ...
+
+
+class _TeardownCapableRunner(Protocol):
+    def main(self) -> None: ...
+    def _teardown_server(self) -> None: ...
+
+
+def inprocess_served_engine(
+    bound_instance: BoundInstance,
+    *,
+    separation_context: SeparationRunnerContext | None,
+    native_music_context: NativeMusicRunnerContext | None,
+    engine_package_awaited: bool,
+) -> Literal["llama_server", "vllm"] | None:
+    """Return the served engine name if this runner can supervise in-process.
+
+    External-subprocess served runners (``llama_server`` and ``vllm``) already
+    isolate their GPU/C++ runtime in a dedicated OS child process. Supervising
+    their thin HTTP/SSE proxy loop on a worker thread with zero-pickle
+    ``local_mp_channel`` eliminates ~130 MB of duplicate Python RSS and ~2 s of
+    spawn startup per mounted model while keeping MLX, ``llama_cpp``, native
+    media, and all pluggable engine packages on dedicated subprocesses.
+    """
+    raw_toggle = os.environ.get("SKULK_INPROCESS_SERVED_RUNNERS", "1").strip().lower()
+    if raw_toggle in ("0", "false", "no", "off"):
+        return None
+    if (
+        separation_context is not None
+        or native_music_context is not None
+        or engine_package_awaited
+    ):
+        return None
+    shard = bound_instance.bound_shard
+    if (
+        isinstance(shard, RpcDonorShardMetadata)
+        or bound_instance.is_separation_model
+        or bound_instance.is_music_model
+        or bound_instance.is_video_model
+        or bound_instance.is_image_model
+        or card_serves_speech(shard.model_card)
+    ):
+        return None
+    resolved = shard.resolved_backend
+    if resolved is None or package_engine_of(resolved) is not None:
+        return None
+    engine = engine_of(resolved)
+    if engine == "llama_server":
+        return "llama_server"
+    if engine == "vllm" and not bound_instance.is_embedding_model:
+        return "vllm"
+    return None
+
+
+class InProcessRunnerHandle:
+    """Run a served runner (``llama_server`` or ``vllm``) in a worker thread.
+
+    Presents the same lifecycle surface as ``mp.Process`` so ``RunnerSupervisor``
+    needs no special-case teardown or health logic while avoiding a 130 MB
+    wrapper Python subprocess and pickle IPC.
+    """
+
+    def __init__(
+        self,
+        *,
+        engine: Literal["llama_server", "vllm"],
+        bound_instance: BoundInstance,
+        event_sender: MpSender[Event],
+        diagnostic_sender: MpSender[RunnerDiagnosticUpdate],
+        task_receiver: MpReceiver[Task],
+        cancel_receiver: MpReceiver[TaskId],
+        context_token_limit: int | None,
+    ) -> None:
+        self._engine = engine
+        self._bound_instance = bound_instance
+        self._event_sender = event_sender
+        self._diagnostic_sender = diagnostic_sender
+        self._task_receiver = task_receiver
+        self._cancel_receiver = cancel_receiver
+        self._context_token_limit = context_token_limit
+        self._runner_lock = threading.Lock()
+        self._runner: _TeardownCapableRunner | None = None
+        self._started = False
+        self._closed = False
+        self._exitcode: int | None = None
+        self._thread = threading.Thread(
+            target=self._run,
+            name=f"served-runner-{engine}-{str(bound_instance.bound_runner_id)[:8]}",
+            daemon=True,
+        )
+
+    @property
+    def pid(self) -> int | None:
+        if self._closed:
+            raise ValueError("process object is closed")
+        return os.getpid() if self._started else None
+
+    @property
+    def exitcode(self) -> int | None:
+        if self._closed:
+            raise ValueError("process object is closed")
+        return self._exitcode
+
+    def start(self) -> None:
+        if self._closed:
+            raise ValueError("process object is closed")
+        self._started = True
+        self._thread.start()
+
+    def is_alive(self) -> bool:
+        if self._closed:
+            raise ValueError("process object is closed")
+        return self._thread.is_alive()
+
+    def join(self, timeout: float | None = None) -> None:
+        if self._closed:
+            raise ValueError("process object is closed")
+        if self._started:
+            self._thread.join(timeout=timeout)
+
+    def _force_stop(self, signal_code: int) -> None:
+        with self._runner_lock:
+            runner = self._runner
+        with contextlib.suppress(Exception):
+            self._task_receiver.close()
+        if runner is not None:
+            with contextlib.suppress(Exception):
+                runner._teardown_server()  # pyright: ignore[reportPrivateUsage]
+        if self._exitcode is None:
+            self._exitcode = signal_code
+
+    def terminate(self) -> None:
+        self._force_stop(-int(signal.SIGTERM))
+
+    def kill(self) -> None:
+        self._force_stop(-int(getattr(signal, "SIGKILL", signal.SIGTERM)))
+
+    def close(self) -> None:
+        if self._thread.is_alive():
+            raise ValueError("Cannot close an alive runner thread")
+        self._closed = True
+
+    def _run(self) -> None:
+        shard = self._bound_instance.bound_shard
+        context = RunnerDiagnosticContext(
+            instance_id=self._bound_instance.instance.instance_id,
+            runner_id=self._bound_instance.bound_runner_id,
+            node_id=self._bound_instance.bound_node_id,
+            model_id=shard.model_card.model_id,
+            rank=shard.device_rank,
+            world_size=shard.world_size,
+            start_layer=shard.start_layer,
+            end_layer=shard.end_layer,
+            n_layers=shard.n_layers,
+            pid=os.getpid(),
+        )
+        with scoped_runner_diagnostics(self._diagnostic_sender, context):
+            record_runner_phase(
+                "created",
+                event="runner_process_started",
+                detail=f"inprocess_{self._engine}",
+                attrs={
+                    "start_layer": shard.start_layer,
+                    "end_layer": shard.end_layer,
+                    "n_layers": shard.n_layers,
+                },
+            )
+            try:
+                runner: _TeardownCapableRunner
+                if self._engine == "llama_server":
+                    from skulk.worker.runner.llama_server.runner import (
+                        Runner as LlamaServerRunner,
+                    )
+
+                    runner = LlamaServerRunner(
+                        self._bound_instance,
+                        self._event_sender,
+                        self._task_receiver,
+                        self._cancel_receiver,
+                        context_token_limit=self._context_token_limit,
+                    )
+                else:
+                    from skulk.worker.runner.vllm.runner import (
+                        Runner as VllmRunner,
+                    )
+
+                    runner = VllmRunner(
+                        self._bound_instance,
+                        self._event_sender,
+                        self._task_receiver,
+                        self._cancel_receiver,
+                        context_token_limit=self._context_token_limit,
+                    )
+                with self._runner_lock:
+                    self._runner = runner
+                runner.main()
+                if self._exitcode is None:
+                    self._exitcode = 0
+            except ClosedResourceError:
+                logger.info(
+                    f"In-process {self._engine} runner communication closed during shutdown"
+                )
+                if self._exitcode is None:
+                    self._exitcode = 0
+            except Exception as exc:
+                record_runner_phase(
+                    "error",
+                    event="runner_crashed",
+                    detail=f"{type(exc).__name__}: {exc}",
+                )
+                logger.opt(exception=exc).warning(
+                    f"In-process {self._engine} runner {self._bound_instance.bound_runner_id} "
+                    f"crashed with critical exception {exc}"
+                )
+                with contextlib.suppress(Exception):
+                    self._event_sender.send(
+                        RunnerStatusUpdated(
+                            runner_id=self._bound_instance.bound_runner_id,
+                            runner_status=RunnerFailed(error_message=str(exc)),
+                        )
+                    )
+                if self._exitcode is None:
+                    self._exitcode = 1
+            finally:
+                with self._runner_lock:
+                    runner_ref = self._runner
+                    self._runner = None
+                if runner_ref is not None:
+                    with contextlib.suppress(Exception):
+                        runner_ref._teardown_server()  # pyright: ignore[reportPrivateUsage]
+                with contextlib.suppress(Exception):
+                    self._event_sender.close()
+                with contextlib.suppress(Exception):
+                    self._task_receiver.close()
+                with contextlib.suppress(Exception):
+                    self._diagnostic_sender.close()
+                logger.info(f"bye from in-process {self._engine} runner")
+
+
 @dataclass(eq=False)
 class RunnerSupervisor:
     shard_metadata: ShardMetadata
     bound_instance: BoundInstance
-    runner_process: mp.Process
+    runner_process: _RunnerProcessHandle
     initialize_timeout: float
     _ev_recv: MpReceiver[Event]
     _diag_recv: MpReceiver[RunnerDiagnosticUpdate]
@@ -308,42 +570,72 @@ class RunnerSupervisor:
             raise ValueError(
                 "native music requires addressed generation and edit media delivery"
             )
-        ev_send, ev_recv = mp_channel[Event]()
-        diag_send, diag_recv = mp_channel[RunnerDiagnosticUpdate](max_buffer_size=256)
-        # Bounded like the sibling channels (#692): cluster-level admission keeps
-        # this queue near-empty in health, so the bound only bites when something
-        # upstream has already gone wrong -- and then send_async parks in its
-        # worker thread (backpressure) instead of growing runner memory silently.
-        task_sender, task_recv = mp_channel[Task](max_buffer_size=256)
-        cancel_sender, cancel_recv = mp_channel[TaskId]()
-        realtime_audio_sender, realtime_audio_recv = mp_channel[
-            RealtimeAudioInputFrame
-        ](max_buffer_size=256)
-
-        runner_process = mp.Process(
-            target=entrypoint,
-            args=(
-                bound_instance,
-                ev_send,
-                diag_send,
-                task_recv,
-                cancel_recv,
-                realtime_audio_recv,
-                logger,
-                context_token_limit,
-            )
-            + (
-                (separation_context, native_music_context)
-                if native_music_context is not None
-                else (separation_context,)
-                if separation_context is not None
-                else ()
-            ),
-            # Passed only when set, so a runner for any other placement is
-            # started with exactly the arguments it always had.
-            kwargs={"engine_package_awaited": True} if engine_package_awaited else {},
-            daemon=True,
+        served_engine = inprocess_served_engine(
+            bound_instance,
+            separation_context=separation_context,
+            native_music_context=native_music_context,
+            engine_package_awaited=engine_package_awaited,
         )
+        if served_engine is not None:
+            ev_send, ev_recv = local_mp_channel[Event]()
+            diag_send, diag_recv = local_mp_channel[RunnerDiagnosticUpdate](
+                max_buffer_size=256
+            )
+            task_sender, task_recv = local_mp_channel[Task](max_buffer_size=256)
+            cancel_sender, cancel_recv = local_mp_channel[TaskId]()
+            realtime_audio_sender, _realtime_audio_recv = local_mp_channel[
+                RealtimeAudioInputFrame
+            ](max_buffer_size=256)
+            runner_process: _RunnerProcessHandle = InProcessRunnerHandle(
+                engine=served_engine,
+                bound_instance=bound_instance,
+                event_sender=ev_send,
+                diagnostic_sender=diag_send,
+                task_receiver=task_recv,
+                cancel_receiver=cancel_recv,
+                context_token_limit=context_token_limit,
+            )
+        else:
+            ev_send, ev_recv = mp_channel[Event]()
+            diag_send, diag_recv = mp_channel[RunnerDiagnosticUpdate](
+                max_buffer_size=256
+            )
+            # Bounded like the sibling channels (#692): cluster-level admission keeps
+            # this queue near-empty in health, so the bound only bites when something
+            # upstream has already gone wrong -- and then send_async parks in its
+            # worker thread (backpressure) instead of growing runner memory silently.
+            task_sender, task_recv = mp_channel[Task](max_buffer_size=256)
+            cancel_sender, cancel_recv = mp_channel[TaskId]()
+            realtime_audio_sender, realtime_audio_recv = mp_channel[
+                RealtimeAudioInputFrame
+            ](max_buffer_size=256)
+
+            runner_process = mp.Process(
+                target=entrypoint,
+                args=(
+                    bound_instance,
+                    ev_send,
+                    diag_send,
+                    task_recv,
+                    cancel_recv,
+                    realtime_audio_recv,
+                    logger,
+                    context_token_limit,
+                )
+                + (
+                    (separation_context, native_music_context)
+                    if native_music_context is not None
+                    else (separation_context,)
+                    if separation_context is not None
+                    else ()
+                ),
+                # Passed only when set, so a runner for any other placement is
+                # started with exactly the arguments it always had.
+                kwargs={"engine_package_awaited": True}
+                if engine_package_awaited
+                else {},
+                daemon=True,
+            )
 
         shard_metadata = bound_instance.bound_shard
 
