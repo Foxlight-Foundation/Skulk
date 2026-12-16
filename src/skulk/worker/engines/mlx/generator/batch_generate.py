@@ -10,7 +10,7 @@ from mlx_lm.generate import (
 from mlx_lm.generate import (
     generation_stream,
 )
-from mlx_lm.models.cache import KVCache, RotatingKVCache
+from mlx_lm.models.cache import ArraysCache, KVCache, RotatingKVCache
 from mlx_lm.sample_utils import make_logits_processors, make_sampler
 from mlx_lm.tokenizer_utils import StreamingDetokenizer, TokenizerWrapper
 
@@ -28,12 +28,16 @@ from skulk.shared.types.mlx import KVCacheType, Model
 from skulk.shared.types.tasks import TaskId
 from skulk.shared.types.text_generation import TextGenerationTaskParams
 from skulk.shared.types.worker.runner_response import GenerationResponse
+from skulk.worker.engines.mlx.batch_quantized_cache import BatchableQuantizedKVCache
 from skulk.worker.engines.mlx.cache import (
     CacheSnapshot,
     KVPrefixCache,
+    bound_ssm_snapshots,
     cache_length,
     encode_prompt,
+    has_non_kv_caches,
     make_kv_cache,
+    snapshot_ssm_states,
 )
 from skulk.worker.engines.mlx.constants import DEFAULT_TOP_LOGPROBS, MAX_TOKENS
 from skulk.worker.engines.mlx.generator.context_admission import admit_max_tokens
@@ -164,6 +168,9 @@ class _PromptPrefill:
     progress: Callable[[int, int], None] | None
     parent: mx.array | None
     started_us: int = field(default_factory=now_us)
+    has_non_kv: bool = False
+    ssm_snapshots: list[CacheSnapshot] = field(default_factory=list)
+    last_snapshot_pos: int = -1
 
 
 @dataclass
@@ -363,47 +370,79 @@ class SkulkBatchGenerator:
 
             return uid
 
-        # Single-rank greedy decoding needs no RNG advancement from the
-        # discarded lookahead in stream_generate. Let MLX prefill directly
-        # in its normal batch loop. Special cache and media contracts keep
-        # the snapshot/rollback path below.
+        logits_processors: list[Callable[[mx.array, mx.array], mx.array]] = (
+            make_logits_processors(
+                repetition_penalty=task_params.repetition_penalty,
+                # None must not override mlx-lm's default (see generate.py:
+                # a None context crashes the penalty processor).
+                repetition_context_size=(
+                    task_params.repetition_context_size
+                    if task_params.repetition_context_size is not None
+                    else 20
+                ),
+            )
+        )
+
+        # Single-rank text requests (including VLM-card text-only requests,
+        # hybrid ArraysCache+KVCache models, BatchableQuantizedKVCache,
+        # non-zero temperature, and repetition_penalty) prefill inside MLX's
+        # PromptProcessingBatch so concurrent prompts batch together and
+        # interleave with active decode streams instead of stalling them.
+        # Multi-node rings, image-bearing requests, bench mode, and
+        # unsupported cache types keep the synchronous prefill path below.
         if (
             self.group is None
             and not has_vision
             and not is_bench
-            and self.vision_processor is None
-            and task_params.temperature == 0
-            and task_params.repetition_penalty is None
-            and len(prompt_tokens) > 2
+            and len(prompt_tokens) >= 1
             and cache
-            and all(type(layer) is KVCache for layer in cache)
-        ):
-            # MLX emits a decode step between segments. Keep the larger
-            # default step when no other stream is waiting for a token.
-            width = 512 if self._active_tasks else 4096
-            tokens = cast(list[int], prompt_tokens.tolist())
-            segments = [
-                tokens[i : min(i + width, len(tokens) - 1)]
-                for i in range(0, len(tokens) - 1, width)
-            ]
-            segments.append(tokens[-1:])
-            pending = _PromptPrefill(
-                task_id=task_id,
-                rank=trace_rank,
-                progress=on_prefill_progress,
-                parent=(
-                    self.kv_prefix_cache.prompts[matched_index]
-                    if self.kv_prefix_cache is not None and matched_index is not None
-                    else None
-                ),
+            and all(
+                type(layer) in (KVCache, BatchableQuantizedKVCache, ArraysCache)
+                for layer in cache
             )
-            if on_prefill_progress is not None:
-                on_prefill_progress(0, len(tokens) - 1)
+            and any(
+                type(layer) in (KVCache, BatchableQuantizedKVCache) for layer in cache
+            )
+        ):
+            tokens = cast(list[int], prompt_tokens.tolist())
+            prefix_history = (
+                cast(list[int], all_prompt_tokens[:prefix_hit_length].tolist())
+                if prefix_hit_length > 0
+                else []
+            )
+            if len(tokens) == 1:
+                segments = [tokens]
+                pending: _PromptPrefill | None = None
+            else:
+                # MLX emits a decode step between segments. Keep the larger
+                # default step when no other stream is waiting for a token.
+                width = 512 if self._active_tasks else 4096
+                segments = [
+                    tokens[i : min(i + width, len(tokens) - 1)]
+                    for i in range(0, len(tokens) - 1, width)
+                ]
+                segments.append(tokens[-1:])
+                pending = _PromptPrefill(
+                    task_id=task_id,
+                    rank=trace_rank,
+                    progress=on_prefill_progress,
+                    parent=(
+                        self.kv_prefix_cache.prompts[matched_index]
+                        if self.kv_prefix_cache is not None
+                        and matched_index is not None
+                        else None
+                    ),
+                    has_non_kv=has_non_kv_caches(cache),
+                )
+                if on_prefill_progress is not None:
+                    on_prefill_progress(0, len(tokens) - 1)
             (uid,) = self._mlx_gen.insert_segments(
                 segments=[segments],
                 max_tokens=[max_tokens],
                 caches=[list(cache)],
+                all_tokens=[prefix_history],
                 samplers=[sampler],
+                logits_processors=[logits_processors],
             )
             return register(uid, 0.0, pending)
 
@@ -485,18 +524,6 @@ class SkulkBatchGenerator:
 
         last_tokens = prompt_tokens[-2:]
 
-        logits_processors: list[Callable[[mx.array, mx.array], mx.array]] = (
-            make_logits_processors(
-                repetition_penalty=task_params.repetition_penalty,
-                # None must not override mlx-lm's default (see generate.py:
-                # a None context crashes the penalty processor).
-                repetition_context_size=(
-                    task_params.repetition_context_size
-                    if task_params.repetition_context_size is not None
-                    else 20
-                ),
-            )
-        )
         if is_bench:
             # Only sample length eos tokens
             eos_ids = eos_ids_from_tokenizer(self.tokenizer)
@@ -521,6 +548,27 @@ class SkulkBatchGenerator:
         if pending.progress is not None:
             pending.progress(processed, total - 1)
         if processed != total - 1:
+            if (
+                pending.has_non_kv
+                and self.kv_prefix_cache is not None
+                and processed > 0
+                and processed - pending.last_snapshot_pos >= 512
+            ):
+                try:
+                    extracted = self._mlx_gen.extract_cache([uid])
+                    if uid in extracted:
+                        mid_cache = cast(KVCacheType, extracted[uid][0])
+                        if cache_length(mid_cache) == state.prefix_hit_length + processed:
+                            pending.ssm_snapshots.append(snapshot_ssm_states(mid_cache))
+                            bounded = bound_ssm_snapshots(pending.ssm_snapshots)
+                            pending.ssm_snapshots = (
+                                bounded if bounded is not None else []
+                            )
+                            pending.last_snapshot_pos = processed
+                except Exception:
+                    logger.debug(
+                        "Skipping intermediate segmented SSM snapshot", exc_info=True
+                    )
             return
 
         # The last token starts generation on the next step. Snapshot only
@@ -555,10 +603,14 @@ class SkulkBatchGenerator:
             # A prefix snapshot is optional, just as on the synchronous path.
             logger.exception("Could not extract the batched prompt cache")
             return
+        cache_snapshots: list[CacheSnapshot] | None = None
+        if pending.has_non_kv:
+            pending.ssm_snapshots.append(snapshot_ssm_states(cache))
+            cache_snapshots = bound_ssm_snapshots(pending.ssm_snapshots)
         self._save_prefix_cache(
             state.all_prompt_tokens,
             cache,
-            None,
+            cache_snapshots,
             state.prefix_hit_length,
             index,
             state.task_params,

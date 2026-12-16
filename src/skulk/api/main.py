@@ -19148,6 +19148,17 @@ class API:
             return DEFAULT_KV_CACHE_BACKEND
         return configured_backend
 
+    def _effective_kv_cache_bits(self) -> int | None:
+        """Return the effective MLX KV cache quantization bits when set and valid."""
+        raw = os.environ.get("SKULK_KV_CACHE_BITS")
+        if raw is None:
+            return None
+        try:
+            bits = int(raw)
+        except ValueError:
+            return None
+        return bits if bits in (2, 3, 4, 6, 8) else None
+
     def _effective_llama_server_kv_cache_type(self) -> str:
         """Return the effective llama-server KV cache quantization type."""
         from skulk.shared.models.llama_server_settings import (
@@ -19514,6 +19525,7 @@ class API:
                     "fileExists": False,
                     "effective": {
                         "kv_cache_backend": self._effective_kv_cache_backend(),
+                        "kv_cache_bits": self._effective_kv_cache_bits(),
                         "llama_server_kv_cache_type": (
                             self._effective_llama_server_kv_cache_type()
                         ),
@@ -19538,6 +19550,7 @@ class API:
                 "fileExists": True,
                 "effective": {
                     "kv_cache_backend": self._effective_kv_cache_backend(),
+                    "kv_cache_bits": self._effective_kv_cache_bits(),
                     "llama_server_kv_cache_type": (
                         self._effective_llama_server_kv_cache_type()
                     ),

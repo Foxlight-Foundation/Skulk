@@ -837,10 +837,14 @@ class TracingConfig(FrozenModel):
 
 _LLAMA_SERVER_KV_USER_SET_ENV: Final = "_SKULK_LLAMA_SERVER_KV_USER_SET"
 _VLLM_KV_USER_SET_ENV: Final = "_SKULK_VLLM_KV_USER_SET"
+_MLX_KV_BITS_ENV: Final = "SKULK_KV_CACHE_BITS"
+_MLX_KV_BITS_USER_SET_ENV: Final = "_SKULK_KV_BITS_USER_SET"
+_VALID_MLX_KV_BITS: Final[tuple[int, ...]] = (2, 3, 4, 6, 8)
+MlxKvCacheBits = Literal[2, 3, 4, 6, 8]
 
 
 def stamp_served_kv_env_provenance() -> None:
-    """Record whether served KV env vars were supplied by the operator at launch.
+    """Record whether KV-quantization env vars were supplied by the operator at launch.
 
     Preserves inherited provenance markers across in-place ``os.execv`` restarts
     so config-promoted values continue to converge on cluster sync while
@@ -854,27 +858,32 @@ def stamp_served_kv_env_provenance() -> None:
         os.environ[_VLLM_KV_USER_SET_ENV] = (
             "1" if VLLM_KV_CACHE_DTYPE_ENV in os.environ else ""
         )
+    if _MLX_KV_BITS_USER_SET_ENV not in os.environ:
+        os.environ[_MLX_KV_BITS_USER_SET_ENV] = (
+            "1" if _MLX_KV_BITS_ENV in os.environ else ""
+        )
 
 
 def apply_served_kv_config_to_env(
     inference: "Mapping[str, object] | InferenceConfig | None",
 ) -> None:
-    """Promote ``llama_server_kv_cache_type`` and ``vllm_kv_cache_dtype`` into env.
+    """Promote KV quantization settings (served engines and MLX bits) into env.
 
     Replacement-style config updates (``PUT /config`` and cluster
     ``SyncConfig``) omit fields that return to their schema defaults; missing
-    or ``None`` keys therefore resolve to ``LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE``
-    / ``VLLM_DEFAULT_KV_CACHE_DTYPE`` and clear any previously config-promoted
-    env value. Operator-supplied launch overrides stamped by
+    or ``None`` keys therefore resolve to defaults (clearing previously
+    config-promoted env values). Operator-supplied launch overrides stamped by
     ``stamp_served_kv_env_provenance()`` are never modified. Unrecognized
     non-empty values are ignored.
     """
     if isinstance(inference, InferenceConfig):
         raw_llama: object = inference.llama_server_kv_cache_type
         raw_vllm: object = inference.vllm_kv_cache_dtype
+        raw_mlx_bits: object = inference.kv_cache_bits
     elif inference is None:
         raw_llama = LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE
         raw_vllm = VLLM_DEFAULT_KV_CACHE_DTYPE
+        raw_mlx_bits = None
     else:
         raw_llama = inference.get("llama_server_kv_cache_type")
         if raw_llama is None:
@@ -882,6 +891,7 @@ def apply_served_kv_config_to_env(
         raw_vllm = inference.get("vllm_kv_cache_dtype")
         if raw_vllm is None:
             raw_vllm = VLLM_DEFAULT_KV_CACHE_DTYPE
+        raw_mlx_bits = inference.get("kv_cache_bits")
 
     if (
         isinstance(raw_llama, str)
@@ -901,6 +911,15 @@ def apply_served_kv_config_to_env(
             os.environ.pop(VLLM_KV_CACHE_DTYPE_ENV, None)
         else:
             os.environ[VLLM_KV_CACHE_DTYPE_ENV] = raw_vllm
+    if not os.environ.get(_MLX_KV_BITS_USER_SET_ENV):
+        if raw_mlx_bits is None:
+            os.environ.pop(_MLX_KV_BITS_ENV, None)
+        elif (
+            isinstance(raw_mlx_bits, int)
+            and not isinstance(raw_mlx_bits, bool)
+            and raw_mlx_bits in _VALID_MLX_KV_BITS
+        ):
+            os.environ[_MLX_KV_BITS_ENV] = str(raw_mlx_bits)
 
 
 @final
@@ -921,6 +940,14 @@ class InferenceConfig(FrozenModel):
     kv_cache_backend: Literal[
         "default", "mlx_quantized", "turboquant", "turboquant_adaptive", "optiq"
     ] = "default"
+    kv_cache_bits: MlxKvCacheBits | None = Field(
+        default=None,
+        description=(
+            "Quantization bit width (2, 3, 4, 6, or 8) for MLX when "
+            "kv_cache_backend is 'mlx_quantized'. Supported in both "
+            "BatchGenerator (continuous batching) and SequentialGenerator."
+        ),
+    )
     llama_server_kv_cache_type: LlamaServerKvCacheType = Field(
         default=LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE,
         description=(

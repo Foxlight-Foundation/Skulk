@@ -1015,6 +1015,17 @@ A model card's `placement.compatible_backends` selects which engine serves it
   scheduling: text-only cohorts use `BatchGenerator`, image-bearing requests
   use `SequentialGenerator`, and the two paths are mutually exclusive with
   FIFO mode boundaries. Terminal generation provenance is task-local.
+  `mlx_quantized` runs in `BatchGenerator` (and `DualModeGenerator`) via
+  `BatchableQuantizedKVCache` / `BatchQuantizedKVCache`
+  (`worker/engines/mlx/batch_quantized_cache.py`) and can be configured via
+  `inference.kv_cache_backend` + `inference.kv_cache_bits` (`2`|`3`|`4`|`6`|`8`)
+  in `skulk.yaml` / `PUT /config` (or `SKULK_KV_CACHE_BITS`). Single-rank
+  `SkulkBatchGenerator` batches and interleaves text prefill through
+  `PromptProcessingBatch` (`insert_segments`) across plain `KVCache`,
+  `BatchableQuantizedKVCache`, and hybrid `ArraysCache` + KV models (including
+  text-only requests on VLM cards, non-zero temperature, and
+  `repetition_penalty`, with full prompt history seeding and SSM checkpoint
+  snapshots for `KVPrefixCache`).
   After load, each runner caps MLX's freed-buffer cache at a tenth of the
   recommended working set, at least 512 MiB (`SKULK_MLX_CACHE_LIMIT_MIB`
   overrides; 0 disables): left uncapped, generation filled it to about 9.5 GB

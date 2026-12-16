@@ -765,8 +765,10 @@ def test_served_kv_config_round_trip_and_env_precedence(
 
     monkeypatch.delenv("SKULK_LLAMA_SERVER_KV_CACHE_TYPE", raising=False)
     monkeypatch.delenv("SKULK_VLLM_KV_CACHE_DTYPE", raising=False)
+    monkeypatch.delenv("SKULK_KV_CACHE_BITS", raising=False)
     monkeypatch.delenv("_SKULK_LLAMA_SERVER_KV_USER_SET", raising=False)
     monkeypatch.delenv("_SKULK_VLLM_KV_USER_SET", raising=False)
+    monkeypatch.delenv("_SKULK_KV_BITS_USER_SET", raising=False)
     stamp_served_kv_env_provenance()
 
     config_path = tmp_path / "skulk.yaml"
@@ -779,13 +781,19 @@ def test_served_kv_config_round_trip_and_env_precedence(
     eff0 = _json_mapping(initial["effective"])
     assert eff0["llama_server_kv_cache_type"] == "f16"
     assert eff0["vllm_kv_cache_dtype"] == "auto"
+    assert eff0["kv_cache_bits"] is None
 
-    # Invalid KV type is rejected with 422
+    # Invalid KV type or MLX bit width is rejected with 422
     bad = client.put(
         "/config",
         json={"config": {"inference": {"llama_server_kv_cache_type": "int2"}}},
     )
     assert bad.status_code == 422
+    bad_bits = client.put(
+        "/config",
+        json={"config": {"inference": {"kv_cache_bits": 5}}},
+    )
+    assert bad_bits.status_code == 422
 
     # Valid update promotes to env and surfaces in GET /config effective
     ok = client.put(
@@ -793,6 +801,8 @@ def test_served_kv_config_round_trip_and_env_precedence(
         json={
             "config": {
                 "inference": {
+                    "kv_cache_backend": "mlx_quantized",
+                    "kv_cache_bits": 8,
                     "llama_server_kv_cache_type": "q8_0",
                     "vllm_kv_cache_dtype": "fp8",
                 }
@@ -800,41 +810,57 @@ def test_served_kv_config_round_trip_and_env_precedence(
         },
     )
     assert ok.status_code == 200
+    assert os.environ.get("SKULK_KV_CACHE_BITS") == "8"
     assert os.environ.get("SKULK_LLAMA_SERVER_KV_CACHE_TYPE") == "q8_0"
     assert os.environ.get("SKULK_VLLM_KV_CACHE_DTYPE") == "fp8"
 
     after = _json_object(client.get("/config"))
     eff1 = _json_mapping(after["effective"])
+    assert eff1["kv_cache_bits"] == 8
     assert eff1["llama_server_kv_cache_type"] == "q8_0"
     assert eff1["vllm_kv_cache_dtype"] == "fp8"
 
-    # Replacement PUT omitting served KV fields resets config-derived env to defaults
+    # Replacement PUT omitting KV fields resets config-derived env to defaults
     reset_resp = client.put(
         "/config",
         json={"config": {"inference": {"served_context_tokens": 32768}}},
     )
     assert reset_resp.status_code == 200
+    assert "SKULK_KV_CACHE_BITS" not in os.environ
     assert "SKULK_LLAMA_SERVER_KV_CACHE_TYPE" not in os.environ
     assert "SKULK_VLLM_KV_CACHE_DTYPE" not in os.environ
     after_reset = _json_object(client.get("/config"))
     eff_reset = _json_mapping(after_reset["effective"])
+    assert eff_reset["kv_cache_bits"] is None
     assert eff_reset["llama_server_kv_cache_type"] == "f16"
     assert eff_reset["vllm_kv_cache_dtype"] == "auto"
 
     # SyncConfig omitting inference section also resets config-derived env
     apply_served_kv_config_to_env(
-        {"llama_server_kv_cache_type": "q8_0", "vllm_kv_cache_dtype": "fp8"}
+        {
+            "kv_cache_bits": 4,
+            "llama_server_kv_cache_type": "q8_0",
+            "vllm_kv_cache_dtype": "fp8",
+        }
     )
+    assert os.environ.get("SKULK_KV_CACHE_BITS") == "4"
     assert os.environ.get("SKULK_LLAMA_SERVER_KV_CACHE_TYPE") == "q8_0"
     assert os.environ.get("SKULK_VLLM_KV_CACHE_DTYPE") == "fp8"
     apply_served_kv_config_to_env({})
+    assert "SKULK_KV_CACHE_BITS" not in os.environ
     assert "SKULK_LLAMA_SERVER_KV_CACHE_TYPE" not in os.environ
     assert "SKULK_VLLM_KV_CACHE_DTYPE" not in os.environ
 
     # Operator-exported launch override is never clobbered by config sync or omission
     monkeypatch.setenv("SKULK_LLAMA_SERVER_KV_CACHE_TYPE", "q4_0")
     monkeypatch.setenv("_SKULK_LLAMA_SERVER_KV_USER_SET", "1")
-    apply_served_kv_config_to_env({"llama_server_kv_cache_type": "f16"})
+    monkeypatch.setenv("SKULK_KV_CACHE_BITS", "4")
+    monkeypatch.setenv("_SKULK_KV_BITS_USER_SET", "1")
+    apply_served_kv_config_to_env(
+        {"llama_server_kv_cache_type": "f16", "kv_cache_bits": 8}
+    )
     assert os.environ.get("SKULK_LLAMA_SERVER_KV_CACHE_TYPE") == "q4_0"
+    assert os.environ.get("SKULK_KV_CACHE_BITS") == "4"
     apply_served_kv_config_to_env({})
     assert os.environ.get("SKULK_LLAMA_SERVER_KV_CACHE_TYPE") == "q4_0"
+    assert os.environ.get("SKULK_KV_CACHE_BITS") == "4"

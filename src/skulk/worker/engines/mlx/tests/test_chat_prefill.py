@@ -203,16 +203,11 @@ def test_missing_snapshot_does_not_fail_generation(
     assert sum(event.name == "prefill" for event in events) == 1
 
 
-@pytest.mark.parametrize(
-    "field,value", [("temperature", 0.7), ("repetition_penalty", 1.1), ("bench", True)]
-)
-def test_sampling_and_bench_keep_the_original_prefill(
+def test_bench_keeps_the_original_prefill(
     engine: SkulkBatchGenerator,
     monkeypatch: pytest.MonkeyPatch,
-    field: str,
-    value: float | bool,
 ) -> None:
-    """Do not change random-number consumption or repetition history."""
+    """Bench mode keeps the synchronous prefill path."""
 
     class FallbackError(Exception):
         pass
@@ -222,7 +217,26 @@ def test_sampling_and_bench_keep_the_original_prefill(
 
     monkeypatch.setattr(batch_generate, "prefill", stop)
     with pytest.raises(FallbackError):
-        engine.submit(TaskId(), _task().model_copy(update={field: value}), "abcde")
+        engine.submit(TaskId(), _task().model_copy(update={"bench": True}), "abcde")
+
+
+@pytest.mark.parametrize(
+    "field,value", [("temperature", 0.7), ("repetition_penalty", 1.1)]
+)
+def test_sampling_and_repetition_penalty_use_segmented_prefill(
+    engine: SkulkBatchGenerator,
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    value: float,
+) -> None:
+    """Non-zero temperature and repetition_penalty now share segmented prefill."""
+
+    def stop(*args: object, **kwargs: object) -> None:
+        raise AssertionError("should not fall back to synchronous prefill")
+
+    monkeypatch.setattr(batch_generate, "prefill", stop)
+    uid = engine.submit(TaskId(), _task().model_copy(update={field: value}), "abcde")
+    assert len(_drain(engine)[uid]) == 12
 
 
 def test_system_token_count_only_when_it_can_change_update(

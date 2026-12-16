@@ -1921,7 +1921,7 @@ Selectable per-cluster via `inference.kv_cache_backend` config or `SKULK_KV_CACH
 | Backend | What | Trade-off |
 |---|---|---|
 | `default` | Standard MLX, fp16 | Highest memory; baseline |
-| `mlx_quantized` | Upstream MLX quantized | Lower memory, decode overhead |
+| `mlx_quantized` | Upstream MLX quantized (`BatchableQuantizedKVCache` / `BatchQuantizedKVCache`, `kv_cache_bits` in `2`/`3`/`4`/`6`/`8`) | 2×–4× lower KV memory with full `BatchGenerator` continuous batching and prefix reuse |
 | `turboquant` | Random orthogonal rotation + scalar quant | Storage savings, no decode perf benefit |
 | `turboquant_adaptive` | TurboQuant with FP16 edges | Slightly better quality |
 | `optiq` | Rotated-space attention trick | Decode-time perf benefit; falls back to default for incompatible head dims |
@@ -1938,7 +1938,7 @@ Selection logic: `src/skulk/worker/engines/mlx/cache.py::make_kv_cache`. Some ba
 |---|---|---|
 | `model_store` | `enabled`, `host`, `port`, `path` | Shared model store config; fresh per-node bootstrap values converge on the elected master's routable store endpoint |
 | `model_store.staging` | `enabled`, `node_cache_path`, `cleanup_on_deactivate` (default true; gates the lifecycle recency pass), `staging_keep_recent_gb` (default 40, warm-cache grace budget for idle copies; 0 = strict evict-on-deactivate) | Staging behavior. Lifecycle recency runs at deactivate + startup. Independent per-transaction capacity enforcement serializes exact registered artifact admission and transfer, protects active base-plus-companion work and live runners, and may override the grace budget to fit only the additional physical allocation plus 10 GiB OS headroom, even when lifecycle cleanup is off. Store-delete (`EvictStagedModel`) and `POST /store/purge-staging` remain separate unconditional paths |
-| `inference` | `kv_cache_backend`, `served_context_tokens` (default 32768, 256 to 1,048,576) | KV cache selection; the context window llama-server, in-process llama.cpp and vLLM placements get when the placement names none (read by the master at placement time from the converged config; MLX is unaffected) |
+| `inference` | `kv_cache_backend`, `kv_cache_bits` (`2`, `3`, `4`, `6`, or `8` for `mlx_quantized`), `llama_server_kv_cache_type`, `vllm_kv_cache_dtype`, `served_context_tokens` (default 32768, 256 to 1,048,576) | KV cache selection and opt-in quantization; the context window llama-server, in-process llama.cpp and vLLM placements get when the placement names none (read by the master at placement time from the converged config; MLX is unaffected) |
 | `engines` | `packages_enabled` (default true), `package_channel` (`stable` default, or `candidate`) | Whether nodes use engine packages at all, and whether they also install builds still being tested. Cluster-synced; each worker re-reads them every 60 seconds. An absent section means the defaults and is not written until a person changes one |
 | `logging` | `enabled`, `ingest_url` | Centralized logging opt-in |
 | `tracing` | `retention_days` | Saved-trace retention for the API janitor (default 3 days; 0 disables pruning) |

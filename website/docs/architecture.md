@@ -734,10 +734,20 @@ operator-exported `MALLOC_ARENA_MAX`).
 
 Cluster-wide or per-node KV-cache quantization is opt-in and wire-compatible
 with older nodes (default values are omitted on the wire). Fleet defaults live
-in `skulk.yaml` / `PUT /config` (`inference.llama_server_kv_cache_type` and
+in `skulk.yaml` / `PUT /config` (`inference.kv_cache_backend`,
+`inference.kv_cache_bits`, `inference.llama_server_kv_cache_type`, and
 `inference.vllm_kv_cache_dtype`, surfaced in `GET /config` under `effective`
 and propagated via `SyncConfig`), while explicit node environment variables
-take precedence: `SKULK_LLAMA_SERVER_KV_CACHE_TYPE`
+take precedence: `SKULK_KV_CACHE_BACKEND=mlx_quantized` with
+`SKULK_KV_CACHE_BITS` (`2`, `3`, `4`, `6`, or `8`) runs MLX with
+`BatchableQuantizedKVCache` / `BatchQuantizedKVCache`
+(`src/skulk/worker/engines/mlx/batch_quantized_cache.py`), preserving full
+`BatchGenerator` continuous batching and `KVPrefixCache` reuse (and
+single-rank `SkulkBatchGenerator` batches/interleaves text prefill via
+`PromptProcessingBatch` across `KVCache`, `BatchableQuantizedKVCache`, and
+hybrid `ArraysCache` + KV models, including VLM-card text-only requests,
+non-zero temperature, and `repetition_penalty`);
+`SKULK_LLAMA_SERVER_KV_CACHE_TYPE`
 (`f16` default, `q8_0`, or `q4_0`) flows through `NodeResources.llama_server_settings`
 into placement/load-guard `per_token_kv_bytes` and launches `llama-server` with
 `--cache-type-k`/`--cache-type-v` plus `--flash-attn on` for quantized caches;
