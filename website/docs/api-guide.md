@@ -3763,6 +3763,12 @@ repairs. Restart recovery retains every original stable exclusion even while
 the machine is connected, so a later rejoin or a fresh recovery recorder does
 not lose the setting. Malformed UUIDs, numeric entries, and a scalar instead of an array
 return HTTP 422 before a placement command is sent.
+If the preview includes `memorySettings.fileReservation`, preserve it along
+with the selected build, context and options. The master derives this value
+again from the active package and current node capabilities. A changed
+reservation requires a new preview. The worker still checks disk and memory
+before loading.
+
 For vLLM, exact placement fills a missing shard `resolvedEngineBuild` from the
 node's advertised installed or first-use runtime, just like automatic placement.
 Missing backend telemetry or a missing first-use recipe prevents an unbound

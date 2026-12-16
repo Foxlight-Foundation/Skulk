@@ -273,6 +273,28 @@ window like any other engine. Before a build is installed, the overhead comes
 from the index; the install refuses a manifest whose overhead differs from the
 index entry, because the launch was admitted on that figure.
 
+An active Metal package can include a signed `foxlight.whole_file_v1` profile
+for a single-node, single-stream chat load. It binds one model revision, all
+selected files, one explicit context and the canonical effective options. Two
+different SHA-256 weight files must account for the entire weight size. One
+stays resident and the engine reads rows of the other from disk. The download,
+storage and integrity checks still cover the entire selection.
+
+Skulk subtracts only the latter file from its ordinary memory estimate, keeps
+cache and overhead, then reserves at least the higher of the signed load and
+serving peaks. Each reader in the current topology must advertise
+`host:whole-file-v1` in the shared host inventory. Missing telemetry,
+first-use offers and other configurations keep full accounting. Install the
+build before requesting the matching window on a memory-constrained node.
+To disable the saving, start Skulk with `SKULK_DISABLE_FILE_RESERVATIONS=1`.
+Remove active discounted placements before downgrading a reader.
+
+Before conversion the runner verifies the package, hashes the complete local
+selection, checks temporary disk space and rechecks available unified memory
+and the GPU working-set ceiling. Both the worker and the runner require
+positive load and serving estimates within the signed limits. A changed
+estimate, setting or file requires a new placement.
+
 Just before it dispatches the load, the worker asks the adapter what this exact
 load needs (`engines/estimate.py`, `_engine_package_stated_need` in
 `worker/main.py`). It starts a short separate session, with its own state

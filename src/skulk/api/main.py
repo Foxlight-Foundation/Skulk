@@ -5188,6 +5188,20 @@ class API:
                     placed_shard.resolved_backend if placed_shard is not None else None
                 ),
             )
+            if (
+                placed_shard is not None
+                and placed_shard.memory_settings is not None
+                and (reservation := placed_shard.memory_settings.file_reservation)
+                is not None
+            ):
+                # Advisory only. Exact placement re-derives the signed policy.
+                required_memory = Memory.from_bytes(
+                    max(
+                        reservation.profile.load,
+                        reservation.profile.steady,
+                        required_memory.in_bytes - reservation.eligible,
+                    )
+                )
             available_memory = self._calculate_total_available_memory()
 
             if required_memory > available_memory:
