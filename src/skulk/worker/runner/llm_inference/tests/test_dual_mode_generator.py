@@ -93,7 +93,9 @@ def _task(name: str, *, vision: bool = False) -> TextGeneration:
     )
 
 
-def _dual() -> tuple[
+def _dual(
+    *, prefer_sequential_for_single_text: bool = False
+) -> tuple[
     DualModeGenerator,
     _FakeGenerator,
     _FakeGenerator,
@@ -113,6 +115,7 @@ def _dual() -> tuple[
         cancel_receiver=cast(MpReceiver[TaskId], cast(object, cancel_pipe)),
         text_cancel_sender=text_cancel_sender,
         vision_cancel_sender=vision_cancel_sender,
+        prefer_sequential_for_single_text=prefer_sequential_for_single_text,
     )
     return (
         dual,
@@ -265,3 +268,60 @@ def test_dual_mode_warms_shared_model_once_and_closes_both_engines() -> None:
     dual.close()
     assert vision.close_calls == 1
     assert text.close_calls == 1
+
+
+def test_dual_mode_adaptive_mtp_routes_single_text_sequential_and_bursts_batched() -> (
+    None
+):
+    dual, text, vision, _, _, _ = _dual(prefer_sequential_for_single_text=True)
+
+    # 1. Lone text request goes to the sequential (MTP) generator.
+    solo = _task("solo-text")
+    dual.submit(solo)
+    assert list(dual.step()) == []
+    assert [task.task_id for task in vision.submitted] == [solo.task_id]
+    assert text.submitted == []
+    assert dual.batches_for(solo.task_id) is False
+
+    # 2. Two text requests arrive while solo is running; once solo finishes,
+    # the cohort resets and the queued burst starts in BatchGenerator together.
+    burst_one = _task("burst-one")
+    burst_two = _task("burst-two")
+    dual.submit(burst_one)
+    dual.submit(burst_two)
+    vision.completed.append(solo.task_id)
+    assert [task_id for task_id, _ in dual.step()] == [solo.task_id]
+
+    assert list(dual.step()) == []
+    assert [task.task_id for task in text.submitted] == [
+        burst_one.task_id,
+        burst_two.task_id,
+    ]
+    assert dual.batches_for(burst_one.task_id) is True
+    assert dual.batches_for(burst_two.task_id) is True
+
+    # 3. A third text request arriving during an active text batch joins it.
+    burst_three = _task("burst-three")
+    dual.submit(burst_three)
+    assert list(dual.step()) == []
+    assert [task.task_id for task in text.submitted] == [
+        burst_one.task_id,
+        burst_two.task_id,
+        burst_three.task_id,
+    ]
+
+    # 4. After the batch drains, a lone text request followed by a vision
+    # request runs the text sequentially (since queue[1] is vision, not text).
+    text.completed.extend((burst_one.task_id, burst_two.task_id, burst_three.task_id))
+    assert len(list(dual.step())) == 3
+
+    solo_before_vision = _task("solo-before-vision")
+    image = _task("next-image", vision=True)
+    dual.submit(solo_before_vision)
+    dual.submit(image)
+    assert list(dual.step()) == []
+    assert [task.task_id for task in vision.submitted] == [
+        solo.task_id,
+        solo_before_vision.task_id,
+    ]
+    assert dual.batches_for(solo_before_vision.task_id) is False

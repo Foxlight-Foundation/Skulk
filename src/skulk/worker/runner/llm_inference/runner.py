@@ -66,7 +66,7 @@ from skulk.shared.types.worker.runners import (
     RunnerStatus,
     RunnerWarmingUp,
 )
-from skulk.utils.channels import MpReceiver, MpSender, mp_channel
+from skulk.utils.channels import MpReceiver, MpSender, local_mp_channel
 from skulk.worker.engines.mlx.cache import KVPrefixCache, get_kv_cache_backend
 from skulk.worker.engines.mlx.utils_mlx import (
     initialize_mlx,
@@ -571,12 +571,44 @@ class Runner:
             # trace payload for a task whose step() raised.
             self._flush_unfinished_trace_sessions()
 
+    def _drain_queued_tasks(self) -> "ExitCode | None":
+        """Non-blockingly admit all immediately queued tasks before the next step.
+
+        Draining the full queue (instead of one task after each decode step)
+        lets concurrent bursts enter ``BatchGenerator`` / ``DualModeGenerator``
+        together on step 1 for batched prefill and adaptive MTP-vs-batch routing.
+        """
+        while True:
+            try:
+                task = self.task_receiver.receive_nowait()
+            except WouldBlock:
+                return None
+
+            if task.task_id in self.seen:
+                logger.warning("repeat task - potential error")
+                continue
+            self.seen.add(task.task_id)
+
+            match task:
+                case TextGeneration():
+                    self.acknowledge_task(task)
+                    self.submit_text_generation(task)
+                case Shutdown():
+                    self.shutdown(task)
+                    return ExitCode.Shutdown
+                case _:
+                    raise ValueError(
+                        f"Received {task.__class__.__name__} outside of state machine in {self.current_status=}"
+                    )
+
     def _run_generation_loop(self) -> "ExitCode":
         # Re-assert here so type narrowing flows into the loop body — the
         # caller already asserts these but pyright narrowing doesn't
         # transit a method-call boundary.
         assert isinstance(self.current_status, RunnerRunning)
         assert isinstance(self.generator, InferenceGenerator)
+        if self._drain_queued_tasks() == ExitCode.Shutdown:
+            return ExitCode.Shutdown
         while self.active_tasks:
             self._generator_step_count += 1
             active_ids = [str(task_id) for task_id in self.active_tasks]
@@ -648,28 +680,8 @@ class Runner:
                     self._flush_trace_session(task_id)
                 self.active_tasks.pop(task_id, None)
 
-            try:
-                task = self.task_receiver.receive_nowait()
-
-                if task.task_id in self.seen:
-                    logger.warning("repeat task - potential error")
-                    continue
-                self.seen.add(task.task_id)
-
-                match task:
-                    case TextGeneration():
-                        self.acknowledge_task(task)
-                        self.submit_text_generation(task)
-                    case Shutdown():
-                        self.shutdown(task)
-                        return ExitCode.Shutdown
-                    case _:
-                        raise ValueError(
-                            f"Received {task.__class__.__name__} outside of state machine in {self.current_status=}"
-                        )
-
-            except WouldBlock:
-                pass
+            if self._drain_queued_tasks() == ExitCode.Shutdown:
+                return ExitCode.Shutdown
 
         self.update_status(RunnerReady())
         record_runner_phase("idle", event="runner_ready", include_memory=True)
@@ -885,14 +897,22 @@ class Builder:
             )
             and not multi_node_speculation_disabled(_runtime, _world_size)
         )
+        # Single-node embedded MTP can pair SequentialGenerator (MTP speculative
+        # decode for c=1) with BatchGenerator (continuous batching for c>=2)
+        # via DualModeGenerator. Multi-node MTP and assistant-model drafting
+        # stay strictly sequential for cross-rank symmetry.
+        adaptive_single_node_mtp = (
+            self.group is None
+            and self.mtp_weights is not None
+            and self.assistant_model is None
+            and not card_declares_speculation
+        )
         force_sequential_for_mtp = (
             card_declares_speculation
-            or self.mtp_weights is not None
             or self.assistant_model is not None
+            or (self.mtp_weights is not None and not adaptive_single_node_mtp)
         )
-        no_batch_requested = os.environ.get("SKULK_NO_BATCH") or os.environ.get(
-            "SKULK_NO_BATCH"
-        )
+        no_batch_requested = os.environ.get("SKULK_NO_BATCH")
         if (
             no_batch_requested
             or force_sequential_for_kv_backend
@@ -934,13 +954,13 @@ class Builder:
                 assistant_model=self.assistant_model,
                 context_token_limit=self.context_token_limit,
             )
-        if needs_reference_vision:
+        if needs_reference_vision or adaptive_single_node_mtp:
             logger.info(
                 "using DualModeGenerator "
-                "(text=BatchGenerator, vision=SequentialGenerator)"
+                f"(text=BatchGenerator, sequential={'MTP/vision' if adaptive_single_node_mtp else 'vision'})"
             )
-            text_cancel_sender, text_cancel_receiver = mp_channel[TaskId]()
-            vision_cancel_sender, vision_cancel_receiver = mp_channel[TaskId]()
+            text_cancel_sender, text_cancel_receiver = local_mp_channel[TaskId]()
+            vision_cancel_sender, vision_cancel_receiver = local_mp_channel[TaskId]()
             return DualModeGenerator(
                 text_generator=BatchGenerator(
                     model=self.inference_model,
@@ -968,12 +988,14 @@ class Builder:
                     cancel_receiver=vision_cancel_receiver,
                     event_sender=self.event_sender,
                     vision_processor=vision_processor,
+                    mtp_weights=self.mtp_weights,
                     context_token_limit=self.context_token_limit,
                 ),
                 group=self.group,
                 cancel_receiver=self.cancel_receiver,
                 text_cancel_sender=text_cancel_sender,
                 vision_cancel_sender=vision_cancel_sender,
+                prefer_sequential_for_single_text=adaptive_single_node_mtp,
             )
         logger.info("using BatchGenerator")
         return BatchGenerator(

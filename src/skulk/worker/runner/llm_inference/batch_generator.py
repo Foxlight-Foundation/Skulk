@@ -1103,6 +1103,7 @@ class DualModeGenerator(InferenceGenerator):
     cancel_receiver: MpReceiver[TaskId]
     text_cancel_sender: MpSender[TaskId]
     vision_cancel_sender: MpSender[TaskId]
+    prefer_sequential_for_single_text: bool = False
 
     _cancelled_tasks: set[TaskId] = field(default_factory=set, init=False)
     _maybe_queue: list[TextGeneration] = field(default_factory=list, init=False)
@@ -1297,7 +1298,21 @@ class DualModeGenerator(InferenceGenerator):
         if self._active_mode is None:
             if not self._queue:
                 return
-            self._active_mode = self._mode_for(self._queue[0])
+            head_mode = self._mode_for(self._queue[0])
+            if (
+                head_mode == "text_batch"
+                and self.prefer_sequential_for_single_text
+                and (
+                    len(self._queue) == 1
+                    or self._mode_for(self._queue[1]) != "text_batch"
+                )
+            ):
+                # Single text request on an MTP-capable model: run through the
+                # sequential speculative path for maximum single-stream tok/s;
+                # bursts of 2+ consecutive text requests use BatchGenerator.
+                self._active_mode = "vision_sequential"
+            else:
+                self._active_mode = head_mode
             record_runner_phase(
                 "task_submission",
                 event="dual_mode_cohort_started",
@@ -1308,7 +1323,10 @@ class DualModeGenerator(InferenceGenerator):
             if self._active_task_ids or not self._queue:
                 return
             task = self._queue[0]
-            if self._mode_for(task) != "vision_sequential":
+            if (
+                self._mode_for(task) != "vision_sequential"
+                and not self.prefer_sequential_for_single_text
+            ):
                 return
             self._queue.popleft()
             self._assign(task, "vision_sequential")

@@ -27,6 +27,10 @@ except ModuleNotFoundError:
     VlmArraysCache = None
 
 from skulk.worker.engines.mlx.cache import (
+    _MAX_SSM_SNAPSHOTS,
+    CacheSnapshot,
+    KVPrefixCache,
+    _bound_ssm_snapshots,
     snapshot_ssm_states,
     trim_cache,
 )
@@ -200,3 +204,127 @@ class TestRotatingCacheReset:
         assert entry.offset == 0
         # Configuration survives the reset.
         assert entry.max_size == 8
+
+
+class TestBoundedSsmSnapshots:
+    def test_bound_ssm_snapshots_deduplicates_and_downsamples(self) -> None:
+        assert _bound_ssm_snapshots(None) is None
+        assert _bound_ssm_snapshots([]) is None
+
+        # Duplicate token positions keep the latest snapshot.
+        first = CacheSnapshot(states=[None], token_count=512)
+        second = CacheSnapshot(states=[_arrays_cache([2.0])], token_count=512)
+        deduped = _bound_ssm_snapshots([first, second])
+        assert deduped is not None
+        assert len(deduped) == 1
+        assert deduped[0] is second
+
+        # Long sequences are bounded to _MAX_SSM_SNAPSHOTS while keeping first & newest.
+        many = [
+            CacheSnapshot(states=[None], token_count=(i + 1) * 512) for i in range(40)
+        ]
+        bounded = _bound_ssm_snapshots(many)
+        assert bounded is not None
+        assert len(bounded) == _MAX_SSM_SNAPSHOTS
+        assert bounded[0].token_count == 512
+        assert bounded[-1].token_count == 40 * 512
+        assert [s.token_count for s in bounded] == sorted(
+            s.token_count for s in bounded
+        )
+
+    def test_kv_prefix_cache_bounds_stored_snapshots(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = KVPrefixCache(group=None)
+        monkeypatch.setattr(store, "get_memory_used_percentage", lambda: 0.0)
+        kv = KVCache()
+        kv.update_and_fetch(mx.zeros((1, 1, 16, 4)), mx.zeros((1, 1, 16, 4)))
+        ssm = _arrays_cache([1.0])
+        many = [
+            CacheSnapshot(states=[None, ssm], token_count=(i + 1) * 512)
+            for i in range(30)
+        ]
+        store.add_kv_cache(
+            mx.arange(16),
+            [kv, ssm],
+            ssm_snapshots=many,
+        )
+        assert store._snapshots[0] is not None
+        assert len(store._snapshots[0]) == _MAX_SSM_SNAPSHOTS
+        assert store._snapshots[0][-1].token_count == 30 * 512
+
+    def test_single_node_ssm_prefill_records_512_token_checkpoints(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Hybrid SSM prompts under 4k tokens must still get intermediate snapshots."""
+        from skulk.worker.engines.mlx.generator.generate import prefill
+
+        step_lengths: list[int] = []
+
+        class _HybridDummyModel:
+            layers: list[object] = []
+
+            def __call__(self, tokens: mx.array, cache: list[object]) -> mx.array:
+                seq_len = int(tokens.shape[1])
+                step_lengths.append(seq_len)
+                kv = cache[0]
+                ssm = cache[1]
+                assert isinstance(kv, KVCache)
+                assert isinstance(ssm, ArraysCache)
+                kv.update_and_fetch(
+                    mx.zeros((1, 1, seq_len, 4)), mx.zeros((1, 1, seq_len, 4))
+                )
+                ssm[0] = mx.full((1, 4), float(kv.offset))
+                return mx.zeros((1, seq_len, 8))
+
+        from mlx_lm.tokenizer_utils import TokenizerWrapper
+
+        class _DummyDetokenizer:
+            last_segment = ""
+
+            def reset(self) -> None:
+                pass
+
+            def add_token(self, token: int) -> None:
+                del token
+
+            def finalize(self) -> None:
+                pass
+
+        class _DummyTokenizer(TokenizerWrapper):
+            def __init__(self) -> None:
+                self._eos_token_ids = set()
+                self._detokenizer = _DummyDetokenizer()
+
+        cache: list[object] = [KVCache(), _arrays_cache([0.0])]
+        # 1200 tokens (< 4096): prefill processes 1199 tokens in 512 + 512 + 175
+        # chunks and must record intermediate checkpoints at 512 and 1024 plus
+        # the final 1199 checkpoint.
+        prompt = mx.arange(1200, dtype=mx.int32)
+        model = _HybridDummyModel()
+        _, processed, snapshots = prefill(
+            model=model,
+            tokenizer=_DummyTokenizer(),
+            sampler=lambda logits: mx.zeros((1,), dtype=mx.int32),
+            prompt_tokens=prompt,
+            cache=cache,
+            group=None,
+            on_prefill_progress=None,
+            distributed_prompt_progress_callback=None,
+        )
+        assert processed == 1200
+        assert step_lengths[:3] == [512, 512, 175]
+        assert snapshots is not None
+        assert [snap.token_count for snap in snapshots] == [0, 512, 1024, 1199]
+
+        # Storing those snapshots in KVPrefixCache must give a 512-token prefix
+        # hit when a follow-up prompt diverges at token 700 (previously 0 tokens
+        # when prefill_step_size=4096 left no intermediate snapshots).
+        store = KVPrefixCache(group=None)
+        monkeypatch.setattr(store, "get_memory_used_percentage", lambda: 0.0)
+        store.add_kv_cache(prompt, cache, ssm_snapshots=snapshots)
+        followup = mx.concatenate([prompt[:700], mx.full((100,), 999, dtype=mx.int32)])
+        restored, remaining, matched_index = store.get_kv_cache(model, followup)
+        assert matched_index == 0
+        assert restored is not None
+        assert len(followup) - len(remaining) == 512

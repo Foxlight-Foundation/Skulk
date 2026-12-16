@@ -568,6 +568,35 @@ def snapshot_ssm_states(cache: KVCacheType) -> CacheSnapshot:
     return CacheSnapshot(states=states, token_count=token_count)
 
 
+_MAX_SSM_SNAPSHOTS = 16
+
+
+def _bound_ssm_snapshots(
+    snapshots: list[CacheSnapshot] | None,
+    *,
+    max_snapshots: int = _MAX_SSM_SNAPSHOTS,
+) -> list[CacheSnapshot] | None:
+    """Keep at most ``max_snapshots`` well-spaced SSM checkpoints per prefix entry.
+
+    Snapshots are deduplicated by ``token_count`` (keeping the latest) and
+    downsampled when a very long prompt produces many 512-token checkpoints,
+    always retaining the newest snapshot so the latest prefix boundary hits.
+    """
+    if not snapshots:
+        return None
+    by_pos: dict[int, CacheSnapshot] = {snap.token_count: snap for snap in snapshots}
+    ordered = [by_pos[pos] for pos in sorted(by_pos)]
+    if len(ordered) <= max_snapshots:
+        return ordered
+    # Always preserve the newest checkpoint and evenly space the rest.
+    if max_snapshots <= 1:
+        return [ordered[-1]]
+    step = (len(ordered) - 1) / (max_snapshots - 1)
+    indices = sorted({int(round(i * step)) for i in range(max_snapshots - 1)})
+    indices.append(len(ordered) - 1)
+    return [ordered[i] for i in indices]
+
+
 def _find_nearest_snapshot(
     snapshots: list[CacheSnapshot],
     target_token_count: int,
@@ -639,7 +668,7 @@ class KVPrefixCache:
             )
         self.prompts.append(prompt_tokens)
         self.caches.append(stored)
-        self._snapshots.append(ssm_snapshots)
+        self._snapshots.append(_bound_ssm_snapshots(ssm_snapshots))
         self._media_regions.append(media_regions or [])
         self._access_counter += 1
         self._last_used.append(self._access_counter)
@@ -710,7 +739,7 @@ class KVPrefixCache:
             stored = _copy_for_prefix_cache(cache, compact=compact)
         self.prompts[index] = prompt_tokens
         self.caches[index] = stored
-        self._snapshots[index] = merged or None
+        self._snapshots[index] = _bound_ssm_snapshots(merged)
         self._media_regions[index] = media_regions or []
         self._access_counter += 1
         self._last_used[index] = self._access_counter

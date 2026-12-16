@@ -955,7 +955,14 @@ def prefill(
 
     is_pipeline = _has_pipeline_communication_layer(model)
 
-    prefill_step_size = 4096
+    # Single-node hybrid SSM/DeltaNet models (e.g. Qwen3.5) cannot trim
+    # ArraysCache backward past a checkpoint, so a 4096-token step left prompts
+    # under 4k with zero intermediate snapshots and 0% shared-prefix reuse.
+    # Stepping at 512 tokens keeps Metal GEMM compute-bound while recording
+    # reference-cloned SSM checkpoints every 512 tokens (bounded in KVPrefixCache).
+    prefill_step_size = (
+        512 if (has_ssm and not is_pipeline and native_pixel_values is None) else 4096
+    )
     effective_prefill_step_size = (
         prefill_step_size // min(4, group_size) if is_pipeline else prefill_step_size
     )
