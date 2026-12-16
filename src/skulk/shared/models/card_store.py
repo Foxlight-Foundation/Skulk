@@ -153,9 +153,14 @@ class CompactModelCardMap(MutableMapping[ModelId, TCard], Generic[TCard]):
         with self._lock:
             self._conn.execute(
                 """
-                INSERT OR REPLACE INTO cards
+                INSERT INTO cards
                     (model_id, registry_card_id, is_custom, artifact_repository, blob)
                 VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(model_id) DO UPDATE SET
+                    registry_card_id = excluded.registry_card_id,
+                    is_custom = excluded.is_custom,
+                    artifact_repository = excluded.artifact_repository,
+                    blob = excluded.blob
                 """,
                 (
                     str(key),
@@ -204,7 +209,9 @@ class CompactModelCardMap(MutableMapping[ModelId, TCard], Generic[TCard]):
         with self._lock:
             rows = cast(
                 list[tuple[str]],
-                self._conn.execute("SELECT model_id FROM cards").fetchall(),
+                self._conn.execute(
+                    "SELECT model_id FROM cards ORDER BY rowid"
+                ).fetchall(),
             )
         return (ModelId(row[0]) for row in rows)
 
@@ -213,23 +220,39 @@ class CompactModelCardMap(MutableMapping[ModelId, TCard], Generic[TCard]):
             self._conn.execute("DELETE FROM cards")
             self._lru.clear()
 
+    def iter_batches(self, batch_size: int = 128) -> Iterator[list[TCard]]:
+        """Yield hydrated cards in insertion-order batches outside the map lock."""
+        limit = max(1, batch_size)
+        last_rowid = 0
+        while True:
+            with self._lock:
+                rows = cast(
+                    list[tuple[int, str, bytes]],
+                    self._conn.execute(
+                        "SELECT rowid, model_id, blob FROM cards WHERE rowid > ? ORDER BY rowid LIMIT ?",
+                        (last_rowid, limit),
+                    ).fetchall(),
+                )
+                if not rows:
+                    return
+                last_rowid = rows[-1][0]
+                cached_by_id: dict[str, TCard] = {}
+                for _, model_id_str, _ in rows:
+                    cached = self._lru.get(ModelId(model_id_str))
+                    if cached is not None:
+                        cached_by_id[model_id_str] = cached
+            batch: list[TCard] = []
+            for _, model_id_str, blob in rows:
+                cached = cached_by_id.get(model_id_str)
+                batch.append(cached if cached is not None else self._decode(blob))
+            yield batch
+
     def values_snapshot(self) -> list[TCard]:
-        """Hydrate all stored cards without polluting the bounded LRU."""
-        with self._lock:
-            rows = cast(
-                list[tuple[str, bytes]],
-                self._conn.execute("SELECT model_id, blob FROM cards").fetchall(),
-            )
-            lru = self._lru
-            result: list[TCard] = []
-            for model_id_str, blob in rows:
-                mid = ModelId(model_id_str)
-                cached = lru.get(mid)
-                if cached is not None:
-                    result.append(cached)
-                else:
-                    result.append(self._decode(blob))
-            return result
+        """Hydrate all stored cards outside the map lock without polluting the LRU."""
+        result: list[TCard] = []
+        for batch in self.iter_batches(batch_size=256):
+            result.extend(batch)
+        return result
 
     def delete_non_custom(self, *, registry_only: bool = False) -> None:
         """Delete non-custom rows via SQL index without hydrating cards."""
@@ -301,15 +324,10 @@ class CompactModelCardMap(MutableMapping[ModelId, TCard], Generic[TCard]):
         *,
         preserve_custom: bool = False,
         clear_first: bool = False,
+        batch_size: int = 256,
     ) -> int:
-        """Copy already-compressed rows from another store without hydrating cards."""
-        with source._lock:
-            rows = cast(
-                list[tuple[str, str | None, int, str, bytes]],
-                source._conn.execute(
-                    "SELECT model_id, registry_card_id, is_custom, artifact_repository, blob FROM cards"
-                ).fetchall(),
-            )
+        """Copy already-compressed rows from another store in bounded batches."""
+        limit = max(1, batch_size)
         count = 0
         with self._lock:
             if clear_first:
@@ -324,20 +342,44 @@ class CompactModelCardMap(MutableMapping[ModelId, TCard], Generic[TCard]):
                     ).fetchall(),
                 )
                 existing_custom = {r[0] for r in custom_rows}
+            last_rowid = 0
             with self._conn:
-                for mid_str, reg_id, is_custom, repo, blob in rows:
-                    if preserve_custom and mid_str in existing_custom:
-                        continue
-                    self._conn.execute(
-                        """
-                        INSERT OR REPLACE INTO cards
-                            (model_id, registry_card_id, is_custom, artifact_repository, blob)
-                        VALUES (?, ?, ?, ?, ?)
-                        """,
-                        (mid_str, reg_id, is_custom, repo, sqlite3.Binary(blob)),
-                    )
-                    _ = self._lru.pop(ModelId(mid_str), None)
-                    count += 1
+                while True:
+                    with source._lock:
+                        rows = cast(
+                            list[tuple[int, str, str | None, int, str, bytes]],
+                            source._conn.execute(
+                                """
+                                SELECT rowid, model_id, registry_card_id, is_custom, artifact_repository, blob
+                                FROM cards
+                                WHERE rowid > ?
+                                ORDER BY rowid
+                                LIMIT ?
+                                """,
+                                (last_rowid, limit),
+                            ).fetchall(),
+                        )
+                    if not rows:
+                        break
+                    last_rowid = rows[-1][0]
+                    for _, mid_str, reg_id, is_custom, repo, blob in rows:
+                        if preserve_custom and mid_str in existing_custom:
+                            continue
+                        self._conn.execute(
+                            """
+                            INSERT INTO cards
+                                (model_id, registry_card_id, is_custom, artifact_repository, blob)
+                            VALUES (?, ?, ?, ?, ?)
+                            ON CONFLICT(model_id) DO UPDATE SET
+                                registry_card_id = excluded.registry_card_id,
+                                is_custom = excluded.is_custom,
+                                artifact_repository = excluded.artifact_repository,
+                                blob = excluded.blob
+                            """,
+                            (mid_str, reg_id, is_custom, repo, sqlite3.Binary(blob)),
+                        )
+                        _ = self._lru.pop(ModelId(mid_str), None)
+                        count += 1
         return count
 
     def get_by_registry_card_id(self, card_id: str) -> TCard | None:

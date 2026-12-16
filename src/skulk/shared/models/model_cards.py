@@ -8,6 +8,7 @@ import struct
 import time
 from collections import deque
 from collections.abc import (
+    AsyncIterator,
     Awaitable,
     Callable,
     Iterable,
@@ -1426,7 +1427,33 @@ async def _refresh_card_cache_if_due() -> None:
 async def get_all_model_cards() -> list["ModelCard"]:
     """Return the complete verified/custom catalog without UI task filtering."""
     await _refresh_card_cache_if_due()
-    return _values_snapshot(_card_cache)
+    if isinstance(_card_cache, CompactModelCardMap):
+        return await to_thread.run_sync(_card_cache.values_snapshot)
+    return list(_card_cache.values())
+
+
+async def iter_model_cards(batch_size: int = 64) -> AsyncIterator["ModelCard"]:
+    """Stream visible model cards in bounded batches hydrated off the event loop.
+
+    Recurring background scans (e.g. ``DownloadCoordinator``) should prefer
+    this over ``get_model_cards()`` so large registries never retain all
+    hydrated cards across filesystem awaits.
+    """
+    await _refresh_card_cache_if_due()
+    store = _card_cache
+    if not isinstance(store, CompactModelCardMap):
+        for card in list(store.values()):
+            if card_visible_in_catalog(card):
+                yield card
+        return
+    iterator = store.iter_batches(batch_size=batch_size)
+    while True:
+        batch = await to_thread.run_sync(next, iterator, None)
+        if batch is None:
+            return
+        for card in batch:
+            if card_visible_in_catalog(card):
+                yield card
 
 
 async def _load_offline_catalog_cards() -> None:
@@ -1481,11 +1508,12 @@ async def get_association_cards() -> list["ModelCard"]:
     """
     listed = await get_all_model_cards()
     known = {card.model_id for card in listed}
-    return listed + [
-        card
-        for card in _values_snapshot(_offline_catalog_cards)
-        if card.model_id not in known
-    ]
+    offline = (
+        await to_thread.run_sync(_offline_catalog_cards.values_snapshot)
+        if isinstance(_offline_catalog_cards, CompactModelCardMap)
+        else list(_offline_catalog_cards.values())
+    )
+    return listed + [card for card in offline if card.model_id not in known]
 
 
 async def get_registry_card_by_id(

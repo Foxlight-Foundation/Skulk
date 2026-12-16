@@ -630,6 +630,18 @@ trust-based node or model filter. Historical `model_trust` configuration and
 approval endpoints remain inert compatibility surfaces for rolling upgrades.
 Card lookup is deliberately non-mutating: read and launch paths may refresh the
 signed registry but never synthesize or persist an unknown Hugging Face card.
+To keep node memory constant as the signed catalog grows to thousands of
+models, Skulk stores the in-process catalog maps (`_card_cache`,
+`_registry_current_cards`, `_offline_catalog_cards`) in
+`CompactModelCardMap` (`src/skulk/shared/models/card_store.py`): an OS-managed
+unnamed temporary SQLite database (`sqlite3.connect("")`, bounded to a 1 MiB
+page cache and deleted automatically on exit) holding zlib-compressed JSON with
+secondary indexes on `registry_card_id`, `artifact_repository`, and
+`is_custom`, paired with a bounded in-memory LRU of hydrated cards controlled
+by `SKULK_MODEL_CARD_LRU_SIZE` (default `128`). Catalog refreshes stream
+verified cards through a temporary staging store and copy compressed rows in
+bounded batches, while recurring background scans iterate bounded off-loop
+batches via `iter_model_cards()`.
 Only the authenticated add endpoints cross that boundary. A caller-specified
 exact placement must also reproduce the effective local catalog card byte for
 byte across its shard assignments; matching an alias alone cannot substitute

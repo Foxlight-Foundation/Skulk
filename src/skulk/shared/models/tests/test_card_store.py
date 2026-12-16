@@ -137,14 +137,22 @@ def test_compact_card_map_bulk_copy_delete_and_indexed_lookups() -> None:
 
 
 def test_compact_card_map_stays_bounded_ram_at_scale() -> None:
-    """Ingesting 2,000 cards must keep Python heap and LRU strictly O(1)."""
+    """Ingesting, copying, and scanning 2,000 cards stays strictly O(1) in RAM."""
+    staged = _new_store(lru_maxsize=0)
     store = _new_store(lru_maxsize=32)
     try:
         tracemalloc.start()
-        n = store.bulk_put_cold((_card(i) for i in range(2000)), clear_first=True)
+        n = staged.bulk_put_cold((_card(i) for i in range(2000)), clear_first=True)
+        copied = store.copy_blobs_from(staged, clear_first=True, batch_size=128)
+        scanned = 0
+        for batch in store.iter_batches(batch_size=64):
+            assert len(batch) <= 64
+            scanned += len(batch)
         cur_bytes, _peak = tracemalloc.get_traced_memory()
         tracemalloc.stop()
         assert n == 2000
+        assert copied == 2000
+        assert scanned == 2000
         assert len(store) == 2000
         assert store.lru_size == 0
         # 2,000 cards x 2 KB payload = >4 MB raw, yet retained Python heap is <1 MB.
@@ -153,4 +161,5 @@ def test_compact_card_map_stays_bounded_ram_at_scale() -> None:
         assert store[ModelId("org/model-01999")] == _card(1999)
         assert store.lru_size == 1
     finally:
+        staged.close()
         store.close()

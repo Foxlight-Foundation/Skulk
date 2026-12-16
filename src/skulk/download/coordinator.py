@@ -1,7 +1,7 @@
 import asyncio
 import os
 import shutil
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar, cast
@@ -26,9 +26,13 @@ from skulk.shared.models.model_cards import (
     ModelCard,
     ModelId,
     get_model_cards,
+    iter_model_cards,
     register_installed_card_record,
     same_model_artifact,
     unregister_installed_card_record,
+)
+from skulk.shared.models.model_cards import (
+    get_model_cards as _default_get_model_cards,
 )
 from skulk.shared.types.commands import (
     CancelDownload,
@@ -1178,7 +1182,16 @@ class DownloadCoordinator:
                         f"DownloadCoordinator: SKULK_MODELS_PATH={_dbg_constants.SKULK_MODELS_PATH}"
                     )
                     models_path_logged = True
-                for card in await get_model_cards():
+                if get_model_cards is _default_get_model_cards:
+                    card_stream = iter_model_cards()
+                else:
+
+                    async def _compat_cards() -> AsyncIterator[ModelCard]:
+                        for c in await get_model_cards():
+                            yield c
+
+                    card_stream = _compat_cards()
+                async for card in card_stream:
                     # Filesystem scans and card validation can outlast managed
                     # owner deadlines. Yield the event loop while preserving
                     # the same ordering with starts, cancellation and deletion;
