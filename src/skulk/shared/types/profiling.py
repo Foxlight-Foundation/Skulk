@@ -351,7 +351,15 @@ nodes prefer pure-Zenoh unicast capability RPC over HTTP.
 def provider_rpc_classes(
     *, data_transport: "NodeDataTransport", api_available: bool
 ) -> frozenset[str]:
-    """Return the mixed-version ``PROVIDER_RPC`` advertisement token when active."""
+    """Return the mixed-version ``PROVIDER_RPC`` token for Python Skulk nodes.
+
+    In Python ``skulk``, the ``API`` component hosts the ``PROVIDER_RPC``
+    dispatcher, so Python nodes advertise ``PROVIDER_RPC_ZENOH`` only when both
+    Zenoh and the API host are active. Callers intentionally do **not** require
+    ``api_available=True`` on remote peers, allowing standalone/embedded
+    capability nodes (``skulk-capnode`` / ``skulk-node-sdk``) to advertise
+    ``PROVIDER_RPC_ZENOH`` with ``api_available=False`` and no HTTP listener.
+    """
     if data_transport == "zenoh" and api_available:
         return frozenset({PROVIDER_RPC_ZENOH})
     return frozenset()

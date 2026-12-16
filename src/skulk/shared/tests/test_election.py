@@ -862,3 +862,60 @@ async def test_established_last_resort_master_keeps_the_role() -> None:
             co_tx.close()
 
     assert election.seniority == LAST_RESORT_SENIORITY_FLOOR + 2
+
+
+@pytest.mark.anyio
+async def test_observer_only_capability_node_never_campaigns_and_follows_peer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``can_be_master=False`` node never self-elects and follows peer masters."""
+    monkeypatch.setattr("skulk.shared.election.DEFAULT_ELECTION_TIMEOUT", 0.05)
+    monkeypatch.setattr("skulk.shared.election.CONNECTION_SETTLE_DELAY", 0.01)
+
+    em_out_tx, em_out_rx = channel[ElectionMessage](8)
+    em_in_tx, em_in_rx = channel[ElectionMessage](8)
+    er_tx, er_rx = channel[ElectionResult](8)
+    cm_tx, cm_rx = channel[ConnectionMessage](8)
+    _co_tx, co_rx = channel[ForwarderCommand](8)
+    election = Election(
+        node_id=NodeId("Z-cap"),
+        election_message_receiver=em_in_rx,
+        election_message_sender=em_out_tx,
+        election_result_sender=er_tx,
+        connection_message_receiver=cm_rx,
+        command_receiver=co_rx,
+        is_candidate=False,
+        can_be_master=False,
+    )
+
+    async with create_task_group() as tg:
+        with fail_after(3):
+            tg.start_soon(election.run)
+            # Even alone and after a connection update, an observer never emits
+            # a vote and never elects itself master.
+            await cm_tx.send(
+                ConnectionMessage(node_id=NodeId("A-mgmt"), connected=True)
+            )
+            with move_on_after(0.1):
+                unexpected_vote = await em_out_rx.receive()
+                pytest.fail(f"observer must not emit votes: {unexpected_vote}")
+            with move_on_after(0.05):
+                unexpected_result = await er_rx.receive()
+                pytest.fail(
+                    f"observer must not self-elect without peers: {unexpected_result}"
+                )
+
+            # Even a last-resort peer with a lower node ID wins and is adopted.
+            peer_vote = em(
+                clock=1, seniority=LAST_RESORT_SENIORITY_FLOOR, node_id="A-mgmt"
+            )
+            await em_in_tx.send(peer_vote)
+            adopted = await _result_for_clock(er_rx, 1)
+            assert adopted.session_id.master_node_id == NodeId("A-mgmt")
+            assert adopted.is_new_master is True
+
+            with move_on_after(0.05):
+                unexpected_vote = await em_out_rx.receive()
+                pytest.fail(f"observer must not broadcast votes: {unexpected_vote}")
+
+            tg.cancel_scope.cancel()

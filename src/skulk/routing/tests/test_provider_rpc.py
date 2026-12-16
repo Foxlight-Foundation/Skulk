@@ -23,7 +23,7 @@ from skulk.extensions import (
     descriptor_revision,
 )
 from skulk.extensions.calls import MAX_CALL_PAYLOAD_BYTES, ScopedCallerContext
-from skulk.main import is_master_candidate
+from skulk.main import is_election_eligible, is_master_candidate
 from skulk.routing.provider_rpc import (
     MAX_PROVIDER_RPC_BYTES,
     ProviderRpcPacket,
@@ -342,6 +342,10 @@ def test_capability_participation_and_provider_rpc_classes(
 
     args = SimpleNamespace(force_master=False, no_worker=False)
     assert not is_master_candidate(args, {"SKULK_NODE_PARTICIPATION": "capability"})  # type: ignore[arg-type]
+    assert not is_election_eligible(args, {"SKULK_NODE_PARTICIPATION": "capability"})  # type: ignore[arg-type]
+    assert is_election_eligible(args, {"SKULK_NODE_PARTICIPATION": "management"})  # type: ignore[arg-type]
+    forced = SimpleNamespace(force_master=True, no_worker=False)
+    assert is_election_eligible(forced, {"SKULK_NODE_PARTICIPATION": "capability"})  # type: ignore[arg-type]
 
     assert provider_rpc_classes(
         data_transport="zenoh", api_available=True
@@ -523,3 +527,147 @@ def test_peer_without_provider_rpc_class_falls_back_to_http() -> None:
 
     telemetry.node_resources[legacy_peer] = _zenoh_resources(with_provider_rpc=True)
     assert caller._peer_supports_provider_rpc(legacy_peer) is True  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_provider_rpc_describe_not_modified_survives_in_flight_eviction() -> None:
+    """An LRU eviction while ``describe`` is in flight must not raise ``KeyError``."""
+    caller_id = NodeId("caller-node")
+    provider_id = NodeId("provider-node")
+
+    caller_rpc_out, caller_rpc_out_rx = channel[ProviderRpcPacket](16)
+    caller_rpc_in_tx, caller_rpc_in = channel[ProviderRpcPacket](16)
+    provider_rpc_out, provider_rpc_out_rx = channel[ProviderRpcPacket](16)
+    provider_rpc_in_tx, provider_rpc_in = channel[ProviderRpcPacket](16)
+
+    evict_once = True
+
+    async def route_with_eviction(
+        source_rx: Receiver[ProviderRpcPacket],
+        target_tx: Sender[ProviderRpcPacket],
+        caller_api: API | None = None,
+    ) -> None:
+        nonlocal evict_once
+        with source_rx as packets:
+            async for pkt in packets:
+                restored = PROVIDER_RPC.deserialize(PROVIDER_RPC.serialize(pkt))
+                if (
+                    caller_api is not None
+                    and evict_once
+                    and restored.kind == "response"
+                    and restored.payload.get("not_modified") is True
+                ):
+                    evict_once = False
+                    # Simulate concurrent LRU eviction before the reply lands.
+                    caller_api._remote_descriptor_cache.clear()  # pyright: ignore[reportPrivateUsage]
+                await target_tx.send(restored)
+
+    caller_telemetry = TelemetryView()
+    caller_telemetry.node_resources[provider_id] = _zenoh_resources(
+        with_provider_rpc=True
+    )
+    provider_ext = _MutableProvider()
+    caller = _build_api(
+        caller_id,
+        telemetry_view=caller_telemetry,
+        provider_rpc_sender=caller_rpc_out,
+        provider_rpc_receiver=caller_rpc_in,
+    )
+    provider = _build_api(
+        provider_id,
+        provider=provider_ext,
+        provider_rpc_sender=provider_rpc_out,
+        provider_rpc_receiver=provider_rpc_in,
+    )
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(route_with_eviction, caller_rpc_out_rx, provider_rpc_in_tx)
+        tg.start_soon(
+            route_with_eviction, provider_rpc_out_rx, caller_rpc_in_tx, caller
+        )
+        tg.start_soon(caller._apply_provider_rpc)  # pyright: ignore[reportPrivateUsage]
+        tg.start_soon(provider._apply_provider_rpc)  # pyright: ignore[reportPrivateUsage]
+        async with provider._tg, caller._tg:  # pyright: ignore[reportPrivateUsage]
+            first = await caller._describe_node_capabilities(provider_id)  # pyright: ignore[reportPrivateUsage]
+            assert [d.id for d in first] == ["echo", "stream_demo"]
+            second = await caller._describe_node_capabilities(provider_id)  # pyright: ignore[reportPrivateUsage]
+            assert second == first
+            assert provider_id in caller._remote_descriptor_cache  # pyright: ignore[reportPrivateUsage]
+            tg.cancel_scope.cancel()
+
+
+async def test_provider_rpc_describe_paginates_large_descriptor_inventory() -> None:
+    """Inventories exceeding ``MAX_PROVIDER_RPC_BYTES`` paginate cleanly and cache."""
+    caller_id = NodeId("caller-node")
+    provider_id = NodeId("provider-node")
+
+    caller_rpc_out, caller_rpc_out_rx = channel[ProviderRpcPacket](32)
+    caller_rpc_in_tx, caller_rpc_in = channel[ProviderRpcPacket](32)
+    provider_rpc_out, provider_rpc_out_rx = channel[ProviderRpcPacket](32)
+    provider_rpc_in_tx, provider_rpc_in = channel[ProviderRpcPacket](32)
+
+    responses: list[ProviderRpcPacket] = []
+
+    async def route_rpc(
+        source_rx: Receiver[ProviderRpcPacket],
+        target_tx: Sender[ProviderRpcPacket],
+        record: bool = False,
+    ) -> None:
+        with source_rx as packets:
+            async for pkt in packets:
+                restored = PROVIDER_RPC.deserialize(PROVIDER_RPC.serialize(pkt))
+                if record and restored.kind == "response":
+                    responses.append(restored)
+                await target_tx.send(restored)
+
+    # 6 descriptors of ~200 KiB each (~1.2 MiB total > MAX_PROVIDER_RPC_BYTES).
+    big_descriptors = [
+        CapabilityDescriptor(
+            id=f"bulk_cap_{idx}",
+            version="1.0.0",
+            title=f"Bulk Capability {idx}",
+            description="x" * 200_000,
+            input_schema={"type": "object"},
+            output_schema={"type": "object"},
+        )
+        for idx in range(6)
+    ]
+    provider_ext = _MutableProvider()
+    provider_ext.descriptors = big_descriptors
+
+    caller_telemetry = TelemetryView()
+    caller_telemetry.node_resources[provider_id] = _zenoh_resources(
+        with_provider_rpc=True
+    )
+    caller = _build_api(
+        caller_id,
+        telemetry_view=caller_telemetry,
+        provider_rpc_sender=caller_rpc_out,
+        provider_rpc_receiver=caller_rpc_in,
+    )
+    provider = _build_api(
+        provider_id,
+        provider=provider_ext,
+        provider_rpc_sender=provider_rpc_out,
+        provider_rpc_receiver=provider_rpc_in,
+    )
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(route_rpc, caller_rpc_out_rx, provider_rpc_in_tx)
+        tg.start_soon(route_rpc, provider_rpc_out_rx, caller_rpc_in_tx, True)
+        tg.start_soon(caller._apply_provider_rpc)  # pyright: ignore[reportPrivateUsage]
+        tg.start_soon(provider._apply_provider_rpc)  # pyright: ignore[reportPrivateUsage]
+        async with provider._tg, caller._tg:  # pyright: ignore[reportPrivateUsage]
+            fetched = await caller._describe_node_capabilities(provider_id)  # pyright: ignore[reportPrivateUsage]
+            assert [d.id for d in fetched] == [f"bulk_cap_{i}" for i in range(6)]
+            # Must have spanned multiple pages (each page <= 768 KiB).
+            assert len(responses) >= 2
+            assert responses[0].payload["next_offset"] is not None
+            assert responses[-1].payload["next_offset"] is None
+
+            # Subsequent describe hits if_none_match cache in 1 tiny round-trip.
+            before_count = len(responses)
+            cached = await caller._describe_node_capabilities(provider_id)  # pyright: ignore[reportPrivateUsage]
+            assert cached == fetched
+            assert len(responses) == before_count + 1
+            assert responses[-1].payload["not_modified"] is True
+            tg.cancel_scope.cancel()

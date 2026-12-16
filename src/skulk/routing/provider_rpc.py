@@ -6,6 +6,12 @@ Carries the four capability control verbs (``describe``, ``call``,
 the same host alongside full Skulk nodes without binding an inbound HTTP port
 or broadcasting schemas to unrelated peers.
 
+Trust model: ``PROVIDER_RPC`` rides the cluster-wide mutual-TLS Zenoh data
+plane (same boundary as ``DATA`` and ``PROVIDER_DATA``). Cluster mTLS
+authenticates cluster membership; checking ``caller_node == source_node``
+enforces envelope consistency inside that trusted cluster boundary rather than
+per-peer cryptographic non-repudiation.
+
 Wire format: 4-byte big-endian unsigned payload length followed by canonical
 UTF-8 JSON (matching ``PROVIDER_DATA`` and ``skulk.transport/1``).
 """
@@ -28,6 +34,12 @@ _HEADER_LENGTH_BYTES = 4
 _RPC_ENVELOPE_OVERHEAD_BYTES = 65_536
 MAX_PROVIDER_RPC_BYTES = MAX_CALL_PAYLOAD_BYTES + _RPC_ENVELOPE_OVERHEAD_BYTES
 """Maximum encoded byte length of one ``PROVIDER_RPC`` packet."""
+
+MAX_DESCRIBE_PAGE_BYTES = 768 * 1024
+"""Soft serialized payload budget per paginated ``describe`` RPC page."""
+
+MAX_DESCRIBE_PAGES = 64
+"""Hard ceiling on ``describe`` pagination round-trips per peer lookup."""
 
 ProviderRpcKind = Literal["request", "response"]
 ProviderRpcVerb = Literal["describe", "call", "stream_open", "stream_cancel"]

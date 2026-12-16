@@ -458,6 +458,9 @@ from skulk.recovery.record import RestartRecoveryRecordResponse, read_record
 from skulk.recovery.recorder import RECOVERY_RECORD_PATH
 from skulk.routing.output_media import OutputMediaPacket
 from skulk.routing.provider_rpc import (
+    MAX_DESCRIBE_PAGE_BYTES,
+    MAX_DESCRIBE_PAGES,
+    MAX_PROVIDER_RPC_BYTES,
     ProviderRpcPacket,
     ProviderRpcVerb,
     descriptors_bundle_revision,
@@ -10749,59 +10752,7 @@ class API:
                 return ()
             return self._extensions.capability_descriptors
         if self._peer_supports_provider_rpc(node_id):
-            cached = self._remote_descriptor_cache.get(node_id)
-            request_payload: dict[str, object] = (
-                {"if_none_match": cached[0]} if cached is not None else {}
-            )
-            exchange = await self._send_provider_rpc(
-                node_id,
-                "describe",
-                request_payload,
-                timeout_seconds=10.0,
-            )
-            if exchange.response is None:
-                logger.warning(
-                    f"describe_node: peer {node_id} provider RPC describe failed"
-                )
-                return ()
-            rpc_payload = exchange.response.payload
-            returned_rev = rpc_payload.get("descriptors_revision")
-            if rpc_payload.get("not_modified") is True:
-                if cached is not None and (
-                    not isinstance(returned_rev, str) or returned_rev == cached[0]
-                ):
-                    self._remote_descriptor_cache.move_to_end(node_id)
-                    return cached[1]
-                self._remote_descriptor_cache.pop(node_id, None)
-                return ()
-            raw_rpc_descriptors = rpc_payload.get("capabilities")
-            if not isinstance(raw_rpc_descriptors, list):
-                return ()
-            parsed_descriptors: list[CapabilityDescriptor] = []
-            for entry in cast("list[object]", raw_rpc_descriptors):
-                try:
-                    parsed_descriptors.append(
-                        CapabilityDescriptor.model_validate(entry)
-                    )
-                except ValidationError as exc:
-                    logger.warning(
-                        f"describe_node: peer {node_id} returned an invalid "
-                        f"capability descriptor; skipping it: {exc}"
-                    )
-            descriptor_tuple = tuple(parsed_descriptors)
-            revision = (
-                returned_rev
-                if isinstance(returned_rev, str) and returned_rev
-                else descriptors_bundle_revision(descriptor_tuple)
-            )
-            self._remote_descriptor_cache[node_id] = (revision, descriptor_tuple)
-            self._remote_descriptor_cache.move_to_end(node_id)
-            while (
-                len(self._remote_descriptor_cache)
-                > _MAX_REMOTE_DESCRIPTOR_CACHE_ENTRIES
-            ):
-                self._remote_descriptor_cache.popitem(last=False)
-            return descriptor_tuple
+            return await self._describe_node_capabilities_via_rpc(node_id)
         peer_urls = await self._reachable_peer_api_urls()
         base_url = peer_urls.get(str(node_id))
         if base_url is None:
@@ -14219,6 +14170,110 @@ class API:
                         self._schedule_provider_input_close(state.input_stream)
                     state.output_sender.close()
 
+    def _cache_remote_descriptors(
+        self,
+        node_id: NodeId,
+        revision: str,
+        descriptors: tuple[CapabilityDescriptor, ...],
+    ) -> None:
+        """Store or refresh one peer's cached descriptors under the LRU bound."""
+        self._remote_descriptor_cache[node_id] = (revision, descriptors)
+        self._remote_descriptor_cache.move_to_end(node_id)
+        while len(self._remote_descriptor_cache) > _MAX_REMOTE_DESCRIPTOR_CACHE_ENTRIES:
+            self._remote_descriptor_cache.popitem(last=False)
+
+    async def _describe_node_capabilities_via_rpc(
+        self, node_id: NodeId
+    ) -> tuple[CapabilityDescriptor, ...]:
+        """Fetch (and paginate if needed) a peer's descriptors over ``PROVIDER_RPC``."""
+        cached = self._remote_descriptor_cache.get(node_id)
+        parsed_descriptors: list[CapabilityDescriptor] = []
+        offset = 0
+        expected_rev: str | None = None
+        restarted = False
+        use_if_none_match = cached is not None
+
+        for _ in range(MAX_DESCRIBE_PAGES):
+            request_payload: dict[str, object] = {}
+            if offset > 0:
+                request_payload["offset"] = offset
+            elif use_if_none_match and cached is not None:
+                request_payload["if_none_match"] = cached[0]
+
+            exchange = await self._send_provider_rpc(
+                node_id,
+                "describe",
+                request_payload,
+                timeout_seconds=10.0,
+            )
+            if exchange.response is None:
+                logger.warning(
+                    f"describe_node: peer {node_id} provider RPC describe failed"
+                )
+                return ()
+            rpc_payload = exchange.response.payload
+            returned_rev = rpc_payload.get("descriptors_revision")
+            rev_str = (
+                returned_rev
+                if isinstance(returned_rev, str) and returned_rev
+                else None
+            )
+            if offset == 0 and rpc_payload.get("not_modified") is True:
+                if cached is not None and (rev_str is None or rev_str == cached[0]):
+                    self._cache_remote_descriptors(node_id, cached[0], cached[1])
+                    return cached[1]
+                self._remote_descriptor_cache.pop(node_id, None)
+                return ()
+
+            if expected_rev is None:
+                expected_rev = rev_str
+            elif rev_str is not None and rev_str != expected_rev:
+                if restarted:
+                    logger.warning(
+                        f"describe_node: peer {node_id} descriptors kept drifting "
+                        f"during pagination"
+                    )
+                    return ()
+                restarted = True
+                use_if_none_match = False
+                offset = 0
+                expected_rev = None
+                parsed_descriptors.clear()
+                continue
+
+            raw_rpc_descriptors = rpc_payload.get("capabilities")
+            if not isinstance(raw_rpc_descriptors, list):
+                return ()
+            for entry in cast("list[object]", raw_rpc_descriptors):
+                try:
+                    parsed_descriptors.append(
+                        CapabilityDescriptor.model_validate(entry)
+                    )
+                except ValidationError as exc:
+                    logger.warning(
+                        f"describe_node: peer {node_id} returned an invalid "
+                        f"capability descriptor; skipping it: {exc}"
+                    )
+
+            raw_next = rpc_payload.get("next_offset")
+            if (
+                isinstance(raw_next, int)
+                and not isinstance(raw_next, bool)
+                and raw_next > offset
+            ):
+                offset = raw_next
+                continue
+
+            descriptor_tuple = tuple(parsed_descriptors)
+            revision = expected_rev or descriptors_bundle_revision(descriptor_tuple)
+            self._cache_remote_descriptors(node_id, revision, descriptor_tuple)
+            return descriptor_tuple
+
+        logger.warning(
+            f"describe_node: peer {node_id} exceeded {MAX_DESCRIBE_PAGES} describe pages"
+        )
+        return ()
+
     def _peer_supports_provider_rpc(self, node_id: NodeId) -> bool:
         """Return whether ``node_id`` can be reached via unicast Zenoh ``PROVIDER_RPC``."""
         if (
@@ -14318,26 +14373,60 @@ class API:
                     else ()
                 )
                 bundle_rev = descriptors_bundle_revision(descriptors)
+                raw_offset = packet.payload.get("offset", 0)
+                offset = (
+                    raw_offset
+                    if isinstance(raw_offset, int)
+                    and not isinstance(raw_offset, bool)
+                    and raw_offset >= 0
+                    else 0
+                )
                 if_none_match = packet.payload.get("if_none_match")
-                if isinstance(if_none_match, str) and if_none_match == bundle_rev:
+                if (
+                    offset == 0
+                    and isinstance(if_none_match, str)
+                    and if_none_match == bundle_rev
+                ):
                     response_payload = {
                         "node_id": str(self.node_id),
                         "descriptors_revision": bundle_rev,
                         "not_modified": True,
                     }
                 else:
+                    page_caps: list[dict[str, object]] = []
+                    page_revs: dict[str, str] = {}
+                    page_bytes = 0
+                    next_offset: int | None = None
+                    single_cap_limit = MAX_PROVIDER_RPC_BYTES - 16_384
+                    for index in range(offset, len(descriptors)):
+                        descriptor = descriptors[index]
+                        dumped = descriptor.model_dump(mode="json")
+                        entry_bytes = len(
+                            json.dumps(
+                                dumped, separators=(",", ":"), allow_nan=False
+                            ).encode("utf-8")
+                        )
+                        if entry_bytes > single_cap_limit:
+                            logger.warning(
+                                f"Skipping oversized capability descriptor "
+                                f"{descriptor.qualified_id} ({entry_bytes} bytes)"
+                            )
+                            continue
+                        if page_caps and page_bytes + entry_bytes > MAX_DESCRIBE_PAGE_BYTES:
+                            next_offset = index
+                            break
+                        page_caps.append(dumped)
+                        page_revs[descriptor.qualified_id] = descriptor_revision(
+                            descriptor
+                        )
+                        page_bytes += entry_bytes
                     response_payload = {
                         "node_id": str(self.node_id),
                         "descriptors_revision": bundle_rev,
                         "not_modified": False,
-                        "capabilities": [
-                            descriptor.model_dump(mode="json")
-                            for descriptor in descriptors
-                        ],
-                        "revisions": {
-                            descriptor.qualified_id: descriptor_revision(descriptor)
-                            for descriptor in descriptors
-                        },
+                        "capabilities": page_caps,
+                        "revisions": page_revs,
+                        "next_offset": next_offset,
                     }
             elif packet.verb in ("call", "stream_open"):
                 raw_call_id = packet.payload.get("call_id")

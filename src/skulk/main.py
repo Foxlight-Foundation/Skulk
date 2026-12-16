@@ -1284,8 +1284,14 @@ class Node:
         )
 
         er_send, er_recv = channel[ElectionResult]()
+        election_eligible = is_election_eligible(args, os.environ)
         master_candidate = is_master_candidate(args, os.environ)
-        if not master_candidate:
+        if not election_eligible:
+            logger.info(
+                "Capability node: election observer only. It never campaigns "
+                "or becomes cluster master; --force-master overrides."
+            )
+        elif not master_candidate:
             logger.info(
                 "Management node: last-resort master candidate. It masters the "
                 "cluster only while no inference node is present; --force-master "
@@ -1294,6 +1300,7 @@ class Node:
         election = Election(
             node_id,
             is_candidate=master_candidate,
+            can_be_master=election_eligible,
             # If someone manages to assemble 1 MILLION devices into a Skulk cluster then. well done. good job champ.
             seniority=1_000_000 if args.force_master else 0,
             # nb: this DOES feedback right now. i have thoughts on how to address this,
@@ -2541,6 +2548,28 @@ def apply_platform_participation(
     """
     _ = (platform, environ)
     return args
+
+
+def is_election_eligible(args: "Args", environ: "Mapping[str, str]") -> bool:
+    """Return whether this node is allowed to campaign for cluster mastership.
+
+    Nodes declaring ``SKULK_NODE_PARTICIPATION=capability`` are pure election
+    observers so a slim capability/App Node can never become authoritative for
+    cluster configuration even when no inference or management nodes remain.
+    ``--force-master`` explicitly overrides for dedicated test coordinators.
+
+    Args:
+        args: Parsed launch arguments, after platform participation is applied.
+        environ: Process environment carrying the declared participation.
+
+    Returns:
+        ``True`` if the node may campaign (ordinary or last-resort), ``False``
+        if it is an election observer only.
+    """
+    if args.force_master:
+        return True
+    declared = environ.get(NODE_PARTICIPATION_ENV_VAR, "").strip().lower()
+    return declared != "capability"
 
 
 def is_master_candidate(args: "Args", environ: "Mapping[str, str]") -> bool:
