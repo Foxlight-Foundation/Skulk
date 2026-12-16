@@ -324,6 +324,10 @@ class AudioCppServer:
             # Bound exceeds the 5s SIGTERM + 5s SIGKILL teardown window so a
             # cancel-triggered teardown finishes before generate() unwinds.
             watcher.join(timeout=12.0)
+            if self._stopped.is_set():
+                # If external teardown started first, wait on _teardown_lock
+                # until the child has finished exiting before generate() returns.
+                self._teardown_process()
             with self._lock:
                 if self._cancel_watcher is watcher and not watcher.is_alive():
                     self._cancel_watcher = None

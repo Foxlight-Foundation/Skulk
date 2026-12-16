@@ -191,9 +191,10 @@ class Runner(ServedConcurrentDispatch):
 
     def _reset_server(self) -> None:
         server = self.server
-        self.server = None
         if server is not None:
             server.teardown()
+            if not server.alive() and self.server is server:
+                self.server = None
 
     def _teardown_server(self) -> None:
         if self._shutdown_event is not None:

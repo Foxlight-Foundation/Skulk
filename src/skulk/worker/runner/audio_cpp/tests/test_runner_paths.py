@@ -316,7 +316,7 @@ def test_overlapping_teardown_serializes_through_child_exit(
     def _noop_killpg(_pid: int, _sig: int) -> None:
         return None
 
-    monkeypatch.setattr(audio_server.os, "killpg", _noop_killpg)
+    monkeypatch.setattr(audio_server.os, "killpg", _noop_killpg, raising=False)
     sidecar.process = cast(subprocess.Popen[bytes], cast(object, _SlowChild()))
 
     t1 = threading.Thread(target=sidecar.teardown, daemon=True)
@@ -417,7 +417,7 @@ def test_generate_and_concurrent_teardown_join_cancel_watcher_through_slow_exit(
     def _noop_killpg(_pid: int, _sig: int) -> None:
         return None
 
-    monkeypatch.setattr(audio_server.os, "killpg", _noop_killpg)
+    monkeypatch.setattr(audio_server.os, "killpg", _noop_killpg, raising=False)
     monkeypatch.setattr(audio_server.httpx, "Client", _FakeClient)
     sidecar.process = cast(subprocess.Popen[bytes], cast(object, _SlowChild()))
 
