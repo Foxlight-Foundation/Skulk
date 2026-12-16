@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import linecache
 import os
 import platform
 import random
@@ -15,6 +16,7 @@ import shutil
 import socket
 import time
 import weakref
+import zlib
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
@@ -1848,8 +1850,95 @@ def _coerce_candidate_bits(value: object) -> list[int]:
     return normalized or list(_DEFAULT_OPTIMIZER_CANDIDATE_BITS)
 
 
+class _CompressedOpenAPIFastAPI(FastAPI):
+    """FastAPI subclass that caches the OpenAPI schema as compressed JSON bytes.
+
+    FastAPI's default ``openapi()`` caches the full nested Python dict graph in
+    ``self.openapi_schema`` (~8 MB of live Python objects). Storing the
+    serialized schema as zlib-compressed bytes (~195 KB) and serving
+    ``/api/openapi.json`` directly from decompressed bytes avoids permanently
+    retaining the dict graph while keeping ``app.openapi()`` and ``/api/docs``
+    behavior-identical and automatically invalidating whenever routes change.
+    """
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        self._openapi_zlib: bytes | None = None
+        self._openapi_route_sig: tuple[tuple[object, ...], ...] | None = None
+        super().__init__(*args, **kwargs)
+
+    def _route_signature(self) -> tuple[tuple[object, ...], ...]:
+        entries: list[tuple[object, ...]] = []
+        for route in self.routes:
+            raw_methods = cast(Iterable[object] | None, getattr(route, "methods", None))
+            methods = (
+                tuple(sorted(str(method) for method in raw_methods))
+                if raw_methods is not None
+                else ()
+            )
+            entries.append(
+                (
+                    cast(object, getattr(route, "path", None)),
+                    methods,
+                    cast(object, getattr(route, "include_in_schema", True)),
+                    id(cast(object, getattr(route, "endpoint", None))),
+                )
+            )
+        return tuple(entries)
+
+    def _ensure_openapi_bytes(self) -> bytes:
+        if self.openapi_schema is not None:
+            return json.dumps(self.openapi_schema).encode("utf-8")
+        route_sig = self._route_signature()
+        if self._openapi_zlib is not None and self._openapi_route_sig == route_sig:
+            return zlib.decompress(self._openapi_zlib)
+        schema = super().openapi()
+        raw = json.dumps(schema).encode("utf-8")
+        self._openapi_zlib = zlib.compress(raw, level=6)
+        self._openapi_route_sig = route_sig
+        self.openapi_schema = None
+        linecache.clearcache()
+        return raw
+
+    def openapi(self) -> dict[str, object]:
+        if self.openapi_schema is not None:
+            return cast(dict[str, object], self.openapi_schema)
+        route_sig = self._route_signature()
+        if self._openapi_zlib is not None and self._openapi_route_sig == route_sig:
+            return cast(
+                dict[str, object], json.loads(zlib.decompress(self._openapi_zlib))
+            )
+        schema = super().openapi()
+        self._openapi_zlib = zlib.compress(json.dumps(schema).encode("utf-8"), level=6)
+        self._openapi_route_sig = route_sig
+        self.openapi_schema = None
+        linecache.clearcache()
+        return cast(dict[str, object], schema)
+
+    def setup(self) -> None:
+        super().setup()
+        if self.openapi_url:
+            # Replace FastAPI's JSONResponse(self.openapi()) handler so
+            # /api/openapi.json streams directly from decompressed bytes
+            # without re-materializing the full Python dict graph on every hit.
+            self.router.routes = [
+                r
+                for r in self.router.routes
+                if getattr(r, "path", None) != self.openapi_url
+            ]
+
+            async def _compressed_openapi(_req: Request) -> Response:
+                return Response(
+                    content=self._ensure_openapi_bytes(),
+                    media_type="application/json",
+                )
+
+            self.add_route(
+                self.openapi_url, _compressed_openapi, include_in_schema=False
+            )
+
+
 def _create_fastapi_app() -> FastAPI:
-    return FastAPI(
+    return _CompressedOpenAPIFastAPI(
         title="Skulk API",
         summary="Distributed inference, placement, store, and compatibility APIs for Skulk.",
         description=(

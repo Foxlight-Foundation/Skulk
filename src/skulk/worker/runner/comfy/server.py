@@ -38,6 +38,9 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from skulk.shared.types.video import VideoStage
 from skulk.worker.runner.comfy.graph import NODE_SAMPLER, ComfyPrompt, stage_for_node
+from skulk.worker.runner.comfy.orphan_sweep import (
+    SKULK_LAUNCH_MARKER_DIR as SKULK_LAUNCH_MARKER_DIR,
+)
 
 _HEALTH_DEADLINE_SECONDS: Final = 600.0
 """ComfyUI imports torch and scans model folders before listening; a cold
@@ -65,10 +68,6 @@ _SAMPLING_SHARE: Final = (0.1, 0.9)
 
 ProgressCallback = Callable[[VideoStage, int | None, int | None, float], None]
 
-SKULK_LAUNCH_MARKER_DIR: Final = "comfy"
-"""Directory name under the node's cache home that only Skulk-launched
-ComfyUI servers use as ``--user-directory``; the orphan sweep keys on it."""
-
 
 class ComfyRenderError(ValueError):
     """ComfyUI refused or failed this render; the server itself is fine."""
@@ -78,7 +77,9 @@ class _TrustedNodeSchema(BaseModel):
     """The bounded output contract required before an extension runner is ready."""
 
     model_config = ConfigDict(frozen=True, strict=True, extra="ignore")
-    output: list[str] = Field(description="Comfy wire socket types for this exact trusted node.")
+    output: list[str] = Field(
+        description="Comfy wire socket types for this exact trusted node."
+    )
 
 
 if sys.platform != "win32":
@@ -149,7 +150,11 @@ def server_args(
     output metadata is off so the container carries no prompt text, and the
     input, output, temp, and user directories are Skulk's, not the checkout's.
     """
-    entrypoint = [str(root / "main.py")] if trusted_extension is None else ["-I", "-B", str(trusted_extension / "launcher.py"), str(root)]
+    entrypoint = (
+        [str(root / "main.py")]
+        if trusted_extension is None
+        else ["-I", "-B", str(trusted_extension / "launcher.py"), str(root)]
+    )
     return [
         str(interpreter),
         *entrypoint,
@@ -171,7 +176,11 @@ def server_args(
         str(temp_dir),
         "--user-directory",
         str(user_dir),
-        *(["--whitelist-custom-nodes", "skulk_comfy_ltx"] if trusted_extension is not None else []),
+        *(
+            ["--whitelist-custom-nodes", "skulk_comfy_ltx"]
+            if trusted_extension is not None
+            else []
+        ),
         *extra,
     ]
 
@@ -324,38 +333,86 @@ class ComfyServer:
         from skulk.provisioning.comfy_extension import ComfyExtensionManifest
 
         if self.trusted_extension is None:
-            raise RuntimeError("Comfy extension schema probe requires its verified package")
+            raise RuntimeError(
+                "Comfy extension schema probe requires its verified package"
+            )
         manifest_path = self.trusted_extension / "manifest.json"
         if manifest_path.stat().st_size > 131072:
             raise RuntimeError("Comfy extension manifest exceeds its bound")
-        manifest = ComfyExtensionManifest.model_validate_json(manifest_path.read_bytes())
-        required = [("SkulkLTXRes2sSampler", ["SAMPLER"]), ("SkulkLTXGuidanceRescale", ["MODEL"])]
+        manifest = ComfyExtensionManifest.model_validate_json(
+            manifest_path.read_bytes()
+        )
+        required = [
+            ("SkulkLTXRes2sSampler", ["SAMPLER"]),
+            ("SkulkLTXGuidanceRescale", ["MODEL"]),
+        ]
         if {"retake", "extend"} & set(manifest.features):
-            required.extend([("SkulkLTXEditVideoLatent", ["LATENT"]), ("SkulkLTXEditAudioLatent", ["LATENT", "AUDIO"]), ("SkulkLTXPreserveVideo", ["IMAGE"]), ("SkulkLTXPreserveAudio", ["AUDIO"])])
+            required.extend(
+                [
+                    ("SkulkLTXEditVideoLatent", ["LATENT"]),
+                    ("SkulkLTXEditAudioLatent", ["LATENT", "AUDIO"]),
+                    ("SkulkLTXPreserveVideo", ["IMAGE"]),
+                    ("SkulkLTXPreserveAudio", ["AUDIO"]),
+                ]
+            )
         if "dfr" in manifest.features:
-            required.append(("SkulkLTXAddGeneratedKeyframes", ["CONDITIONING", "CONDITIONING", "LATENT"]))
+            required.append(
+                (
+                    "SkulkLTXAddGeneratedKeyframes",
+                    ["CONDITIONING", "CONDITIONING", "LATENT"],
+                )
+            )
         if "prompt_relay" in manifest.features:
-            required.extend([("SkulkLTXPromptRelayEncode", ["CONDITIONING"]), ("SkulkLTXApplyPromptRelay", ["MODEL"])])
+            required.extend(
+                [
+                    ("SkulkLTXPromptRelayEncode", ["CONDITIONING"]),
+                    ("SkulkLTXApplyPromptRelay", ["MODEL"]),
+                ]
+            )
         if "motion_tracks" in manifest.features:
             required.append(("SkulkLTXMotionTracks", ["IMAGE"]))
         if {"union_control", "motion_tracks"} & set(manifest.features):
-            required.append(("SkulkLTXUnionGuide", ["CONDITIONING", "CONDITIONING", "LATENT"]))
+            required.append(
+                ("SkulkLTXUnionGuide", ["CONDITIONING", "CONDITIONING", "LATENT"])
+            )
         if "inpaint" in manifest.features:
             if not {"retake", "extend"} & set(manifest.features):
                 required.append(("SkulkLTXEditAudioLatent", ["LATENT", "AUDIO"]))
-            required.extend([("SkulkLTXInpaintSource", ["IMAGE", "MASK"]), ("SkulkLTXInpaintStage", ["IMAGE", "MASK"]), ("SkulkLTXInpaintBlend", ["IMAGE"]), ("SkulkLTXInpaintAudioReference", ["CONDITIONING", "CONDITIONING", "LATENT"]), ("SkulkLTXInpaintGuide", ["CONDITIONING", "CONDITIONING", "LATENT"])])
+            required.extend(
+                [
+                    ("SkulkLTXInpaintSource", ["IMAGE", "MASK"]),
+                    ("SkulkLTXInpaintStage", ["IMAGE", "MASK"]),
+                    ("SkulkLTXInpaintBlend", ["IMAGE"]),
+                    (
+                        "SkulkLTXInpaintAudioReference",
+                        ["CONDITIONING", "CONDITIONING", "LATENT"],
+                    ),
+                    (
+                        "SkulkLTXInpaintGuide",
+                        ["CONDITIONING", "CONDITIONING", "LATENT"],
+                    ),
+                ]
+            )
         for name, outputs in required:
             data = bytearray()
-            with httpx.stream("GET", f"{self.base_url}/object_info/{name}", timeout=10.0) as response:
+            with httpx.stream(
+                "GET", f"{self.base_url}/object_info/{name}", timeout=10.0
+            ) as response:
                 response.raise_for_status()
                 for chunk in response.iter_bytes(chunk_size=8192):
                     data.extend(chunk)
                     if len(data) > 65536:
-                        raise RuntimeError("Comfy extension schema reply exceeds its bound")
-            schemas = TypeAdapter(dict[str, _TrustedNodeSchema]).validate_json(bytes(data))
+                        raise RuntimeError(
+                            "Comfy extension schema reply exceeds its bound"
+                        )
+            schemas = TypeAdapter(dict[str, _TrustedNodeSchema]).validate_json(
+                bytes(data)
+            )
             node = schemas.get(name)
             if node is None or node.output != outputs:
-                raise RuntimeError(f"Comfy extension did not register its exact {name} contract")
+                raise RuntimeError(
+                    f"Comfy extension did not register its exact {name} contract"
+                )
 
     def log_tail(self, lines: int = 30) -> str:
         """The last lines of the server log, for error reports."""
