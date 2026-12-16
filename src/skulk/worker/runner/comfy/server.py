@@ -458,7 +458,8 @@ class ComfyServer:
 
     def _teardown_process(self) -> None:
         """Stop the current process/job/log without marking this server stopped."""
-        with self._lock:
+        lock = cast(threading.Lock | None, getattr(self, "_lock", None))
+        with lock if lock is not None else contextlib.nullcontext():
             job = self._windows_job
             self._windows_job = None
             process = self.process
@@ -495,7 +496,9 @@ class ComfyServer:
 
     def teardown(self) -> None:
         """Stop the server and its whole process group; always safe to call."""
-        self._stopped.set()
+        stopped = cast(threading.Event | None, getattr(self, "_stopped", None))
+        if stopped is not None:
+            stopped.set()
         self._teardown_process()
 
 

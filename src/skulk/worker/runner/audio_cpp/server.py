@@ -317,7 +317,8 @@ class AudioCppServer:
 
     def _teardown_process(self) -> None:
         """Terminate the current process/job/log without marking this server stopped."""
-        with self._lock:
+        lock = cast(threading.Lock | None, getattr(self, "_lock", None))
+        with lock if lock is not None else contextlib.nullcontext():
             process = self.process
             self.process = None
             job = self._server_job
@@ -351,5 +352,7 @@ class AudioCppServer:
 
     def teardown(self) -> None:
         """Terminate this one model server and its process group."""
-        self._stopped.set()
+        stopped = cast(threading.Event | None, getattr(self, "_stopped", None))
+        if stopped is not None:
+            stopped.set()
         self._teardown_process()

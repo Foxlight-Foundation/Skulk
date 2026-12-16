@@ -26,7 +26,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import IO, final
+from typing import IO, cast, final
 
 from anyio import ClosedResourceError, EndOfStream, WouldBlock
 
@@ -348,8 +348,11 @@ class Runner:
 
     def _teardown_server(self) -> None:
         """Terminate the RPC server: SIGTERM, then SIGKILL after a grace."""
-        self._shutdown_event.set()
-        with self._proc_lock:
+        shutdown = cast(threading.Event | None, getattr(self, "_shutdown_event", None))
+        if shutdown is not None:
+            shutdown.set()
+        lock = cast(threading.Lock | None, getattr(self, "_proc_lock", None))
+        with lock if lock is not None else contextlib.nullcontext():
             proc = self.server_proc
             self.server_proc = None
             job = self._server_job
