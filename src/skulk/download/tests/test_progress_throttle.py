@@ -255,6 +255,22 @@ async def test_synced_config_merges_latest_trust_inside_transaction(
     assert initial_identity not in synchronized
 
 
+async def test_sync_config_is_skipped_for_capability_participation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Capability-participation nodes never overwrite local config on SyncConfig."""
+    config_path = tmp_path / "skulk.yaml"
+    original = "logging:\n  enabled: true\n"
+    config_path.write_text(original)
+    coordinator = _make_coordinator()
+    monkeypatch.setenv("SKULK_NODE_PARTICIPATION", "capability")
+    monkeypatch.setattr(coordinator_mod, "resolve_config_path", lambda: config_path)
+
+    await coordinator._sync_config("logging:\n  enabled: false\nhf_token: fleet\n")
+
+    assert config_path.read_text() == original
+
+
 def test_in_progress_throttle_gates_by_fraction_rate_and_heartbeat(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

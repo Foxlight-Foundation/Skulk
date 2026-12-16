@@ -1700,6 +1700,30 @@ def test_all_management_nodes_fail_to_place() -> None:
         )
 
 
+def test_capability_node_excluded_from_placement() -> None:
+    """A node declaring participation="capability" never receives inference shards."""
+    topology, node_a, node_b, node_memory, node_network = _two_node_topology()
+    command = place_instance_command(_small_model_card())
+
+    placements = place_instance(
+        command,
+        topology,
+        {},
+        node_memory,
+        node_network,
+        node_resources={
+            node_a: NodeResources(
+                participation="capability", backends=frozenset(), api_available=False
+            ),
+            node_b: NodeResources(participation="full"),
+        },
+    )
+
+    assert len(placements) == 1
+    instance = next(iter(placements.values()))
+    assert set(instance.shard_assignments.node_to_runner.keys()) == {node_b}
+
+
 def test_backend_incompatible_node_is_excluded() -> None:
     """A node whose advertised backends do not intersect the card's
     compatible_backends (default {"mlx"}) is filtered out (#149)."""
