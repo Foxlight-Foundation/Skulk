@@ -82,6 +82,18 @@ from loguru import logger
 from pydantic import Field, field_validator, model_validator
 
 from skulk.shared.constants import SKULK_DATA_HOME, SKULK_HOME_IS_SET
+from skulk.shared.models.engine_memory_settings import (
+    VLLM_DEFAULT_KV_CACHE_DTYPE,
+    VLLM_KV_CACHE_DTYPE_ENV,
+    VLLM_KV_CACHE_DTYPES,
+    VllmKvCacheDtype,
+)
+from skulk.shared.models.llama_server_settings import (
+    LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE,
+    LLAMA_SERVER_KV_CACHE_TYPE_ENV,
+    LLAMA_SERVER_KV_CACHE_TYPES,
+    LlamaServerKvCacheType,
+)
 from skulk.shared.models.memory_estimate import (
     MAX_REQUESTED_CONTEXT_TOKENS,
     MIN_REQUESTED_CONTEXT_TOKENS,
@@ -164,9 +176,7 @@ def stamp_hf_token_provenance() -> None:
     every ``/admin/restart`` and block rotation forever.
     """
     if HF_TOKEN_USER_SET_MARKER not in os.environ:
-        os.environ[HF_TOKEN_USER_SET_MARKER] = (
-            "1" if "HF_TOKEN" in os.environ else ""
-        )
+        os.environ[HF_TOKEN_USER_SET_MARKER] = "1" if "HF_TOKEN" in os.environ else ""
 
 
 def promote_hf_token(value: object, *, source: str) -> bool:
@@ -393,7 +403,9 @@ class ModelStoreConfig(FrozenModel):
         Settings API's pre-persist check. Disagreement is loud by doctrine;
         running without a store is spelled ``enabled: false``.
         """
-        if self.enabled and (not self.store_host.strip() or not self.store_path.strip()):
+        if self.enabled and (
+            not self.store_host.strip() or not self.store_path.strip()
+        ):
             raise ValueError(
                 "model_store.enabled is true but "
                 + ("store_host" if not self.store_host.strip() else "store_path")
@@ -599,9 +611,13 @@ class ModelTrustConfig(FrozenModel):
     def validate_approved_remote_code_identities(cls, values: list[str]) -> list[str]:
         """Validate, deduplicate, and deterministically order trust identities."""
         identity_pattern = re.compile(r"^(?:card|local)_[a-z2-7]{52}$")
-        invalid = [value for value in values if identity_pattern.fullmatch(value) is None]
+        invalid = [
+            value for value in values if identity_pattern.fullmatch(value) is None
+        ]
         if invalid:
-            raise ValueError("model trust identities must be immutable card_ or local_ ids")
+            raise ValueError(
+                "model trust identities must be immutable card_ or local_ ids"
+            )
         return sorted(set(values))
 
 
@@ -819,12 +835,84 @@ class TracingConfig(FrozenModel):
     retention_days: int = 3
 
 
+_LLAMA_SERVER_KV_USER_SET_ENV: Final = "_SKULK_LLAMA_SERVER_KV_USER_SET"
+_VLLM_KV_USER_SET_ENV: Final = "_SKULK_VLLM_KV_USER_SET"
+
+
+def stamp_served_kv_env_provenance() -> None:
+    """Record whether served KV env vars were supplied by the operator at launch.
+
+    Preserves inherited provenance markers across in-place ``os.execv`` restarts
+    so config-promoted values continue to converge on cluster sync while
+    operator-exported launch overrides are never overwritten.
+    """
+    if _LLAMA_SERVER_KV_USER_SET_ENV not in os.environ:
+        os.environ[_LLAMA_SERVER_KV_USER_SET_ENV] = (
+            "1" if LLAMA_SERVER_KV_CACHE_TYPE_ENV in os.environ else ""
+        )
+    if _VLLM_KV_USER_SET_ENV not in os.environ:
+        os.environ[_VLLM_KV_USER_SET_ENV] = (
+            "1" if VLLM_KV_CACHE_DTYPE_ENV in os.environ else ""
+        )
+
+
+def apply_served_kv_config_to_env(
+    inference: "Mapping[str, object] | InferenceConfig | None",
+) -> None:
+    """Promote ``llama_server_kv_cache_type`` and ``vllm_kv_cache_dtype`` into env.
+
+    Replacement-style config updates (``PUT /config`` and cluster
+    ``SyncConfig``) omit fields that return to their schema defaults; missing
+    or ``None`` keys therefore resolve to ``LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE``
+    / ``VLLM_DEFAULT_KV_CACHE_DTYPE`` and clear any previously config-promoted
+    env value. Operator-supplied launch overrides stamped by
+    ``stamp_served_kv_env_provenance()`` are never modified. Unrecognized
+    non-empty values are ignored.
+    """
+    if isinstance(inference, InferenceConfig):
+        raw_llama: object = inference.llama_server_kv_cache_type
+        raw_vllm: object = inference.vllm_kv_cache_dtype
+    elif inference is None:
+        raw_llama = LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE
+        raw_vllm = VLLM_DEFAULT_KV_CACHE_DTYPE
+    else:
+        raw_llama = inference.get("llama_server_kv_cache_type")
+        if raw_llama is None:
+            raw_llama = LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE
+        raw_vllm = inference.get("vllm_kv_cache_dtype")
+        if raw_vllm is None:
+            raw_vllm = VLLM_DEFAULT_KV_CACHE_DTYPE
+
+    if (
+        isinstance(raw_llama, str)
+        and raw_llama in LLAMA_SERVER_KV_CACHE_TYPES
+        and not os.environ.get(_LLAMA_SERVER_KV_USER_SET_ENV)
+    ):
+        if raw_llama == LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE:
+            os.environ.pop(LLAMA_SERVER_KV_CACHE_TYPE_ENV, None)
+        else:
+            os.environ[LLAMA_SERVER_KV_CACHE_TYPE_ENV] = raw_llama
+    if (
+        isinstance(raw_vllm, str)
+        and raw_vllm in VLLM_KV_CACHE_DTYPES
+        and not os.environ.get(_VLLM_KV_USER_SET_ENV)
+    ):
+        if raw_vllm == VLLM_DEFAULT_KV_CACHE_DTYPE:
+            os.environ.pop(VLLM_KV_CACHE_DTYPE_ENV, None)
+        else:
+            os.environ[VLLM_KV_CACHE_DTYPE_ENV] = raw_vllm
+
+
 @final
 class InferenceConfig(FrozenModel):
     """Inference-related configuration.
 
     Attributes:
-        kv_cache_backend: KV cache backend to use.
+        kv_cache_backend: MLX KV cache backend to use.
+        llama_server_kv_cache_type: GGML KV cache quantization type for
+            ``llama-server`` (``f16``, ``q8_0``, or ``q4_0``).
+        vllm_kv_cache_dtype: KV cache dtype for ``vLLM`` (``auto``, ``fp8``,
+            ``fp8_e4m3``, or ``fp8_e5m2``).
         served_context_tokens: Fleet default context window for engines that
             reserve their whole KV cache at load (llama-server, in-process
             llama.cpp, vLLM) when a placement names none.
@@ -833,6 +921,22 @@ class InferenceConfig(FrozenModel):
     kv_cache_backend: Literal[
         "default", "mlx_quantized", "turboquant", "turboquant_adaptive", "optiq"
     ] = "default"
+    llama_server_kv_cache_type: LlamaServerKvCacheType = Field(
+        default=LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE,
+        description=(
+            "GGML KV-cache quantization type for llama-server (f16, q8_0, or "
+            "q4_0). Quantized caches enable --flash-attn on and reduce KV RAM "
+            "by ~47% (q8_0) or ~72% (q4_0) in lockstep with placement admission."
+        ),
+    )
+    vllm_kv_cache_dtype: VllmKvCacheDtype = Field(
+        default=VLLM_DEFAULT_KV_CACHE_DTYPE,
+        description=(
+            "KV-cache dtype passed to vLLM --kv-cache-dtype (auto, fp8, "
+            "fp8_e4m3, or fp8_e5m2). FP8 halves KV RAM and shrinks vLLM's "
+            "placement-sized --gpu-memory-utilization share."
+        ),
+    )
     served_context_tokens: int = Field(
         default=SERVED_CONTEXT_DEFAULT_TOKENS,
         ge=MIN_REQUESTED_CONTEXT_TOKENS,
@@ -1041,10 +1145,7 @@ def update_skulk_config_atomic(
                 if not isinstance(decoded, dict):
                     raise ValueError("Skulk config must be a YAML object")
                 decoded_mapping = cast("Mapping[object, object]", decoded)
-                current = {
-                    str(key): value
-                    for key, value in decoded_mapping.items()
-                }
+                current = {str(key): value for key, value in decoded_mapping.items()}
         updated = update(current)
         # Leave unset sections out of the file (see without_unset_sections).
         written = cast("dict[str, object]", without_unset_sections(updated))

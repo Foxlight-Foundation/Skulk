@@ -18,11 +18,15 @@ from __future__ import annotations
 import os
 import signal
 from pathlib import Path
+from typing import Final
 
 from loguru import logger
 
 from skulk.shared.constants import SKULK_CACHE_HOME
-from skulk.worker.runner.comfy.server import SKULK_LAUNCH_MARKER_DIR
+
+SKULK_LAUNCH_MARKER_DIR: Final = "comfy"
+"""Directory name under the node's cache home that only Skulk-launched
+ComfyUI servers use as ``--user-directory``; the orphan sweep keys on it."""
 
 
 def launch_marker_dir() -> Path:
@@ -54,7 +58,9 @@ def _is_orphaned_comfy(entry: Path, marker: str) -> bool:
     return False
 
 
-def find_orphaned_comfy_pids(proc_root: Path = Path("/proc"), marker_dir: Path | None = None) -> list[int]:
+def find_orphaned_comfy_pids(
+    proc_root: Path = Path("/proc"), marker_dir: Path | None = None
+) -> list[int]:
     """Pids of Skulk-launched ComfyUI servers reparented to init; pure scan."""
     marker = str((marker_dir or launch_marker_dir()).resolve()) + os.sep
     try:
@@ -62,7 +68,9 @@ def find_orphaned_comfy_pids(proc_root: Path = Path("/proc"), marker_dir: Path |
     except OSError:
         return []
     return sorted(
-        int(entry.name) for entry in entries if entry.name.isdigit() and _is_orphaned_comfy(entry, marker)
+        int(entry.name)
+        for entry in entries
+        if entry.name.isdigit() and _is_orphaned_comfy(entry, marker)
     )
 
 
@@ -83,6 +91,8 @@ def sweep_orphaned_comfy_servers() -> int:
         except OSError as error:
             logger.warning(f"failed to reap orphaned ComfyUI server pid {pid}: {error}")
             continue
-        logger.warning(f"reaped orphaned ComfyUI server pid {pid} (its runner died without tearing it down)")
+        logger.warning(
+            f"reaped orphaned ComfyUI server pid {pid} (its runner died without tearing it down)"
+        )
         killed += 1
     return killed

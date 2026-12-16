@@ -1034,6 +1034,12 @@ class Node:
         # if so, config syncs must not overwrite it.
         _user_set_kv_backend = "SKULK_KV_CACHE_BACKEND" in os.environ
         os.environ["_SKULK_KV_BACKEND_USER_SET"] = "1" if _user_set_kv_backend else ""
+        from skulk.store.config import (
+            apply_served_kv_config_to_env,
+            stamp_served_kv_env_provenance,
+        )
+
+        stamp_served_kv_env_provenance()
 
         # Apply inference config to env var so runner subprocesses inherit it.
         # Env var takes precedence if user set it at launch.
@@ -1048,6 +1054,9 @@ class Node:
             logger.info(
                 f"Inference config: kv_cache_backend={skulk_config.inference.kv_cache_backend}"
             )
+        apply_served_kv_config_to_env(
+            skulk_config.inference if skulk_config is not None else None
+        )
 
         # Track whether the operator supplied HF_TOKEN at launch (directly or
         # via the service env file). If so, config syncs must never replace
@@ -1793,6 +1802,11 @@ class Node:
         config_path = resolve_config_path()
         merge_cluster_config_bootstrap(config_yaml, config_path)
         self.skulk_config = load_skulk_config(config_path)
+        from skulk.store.config import apply_served_kv_config_to_env
+
+        apply_served_kv_config_to_env(
+            self.skulk_config.inference if self.skulk_config is not None else None
+        )
 
     async def _apply_authoritative_cluster_config(self, config_yaml: str) -> None:
         """Converge config plus every live model-store consumer atomically."""

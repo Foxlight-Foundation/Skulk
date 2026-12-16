@@ -44,13 +44,58 @@ def _bound_instance(
     donor: bool = False,
     tasks: list[ModelTask] | None = None,
 ) -> BoundInstance:
+    runner_id = RunnerId("runner-1")
+    node_id = NodeId("node-1")
+    resolved_tasks = tasks or [ModelTask.TextGeneration]
+    media_task = any(
+        t in (ModelTask.TextToMusic, ModelTask.TextToVideo, ModelTask.TextToImage)
+        for t in resolved_tasks
+    )
+    if media_task:
+        card = ModelCard.model_construct(
+            model_id=ModelId("test/model"),
+            storage_size=Memory.from_mb(100),
+            n_layers=4,
+            hidden_size=256,
+            supports_tensor=False,
+            tasks=resolved_tasks,
+            speech=None,
+            music=None,
+            video=None,
+            image=None,
+            separation=None,
+        )
+        shard = PipelineShardMetadata.model_construct(
+            model_card=card,
+            device_rank=0,
+            world_size=1,
+            start_layer=0,
+            end_layer=4,
+            n_layers=4,
+            resolved_backend=resolved_backend,
+        )
+        instance = MlxRingInstance.model_construct(
+            instance_id=InstanceId("inst-1"),
+            shard_assignments=ShardAssignments.model_construct(
+                model_id=card.model_id,
+                runner_to_shard={runner_id: shard},
+                node_to_runner={node_id: runner_id},
+            ),
+            hosts_by_node={},
+            ephemeral_port=50000,
+        )
+        return BoundInstance.model_construct(
+            instance=instance,
+            bound_runner_id=runner_id,
+            bound_node_id=node_id,
+        )
     card = ModelCard(
         model_id=ModelId("test/model"),
         storage_size=Memory.from_mb(100),
         n_layers=4,
         hidden_size=256,
         supports_tensor=False,
-        tasks=tasks or [ModelTask.TextGeneration],
+        tasks=resolved_tasks,
     )
     shard = (
         RpcDonorShardMetadata(
@@ -138,7 +183,54 @@ def test_inprocess_served_engine_selection_and_isolation(
         )
         == "llama_server"
     )
-    # MLX, llama_cpp, RPC donors, unstamped shards, and pluggable engines stay on mp.Process.
+    # RPC donors, audio_cpp music, stable_diffusion_cpp image, and comfy video also run in-process.
+    assert (
+        inprocess_served_engine(
+            _bound_instance("llama_server-vulkan", donor=True),
+            separation_context=None,
+            native_music_context=None,
+            engine_package_awaited=False,
+        )
+        == "rpc_donor"
+    )
+    assert (
+        inprocess_served_engine(
+            _bound_instance("audio_cpp-vulkan", tasks=[ModelTask.TextToMusic]),
+            separation_context=None,
+            native_music_context=None,
+            engine_package_awaited=False,
+        )
+        == "audio_cpp"
+    )
+    assert (
+        inprocess_served_engine(
+            _bound_instance("comfy-cuda", tasks=[ModelTask.TextToVideo]),
+            separation_context=None,
+            native_music_context=None,
+            engine_package_awaited=False,
+        )
+        == "comfy"
+    )
+    # Native image (file-locked weight repacking), MLX video, MLX, llama_cpp,
+    # native music, unstamped shards, and pluggable engines stay on mp.Process.
+    assert (
+        inprocess_served_engine(
+            _bound_instance("stable_diffusion_cpp-cuda", tasks=[ModelTask.TextToImage]),
+            separation_context=None,
+            native_music_context=None,
+            engine_package_awaited=False,
+        )
+        is None
+    )
+    assert (
+        inprocess_served_engine(
+            _bound_instance("mlx_video-metal", tasks=[ModelTask.TextToVideo]),
+            separation_context=None,
+            native_music_context=None,
+            engine_package_awaited=False,
+        )
+        is None
+    )
     assert (
         inprocess_served_engine(
             _bound_instance("mlx-metal"),
@@ -151,15 +243,6 @@ def test_inprocess_served_engine_selection_and_isolation(
     assert (
         inprocess_served_engine(
             _bound_instance("llama_cpp-vulkan"),
-            separation_context=None,
-            native_music_context=None,
-            engine_package_awaited=False,
-        )
-        is None
-    )
-    assert (
-        inprocess_served_engine(
-            _bound_instance("llama_server-vulkan", donor=True),
             separation_context=None,
             native_music_context=None,
             engine_package_awaited=False,
@@ -452,3 +535,280 @@ def test_served_concurrent_dispatch_propagates_scoped_diagnostics() -> None:
         except (ClosedResourceError, EndOfStream):
             break
     assert any(u.event == "pool_worker_diag" for u in updates)
+
+
+def test_audio_cpp_and_comfy_startup_interruptible_on_teardown(
+    tmp_path: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Teardown during blocking startup interrupts audio.cpp and ComfyUI immediately."""
+    import subprocess
+    import time
+    from pathlib import Path
+
+    from skulk.shared.models.model_cards import (
+        MusicCardConfig,
+        MusicLyricRequirement,
+        MusicModelFamily,
+    )
+    from skulk.worker.runner.audio_cpp.server import AudioCppServer
+    from skulk.worker.runner.comfy.server import ComfyServer
+
+    root = Path(str(tmp_path))
+
+    class _FakeProc:
+        pid = 999999
+        returncode: int | None = None
+
+        def __init__(self) -> None:
+            self.killed = False
+
+        def poll(self) -> int | None:
+            return 0 if self.killed else None
+
+        def terminate(self) -> None:
+            self.killed = True
+            self.returncode = -15
+
+        def kill(self) -> None:
+            self.killed = True
+            self.returncode = -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            self.killed = True
+            return -15
+
+    # 1. AudioCppServer.start() interrupted by teardown() during readiness wait
+    audio_proc = _FakeProc()
+    audio_spawned = threading.Event()
+
+    def _fake_audio_popen(*args: object, **kwargs: object) -> _FakeProc:
+        del args, kwargs
+        audio_spawned.set()
+        return audio_proc
+
+    def _no_job(_proc: object) -> None:
+        return None
+
+    import skulk.worker.runner.audio_cpp.server as audio_server_mod
+
+    monkeypatch.setattr(subprocess, "Popen", _fake_audio_popen)
+    monkeypatch.setattr(audio_server_mod, "bind_server_to_runner_lifetime", _no_job)
+    audio_srv = AudioCppServer(
+        binary=root / "audio-server",
+        model_specs=root / "specs.json",
+        model_dir=root / "model",
+        music=MusicCardConfig(
+            family=MusicModelFamily.AceStep15,
+            lyrics=MusicLyricRequirement.Optional,
+            min_seconds=10,
+            max_seconds=60,
+        ),
+        backend="cpu",
+        work_dir=root / "audio_work",
+    )
+    audio_errors: list[BaseException] = []
+
+    def _run_audio() -> None:
+        try:
+            audio_srv.start()
+        except BaseException as exc:  # noqa: BLE001
+            audio_errors.append(exc)
+
+    t_audio = threading.Thread(target=_run_audio, daemon=True)
+    t_audio.start()
+    assert audio_spawned.wait(timeout=2.0)
+    t0 = time.monotonic()
+    audio_srv.teardown()
+    t_audio.join(timeout=3.0)
+    assert not t_audio.is_alive()
+    assert time.monotonic() - t0 < 2.5
+    assert audio_errors and "cancelled" in str(audio_errors[0]).lower()
+
+    # 2. ComfyServer.start() interrupted by teardown() during health wait
+    comfy_proc = _FakeProc()
+    comfy_spawned = threading.Event()
+
+    def _fake_comfy_popen(*args: object, **kwargs: object) -> _FakeProc:
+        del args, kwargs
+        comfy_spawned.set()
+        return comfy_proc
+
+    def _fake_signal_group(proc: _FakeProc, _sig: int) -> None:
+        proc.terminate()
+
+    import skulk.worker.runner.comfy.server as comfy_server_mod
+
+    monkeypatch.setattr(subprocess, "Popen", _fake_comfy_popen)
+    monkeypatch.setattr(comfy_server_mod, "_signal_group", _fake_signal_group)
+    comfy_srv = ComfyServer(
+        interpreter=root / "python",
+        root=root / "comfy",
+        extra_model_paths=root / "extra.yaml",
+        input_dir=root / "in",
+        output_dir=root / "out",
+        temp_dir=root / "tmp",
+        user_dir=root / "usr",
+        log_path=root / "comfy.log",
+    )
+    comfy_errors: list[BaseException] = []
+
+    def _run_comfy() -> None:
+        try:
+            comfy_srv.start()
+        except BaseException as exc:  # noqa: BLE001
+            comfy_errors.append(exc)
+
+    t_comfy = threading.Thread(target=_run_comfy, daemon=True)
+    t_comfy.start()
+    assert comfy_spawned.wait(timeout=2.0)
+    t1 = time.monotonic()
+    comfy_srv.teardown()
+    t_comfy.join(timeout=3.0)
+    assert not t_comfy.is_alive()
+    assert time.monotonic() - t1 < 2.5
+    assert comfy_proc.killed
+    assert comfy_errors and "cancelled" in str(comfy_errors[0]).lower()
+
+
+def test_native_image_server_startup_interruptible_via_cancel_event(
+    tmp_path: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NativeImageServer.__init__ aborts and cleans up child when cancel_event fires."""
+    import subprocess
+    import time
+    from pathlib import Path
+
+    from skulk.provisioning.stable_diffusion_cpp import NativeImageProbe
+    from skulk.worker.runner.stable_diffusion_cpp import server as sd_server_mod
+
+    root = Path(str(tmp_path))
+    spawned = threading.Event()
+    killed = threading.Event()
+
+    class _FakeProc:
+        pid = 999998
+
+        def poll(self) -> int | None:
+            return -15 if killed.is_set() else None
+
+        def terminate(self) -> None:
+            killed.set()
+
+        def kill(self) -> None:
+            killed.set()
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            killed.set()
+            return -15
+
+    def _fake_popen(*args: object, **kwargs: object) -> _FakeProc:
+        del args, kwargs
+        spawned.set()
+        return _FakeProc()
+
+    probe = NativeImageProbe(
+        source_revision="a" * 40,
+        binary_sha256="b" * 64,
+        devices=("vulkan0",),
+        computes=("vulkan",),
+    )
+
+    def _fake_probe(_binary: Path) -> NativeImageProbe:
+        return probe
+
+    def _no_job(_proc: object) -> None:
+        return None
+
+    monkeypatch.setattr(sd_server_mod, "probe_native_image", _fake_probe)
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(sd_server_mod, "bind_server_to_runner_lifetime", _no_job)
+
+    cancel = threading.Event()
+    errors: list[BaseException] = []
+
+    def _run() -> None:
+        try:
+            sd_server_mod.NativeImageServer(
+                root / "sd-server",
+                probe.build_identity,
+                "stable_diffusion_cpp-vulkan",
+                (),
+                root / "native.log",
+                cancel_event=cancel,
+            )
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+    assert spawned.wait(timeout=2.0)
+    t0 = time.monotonic()
+    cancel.set()
+    thread.join(timeout=3.0)
+    assert not thread.is_alive()
+    assert time.monotonic() - t0 < 2.5
+    assert errors and "cancelled" in str(errors[0]).lower()
+
+
+def test_audio_cpp_startup_port_collision_retries_and_preserves_crash_tail(
+    tmp_path: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Startup exit without teardown retries port collisions and keeps log tails."""
+    import subprocess
+    from pathlib import Path
+
+    from skulk.shared.models.model_cards import (
+        MusicCardConfig,
+        MusicLyricRequirement,
+        MusicModelFamily,
+    )
+    from skulk.worker.runner.audio_cpp import server as audio_server_mod
+
+    root = Path(str(tmp_path))
+    work_dir = root / "audio_retry"
+    attempts = 0
+
+    class _ExitedProc:
+        pid = 999997
+        returncode = 1
+
+        def poll(self) -> int:
+            return 1
+
+    def _fake_popen(*args: object, **kwargs: object) -> _ExitedProc:
+        nonlocal attempts
+        del args, kwargs
+        attempts += 1
+        log_path = work_dir / "server.log"
+        if attempts == 1:
+            log_path.write_text("bind failed: Address already in use\n")
+        else:
+            log_path.write_text("fatal: incompatible audio model weights\n")
+        return _ExitedProc()
+
+    def _no_job(_proc: object) -> None:
+        return None
+
+    monkeypatch.setattr(subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(audio_server_mod, "bind_server_to_runner_lifetime", _no_job)
+    srv = audio_server_mod.AudioCppServer(
+        binary=root / "audio-server",
+        model_specs=root / "specs.json",
+        model_dir=root / "model",
+        music=MusicCardConfig(
+            family=MusicModelFamily.AceStep15,
+            lyrics=MusicLyricRequirement.Optional,
+            min_seconds=10,
+            max_seconds=60,
+        ),
+        backend="cpu",
+        work_dir=work_dir,
+    )
+    with pytest.raises(RuntimeError, match="incompatible audio model weights"):
+        srv.start()
+    assert attempts == 2

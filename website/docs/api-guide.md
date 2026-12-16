@@ -4845,6 +4845,8 @@ Returns the current cluster config and config path. Sensitive values (`hf_token`
 The response also carries an `effective` block describing runtime-resolved values that are not part of the persisted file:
 
 - `kv_cache_backend`: the KV cache backend actually in effect (config value or `SKULK_KV_CACHE_BACKEND` override)
+- `llama_server_kv_cache_type`: the `llama-server` KV-cache quantization actually in effect (`f16` default, `q8_0`, or `q4_0`; reflects `inference.llama_server_kv_cache_type` or a launch-time `SKULK_LLAMA_SERVER_KV_CACHE_TYPE` override)
+- `vllm_kv_cache_dtype`: the `vLLM` KV-cache dtype actually in effect (`auto` default, `fp8`, `fp8_e4m3`, or `fp8_e5m2`; reflects `inference.vllm_kv_cache_dtype` or a launch-time `SKULK_VLLM_KV_CACHE_DTYPE` override)
 - `has_hf_token`: whether a HuggingFace token is configured (via the file or `HF_TOKEN`), without exposing the token
 - `experimental_mode_enabled`: whether this node runs with `SKULK_ENABLE_EXPERIMENTAL_MODE` set; when a release carries active experiments, the dashboard uses it to reveal the gated Experiments settings section
 - `model_store_defaults`: the store a fresh node starts with: `store_host` (this node's short hostname), `store_port` (`12415`), `store_http_host` (`127.0.0.1`) and `store_path` (`model-store` in Skulk's data folder). Settings fills a switched-on store's blank fields from these values
@@ -4904,7 +4906,9 @@ returns `422`. Important behavior:
   local token; every write remains atomic and owner-only (mode `0o600`), and
   `GET /config` still never returns the token
 - logging changes (enable/disable) take effect immediately on all nodes
-- inference changes affect future launches
+- inference changes affect future launches:
+  - `inference.llama_server_kv_cache_type` accepts `f16` (default), `q8_0`, or `q4_0` and propagates across the cluster via config sync; omitting the field in a replacement update resets config-derived values back to `f16`, while an operator-exported `SKULK_LLAMA_SERVER_KV_CACHE_TYPE` at node launch always takes precedence on that node
+  - `inference.vllm_kv_cache_dtype` accepts `auto` (default), `fp8`, `fp8_e4m3`, or `fp8_e5m2` and propagates across the cluster via config sync; omitting the field in a replacement update resets config-derived values back to `auto`, while an operator-exported `SKULK_VLLM_KV_CACHE_DTYPE` at node launch always takes precedence on that node
 - historical model-trust commands and state remain wire-compatible but have no
   effect on current authorization
 - model-store location changes generally require restart

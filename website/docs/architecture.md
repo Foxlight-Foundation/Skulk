@@ -704,16 +704,21 @@ Thus the shipped 16-slot ceiling supports concurrent bounded traffic without
 allowing a burst of long requests to exhaust and terminate the server.
 `SKULK_LLAMA_SERVER_PARALLEL=1` remains an explicit serial-isolation option.
 
-Both served-backend runners (`llama_server` text/embeddings and `vllm`) run
-in-process on a worker supervision thread (`InProcessRunnerHandle` over
-zero-pickle `local_mp_channel` queues with thread-scoped diagnostics propagated
-to `ServedConcurrentDispatch` pool workers), avoiding a separate Python wrapper
-subprocess per mounted model; set `SKULK_INPROCESS_SERVED_RUNNERS=0` to revert
-to `multiprocessing.Process` supervision. Native engines, `llama_cpp`, RPC
-donors, and all pluggable engine packages remain subprocess-isolated.
+External-server proxy runners (`llama_server` text/embeddings, `vllm`,
+`rpc_donor`, `audio_cpp`, and `comfy`) run in-process on a worker supervision
+thread (`InProcessRunnerHandle` over zero-pickle `local_mp_channel` queues with
+thread-scoped diagnostics propagated to `ServedConcurrentDispatch` pool
+workers), avoiding a separate Python wrapper subprocess per mounted model; set
+`SKULK_INPROCESS_SERVED_RUNNERS=0` to revert to `multiprocessing.Process`
+supervision. Native engines (MLX, `llama_cpp`, `stable_diffusion_cpp`, native
+media/speech) and all pluggable engine packages remain subprocess-isolated.
 
-Per-node KV-cache quantization is opt-in and wire-compatible with older nodes
-(default values are omitted on the wire): `SKULK_LLAMA_SERVER_KV_CACHE_TYPE`
+Cluster-wide or per-node KV-cache quantization is opt-in and wire-compatible
+with older nodes (default values are omitted on the wire). Fleet defaults live
+in `skulk.yaml` / `PUT /config` (`inference.llama_server_kv_cache_type` and
+`inference.vllm_kv_cache_dtype`, surfaced in `GET /config` under `effective`
+and propagated via `SyncConfig`), while explicit node environment variables
+take precedence: `SKULK_LLAMA_SERVER_KV_CACHE_TYPE`
 (`f16` default, `q8_0`, or `q4_0`) flows through `NodeResources.llama_server_settings`
 into placement/load-guard `per_token_kv_bytes` and launches `llama-server` with
 `--cache-type-k`/`--cache-type-v` plus `--flash-attn on` for quantized caches;

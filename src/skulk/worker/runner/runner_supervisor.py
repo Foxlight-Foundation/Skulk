@@ -176,21 +176,33 @@ class _TeardownCapableRunner(Protocol):
     def _teardown_server(self) -> None: ...
 
 
+InProcessServedEngine = Literal[
+    "llama_server",
+    "vllm",
+    "rpc_donor",
+    "audio_cpp",
+    "comfy",
+]
+
+
 def inprocess_served_engine(
     bound_instance: BoundInstance,
     *,
     separation_context: SeparationRunnerContext | None,
     native_music_context: NativeMusicRunnerContext | None,
     engine_package_awaited: bool,
-) -> Literal["llama_server", "vllm"] | None:
+) -> InProcessServedEngine | None:
     """Return the served engine name if this runner can supervise in-process.
 
-    External-subprocess served runners (``llama_server`` and ``vllm``) already
-    isolate their GPU/C++ runtime in a dedicated OS child process. Supervising
-    their thin HTTP/SSE proxy loop on a worker thread with zero-pickle
-    ``local_mp_channel`` eliminates ~130 MB of duplicate Python RSS and ~2 s of
-    spawn startup per mounted model while keeping MLX, ``llama_cpp``, native
-    media, and all pluggable engine packages on dedicated subprocesses.
+    External-subprocess proxy runners (``llama_server``, ``vllm``, ``rpc_donor``,
+    ``audio_cpp``, and ``comfy``) already isolate their GPU/C++ runtime in a
+    dedicated OS child process and have interruptible startup. Supervising their
+    thin HTTP/TCP proxy loop on a worker thread with zero-pickle
+    ``local_mp_channel`` eliminates ~130–230 MB of duplicate Python RSS and ~2 s
+    of spawn startup per mounted model while keeping MLX, ``llama_cpp``,
+    ``stable_diffusion_cpp`` (which performs file-locked weight hashing/repacking
+    before server launch), native media/speech, and all pluggable engine packages
+    on dedicated subprocesses.
     """
     raw_toggle = os.environ.get("SKULK_INPROCESS_SERVED_RUNNERS", "1").strip().lower()
     if raw_toggle in ("0", "false", "no", "off"):
@@ -203,18 +215,21 @@ def inprocess_served_engine(
         return None
     shard = bound_instance.bound_shard
     if (
-        isinstance(shard, RpcDonorShardMetadata)
+        bound_instance.is_image_model
         or bound_instance.is_separation_model
-        or bound_instance.is_music_model
-        or bound_instance.is_video_model
-        or bound_instance.is_image_model
         or card_serves_speech(shard.model_card)
     ):
         return None
+    if isinstance(shard, RpcDonorShardMetadata):
+        return "rpc_donor"
     resolved = shard.resolved_backend
     if resolved is None or package_engine_of(resolved) is not None:
         return None
     engine = engine_of(resolved)
+    if bound_instance.is_music_model:
+        return "audio_cpp" if engine == "audio_cpp" else None
+    if bound_instance.is_video_model:
+        return "comfy" if engine == "comfy" else None
     if engine == "llama_server":
         return "llama_server"
     if engine == "vllm" and not bound_instance.is_embedding_model:
@@ -223,17 +238,17 @@ def inprocess_served_engine(
 
 
 class InProcessRunnerHandle:
-    """Run a served runner (``llama_server`` or ``vllm``) in a worker thread.
+    """Run an external-server proxy runner in a worker thread.
 
     Presents the same lifecycle surface as ``mp.Process`` so ``RunnerSupervisor``
-    needs no special-case teardown or health logic while avoiding a 130 MB
+    needs no special-case teardown or health logic while avoiding a 130–230 MB
     wrapper Python subprocess and pickle IPC.
     """
 
     def __init__(
         self,
         *,
-        engine: Literal["llama_server", "vllm"],
+        engine: InProcessServedEngine,
         bound_instance: BoundInstance,
         event_sender: MpSender[Event],
         diagnostic_sender: MpSender[RunnerDiagnosticUpdate],
@@ -250,6 +265,7 @@ class InProcessRunnerHandle:
         self._context_token_limit = context_token_limit
         self._runner_lock = threading.Lock()
         self._runner: _TeardownCapableRunner | None = None
+        self._force_stopped = False
         self._teardown_lock = threading.Lock()
         self._teardown_thread: threading.Thread | None = None
         self._started = False
@@ -309,6 +325,7 @@ class InProcessRunnerHandle:
         # directly on the node's asyncio event loop thread, whereas _teardown_server()
         # waits up to 15s for the external llama-server/vllm subprocess to exit.
         with self._runner_lock:
+            self._force_stopped = True
             runner = self._runner
         with contextlib.suppress(Exception):
             self._task_receiver.close()
@@ -377,7 +394,7 @@ class InProcessRunnerHandle:
                         self._cancel_receiver,
                         context_token_limit=self._context_token_limit,
                     )
-                else:
+                elif self._engine == "vllm":
                     from skulk.worker.runner.vllm.runner import (
                         Runner as VllmRunner,
                     )
@@ -389,8 +406,45 @@ class InProcessRunnerHandle:
                         self._cancel_receiver,
                         context_token_limit=self._context_token_limit,
                     )
+                elif self._engine == "rpc_donor":
+                    from skulk.worker.runner.rpc_donor.runner import (
+                        Runner as RpcDonorRunner,
+                    )
+
+                    runner = RpcDonorRunner(
+                        self._bound_instance,
+                        self._event_sender,
+                        self._task_receiver,
+                        self._cancel_receiver,
+                        context_token_limit=self._context_token_limit,
+                    )
+                elif self._engine == "audio_cpp":
+                    from skulk.worker.runner.audio_cpp.runner import (
+                        Runner as AudioCppRunner,
+                    )
+
+                    runner = AudioCppRunner(
+                        self._bound_instance,
+                        self._event_sender,
+                        self._task_receiver,
+                        self._cancel_receiver,
+                    )
+                else:
+                    from skulk.worker.runner.comfy.runner import (
+                        Runner as ComfyRunner,
+                    )
+
+                    runner = ComfyRunner(
+                        self._bound_instance,
+                        self._event_sender,
+                        self._task_receiver,
+                        self._cancel_receiver,
+                    )
                 with self._runner_lock:
                     self._runner = runner
+                    already_stopped = self._force_stopped
+                if already_stopped:
+                    return
                 runner.main()
                 if self._exitcode is None:
                     self._exitcode = 0

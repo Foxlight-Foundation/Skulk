@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import linecache
 import os
 import platform
 import random
@@ -15,6 +16,7 @@ import shutil
 import socket
 import time
 import weakref
+import zlib
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
@@ -1848,8 +1850,95 @@ def _coerce_candidate_bits(value: object) -> list[int]:
     return normalized or list(_DEFAULT_OPTIMIZER_CANDIDATE_BITS)
 
 
+class _CompressedOpenAPIFastAPI(FastAPI):
+    """FastAPI subclass that caches the OpenAPI schema as compressed JSON bytes.
+
+    FastAPI's default ``openapi()`` caches the full nested Python dict graph in
+    ``self.openapi_schema`` (~8 MB of live Python objects). Storing the
+    serialized schema as zlib-compressed bytes (~195 KB) and serving
+    ``/api/openapi.json`` directly from decompressed bytes avoids permanently
+    retaining the dict graph while keeping ``app.openapi()`` and ``/api/docs``
+    behavior-identical and automatically invalidating whenever routes change.
+    """
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        self._openapi_zlib: bytes | None = None
+        self._openapi_route_sig: tuple[tuple[object, ...], ...] | None = None
+        super().__init__(*args, **kwargs)
+
+    def _route_signature(self) -> tuple[tuple[object, ...], ...]:
+        entries: list[tuple[object, ...]] = []
+        for route in self.routes:
+            raw_methods = cast(Iterable[object] | None, getattr(route, "methods", None))
+            methods = (
+                tuple(sorted(str(method) for method in raw_methods))
+                if raw_methods is not None
+                else ()
+            )
+            entries.append(
+                (
+                    cast(object, getattr(route, "path", None)),
+                    methods,
+                    cast(object, getattr(route, "include_in_schema", True)),
+                    id(cast(object, getattr(route, "endpoint", None))),
+                )
+            )
+        return tuple(entries)
+
+    def _ensure_openapi_bytes(self) -> bytes:
+        if self.openapi_schema is not None:
+            return json.dumps(self.openapi_schema).encode("utf-8")
+        route_sig = self._route_signature()
+        if self._openapi_zlib is not None and self._openapi_route_sig == route_sig:
+            return zlib.decompress(self._openapi_zlib)
+        schema = super().openapi()
+        raw = json.dumps(schema).encode("utf-8")
+        self._openapi_zlib = zlib.compress(raw, level=6)
+        self._openapi_route_sig = route_sig
+        self.openapi_schema = None
+        linecache.clearcache()
+        return raw
+
+    def openapi(self) -> dict[str, object]:
+        if self.openapi_schema is not None:
+            return cast(dict[str, object], self.openapi_schema)
+        route_sig = self._route_signature()
+        if self._openapi_zlib is not None and self._openapi_route_sig == route_sig:
+            return cast(
+                dict[str, object], json.loads(zlib.decompress(self._openapi_zlib))
+            )
+        schema = super().openapi()
+        self._openapi_zlib = zlib.compress(json.dumps(schema).encode("utf-8"), level=6)
+        self._openapi_route_sig = route_sig
+        self.openapi_schema = None
+        linecache.clearcache()
+        return cast(dict[str, object], schema)
+
+    def setup(self) -> None:
+        super().setup()
+        if self.openapi_url:
+            # Replace FastAPI's JSONResponse(self.openapi()) handler so
+            # /api/openapi.json streams directly from decompressed bytes
+            # without re-materializing the full Python dict graph on every hit.
+            self.router.routes = [
+                r
+                for r in self.router.routes
+                if getattr(r, "path", None) != self.openapi_url
+            ]
+
+            async def _compressed_openapi(_req: Request) -> Response:
+                return Response(
+                    content=self._ensure_openapi_bytes(),
+                    media_type="application/json",
+                )
+
+            self.add_route(
+                self.openapi_url, _compressed_openapi, include_in_schema=False
+            )
+
+
 def _create_fastapi_app() -> FastAPI:
-    return FastAPI(
+    return _CompressedOpenAPIFastAPI(
         title="Skulk API",
         summary="Distributed inference, placement, store, and compatibility APIs for Skulk.",
         description=(
@@ -19059,6 +19148,24 @@ class API:
             return DEFAULT_KV_CACHE_BACKEND
         return configured_backend
 
+    def _effective_llama_server_kv_cache_type(self) -> str:
+        """Return the effective llama-server KV cache quantization type."""
+        from skulk.shared.models.llama_server_settings import (
+            resolve_llama_server_settings,
+        )
+
+        return resolve_llama_server_settings(os.environ).kv_cache_type
+
+    def _effective_vllm_kv_cache_dtype(self) -> str:
+        """Return the effective vLLM KV cache dtype."""
+        from skulk.shared.models.engine_memory_settings import (
+            observe_engine_memory_settings,
+        )
+
+        return observe_engine_memory_settings(
+            os.environ, engine="vllm"
+        ).vllm_kv_cache_dtype
+
     def _current_telemetry_config(self) -> "TelemetryConfig | None":
         """Read the current telemetry consent from skulk.yaml (never raises).
 
@@ -19407,6 +19514,10 @@ class API:
                     "fileExists": False,
                     "effective": {
                         "kv_cache_backend": self._effective_kv_cache_backend(),
+                        "llama_server_kv_cache_type": (
+                            self._effective_llama_server_kv_cache_type()
+                        ),
+                        "vllm_kv_cache_dtype": self._effective_vllm_kv_cache_dtype(),
                         # No config file, so no file token; a token can still come
                         # from the environment. Keep the effective shape identical
                         # to the file-present branch so clients never branch on it.
@@ -19427,6 +19538,10 @@ class API:
                 "fileExists": True,
                 "effective": {
                     "kv_cache_backend": self._effective_kv_cache_backend(),
+                    "llama_server_kv_cache_type": (
+                        self._effective_llama_server_kv_cache_type()
+                    ),
+                    "vllm_kv_cache_dtype": self._effective_vllm_kv_cache_dtype(),
                     "has_hf_token": has_hf_token or "HF_TOKEN" in os.environ,
                     "experimental_mode_enabled": experimental_mode_enabled(),
                     "model_store_defaults": _model_store_defaults(),
@@ -19521,6 +19636,9 @@ class API:
             "_SKULK_KV_BACKEND_USER_SET"
         ):
             os.environ["SKULK_KV_CACHE_BACKEND"] = str(inference["kv_cache_backend"])
+        from skulk.store.config import apply_served_kv_config_to_env
+
+        apply_served_kv_config_to_env(inference)
         # Apply HF token immediately: replaces a config-derived value so
         # rotation converges, never an operator-supplied launch value, and
         # whitespace never lands in the environment.

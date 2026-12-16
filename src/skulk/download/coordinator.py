@@ -115,9 +115,7 @@ class DownloadCoordinator:
     _last_progress_fraction: dict[ModelId, float] = field(default_factory=dict)
     _attempt_ids: dict[ModelId, DownloadAttemptId] = field(default_factory=dict)
     _suppressed_progress: set[ModelId] = field(default_factory=set)
-    _pending_download_starts: dict[ModelId, ShardMetadata] = field(
-        default_factory=dict
-    )
+    _pending_download_starts: dict[ModelId, ShardMetadata] = field(default_factory=dict)
     # A cleanup handoff can run outside the command actor. Keep its complete
     # preflight and registration ordered with starts, cancellation and deletion.
     _download_admission_lock: anyio.Lock = field(default_factory=anyio.Lock)
@@ -192,20 +190,27 @@ class DownloadCoordinator:
             # Ordinary store generations include source/bundle suffixes that
             # the legacy model-layout lookup cannot discover. Native readiness
             # must use recorded complete selections and exact owning policy.
-            native = await asyncio.to_thread(resolve_native_music_source_directory,
-                card, str(card.artifact_repository), card.source_revision,
+            native = await asyncio.to_thread(
+                resolve_native_music_source_directory,
+                card,
+                str(card.artifact_repository),
+                card.source_revision,
                 require_card_identity=True,
             )
             if native is not None:
                 return native
             if card.registry_card_id is not None:
-                retained = await asyncio.to_thread(resolve_native_music_source_directory,
-                    card, str(card.artifact_repository), card.source_revision,
+                retained = await asyncio.to_thread(
+                    resolve_native_music_source_directory,
+                    card,
+                    str(card.artifact_repository),
+                    card.source_revision,
                 )
                 if retained is not None:
                     refreshed = await asyncio.to_thread(
                         refresh_registry_installed_card_if_same_artifact,
-                        retained, card,
+                        retained,
+                        card,
                     )
                     if refreshed is not None:
                         register_installed_card_record(refreshed)
@@ -236,12 +241,11 @@ class DownloadCoordinator:
             # A byte-complete startup probe is not proof that a cardless loader
             # can find this copy. Store-direct canonical copies must pass the
             # exact index lookup above; a supplied path cannot replace it.
-            if (
-                directory.resolve() == Path(self._model_dir(card.model_id)).resolve()
-                or (
-                    retained_path is not None
-                    and directory.resolve() == retained_path.resolve()
-                )
+            if directory.resolve() == Path(
+                self._model_dir(card.model_id)
+            ).resolve() or (
+                retained_path is not None
+                and directory.resolve() == retained_path.resolve()
             ):
                 candidates.append(directory)
         if retained_path is not None:
@@ -374,7 +378,10 @@ class DownloadCoordinator:
         self, callback_shard: ShardMetadata, progress: RepoDownloadProgress
     ) -> None:
         model_id = callback_shard.model_card.model_id
-        if model_id in self._suppressed_progress or model_id not in self.active_downloads:
+        if (
+            model_id in self._suppressed_progress
+            or model_id not in self.active_downloads
+        ):
             # Nested companion transfers belong to their parent's installation.
             # Recording them as separate ongoing jobs strands those entries:
             # only the requested shard has an owned finalization task.
@@ -542,6 +549,9 @@ class DownloadCoordinator:
                     logger.info(
                         "DownloadCoordinator: skipping KV backend update (user env var override active)"
                     )
+            from skulk.store.config import apply_served_kv_config_to_env
+
+            apply_served_kv_config_to_env(inference)
             # Promote the merged token: replaces a config-derived value so
             # rotation converges, never an operator-supplied launch value,
             # and whitespace never lands in the environment.
@@ -717,8 +727,7 @@ class DownloadCoordinator:
                 self._is_store_custody, hf_cache
             ):
                 logger.warning(
-                    f"PurgeStagingCache: keeping {hf_cache}: it holds model "
-                    "store files"
+                    f"PurgeStagingCache: keeping {hf_cache}: it holds model store files"
                 )
             elif hf_cache.exists():
                 logger.info(
@@ -746,12 +755,9 @@ class DownloadCoordinator:
         """Admit one shard attempt, consuming a remembered failure only on retry."""
         model_id = shard.model_card.model_id
         status = self.download_status.get(model_id)
-        artifact_changed = (
-            status is not None
-            and not same_model_artifact(
-                status.shard_metadata.model_card,
-                shard.model_card,
-            )
+        artifact_changed = status is not None and not same_model_artifact(
+            status.shard_metadata.model_card,
+            shard.model_card,
         )
 
         active_scope = self.active_downloads.get(model_id)
@@ -798,10 +804,14 @@ class DownloadCoordinator:
         except ValueError as error:
             self._begin_attempt(model_id)
             self._reset_progress_throttle(model_id)
-            await self._emit_status(DownloadFailed(
-                shard_metadata=shard, node_id=self.node_id,
-                error_message=str(error), model_directory=self._model_dir(model_id),
-            ))
+            await self._emit_status(
+                DownloadFailed(
+                    shard_metadata=shard,
+                    node_id=self.node_id,
+                    error_message=str(error),
+                    model_directory=self._model_dir(model_id),
+                )
+            )
             return
 
         if retrying_failed:
@@ -826,14 +836,23 @@ class DownloadCoordinator:
             # clear the stale status and re-download from scratch.
             elif isinstance(status, DownloadCompleted) and status.model_directory:
                 model_dir = Path(status.model_directory)
-                native_path = await self._resolve_or_refresh_complete_artifact(shard) if native_sources else None
+                native_path = (
+                    await self._resolve_or_refresh_complete_artifact(shard)
+                    if native_sources
+                    else None
+                )
                 if (
                     not model_dir.is_dir()
                     or not (model_dir / "config.json").exists()
-                    or (native_sources and (
-                        native_path != model_dir
-                        or not await asyncio.to_thread(model_companions_present_on_disk, shard.model_card)
-                    ))
+                    or (
+                        native_sources
+                        and (
+                            native_path != model_dir
+                            or not await asyncio.to_thread(
+                                model_companions_present_on_disk, shard.model_card
+                            )
+                        )
+                    )
                 ):
                     logger.info(
                         f"DownloadCoordinator: {model_id} was DownloadCompleted but "
@@ -904,10 +923,14 @@ class DownloadCoordinator:
             # A successful listing can still contradict its exact selection.
             # This request must fail without retiring the shared command loop.
             self._reset_progress_throttle(model_id)
-            await self._emit_status(DownloadFailed(
-                shard_metadata=shard, node_id=self.node_id,
-                error_message=str(error), model_directory=self._model_dir(model_id),
-            ))
+            await self._emit_status(
+                DownloadFailed(
+                    shard_metadata=shard,
+                    node_id=self.node_id,
+                    error_message=str(error),
+                    model_directory=self._model_dir(model_id),
+                )
+            )
             return
 
         completed_path = (
@@ -1174,7 +1197,9 @@ class DownloadCoordinator:
                             mid,
                             card.source_revision,
                             expected_card=card,
-                            include_store_index=self._can_reuse_canonical_separator(card),
+                            include_store_index=self._can_reuse_canonical_separator(
+                                card
+                            ),
                             artifact_root=(
                                 card.artifact_bundle.root
                                 if card.artifact_bundle is not None

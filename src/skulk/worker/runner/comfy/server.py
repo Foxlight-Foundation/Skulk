@@ -24,6 +24,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -38,6 +39,9 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from skulk.shared.types.video import VideoStage
 from skulk.worker.runner.comfy.graph import NODE_SAMPLER, ComfyPrompt, stage_for_node
+from skulk.worker.runner.comfy.orphan_sweep import (
+    SKULK_LAUNCH_MARKER_DIR as SKULK_LAUNCH_MARKER_DIR,
+)
 
 _HEALTH_DEADLINE_SECONDS: Final = 600.0
 """ComfyUI imports torch and scans model folders before listening; a cold
@@ -65,10 +69,6 @@ _SAMPLING_SHARE: Final = (0.1, 0.9)
 
 ProgressCallback = Callable[[VideoStage, int | None, int | None, float], None]
 
-SKULK_LAUNCH_MARKER_DIR: Final = "comfy"
-"""Directory name under the node's cache home that only Skulk-launched
-ComfyUI servers use as ``--user-directory``; the orphan sweep keys on it."""
-
 
 class ComfyRenderError(ValueError):
     """ComfyUI refused or failed this render; the server itself is fine."""
@@ -78,7 +78,9 @@ class _TrustedNodeSchema(BaseModel):
     """The bounded output contract required before an extension runner is ready."""
 
     model_config = ConfigDict(frozen=True, strict=True, extra="ignore")
-    output: list[str] = Field(description="Comfy wire socket types for this exact trusted node.")
+    output: list[str] = Field(
+        description="Comfy wire socket types for this exact trusted node."
+    )
 
 
 if sys.platform != "win32":
@@ -149,7 +151,11 @@ def server_args(
     output metadata is off so the container carries no prompt text, and the
     input, output, temp, and user directories are Skulk's, not the checkout's.
     """
-    entrypoint = [str(root / "main.py")] if trusted_extension is None else ["-I", "-B", str(trusted_extension / "launcher.py"), str(root)]
+    entrypoint = (
+        [str(root / "main.py")]
+        if trusted_extension is None
+        else ["-I", "-B", str(trusted_extension / "launcher.py"), str(root)]
+    )
     return [
         str(interpreter),
         *entrypoint,
@@ -171,7 +177,11 @@ def server_args(
         str(temp_dir),
         "--user-directory",
         str(user_dir),
-        *(["--whitelist-custom-nodes", "skulk_comfy_ltx"] if trusted_extension is not None else []),
+        *(
+            ["--whitelist-custom-nodes", "skulk_comfy_ltx"]
+            if trusted_extension is not None
+            else []
+        ),
         *extra,
     ]
 
@@ -198,18 +208,27 @@ class ComfyServer:
     process: subprocess.Popen[bytes] | None = None
     _log: BinaryIO | None = field(default=None, repr=False)
     _windows_job: _ClosableJob | None = field(default=None, repr=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _stopped: threading.Event = field(default_factory=threading.Event, repr=False)
 
     def start(self) -> None:
         """Spawn the server and wait for it to answer, retrying a lost port race."""
         for attempt in range(1, _PORT_COLLISION_ATTEMPTS + 1):
+            if self._stopped.is_set():
+                raise RuntimeError("ComfyUI startup cancelled")
             self._spawn()
             try:
                 self._await_health()
+                if self._stopped.is_set():
+                    raise RuntimeError("ComfyUI startup cancelled")
                 if self.trusted_extension is not None:
                     self._await_extension_schema()
+                if self._stopped.is_set():
+                    raise RuntimeError("ComfyUI startup cancelled")
             except RuntimeError as error:
                 lost_race = (
-                    _ADDRESS_IN_USE_MARKER in str(error).lower()
+                    not self._stopped.is_set()
+                    and _ADDRESS_IN_USE_MARKER in str(error).lower()
                     and attempt < _PORT_COLLISION_ATTEMPTS
                 )
                 if not lost_race:
@@ -218,7 +237,7 @@ class ComfyServer:
                 logger.warning(
                     f"ComfyUI lost a port race on startup (attempt {attempt}/{_PORT_COLLISION_ATTEMPTS}); retrying"
                 )
-                self.teardown()
+                self._teardown_process()
                 continue
             except (httpx.HTTPError, ValueError) as error:
                 # A failed extension schema/protocol probe happens after
@@ -229,6 +248,8 @@ class ComfyServer:
             return
 
     def _spawn(self) -> None:
+        if self._stopped.is_set():
+            raise RuntimeError("ComfyUI startup cancelled")
         port = pick_free_port()
         self.base_url = f"http://127.0.0.1:{port}"
         for directory in (
@@ -251,9 +272,10 @@ class ComfyServer:
             trusted_extension=self.trusted_extension,
         )
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        self._log = open(self.log_path, "wb")  # noqa: SIM115 - closed in teardown
+        log = open(self.log_path, "wb")  # noqa: SIM115 - closed in teardown
         env = server_environment(self.interpreter)
         logger.info(f"spawning ComfyUI: {' '.join(args)} (log={self.log_path})")
+        windows_job: _ClosableJob | None = None
         if sys.platform == "win32":
             from skulk.utils.process_groups import (
                 WINDOWS_CREATE_SUSPENDED,
@@ -261,50 +283,70 @@ class ComfyServer:
             )
             from skulk.worker.runner._windows_job import attach_kill_on_close_job
 
-            self.process = subprocess.Popen(
+            proc = subprocess.Popen(
                 args,
                 cwd=self.root,
-                stdout=self._log,
+                stdout=log,
                 stderr=subprocess.STDOUT,
                 env=env,
                 creationflags=(
                     subprocess.CREATE_NEW_PROCESS_GROUP | WINDOWS_CREATE_SUSPENDED
                 ),
             )
-            self._windows_job = attach_kill_on_close_job(self.process)
-            if self._windows_job is None:
+            windows_job = attach_kill_on_close_job(proc)
+            with self._lock:
+                self.process = proc
+                self._windows_job = windows_job
+                self._log = log
+            if self._stopped.is_set():
+                self.teardown()
+                raise RuntimeError("ComfyUI startup cancelled")
+            if windows_job is None:
                 self.teardown()
                 raise RuntimeError(
                     "failed to attach ComfyUI server to a Windows kill-on-close Job Object"
                 )
             try:
-                resume_windows_process(self.process)
+                resume_windows_process(proc)
             except BaseException:
                 self.teardown()
                 raise
         else:
-            self.process = subprocess.Popen(
+            proc = subprocess.Popen(
                 args,
                 cwd=self.root,
-                stdout=self._log,
+                stdout=log,
                 stderr=subprocess.STDOUT,
                 env=env,
                 preexec_fn=_set_pdeathsig,
                 start_new_session=True,
             )
+            with self._lock:
+                self.process = proc
+                self._log = log
+            if self._stopped.is_set():
+                self.teardown()
+                raise RuntimeError("ComfyUI startup cancelled")
 
     def alive(self) -> bool:
         """Whether the server process is still running."""
-        return self.process is not None and self.process.poll() is None
+        with self._lock:
+            return self.process is not None and self.process.poll() is None
 
     def _await_health(self) -> None:
-        assert self.process is not None and self.base_url is not None
+        assert self.base_url is not None
         deadline = time.monotonic() + _HEALTH_DEADLINE_SECONDS
         with httpx.Client(timeout=5.0) as client:
             while time.monotonic() < deadline:
-                if self.process.poll() is not None:
+                if self._stopped.is_set():
+                    raise RuntimeError("ComfyUI startup cancelled")
+                with self._lock:
+                    process = self.process
+                if process is None:
+                    raise RuntimeError("ComfyUI startup cancelled")
+                if process.poll() is not None:
                     raise RuntimeError(
-                        f"ComfyUI exited during startup (code {self.process.returncode}); "
+                        f"ComfyUI exited during startup (code {process.returncode}); "
                         f"log tail:\n{self.log_tail()}"
                     )
                 try:
@@ -312,7 +354,8 @@ class ComfyServer:
                         return
                 except httpx.HTTPError:
                     pass
-                time.sleep(1.0)
+                if self._stopped.wait(1.0):
+                    raise RuntimeError("ComfyUI startup cancelled")
         raise RuntimeError(
             f"ComfyUI did not answer within {_HEALTH_DEADLINE_SECONDS:.0f}s; log tail:\n{self.log_tail()}"
         )
@@ -324,38 +367,86 @@ class ComfyServer:
         from skulk.provisioning.comfy_extension import ComfyExtensionManifest
 
         if self.trusted_extension is None:
-            raise RuntimeError("Comfy extension schema probe requires its verified package")
+            raise RuntimeError(
+                "Comfy extension schema probe requires its verified package"
+            )
         manifest_path = self.trusted_extension / "manifest.json"
         if manifest_path.stat().st_size > 131072:
             raise RuntimeError("Comfy extension manifest exceeds its bound")
-        manifest = ComfyExtensionManifest.model_validate_json(manifest_path.read_bytes())
-        required = [("SkulkLTXRes2sSampler", ["SAMPLER"]), ("SkulkLTXGuidanceRescale", ["MODEL"])]
+        manifest = ComfyExtensionManifest.model_validate_json(
+            manifest_path.read_bytes()
+        )
+        required = [
+            ("SkulkLTXRes2sSampler", ["SAMPLER"]),
+            ("SkulkLTXGuidanceRescale", ["MODEL"]),
+        ]
         if {"retake", "extend"} & set(manifest.features):
-            required.extend([("SkulkLTXEditVideoLatent", ["LATENT"]), ("SkulkLTXEditAudioLatent", ["LATENT", "AUDIO"]), ("SkulkLTXPreserveVideo", ["IMAGE"]), ("SkulkLTXPreserveAudio", ["AUDIO"])])
+            required.extend(
+                [
+                    ("SkulkLTXEditVideoLatent", ["LATENT"]),
+                    ("SkulkLTXEditAudioLatent", ["LATENT", "AUDIO"]),
+                    ("SkulkLTXPreserveVideo", ["IMAGE"]),
+                    ("SkulkLTXPreserveAudio", ["AUDIO"]),
+                ]
+            )
         if "dfr" in manifest.features:
-            required.append(("SkulkLTXAddGeneratedKeyframes", ["CONDITIONING", "CONDITIONING", "LATENT"]))
+            required.append(
+                (
+                    "SkulkLTXAddGeneratedKeyframes",
+                    ["CONDITIONING", "CONDITIONING", "LATENT"],
+                )
+            )
         if "prompt_relay" in manifest.features:
-            required.extend([("SkulkLTXPromptRelayEncode", ["CONDITIONING"]), ("SkulkLTXApplyPromptRelay", ["MODEL"])])
+            required.extend(
+                [
+                    ("SkulkLTXPromptRelayEncode", ["CONDITIONING"]),
+                    ("SkulkLTXApplyPromptRelay", ["MODEL"]),
+                ]
+            )
         if "motion_tracks" in manifest.features:
             required.append(("SkulkLTXMotionTracks", ["IMAGE"]))
         if {"union_control", "motion_tracks"} & set(manifest.features):
-            required.append(("SkulkLTXUnionGuide", ["CONDITIONING", "CONDITIONING", "LATENT"]))
+            required.append(
+                ("SkulkLTXUnionGuide", ["CONDITIONING", "CONDITIONING", "LATENT"])
+            )
         if "inpaint" in manifest.features:
             if not {"retake", "extend"} & set(manifest.features):
                 required.append(("SkulkLTXEditAudioLatent", ["LATENT", "AUDIO"]))
-            required.extend([("SkulkLTXInpaintSource", ["IMAGE", "MASK"]), ("SkulkLTXInpaintStage", ["IMAGE", "MASK"]), ("SkulkLTXInpaintBlend", ["IMAGE"]), ("SkulkLTXInpaintAudioReference", ["CONDITIONING", "CONDITIONING", "LATENT"]), ("SkulkLTXInpaintGuide", ["CONDITIONING", "CONDITIONING", "LATENT"])])
+            required.extend(
+                [
+                    ("SkulkLTXInpaintSource", ["IMAGE", "MASK"]),
+                    ("SkulkLTXInpaintStage", ["IMAGE", "MASK"]),
+                    ("SkulkLTXInpaintBlend", ["IMAGE"]),
+                    (
+                        "SkulkLTXInpaintAudioReference",
+                        ["CONDITIONING", "CONDITIONING", "LATENT"],
+                    ),
+                    (
+                        "SkulkLTXInpaintGuide",
+                        ["CONDITIONING", "CONDITIONING", "LATENT"],
+                    ),
+                ]
+            )
         for name, outputs in required:
             data = bytearray()
-            with httpx.stream("GET", f"{self.base_url}/object_info/{name}", timeout=10.0) as response:
+            with httpx.stream(
+                "GET", f"{self.base_url}/object_info/{name}", timeout=10.0
+            ) as response:
                 response.raise_for_status()
                 for chunk in response.iter_bytes(chunk_size=8192):
                     data.extend(chunk)
                     if len(data) > 65536:
-                        raise RuntimeError("Comfy extension schema reply exceeds its bound")
-            schemas = TypeAdapter(dict[str, _TrustedNodeSchema]).validate_json(bytes(data))
+                        raise RuntimeError(
+                            "Comfy extension schema reply exceeds its bound"
+                        )
+            schemas = TypeAdapter(dict[str, _TrustedNodeSchema]).validate_json(
+                bytes(data)
+            )
             node = schemas.get(name)
             if node is None or node.output != outputs:
-                raise RuntimeError(f"Comfy extension did not register its exact {name} contract")
+                raise RuntimeError(
+                    f"Comfy extension did not register its exact {name} contract"
+                )
 
     def log_tail(self, lines: int = 30) -> str:
         """The last lines of the server log, for error reports."""
@@ -365,14 +456,19 @@ class ComfyServer:
             return "(no log)"
         return "\n".join(text.splitlines()[-lines:])
 
-    def teardown(self) -> None:
-        """Stop the server and its whole process group; always safe to call."""
-        job = self._windows_job
-        self._windows_job = None
+    def _teardown_process(self) -> None:
+        """Stop the current process/job/log without marking this server stopped."""
+        lock = cast(threading.Lock | None, getattr(self, "_lock", None))
+        with lock if lock is not None else contextlib.nullcontext():
+            job = self._windows_job
+            self._windows_job = None
+            process = self.process
+            self.process = None
+            log = self._log
+            self._log = None
         if job is not None:
             with contextlib.suppress(Exception):
                 job.close()
-        process = self.process
         if process is not None:
             try:
                 if process.poll() is None:
@@ -394,11 +490,16 @@ class ComfyServer:
                                 process.wait(timeout=5)
             except Exception:  # noqa: BLE001 - teardown is best-effort
                 pass
-            self.process = None
-        if self._log is not None:
+        if log is not None:
             with contextlib.suppress(Exception):
-                self._log.close()
-            self._log = None
+                log.close()
+
+    def teardown(self) -> None:
+        """Stop the server and its whole process group; always safe to call."""
+        stopped = cast(threading.Event | None, getattr(self, "_stopped", None))
+        if stopped is not None:
+            stopped.set()
+        self._teardown_process()
 
 
 @dataclass(frozen=True, slots=True)

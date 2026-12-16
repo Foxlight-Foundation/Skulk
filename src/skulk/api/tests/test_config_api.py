@@ -65,21 +65,30 @@ def _build_api(node_id: str = "test-node") -> API:
     ],
 )
 def test_exact_card_http_rejects_incomplete_video_transactions(
-    contradiction: str, message: str,
+    contradiction: str,
+    message: str,
 ) -> None:
     """The public exact-card route surfaces inconsistent artifacts before mutation."""
     companion: dict[str, object] = {
-        "kind": "latent_upscaler", "name": "selected",
-        "path": "pipeline.safetensors", "sizeBytes": 13,
+        "kind": "latent_upscaler",
+        "name": "selected",
+        "path": "pipeline.safetensors",
+        "sizeBytes": 13,
     }
     video: dict[str, object] = {"modes": ["t2va"], "companions": [companion]}
     card: dict[str, object] = {
-        "modelId": "example/video-model", "sourceRepository": "example/upstream",
-        "sourceRevision": "a" * 40, "storageSize": {"inBytes": 13},
-        "nLayers": 1, "hiddenSize": 1, "supportsTensor": False,
-        "tasks": ["TextToVideo"], "video": video,
+        "modelId": "example/video-model",
+        "sourceRepository": "example/upstream",
+        "sourceRevision": "a" * 40,
+        "storageSize": {"inBytes": 13},
+        "nLayers": 1,
+        "hiddenSize": 1,
+        "supportsTensor": False,
+        "tasks": ["TextToVideo"],
+        "video": video,
         "artifactBundle": {
-            "bundleId": "bundle_" + "a" * 52, "downloadSize": 13,
+            "bundleId": "bundle_" + "a" * 52,
+            "downloadSize": 13,
             "files": [{"path": "pipeline.safetensors", "sizeBytes": 13}],
         },
     }
@@ -89,11 +98,16 @@ def test_exact_card_http_rejects_incomplete_video_transactions(
         companion["sizeBytes"] = 14
     else:
         card["tasks"] = ["ReferenceToVideo"]
-        video.update({
-            "modes": ["ref2va"], "audioConditioning": True,
-            "audioOutput": True, "audioSampleRate": 48000, "audioChannels": 2,
-            "referenceLimits": {"maxAudioClips": 1, "maxFiles": 0},
-        })
+        video.update(
+            {
+                "modes": ["ref2va"],
+                "audioConditioning": True,
+                "audioOutput": True,
+                "audioSampleRate": 48000,
+                "audioChannels": 2,
+                "referenceLimits": {"maxAudioClips": 1, "maxFiles": 0},
+            }
+        )
     api = _build_api()
     client = TestClient(api.app, client=("127.0.0.1", 50000))
     response = client.post("/models/add-card", json={"model_card": card})
@@ -197,7 +211,10 @@ def test_update_config_keeps_a_named_store(tmp_path: Path) -> None:
         "/config",
         json={
             "config": {
-                "model_store": {"store_host": "mac-studio", "store_path": "/Volumes/Models"}
+                "model_store": {
+                    "store_host": "mac-studio",
+                    "store_path": "/Volumes/Models",
+                }
             }
         },
     )
@@ -214,7 +231,9 @@ def test_get_config_treats_blank_skulk_kv_backend_as_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config_path = tmp_path / "skulk.yaml"
-    config_path.write_text("inference:\n  kv_cache_backend: default\n", encoding="utf-8")
+    config_path.write_text(
+        "inference:\n  kv_cache_backend: default\n", encoding="utf-8"
+    )
     monkeypatch.setenv("SKULK_KV_CACHE_BACKEND", "")
 
     api = _build_api()
@@ -233,7 +252,9 @@ def test_get_config_treats_invalid_skulk_kv_backend_as_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config_path = tmp_path / "skulk.yaml"
-    config_path.write_text("inference:\n  kv_cache_backend: default\n", encoding="utf-8")
+    config_path.write_text(
+        "inference:\n  kv_cache_backend: default\n", encoding="utf-8"
+    )
     monkeypatch.setenv("SKULK_KV_CACHE_BACKEND", "typo-backend")
 
     api = _build_api()
@@ -267,7 +288,9 @@ def test_update_config_rejects_non_object_config_field(tmp_path: Path) -> None:
     response = client.put("/config", json={"config": True})
 
     assert response.status_code == 422
-    assert response.json()["error"]["message"] == "'config' field must be a JSON object."
+    assert (
+        response.json()["error"]["message"] == "'config' field must be a JSON object."
+    )
 
 
 def test_update_config_preserves_existing_experiments_when_omitted(
@@ -304,9 +327,7 @@ def test_update_config_preserves_existing_model_trust_when_omitted(
     card_id = f"card_{'a' * 52}"
     config_path = tmp_path / "skulk.yaml"
     config_path.write_text(
-        "model_trust:\n"
-        "  approved_remote_code_identities:\n"
-        f"    - {card_id}\n",
+        f"model_trust:\n  approved_remote_code_identities:\n    - {card_id}\n",
         encoding="utf-8",
     )
     api = _build_api()
@@ -355,9 +376,7 @@ def test_update_config_broadcasts_the_token_to_the_fleet(
     broadcasts = _capture_broadcast(api)
     client = TestClient(api.app, client=("127.0.0.1", 50000))
 
-    response = client.put(
-        "/config", json={"config": {"hf_token": "fleet-token"}}
-    )
+    response = client.put("/config", json={"config": {"hf_token": "fleet-token"}})
 
     assert response.status_code == 200
     assert len(broadcasts) == 1
@@ -436,9 +455,7 @@ def test_update_config_never_broadcasts_model_trust(
     card_id = f"card_{'a' * 52}"
     config_path = tmp_path / "skulk.yaml"
     config_path.write_text(
-        "model_trust:\n"
-        "  approved_remote_code_identities:\n"
-        f"    - {card_id}\n",
+        f"model_trust:\n  approved_remote_code_identities:\n    - {card_id}\n",
         encoding="utf-8",
     )
     api = _build_api()
@@ -733,3 +750,91 @@ def test_cors_allows_explicitly_configured_origins_without_wildcarding_tailnets(
     )
     assert rejected_res.status_code == 200
     assert rejected_res.headers.get("access-control-allow-origin") is None
+
+
+def test_served_kv_config_round_trip_and_env_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PUT/GET /config validates, promotes, and respects launch overrides for served KV settings."""
+    import os
+
+    from skulk.store.config import (
+        apply_served_kv_config_to_env,
+        stamp_served_kv_env_provenance,
+    )
+
+    monkeypatch.delenv("SKULK_LLAMA_SERVER_KV_CACHE_TYPE", raising=False)
+    monkeypatch.delenv("SKULK_VLLM_KV_CACHE_DTYPE", raising=False)
+    monkeypatch.delenv("_SKULK_LLAMA_SERVER_KV_USER_SET", raising=False)
+    monkeypatch.delenv("_SKULK_VLLM_KV_USER_SET", raising=False)
+    stamp_served_kv_env_provenance()
+
+    config_path = tmp_path / "skulk.yaml"
+    api = _build_api()
+    object.__setattr__(api, "_config_path", config_path)
+    client = TestClient(api.app, client=("127.0.0.1", 50000))
+
+    # Defaults reported before file exists
+    initial = _json_object(client.get("/config"))
+    eff0 = _json_mapping(initial["effective"])
+    assert eff0["llama_server_kv_cache_type"] == "f16"
+    assert eff0["vllm_kv_cache_dtype"] == "auto"
+
+    # Invalid KV type is rejected with 422
+    bad = client.put(
+        "/config",
+        json={"config": {"inference": {"llama_server_kv_cache_type": "int2"}}},
+    )
+    assert bad.status_code == 422
+
+    # Valid update promotes to env and surfaces in GET /config effective
+    ok = client.put(
+        "/config",
+        json={
+            "config": {
+                "inference": {
+                    "llama_server_kv_cache_type": "q8_0",
+                    "vllm_kv_cache_dtype": "fp8",
+                }
+            }
+        },
+    )
+    assert ok.status_code == 200
+    assert os.environ.get("SKULK_LLAMA_SERVER_KV_CACHE_TYPE") == "q8_0"
+    assert os.environ.get("SKULK_VLLM_KV_CACHE_DTYPE") == "fp8"
+
+    after = _json_object(client.get("/config"))
+    eff1 = _json_mapping(after["effective"])
+    assert eff1["llama_server_kv_cache_type"] == "q8_0"
+    assert eff1["vllm_kv_cache_dtype"] == "fp8"
+
+    # Replacement PUT omitting served KV fields resets config-derived env to defaults
+    reset_resp = client.put(
+        "/config",
+        json={"config": {"inference": {"served_context_tokens": 32768}}},
+    )
+    assert reset_resp.status_code == 200
+    assert "SKULK_LLAMA_SERVER_KV_CACHE_TYPE" not in os.environ
+    assert "SKULK_VLLM_KV_CACHE_DTYPE" not in os.environ
+    after_reset = _json_object(client.get("/config"))
+    eff_reset = _json_mapping(after_reset["effective"])
+    assert eff_reset["llama_server_kv_cache_type"] == "f16"
+    assert eff_reset["vllm_kv_cache_dtype"] == "auto"
+
+    # SyncConfig omitting inference section also resets config-derived env
+    apply_served_kv_config_to_env(
+        {"llama_server_kv_cache_type": "q8_0", "vllm_kv_cache_dtype": "fp8"}
+    )
+    assert os.environ.get("SKULK_LLAMA_SERVER_KV_CACHE_TYPE") == "q8_0"
+    assert os.environ.get("SKULK_VLLM_KV_CACHE_DTYPE") == "fp8"
+    apply_served_kv_config_to_env({})
+    assert "SKULK_LLAMA_SERVER_KV_CACHE_TYPE" not in os.environ
+    assert "SKULK_VLLM_KV_CACHE_DTYPE" not in os.environ
+
+    # Operator-exported launch override is never clobbered by config sync or omission
+    monkeypatch.setenv("SKULK_LLAMA_SERVER_KV_CACHE_TYPE", "q4_0")
+    monkeypatch.setenv("_SKULK_LLAMA_SERVER_KV_USER_SET", "1")
+    apply_served_kv_config_to_env({"llama_server_kv_cache_type": "f16"})
+    assert os.environ.get("SKULK_LLAMA_SERVER_KV_CACHE_TYPE") == "q4_0"
+    apply_served_kv_config_to_env({})
+    assert os.environ.get("SKULK_LLAMA_SERVER_KV_CACHE_TYPE") == "q4_0"
