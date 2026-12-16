@@ -214,7 +214,7 @@ The system uses event sourcing for state management:
   - `tasks.py`: Task types for worker execution
   - `state.py`: Cluster state model
 - `src/skulk/shared/models/`: persisted model metadata and capability resolution
-  - `model_cards.py`: declarative model cards, including optional advanced capability sections
+  - `model_cards.py`: declarative model cards, including optional advanced capability sections; verified/custom catalog maps (`_card_cache`, `_registry_current_cards`, `_offline_catalog_cards`) are backed by `card_store.py:CompactModelCardMap` (OS-managed unnamed temp SQLite with 1 MiB page cache + zlib-compressed JSON + bounded `SKULK_MODEL_CARD_LRU_SIZE` LRU, default 128) so catalog RAM stays O(1) as the registry grows to thousands of cards
   - `capabilities.py`: normalized runtime capability profiles derived from model cards plus conservative family defaults
 
 ### Rust Components
