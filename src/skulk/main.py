@@ -1249,40 +1249,6 @@ class Node:
         else:
             worker = None
 
-        # We start every node with a master
-        master = Master(
-            node_id,
-            session_id,
-            local_event_consumed=event_router.acknowledge_master_consumption,
-            event_sender=event_router.sender(),
-            global_event_sender=router.sender(topics.GLOBAL_EVENTS),
-            local_event_receiver=router.receiver(topics.LOCAL_EVENTS),
-            receipt_sender=router.sender(topics.LOCAL_EVENT_RECEIPTS),
-            receipt_receiver=router.receiver_with_origin(topics.LOCAL_EVENT_RECEIPTS),
-            command_receiver=router.receiver(topics.COMMANDS),
-            state_sync_receiver=router.receiver(topics.STATE_SYNC_MESSAGES),
-            state_sync_sender=router.sender(topics.STATE_SYNC_MESSAGES),
-            download_command_sender=router.sender(topics.DOWNLOAD_COMMANDS),
-            telemetry_view=telemetry_view,
-            state_sync_store_http_host=_state_sync_store_http_host(
-                node_id,
-                skulk_config,
-            ),
-            initial_model_trust_identities=(
-                tuple(skulk_config.model_trust.approved_remote_code_identities)
-                if skulk_config is not None and skulk_config.model_trust is not None
-                else ()
-            ),
-            # This first master has no replicated view to carry, so it starts
-            # from the engine orders and per-model options this node saved.
-            initial_model_engine_orders=read_model_engine_orders() or {},
-            initial_model_engine_options=read_model_engine_options() or {},
-            initial_engine_package_pins=read_engine_package_pins() or {},
-            restart_recovery_record=_load_restart_recovery_record(),
-            restart_recovery_enabled=RESTART_RECOVERY_ENABLED,
-            restart_recovery_restores_placements=_restart_recovery_restores_placements(),
-        )
-
         er_send, er_recv = channel[ElectionResult]()
         election_eligible = is_election_eligible(args, os.environ)
         master_candidate = is_master_candidate(args, os.environ)
@@ -1297,6 +1263,48 @@ class Node:
                 "cluster only while no inference node is present; --force-master "
                 "overrides."
             )
+
+        # Eligible nodes start with an initial master until an election demotes
+        # them; election-observer capability nodes never start a Master.
+        master: Master | None = (
+            Master(
+                node_id,
+                session_id,
+                local_event_consumed=event_router.acknowledge_master_consumption,
+                event_sender=event_router.sender(),
+                global_event_sender=router.sender(topics.GLOBAL_EVENTS),
+                local_event_receiver=router.receiver(topics.LOCAL_EVENTS),
+                receipt_sender=router.sender(topics.LOCAL_EVENT_RECEIPTS),
+                receipt_receiver=router.receiver_with_origin(
+                    topics.LOCAL_EVENT_RECEIPTS
+                ),
+                command_receiver=router.receiver(topics.COMMANDS),
+                state_sync_receiver=router.receiver(topics.STATE_SYNC_MESSAGES),
+                state_sync_sender=router.sender(topics.STATE_SYNC_MESSAGES),
+                download_command_sender=router.sender(topics.DOWNLOAD_COMMANDS),
+                telemetry_view=telemetry_view,
+                state_sync_store_http_host=_state_sync_store_http_host(
+                    node_id,
+                    skulk_config,
+                ),
+                initial_model_trust_identities=(
+                    tuple(skulk_config.model_trust.approved_remote_code_identities)
+                    if skulk_config is not None and skulk_config.model_trust is not None
+                    else ()
+                ),
+                # This first master has no replicated view to carry, so it starts
+                # from the engine orders and per-model options this node saved.
+                initial_model_engine_orders=read_model_engine_orders() or {},
+                initial_model_engine_options=read_model_engine_options() or {},
+                initial_engine_package_pins=read_engine_package_pins() or {},
+                restart_recovery_record=_load_restart_recovery_record(),
+                restart_recovery_enabled=RESTART_RECOVERY_ENABLED,
+                restart_recovery_restores_placements=_restart_recovery_restores_placements(),
+            )
+            if election_eligible
+            else None
+        )
+
         election = Election(
             node_id,
             is_candidate=master_candidate,
@@ -2120,6 +2128,7 @@ class Node:
                 if (
                     result.is_new_master
                     and result.session_id.master_node_id != self.node_id
+                    and syncs_cluster_config(os.environ)
                 ):
                     authoritative_config_yaml = await self._request_cluster_config(
                         result.session_id
@@ -2548,6 +2557,23 @@ def apply_platform_participation(
     """
     _ = (platform, environ)
     return args
+
+
+def syncs_cluster_config(environ: "Mapping[str, str]") -> bool:
+    """Return whether this node adopts authoritative master cluster config.
+
+    Nodes declaring ``SKULK_NODE_PARTICIPATION=capability`` never overwrite
+    their local configuration from cluster ``SyncConfig`` or master-join config
+    replication.
+
+    Args:
+        environ: Process environment carrying the declared participation.
+
+    Returns:
+        ``False`` for capability-participation nodes, ``True`` otherwise.
+    """
+    declared = environ.get(NODE_PARTICIPATION_ENV_VAR, "").strip().lower()
+    return declared != "capability"
 
 
 def is_election_eligible(args: "Args", environ: "Mapping[str, str]") -> bool:

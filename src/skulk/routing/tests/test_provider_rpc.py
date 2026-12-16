@@ -23,7 +23,11 @@ from skulk.extensions import (
     descriptor_revision,
 )
 from skulk.extensions.calls import MAX_CALL_PAYLOAD_BYTES, ScopedCallerContext
-from skulk.main import is_election_eligible, is_master_candidate
+from skulk.main import (
+    is_election_eligible,
+    is_master_candidate,
+    syncs_cluster_config,
+)
 from skulk.routing.provider_rpc import (
     MAX_PROVIDER_RPC_BYTES,
     ProviderRpcPacket,
@@ -346,6 +350,9 @@ def test_capability_participation_and_provider_rpc_classes(
     assert is_election_eligible(args, {"SKULK_NODE_PARTICIPATION": "management"})  # type: ignore[arg-type]
     forced = SimpleNamespace(force_master=True, no_worker=False)
     assert is_election_eligible(forced, {"SKULK_NODE_PARTICIPATION": "capability"})  # type: ignore[arg-type]
+    assert not syncs_cluster_config({"SKULK_NODE_PARTICIPATION": "capability"})
+    assert syncs_cluster_config({"SKULK_NODE_PARTICIPATION": "management"})
+    assert syncs_cluster_config({})
 
     assert provider_rpc_classes(
         data_transport="zenoh", api_available=True
