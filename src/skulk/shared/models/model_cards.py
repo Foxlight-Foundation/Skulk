@@ -7,7 +7,15 @@ import re
 import struct
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    MutableMapping,
+)
 from collections.abc import Set as AbstractSet
 from enum import Enum
 from pathlib import PurePosixPath
@@ -62,6 +70,7 @@ from skulk.shared.constants import (
     SKULK_MODEL_REGISTRY_URL,
     SKULK_MODELS_DIRS,
 )
+from skulk.shared.models.card_store import CompactModelCardMap
 from skulk.shared.models.gguf_memory import (
     GgufCacheGeometry,
     card_declares_cache_geometry,
@@ -109,14 +118,96 @@ CARD_GENERATOR_REVISION: Final[int] = 4
 # TODO: load search path from config.toml
 _custom_cards_dir = Path(str(SKULK_CUSTOM_MODEL_CARDS_DIR))
 
-_card_cache: dict[ModelId, "ModelCard"] = {}
+
+def _hydrate_model_card(raw: bytes) -> "ModelCard":
+    return ModelCard.model_validate_json(raw)
+
+
+def _new_card_map() -> CompactModelCardMap["ModelCard"]:
+    return CompactModelCardMap(_hydrate_model_card)
+
+
+def _values_snapshot(
+    store: MutableMapping[ModelId, "ModelCard"],
+) -> list["ModelCard"]:
+    if isinstance(store, CompactModelCardMap):
+        return store.values_snapshot()
+    return list(store.values())
+
+
+def _delete_non_custom(
+    store: MutableMapping[ModelId, "ModelCard"],
+    *,
+    registry_only: bool = False,
+) -> None:
+    if isinstance(store, CompactModelCardMap):
+        store.delete_non_custom(registry_only=registry_only)
+        return
+    for model_id, card in tuple(store.items()):
+        if not card.is_custom and (
+            not registry_only or card.registry_card_id is not None
+        ):
+            del store[model_id]
+
+
+def _copy_staged_cards(
+    target: MutableMapping[ModelId, "ModelCard"],
+    staged: CompactModelCardMap["ModelCard"],
+    *,
+    preserve_custom: bool = False,
+    clear_first: bool = False,
+    replace_non_custom: bool = False,
+) -> int:
+    if isinstance(target, CompactModelCardMap):
+        return target.copy_blobs_from(
+            staged,
+            preserve_custom=preserve_custom,
+            clear_first=clear_first,
+            replace_non_custom=replace_non_custom,
+        )
+    if clear_first:
+        target.clear()
+    elif replace_non_custom:
+        _delete_non_custom(target, registry_only=False)
+    count = 0
+    for card in staged.values_snapshot():
+        existing = target.get(card.model_id)
+        if preserve_custom and existing is not None and existing.is_custom:
+            continue
+        target[card.model_id] = card
+        count += 1
+    return count
+
+
+def _get_by_registry_card_id(
+    store: MutableMapping[ModelId, "ModelCard"],
+    card_id: str,
+) -> "ModelCard | None":
+    if isinstance(store, CompactModelCardMap):
+        return store.get_by_registry_card_id(card_id)
+    return next(
+        (c for c in store.values() if c.registry_card_id == card_id),
+        None,
+    )
+
+
+def _find_by_artifact_repository(
+    store: MutableMapping[ModelId, "ModelCard"],
+    repository: ModelId,
+) -> list["ModelCard"]:
+    if isinstance(store, CompactModelCardMap):
+        return store.find_by_artifact_repository(repository)
+    return [c for c in store.values() if c.artifact_repository == repository]
+
+
+_card_cache: MutableMapping[ModelId, "ModelCard"] = _new_card_map()
 _installed_card_cache: dict[ModelId, "InstalledCardRecord"] = {}
 _installed_current_registry_ids: dict[ModelId, str | None] = {}
 _installed_card_cache_version = 0
 _installed_card_mutation_versions: dict[ModelId, int] = {}
 _registry_advisories: tuple[RegistryAdvisory, ...] = ()
 _registry_engine_support: tuple[RegistryEngineSupportClaim, ...] = ()
-_registry_current_cards: dict[ModelId, "ModelCard"] = {}
+_registry_current_cards: MutableMapping[ModelId, "ModelCard"] = _new_card_map()
 # The card of the generation the cluster's model store holds for each alias,
 # as the node last read it. The store is the cluster's installed truth: every
 # node places an alias the store holds with the store's card, whether the node
@@ -130,7 +221,7 @@ _store_installed_cards: dict[ModelId, "ModelCard"] = {}
 # predate card records be associated with their signed card while the node is
 # offline. An artifact so associated gains its own installed-card record, and
 # that record, not this map, then lists it like any installed model.
-_offline_catalog_cards: dict[ModelId, "ModelCard"] = {}
+_offline_catalog_cards: MutableMapping[ModelId, "ModelCard"] = _new_card_map()
 _POSITIVE_REGISTRY_CAPABILITY_STATUSES: Final[frozenset[str]] = frozenset(
     {"claimed", "observed", "complete"}
 )
@@ -142,7 +233,7 @@ _card_cache_dirty = False
 # emptiness must not stand in for "never loaded": that would refresh, and wait
 # on an unreachable registry, on every catalog read. Holding the object rather
 # than a flag keeps the mark honest when the catalog object is replaced.
-_card_cache_loaded_for: "dict[ModelId, ModelCard] | None" = None
+_card_cache_loaded_for: "MutableMapping[ModelId, ModelCard] | None" = None
 # Whether the empty-catalog warning has been logged for the current cause.
 _empty_catalog_explained = False
 _last_registry_miss_refresh = 0.0
@@ -331,8 +422,8 @@ def _check_envelope_bundle_agreement(
         )
 
 
-def registry_model_cards(catalog: RegistryCatalog) -> list["ModelCard"]:
-    """Convert one verified registry snapshot to Skulk runtime cards.
+def iter_registry_model_cards(catalog: RegistryCatalog) -> Iterator["ModelCard"]:
+    """Validate and stream :class:`ModelCard` instances from a verified catalog.
 
     Integrity is atomic: a catalog whose envelopes and cards disagree, whose
     metadata does not cover its card set, whose aliases collide, or whose
@@ -345,7 +436,6 @@ def registry_model_cards(catalog: RegistryCatalog) -> list["ModelCard"]:
     still loads. Without that, the first card of a new class would take the
     whole signed catalog away from every older node reading the feed.
     """
-    cards: list[ModelCard] = []
     aliases: set[ModelId] = set()
     card_ids = {envelope.card_id for envelope in catalog.cards}
     if set(catalog.card_metadata) != card_ids:
@@ -446,8 +536,21 @@ def registry_model_cards(catalog: RegistryCatalog) -> list["ModelCard"]:
                 f"signed registry card {envelope.card_id} is skipped: {floor_reason}",
             )
             continue
-        cards.append(card)
-    return cards
+        yield card
+
+
+def registry_model_cards(catalog: RegistryCatalog) -> list["ModelCard"]:
+    """Convert one verified registry snapshot to Skulk runtime cards."""
+    return list(iter_registry_model_cards(catalog))
+
+
+_default_registry_model_cards = registry_model_cards
+
+
+def _stream_registry_model_cards(catalog: RegistryCatalog) -> Iterable["ModelCard"]:
+    if registry_model_cards is _default_registry_model_cards:
+        return iter_registry_model_cards(catalog)
+    return registry_model_cards(catalog)
 
 
 async def _cached_engine_support_claims() -> tuple[RegistryEngineSupportClaim, ...]:
@@ -486,65 +589,66 @@ async def _load_cards_from_registry() -> bool:
         _registry_current_cards.clear()
         _registry_engine_support = ()
         return False
-    try:
-        captured_cards: list[ModelCard] | None = None
+    staged = CompactModelCardMap(_hydrate_model_card, lru_maxsize=0)
+    staged_count: int | None = None
 
-        def _validate_and_capture(cat: RegistryCatalog) -> list[ModelCard]:
-            nonlocal captured_cards
-            built = registry_model_cards(cat)
-            captured_cards = built
-            return built
+    def _validate_and_stage(cat: RegistryCatalog) -> int:
+        nonlocal staged_count
+        staged_count = staged.bulk_put_cold(
+            _stream_registry_model_cards(cat),
+            clear_first=True,
+        )
+        return staged_count
 
-        catalog = await to_thread.run_sync(
-            _registry_client.load_catalog,
-            _validate_and_capture,
-        )
-        cards = (
-            captured_cards
-            if captured_cards is not None
-            else registry_model_cards(catalog)
-        )
-        snapshot_id = catalog.snapshot_id
-        del catalog
-    except Exception as error:  # noqa: BLE001 - transition fallback boundary
-        logger.warning(
-            f"signed model registry unavailable ({error}); the catalog holds "
-            "installed and custom models until it answers"
-        )
-        _registry_current_cards.clear()
-        _registry_engine_support = await _cached_engine_support_claims()
-        for model_id, card in tuple(_card_cache.items()):
-            if card.registry_card_id is not None and not card.is_custom:
-                del _card_cache[model_id]
-        return False
     try:
-        advisories = await to_thread.run_sync(_registry_client.load_advisories)
-        _registry_advisories = tuple(
-            advisory for advisory in advisories.advisories if advisory.active
+        try:
+            catalog = await to_thread.run_sync(
+                _registry_client.load_catalog,
+                _validate_and_stage,
+            )
+            if staged_count is None:
+                staged_count = staged.bulk_put_cold(
+                    _stream_registry_model_cards(catalog),
+                    clear_first=True,
+                )
+            snapshot_id = catalog.snapshot_id
+            del catalog
+        except Exception as error:  # noqa: BLE001 - transition fallback boundary
+            logger.warning(
+                f"signed model registry unavailable ({error}); the catalog holds "
+                "installed and custom models until it answers"
+            )
+            _registry_current_cards.clear()
+            _registry_engine_support = await _cached_engine_support_claims()
+            _delete_non_custom(_card_cache, registry_only=True)
+            return False
+        try:
+            advisories = await to_thread.run_sync(_registry_client.load_advisories)
+            _registry_advisories = tuple(
+                advisory for advisory in advisories.advisories if advisory.active
+            )
+        except Exception as error:  # noqa: BLE001 - warning channel fallback
+            logger.warning(f"signed model advisories unavailable ({error})")
+        refreshed_engine_support: tuple[RegistryEngineSupportClaim, ...] = ()
+        try:
+            support = await to_thread.run_sync(_registry_client.load_engine_support)
+            refreshed_engine_support = support.active_claims()
+        except Exception as error:  # noqa: BLE001 - additive compatibility fallback
+            logger.warning(f"signed engine support unavailable ({error})")
+        _copy_staged_cards(_registry_current_cards, staged, clear_first=True)
+        _registry_engine_support = refreshed_engine_support
+        _copy_staged_cards(
+            _card_cache,
+            staged,
+            preserve_custom=True,
+            replace_non_custom=True,
         )
-    except Exception as error:  # noqa: BLE001 - warning channel fallback
-        logger.warning(f"signed model advisories unavailable ({error})")
-    refreshed_engine_support: tuple[RegistryEngineSupportClaim, ...] = ()
-    try:
-        support = await to_thread.run_sync(_registry_client.load_engine_support)
-        refreshed_engine_support = support.active_claims()
-    except Exception as error:  # noqa: BLE001 - additive compatibility fallback
-        logger.warning(f"signed engine support unavailable ({error})")
-    for model_id, card in tuple(_card_cache.items()):
-        if not card.is_custom:
-            del _card_cache[model_id]
-    refreshed_current_cards = {card.model_id: card for card in cards}
-    _registry_current_cards.clear()
-    _registry_current_cards.update(refreshed_current_cards)
-    _registry_engine_support = refreshed_engine_support
-    for card in cards:
-        existing = _card_cache.get(card.model_id)
-        if existing is None or not existing.is_custom:
-            _card_cache[card.model_id] = card
-    logger.info(
-        f"loaded {len(cards)} cards from signed registry snapshot {snapshot_id}"
-    )
-    return True
+        logger.info(
+            f"loaded {staged_count} cards from signed registry snapshot {snapshot_id}"
+        )
+        return True
+    finally:
+        staged.close()
 
 
 def _detect_vision_from_config(model_id: ModelId) -> "VisionCardConfig | None":
@@ -995,7 +1099,7 @@ def unregister_installed_card_record(model_id: ModelId) -> None:
 def get_current_registry_cards() -> tuple["ModelCard", ...]:
     """Return current TUF catalog cards already verified in this process."""
 
-    return tuple(_registry_current_cards.values())
+    return tuple(_values_snapshot(_registry_current_cards))
 
 
 def get_current_registry_card_id(model_id: ModelId) -> str | None:
@@ -1008,6 +1112,12 @@ def get_current_registry_card(model_id: ModelId) -> "ModelCard | None":
     """Return signed current truth even when an older install remains active."""
 
     return _registry_current_cards.get(model_id)
+
+
+def get_current_registry_card_by_id(card_id: str) -> "ModelCard | None":
+    """O(1) indexed lookup in the current verified TUF registry by card ID."""
+
+    return _get_by_registry_card_id(_registry_current_cards, card_id)
 
 
 def get_model_advisories(model_card: "ModelCard") -> tuple[RegistryAdvisory, ...]:
@@ -1331,7 +1441,33 @@ async def _refresh_card_cache_if_due() -> None:
 async def get_all_model_cards() -> list["ModelCard"]:
     """Return the complete verified/custom catalog without UI task filtering."""
     await _refresh_card_cache_if_due()
+    if isinstance(_card_cache, CompactModelCardMap):
+        return await to_thread.run_sync(_card_cache.values_snapshot)
     return list(_card_cache.values())
+
+
+async def iter_model_cards(batch_size: int = 64) -> AsyncIterator["ModelCard"]:
+    """Stream visible model cards in bounded batches hydrated off the event loop.
+
+    Recurring background scans (e.g. ``DownloadCoordinator``) should prefer
+    this over ``get_model_cards()`` so large registries never retain all
+    hydrated cards across filesystem awaits.
+    """
+    await _refresh_card_cache_if_due()
+    store = _card_cache
+    if not isinstance(store, CompactModelCardMap):
+        for card in list(store.values()):
+            if card_visible_in_catalog(card):
+                yield card
+        return
+    iterator = store.iter_batches(batch_size=batch_size)
+    while True:
+        batch = await to_thread.run_sync(next, iterator, None)
+        if batch is None:
+            return
+        for card in batch:
+            if card_visible_in_catalog(card):
+                yield card
 
 
 async def _load_offline_catalog_cards() -> None:
@@ -1344,30 +1480,35 @@ async def _load_offline_catalog_cards() -> None:
     """
     if os.environ.get("SKULK_TESTS") == "1":
         return
+    staged = CompactModelCardMap(_hydrate_model_card, lru_maxsize=0)
+    staged_count: int | None = None
+
+    def _validate_offline(cat: RegistryCatalog) -> int:
+        nonlocal staged_count
+        staged_count = staged.bulk_put_cold(
+            _stream_registry_model_cards(cat),
+            clear_first=True,
+        )
+        return staged_count
+
     try:
-        captured_offline: list[ModelCard] | None = None
-
-        def _validate_offline(cat: RegistryCatalog) -> list[ModelCard]:
-            nonlocal captured_offline
-            built = registry_model_cards(cat)
-            captured_offline = built
-            return built
-
-        catalog = await to_thread.run_sync(
-            _registry_client.load_cached_catalog, _validate_offline
-        )
-        cards = (
-            captured_offline
-            if captured_offline is not None
-            else registry_model_cards(catalog)
-        )
-        del catalog
-    except (OSError, ValueError) as error:
-        _offline_catalog_cards.clear()
-        logger.info(f"no cached signed catalog for offline association ({error})")
-        return
-    _offline_catalog_cards.clear()
-    _offline_catalog_cards.update({card.model_id: card for card in cards})
+        try:
+            catalog = await to_thread.run_sync(
+                _registry_client.load_cached_catalog, _validate_offline
+            )
+            if staged_count is None:
+                staged_count = staged.bulk_put_cold(
+                    _stream_registry_model_cards(catalog),
+                    clear_first=True,
+                )
+            del catalog
+        except (OSError, ValueError) as error:
+            _offline_catalog_cards.clear()
+            logger.info(f"no cached signed catalog for offline association ({error})")
+            return
+        _copy_staged_cards(_offline_catalog_cards, staged, clear_first=True)
+    finally:
+        staged.close()
 
 
 async def get_association_cards() -> list["ModelCard"]:
@@ -1381,11 +1522,12 @@ async def get_association_cards() -> list["ModelCard"]:
     """
     listed = await get_all_model_cards()
     known = {card.model_id for card in listed}
-    return listed + [
-        card
-        for model_id, card in _offline_catalog_cards.items()
-        if model_id not in known
-    ]
+    offline = (
+        await to_thread.run_sync(_offline_catalog_cards.values_snapshot)
+        if isinstance(_offline_catalog_cards, CompactModelCardMap)
+        else list(_offline_catalog_cards.values())
+    )
+    return listed + [card for card in offline if card.model_id not in known]
 
 
 async def get_registry_card_by_id(
@@ -1427,17 +1569,10 @@ async def get_registry_card_by_id(
 def _cached_registry_card_by_id(card_id: str) -> "ModelCard | None":
     """Resolve signed identity without letting an installed alias hide current truth."""
 
-    return next(
-        (
-            candidate
-            for candidate in (
-                *_registry_current_cards.values(),
-                *_card_cache.values(),
-            )
-            if candidate.registry_card_id == card_id
-        ),
-        None,
-    )
+    match = _get_by_registry_card_id(_registry_current_cards, card_id)
+    if match is not None:
+        return match
+    return _get_by_registry_card_id(_card_cache, card_id)
 
 
 async def get_model_cards() -> list["ModelCard"]:
@@ -1482,22 +1617,28 @@ def _curated_baseline_card(repository: ModelId) -> "ModelCard | None":
     already loaded, without refreshing.
     """
 
-    for candidates in (
-        list(_registry_current_cards.values()),
-        [
-            record.model_card
-            for record in _installed_card_cache.values()
-            if not record.model_card.is_custom
-        ],
-    ):
-        exact = next((card for card in candidates if card.model_id == repository), None)
-        if exact is not None:
-            return exact
-        aliases = [
-            card for card in candidates if card.artifact_repository == repository
-        ]
-        if aliases:
-            return min(aliases, key=_split_limit)
+    exact_registry = _registry_current_cards.get(repository)
+    if exact_registry is not None:
+        return exact_registry
+    registry_aliases = _find_by_artifact_repository(_registry_current_cards, repository)
+    if registry_aliases:
+        return min(registry_aliases, key=_split_limit)
+
+    installed_candidates = [
+        record.model_card
+        for record in _installed_card_cache.values()
+        if not record.model_card.is_custom
+    ]
+    exact_installed = next(
+        (card for card in installed_candidates if card.model_id == repository), None
+    )
+    if exact_installed is not None:
+        return exact_installed
+    installed_aliases = [
+        card for card in installed_candidates if card.artifact_repository == repository
+    ]
+    if installed_aliases:
+        return min(installed_aliases, key=_split_limit)
     return None
 
 

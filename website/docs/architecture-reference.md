@@ -459,6 +459,12 @@ This file is intentionally dense. If you find a stale fact, fix it inline rather
   version. `registry_model_cards` retains the exact-file evidence as
   `ModelCard.registry_gguf_metadata` and projects supported structural dimensions;
   canonical cards are unchanged and full-card approvals bind the projection.
+  In-process catalog maps (`_card_cache`, `_registry_current_cards`,
+  `_offline_catalog_cards` in `model_cards.py`) use `card_store.py:CompactModelCardMap`
+  (unnamed OS-managed temporary SQLite with a 1 MiB page cache, zlib-compressed
+  JSON blobs, secondary indexes on `registry_card_id`/`artifact_repository`/`is_custom`,
+  and a bounded `SKULK_MODEL_CARD_LRU_SIZE` LRU defaulting to 128) with streaming
+  staging ingestion so catalog memory stays O(1) even at 10,000+ cards.
 
 ### Master
 
