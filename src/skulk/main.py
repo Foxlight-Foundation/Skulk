@@ -1034,20 +1034,24 @@ class Node:
         # if so, config syncs must not overwrite it.
         _user_set_kv_backend = "SKULK_KV_CACHE_BACKEND" in os.environ
         os.environ["_SKULK_KV_BACKEND_USER_SET"] = "1" if _user_set_kv_backend else ""
+        from skulk.store.config import (
+            apply_served_kv_config_to_env,
+            stamp_served_kv_env_provenance,
+        )
+
+        stamp_served_kv_env_provenance()
 
         # Apply inference config to env var so runner subprocesses inherit it.
         # Env var takes precedence if user set it at launch.
-        if (
-            skulk_config is not None
-            and skulk_config.inference is not None
-            and not _user_set_kv_backend
-        ):
-            os.environ["SKULK_KV_CACHE_BACKEND"] = (
-                skulk_config.inference.kv_cache_backend
-            )
-            logger.info(
-                f"Inference config: kv_cache_backend={skulk_config.inference.kv_cache_backend}"
-            )
+        if skulk_config is not None and skulk_config.inference is not None:
+            if not _user_set_kv_backend:
+                os.environ["SKULK_KV_CACHE_BACKEND"] = (
+                    skulk_config.inference.kv_cache_backend
+                )
+                logger.info(
+                    f"Inference config: kv_cache_backend={skulk_config.inference.kv_cache_backend}"
+                )
+            apply_served_kv_config_to_env(skulk_config.inference)
 
         # Track whether the operator supplied HF_TOKEN at launch (directly or
         # via the service env file). If so, config syncs must never replace

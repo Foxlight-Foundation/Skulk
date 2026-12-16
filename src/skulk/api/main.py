@@ -19045,6 +19045,24 @@ class API:
             return DEFAULT_KV_CACHE_BACKEND
         return configured_backend
 
+    def _effective_llama_server_kv_cache_type(self) -> str:
+        """Return the effective llama-server KV cache quantization type."""
+        from skulk.shared.models.llama_server_settings import (
+            resolve_llama_server_settings,
+        )
+
+        return resolve_llama_server_settings(os.environ).kv_cache_type
+
+    def _effective_vllm_kv_cache_dtype(self) -> str:
+        """Return the effective vLLM KV cache dtype."""
+        from skulk.shared.models.engine_memory_settings import (
+            observe_engine_memory_settings,
+        )
+
+        return observe_engine_memory_settings(
+            os.environ, engine="vllm"
+        ).vllm_kv_cache_dtype
+
     def _current_telemetry_config(self) -> "TelemetryConfig | None":
         """Read the current telemetry consent from skulk.yaml (never raises).
 
@@ -19393,6 +19411,10 @@ class API:
                     "fileExists": False,
                     "effective": {
                         "kv_cache_backend": self._effective_kv_cache_backend(),
+                        "llama_server_kv_cache_type": (
+                            self._effective_llama_server_kv_cache_type()
+                        ),
+                        "vllm_kv_cache_dtype": self._effective_vllm_kv_cache_dtype(),
                         # No config file, so no file token; a token can still come
                         # from the environment. Keep the effective shape identical
                         # to the file-present branch so clients never branch on it.
@@ -19413,6 +19435,10 @@ class API:
                 "fileExists": True,
                 "effective": {
                     "kv_cache_backend": self._effective_kv_cache_backend(),
+                    "llama_server_kv_cache_type": (
+                        self._effective_llama_server_kv_cache_type()
+                    ),
+                    "vllm_kv_cache_dtype": self._effective_vllm_kv_cache_dtype(),
                     "has_hf_token": has_hf_token or "HF_TOKEN" in os.environ,
                     "experimental_mode_enabled": experimental_mode_enabled(),
                     "model_store_defaults": _model_store_defaults(),
@@ -19507,6 +19533,9 @@ class API:
             "_SKULK_KV_BACKEND_USER_SET"
         ):
             os.environ["SKULK_KV_CACHE_BACKEND"] = str(inference["kv_cache_backend"])
+        from skulk.store.config import apply_served_kv_config_to_env
+
+        apply_served_kv_config_to_env(inference)
         # Apply HF token immediately: replaces a config-derived value so
         # rotation converges, never an operator-supplied launch value, and
         # whitespace never lands in the environment.
