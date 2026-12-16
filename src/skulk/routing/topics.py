@@ -9,6 +9,11 @@ from skulk.routing.output_media import (
     decode_output_media_packet,
     encode_output_media_packet,
 )
+from skulk.routing.provider_rpc import (
+    ProviderRpcPacket,
+    decode_provider_rpc_packet,
+    encode_provider_rpc_packet,
+)
 from skulk.routing.provider_streams import (
     ProviderStreamPacket,
     decode_provider_stream_packet,
@@ -181,6 +186,25 @@ PROVIDER_DATA = TypedTopic(
 )
 
 
+def _provider_rpc_target_key(packet: ProviderRpcPacket) -> str:
+    """Route a provider RPC packet directly to its target node over Zenoh."""
+
+    return str(packet.target_node)
+
+
+PROVIDER_RPC = TypedTopic(
+    "provider_rpc",
+    PublishPolicy.Always,
+    MessagePlane.Data,
+    ProviderRpcPacket,
+    routing_key=_provider_rpc_target_key,
+    stream_key=lambda packet: packet.rpc_id,
+    is_terminal=lambda _packet: True,
+    serializer=encode_provider_rpc_packet,
+    deserializer=decode_provider_rpc_packet,
+)
+
+
 REALTIME_AUDIO = TypedTopic(
     "realtime_audio",
     PublishPolicy.Always,
@@ -260,6 +284,7 @@ TOPIC_PLANE_CENSUS = {
         TELEMETRY,
         DATA,
         PROVIDER_DATA,
+        PROVIDER_RPC,
         REALTIME_AUDIO,
         SPEECH_MEDIA,
         TRACE_DATA,

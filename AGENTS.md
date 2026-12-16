@@ -211,6 +211,7 @@ Components communicate via typed pub/sub topics (src/skulk/routing/topics.py):
 - `ELECTION_MESSAGES`: Election protocol messages
 - `CONNECTION_MESSAGES`: libp2p connection updates
 - `DATA`: Generated model output sent directly to the owning API node
+- `PROVIDER_RPC`: Node-addressed unicast Zenoh capability control-plane (`provider_rpc/<target_node>`) for `describe` (with `if_none_match` descriptor-revision caching), `call`, `stream_open`, and `stream_cancel`; advertised via `host:provider_rpc_zenoh_v1` in `NodeResources.hardware_classes` so capability-only nodes (`participation="capability"`, `api_available=False`) need no inbound HTTP port, with HTTP `/v1/capabilities/*` fallback for older peers; `CapabilityCall` also carries optional `ScopedCallerContext` (omitted when `None`)
 - `VISION_MEDIA`: Bounded VLM/image-edit input sent directly from the owning API
   to the worker ranks selected by authoritative task placement; payloads never
   enter the master event log or replicated `State`, and every selected rank must

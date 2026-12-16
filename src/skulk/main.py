@@ -101,7 +101,11 @@ from skulk.shared.types.events import (
     StagedModelEvicted,
     StateSnapshotHydrated,
 )
-from skulk.shared.types.profiling import NodeDataTransport, NodeResources
+from skulk.shared.types.profiling import (
+    NodeDataTransport,
+    NodeResources,
+    provider_rpc_classes,
+)
 from skulk.shared.types.restart_recovery import RestartRecoveryAdvert
 from skulk.shared.types.state import State
 from skulk.shared.types.state_sync import StateSyncMessage
@@ -248,7 +252,10 @@ async def _publish_management_node_resources(
         try:
             resources = NodeResources(
                 backends=frozenset(),
-                hardware_classes=reservation_reader_classes(),
+                hardware_classes=reservation_reader_classes()
+                | provider_rpc_classes(
+                    data_transport=data_transport, api_available=api_available
+                ),
                 participation="management",
                 api_available=api_available,
                 data_transport=data_transport,
@@ -993,6 +1000,7 @@ class Node:
         await router.register_topic(topics.TELEMETRY)
         await router.register_topic(topics.DATA)
         await router.register_topic(topics.PROVIDER_DATA)
+        await router.register_topic(topics.PROVIDER_RPC)
         await router.register_topic(topics.REALTIME_AUDIO)
         await router.register_topic(topics.SPEECH_MEDIA)
         await router.register_topic(topics.TRACE_DATA)
@@ -1139,6 +1147,8 @@ class Node:
                 data_receiver=router.receiver(topics.DATA),
                 provider_stream_sender=router.sender(topics.PROVIDER_DATA),
                 provider_stream_receiver=router.receiver(topics.PROVIDER_DATA),
+                provider_rpc_sender=router.sender(topics.PROVIDER_RPC),
+                provider_rpc_receiver=router.receiver(topics.PROVIDER_RPC),
                 realtime_audio_packet_sender=router.sender(topics.REALTIME_AUDIO),
                 realtime_audio_packet_receiver=router.receiver(topics.REALTIME_AUDIO),
                 speech_media_packet_sender=router.sender(topics.SPEECH_MEDIA),
@@ -2376,7 +2386,10 @@ def main():
     declared_participation = (
         os.environ.get("SKULK_NODE_PARTICIPATION", "").strip().lower()
     )
-    if not args.no_worker and declared_participation != "management":
+    if not args.no_worker and declared_participation not in (
+        "management",
+        "capability",
+    ):
         from skulk.facts import current_node_facts, refresh_node_facts
         from skulk.provisioning import (
             ensure_comfy,
@@ -2554,7 +2567,7 @@ def is_master_candidate(args: "Args", environ: "Mapping[str, str]") -> bool:
     if args.no_worker:
         return False
     declared = environ.get(NODE_PARTICIPATION_ENV_VAR, "").strip().lower()
-    return declared != "management"
+    return declared not in ("management", "capability")
 
 
 def _raise_open_file_limit() -> None:

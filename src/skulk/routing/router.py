@@ -73,6 +73,7 @@ from .topics import (
     LOCAL_EVENTS,
     OUTPUT_MEDIA,
     PROVIDER_DATA,
+    PROVIDER_RPC,
     REALTIME_AUDIO,
     SPEECH_MEDIA,
     TELEMETRY,
@@ -931,6 +932,7 @@ class Router:
         return self._zenoh is not None and topic in (
             DATA.topic,
             PROVIDER_DATA.topic,
+            PROVIDER_RPC.topic,
             REALTIME_AUDIO.topic,
             SPEECH_MEDIA.topic,
             TRACE_DATA.topic,
