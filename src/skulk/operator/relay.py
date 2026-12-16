@@ -13,10 +13,9 @@ import time
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Final, Literal, cast, final
+from typing import TYPE_CHECKING, Callable, Final, Literal, cast, final
 from urllib.parse import urlsplit
 
-import aiohttp
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -79,6 +78,10 @@ _MAXIMUM_ON_DEMAND_DATA_LANES: Final = 64
 # A relay redeploy can refuse routes briefly, so only a refusal that persists
 # this long means the route is gone; until then the connector keeps retrying.
 _ROUTE_REFUSAL_GRACE_SECONDS: Final = 600.0
+
+
+if TYPE_CHECKING:
+    import aiohttp
 
 
 def _aiohttp_receive_limit_bytes(inclusive_frame_bytes: int) -> int:
@@ -172,8 +175,7 @@ class OperatorRelayProvisioning(FrozenModel):
         description="Outer WebSocket endpoint used by paired operator apps."
     )
     gateway_websocket_url: str | None = Field(
-        default=None,
-        description="Outer WebSocket endpoint used by gateway lanes."
+        default=None, description="Outer WebSocket endpoint used by gateway lanes."
     )
     gateway_control_websocket_url: str | None = Field(
         default=None,
@@ -237,7 +239,9 @@ class OperatorRelayProvisioning(FrozenModel):
             return {**values, "lane_count": 4}
         return cast(object, values)
 
-    @field_validator("routing_locator", "app_carrier_credential", "gateway_carrier_credential")
+    @field_validator(
+        "routing_locator", "app_carrier_credential", "gateway_carrier_credential"
+    )
     @classmethod
     def _carrier_values_are_canonical(cls, value: str) -> str:
         """Require exact 256-bit unpadded base64url relay values."""
@@ -532,8 +536,12 @@ class OperatorRelayConfigurationRepository:
 
         operator_directory = SKULK_CONFIG_HOME / "operator"
         self._store = store
-        self._certificate_path = certificate_path or operator_directory / "relay-tls-v1.pem"
-        self._private_key_path = private_key_path or operator_directory / "relay-tls-v1-key.pem"
+        self._certificate_path = (
+            certificate_path or operator_directory / "relay-tls-v1.pem"
+        )
+        self._private_key_path = (
+            private_key_path or operator_directory / "relay-tls-v1-key.pem"
+        )
 
     def configure(
         self,
@@ -798,9 +806,7 @@ class OperatorGatewayConnector:
         self._configuration = configuration
         self._frame_bytes = frame_bytes
         self._next_connector_generation = next_connector_generation
-        self._now_unix_millis = now_unix_millis or (
-            lambda: time.time_ns() // 1_000_000
-        )
+        self._now_unix_millis = now_unix_millis or (lambda: time.time_ns() // 1_000_000)
         self._monotonic_seconds = monotonic_seconds
         # Live relay sessions: the accepted control socket (version 2) or each
         # connected warm lane (version 1). Read by the dashboard status.
@@ -853,13 +859,17 @@ class OperatorGatewayConnector:
                 for ten minutes. Retrying the same route cannot succeed.
         """
 
+        import aiohttp
+
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=10.0, sock_read=None)
         if self._configuration.version == 2:
             await self._run_on_demand(timeout)
             return
         lane_count = self._configuration.lane_count
         if lane_count is None:
-            raise OperatorRelayUnavailableError("legacy relay lane count is unavailable")
+            raise OperatorRelayUnavailableError(
+                "legacy relay lane count is unavailable"
+            )
         async with (
             aiohttp.ClientSession(timeout=timeout) as session,
             asyncio.TaskGroup() as group,
@@ -872,6 +882,8 @@ class OperatorGatewayConnector:
 
     async def _maintain_legacy_lane(self, session: aiohttp.ClientSession) -> None:
         """Reconnect one gateway lane until its owning task is cancelled."""
+
+        import aiohttp
 
         delay = _MINIMUM_RECONNECT_SECONDS
         while True:
@@ -958,6 +970,8 @@ class OperatorGatewayConnector:
     ) -> None:
         """Reconnect the control socket until cancelled or permanently refused."""
 
+        import aiohttp
+
         delay = _MINIMUM_RECONNECT_SECONDS
         refused_since: float | None = None
         async with (
@@ -976,9 +990,7 @@ class OperatorGatewayConnector:
                         data_tasks,
                         generation_provider,
                     )
-                    raise OperatorRelayError(
-                        "operator relay control connection ended"
-                    )
+                    raise OperatorRelayError("operator relay control connection ended")
                 except asyncio.CancelledError:
                     raise
                 except _OperatorRelayDrainRequestedError as exc:
@@ -986,10 +998,7 @@ class OperatorGatewayConnector:
                         _MINIMUM_RECONNECT_SECONDS,
                         min(
                             300.0,
-                            (
-                                exc.deadline_unix_millis
-                                - self._now_unix_millis()
-                            )
+                            (exc.deadline_unix_millis - self._now_unix_millis())
                             / 1_000,
                         ),
                     )
@@ -1078,6 +1087,8 @@ class OperatorGatewayConnector:
             first_message = await websocket.receive(
                 timeout=_CONTROL_HELLO_TIMEOUT_SECONDS
             )
+            import aiohttp
+
             if first_message.type is not aiohttp.WSMsgType.BINARY:
                 raise OperatorRelayError("operator relay rejected connector control")
             accepted = decode_server_message(
@@ -1088,8 +1099,7 @@ class OperatorGatewayConnector:
                 connector_generation=connector_generation,
             )
             if not isinstance(accepted, ConnectorAccepted) or (
-                accepted.lease_expires_at_unix_millis
-                != lease.expires_at_unix_millis
+                accepted.lease_expires_at_unix_millis != lease.expires_at_unix_millis
             ):
                 raise OperatorRelayError("operator relay returned invalid acceptance")
             admission = _ConnectorAdmissionProof(lease.proof)
@@ -1161,6 +1171,8 @@ class OperatorGatewayConnector:
         admission: _ConnectorAdmissionProof,
     ) -> None:
         """Receive bounded control messages and start requested data sockets."""
+
+        import aiohttp
 
         async for message in websocket:
             if message.type is aiohttp.WSMsgType.BINARY:
@@ -1270,6 +1282,8 @@ class OperatorGatewayConnector:
     ) -> None:
         """Claim one relay connection and bridge it to the loopback TLS API."""
 
+        import aiohttp
+
         data_url = self._configuration.gateway_data_websocket_url
         if data_url is None:
             raise OperatorRelayUnavailableError("connector data URL is unavailable")
@@ -1301,9 +1315,7 @@ class OperatorGatewayConnector:
                 timeout=max(0.001, deadline - loop.time()),
             )
             await asyncio.wait_for(
-                websocket.send_bytes(
-                    encode_connection_accepted(request.connection_id)
-                ),
+                websocket.send_bytes(encode_connection_accepted(request.connection_id)),
                 timeout=max(0.001, deadline - loop.time()),
             )
             websocket_to_tls = asyncio.create_task(
@@ -1377,6 +1389,8 @@ class OperatorGatewayConnector:
     ) -> None:
         """Copy opaque binary WebSocket messages into the inner TLS stream."""
 
+        import aiohttp
+
         async for message in websocket:
             if message.type is aiohttp.WSMsgType.BINARY:
                 payload = cast(bytes, message.data)
@@ -1426,7 +1440,9 @@ def _decode_carrier_value(value: str) -> bytes:
     """Decode an exact unpadded 256-bit relay value."""
 
     if len(value) != _ENCODED_CARRIER_VALUE_LENGTH:
-        raise ValueError("relay values must be unpadded base64url-encoded 32-byte values")
+        raise ValueError(
+            "relay values must be unpadded base64url-encoded 32-byte values"
+        )
     return _decode_base64url_exact(value, _CARRIER_VALUE_BYTES)
 
 

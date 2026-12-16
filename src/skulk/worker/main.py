@@ -28,7 +28,6 @@ from anyio import (
 from anyio.lowlevel import checkpoint, checkpoint_if_cancelled
 from loguru import logger
 from packaging.tags import platform_tags
-from PIL import Image
 from pydantic import JsonValue
 
 from skulk.download.download_utils import (
@@ -1576,6 +1575,8 @@ def _log_image_payload_debug(
 
     if SKULK_IMAGE_TRANSPORT_DEBUG:
         try:
+            from PIL import Image
+
             raw_bytes = base64.b64decode(image_b64)
             raw_sha256 = hashlib.sha256(raw_bytes).hexdigest()
             with Image.open(io.BytesIO(raw_bytes)) as pil_image:

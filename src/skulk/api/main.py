@@ -2563,6 +2563,11 @@ class API:
             # Default by transport: gossipsub reorders (buffer on), Zenoh is
             # per-publisher FIFO (buffer off).
             self._reorder_buffer_enabled = not data_plane_zenoh
+        # Release cached Python source files pulled into linecache by Pydantic's
+        # use_attribute_docstrings AST extraction during route/model setup.
+        import linecache
+
+        linecache.clearcache()
         if data_receiver is None:
             data_plane_transport: DataPlaneTransport = "disabled"
         elif data_plane_zenoh:
