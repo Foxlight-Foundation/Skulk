@@ -68,7 +68,9 @@ def test_overlapping_refreshes_publish_in_order(
             return older
         return newer
 
+    # Both cache globals are restored on teardown, so later tests rebuild them.
     monkeypatch.setattr(facts_module, "_facts", None)
+    monkeypatch.setattr(facts_module, "_derivation", None)
     monkeypatch.setattr(facts_module, "gather_node_facts", _gather)
     monkeypatch.setattr(facts_module, "_with_install_eligibility", lambda facts: facts)
     monkeypatch.setattr(facts_module, "derive_node_backends", lambda facts: facts)
