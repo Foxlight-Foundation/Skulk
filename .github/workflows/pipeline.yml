@@ -6,6 +6,9 @@ on:
       - staging
       - main
       - dev
+      # A release branch stabilizes a cut while dev keeps taking features;
+      # every fix merged into it gets the same full run as a dev merge.
+      - "release/**"
   pull_request:
     branches:
       - staging
@@ -14,6 +17,8 @@ on:
       # Long-lived initiative (epic) integration branches: feature PRs
       # target these during release freezes and get identical CI.
       - "initiative/**"
+      # Fix PRs into a release branch get identical CI.
+      - "release/**"
 
 # A new push to a PR obsoletes the in-flight run's verdict, so superseded PR
 # runs are cancelled instead of running to completion. Pushes to long-lived
