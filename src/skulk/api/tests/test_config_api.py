@@ -488,9 +488,11 @@ def test_update_config_merges_latest_trust_inside_transaction(
     def inject_latest_trust(
         path: Path,
         update: Callable[[dict[str, object]], dict[str, object]],
+        *,
+        first_start: bool | None = None,
     ) -> dict[str, object]:
         persist_model_trust_config(path, [latest_identity])
-        return update_skulk_config_atomic(path, update)
+        return update_skulk_config_atomic(path, update, first_start=first_start)
 
     monkeypatch.setattr(
         api_main,
