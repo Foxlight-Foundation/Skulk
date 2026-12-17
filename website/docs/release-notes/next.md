@@ -15,3 +15,10 @@ Changes merged after Skulk 2.5.0 appear here. The
   Other configurations keep the full weight estimate.
 - These memory reservations also work with management-only nodes and engines
   that report their estimates through version 2 of the engine protocol.
+
+## Fixes
+
+- **FLUX models downloaded directly from Hugging Face load.** When the model
+  store could not be reached, a FLUX image model downloaded completely but
+  never counted as present, so it never loaded. It now loads like any other
+  downloaded model.

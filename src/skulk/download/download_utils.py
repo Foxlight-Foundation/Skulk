@@ -1416,7 +1416,9 @@ def is_model_directory_complete(model_dir: Path) -> bool:
         return all(f.size is not None for f in file_list)
     # No safetensors index -> this may be a GGUF repo; complete once its weights
     # (the full shard group) are present.
-    return directory_has_gguf_weights(model_dir)
+    if directory_has_gguf_weights(model_dir):
+        return True
+    return _legacy_manifest_verdict(model_dir)
 
 
 def _rooted_bundle_is_complete(install_dir: Path, load_dir: Path) -> bool:
@@ -1429,7 +1431,27 @@ def _rooted_bundle_is_complete(install_dir: Path, load_dir: Path) -> bool:
     verdict = _installed_bundle_verdict(install_dir)
     if verdict is not None:
         return verdict
-    return (load_dir / "config.json").is_file() or directory_has_gguf_weights(load_dir)
+    if (load_dir / "config.json").is_file() or directory_has_gguf_weights(load_dir):
+        return True
+    return _legacy_manifest_verdict(install_dir)
+
+
+def _legacy_manifest_verdict(model_dir: Path) -> bool:
+    """Completeness by a schema-1 installed manifest, for layouts nothing else reads.
+
+    A direct Hugging Face download of a card without an artifact bundle (an
+    mflux FLUX repository, for example: weights in per-component folders, no
+    root ``config.json``, no safetensors index, no GGUF) writes a schema-1
+    sidecar only after every file finished downloading, and that sidecar lists
+    each file with its size. The layout probes cannot recognize such a
+    repository, so without this the model never counts as present and never
+    loads. It is consulted only after they find nothing, so it can only turn an
+    unrecognized layout into a complete one, never override them.
+    """
+    record = _installed_bundle_record(model_dir, accept_legacy=True)
+    if record is None or record.schema_version != 1:
+        return False
+    return _installed_bundle_verdict(model_dir, record=record) is True
 
 
 _verified_detached_records: "VerifiedDetachedInstalledCardCache | None" = None
@@ -1445,8 +1467,16 @@ def _detached_record_cache() -> "VerifiedDetachedInstalledCardCache":
     return _verified_detached_records
 
 
-def _installed_bundle_record(model_dir: Path) -> "InstalledCardRecord | None":
-    """Read the retained bundle inventory without inventing repository members."""
+def _installed_bundle_record(
+    model_dir: Path, *, accept_legacy: bool = False
+) -> "InstalledCardRecord | None":
+    """Read the retained bundle inventory without inventing repository members.
+
+    Args:
+        model_dir: Artifact root holding (or mapped to) the installed sidecar.
+        accept_legacy: Also return a schema-1 record. Only the last-resort
+            completeness fallback (``_legacy_manifest_verdict``) asks for one.
+    """
     from skulk.store import installed_cards
 
     try:
@@ -1457,7 +1487,8 @@ def _installed_bundle_record(model_dir: Path) -> "InstalledCardRecord | None":
         )
     except (OSError, ValueError):
         return None
-    if record is None or record.schema_version not in {2, 3} or not record.files:
+    accepted = {1, 2, 3} if accept_legacy else {2, 3}
+    if record is None or record.schema_version not in accepted or not record.files:
         return None
     return record
 
