@@ -54,8 +54,8 @@ const Pill = styled.span<{ $tone: StatusTone }>`
 `;
 
 /** Labelled status pill: callers supply observed truth, never inferred presence. */
-export function StatusPill({ tone = 'neutral', children }: { tone?: StatusTone; children: ReactNode }) {
-  return <Pill $tone={tone}>{children}</Pill>;
+export function StatusPill({ tone = 'neutral', children, title }: { tone?: StatusTone; children: ReactNode; title?: string }) {
+  return <Pill $tone={tone} title={title}>{children}</Pill>;
 }
 
 const Disclosure = styled.details`

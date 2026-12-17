@@ -10,9 +10,7 @@ export interface InstanceCardData {
   modelId: string;
   sharding: 'Pipeline' | 'Tensor';
   instanceType: 'MlxRing' | 'MlxJaccl' | 'LlamaRpc';
-  /** Serving engine, from the backend the master resolved for the placement
-   *  (the card's first compatible backend for older state). Drives the type
-   *  label, since the wire wraps every instance as an MLX instance. */
+  /** Serving engine resolved for the placement, empty when unreported. */
   engine: ServingEngine;
   /** Accelerator named by the resolved backend, such as `ROCm`; null if none. */
   accelerator?: string | null;
