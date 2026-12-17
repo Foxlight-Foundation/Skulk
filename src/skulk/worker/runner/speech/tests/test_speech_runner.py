@@ -1200,7 +1200,7 @@ def test_audio_transcription_emits_model_stream_deltas() -> None:
     """Uploaded streaming STT should preserve upstream delta boundaries."""
 
     runner, sender = _make_runner()
-    audio_bytes = b"RIFFstreamWAVE"
+    audio_bytes = b"RIFFstrmWAVE"
     model = _FakeStreamingTranscriptionModel(audio_bytes)
     runner.model = model
     runner.current_status = RunnerReady()
@@ -1417,16 +1417,33 @@ def test_failed_speech_synthesis_emits_error_chunk_and_failed_status() -> None:
     assert TaskStatus.Complete not in terminal_statuses
 
 
-@pytest.mark.parametrize("upload", ["clip.wav", "clip.MP3", "clip.flac"])
+@pytest.mark.parametrize(
+    ("upload", "head"),
+    [
+        ("clip.wav", b"RIFF\x00\x00\x00\x00WAVEfmt "),
+        ("clip.MP3", b"ID3\x04\x00\x00\x00\x00\x00\x00"),
+        ("clip.mp3", b"\xff\xfb\x90\x64\x00\x00"),
+        ("clip.flac", b"fLaC\x00\x00\x00\x22"),
+    ],
+)
 def test_natively_decoded_uploads_pass_through(
-    monkeypatch: pytest.MonkeyPatch, upload: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, upload: str, head: bytes
 ) -> None:
     def _no_ffmpeg() -> Path:
         raise AssertionError("no conversion for a format mlx-audio decodes itself")
 
     monkeypatch.setattr(speech_runner, "_ensure_ffmpeg_available", _no_ffmpeg)
-    with speech_runner._decodable_audio(f"/tmp/{upload}") as path:
-        assert path == f"/tmp/{upload}"
+    upload_path = tmp_path / upload
+    upload_path.write_bytes(head + b"\x00" * 32)
+    with speech_runner._decodable_audio(str(upload_path)) as path:
+        assert path == str(upload_path)
+
+
+def test_a_misnamed_compressed_upload_is_converted(tmp_path: Path) -> None:
+    # An MP4 called recording.wav must not skip conversion.
+    upload_path = tmp_path / "recording.wav"
+    upload_path.write_bytes(b"\x00\x00\x00\x20ftypM4A " + b"\x00" * 32)
+    assert not speech_runner._is_natively_decoded(str(upload_path))
 
 
 def _write_tone(path: Path, sample_rate: int = 16000) -> None:

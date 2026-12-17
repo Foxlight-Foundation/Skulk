@@ -401,6 +401,31 @@ def _ensure_ffmpeg_available() -> Path:
 _NATIVELY_DECODED_AUDIO_SUFFIXES: Final = frozenset({".wav", ".mp3", ".flac"})
 
 
+def _is_natively_decoded(audio_path: str) -> bool:
+    """Whether mlx-audio decodes this file itself, judged by name and content.
+
+    The name alone is not trusted: an upload called ``recording.wav`` can hold
+    MP4. Only a WAV, MP3 or FLAC name whose first bytes match that format
+    passes through unconverted.
+    """
+    suffix = Path(audio_path).suffix.lower()
+    if suffix not in _NATIVELY_DECODED_AUDIO_SUFFIXES:
+        return False
+    try:
+        with open(audio_path, "rb") as audio_file:
+            head = audio_file.read(12)
+    except OSError:
+        return False
+    if suffix == ".wav":
+        return head[:4] == b"RIFF" and head[8:12] == b"WAVE"
+    if suffix == ".flac":
+        return head[:4] == b"fLaC"
+    # MP3: an ID3 tag, or an MPEG audio frame sync.
+    return head[:3] == b"ID3" or (
+        len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0
+    )
+
+
 # Bound on converting one upload to WAV; generous for minutes-long recordings.
 _UPLOAD_CONVERSION_SECONDS: Final = 120.0
 
@@ -427,7 +452,7 @@ def _decodable_audio(audio_path: str) -> Iterator[str]:
     Raises:
         RuntimeError: ffmpeg is unavailable, failed, or did not finish in time.
     """
-    if Path(audio_path).suffix.lower() in _NATIVELY_DECODED_AUDIO_SUFFIXES:
+    if _is_natively_decoded(audio_path):
         yield audio_path
         return
     ffmpeg = _ensure_ffmpeg_available()
