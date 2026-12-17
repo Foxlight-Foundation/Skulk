@@ -1448,6 +1448,12 @@ def _legacy_manifest_verdict(model_dir: Path) -> bool:
     loads. It is consulted only after they find nothing, so it can only turn an
     unrecognized layout into a complete one, never override them.
     """
+    # A safetensors index or GGUF weights mean a layout the probes do read;
+    # their verdict stands, so an incomplete shard group is never masked here.
+    if any(model_dir.glob("**/*.safetensors.index.json")) or any(
+        model_dir.glob("**/*.gguf")
+    ):
+        return False
     record = _installed_bundle_record(model_dir, accept_legacy=True)
     if record is None or record.schema_version != 1:
         return False

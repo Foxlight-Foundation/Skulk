@@ -110,3 +110,32 @@ def test_direct_download_resolves_for_loading(
     monkeypatch.setattr(constants, "SKULK_MODELS_DIR", tmp_path)
     monkeypatch.setattr(constants, "SKULK_MODELS_PATH", None)
     assert build_model_path(ModelId(_card().model_id), REVISION) == artifact
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        # One shard of a split GGUF group: the GGUF probe says incomplete.
+        ("model-00001-of-00002.gguf", b"GGUF-shard"),
+        # An index naming a weight file that never arrived.
+        (
+            "model.safetensors.index.json",
+            b'{"metadata": null, "weight_map": {"w": "model-00001-of-00002.safetensors"}}',
+        ),
+    ],
+)
+def test_manifest_never_masks_an_incomplete_recognized_layout(
+    tmp_path: Path, extra: tuple[str, bytes]
+) -> None:
+    # Even a manifest that lists the extra file cannot override the verdict of
+    # a layout the probes recognize.
+    card = _card()
+    artifact = tmp_path / card.model_id.normalize()
+    name, payload = extra
+    for path, content in {**FILES, name: payload}.items():
+        target = artifact / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+    write_installed_card(artifact, build_installed_card_record(artifact, card))
+    assert not is_model_directory_complete(artifact)
+    assert not download_utils._rooted_bundle_is_complete(artifact, artifact)
