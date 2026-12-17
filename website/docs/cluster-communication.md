@@ -174,8 +174,11 @@ network where you do not trust every device, give your cluster a private name:
 2. Set the same name on every machine in the cluster:
    - in the Skulk app for macOS, Windows or Linux, open **Cluster Settings**
      and enter it;
-   - on other installs, add `SKULK_LIBP2P_NAMESPACE=<your name>` to
-     `~/.skulk/skulk.env`.
+   - on a service install (`install.sh` or the Linux packages), add
+     `SKULK_LIBP2P_NAMESPACE="<your name>"` to `~/.skulk/skulk.env`, keeping
+     the quotes so a name with spaces works;
+   - when you start Skulk yourself from a source checkout, set it for that
+     command: `SKULK_LIBP2P_NAMESPACE="<your name>" uv run skulk`.
 3. Restart Skulk on every machine.
 
 Machines without the name can no longer see or join the cluster. A new machine
