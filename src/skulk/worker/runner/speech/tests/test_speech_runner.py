@@ -1444,6 +1444,9 @@ def test_browser_recordings_decode_without_system_audio_tools(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, container: str
 ) -> None:
     """Dashboard voice input failed on Macs without Homebrew's ffmpeg/ffprobe."""
+    # mlx-audio is a macOS-only dependency; elsewhere this decoder never runs.
+    pytest.importorskip("mlx_audio.utils")
+    pytest.importorskip("imageio_ffmpeg")
     from imageio_ffmpeg import get_ffmpeg_exe
 
     bundled = Path(get_ffmpeg_exe())
