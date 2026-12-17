@@ -685,9 +685,20 @@ def _store_path_access_problem(store_path: Path) -> str | None:
             present = metadata.exists()
         except OSError as error:
             return f"{metadata} cannot be checked ({error})"
-        mode = os.R_OK | os.W_OK | (os.X_OK if metadata.is_dir() else 0)
-        if present and not os.access(metadata, mode):
-            return f"this account cannot read and write {metadata}"
+        if not present:
+            continue
+        if metadata.is_dir():
+            mode = os.R_OK | os.W_OK | os.X_OK
+        elif sys.platform == "win32":
+            # Windows cannot replace a file this account may not write.
+            mode = os.R_OK | os.W_OK
+        else:
+            # The store replaces metadata files atomically through a sibling
+            # in their (already checked, writable) folder, so a read-only
+            # file is still usable; only reading it matters.
+            mode = os.R_OK
+        if not os.access(metadata, mode):
+            return f"this account cannot use {metadata}"
     return None
 
 

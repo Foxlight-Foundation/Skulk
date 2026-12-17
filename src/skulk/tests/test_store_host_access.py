@@ -175,3 +175,20 @@ def test_open_failure_stops_every_store_host_decision(
 
     assert main._hosts_model_store(config, _NODE) is False  # pyright: ignore[reportPrivateUsage]
     assert main._state_sync_store_http_host(_NODE, config) is None  # pyright: ignore[reportPrivateUsage]
+
+
+@skip_as_root
+def test_read_only_registry_in_a_writable_store_is_usable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The store replaces registry.json through a sibling in its folder, so on
+    # macOS and Linux a read-only file in a writable folder still works.
+    monkeypatch.setattr(main.sys, "platform", "linux")
+    registry = tmp_path / "registry.json"
+    registry.write_text("{}")
+    registry.chmod(0o444)
+    try:
+        assert main._store_path_access_problem(tmp_path) is None  # pyright: ignore[reportPrivateUsage]
+        assert main._hosts_model_store(_config(tmp_path), _NODE) is True  # pyright: ignore[reportPrivateUsage]
+    finally:
+        registry.chmod(0o600)
