@@ -636,7 +636,9 @@ def _classify_interface(
     direct = lowered.startswith(_THUNDERBOLT_IFACE_PREFIX) or (
         sys.platform == "darwin" and lowered.startswith(_MACOS_BRIDGE_IFACE_PREFIX)
     )
-    if not direct and netmask:
+    # VPN tunnels often carry a /32 address; the mask says nothing about how
+    # many peers reach them, and a VPN address may be a deliberate choice.
+    if not direct and not tunnel and netmask:
         try:
             prefix = ipaddress.IPv4Network(f"0.0.0.0/{netmask}").prefixlen
         except ValueError:

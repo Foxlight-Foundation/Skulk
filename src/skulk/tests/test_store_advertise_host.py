@@ -454,14 +454,17 @@ def test_default_routed_point_to_point_is_not_limited(
     assert main._routable_local_ipv4() == "10.0.5.2"  # pyright: ignore[reportPrivateUsage]
 
 
-def test_configured_vpn_literal_is_honored(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("vpn_mask", [_LAN_MASK, _P2P_MASK, "255.255.255.255"])
+def test_configured_vpn_literal_is_honored(
+    monkeypatch: pytest.MonkeyPatch, vpn_mask: str
+) -> None:
     # A cross-site cluster may reach the store over WireGuard on purpose; only
-    # single-peer links are repaired, never a VPN address.
+    # single-peer links are repaired, never a VPN address, whatever its mask.
     monkeypatch.setattr(
         main.psutil,
         "net_if_addrs",
         lambda: _ifaddrs_full(
-            [("wg0", "10.13.13.2", _LAN_MASK), ("eno1", "192.168.0.122", _LAN_MASK)]
+            [("wg0", "10.13.13.2", vpn_mask), ("eno1", "192.168.0.122", _LAN_MASK)]
         ),
     )
     assert (
