@@ -7,6 +7,16 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- A model downloaded straight from Hugging Face, because the model store could
+  not be reached, now loads even when its files are laid out in a way Skulk's
+  usual checks do not recognize. FLUX image models were the known case: they
+  downloaded completely but never counted as present, so they never loaded.
+  Skulk now trusts the list of files it records once such a download finishes.
+- A second Skulk install under another account on the model store's machine
+  no longer fails to start. Both installs share the machine's name, so the
+  second one took itself for the store host, tried to open a store folder its
+  account cannot read, and restarted over and over. It now logs why and runs
+  as an ordinary client of the store the first install hosts.
 - Placement previews and running model cards use the engine Skulk selected.
   TensorFold, Strata and newly installed engines no longer appear as MLX.
   A running instance with no reported engine is labeled accordingly.
@@ -15,6 +25,18 @@ This project records release notes here and mirrors public-facing notes in
   Other configurations keep the full weight estimate.
 - These memory reservations also work with management-only nodes and engines
   that report their estimates through version 2 of the engine protocol.
+- The model store and the data connection advertise an address the other
+  machines can reach. A store machine with a second private address that is
+  not on the home network (a statically addressed Thunderbolt link or a VPN)
+  could advertise that address instead, so the other machines downloaded
+  every model directly from Hugging Face and the dashboard's store view stayed
+  empty. Skulk now ranks VPN tunnels, Thunderbolt and point-to-point links
+  after ordinary network interfaces (any private address still beats a public
+  one) and prefers the address its default route uses. A Thunderbolt or
+  point-to-point address an earlier release picked and saved is replaced
+  automatically. A saved VPN address is kept, since a cross-site cluster may
+  use one on purpose; if an earlier release picked one by mistake, set the
+  store machine's home-network address under Settings, Model Store, HTTP host.
 
 ## [2.5.0] - 2026-12-14
 
