@@ -19612,9 +19612,12 @@ class API:
             return updated
 
         try:
+            # A person saved Settings: the settings are configured now, so a
+            # first-start node can no longer overwrite them on other nodes.
             config_data = update_skulk_config_atomic(
                 self._config_path,
                 merge_local_fields,
+                first_start=False,
             )
             parsed_config = SkulkConfig.model_validate(config_data)
         except (ValueError, yaml.YAMLError) as exc:
