@@ -1016,6 +1016,77 @@ _BOOTSTRAP_CONFIG_HEADER: Final = """\
 """
 
 
+FIRST_START_CONFIG_MARKER: Final = _BOOTSTRAP_CONFIG_HEADER.splitlines()[0]
+"""First line of the header Skulk writes into a ``skulk.yaml`` nobody configured.
+
+Its presence marks settings with first-start origin: written by Skulk itself
+at first start, or adopted from another first-start node, and never saved by a
+person. Cluster config payloads carry it as a leading YAML comment, which
+older builds ignore, so receivers can tell first-start settings apart without
+a schema or wire change."""
+
+
+def config_text_is_first_start(config_text: str) -> bool:
+    """Return whether ``skulk.yaml`` text (or a sync payload) is first-start.
+
+    Args:
+        config_text: Raw YAML text, comments included.
+
+    Returns:
+        True when it begins with :data:`FIRST_START_CONFIG_MARKER`.
+    """
+    return config_text.lstrip().startswith(FIRST_START_CONFIG_MARKER)
+
+
+def local_config_is_first_start(path: Path | None = None) -> bool:
+    """Return whether this node's ``skulk.yaml`` still has first-start origin.
+
+    A missing file counts as first-start: the node has no settings to protect.
+    An unreadable one does not, so a node that cannot tell keeps refusing
+    first-start settings rather than risk losing configured ones.
+
+    Args:
+        path: Config path override; defaults to :func:`resolve_config_path`.
+    """
+    if path is None:
+        path = resolve_config_path()
+    try:
+        if not path.exists():
+            return True
+        return config_text_is_first_start(path.read_text(encoding="utf-8"))
+    except OSError:
+        return False
+
+
+def mark_first_start_config(config_yaml: str) -> str:
+    """Prefix serialized settings with the first-start header.
+
+    Args:
+        config_yaml: YAML produced from a first-start node's settings.
+
+    Returns:
+        The same YAML, marked as first-start for receivers and for disk.
+    """
+    return _BOOTSTRAP_CONFIG_HEADER + config_yaml
+
+
+def refuses_first_start_config(config_yaml: str, path: Path | None = None) -> bool:
+    """Whether a received payload must not replace this node's settings.
+
+    Settings nobody configured never overwrite settings somebody did: a
+    first-start payload is refused when this node's own file is not
+    first-start. Two first-start nodes still converge (so a brand-new fleet
+    shares one store), and configured settings are adopted everywhere.
+
+    Args:
+        config_yaml: Received payload text.
+        path: Local config path override.
+    """
+    return config_text_is_first_start(config_yaml) and not local_config_is_first_start(
+        path
+    )
+
+
 def bootstrap_model_store_config() -> ModelStoreConfig:
     """Return the single-node model store a fresh node starts with.
 
@@ -1150,12 +1221,20 @@ def write_skulk_config_atomic(path: Path, config_yaml: str) -> None:
 def update_skulk_config_atomic(
     path: Path,
     update: Callable[[dict[str, object]], dict[str, object]],
+    *,
+    first_start: bool | None = None,
 ) -> dict[str, object]:
     """Read, transform, and atomically replace cluster config under one lock.
 
     Args:
         path: Destination ``skulk.yaml`` path.
         update: Pure transformation receiving the current YAML object.
+        first_start: Settings origin to record (see
+            :func:`refuses_first_start_config`). ``None``, for automatic
+            writes, keeps the file's current origin. ``False`` marks the
+            settings configured: a person saved them, or configured settings
+            arrived from the cluster. ``True`` keeps them first-start: they
+            came from another first-start node.
 
     Returns:
         The complete object written to disk.
@@ -1166,8 +1245,12 @@ def update_skulk_config_atomic(
     """
     with _CONFIG_UPDATE_LOCK:
         current: dict[str, object] = {}
+        keep_first_start = first_start
         if path.exists():
-            decoded = yaml.safe_load(path.read_text(encoding="utf-8"))
+            current_text = path.read_text(encoding="utf-8")
+            if keep_first_start is None:
+                keep_first_start = config_text_is_first_start(current_text)
+            decoded = yaml.safe_load(current_text)
             if decoded is not None:
                 if not isinstance(decoded, dict):
                     raise ValueError("Skulk config must be a YAML object")
@@ -1181,6 +1264,8 @@ def update_skulk_config_atomic(
             default_flow_style=False,
             sort_keys=False,
         )
+        if keep_first_start:
+            config_yaml = mark_first_start_config(config_yaml)
         _write_skulk_config_atomic_unlocked(path, config_yaml)
         # Callers broadcast this, so it must be what was written: returning
         # the unfiltered mapping would send unset sections back out as null.

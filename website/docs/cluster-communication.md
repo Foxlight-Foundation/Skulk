@@ -162,6 +162,26 @@ encrypted, but any Skulk node that can reach the network may join. Set the same 
 `SKULK_LIBP2P_NAMESPACE` on every node to restrict membership, and keep the
 trusted-fabric model above for anything the cluster's key does not cover.
 
+### Keep other people's machines out of your cluster
+
+On the default cluster name, any Skulk on the same network can join as a full
+member. That is fine on a home network only your own devices use. On an open
+or shared network (a guest network, a café, an office, a dorm), or on any
+network where you do not trust every device, give your cluster a private name:
+
+1. Pick a name nobody would guess, like a long passphrase. It works as the
+   cluster's password.
+2. Set the same name on every machine in the cluster:
+   - in the Skulk app for macOS, Windows or Linux, open **Cluster Settings**
+     and enter it;
+   - on other installs, add `SKULK_LIBP2P_NAMESPACE=<your name>` to
+     `~/.skulk/skulk.env`.
+3. Restart Skulk on every machine.
+
+Machines without the name can no longer see or join the cluster. A new machine
+joins once you give it the same name. The dashboard's node details show the
+cluster as **private** once a name is set.
+
 ## How speculative decoding rides the planes
 
 Speculative decoding and the data plane stay out of each other's way. All of

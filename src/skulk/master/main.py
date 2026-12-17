@@ -7104,7 +7104,8 @@ class Master:
             return None
 
         try:
-            decoded_config = cast(object, yaml.safe_load(config_path.read_text()))
+            config_text = config_path.read_text()
+            decoded_config = cast(object, yaml.safe_load(config_text))
         except Exception as exc:
             logger.opt(exception=exc).warning(
                 "Failed to read local config for state-sync response"
@@ -7134,10 +7135,22 @@ class Master:
             model_store, dict
         ):
             model_store["store_http_host"] = self._state_sync_store_http_host
-        return yaml.safe_dump(
+        from skulk.store.config import (
+            config_text_is_first_start,
+            mark_first_start_config,
+        )
+
+        payload = yaml.safe_dump(
             sanitized_config,
             default_flow_style=False,
             sort_keys=False,
+        )
+        # Settings nobody configured travel marked, so a joining node with
+        # configured settings keeps them (see refuses_first_start_config).
+        return (
+            mark_first_start_config(payload)
+            if config_text_is_first_start(config_text)
+            else payload
         )
 
     async def _persist_snapshot(self, force: bool = False) -> None:

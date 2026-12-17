@@ -505,6 +505,19 @@ class DownloadCoordinator:
         """Write received config YAML to the local config file and
         apply runtime-effective settings (e.g., KV cache backend)."""
         config_path = resolve_config_path()
+        from skulk.store.config import (
+            config_text_is_first_start,
+            refuses_first_start_config,
+        )
+
+        if refuses_first_start_config(config_yaml, config_path):
+            # Settings nobody configured never replace settings somebody did.
+            logger.warning(
+                "DownloadCoordinator: kept this node's settings; the synced "
+                "settings were never configured (first-start)"
+            )
+            return
+        first_start = config_text_is_first_start(config_yaml)
         try:
             received = _coerce_json_object(cast(object, yaml.safe_load(config_yaml)))
 
@@ -529,7 +542,9 @@ class DownloadCoordinator:
                     updated["model_trust"] = existing["model_trust"]
                 return updated
 
-            raw = update_skulk_config_atomic(config_path, preserve_local_fields)
+            raw = update_skulk_config_atomic(
+                config_path, preserve_local_fields, first_start=first_start
+            )
             local_config_yaml = yaml.safe_dump(
                 raw,
                 default_flow_style=False,
