@@ -35,6 +35,13 @@ def locked_folder(tmp_path: Path) -> Iterator[Path]:
 
 
 @pytest.fixture(autouse=True)
+def _no_recorded_refusals() -> Iterator[None]:  # pyright: ignore[reportUnusedFunction]
+    main._STORE_OPEN_REFUSED.clear()  # pyright: ignore[reportPrivateUsage]
+    yield
+    main._STORE_OPEN_REFUSED.clear()  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.fixture(autouse=True)
 def _this_machine_is_the_store_host(monkeypatch: pytest.MonkeyPatch) -> None:  # pyright: ignore[reportUnusedFunction]
     monkeypatch.setattr(main.socket, "gethostname", lambda: "kite6.local")
 
@@ -134,3 +141,37 @@ def test_unreadable_file_inside_the_store_falls_back_to_client(
     assert server is None
     assert client is not None
     assert client._local_store_path is None  # pyright: ignore[reportPrivateUsage]
+
+
+@skip_as_root
+def test_unreadable_registry_is_a_problem(tmp_path: Path) -> None:
+    # ModelStore reads an unreadable registry as an empty one instead of
+    # failing, so the check must look at it before hosting.
+    registry = tmp_path / "registry.json"
+    registry.write_text("{}")
+    registry.chmod(0)
+    try:
+        config = _config(tmp_path)
+        problem = main._store_path_access_problem(tmp_path)  # pyright: ignore[reportPrivateUsage]
+        assert problem is not None
+        assert "registry.json" in problem
+        assert main._hosts_model_store(config, _NODE) is False  # pyright: ignore[reportPrivateUsage]
+        assert main._state_sync_store_http_host(_NODE, config) is None  # pyright: ignore[reportPrivateUsage]
+    finally:
+        registry.chmod(0o600)
+
+
+def test_open_failure_stops_every_store_host_decision(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def _denied(_path: Path) -> _FakeStore:
+        raise PermissionError(13, "Permission denied", str(tmp_path / "blobs"))
+
+    monkeypatch.setattr(main, "ModelStore", _denied)
+    config = _config(tmp_path)
+    assert main._hosts_model_store(config, _NODE) is True  # pyright: ignore[reportPrivateUsage]
+
+    main._configure_model_store_runtime(_NODE, config)  # pyright: ignore[reportPrivateUsage]
+
+    assert main._hosts_model_store(config, _NODE) is False  # pyright: ignore[reportPrivateUsage]
+    assert main._state_sync_store_http_host(_NODE, config) is None  # pyright: ignore[reportPrivateUsage]

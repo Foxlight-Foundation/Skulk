@@ -641,17 +641,36 @@ def _routable_store_advertise_host(
     return _routable_local_ipv4() or hostname_fallback
 
 
+# Store folders this process tried to open as the store host and could not:
+# a file inside belonged to another account although the folder passed the
+# access check. Recorded so every store-host decision in this process (runtime
+# wiring, state-sync advertisement, the config broadcast) agrees.
+_STORE_OPEN_REFUSED: dict[Path, str] = {}
+
+# The store's own metadata files. ModelStore reads an unreadable registry as an
+# empty one rather than failing, so their access is checked up front.
+_STORE_METADATA_FILES: Final = (
+    Path("registry.json"),
+    Path(".skulk"),
+    Path(".skulk") / "reconciliation-tombstones.json",
+)
+
+
 def _store_path_access_problem(store_path: Path) -> str | None:
     """Describe why this account cannot host the store at ``store_path``.
 
     Returns ``None`` when the folder is usable or does not exist yet (the store
-    creates it, and a missing folder keeps its existing handling). A folder
-    that exists but this account cannot read, write or enter belongs to
-    someone else: typically a second Skulk install under another user on the
-    store host's machine, which matches the store host by hostname.
+    creates it, and a missing folder keeps its existing handling). A folder, or
+    one of the store's metadata files, that exists but this account cannot
+    read and write belongs to someone else: typically a second Skulk install
+    under another user on the store host's machine, which matches the store
+    host by hostname.
     """
     try:
         resolved = store_path.expanduser()
+        refused = _STORE_OPEN_REFUSED.get(resolved)
+        if refused is not None:
+            return refused
         if not resolved.exists():
             return None
         if not resolved.is_dir():
@@ -660,6 +679,15 @@ def _store_path_access_problem(store_path: Path) -> str | None:
         return f"{store_path} cannot be checked ({error})"
     if not os.access(resolved, os.R_OK | os.W_OK | os.X_OK):
         return f"this account cannot read and write {resolved}"
+    for relative in _STORE_METADATA_FILES:
+        metadata = resolved / relative
+        try:
+            present = metadata.exists()
+        except OSError as error:
+            return f"{metadata} cannot be checked ({error})"
+        mode = os.R_OK | os.W_OK | (os.X_OK if metadata.is_dir() else 0)
+        if present and not os.access(metadata, mode):
+            return f"this account cannot read and write {metadata}"
     return None
 
 
@@ -734,6 +762,11 @@ def _configure_model_store_runtime(
         except PermissionError as error:
             # The access check passed but a file inside the store is not
             # this account's: the same situation, found one level deeper.
+            # Record it so the address advertisement and config broadcast
+            # also stop treating this install as the store host.
+            _STORE_OPEN_REFUSED[Path(ms.store_path).expanduser()] = (
+                f"this account cannot open the store ({error})"
+            )
             logger.error(
                 f"ModelStore: cannot open the store at {ms.store_path} "
                 f"({error}); running as a store client instead"
