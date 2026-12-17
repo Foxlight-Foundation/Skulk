@@ -470,3 +470,23 @@ def test_configured_vpn_literal_is_honored(
     assert (
         main._routable_store_advertise_host("10.13.13.2", "kite4") == "10.13.13.2"  # pyright: ignore[reportPrivateUsage]
     )
+
+
+def test_configured_slash_32_literal_on_unrecognized_vpn_name_is_honored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A /32 has no peer subnet, so it is never read as a direct link, whatever
+    # the interface is called.
+    monkeypatch.setattr(
+        main.psutil,
+        "net_if_addrs",
+        lambda: _ifaddrs_full(
+            [
+                ("corpnet0", "10.13.13.2", "255.255.255.255"),
+                ("eno1", "192.168.0.122", _LAN_MASK),
+            ]
+        ),
+    )
+    assert (
+        main._routable_store_advertise_host("10.13.13.2", "kite4") == "10.13.13.2"  # pyright: ignore[reportPrivateUsage]
+    )

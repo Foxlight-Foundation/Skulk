@@ -573,6 +573,7 @@ def _is_virtual_iface(name: str) -> bool:
 _TUNNEL_IFACE_PREFIXES: Final = (
     "utun",
     "tun",
+    "vpn",
     "tap",
     "ppp",
     "wg",
@@ -585,9 +586,10 @@ _TUNNEL_IFACE_PREFIXES: Final = (
 # the Thunderbolt Bridge (``bridge0``; on Linux ``bridge*`` can be the LAN).
 _THUNDERBOLT_IFACE_PREFIX: Final = "thunderbolt"
 _MACOS_BRIDGE_IFACE_PREFIX: Final = "bridge"
-# A /30 or narrower mask is a point-to-point link (the Thunderbolt guide's
-# static 10.99.0.1/30, for example), reachable from one peer only.
-_POINT_TO_POINT_MIN_PREFIX: Final = 30
+# A /30 or /31 mask is a point-to-point link (the Thunderbolt guide's static
+# 10.99.0.1/30, for example), reachable from one peer only. A /32 is not: it
+# has no peer at all and is typical of VPN addresses, which may be deliberate.
+_POINT_TO_POINT_PREFIXES: Final = frozenset({30, 31})
 # A documentation address (TEST-NET-1): connecting a UDP socket to it asks the
 # kernel which local address its default route would use. No packet is sent.
 _DEFAULT_ROUTE_PROBE: Final = ("192.0.2.1", 9)
@@ -643,7 +645,7 @@ def _classify_interface(
             prefix = ipaddress.IPv4Network(f"0.0.0.0/{netmask}").prefixlen
         except ValueError:
             prefix = 0
-        direct = prefix >= _POINT_TO_POINT_MIN_PREFIX
+        direct = prefix in _POINT_TO_POINT_PREFIXES
     if address == default_route and not tunnel:
         return False, False
     return tunnel or direct, direct
