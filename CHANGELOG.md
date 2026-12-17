@@ -7,6 +7,13 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- A Mac's first start no longer waits for the llama.cpp Metal engine to
+  download. That engine runs only GGUF embedding models (MLX runs chat), but
+  startup fetched it before the dashboard came up, so the Mac app showed
+  "Starting" for minutes on a slow connection. It now downloads in the
+  background after startup, and embedding models become available once it
+  is in place. Linux nodes, where llama.cpp is the main chat engine, still
+  install it before startup.
 - A machine whose settings were never configured no longer wipes the settings
   of the machines it joins. When a freshly installed Skulk became master, every
   configured machine that joined replaced its own settings with the new
