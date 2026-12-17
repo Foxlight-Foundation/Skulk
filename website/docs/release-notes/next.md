@@ -75,6 +75,9 @@ taken against 2.5.0:
 - **Voice input works on Macs without ffmpeg.** Transcribing what you say
   in the dashboard failed with "ffmpeg not found" on Macs that never
   installed ffmpeg themselves. Skulk now uses the ffmpeg it ships with.
+- **The Mac app starts without waiting for a download.** On a first start,
+  the app no longer sits at "Starting" while Skulk downloads the engine for
+  GGUF embedding models; that download now happens in the background.
 
 ## Security note
 

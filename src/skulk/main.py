@@ -6,6 +6,7 @@ import os
 import signal
 import socket
 import sys
+import threading
 import time
 from collections.abc import AsyncIterator, Callable, Mapping, MutableMapping
 from contextlib import asynccontextmanager
@@ -101,6 +102,7 @@ from skulk.shared.types.events import (
     StagedModelEvicted,
     StateSnapshotHydrated,
 )
+from skulk.shared.types.node_facts import NodeFacts
 from skulk.shared.types.profiling import NodeDataTransport, NodeResources
 from skulk.shared.types.restart_recovery import RestartRecoveryAdvert
 from skulk.shared.types.state import State
@@ -2640,6 +2642,48 @@ class Node:
                         )
 
 
+def _fetches_metal_engine_in_background(facts: NodeFacts) -> bool:
+    """Whether this node's managed llama.cpp build should download after startup.
+
+    Only on Apple Silicon macOS, where that build is the Metal embedding lane,
+    and only when it is not on disk yet and no explicit override or opt-out
+    applies. An installed build is still wired before startup, so a restart
+    advertises it immediately.
+    """
+    from skulk.provisioning.llama_server import (
+        AUTOPROVISION_OPT_OUT_ENV,
+        managed_llama_server_path,
+        select_variant_chain,
+    )
+
+    return (
+        facts.platform == "darwin"
+        and os.environ.get(AUTOPROVISION_OPT_OUT_ENV, "").strip() != "1"
+        and facts.llama_server_binary.state == "not_configured"
+        and select_variant_chain(facts) == ("metal",)
+        and managed_llama_server_path(platform=facts.platform) is None
+    )
+
+
+def _provision_metal_engine_in_background() -> None:
+    """Download the Metal embedding engine, then advertise it.
+
+    Runs on its own thread after startup. A failure only logs, as at startup:
+    the node serves on without the embedding lane and the next start retries.
+    Refreshing the facts makes the next resource telemetry carry the new
+    backend, so placement can use it without a restart.
+    """
+    from skulk.facts import current_node_facts, refresh_node_facts
+    from skulk.provisioning import ensure_llama_server
+
+    try:
+        if ensure_llama_server(current_node_facts()) is not None:
+            refresh_node_facts()
+            logger.info("llama.cpp Metal engine installed; embedding models can run")
+    except Exception as error:  # noqa: BLE001 - must never take the node down
+        logger.warning(f"llama.cpp Metal engine download failed ({error})")
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "_preservation-worker":
         from skulk.store.preservation_worker import main as worker_main
@@ -2756,7 +2800,19 @@ def main():
         rehydrate_cached_audio_cpp()
         rehydrate_cached_audio_cpp_speech()
         facts = current_node_facts()
-        wired = ensure_llama_server(facts) is not None
+        if _fetches_metal_engine_in_background(facts):
+            # On a Mac the managed llama.cpp build serves only GGUF embedding
+            # models (MLX serves chat), so a first start must not wait for its
+            # download: the app sat at "Starting" for minutes on a slow link.
+            # Fetch it after startup and advertise it once it is in place.
+            threading.Thread(
+                target=_provision_metal_engine_in_background,
+                name="metal-engine-provisioning",
+                daemon=True,
+            ).start()
+            wired = False
+        else:
+            wired = ensure_llama_server(facts) is not None
         # ComfyUI is never downloaded at startup: its torch wheel set is
         # several gigabytes and most nodes never render video. Startup only
         # wires an install already on disk; a placement installs the engine

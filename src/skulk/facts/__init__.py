@@ -35,6 +35,8 @@ __all__ = [
 ]
 
 _lock = threading.Lock()
+_refresh_lock = threading.Lock()
+"""Serializes refreshes; never held by readers (see refresh_node_facts)."""
 _facts: NodeFacts | None = None
 _derivation: BackendDerivation | None = None
 
@@ -195,12 +197,24 @@ def current_backend_derivation() -> BackendDerivation:
 def refresh_node_facts() -> NodeFacts:
     """Re-gather facts, replacing the process-wide snapshot.
 
-    For ``skulk doctor`` (which wants a fresh audit) and tests. Ordinary
-    runtime code should read the cached snapshot so all consumers agree.
+    For ``skulk doctor`` (which wants a fresh audit), a node that installed an
+    engine after startup, and tests. Ordinary runtime code should read the
+    cached snapshot so all consumers agree.
+
+    The host is probed outside the snapshot lock, and the new snapshot and its
+    derivation replace the old ones together under it. A refresh can take
+    seconds, and readers on the event loop (resource telemetry) must keep
+    getting the previous snapshot meanwhile instead of blocking on the lock.
     """
     global _facts, _derivation
-    with _lock:
-        _facts = _with_install_eligibility(gather_node_facts())
-        _derivation = derive_node_backends(_facts)
-        _log_derivation(_facts, _derivation)
-        return _facts
+    # Refreshes queue behind each other, gathering through publication, so an
+    # older probe (one that had not yet seen a freshly installed engine) can
+    # never publish after a newer one. Readers use only ``_lock``.
+    with _refresh_lock:
+        gathered = _with_install_eligibility(gather_node_facts())
+        derivation = derive_node_backends(gathered)
+        with _lock:
+            _facts = gathered
+            _derivation = derivation
+    _log_derivation(gathered, derivation)
+    return gathered
