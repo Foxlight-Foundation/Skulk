@@ -1471,6 +1471,8 @@ def test_browser_recordings_decode_without_system_audio_tools(
 
     with speech_runner._decodable_audio(str(recording)) as path:
         assert path.endswith(".wav")
+        # Recorded speech stays owner-only.
+        assert Path(path).stat().st_mode & 0o777 == 0o600
         decoded = load_audio(path, sample_rate=16000)
     assert decoded.shape[0] > 8000
     assert not Path(f"{recording}.decoded.wav").exists()

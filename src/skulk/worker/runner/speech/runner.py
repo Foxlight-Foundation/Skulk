@@ -432,6 +432,10 @@ def _decodable_audio(audio_path: str) -> Iterator[str]:
         return
     ffmpeg = _ensure_ffmpeg_available()
     converted = f"{audio_path}.decoded.wav"
+    # Recorded speech is private: create the file owner-only before ffmpeg
+    # overwrites it, since ffmpeg would create it with the default umask and
+    # the temporary directory can be shared between accounts on Linux.
+    os.close(os.open(converted, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
     try:
         try:
             completed = subprocess.run(
