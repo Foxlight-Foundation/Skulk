@@ -7,6 +7,11 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- The Mac and Windows apps and the Linux packages can report the Skulk commit
+  they were built from. They used to show "unknown", so nodes running the same
+  version from different builds could not be told apart. A packaged build now
+  records its commit in a `BUILD_COMMIT` file inside the installed package,
+  and Skulk reads it when there is no source checkout.
 - A Mac's first start no longer waits for the llama.cpp Metal engine to
   download. That engine runs only GGUF embedding models (MLX runs chat), but
   startup fetched it before the dashboard came up, so the Mac app showed
