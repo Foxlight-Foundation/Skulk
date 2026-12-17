@@ -329,3 +329,24 @@ def test_automatic_writes_keep_a_legacy_first_start_origin(
     assert local_config_is_first_start(path)
     persist_model_trust_config(path, [])
     assert local_config_is_first_start(path)
+
+
+def test_an_earlier_releases_file_with_empty_trust_state_is_first_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 2.5.0 snapshot hydration wrote an empty legacy trust section on its own.
+    monkeypatch.setattr(config_mod.socket, "gethostname", lambda: "fresh-app")
+    monkeypatch.setattr(config_mod, "SKULK_DATA_HOME", tmp_path / "data")
+    body = (
+        "model_store:\n  store_host: fresh-app\n  store_http_host: 192.168.0.50\n"
+        f"  store_port: 12415\n  store_path: {tmp_path / 'data' / 'model-store'}\n"
+    )
+    path = tmp_path / "skulk.yaml"
+    path.write_text(body + "model_trust:\n  approved_remote_code_identities: []\n")
+    assert local_config_is_first_start(path)
+    path.write_text(
+        body
+        + "model_trust:\n  approved_remote_code_identities:\n"
+        + f"  - card_{'a' * 52}\n"
+    )
+    assert not local_config_is_first_start(path)

@@ -1061,10 +1061,19 @@ def _holds_only_the_first_start_store(config_text: str) -> bool:
     except (yaml.YAMLError, ValidationError, ValueError):
         return False
     store = config.model_store
-    if store is None or any(
-        getattr(config, name) is not None
-        for name in SkulkConfig.model_fields
-        if name != "model_store"
+    # Earlier releases also wrote an empty legacy trust section on their own
+    # (snapshot hydration), so an empty one is still nobody's choice.
+    automatic_trust = config.model_trust is None or (
+        config.model_trust == ModelTrustConfig()
+    )
+    if (
+        store is None
+        or not automatic_trust
+        or any(
+            getattr(config, name) is not None
+            for name in SkulkConfig.model_fields
+            if name not in ("model_store", "model_trust")
+        )
     ):
         return False
     default_paths = {
@@ -1139,8 +1148,7 @@ def _local_text_is_first_start(config_text: str) -> bool:
     if stripped.startswith(_CONFIGURED_SETTINGS_MARKER):
         return False
     if any(
-        line.startswith(_FIRST_START_DIGEST_PREFIX)
-        for line in config_text.splitlines()
+        line.startswith(_FIRST_START_DIGEST_PREFIX) for line in config_text.splitlines()
     ):
         return config_text_is_first_start(config_text)
     return _holds_only_the_first_start_store(config_text)
