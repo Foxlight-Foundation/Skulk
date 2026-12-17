@@ -1046,7 +1046,14 @@ digest, so it counts as first-start while it still holds only that store."""
 
 
 def _holds_only_the_first_start_store(config_text: str) -> bool:
-    """Whether YAML holds nothing but a first-start store section."""
+    """Whether YAML holds exactly the store this machine wrote at first start.
+
+    Files without a digest (an earlier release's, or the one ``install.sh``
+    writes) count as first-start only when every value is the one first start
+    would have written on this machine: its own hostname, the loopback HTTP
+    host, the default port and one of the two default store folders. Anything
+    else is somebody's choice and stays configured.
+    """
     try:
         decoded = cast(object, yaml.safe_load(config_text))
     except yaml.YAMLError:
@@ -1056,9 +1063,24 @@ def _holds_only_the_first_start_store(config_text: str) -> bool:
     }:
         return False
     store = cast("dict[object, object]", decoded)["model_store"]
-    return isinstance(store, dict) and set(
-        cast("dict[object, object]", store)
-    ) <= _BOOTSTRAP_STORE_KEYS
+    if not isinstance(store, dict):
+        return False
+    values = cast("dict[object, object]", store)
+    if not set(values) <= _BOOTSTRAP_STORE_KEYS:
+        return False
+    default_paths = {
+        str(SKULK_DATA_HOME / BOOTSTRAP_STORE_DIRECTORY_NAME),
+        str(Path.home() / ".skulk" / BOOTSTRAP_STORE_DIRECTORY_NAME),
+    }
+    return (
+        _normalize_hostname(str(values.get("store_host", "")))
+        in hostname_aliases(socket.gethostname())
+        and values.get("store_http_host", BOOTSTRAP_STORE_HTTP_HOST)
+        == BOOTSTRAP_STORE_HTTP_HOST
+        and values.get("store_port", DEFAULT_MODEL_STORE_PORT)
+        == DEFAULT_MODEL_STORE_PORT
+        and str(values.get("store_path", "")) in default_paths
+    )
 
 
 def _first_start_digest(body: str) -> str:
@@ -1088,8 +1110,12 @@ def config_text_is_first_start(config_text: str) -> bool:
         return False
     for line in config_text.splitlines(keepends=True):
         if line.startswith(_FIRST_START_DIGEST_PREFIX):
+            head, body = config_text.split(line, 1)
+            # Only the header may precede the digest: a setting slipped in
+            # above it would otherwise escape the digest.
+            if head.lstrip() != _BOOTSTRAP_CONFIG_HEADER:
+                return False
             recorded = line[len(_FIRST_START_DIGEST_PREFIX) :].strip()
-            body = config_text.split(line, 1)[1]
             return recorded == _first_start_digest(body)
     return _holds_only_the_first_start_store(config_text)
 
