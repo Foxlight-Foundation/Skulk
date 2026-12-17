@@ -1416,33 +1416,57 @@ def test_failed_speech_synthesis_emits_error_chunk_and_failed_status() -> None:
     assert TaskStatus.Complete not in terminal_statuses
 
 
-@pytest.mark.parametrize(
-    ("upload", "needs_ffmpeg"),
-    [
-        # Safari records MP4, Chrome records WebM: decoded through ffmpeg.
-        ("recording.mp4", True),
-        ("recording.webm", True),
-        ("recording.ogg", True),
-        ("recording.m4a", True),
-        ("upload.audio", True),
-        # Decoded by mlx-audio itself.
-        ("clip.wav", False),
-        ("clip.MP3", False),
-        ("clip.flac", False),
-    ],
-)
-def test_transcription_uploads_prepare_ffmpeg_when_the_format_needs_it(
-    monkeypatch: pytest.MonkeyPatch, upload: str, needs_ffmpeg: bool
+@pytest.mark.parametrize("upload", ["clip.wav", "clip.MP3", "clip.flac"])
+def test_natively_decoded_uploads_pass_through(
+    monkeypatch: pytest.MonkeyPatch, upload: str
 ) -> None:
-    """Dashboard voice input failed on Macs without Homebrew's ffmpeg."""
-    prepared: list[bool] = []
+    def _no_ffmpeg() -> Path:
+        raise AssertionError("no conversion for a format mlx-audio decodes itself")
 
-    def _record_preparation() -> Path:
-        prepared.append(True)
-        return Path("/bundled/ffmpeg")
+    monkeypatch.setattr(speech_runner, "_ensure_ffmpeg_available", _no_ffmpeg)
+    with speech_runner._decodable_audio(f"/tmp/{upload}") as path:
+        assert path == f"/tmp/{upload}"
 
-    monkeypatch.setattr(speech_runner, "_ensure_ffmpeg_available", _record_preparation)
 
-    speech_runner._prepare_audio_decoding(f"/tmp/{upload}")
+def _write_tone(path: Path, sample_rate: int = 16000) -> None:
+    import wave
 
-    assert bool(prepared) is needs_ffmpeg
+    tone = (np.sin(np.linspace(0, 2 * np.pi * 440, sample_rate)) * 12000).astype("<i2")
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(sample_rate)
+        wav.writeframes(tone.tobytes())
+
+
+@pytest.mark.parametrize("container", ["mp4", "webm", "ogg"])
+def test_browser_recordings_decode_without_system_audio_tools(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, container: str
+) -> None:
+    """Dashboard voice input failed on Macs without Homebrew's ffmpeg/ffprobe."""
+    from imageio_ffmpeg import get_ffmpeg_exe
+
+    bundled = Path(get_ffmpeg_exe())
+    source = tmp_path / "tone.wav"
+    _write_tone(source)
+    recording = tmp_path / f"recording.{container}"
+    codec = {"mp4": "aac", "webm": "libopus", "ogg": "libopus"}[container]
+    import subprocess
+
+    subprocess.run(
+        [str(bundled), "-v", "error", "-y", "-i", str(source), "-c:a", codec, str(recording)],
+        check=True,
+    )
+    # No system ffmpeg or ffprobe: only Skulk's bundled ffmpeg.
+    monkeypatch.setattr(speech_runner, "SKULK_CACHE_HOME", tmp_path / "cache")
+    monkeypatch.setenv("PATH", "")
+
+    from mlx_audio.utils import (  # pyright: ignore[reportMissingTypeStubs]
+        load_audio,
+    )
+
+    with speech_runner._decodable_audio(str(recording)) as path:
+        assert path.endswith(".wav")
+        decoded = load_audio(path, sample_rate=16000)
+    assert decoded.shape[0] > 8000
+    assert not Path(f"{recording}.decoded.wav").exists()

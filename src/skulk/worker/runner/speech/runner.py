@@ -14,9 +14,10 @@ import inspect
 import io
 import os
 import shutil
+import subprocess
 import tempfile
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, cast
@@ -165,8 +166,8 @@ def _load_tts_reference_audio(audio_path: str, sample_rate: int) -> Any:
 
     from mlx_audio.utils import load_audio
 
-    _prepare_audio_decoding(str(audio_path))
-    return load_audio(audio_path, sample_rate=sample_rate)
+    with _decodable_audio(str(audio_path)) as decodable_path:
+        return load_audio(decodable_path, sample_rate=sample_rate)
 
 
 def _install_attention_mask_dtype_compat(attention_type: type[Any]) -> None:
@@ -400,21 +401,69 @@ def _ensure_ffmpeg_available() -> Path:
 _NATIVELY_DECODED_AUDIO_SUFFIXES: Final = frozenset({".wav", ".mp3", ".flac"})
 
 
-def _prepare_audio_decoding(audio_path: str) -> None:
-    """Make ffmpeg reachable before mlx-audio decodes an uploaded file.
+# Bound on converting one upload to WAV; generous for minutes-long recordings.
+_UPLOAD_CONVERSION_SECONDS: Final = 120.0
+
+
+@contextlib.contextmanager
+def _decodable_audio(audio_path: str) -> Iterator[str]:
+    """Yield a path mlx-audio can decode without system audio tools.
 
     mlx-audio decodes browser recordings (MP4 from Safari, WebM from Chrome)
-    and other compressed formats by running ``ffmpeg`` from ``PATH``. A Mac
-    without Homebrew's ffmpeg, which is most of them, has none, so dashboard
-    voice input failed with "ffmpeg not found" while speech output, which
-    already prepared Skulk's bundled encoder, worked. WAV, MP3 and FLAC need
-    no ffmpeg and stay untouched.
+    and other compressed formats by running both ``ffmpeg`` and ``ffprobe``
+    from ``PATH``. A Mac without Homebrew's ffmpeg, which is most of them, has
+    neither, and Skulk's bundled ffmpeg comes without ffprobe, so dashboard
+    voice input failed with "ffmpeg not found". Such a file is converted here
+    to a WAV beside it with whichever ffmpeg is available (the system's, else
+    the bundled one), and mlx-audio decodes that itself. WAV, MP3 and FLAC
+    pass through untouched.
 
     Args:
         audio_path: Request-scoped local file about to be decoded.
+
+    Yields:
+        The path to decode: the original, or a temporary WAV removed on exit.
+
+    Raises:
+        RuntimeError: ffmpeg is unavailable, failed, or did not finish in time.
     """
-    if Path(audio_path).suffix.lower() not in _NATIVELY_DECODED_AUDIO_SUFFIXES:
-        _ensure_ffmpeg_available()
+    if Path(audio_path).suffix.lower() in _NATIVELY_DECODED_AUDIO_SUFFIXES:
+        yield audio_path
+        return
+    ffmpeg = _ensure_ffmpeg_available()
+    converted = f"{audio_path}.decoded.wav"
+    try:
+        try:
+            completed = subprocess.run(
+                [
+                    os.fspath(ffmpeg),
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-y",
+                    "-i",
+                    audio_path,
+                    "-vn",
+                    "-f",
+                    "wav",
+                    converted,
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=_UPLOAD_CONVERSION_SECONDS,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(
+                "Converting the uploaded audio for transcription timed out"
+            ) from error
+        if completed.returncode != 0:
+            detail = completed.stderr.decode("utf-8", "replace").strip()[-500:]
+            raise RuntimeError(f"Could not decode the uploaded audio: {detail}")
+        yield converted
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(converted)
 
 
 def _encode_audio(
@@ -742,11 +791,11 @@ class Runner(SpeechRunnerShell):
                 tmp_file.write(audio_bytes)
                 tmp_path = tmp_file.name
 
-            _prepare_audio_decoding(tmp_path)
             generate = self.model.generate
             generate_kwargs = _stt_generate_kwargs(generate, params)
             filtered_kwargs = _filter_kwargs(generate, generate_kwargs)
-            result = generate(tmp_path, **filtered_kwargs)
+            with _decodable_audio(tmp_path) as decodable_path:
+                result = generate(decodable_path, **filtered_kwargs)
             return _normalize_transcription_result(result)
         finally:
             if tmp_path is not None:
@@ -777,30 +826,32 @@ class Runner(SpeechRunnerShell):
             with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp_file:
                 tmp_file.write(audio_bytes)
                 tmp_path = tmp_file.name
-            _prepare_audio_decoding(tmp_path)
             generate = self.model.generate
-            generated = generate(
-                tmp_path,
-                **_filter_kwargs(generate, _stt_generate_kwargs(generate, params)),
-            )
-            if isinstance(generated, (str, bytes, dict)) or not isinstance(
-                generated, Iterable
-            ):
-                raise RuntimeError(
-                    "mounted STT model did not return a streaming transcript iterator"
+            # The model reads the file while the iterator runs, so the
+            # converted copy lives until the stream ends.
+            with _decodable_audio(tmp_path) as decodable_path:
+                generated = generate(
+                    decodable_path,
+                    **_filter_kwargs(generate, _stt_generate_kwargs(generate, params)),
                 )
-            for result in generated:
-                if self._is_cancelled(task.task_id):
-                    return
-                delta = _transcription_text(result)
-                if not delta:
-                    continue
-                _emit_partial_transcription_chunk(
-                    event_sender=self.event_sender,
-                    command_id=task.command_id,
-                    model_id=self.shard_metadata.model_card.model_id,
-                    text=delta,
-                )
+                if isinstance(generated, (str, bytes, dict)) or not isinstance(
+                    generated, Iterable
+                ):
+                    raise RuntimeError(
+                        "mounted STT model did not return a streaming transcript iterator"
+                    )
+                for result in generated:
+                    if self._is_cancelled(task.task_id):
+                        return
+                    delta = _transcription_text(result)
+                    if not delta:
+                        continue
+                    _emit_partial_transcription_chunk(
+                        event_sender=self.event_sender,
+                        command_id=task.command_id,
+                        model_id=self.shard_metadata.model_card.model_id,
+                        text=delta,
+                    )
         finally:
             if tmp_path is not None:
                 with contextlib.suppress(OSError):
