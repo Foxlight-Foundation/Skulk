@@ -49,6 +49,20 @@ const readyCard: RunningInstanceCardProps = {
 };
 
 describe('RunningInstanceCard engine label', () => {
+  it.each([['tensorfold', 'TensorFold'], ['strata', 'Strata'], ['future', 'future']])(
+    'renders %s with its actual accelerator', async (engine, name) => {
+      await renderCard({ ...readyCard, engine, accelerator: 'Metal' });
+      expect(container!.textContent).toContain(name + ' · Metal');
+      expect(container!.textContent).not.toContain('MLX Ring');
+    },
+  );
+
+  it('distinguishes missing placement telemetry from a known MLX instance', async () => {
+    await renderCard({ ...readyCard, engine: '' });
+    expect(container!.textContent).toContain('Engine unreported');
+    expect(container!.textContent).not.toContain('MLX Ring');
+  });
+
   it('names a non-MLX engine and its accelerator instead of an MLX ring', async () => {
     await renderCard({ ...readyCard, modelId: 'org/video', engine: 'comfy', accelerator: 'ROCm', supportsTextChat: false });
     expect(container!.textContent).toContain('ComfyUI · ROCm');

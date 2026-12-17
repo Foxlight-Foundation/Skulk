@@ -4,7 +4,7 @@ import { BsChatDotsFill } from 'react-icons/bs';
 import { InfoTooltip } from '../common/InfoTooltip';
 import type { Theme } from '../../theme';
 import { useSkulkTranslation, type SkulkTranslate } from '../../i18n/tolgee';
-import type { ServingEngine } from '../../utils/servingEngine';
+import { backendLabel, type ServingEngine } from '../../utils/servingEngine';
 
 /* ── Types ────────────────────────────────────────────── */
 
@@ -108,6 +108,8 @@ function formatEngineLabel(
   if (engine === 'stable_diffusion_cpp') return on(t('placement.nativeImage', 'Image engine'));
   if (engine === 'mlx_audio') return t('placement.mlxAudio', 'MLX Audio');
   if (engine === 'test_video') return t('placement.testVideo', 'Test video engine');
+  if (!engine) return t('placement.unknownEngine', 'Engine unreported');
+  if (engine !== 'mlx') return on(backendLabel(engine));
   const shard = sharding === 'Pipeline' ? t('common.pipeline', 'Pipeline') : t('common.tensor', 'Tensor');
   const transport = instanceType === 'MlxRing' ? t('placement.mlxRing', 'MLX Ring') : t('placement.mlxJaccl', 'MLX Jaccl');
   return `${shard} · ${transport}`;

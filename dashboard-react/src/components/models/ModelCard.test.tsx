@@ -93,3 +93,21 @@ describe('ModelCard engine install notice', () => {
     expect(view.querySelector('[data-testid="engine-install-notice"]')).toBeNull();
   });
 });
+
+
+describe('Placement preview engine', () => {
+  it('uses the stamped backend even inside a ring wrapper', () => {
+    const view = render({
+      ...BASE_PREVIEW,
+      instance: { MlxRingInstance: { shardAssignments: { runnerToShard: {
+        worker: { PipelineShardMetadata: { resolvedBackend: 'tensorfold-cuda' } },
+      } } } },
+    });
+    expect(view.textContent).toContain('TensorFold · CUDA');
+    expect(view.textContent).not.toContain('MLX Ring');
+  });
+
+  it('avoids guessing MLX when a preview has no resolved engine', () => {
+    expect(render(BASE_PREVIEW).textContent).not.toContain('MLX Ring');
+  });
+});

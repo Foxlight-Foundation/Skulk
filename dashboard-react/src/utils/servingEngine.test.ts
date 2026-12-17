@@ -15,9 +15,11 @@ describe('parseBackendTag', () => {
     expect(parseBackendTag('mlx')).toEqual({ engine: 'mlx', accelerator: null });
   });
 
-  it('keeps the historical MLX reading for missing or unknown tags', () => {
-    expect(parseBackendTag(undefined)).toEqual({ engine: 'mlx', accelerator: null });
-    expect(parseBackendTag('')).toEqual({ engine: 'mlx', accelerator: null });
-    expect(parseBackendTag('future_engine-npu')).toEqual({ engine: 'mlx', accelerator: null });
+  it('keeps unknown identities distinct from MLX', () => {
+    expect(parseBackendTag(undefined)).toEqual({ engine: '', accelerator: null });
+    expect(parseBackendTag('')).toEqual({ engine: '', accelerator: null });
+    expect(parseBackendTag('tensorfold-cuda')).toEqual({ engine: 'tensorfold', accelerator: 'CUDA' });
+    expect(parseBackendTag('strata-rocm')).toEqual({ engine: 'strata', accelerator: 'ROCm' });
+    expect(parseBackendTag('future_engine-npu')).toEqual({ engine: 'future_engine', accelerator: 'npu' });
   });
 });
