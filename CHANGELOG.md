@@ -20,6 +20,18 @@ This project records release notes here and mirrors public-facing notes in
   Other configurations keep the full weight estimate.
 - These memory reservations also work with management-only nodes and engines
   that report their estimates through version 2 of the engine protocol.
+- The model store and the data connection advertise an address the other
+  machines can reach. A store machine with a second private address that is
+  not on the home network (a statically addressed Thunderbolt link or a VPN)
+  could advertise that address instead, so the other machines downloaded
+  every model directly from Hugging Face and the dashboard's store view stayed
+  empty. Skulk now ranks VPN tunnels, Thunderbolt and point-to-point links
+  after ordinary network interfaces (any private address still beats a public
+  one) and prefers the address its default route uses. A Thunderbolt or
+  point-to-point address an earlier release picked and saved is replaced
+  automatically. A saved VPN address is kept, since a cross-site cluster may
+  use one on purpose; if an earlier release picked one by mistake, set the
+  store machine's home-network address under Settings, Model Store, HTTP host.
 
 ## [2.5.0] - 2026-12-14
 
