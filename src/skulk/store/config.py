@@ -1089,26 +1089,29 @@ def _first_start_digest(body: str) -> str:
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
-def config_text_is_first_start(config_text: str) -> bool:
-    """Return whether ``skulk.yaml`` text (or a sync payload) is first-start.
+_CONFIGURED_SETTINGS_MARKER: Final = "# Skulk settings origin: configured"
+"""First line of a ``skulk.yaml`` whose settings somebody chose.
 
-    The text must begin with :data:`FIRST_START_CONFIG_MARKER` and its digest
-    line must match the settings that follow, so a file a person edited while
-    keeping the comments reads as configured. A file from an earlier release
-    has the header but no digest line, and ``install.sh`` writes its own
-    header; either counts as first-start only while it still holds nothing
-    but the first-start store.
+Written by a Settings save and by adopting configured settings from the
+cluster, and kept by automatic writes. Only a file with neither this line nor
+the first-start header (one an earlier release wrote) is judged by content."""
+
+
+def config_text_is_first_start(config_text: str) -> bool:
+    """Return whether a sync payload carries untouched first-start settings.
+
+    The text must begin with :data:`FIRST_START_CONFIG_MARKER`, only that
+    header may precede the digest line, and the digest must match the settings
+    below it. Payloads are judged by this marker alone, so a real Settings
+    change that happens to look like defaults is never refused.
 
     Args:
         config_text: Raw YAML text, comments included.
 
     Returns:
-        True for untouched first-start settings.
+        True for marked, untouched first-start settings.
     """
-    stripped = config_text.lstrip()
-    if stripped.startswith(_INSTALLER_FIRST_START_MARKER):
-        return _holds_only_the_first_start_store(config_text)
-    if not stripped.startswith(FIRST_START_CONFIG_MARKER):
+    if not config_text.lstrip().startswith(FIRST_START_CONFIG_MARKER):
         return False
     for line in config_text.splitlines(keepends=True):
         if line.startswith(_FIRST_START_DIGEST_PREFIX):
@@ -1119,6 +1122,27 @@ def config_text_is_first_start(config_text: str) -> bool:
                 return False
             recorded = line[len(_FIRST_START_DIGEST_PREFIX) :].strip()
             return recorded == _first_start_digest(body)
+    return False
+
+
+def _local_text_is_first_start(config_text: str) -> bool:
+    """Classify this node's own ``skulk.yaml`` text by its recorded origin.
+
+    A configured marker means configured, and a first-start header with a
+    digest is judged by that digest (an edit that broke it is configured). A
+    file that records no origin came from an earlier release or from
+    ``install.sh``; it is first-start only while it holds nothing but the
+    store first start set up on this machine (see
+    :func:`_holds_only_the_first_start_store`).
+    """
+    stripped = config_text.lstrip()
+    if stripped.startswith(_CONFIGURED_SETTINGS_MARKER):
+        return False
+    if any(
+        line.startswith(_FIRST_START_DIGEST_PREFIX)
+        for line in config_text.splitlines()
+    ):
+        return config_text_is_first_start(config_text)
     return _holds_only_the_first_start_store(config_text)
 
 
@@ -1137,14 +1161,9 @@ def local_config_is_first_start(path: Path | None = None) -> bool:
     try:
         if not path.exists():
             return True
-        text = path.read_text(encoding="utf-8")
+        return _local_text_is_first_start(path.read_text(encoding="utf-8"))
     except OSError:
         return False
-    # Only this node's own file gets the content check: an earlier release
-    # rewrote a lone node's first-start file without its header. Received
-    # payloads are judged by their marker alone, so a real Settings change
-    # that happens to look like defaults is never refused.
-    return config_text_is_first_start(text) or _holds_only_the_first_start_store(text)
 
 
 def mark_first_start_config(config_yaml: str) -> str:
@@ -1326,10 +1345,11 @@ def update_skulk_config_atomic(
         update: Pure transformation receiving the current YAML object.
         first_start: Settings origin to record (see
             :func:`refuses_first_start_config`). ``None``, for automatic
-            writes, keeps the file's current origin. ``False`` marks the
-            settings configured: a person saved them, or configured settings
-            arrived from the cluster. ``True`` keeps them first-start: they
-            came from another first-start node.
+            writes, keeps the file's current origin. ``False`` records the
+            settings as configured (:data:`_CONFIGURED_SETTINGS_MARKER`): a
+            person saved them, or configured settings arrived from the
+            cluster. ``True`` keeps them first-start: they came from another
+            first-start node.
 
     Returns:
         The complete object written to disk.
@@ -1340,11 +1360,12 @@ def update_skulk_config_atomic(
     """
     with _CONFIG_UPDATE_LOCK:
         current: dict[str, object] = {}
-        keep_first_start = first_start
+        # A missing file counts as first-start (see local_config_is_first_start).
+        keep_first_start = True if first_start is None else first_start
         if path.exists():
             current_text = path.read_text(encoding="utf-8")
-            if keep_first_start is None:
-                keep_first_start = config_text_is_first_start(current_text)
+            if first_start is None:
+                keep_first_start = _local_text_is_first_start(current_text)
             decoded = yaml.safe_load(current_text)
             if decoded is not None:
                 if not isinstance(decoded, dict):
@@ -1361,6 +1382,8 @@ def update_skulk_config_atomic(
         )
         if keep_first_start:
             config_yaml = mark_first_start_config(config_yaml)
+        else:
+            config_yaml = f"{_CONFIGURED_SETTINGS_MARKER}\n{config_yaml}"
         _write_skulk_config_atomic_unlocked(path, config_yaml)
         # Callers broadcast this, so it must be what was written: returning
         # the unfiltered mapping would send unset sections back out as null.

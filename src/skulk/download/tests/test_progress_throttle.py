@@ -71,7 +71,10 @@ async def test_synced_config_notifies_config_dependent_capabilities(
 
     await coordinator._sync_config("experiments:\n  stt_realtime: true\n")
 
-    assert config_path.read_text() == "experiments:\n  stt_realtime: true\n"
+    # Settings adopted from the cluster are recorded as configured.
+    assert config_path.read_text() == (
+        "# Skulk settings origin: configured\nexperiments:\n  stt_realtime: true\n"
+    )
     assert callbacks == 1
 
 

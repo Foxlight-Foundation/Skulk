@@ -513,6 +513,50 @@ def test_state_sync_config_carries_first_start_origin(
     assert "store_host: fresh-app" in payload
 
 
+def test_state_sync_marks_an_earlier_releases_first_start_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 2.5.0 default master's comment-free file is still sent as first-start."""
+    from skulk.store import config as config_mod
+    from skulk.store.config import config_text_is_first_start
+
+    monkeypatch.setattr(config_mod.socket, "gethostname", lambda: "fresh-app")
+    monkeypatch.setattr(config_mod, "SKULK_DATA_HOME", tmp_path / "data")
+    keypair = get_node_id_keypair()
+    node_id = NodeId(keypair.to_node_id())
+    session_id = SessionId(master_node_id=node_id, election_clock=0)
+    config_path = tmp_path / "skulk.yaml"
+    config_path.write_text(
+        "model_store:\n  store_host: fresh-app\n  store_http_host: 192.168.0.50\n"
+        f"  store_port: 12415\n  store_path: {tmp_path / 'data' / 'model-store'}\n"
+    )
+    monkeypatch.setattr("skulk.master.main.resolve_config_path", lambda: config_path)
+
+    global_sender, _global_receiver = channel[GlobalForwarderEvent]()
+    _command_sender, command_receiver = channel[ForwarderCommand]()
+    _local_event_sender, local_event_receiver = channel[LocalForwarderEvent]()
+    _request_sender, state_sync_receiver = channel[StateSyncMessage]()
+    state_sync_sender, _response_receiver = channel[StateSyncMessage]()
+    download_sender, _download_receiver = channel[ForwarderDownloadCommand]()
+    event_sender, _event_receiver = channel[Event]()
+    master = Master(
+        node_id,
+        session_id,
+        event_sender=event_sender,
+        global_event_sender=global_sender,
+        local_event_receiver=local_event_receiver,
+        command_receiver=command_receiver,
+        state_sync_receiver=state_sync_receiver,
+        state_sync_sender=state_sync_sender,
+        download_command_sender=download_sender,
+    )
+
+    payload = master._load_state_sync_config_yaml()  # pyright: ignore[reportPrivateUsage]
+
+    assert payload is not None
+    assert config_text_is_first_start(payload)
+
+
 def test_state_sync_advertises_its_address_only_while_it_is_the_store_host(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

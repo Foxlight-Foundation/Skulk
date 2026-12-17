@@ -7147,7 +7147,7 @@ class Master:
         ):
             model_store["store_http_host"] = self._state_sync_store_http_host
         from skulk.store.config import (
-            config_text_is_first_start,
+            local_config_is_first_start,
             mark_first_start_config,
         )
 
@@ -7158,9 +7158,12 @@ class Master:
         )
         # Settings nobody configured travel marked, so a joining node with
         # configured settings keeps them (see refuses_first_start_config).
+        # Judged like the store-host broadcast: by this node's own file, so a
+        # first-start file an earlier release wrote without its header is
+        # marked too.
         return (
             mark_first_start_config(payload)
-            if config_text_is_first_start(config_text)
+            if local_config_is_first_start(config_path)
             else payload
         )
 

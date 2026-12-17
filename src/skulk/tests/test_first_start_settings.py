@@ -281,3 +281,51 @@ def test_an_earlier_releases_self_broadcast_rewrite_is_recognized(
     ):
         path.write_text(edited)
         assert not local_config_is_first_start(path)
+
+
+def test_saved_default_looking_settings_stay_configured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Somebody saved settings that equal the first-start store: their choice.
+    monkeypatch.setattr(config_mod.socket, "gethostname", lambda: "fresh-app")
+    monkeypatch.setattr(config_mod, "SKULK_DATA_HOME", tmp_path / "data")
+    path = tmp_path / "skulk.yaml"
+    store = {
+        "store_host": "fresh-app",
+        "store_port": 12415,
+        "store_http_host": "127.0.0.1",
+        "store_path": str(tmp_path / "data" / "model-store"),
+    }
+    update_skulk_config_atomic(
+        path, lambda _existing: {"model_store": store}, first_start=False
+    )
+    assert not local_config_is_first_start(path)
+    # Automatic writes keep that origin.
+    persist_model_trust_config(path, [])
+    assert not local_config_is_first_start(path)
+
+
+def test_a_broken_digest_is_configured_even_if_the_content_looks_default(
+    first_start_file: Path,
+) -> None:
+    text = first_start_file.read_text()
+    first_start_file.write_text(
+        text.replace("store_http_host: 127.0.0.1", "store_http_host: 192.168.0.9")
+    )
+    assert not local_config_is_first_start(first_start_file)
+
+
+def test_automatic_writes_keep_a_legacy_first_start_origin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A comment-free 2.5.0 first-start file, then a legacy trust write.
+    monkeypatch.setattr(config_mod.socket, "gethostname", lambda: "fresh-app")
+    monkeypatch.setattr(config_mod, "SKULK_DATA_HOME", tmp_path / "data")
+    path = tmp_path / "skulk.yaml"
+    path.write_text(
+        "model_store:\n  store_host: fresh-app\n  store_http_host: 192.168.0.50\n"
+        f"  store_port: 12415\n  store_path: {tmp_path / 'data' / 'model-store'}\n"
+    )
+    assert local_config_is_first_start(path)
+    persist_model_trust_config(path, [])
+    assert local_config_is_first_start(path)
