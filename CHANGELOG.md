@@ -7,6 +7,11 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- A model downloaded straight from Hugging Face, because the model store could
+  not be reached, now loads even when its files are laid out in a way Skulk's
+  usual checks do not recognize. FLUX image models were the known case: they
+  downloaded completely but never counted as present, so they never loaded.
+  Skulk now trusts the list of files it records once such a download finishes.
 - A second Skulk install under another account on the model store's machine
   no longer fails to start. Both installs share the machine's name, so the
   second one took itself for the store host, tried to open a store folder its

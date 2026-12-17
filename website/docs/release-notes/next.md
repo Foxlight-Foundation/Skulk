@@ -26,6 +26,10 @@ Changes merged after Skulk 2.5.0 appear here. The
   an earlier release saved. A saved VPN address is kept, because some clusters
   use one on purpose; if yours was picked by mistake, set the store machine's
   home-network address under **Settings → Model Store → HTTP host**.
+- **FLUX models downloaded directly from Hugging Face load.** When the model
+  store could not be reached, a FLUX image model downloaded completely but
+  never counted as present, so it never loaded. It now loads like any other
+  downloaded model.
 - **A second install on the store's machine starts normally.** When another
   account on the model store's machine also ran Skulk in the same cluster, its
   install took itself for the store host, could not read the store folder and
