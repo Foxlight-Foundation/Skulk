@@ -7,6 +7,7 @@ client of the install that owns the store.
 """
 
 import os
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -18,9 +19,11 @@ from skulk.store.config import ModelStoreConfig, SkulkConfig
 
 _NODE = NodeId("second-install")
 
+# POSIX permission bits only: root bypasses them, and on Windows chmod sets
+# just the read-only attribute, which does not lock a folder.
 skip_as_root = pytest.mark.skipif(
-    hasattr(os, "geteuid") and os.geteuid() == 0,
-    reason="root bypasses folder permissions",
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="needs POSIX permission bits enforced for this account",
 )
 
 
