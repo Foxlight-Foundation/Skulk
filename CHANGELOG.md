@@ -9,15 +9,17 @@ This project records release notes here and mirrors public-facing notes in
 
 - Skulk uses less memory and responds faster across the board. Measured by
   the changes' authors against 2.5.0:
-  - Mac (MLX) runners use about 24 to 35% less memory (single node, two-node
-    pipeline and two-node tensor), and a repeated prompt on Qwen3.5-9B starts
-    answering in about 0.6 s instead of 9 s.
+  - A Mac (MLX) runner for Llama-3.2-1B uses 24 to 35% less resident memory,
+    weights included (single node, two-node pipeline and two-node tensor), and
+    a repeated prompt on Qwen3.5-9B starts answering in about 0.6 s instead of
+    9 s.
   - Four requests at once deliver 18 to 45% more tokens per second on Macs
     and up to 56% more on an AMD Strix Halo, with the first token arriving up
     to 3.7 times sooner.
-  - Each served engine (llama.cpp server, vLLM, audio.cpp, image and video
-    engines) no longer runs a separate Python wrapper process, saving 130 to
-    230 MB per mounted model.
+  - Models served through llama.cpp server, vLLM, audio.cpp music or ComfyUI
+    video no longer run a separate Python wrapper process, saving 130 to
+    230 MB per mounted model. Image and native MLX video engines keep their
+    own process.
   - The main Skulk process uses up to 140 MB less on Linux GPU nodes, and the
     model catalog's memory no longer grows with the number of cards.
   - Cluster messages decode 5 to 47 times faster, and a two-Mac pipeline

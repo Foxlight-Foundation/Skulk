@@ -13,11 +13,13 @@ Skulk 2.5.1 uses noticeably less memory and responds faster, on every kind of
 node. These figures come from the measurements in the changes themselves,
 taken against 2.5.0:
 
-- **Less memory.** Mac (MLX) models use about a quarter to a third less
-  memory. Each model served through llama.cpp server, vLLM, audio.cpp or the
-  image and video engines saves another 130 to 230 MB, because those engines
-  no longer need a separate helper process. The model catalog no longer grows
-  in memory as the registry grows.
+- **Less memory.** A Mac (MLX) runner for Llama-3.2-1B used about a quarter
+  to a third less memory, weights included, in single-node and two-Mac tests;
+  savings for larger models are smaller in proportion. Each model served
+  through llama.cpp server, vLLM, audio.cpp music or ComfyUI video saves
+  another 130 to 230 MB, because those engines no longer need a separate
+  helper process. The model catalog no longer grows in memory as the registry
+  grows.
 - **Faster answers.** A repeated or continued conversation on a Mac starts
   answering in a fraction of the time (about 0.6 s instead of 9 s on
   Qwen3.5-9B in one test). With several people chatting at once, Macs deliver
