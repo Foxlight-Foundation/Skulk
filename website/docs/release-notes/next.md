@@ -39,6 +39,9 @@ Changes merged after Skulk 2.5.0 appear here. The
   installed Skulk happened to be master, machines that joined it lost their
   settings, including the Steward switch and the model store location. Your
   saved settings now stay put, and the new machine takes them on instead.
+- **Voice input works on Macs without ffmpeg.** Transcribing what you say
+  in the dashboard failed with "ffmpeg not found" on Macs that never
+  installed ffmpeg themselves. Skulk now uses the ffmpeg it ships with.
 
 ## Security note
 

@@ -18,6 +18,11 @@ This project records release notes here and mirrors public-facing notes in
 - On an open or shared network, any Skulk on the same network can join a
   cluster that uses the default cluster name. The cluster communication guide
   now explains how to keep other machines out with a private cluster name.
+- Voice input in the dashboard works on Macs without Homebrew's ffmpeg. A
+  browser records MP4 (Safari) or WebM (Chrome), and MLX speech-to-text models
+  decode those with ffmpeg. Skulk ships its own ffmpeg but prepared it only for
+  speech output, so transcription failed with "ffmpeg not found" on most Macs.
+  Transcription and reference-voice uploads now use the bundled one too.
 - A model downloaded straight from Hugging Face, because the model store could
   not be reached, now loads even when its files are laid out in a way Skulk's
   usual checks do not recognize. FLUX image models were the known case: they

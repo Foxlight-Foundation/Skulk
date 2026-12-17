@@ -2,6 +2,7 @@
 """Unit coverage for the single-node speech runner."""
 
 import base64
+import contextlib
 import hashlib
 import inspect
 import os
@@ -1199,7 +1200,7 @@ def test_audio_transcription_emits_model_stream_deltas() -> None:
     """Uploaded streaming STT should preserve upstream delta boundaries."""
 
     runner, sender = _make_runner()
-    audio_bytes = b"RIFFstreamWAVE"
+    audio_bytes = b"RIFFstrmWAVE"
     model = _FakeStreamingTranscriptionModel(audio_bytes)
     runner.model = model
     runner.current_status = RunnerReady()
@@ -1414,3 +1415,126 @@ def test_failed_speech_synthesis_emits_error_chunk_and_failed_status() -> None:
     ]
     assert TaskStatus.Failed in terminal_statuses
     assert TaskStatus.Complete not in terminal_statuses
+
+
+@pytest.mark.parametrize(
+    ("upload", "head"),
+    [
+        ("clip.wav", b"RIFF\x00\x00\x00\x00WAVEfmt "),
+        ("clip.MP3", b"ID3\x04\x00\x00\x00\x00\x00\x00"),
+        ("clip.mp3", b"\xff\xfb\x90\x64\x00\x00"),
+        ("clip.flac", b"fLaC\x00\x00\x00\x22"),
+    ],
+)
+def test_natively_decoded_uploads_pass_through(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, upload: str, head: bytes
+) -> None:
+    def _no_ffmpeg() -> Path:
+        raise AssertionError("no conversion for a format mlx-audio decodes itself")
+
+    monkeypatch.setattr(speech_runner, "_ensure_ffmpeg_available", _no_ffmpeg)
+    upload_path = tmp_path / upload
+    upload_path.write_bytes(head + b"\x00" * 32)
+    with speech_runner._decodable_audio(str(upload_path)) as path:
+        assert path == str(upload_path)
+
+
+def test_a_misnamed_compressed_upload_is_converted(tmp_path: Path) -> None:
+    # An MP4 called recording.wav must not skip conversion.
+    upload_path = tmp_path / "recording.wav"
+    upload_path.write_bytes(b"\x00\x00\x00\x20ftypM4A " + b"\x00" * 32)
+    assert not speech_runner._is_natively_decoded(str(upload_path))
+
+
+def _write_tone(path: Path, sample_rate: int = 16000) -> None:
+    import wave
+
+    tone = (np.sin(np.linspace(0, 2 * np.pi * 440, sample_rate)) * 12000).astype("<i2")
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(sample_rate)
+        wav.writeframes(tone.tobytes())
+
+
+@pytest.mark.parametrize("container", ["mp4", "webm", "ogg"])
+def test_browser_recordings_decode_without_system_audio_tools(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, container: str
+) -> None:
+    """Dashboard voice input failed on Macs without Homebrew's ffmpeg/ffprobe."""
+    # mlx-audio is a macOS-only dependency; elsewhere this decoder never runs.
+    pytest.importorskip("mlx_audio.utils")
+    pytest.importorskip("imageio_ffmpeg")
+    from imageio_ffmpeg import get_ffmpeg_exe
+
+    bundled = Path(get_ffmpeg_exe())
+    source = tmp_path / "tone.wav"
+    _write_tone(source)
+    recording = tmp_path / f"recording.{container}"
+    codec = {"mp4": "aac", "webm": "libopus", "ogg": "libopus"}[container]
+    import subprocess
+
+    subprocess.run(
+        [str(bundled), "-v", "error", "-y", "-i", str(source), "-c:a", codec, str(recording)],
+        check=True,
+    )
+    # No system ffmpeg or ffprobe: only Skulk's bundled ffmpeg.
+    monkeypatch.setattr(speech_runner, "SKULK_CACHE_HOME", tmp_path / "cache")
+    monkeypatch.setenv("PATH", "")
+
+    from mlx_audio.utils import (  # pyright: ignore[reportMissingTypeStubs]
+        load_audio,
+    )
+
+    with speech_runner._decodable_audio(str(recording)) as path:
+        assert path.endswith(".wav")
+        # Recorded speech stays owner-only.
+        assert Path(path).stat().st_mode & 0o777 == 0o600
+        decoded = load_audio(path, sample_rate=16000)
+    assert decoded.shape[0] > 8000
+    assert not Path(f"{recording}.decoded.wav").exists()
+
+
+def test_batch_transcription_reads_a_converted_upload_lazily(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A generator-style result must still find the converted WAV."""
+
+    runner, _sender = _make_runner()
+    audio_bytes = b"not-really-mp4"
+    converted = tmp_path / "converted.wav"
+
+    @contextlib.contextmanager
+    def _fake_decodable(_path: str) -> Iterator[str]:
+        converted.write_bytes(b"RIFF")
+        try:
+            yield str(converted)
+        finally:
+            converted.unlink()
+
+    class _LazyModel:
+        def generate(self, audio_path: str, **_kwargs: object) -> Iterator[dict[str, str]]:
+            # Reads the file only when the result is consumed.
+            Path(audio_path).read_bytes()
+            yield {"text": "lazy transcript"}
+
+    monkeypatch.setattr(speech_runner, "_decodable_audio", _fake_decodable)
+    runner.model = _LazyModel()
+    runner.current_status = RunnerReady()
+    task = AudioTranscription(
+        instance_id=InstanceId("speech-instance-1"),
+        command_id=CommandId("transcription-command-lazy"),
+        task_params=AudioTranscriptionTaskParams(
+            model=ModelId("mlx-community/parakeet-test"),
+            filename="recording.mp4",
+            content_type="audio/mp4",
+            total_input_chunks=1,
+            audio_sha256=hashlib.sha256(audio_bytes).hexdigest(),
+            audio_data=base64.b64encode(audio_bytes).decode("ascii"),
+        ),
+    )
+
+    text, _language, _segments = runner._run_stt(task)
+
+    assert text == "lazy transcript"
+    assert not converted.exists()
