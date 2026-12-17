@@ -7,6 +7,17 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- A machine whose settings were never configured no longer wipes the settings
+  of the machines it joins. When a freshly installed Skulk became master, every
+  configured machine that joined replaced its own settings with the new
+  machine's near-empty ones: the Steward switched off, engine and logging
+  settings were lost, and every machine pointed at the new machine's empty
+  model store. Settings nobody has saved now stay with first-start machines: a
+  configured machine keeps its settings and sends them to the cluster, so the
+  new machine adopts them. Brand-new clusters still settle on one model store.
+- On an open or shared network, any Skulk on the same network can join a
+  cluster that uses the default cluster name. The cluster communication guide
+  now explains how to keep other machines out with a private cluster name.
 - Voice input in the dashboard works on Macs without Homebrew's ffmpeg. A
   browser records MP4 (Safari) or WebM (Chrome), and MLX speech-to-text models
   decode those with ffmpeg. Skulk ships its own ffmpeg but prepared it only for

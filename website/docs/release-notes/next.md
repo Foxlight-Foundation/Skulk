@@ -35,6 +35,17 @@ Changes merged after Skulk 2.5.0 appear here. The
   install took itself for the store host, could not read the store folder and
   restarted over and over. It now runs as an ordinary client of the store and
   logs the reason.
+- **A new machine no longer wipes your cluster's settings.** When a freshly
+  installed Skulk happened to be master, machines that joined it lost their
+  settings, including the Steward switch and the model store location. Your
+  saved settings now stay put, and the new machine takes them on instead.
 - **Voice input works on Macs without ffmpeg.** Transcribing what you say
   in the dashboard failed with "ffmpeg not found" on Macs that never
   installed ffmpeg themselves. Skulk now uses the ffmpeg it ships with.
+
+## Security note
+
+On the default cluster name, any Skulk on the same network can join your
+cluster. On an open or shared network, give your cluster a private name in
+**Cluster Settings** on every machine; see
+[keeping other machines out](../cluster-communication.md#keep-other-peoples-machines-out-of-your-cluster).
