@@ -15,3 +15,23 @@ Changes merged after Skulk 2.5.0 appear here. The
   Other configurations keep the full weight estimate.
 - These memory reservations also work with management-only nodes and engines
   that report their estimates through version 2 of the engine protocol.
+
+## Fixes
+
+- **The model store is reachable when its machine has a second private
+  address.** A store machine with a Thunderbolt link or a VPN could advertise
+  that address instead of its home-network one, so other machines downloaded
+  every model from Hugging Face and the dashboard's store view stayed empty.
+  Skulk now picks the home-network address and corrects a Thunderbolt address
+  an earlier release saved. A saved VPN address is kept, because some clusters
+  use one on purpose; if yours was picked by mistake, set the store machine's
+  home-network address under **Settings → Model Store → HTTP host**.
+- **FLUX models downloaded directly from Hugging Face load.** When the model
+  store could not be reached, a FLUX image model downloaded completely but
+  never counted as present, so it never loaded. It now loads like any other
+  downloaded model.
+- **A second install on the store's machine starts normally.** When another
+  account on the model store's machine also ran Skulk in the same cluster, its
+  install took itself for the store host, could not read the store folder and
+  restarted over and over. It now runs as an ordinary client of the store and
+  logs the reason.
