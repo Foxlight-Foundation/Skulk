@@ -30,3 +30,8 @@ Changes merged after Skulk 2.5.0 appear here. The
   store could not be reached, a FLUX image model downloaded completely but
   never counted as present, so it never loaded. It now loads like any other
   downloaded model.
+- **A second install on the store's machine starts normally.** When another
+  account on the model store's machine also ran Skulk in the same cluster, its
+  install took itself for the store host, could not read the store folder and
+  restarted over and over. It now runs as an ordinary client of the store and
+  logs the reason.
