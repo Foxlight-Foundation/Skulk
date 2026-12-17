@@ -35,6 +35,8 @@ __all__ = [
 ]
 
 _lock = threading.Lock()
+_refresh_lock = threading.Lock()
+"""Serializes refreshes; never held by readers (see refresh_node_facts)."""
 _facts: NodeFacts | None = None
 _derivation: BackendDerivation | None = None
 
@@ -205,10 +207,14 @@ def refresh_node_facts() -> NodeFacts:
     getting the previous snapshot meanwhile instead of blocking on the lock.
     """
     global _facts, _derivation
-    gathered = _with_install_eligibility(gather_node_facts())
-    derivation = derive_node_backends(gathered)
-    with _lock:
-        _facts = gathered
-        _derivation = derivation
+    # Refreshes queue behind each other, gathering through publication, so an
+    # older probe (one that had not yet seen a freshly installed engine) can
+    # never publish after a newer one. Readers use only ``_lock``.
+    with _refresh_lock:
+        gathered = _with_install_eligibility(gather_node_facts())
+        derivation = derive_node_backends(gathered)
+        with _lock:
+            _facts = gathered
+            _derivation = derivation
     _log_derivation(gathered, derivation)
     return gathered
