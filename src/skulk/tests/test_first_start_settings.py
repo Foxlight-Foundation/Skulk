@@ -19,6 +19,7 @@ from skulk.download.tests.test_progress_throttle import _make_coordinator
 from skulk.main import merge_cluster_config_bootstrap
 from skulk.store import config as config_mod
 from skulk.store.config import (
+    _BOOTSTRAP_CONFIG_HEADER,
     FIRST_START_CONFIG_MARKER,
     config_text_is_first_start,
     local_config_is_first_start,
@@ -155,3 +156,32 @@ def test_a_saved_settings_write_marks_the_file_configured(
         first_start=False,
     )
     assert not config_text_is_first_start(first_start_file.read_text())
+
+
+def test_a_hand_edited_first_start_file_is_configured(first_start_file: Path) -> None:
+    # The header says the file is safe to edit; an edit that keeps the
+    # comments still makes the settings the operator's.
+    first_start_file.write_text(
+        first_start_file.read_text() + "intelligent_fabric:\n  enabled: true\n"
+    )
+    assert not local_config_is_first_start(first_start_file)
+
+
+def test_an_edited_store_value_is_configured(first_start_file: Path) -> None:
+    text = first_start_file.read_text()
+    path_line = next(line for line in text.splitlines() if "store_path:" in line)
+    first_start_file.write_text(text.replace(path_line, "  store_path: /Volumes/Models"))
+    assert not local_config_is_first_start(first_start_file)
+
+
+def test_an_earlier_releases_first_start_file_is_recognized(tmp_path: Path) -> None:
+    # 2.5.0 wrote the header without a digest line.
+    body = (
+        "model_store:\n  store_host: fresh-app\n  store_port: 52416\n"
+        "  store_http_host: 127.0.0.1\n  store_path: /data/model-store\n"
+    )
+    path = tmp_path / "skulk.yaml"
+    path.write_text(_BOOTSTRAP_CONFIG_HEADER + body)
+    assert local_config_is_first_start(path)
+    path.write_text(_BOOTSTRAP_CONFIG_HEADER + body + "logging:\n  enabled: true\n")
+    assert not local_config_is_first_start(path)

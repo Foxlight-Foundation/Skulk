@@ -7131,8 +7131,19 @@ class Master:
             sanitized_config.pop("hf_token", None)
         sanitized_config.pop("model_trust", None)
         model_store = sanitized_config.get("model_store")
-        if self._state_sync_store_http_host is not None and isinstance(
-            model_store, dict
+        from skulk.store.config import node_matches_store_host
+
+        # The address was resolved when this master started. Advertise it only
+        # while the settings still name this node as the store host: a fresh
+        # master that has since adopted the cluster's configured settings must
+        # not send joiners to its own first-start store.
+        if (
+            self._state_sync_store_http_host is not None
+            and isinstance(model_store, dict)
+            and node_matches_store_host(
+                str(cast("dict[str, object]", model_store).get("store_host", "")),
+                str(self.node_id),
+            )
         ):
             model_store["store_http_host"] = self._state_sync_store_http_host
         from skulk.store.config import (

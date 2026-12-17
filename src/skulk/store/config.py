@@ -68,6 +68,7 @@ Example ``skulk.yaml``::
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import socket
@@ -1019,23 +1020,61 @@ _BOOTSTRAP_CONFIG_HEADER: Final = """\
 FIRST_START_CONFIG_MARKER: Final = _BOOTSTRAP_CONFIG_HEADER.splitlines()[0]
 """First line of the header Skulk writes into a ``skulk.yaml`` nobody configured.
 
-Its presence marks settings with first-start origin: written by Skulk itself
-at first start, or adopted from another first-start node, and never saved by a
-person. Cluster config payloads carry it as a leading YAML comment, which
-older builds ignore, so receivers can tell first-start settings apart without
-a schema or wire change."""
+Its presence, with a matching :data:`_FIRST_START_DIGEST_PREFIX` line, marks
+settings with first-start origin: written by Skulk itself at first start, or
+adopted from another first-start node, and never changed by a person. Cluster
+config payloads carry the same lines as leading YAML comments, which older
+builds ignore, so receivers can tell first-start settings apart without a
+schema or wire change."""
+
+_FIRST_START_DIGEST_PREFIX: Final = "# first-start settings digest: "
+"""Comment line holding the SHA-256 of the settings below it. Any edit to the
+settings, by hand or by Skulk, changes them away from this digest, so an edited
+file reads as configured even when its header comments were kept."""
+
+_BOOTSTRAP_STORE_KEYS: Final = frozenset(
+    {"store_host", "store_port", "store_http_host", "store_path"}
+)
+
+
+def _first_start_digest(body: str) -> str:
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
 def config_text_is_first_start(config_text: str) -> bool:
     """Return whether ``skulk.yaml`` text (or a sync payload) is first-start.
 
+    The text must begin with :data:`FIRST_START_CONFIG_MARKER` and its digest
+    line must match the settings that follow, so a file a person edited while
+    keeping the comments reads as configured. A file from an earlier release
+    has the header but no digest line; it counts as first-start only while it
+    still holds nothing but the store those releases wrote at first start.
+
     Args:
         config_text: Raw YAML text, comments included.
 
     Returns:
-        True when it begins with :data:`FIRST_START_CONFIG_MARKER`.
+        True for untouched first-start settings.
     """
-    return config_text.lstrip().startswith(FIRST_START_CONFIG_MARKER)
+    if not config_text.lstrip().startswith(FIRST_START_CONFIG_MARKER):
+        return False
+    for line in config_text.splitlines(keepends=True):
+        if line.startswith(_FIRST_START_DIGEST_PREFIX):
+            recorded = line[len(_FIRST_START_DIGEST_PREFIX) :].strip()
+            body = config_text.split(line, 1)[1]
+            return recorded == _first_start_digest(body)
+    try:
+        decoded = cast(object, yaml.safe_load(config_text))
+    except yaml.YAMLError:
+        return False
+    if not isinstance(decoded, dict) or set(cast("dict[object, object]", decoded)) != {
+        "model_store"
+    }:
+        return False
+    store = cast("dict[object, object]", decoded)["model_store"]
+    return isinstance(store, dict) and set(
+        cast("dict[object, object]", store)
+    ) <= _BOOTSTRAP_STORE_KEYS
 
 
 def local_config_is_first_start(path: Path | None = None) -> bool:
@@ -1067,7 +1106,13 @@ def mark_first_start_config(config_yaml: str) -> str:
     Returns:
         The same YAML, marked as first-start for receivers and for disk.
     """
-    return _BOOTSTRAP_CONFIG_HEADER + config_yaml
+    return (
+        _BOOTSTRAP_CONFIG_HEADER
+        + _FIRST_START_DIGEST_PREFIX
+        + _first_start_digest(config_yaml)
+        + "\n"
+        + config_yaml
+    )
 
 
 def refuses_first_start_config(config_yaml: str, path: Path | None = None) -> bool:
@@ -1141,7 +1186,7 @@ def write_bootstrap_config_if_absent(
         },
         sort_keys=False,
     )
-    write_skulk_config_atomic(path, _BOOTSTRAP_CONFIG_HEADER + body)
+    write_skulk_config_atomic(path, mark_first_start_config(body))
     return store
 
 
