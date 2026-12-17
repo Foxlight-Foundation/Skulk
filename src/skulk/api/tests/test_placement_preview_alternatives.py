@@ -1098,3 +1098,42 @@ def test_quick_launch_quotes_the_overlay_without_claiming_the_base_is_absent(mon
         notice = cast(dict[str, object], body["engine_install"])
         assert notice["engine"] == "comfy" and notice["approximate_download_bytes"] == 40115
         assert "renderer update" in str(notice["detail"]) and "39 KB" in str(notice["detail"])
+
+
+def test_engine_preview_ranks_and_constrains_without_saving(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Preview and host alternatives carry the same launch controls."""
+    telemetry = TelemetryView()
+    api = _build_api(telemetry_view=telemetry)
+    for name in ("primary", "secondary"):
+        node = NodeId(name)
+        api.state.topology.add_node(node)
+        telemetry.apply(NodeTelemetry(node_id=node, info=NodeResources(
+            backends=frozenset({"mlx-metal", "tensorfold-metal"}),
+        )))
+    monkeypatch.setattr(api, "_load_authorized_model_card", AsyncMock(return_value=_card()))
+
+    def advertised(_card: ModelCard, resources: NodeResources) -> frozenset[str]:
+        return resources.backends
+
+    monkeypatch.setattr(api_main, "model_platform_backends", advertised)
+    hosts: set[str] = set()
+
+    def place(command: PlaceInstance, **kwargs: object) -> dict[InstanceId, MlxRingInstance]:
+        assert command.engine_order == ["tensorfold", "mlx"]
+        assert command.required_engine == "tensorfold"
+        host = "secondary" if kwargs.get("required_nodes") else "primary"
+        hosts.add(host)
+        instance = _single_node_instance(host, resolved_backend="tensorfold-metal")
+        return {instance.instance_id: instance}
+
+    monkeypatch.setattr(api_main, "get_instance_placements", place)
+    client = TestClient(api.app)
+    url = "/instance/previews?model_id=" + str(_MODEL_ID)
+    assert client.get(url + "&engine_order=x&engine_order=x").status_code == 422
+    assert client.get(url + "&required_engine=bad!").status_code == 422
+    response = client.get(url + "&engine_order=tensorfold&engine_order=mlx&required_engine=tensorfold")
+    assert response.status_code == 200
+    assert hosts == {"primary", "secondary"}
+    assert response.json()["candidate_engines"] == ["mlx", "tensorfold"]
+    assert response.json()["saved_engine_order"] == []
+    assert response.json()["previews"][0]["resolved_backends"] == ["tensorfold-metal"]

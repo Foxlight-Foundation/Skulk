@@ -437,6 +437,7 @@ from skulk.master.placement import (
     require_instance_model_card_identity,
     require_instance_model_code_approval,
     served_context_window,
+    without_scoped_unsupporting_builds,
 )
 from skulk.master.placement import place_instance as get_instance_placements
 from skulk.master.placement_utils import (
@@ -667,6 +668,7 @@ from skulk.shared.types.diagnostics import (
 )
 from skulk.shared.types.engine_orders import (
     MAX_MODEL_ENGINE_ORDERS,
+    RequiredEngine,
     engine_order_level,
     engine_order_problem,
 )
@@ -3134,6 +3136,7 @@ class API:
                 "step when you want to see what Skulk can place on the current node or cluster. "
                 "Pass `excluded_node_ids` (repeatable) to mirror the `excluded_nodes` field on "
                 "POST /place_instance and preview against the post-exclusion topology. "
+                "Repeat engine_order to prefer engines or set required_engine to forbid fallback. "
                 "Besides the planner's ranked pick per placement shape, the response includes "
                 "per-host single-node previews marked `alternative: true` for every other host "
                 "that passes admission, so heterogeneous fleets expose the full set of valid "
@@ -5020,6 +5023,7 @@ class API:
             excluded_nodes=list(payload.excluded_nodes),
             requested_context_tokens=payload.context_tokens,
             engine_order=payload.engine_order,
+            required_engine=payload.required_engine,
         )
 
         # Dry-run the placement against this node's replicated state before
@@ -5445,7 +5449,12 @@ class API:
         registry_card_id: Annotated[
             str | None, Query(pattern=r"^card_[a-z2-7]{52}$")
         ] = None,
+        engine_order: Annotated[list[str] | None, Query()] = None,
+        required_engine: RequiredEngine | None = None,
     ) -> PlacementPreviewResponse:
+        """Preview launch preferences and constraints without changing saved orders."""
+        if engine_order is not None and (problem := engine_order_problem(engine_order)):
+            raise HTTPException(status_code=422, detail=problem)
         seen: set[tuple[ModelId, Sharding, InstanceMeta, int]] = set()
         previews: list[PlacementPreview] = []
         required_nodes = set(node_ids) if node_ids else None
@@ -5586,6 +5595,8 @@ class API:
                         sharding=sharding,
                         instance_meta=instance_meta,
                         min_nodes=min_nodes,
+                        engine_order=engine_order,
+                        required_engine=required_engine,
                     ),
                     node_memory=self._telemetry_view.node_memory,
                     node_network=self.state.node_network,
@@ -5754,6 +5765,8 @@ class API:
                                 sharding=alt_sharding,
                                 instance_meta=alt_meta,
                                 min_nodes=1,
+                                engine_order=engine_order,
+                                required_engine=required_engine,
                             ),
                             node_memory=self._telemetry_view.node_memory,
                             node_network=self.state.node_network,
@@ -5818,11 +5831,33 @@ class API:
                     # shape that places.
                     break
 
+        resources_by_node, _ = without_scoped_unsupporting_builds(
+            self._telemetry_view.node_resources,
+            model_card,
+            model_engine_options=self.state.model_engine_options,
+        )
+        # This is the menu of possible preferences, before ranking and fit.
+        # Keep other engines discoverable even after a strict preview fails.
+        candidate_engines = sorted({
+            tag.partition("-")[0]
+            for node in self.state.topology.list_nodes()
+            if node not in (excluded_nodes or ())
+            if (resources := resources_by_node.get(node)) is not None
+            if resources.participation == "full"
+            for tag in model_platform_backends(model_card, resources)
+        })
         return PlacementPreviewResponse(
+            candidate_engines=candidate_engines,
+            saved_engine_order=list(self.state.model_engine_orders.get(model_id, ())),
             previews=[
                 preview.model_copy(
                     update={
                         "trust_requirement": trust_requirement,
+                        "resolved_backends": sorted({
+                            shard.resolved_backend
+                            for shard in preview.instance.shard_assignments.runner_to_shard.values()
+                            if shard.resolved_backend is not None
+                        }) if preview.instance is not None else [],
                         "card_digest": authorized_model_card_digest(model_card)
                         if preview.instance is not None
                         else None,

@@ -19,7 +19,9 @@ card being re-authored. It is never written onto the card.
 
 import re
 from collections.abc import Mapping, Sequence
-from typing import Final, Literal
+from typing import Annotated, Final, Literal
+
+from pydantic import Field
 
 from skulk.shared.types.common import ModelId
 
@@ -34,9 +36,21 @@ MAX_ENGINE_ORDER_ENTRY_LENGTH: Final = 64
 
 _ENGINE_ORDER_ENTRY: Final = re.compile(r"[a-z0-9_]+(?:-[a-z0-9_]+)?")
 
+RequiredEngine = Annotated[
+    str,
+    Field(pattern=rf"^{_ENGINE_ORDER_ENTRY.pattern}$", max_length=MAX_ENGINE_ORDER_ENTRY_LENGTH),
+]
+"""One mandatory engine name or accelerator-specific tag for this placement."""
+
+
 EngineOrderLevel = Literal["launch", "model", "card", "default"]
 """Which level chose an engine: an order given for one launch, the person's
 order for the model, the card's default order, or the built-in fallback."""
+
+
+def omit_unconstrained_engine(value: object) -> bool:
+    """Keep unconstrained launches and recovery records readable on older hosts."""
+    return value is None
 
 
 def engine_order_problem(order: Sequence[str]) -> str | None:

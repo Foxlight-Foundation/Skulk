@@ -49,8 +49,8 @@ function preview(overrides: Record<string, unknown>) {
   };
 }
 
-async function renderDialog(onLaunch: PlacementManagerProps['onLaunch']) {
-  vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ previews: [preview({})] }), { status: 200 })));
+async function renderDialog(onLaunch: PlacementManagerProps['onLaunch'], respond = (_url: string, _init?: RequestInit): object => ({ previews: [preview({})] })) {
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => new Response(JSON.stringify(respond(url, init)), { status: 200 })));
   container = document.createElement('div');
   document.body.append(container);
   root = createRoot(container);
@@ -100,5 +100,51 @@ describe('PlacementManager context window', () => {
     await userEvent.type(field, '300000');
     expect(launchButton().disabled).toBe(true);
     expect(container?.textContent).toContain('Choose between {min} and {max} tokens for this placement.');
+  });
+});
+
+
+describe('PlacementManager engine choice', () => {
+  it('re-previews a strict selection and launches with the same constraint', async () => {
+    const launch = vi.fn();
+    await renderDialog(launch, url => ({
+      candidate_engines: ['mlx', 'tensorfold'],
+      previews: [preview({ resolved_backends: [url.includes('required_engine') ? 'tensorfold-metal' : 'mlx-metal'] })],
+    }));
+    const select = container!.querySelector<HTMLSelectElement>('#placement-engine')!;
+    await act(async () => {
+      select.value = 'tensorfold';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await vi.waitFor(() => expect(container?.textContent).toContain('Preferred engine unavailable'));
+    await act(async () => container!.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
+    await vi.waitFor(() => expect(container?.textContent).toContain('TensorFold · Metal'));
+    expect(fetch).toHaveBeenCalledWith(expect.stringContaining('engine_order=tensorfold&required_engine=tensorfold'), expect.anything());
+    await act(async () => launchButton().click());
+    expect(launch).toHaveBeenCalledWith(expect.objectContaining({ engineOrder: ['tensorfold'], requiredEngine: 'tensorfold' }));
+  });
+
+  it('saves and clears a preference independently of launch', async () => {
+    const launch = vi.fn();
+    let saved: string[] = [];
+    await renderDialog(launch, (_url, init) => {
+      if (init?.method === 'PUT') saved = JSON.parse(String(init.body)).engineOrder;
+      if (init?.method === 'DELETE') saved = [];
+      return { candidate_engines: ['tensorfold'], saved_engine_order: saved, previews: [preview({})] };
+    });
+    const select = container!.querySelector<HTMLSelectElement>('#placement-engine')!;
+    await act(async () => {
+      select.value = 'tensorfold';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const button = (label: string) => [...container!.querySelectorAll('button')].find(b => b.textContent?.includes(label))!;
+    await vi.waitFor(() => expect(button('Save as cluster')?.disabled).toBe(false));
+    await act(async () => button('Save as cluster').click());
+    await vi.waitFor(() => expect(button('Clear preference')?.disabled).toBe(false));
+    expect(saved).toEqual(['tensorfold']);
+    await act(async () => button('Clear preference').click());
+    expect(fetch).toHaveBeenCalledWith('/models/engine-order?model_id=org%2Fserved-GGUF', { method: 'DELETE' });
+    expect(saved).toEqual([]);
+    expect(launch).not.toHaveBeenCalled();
   });
 });

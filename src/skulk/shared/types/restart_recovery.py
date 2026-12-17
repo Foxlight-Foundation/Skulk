@@ -13,6 +13,7 @@ from uuid import UUID
 from pydantic import ConfigDict, Field, field_validator
 
 from skulk.shared.types.common import ModelId
+from skulk.shared.types.engine_orders import RequiredEngine, omit_unconstrained_engine
 from skulk.shared.types.worker.instances import InstanceId, InstanceMeta
 from skulk.shared.types.worker.shards import Sharding
 from skulk.utils.pydantic_ext import FrozenModel, TaggedModel
@@ -100,6 +101,11 @@ class PlacementIntent(FrozenModel):
     sharding: Sharding = Field(description="Sharding strategy it was placed with.")
     instance_meta: InstanceMeta = Field(description="Serving topology it used.")
     min_nodes: int = Field(ge=1, description="Width: how many machines it spanned.")
+    required_engine: RequiredEngine | None = Field(
+        default=None,
+        exclude_if=omit_unconstrained_engine,
+        description="Only place on this engine or backend tag, including on repair.",
+    )
     requested_context_tokens: int | None = Field(
         default=None, description="Context window the operator asked for, if any."
     )

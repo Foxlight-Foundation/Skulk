@@ -12,6 +12,7 @@ import { extractErrorDetail, ModelSearchModal, readAcceptedDownload } from './Mo
 import { FiTrash2, FiSearch } from 'react-icons/fi';
 import { Button } from '../common/Button';
 import { addToast } from '../../hooks/useToast';
+import { backendLabel } from '../../utils/servingEngine';
 import { engineInstallFromPlacement, engineInstallNotice } from '../../utils/engineInstall';
 import { PlacementManager } from '../cluster/PlacementManager';
 import { useSkulkTranslation } from '../../i18n/tolgee';
@@ -474,7 +475,7 @@ export function ModelStorePage({ topology, nodeResources = {}, downloads, instan
     return statuses;
   }, [instances, runners]);
 
-  const handleLaunchWithParams = useCallback(async (params: { modelId: string; sharding: string; instanceMeta: string; minNodes: number; excludedNodes?: string[]; contextTokens?: number }) => {
+  const handleLaunchWithParams = useCallback(async (params: { modelId: string; sharding: string; instanceMeta: string; minNodes: number; excludedNodes?: string[]; contextTokens?: number; engineOrder?: string[]; requiredEngine?: string }) => {
     try {
       const res = await fetch('/place_instance', {
         method: 'POST',
@@ -485,13 +486,30 @@ export function ModelStorePage({ topology, nodeResources = {}, downloads, instan
           instance_meta: params.instanceMeta,
           min_nodes: params.minNodes,
           excluded_nodes: params.excludedNodes ?? [],
+          engine_order: params.engineOrder,
+          required_engine: params.requiredEngine,
           ...(params.contextTokens !== undefined ? { context_tokens: params.contextTokens } : {}),
         }),
       });
       if (res.ok) {
         // A quick launch skips the preview, so the response carries the same
         // engine-install notice the placement dialog would have shown.
-        const install = engineInstallFromPlacement(await res.json().catch(() => null));
+        const response = await res.json().catch(() => null);
+        const install = engineInstallFromPlacement(response);
+        const pick = response?.engine_pick;
+        if (pick?.basis === 'refused') {
+          addToast({ type: 'error', message: t('placement.refused', 'The cluster refused this placement.') });
+          return;
+        }
+        if (pick?.used === false && Array.isArray(pick.engines)) {
+          const engines = pick.engines.map(backendLabel).join(', ');
+          addToast({
+            type: 'warning',
+            message: pick.basis === 'placement'
+              ? t('placement.fallbackPlaced', 'The cluster placed {model} on {engines} instead.', { model: params.modelId, engines })
+              : t('placement.fallbackPlanned', 'The current plan uses {engines} instead. Check the running instance to confirm.', { engines }),
+          });
+        }
         addToast(install
           ? {
               type: 'success',

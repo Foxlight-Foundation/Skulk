@@ -179,6 +179,7 @@ def placement_intent_of(
         instance_meta=intent.instance_meta,
         min_nodes=intent.min_nodes,
         requested_context_tokens=intent.requested_context_tokens,
+        required_engine=instance.required_engine,
         host_install_ids=hosts,
         excluded_install_ids=excluded,
     )

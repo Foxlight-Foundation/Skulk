@@ -25,7 +25,11 @@ from skulk.shared.types.engine_options import (
     backend_key_problem,
     engine_options_value_problem,
 )
-from skulk.shared.types.engine_orders import engine_order_problem
+from skulk.shared.types.engine_orders import (
+    RequiredEngine,
+    engine_order_problem,
+    omit_unconstrained_engine,
+)
 from skulk.shared.types.engine_packages import (
     ENGINE_BUILD_PATTERN,
     ENGINE_ID_PATTERN,
@@ -515,6 +519,11 @@ class PlaceInstance(BaseCommand):
             "request; when omitted, engines that reserve their window at load "
             "take the fleet's served context default."
         ),
+    )
+    required_engine: RequiredEngine | None = Field(
+        default=None,
+        exclude_if=omit_unconstrained_engine,
+        description="Only place on this engine or backend tag, including on repair.",
     )
     engine_order: list[str] | None = Field(
         default=None,

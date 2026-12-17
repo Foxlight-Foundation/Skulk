@@ -539,3 +539,22 @@ def test_a_malformed_launch_order_is_refused(api: API) -> None:
 
     assert response.status_code == 422
     send.assert_not_awaited()
+
+
+def test_required_engine_reaches_the_master_and_rejects_invalid_tags(
+    api: API, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Strict launch intent crosses the command boundary without becoming a preference."""
+    monkeypatch.setattr(api_main, "get_instance_placements", _planned_on("tensorfold-rocm"))
+    client = TestClient(api.app)
+    with patch.object(api, "_send", new=AsyncMock()) as send:
+        invalid = client.post("/place_instance", json={"model_id": str(MODEL), "required_engine": "bad!"})
+        assert invalid.status_code == 422
+        send.assert_not_awaited()
+        response = client.post("/place_instance", json={"model_id": str(MODEL), "required_engine": "tensorfold"})
+        assert response.status_code == 200
+    command = cast(object, send.await_args_list[0].args[0])
+    assert isinstance(command, PlaceInstance)
+    assert command.required_engine == "tensorfold"
+    assert command.engine_order is None
+    assert PlaceInstance.model_validate_json(command.model_dump_json(by_alias=True)).required_engine == "tensorfold"

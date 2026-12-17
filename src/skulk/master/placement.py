@@ -915,6 +915,7 @@ def add_instance_to_placements(
             if ceiling == 0 or footprint > available:
                 pool = "GPU memory" if uses_vram else "system memory"
                 raise PlacementError(f"Insufficient {pool} for the exact placement")
+    _check_required_engine(instance.required_engine, instance.shard_assignments)
     return {**current_instances, instance.instance_id: instance}
 
 
@@ -1415,6 +1416,16 @@ def _cycle_backend_preference_score(
         ):
             return len(backend_preference) - index
     return 0
+
+
+def _check_required_engine(required: str | None, assignments: ShardAssignments) -> None:
+    """Fail closed even if a special placement path bypassed normal ranking."""
+    if required is None:
+        return
+    for shard in assignments.runner_to_shard.values():
+        tag = shard.resolved_backend
+        if tag is None or required not in (tag, tag.partition("-")[0]):
+            raise PlacementError(f"Placement requires {required}, but resolved {tag or 'no engine'}")
 
 
 def _engine_order(
@@ -2382,6 +2393,18 @@ def place_instance(
         )
         for node, res in (node_resources or {}).items()
     }
+    # Filter before comparing nodes and estimating fit. A preference alone
+    # would still allow a fallback on a smaller cycle or after a load refusal.
+    required = command.required_engine
+    if required is not None:
+        for node, resources in resolved_node_resources.items():
+            allowed = frozenset(
+                tag for tag in resources.backends
+                if required in (tag, tag.partition("-")[0])
+            )
+            resolved_node_resources[node] = resources.model_copy(
+                update={"backends": allowed, "on_demand_backends": resources.on_demand_backends & allowed}
+            )
     matrix_only = not command.model_card.placement.compatible_backends
     pending_matrix_nodes: set[NodeId] = set()
     ineligible_nodes: set[NodeId] = set()
@@ -2398,7 +2421,7 @@ def place_instance(
         resources = resolved_node_resources.get(node_id)
         if resources is None:
             unjudged_nodes.add(node_id)
-            if matrix_only:
+            if matrix_only or required is not None:
                 pending_matrix_nodes.add(node_id)
             continue
         compatible_backends = (
@@ -2436,6 +2459,8 @@ def place_instance(
             if not (set(cycle.node_ids) & excluded_for_compatibility)
         ]
         if not candidate_cycles:
+            if required is not None and not pending_matrix_nodes:
+                raise PlacementError(f"No eligible node can serve this model with {required}")
             if pending_matrix_nodes:
                 raise PlacementInfoPendingError(
                     "Runtime availability has not been gossiped for a model "
@@ -3257,6 +3282,7 @@ def place_instance(
         served_default=served_context_default,
     )
 
+    _check_required_engine(command.required_engine, shard_assignments)
     for assigned in shard_assignments.runner_to_shard.values():
         _check_file_settings(assigned, context_token_limit)
 
@@ -3320,6 +3346,7 @@ def place_instance(
             host_install_ids=host_install_ids,
             system_role=command.system_role,
             engine_order=list(command.engine_order or ()),
+            required_engine=command.required_engine,
             driver_node=driver_node,
             donor_endpoints=donor_endpoints,
         )
@@ -3372,6 +3399,7 @@ def place_instance(
                 host_install_ids=host_install_ids,
                 system_role=command.system_role,
                 engine_order=list(command.engine_order or ()),
+                required_engine=command.required_engine,
                 jaccl_devices=mlx_jaccl_devices,
                 jaccl_coordinators=mlx_jaccl_coordinators,
             )
@@ -3395,6 +3423,7 @@ def place_instance(
                 host_install_ids=host_install_ids,
                 system_role=command.system_role,
                 engine_order=list(command.engine_order or ()),
+                required_engine=command.required_engine,
                 hosts_by_node=hosts_by_node,
                 ephemeral_port=ephemeral_port,
             )
@@ -3466,6 +3495,7 @@ def fallback_command_for_refused_instance(
         requested_context_tokens=instance.requested_context_tokens,
         # A launch that picked its engine keeps the pick through a repair.
         engine_order=list(instance.engine_order) or None,
+        required_engine=instance.required_engine,
     )
 
 
@@ -3505,6 +3535,7 @@ def replacement_command_for_refused_instance(instance: Instance) -> PlaceInstanc
         requested_context_tokens=instance.requested_context_tokens,
         # A launch that picked its engine keeps the pick through a repair.
         engine_order=list(instance.engine_order) or None,
+        required_engine=instance.required_engine,
         engine_options=_instance_engine_options(instance),
     )
 
@@ -3543,6 +3574,7 @@ def replacement_command_for_engine_refused_instance(
         system_role=instance.system_role,
         requested_context_tokens=instance.requested_context_tokens,
         engine_order=list(instance.engine_order) or None,
+        required_engine=instance.required_engine,
     )
 
 
@@ -3583,6 +3615,7 @@ def replacement_command_for_download_failed_instance(
         requested_context_tokens=instance.requested_context_tokens,
         # A launch that picked its engine keeps the pick through a repair.
         engine_order=list(instance.engine_order) or None,
+        required_engine=instance.required_engine,
         engine_options=_instance_engine_options(instance),
     )
 

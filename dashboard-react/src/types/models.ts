@@ -341,6 +341,8 @@ export interface PlacementEngineInstall {
 
 /** Placement preview returned by the Skulk placement preview endpoint. */
 export interface PlacementPreview {
+  /** Engine tags resolved for this shape, absent on older hosts. */
+  resolved_backends?: string[];
   model_id: string;
   sharding: 'Pipeline' | 'Tensor';
   instance_meta: 'MlxRing' | 'MlxJaccl' | 'LlamaRpc';

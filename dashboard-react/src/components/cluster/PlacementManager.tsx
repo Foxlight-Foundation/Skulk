@@ -1,3 +1,4 @@
+import { backendLabel } from '../../utils/servingEngine';
 import { useModalFocus } from '../../hooks/useModalFocus';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import styled, { css } from 'styled-components';
@@ -29,6 +30,8 @@ export interface PlacementManagerProps {
     excludedNodes: string[];
     /** Chosen context window; omitted to take the fleet default. */
     contextTokens?: number;
+    engineOrder?: string[];
+    requiredEngine?: string;
   }) => void;
   /** Embedding models: hide sharding/networking selectors and node slider */
   isEmbedding?: boolean;
@@ -142,6 +145,8 @@ const CloseBtn = styled.button`
 `;
 
 const Body = styled.div`
+  overflow-y: auto;
+  min-height: 0;
   padding: 16px 18px;
   display: flex;
   flex-direction: column;
@@ -347,6 +352,7 @@ const ErrorCallout = styled.div`
 `;
 
 const Footer = styled.div`
+  flex-shrink: 0;
   display: flex;
   justify-content: flex-end;
   padding: 12px 18px;
@@ -377,6 +383,13 @@ export function PlacementManager({ modelId, modelSizeMb, topology, open, onClose
   const modalRef = useRef<HTMLDivElement>(null);
   useModalFocus(open, modalRef, onClose);
   const [previews, setPreviews] = useState<PlacementPreview[]>([]);
+  const [engine, setEngine] = useState('');
+  const [requireEngine, setRequireEngine] = useState(false);
+  const [choices, setChoices] = useState<string[]>([]);
+  const [savedOrder, setSavedOrder] = useState<string[]>([]);
+  const [saving, setSaving] = useState(false);
+  const [saveFailed, setSaveFailed] = useState(false);
+  const [refresh, setRefresh] = useState(0);
   const [loading, setLoading] = useState(false);
   const [minNodes, setMinNodes] = useState(1);
   const [sharding, setSharding] = useState<'Pipeline' | 'Tensor'>('Pipeline');
@@ -467,7 +480,7 @@ export function PlacementManager({ modelId, modelSizeMb, topology, open, onClose
   // Node selection (exclusion pills + count slider) is only meaningful when more
   // than one node can actually host this model; with a single eligible target
   // there is nothing to choose, so the whole selector is hidden.
-  const showNodeSelector = eligibleNodeIds.length > 1;
+  const showNodeSelector = eligibleNodeIds.length > 1 || excludedNodes.size > 0;
   const effectiveEligibleCount = eligibleNodeIds.filter((id) => !excludedNodes.has(id)).length;
   const nodeSliderMax = Math.max(effectiveEligibleCount, 1);
 
@@ -482,6 +495,11 @@ export function PlacementManager({ modelId, modelSizeMb, topology, open, onClose
     setInstanceMeta('MlxRing');
     setExcludedNodes(new Set());
     setContextText(null);
+    setEngine('');
+    setRequireEngine(false);
+    setChoices([]);
+    setSavedOrder([]);
+    setSaveFailed(false);
   }, [open, modelId]);
 
   // Re-fetch previews whenever the modal opens for a model, the model
@@ -501,11 +519,16 @@ export function PlacementManager({ modelId, modelSizeMb, topology, open, onClose
         for (const nodeId of excludedNodes) {
           params.append('excluded_node_ids', nodeId);
         }
+        if (engine) params.append('engine_order', engine);
+        if (engine && requireEngine) params.set('required_engine', engine);
         const res = await fetch(`/instance/previews?${params.toString()}`, {
           signal: controller.signal,
         });
         if (res.ok && !controller.signal.aborted) {
           const data = await res.json();
+          if (controller.signal.aborted) return;
+          setChoices(data.candidate_engines ?? []);
+          setSavedOrder(data.saved_engine_order ?? []);
           setPreviews(data.previews ?? data ?? []);
         }
       } catch {
@@ -514,7 +537,29 @@ export function PlacementManager({ modelId, modelSizeMb, topology, open, onClose
       finally { if (!controller.signal.aborted) setLoading(false); }
     })();
     return () => controller.abort();
-  }, [open, modelId, excludedNodes]);
+  }, [open, modelId, excludedNodes, engine, requireEngine, refresh]);
+
+  // A separate, explicit action. Closing or launching never changes cluster defaults.
+  const savePreference = async (clear: boolean) => {
+    setSaving(true);
+    setSaveFailed(false);
+    try {
+      const endpoint = '/models/engine-order';
+      const response = clear
+        ? await fetch(endpoint + '?' + new URLSearchParams({ model_id: modelId }), { method: 'DELETE' })
+        : await fetch(endpoint, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ modelId, engineOrder: [engine] }),
+          });
+      if (!response.ok) setSaveFailed(true);
+    } catch {
+      setSaveFailed(true);
+    } finally {
+      setSaving(false);
+      setRefresh(n => n + 1);
+    }
+  };
 
   // Group previews by node count
   const optionsByNodeCount = useMemo(() => {
@@ -615,8 +660,12 @@ export function PlacementManager({ modelId, modelSizeMb, topology, open, onClose
 
   const handleLaunch = useCallback(() => {
     const excludedNodesArr = [...excludedNodes];
+    const selection = engine ? {
+      engineOrder: [engine],
+      ...(requireEngine ? { requiredEngine: engine } : {}),
+    } : {};
     if (isEmbedding) {
-      onLaunch({ modelId, sharding: 'Pipeline', instanceMeta: 'MlxRing', minNodes: 1, excludedNodes: excludedNodesArr });
+      onLaunch({ modelId, sharding: 'Pipeline', instanceMeta: 'MlxRing', minNodes: 1, excludedNodes: excludedNodesArr, ...selection });
     } else {
       onLaunch({
         modelId,
@@ -624,11 +673,12 @@ export function PlacementManager({ modelId, modelSizeMb, topology, open, onClose
         instanceMeta,
         minNodes,
         excludedNodes: excludedNodesArr,
+        ...selection,
         ...(contextTokens !== null ? { contextTokens } : {}),
       });
     }
     onClose();
-  }, [modelId, sharding, instanceMeta, minNodes, excludedNodes, contextTokens, isEmbedding, onLaunch, onClose]);
+  }, [modelId, sharding, instanceMeta, minNodes, excludedNodes, contextTokens, engine, requireEngine, isEmbedding, onLaunch, onClose]);
 
   const toggleNodeExclusion = useCallback((nodeId: string) => {
     setExcludedNodes((prev) => {
@@ -654,6 +704,8 @@ export function PlacementManager({ modelId, modelSizeMb, topology, open, onClose
   const embeddingComboAvailable = isEmbedding
     ? (optionsByNodeCount[1]?.pipeline_ring?.available ?? false)
     : false;
+  const planned = (isEmbedding ? optionsByNodeCount[1]?.pipeline_ring.preview : currentPreview)?.resolved_backends ?? [];
+  const fallback = engine && planned.some(tag => tag.split('-')[0] !== engine);
   const canLaunch = isEmbedding ? embeddingComboAvailable : ((currentCombo?.available ?? false) && !contextInvalid);
   const pipelineRing = currentOptions?.pipeline_ring;
   const pipelineJaccl = currentOptions?.pipeline_jaccl;
@@ -693,6 +745,53 @@ export function PlacementManager({ modelId, modelSizeMb, topology, open, onClose
         </Header>
 
         <Body>
+          {(choices.length > 0 || savedOrder.length > 0 || engine) && (
+            <Section>
+              <SectionLabel as="label" htmlFor="placement-engine">{t('placement.engine', 'Engine')}</SectionLabel>
+              <ContextRow>
+                <ContextInput as="select" id="placement-engine" style={{ width: 'auto', maxWidth: '100%' }}
+                  value={engine} disabled={saving}
+                  onChange={event => {
+                    setEngine(event.target.value);
+                    if (!event.target.value) setRequireEngine(false);
+                  }}>
+                  <option value="">{t('placement.automatic', 'Automatic')}</option>
+                  {[...new Set([...choices, ...(engine ? [engine] : [])])].map(tag => (
+                    <option key={tag} value={tag}>{backendLabel(tag)}</option>
+                  ))}
+                </ContextInput>
+                {engine && <ContextMeta as="label" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <input type="checkbox" checked={requireEngine}
+                    onChange={event => setRequireEngine(event.target.checked)} />
+                  {t('placement.requireEngine', 'Require this engine')}
+                </ContextMeta>}
+              </ContextRow>
+              <ContextMeta role="status">
+                {!loading && planned.length > 0 && <>
+                  {t('placement.planned', 'Planned engine')} · {planned.map(backendLabel).join(', ')}
+                  {fallback && !requireEngine && <> · {t('placement.fallback', 'Preferred engine unavailable')}</>}
+                </>}
+              </ContextMeta>
+              {engine && <ContextMeta>{requireEngine
+                ? t('placement.strict', 'This launch will fail if the engine cannot serve the model.')
+                : t('placement.prefer', 'Skulk can fall back to another engine for this launch.')}</ContextMeta>}
+              <ContextRow>
+                {savedOrder.length > 0 && <>
+                  <ContextMeta>{t('placement.saved', 'Cluster preference')} · {savedOrder.map(backendLabel).join(' → ')}</ContextMeta>
+                  <ContextReset disabled={loading || saving} onClick={() => savePreference(true)}>
+                    {t('placement.clearOrder', 'Clear preference')}
+                  </ContextReset>
+                </>}
+                {engine && !requireEngine && savedOrder[0] !== engine && (
+                  <ContextReset disabled={loading || saving} onClick={() => savePreference(false)}>
+                    {savedOrder.length ? t('placement.replaceOrder', 'Replace cluster preference for this model')
+                      : t('placement.saveOrder', 'Save as cluster preference for this model')}
+                  </ContextReset>
+                )}
+              </ContextRow>
+              {saveFailed && <ContextMeta role="alert">{t('placement.saveError', 'Could not confirm the preference. Check the cluster order before retrying.')}</ContextMeta>}
+            </Section>
+          )}
           {!loading && trustRequirement && (
             <ErrorCallout>
               <FiInfo size={16} style={{ flexShrink: 0, marginTop: 1 }} />
@@ -804,7 +903,7 @@ export function PlacementManager({ modelId, modelSizeMb, topology, open, onClose
                 </Section>
               )}
 
-              {!isEmbedding && <InferenceAssessmentPanel key={modelId} modelId={modelId} contextTokens={contextChoice} excludedNodeIds={[...excludedNodes]} />}
+              {!isEmbedding && !engine && <InferenceAssessmentPanel key={modelId} modelId={modelId} contextTokens={contextChoice} excludedNodeIds={[...excludedNodes]} />}
 
               {/* Context window: the window the engine serves. Engines that
                   reserve it at load commit its memory whether or not requests
@@ -931,7 +1030,7 @@ export function PlacementManager({ modelId, modelSizeMb, topology, open, onClose
                       choice only applies to the MLX engine. GGUF models run on
                       the single-node llama.cpp / served engines, which have no
                       MLX transport to pick, so the section is hidden for them. */}
-                  {!isGguf && (
+                  {(planned.length ? planned.some(tag => tag.split('-')[0] === 'mlx') : !isGguf) && (
                   <Section>
                     <SectionLabel>{t('placement.networking', 'Networking')}</SectionLabel>
                     <OptionRow>
@@ -974,7 +1073,7 @@ export function PlacementManager({ modelId, modelSizeMb, topology, open, onClose
             <LaunchBtn
               variant="primary"
               size="md"
-              disabled={!canLaunch || loading}
+              disabled={!canLaunch || loading || saving || (requireEngine && (!planned.length || Boolean(fallback)))}
               onClick={handleLaunch}
             >
               <MdPlayArrow size={18} /> {t('placement.launchModel', 'Launch Model')}

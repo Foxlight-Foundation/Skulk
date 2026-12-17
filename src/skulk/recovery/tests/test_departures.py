@@ -48,7 +48,7 @@ def test_running_copies_counts_ordinary_instances_by_model_and_width() -> None:
 
 def test_a_departure_names_machines_by_the_instance_stamp_first() -> None:
     stamped = sample_instance("stamped", "org/model", ("node-a", "node-b")).model_copy(
-        update={"host_install_ids": {NODE_A: KITE1}, "engine_order": ["mlx"]}
+        update={"host_install_ids": {NODE_A: KITE1}, "engine_order": ["mlx"], "required_engine": "mlx"}
     )
 
     (entry,) = departures_of(
@@ -62,6 +62,7 @@ def test_a_departure_names_machines_by_the_instance_stamp_first() -> None:
     assert entry.intent.host_install_ids == (KITE1, KITE2)
     assert entry.intent.min_nodes == 2
     assert entry.engine_order == ("mlx",)
+    assert entry.intent.required_engine == "mlx"
     assert entry.departed_at == NOW
     assert entry.other_copies == 3
 

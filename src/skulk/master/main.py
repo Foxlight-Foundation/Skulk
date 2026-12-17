@@ -3760,6 +3760,7 @@ class Master:
                 # after that machine rejoins under a new session identity.
                 excluded_install_ids=sorted(intent.excluded_install_ids),
                 requested_context_tokens=intent.requested_context_tokens,
+                required_engine=intent.required_engine,
             )
             try:
                 placement = self._place_restored_intent(
@@ -3987,6 +3988,7 @@ class Master:
                 ),
                 excluded_install_ids=sorted(intent.excluded_install_ids),
                 requested_context_tokens=intent.requested_context_tokens,
+                required_engine=intent.required_engine,
                 engine_order=list(entry.engine_order) or None,
             )
             try:

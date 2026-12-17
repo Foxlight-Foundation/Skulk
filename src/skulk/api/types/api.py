@@ -34,7 +34,11 @@ from skulk.shared.models.separation import separation_is_absent
 from skulk.shared.models.video_support import video_engine_feature_builds
 from skulk.shared.types.audio_separation import SeparationStemName
 from skulk.shared.types.common import CommandId, NodeId
-from skulk.shared.types.engine_orders import engine_order_problem
+from skulk.shared.types.engine_orders import (
+    RequiredEngine,
+    engine_order_problem,
+    omit_unconstrained_engine,
+)
 from skulk.shared.types.memory import Memory
 from skulk.shared.types.music import MusicJobStatus, MusicOutputManifest
 from skulk.shared.types.text_generation import ReasoningEffort
@@ -2453,6 +2457,11 @@ class PlaceInstanceParams(BaseModel):
     )
 
 
+    required_engine: RequiredEngine | None = Field(
+        default=None,
+        exclude_if=omit_unconstrained_engine,
+        description="Only place on this engine or backend tag, including on repair.",
+    )
     engine_order: list[str] | None = Field(
         default=None,
         description=(
@@ -2650,6 +2659,9 @@ class PlacementPreview(BaseModel):
         default=None,
         description="Operator-readable model, artifact, engine/build, or platform gap.",
     )
+    resolved_backends: list[str] = Field(
+        default_factory=list, description="Distinct backend tags in the planned shards."
+    )
     engine_install: PlacementEngineInstall | None = Field(
         default=None,
         description=(
@@ -2688,6 +2700,11 @@ class PlacementPreviewResponse(BaseModel):
     )
 
     previews: list[PlacementPreview]
+    candidate_engines: list[str] = Field(
+        default_factory=list,
+        description="Compatible engines on participating nodes before capacity and topology checks.",
+    )
+    saved_engine_order: list[str] = Field(default_factory=list)
 
 
 class DeleteInstanceTaskParams(BaseModel):

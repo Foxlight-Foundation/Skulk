@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 import skulk
 from skulk.master.placement import (
+    PlacementError,
     add_instance_to_placements,
     fallback_command_for_refused_instance,
     place_instance,
@@ -233,11 +234,13 @@ def _launch(
     card: ModelCard,
     launch_order: list[str] | None,
     orders: dict[ModelId, tuple[str, ...]] | None = None,
+    required: str | None = None,
 ) -> Instance:
     topology = Topology()
     topology.add_node(NODE)
     command = place_instance_command(card)
     command.engine_order = launch_order
+    command.required_engine = required
     placements = place_instance(
         command,
         topology,
@@ -260,6 +263,17 @@ def test_an_order_given_for_one_launch_outranks_every_standing_order() -> None:
     assert trial.engine_order == ["tensorfold"]
     # The standing order is what an ordinary launch still follows.
     assert _shard(_launch(card, None, standing)).resolved_backend == "llama_cpp-rocm"
+
+
+def test_require_engine_excludes_fallback_and_survives_repairs() -> None:
+    trial = _launch(_card(), ["llama_cpp"], required="tensorfold")
+    assert _shard(trial).resolved_backend == PACKAGE_TAG
+    assert trial.required_engine == "tensorfold"
+    for repair in (replacement_command_for_refused_instance, _fallback, _after_download_failure):
+        assert repair(trial).required_engine == "tensorfold"
+    assert _shard(_launch(_card(), None, required="llama_cpp-rocm")).resolved_backend == "llama_cpp-rocm"
+    with pytest.raises(PlacementError, match="strata"):
+        _launch(_card(), ["tensorfold"], required="strata")
 
 
 def test_an_ordinary_launch_records_no_launch_order() -> None:

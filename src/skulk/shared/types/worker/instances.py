@@ -14,7 +14,11 @@ from skulk.shared.models.memory_estimate import (
 )
 from skulk.shared.models.model_cards import ModelTask
 from skulk.shared.types.common import Host, Id, ModelId, NodeId
-from skulk.shared.types.engine_orders import engine_order_problem
+from skulk.shared.types.engine_orders import (
+    RequiredEngine,
+    engine_order_problem,
+    omit_unconstrained_engine,
+)
 from skulk.shared.types.worker.runners import RunnerId, ShardAssignments, ShardMetadata
 from skulk.utils.pydantic_ext import CamelCaseModel, FrozenModel, TaggedModel
 
@@ -223,6 +227,11 @@ class BaseInstance(TaggedModel):
         ),
     )
 
+    required_engine: RequiredEngine | None = Field(
+        default=None,
+        exclude_if=omit_unconstrained_engine,
+        description="Only place on this engine or backend tag, including on repair.",
+    )
     engine_order: list[str] = Field(
         default_factory=list,
         description=(

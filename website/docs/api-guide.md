@@ -3529,6 +3529,7 @@ curl -X POST http://localhost:52415/place_instance \
 | `min_nodes` | Minimum nodes required for the placement |
 | `context_tokens` | Optional context window for this placement, 256 to 1,048,576 tokens. The placer honors it exactly up to the largest window the chosen nodes hold (the preview's `max_context_tokens`) and answers **400** naming that maximum for a larger request; it is never silently lowered. Repair re-placements of the instance keep the same request. When omitted, llama-server, in-process llama.cpp and vLLM placements take the fleet default `inference.served_context_tokens` (32768 unless changed in Settings), because those engines reserve the whole window's KV memory at load; MLX placements keep the full memory fit, since MLX grows its cache per request. |
 | `excluded_nodes` | Optional. Node IDs the master should treat as if absent when scoring this placement. Already-running instances on those nodes are unaffected (exclusion is per-placement, not cluster-wide), and automatic repair re-placements of this instance (memory refusal, download failure) keep honoring the same exclusions. Default: `[]`. Note: node IDs are per-session, so they change when a cluster session restarts. |
+| `required_engine` | Optional. One engine name or backend tag such as `tensorfold` or `tensorfold-metal`. Limits every shard to that engine, including repair and restart recovery. A conflicting preference cannot override this constraint. Placement fails if no matching backend can serve the model. Use only on a cluster upgraded to support this field. |
 | `engine_order` | Optional. Engines to try for this launch only: 1 to 16 backend tags, most preferred first, such as `llama_server-vulkan`. They are consulted ahead of the model's person-set engine order (see [Engine order for a model](#engine-order-for-a-model)) and the card's default. This sets no standing order; it is how a person tries an engine before settling on one. Automatic repair re-placements of the instance keep the same order. An order only ranks: a launch that cannot run on any listed engine starts on the next engine in line (the model's order, the card's default, then the built-in fallback), and the response's `engine_pick` reports it: `asked`, the `engines` the launch starts on, `used` (`false` when another engine is used, `null` when `engines` is empty) and `basis`. A launch with an order waits up to five seconds for the master's placement before it answers, because the master decides and can differ from the answering node's own plan. `basis` is `placement` when `engines` is what the master placed, `plan` when the placement had not come back in time (`engines` is then the answering node's plan and the master may still decide otherwise), and `refused` when the master refused the launch (`engines` is empty and the reason is in `/state` under `instanceFailures`). An engine that later refuses to load the model is replaced by the next one, so the instance's shards in `/state` carry the engine it is running on. A launch brought back after every node restarted, and one made by an approved Steward proposal, follow the standing order instead. |
 
 The placement is validated against the current cluster state **before** the
@@ -3614,6 +3615,18 @@ This is usually the best first Skulk-specific endpoint to call. It shows which
 combinations of sharding mode, networking mode, and node count are valid, and
 why invalid combinations fail. Each unavailable entry also carries an
 `error_code` with the same stable category vocabulary as placement responses.
+
+Use the placement dialog's **Engine** selector to try a preference once.
+**Automatic** respects the saved model order. Saving or clearing a cluster
+preference changes future launches. **Require this engine** disables engine
+fallback for this placement. A quick launch uses the standing preferences.
+Check the running instance to confirm what loaded.
+
+Repeat `engine_order` in the query to preview launch preferences in order.
+Set `required_engine` for a strict preview. Send the same choices to
+`POST /place_instance`. The response lists `candidate_engines` before capacity
+and topology checks and the model's `saved_engine_order`. Each preview includes
+`resolved_backends` for that plan. A candidate may still fail to fit or load.
 
 Each preview's `instance_meta` reports the shape placement would *actually*
 mint for that combination, not the shape that was asked about: for example a
@@ -3810,7 +3823,7 @@ Deletion interrupts work on the instance and is not a model-file deletion.
 
 ### Bind a placement preview to model requirements
 
-`GET /instance/previews` accepts `model_id`, `node_ids`, `excluded_node_ids` and
+`GET /instance/previews` accepts `model_id`, `node_ids`, `excluded_node_ids`, `engine_order`, `required_engine` and
 the optional current-signed-card selector `registry_card_id` described above.
 Each preview with an instance includes
 `card_digest`, using the same canonical complete-card digest as

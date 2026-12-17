@@ -24,14 +24,17 @@ vi.mock('../layout/StoreRegistryTable', () => ({
   StoreRegistryTable: ({
     entries,
     onLaunch,
+    onPlacement,
   }: {
     entries: Array<{ model_id: string }>;
     onLaunch?: (modelId: string) => void;
+    onPlacement?: (modelId: string) => void;
   }) => (
     <div>
       <div data-testid="store-registry">
         {entries.map((entry) => entry.model_id).join(',')}
       </div>
+      <button data-testid="placement" onClick={() => onPlacement?.('org/test')} />
       <button data-testid="mock-quick-launch" onClick={() => onLaunch?.('org/video-model')} />
     </div>
   ),
@@ -49,7 +52,12 @@ vi.mock('./ModelSearchModal', () => ({
 }));
 
 vi.mock('../cluster/PlacementManager', () => ({
-  PlacementManager: () => null,
+  PlacementManager: ({ onLaunch }: import('../cluster/PlacementManager').PlacementManagerProps) => (
+    <button data-testid="place-strict" onClick={() => onLaunch({
+      modelId: 'org/test', sharding: 'Pipeline', instanceMeta: 'MlxRing', minNodes: 1,
+      excludedNodes: [], engineOrder: ['tensorfold'], requiredEngine: 'tensorfold',
+    })} />
+  ),
 }));
 
 let root: Root | null = null;
@@ -75,7 +83,7 @@ function reconciliationResponse(state = 'complete'): Response {
   });
 }
 
-async function renderModelStore(): Promise<void> {
+async function renderModelStore(withTopology = false): Promise<void> {
   container = document.createElement('div');
   document.body.append(container);
   root = createRoot(container);
@@ -83,7 +91,7 @@ async function renderModelStore(): Promise<void> {
     root?.render(
       <ThemeProvider theme={darkTheme}>
         <ModelStorePage
-          topology={null}
+          topology={withTopology ? { nodes: {}, edges: [] } : null}
           downloads={{}}
           nodeResources={{}}
           instances={{}}
@@ -406,6 +414,19 @@ describe('ModelStorePage quick launch', () => {
       throw new Error(`unexpected fetch: ${path}`);
     }));
   }
+
+  it('passes an explicit engine constraint through to the placement API', async () => {
+    stubLaunch({ message: 'Command received.' });
+    await renderModelStore(true);
+    await flushEffects();
+    await act(async () => container!.querySelector<HTMLButtonElement>('[data-testid=placement]')!.click());
+    await act(async () => container!.querySelector<HTMLButtonElement>('[data-testid=place-strict]')!.click());
+    await flushEffects();
+    const request = vi.mocked(fetch).mock.calls.find(([path]) => path === '/place_instance');
+    expect(JSON.parse(String(request?.[1]?.body))).toMatchObject({
+      model_id: 'org/test', engine_order: ['tensorfold'], required_engine: 'tensorfold',
+    });
+  });
 
   async function quickLaunch(): Promise<void> {
     await renderModelStore();
