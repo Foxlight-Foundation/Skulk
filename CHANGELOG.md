@@ -7,6 +7,53 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- Skulk uses less memory and responds faster across the board. Measured by
+  the changes' authors against 2.5.0:
+  - A Mac (MLX) runner for Llama-3.2-1B uses 24 to 35% less resident memory,
+    weights included (single node, two-node pipeline and two-node tensor), and
+    a repeated prompt on Qwen3.5-9B starts answering in about 0.6 s instead of
+    9 s.
+  - Four requests at once deliver 18 to 45% more tokens per second on Macs
+    and up to 56% more on an AMD Strix Halo, with the first token arriving up
+    to 3.7 times sooner.
+  - Models served through llama.cpp server, vLLM, audio.cpp music or ComfyUI
+    video no longer run a separate Python wrapper process, saving 130 to
+    230 MB per mounted model. Image and native MLX video engines keep their
+    own process.
+  - The main Skulk process uses up to 140 MB less on Linux GPU nodes, and the
+    model catalog's memory no longer grows with the number of cards.
+  - Cluster messages decode 5 to 47 times faster, and a two-Mac pipeline
+    becomes ready about 3.4 times sooner.
+- Mac (MLX) models with a quantized KV cache (`inference.kv_cache_bits`) now
+  serve several requests at once instead of one after another, and more kinds
+  of request start without stalling responses already streaming.
+- New settings compress the context cache of served engines:
+  `inference.llama_server_kv_cache_type` (`f16`, `q8_0` or `q4_0`) and
+  `inference.vllm_kv_cache_dtype` (`auto` or an `fp8` type). `q8_0` roughly
+  halves the cache's memory, so a model fits a longer context or more
+  requests. Both default to today's behavior; a node's environment variable
+  still overrides the cluster setting.
+- If a served engine misbehaves inside the worker, setting
+  `SKULK_INPROCESS_SERVED_RUNNERS=0` on that node restores the separate
+  wrapper process.
+- An operator who shares a public backup can review, approve and withdraw
+  OpenFace offers from the same mirror, with a compatible Sovereign capability.
+- Installed plugins keep their settings when an upgrade makes an unchanged
+  setting optional.
+- Stopping a music model no longer returns before its audio.cpp server has
+  actually exited, so the GPU memory is free when the next model loads.
+- The Mac and Windows apps and the Linux packages can report the Skulk commit
+  they were built from. They used to show "unknown", so nodes running the same
+  version from different builds could not be told apart. A packaged build now
+  records its commit in a `BUILD_COMMIT` file inside the installed package,
+  and Skulk reads it when there is no source checkout.
+- A Mac's first start no longer waits for the llama.cpp Metal engine to
+  download. That engine runs only GGUF embedding models (MLX runs chat), but
+  startup fetched it before the dashboard came up, so the Mac app showed
+  "Starting" for minutes on a slow connection. It now downloads in the
+  background after startup, and embedding models become available once it
+  is in place. Linux nodes, where llama.cpp is the main chat engine, still
+  install it before startup.
 - A machine whose settings were never configured no longer wipes the settings
   of the machines it joins. When a freshly installed Skulk became master, every
   configured machine that joined replaced its own settings with the new
