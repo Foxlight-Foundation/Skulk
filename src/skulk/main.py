@@ -682,29 +682,30 @@ def _local_ipv4_candidates() -> list[_LocalIpv4Candidate]:
 def _ranked_local_ipv4_candidates() -> list[_LocalIpv4Candidate]:
     """Order local IPv4 candidates from most to least peer-reachable.
 
-    Ordinary interfaces come before peer-limited ones. Within each group a
-    private LAN address beats Tailscale's CGNAT range, which beats any other
-    routable address. Among equals the address the default route uses wins,
-    so a host with both a LAN and a private Thunderbolt or VPN address picks
-    the LAN even when the other address sorts first. The address string is
-    the final, deterministic tiebreak.
+    The groups, best first: an ordinary private LAN address, Tailscale's
+    CGNAT range, a peer-limited private address (Thunderbolt, VPN, WSL or a
+    point-to-point link), an ordinary public address, a peer-limited public
+    one. Every private or CGNAT group precedes every public one, so the first
+    candidate is a trusted fabric address whenever the host has one: the
+    zero-config Zenoh listener refuses public addresses and would otherwise
+    fall back to loopback. Among equals the address the default route uses
+    wins, then the address string, as a deterministic tiebreak.
     """
     candidates = _local_ipv4_candidates()
     default_route = _default_route_ipv4() if candidates else None
 
-    def _tier(address: str) -> int:
-        ip = ipaddress.IPv4Address(address)
-        if any(ip in network for network in _PRIVATE_LAN_IPV4_NETWORKS):
-            return 0
+    def _group(candidate: _LocalIpv4Candidate) -> int:
+        ip = ipaddress.IPv4Address(candidate.address)
         if ip in _CGNAT_IPV4_NETWORK:
             return 1
-        return 2
+        if any(ip in network for network in _PRIVATE_LAN_IPV4_NETWORKS):
+            return 2 if candidate.peer_limited else 0
+        return 4 if candidate.peer_limited else 3
 
     return sorted(
         candidates,
         key=lambda candidate: (
-            candidate.peer_limited,
-            _tier(candidate.address),
+            _group(candidate),
             candidate.address != default_route,
             candidate.address,
         ),
@@ -715,9 +716,9 @@ def _routable_local_ipv4() -> str | None:
     """Return this node's best peer-reachable IPv4 address.
 
     Virtual, loopback, link-local, and unspecified interfaces are excluded.
-    VPN tunnels, Thunderbolt and point-to-point links rank after ordinary
-    interfaces; then a private LAN beats Tailscale's CGNAT range, which beats
-    any remaining routable IPv4; the default route's address breaks ties (see
+    An ordinary private LAN beats Tailscale's CGNAT range, which beats a
+    Thunderbolt, VPN or point-to-point private address, which beats any public
+    address; the default route's address breaks ties (see
     ``_ranked_local_ipv4_candidates``). The policy is shared by zero-config
     Zenoh binding and model-store advertisement so both planes choose the same
     kind of peer-reachable interface.

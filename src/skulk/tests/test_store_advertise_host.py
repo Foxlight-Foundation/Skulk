@@ -366,3 +366,36 @@ def test_default_route_lookup_failure_returns_none(
 
     monkeypatch.setattr(main.socket, "socket", _Unroutable)
     assert main._default_route_ipv4() is None  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
+    ("private_iface", "private_addr", "private_mask"),
+    [
+        ("wg0", "10.13.13.2", _LAN_MASK),
+        ("thunderbolt0", "10.99.0.1", _P2P_MASK),
+    ],
+)
+def test_limited_private_address_beats_public_for_store_and_zenoh(
+    monkeypatch: pytest.MonkeyPatch,
+    private_iface: str,
+    private_addr: str,
+    private_mask: str,
+) -> None:
+    # A cloud host with public Ethernet reaches the cluster over WireGuard or
+    # a direct link. The zero-config Zenoh listener refuses public addresses,
+    # so ranking the public one first would leave it bound to loopback.
+    monkeypatch.setattr(
+        main.psutil,
+        "net_if_addrs",
+        lambda: _ifaddrs_full(
+            [
+                ("eth0", "203.0.113.8", _LAN_MASK),
+                (private_iface, private_addr, private_mask),
+            ]
+        ),
+    )
+    monkeypatch.setattr(main, "_default_route_ipv4", lambda: "203.0.113.8")
+    assert main._routable_local_ipv4() == private_addr  # pyright: ignore[reportPrivateUsage]
+    assert main._routable_store_advertise_host(None, "cloud") == private_addr  # pyright: ignore[reportPrivateUsage]
+    endpoints, _ = main._resolve_zenoh_listen("")  # pyright: ignore[reportPrivateUsage]
+    assert endpoints == [f"tls/{private_addr}:7447"]
