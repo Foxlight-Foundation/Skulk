@@ -60,3 +60,5 @@ bench/**/*.json
 # tmp
 tmp/models
 ~/
+# Written only by packaged builds (see PACKAGED_BUILD_COMMIT_FILE).
+src/skulk/BUILD_COMMIT

@@ -7,6 +7,11 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- The Mac and Windows apps and the Linux packages can report the Skulk commit
+  they were built from. They used to show "unknown", so nodes running the same
+  version from different builds could not be told apart. A packaged build now
+  records its commit in a `BUILD_COMMIT` file inside the installed package,
+  and Skulk reads it when there is no source checkout.
 - A machine whose settings were never configured no longer wipes the settings
   of the machines it joins. When a freshly installed Skulk became master, every
   configured machine that joined replaced its own settings with the new
