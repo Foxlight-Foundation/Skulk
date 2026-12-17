@@ -7,6 +7,17 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- The model store and the data connection advertise an address the other
+  machines can reach. A store machine with a second private address that is
+  not on the home network (a statically addressed Thunderbolt link, a VPN, or
+  WSL and Hyper-V adapters on Windows) could advertise that address instead,
+  so the other machines downloaded every model directly from Hugging Face and
+  the dashboard's store view stayed empty. Skulk now ranks VPN tunnels,
+  Thunderbolt and point-to-point links after ordinary network interfaces and
+  prefers the address its default route uses. An address an earlier release
+  picked and saved this way is replaced automatically; no settings change or
+  workaround is needed after upgrading.
+
 ## [2.5.0] - 2026-12-14
 
 - The model registry's trust root moved to root version 2, whose root key is

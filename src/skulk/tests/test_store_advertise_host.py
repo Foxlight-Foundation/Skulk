@@ -16,10 +16,17 @@ from skulk.store.config import ModelStoreConfig, SkulkConfig
 
 
 class _FakeAddr(NamedTuple):
-    """Mirror the snicaddr fields the code reads (family, address)."""
+    """Mirror the snicaddr fields the code reads (family, address, netmask)."""
 
     family: int
     address: str
+    netmask: str | None = None
+
+
+@pytest.fixture(autouse=True)
+def _no_default_route(monkeypatch: pytest.MonkeyPatch) -> None:  # pyright: ignore[reportUnusedFunction]
+    """Keep ranking independent of the machine running the tests."""
+    monkeypatch.setattr(main, "_default_route_ipv4", lambda: None)
 
 
 def _ifaddrs(*addresses: str) -> dict[str, list[_FakeAddr]]:
@@ -167,3 +174,195 @@ def test_state_sync_does_not_override_another_node_store(
     assert (
         main._state_sync_store_http_host(NodeId("worker-id"), config) is None  # pyright: ignore[reportPrivateUsage]
     )
+
+
+def _ifaddrs_full(
+    entries: list[tuple[str, str, str | None]],
+) -> dict[str, list[_FakeAddr]]:
+    """Fake ``net_if_addrs()`` from (interface, address, netmask) triples."""
+    out: dict[str, list[_FakeAddr]] = {}
+    for name, addr, netmask in entries:
+        out.setdefault(name, []).append(
+            _FakeAddr(family=socket.AF_INET, address=addr, netmask=netmask)
+        )
+    return out
+
+
+_LAN_MASK = "255.255.255.0"
+_P2P_MASK = "255.255.255.252"
+
+
+@pytest.mark.parametrize(
+    ("limited_iface", "limited_addr", "limited_mask"),
+    [
+        # Linux Thunderbolt network with the guide's static /30.
+        ("thunderbolt0", "10.99.0.1", _P2P_MASK),
+        # macOS Thunderbolt Bridge.
+        ("bridge0", "10.99.0.1", _LAN_MASK),
+        # A point-to-point /30 on an ordinary-looking interface name.
+        ("enp5s0", "10.99.0.1", _P2P_MASK),
+        # Windows WSL / Hyper-V default switch.
+        ("vEthernet (WSL)", "172.20.144.1", "255.255.240.0"),
+        ("vEthernet (Default Switch)", "172.24.0.1", "255.255.240.0"),
+        # A corporate VPN tunnel with an RFC1918 address.
+        ("utun4", "10.8.0.2", _LAN_MASK),
+        ("wg0", "10.13.13.2", _LAN_MASK),
+    ],
+)
+def test_lan_beats_peer_limited_private_address(
+    monkeypatch: pytest.MonkeyPatch,
+    limited_iface: str,
+    limited_addr: str,
+    limited_mask: str,
+) -> None:
+    # 2.5.0 picked the address that sorted first among private ones, so a
+    # 10.x Thunderbolt/VPN/WSL address beat a 192.168.x LAN (2026-12-13).
+    monkeypatch.setattr(
+        main.psutil,
+        "net_if_addrs",
+        lambda: _ifaddrs_full(
+            [
+                (limited_iface, limited_addr, limited_mask),
+                ("en0", "192.168.0.122", _LAN_MASK),
+            ]
+        ),
+    )
+    assert main._routable_local_ipv4() == "192.168.0.122"  # pyright: ignore[reportPrivateUsage]
+    assert (
+        main._routable_store_advertise_host(None, "kite4") == "192.168.0.122"  # pyright: ignore[reportPrivateUsage]
+    )
+
+
+def test_tailscale_on_utun_beats_thunderbolt(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Tailscale runs on utun on macOS; its CGNAT address stays a cluster path
+    # and reaches more peers than a single Thunderbolt link.
+    monkeypatch.setattr(
+        main.psutil,
+        "net_if_addrs",
+        lambda: _ifaddrs_full(
+            [
+                ("thunderbolt0", "10.99.0.1", _P2P_MASK),
+                ("utun3", "100.88.129.94", "255.255.255.255"),
+            ]
+        ),
+    )
+    assert main._routable_local_ipv4() == "100.88.129.94"  # pyright: ignore[reportPrivateUsage]
+
+
+def test_peer_limited_address_is_used_when_nothing_else_exists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        main.psutil,
+        "net_if_addrs",
+        lambda: _ifaddrs_full([("thunderbolt0", "10.99.0.1", _P2P_MASK)]),
+    )
+    assert main._routable_local_ipv4() == "10.99.0.1"  # pyright: ignore[reportPrivateUsage]
+
+
+def test_default_route_breaks_ties_between_ordinary_lans(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        main.psutil,
+        "net_if_addrs",
+        lambda: _ifaddrs_full(
+            [
+                ("eth1", "10.0.0.5", _LAN_MASK),
+                ("eth0", "192.168.1.20", _LAN_MASK),
+            ]
+        ),
+    )
+    assert main._routable_local_ipv4() == "10.0.0.5"  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(main, "_default_route_ipv4", lambda: "192.168.1.20")
+    assert main._routable_local_ipv4() == "192.168.1.20"  # pyright: ignore[reportPrivateUsage]
+
+
+def test_default_route_on_a_tunnel_does_not_beat_the_lan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A full-tunnel VPN owns the default route, but LAN peers cannot reach it.
+    monkeypatch.setattr(
+        main.psutil,
+        "net_if_addrs",
+        lambda: _ifaddrs_full(
+            [
+                ("utun4", "10.8.0.2", _LAN_MASK),
+                ("en0", "192.168.0.122", _LAN_MASK),
+            ]
+        ),
+    )
+    monkeypatch.setattr(main, "_default_route_ipv4", lambda: "10.8.0.2")
+    assert main._routable_local_ipv4() == "192.168.0.122"  # pyright: ignore[reportPrivateUsage]
+
+
+def _thunderbolt_and_lan() -> dict[str, list[_FakeAddr]]:
+    return _ifaddrs_full(
+        [
+            ("thunderbolt0", "10.99.0.1", _P2P_MASK),
+            ("eno1", "192.168.0.122", _LAN_MASK),
+        ]
+    )
+
+
+def test_persisted_thunderbolt_literal_is_replaced(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 2.5.0 broadcast its own pick and every node saved it, so the bad address
+    # returns as a configured literal after the upgrade.
+    monkeypatch.setattr(main.psutil, "net_if_addrs", _thunderbolt_and_lan)
+    assert (
+        main._routable_store_advertise_host("10.99.0.1", "kite4") == "192.168.0.122"  # pyright: ignore[reportPrivateUsage]
+    )
+
+
+def test_configured_lan_literal_is_honored(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(main.psutil, "net_if_addrs", _thunderbolt_and_lan)
+    assert (
+        main._routable_store_advertise_host("192.168.0.122", "kite4")  # pyright: ignore[reportPrivateUsage]
+        == "192.168.0.122"
+    )
+
+
+def test_configured_foreign_literal_is_honored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Not one of this host's addresses (a forwarded or NAT address): the
+    # operator knows something the interface list cannot show.
+    monkeypatch.setattr(main.psutil, "net_if_addrs", _thunderbolt_and_lan)
+    assert main._routable_store_advertise_host("10.0.0.5", "kite4") == "10.0.0.5"  # pyright: ignore[reportPrivateUsage]
+
+
+def test_configured_peer_limited_literal_kept_without_alternative(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        main.psutil,
+        "net_if_addrs",
+        lambda: _ifaddrs_full([("thunderbolt0", "10.99.0.1", _P2P_MASK)]),
+    )
+    assert (
+        main._routable_store_advertise_host("10.99.0.1", "kite4") == "10.99.0.1"  # pyright: ignore[reportPrivateUsage]
+    )
+
+
+def test_default_route_lookup_failure_returns_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.undo()
+
+    class _Unroutable:
+        def __init__(self, *_args: object) -> None:
+            pass
+
+        def __enter__(self) -> "_Unroutable":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def connect(self, _address: tuple[str, int]) -> None:
+            raise OSError("Network is unreachable")
+
+    monkeypatch.setattr(main.socket, "socket", _Unroutable)
+    assert main._default_route_ipv4() is None  # pyright: ignore[reportPrivateUsage]
