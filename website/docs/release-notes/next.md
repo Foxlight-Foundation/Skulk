@@ -10,9 +10,10 @@ Changes merged after Skulk 2.5.0 appear here. The
 ## Fixes
 
 - **The model store is reachable when its machine has a second private
-  address.** A store machine with a Thunderbolt link, a VPN, or WSL and
-  Hyper-V adapters could advertise that address instead of its home-network
-  one, so other machines downloaded every model from Hugging Face and the
-  dashboard's store view stayed empty. Skulk now picks the home-network
-  address and corrects an address an earlier release saved. The 2.5.0
-  workaround is no longer needed.
+  address.** A store machine with a Thunderbolt link or a VPN could advertise
+  that address instead of its home-network one, so other machines downloaded
+  every model from Hugging Face and the dashboard's store view stayed empty.
+  Skulk now picks the home-network address and corrects a Thunderbolt address
+  an earlier release saved. A saved VPN address is kept, because some clusters
+  use one on purpose; if yours was picked by mistake, set the store machine's
+  home-network address under **Settings → Model Store → HTTP host**.

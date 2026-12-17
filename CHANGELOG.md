@@ -9,14 +9,16 @@ This project records release notes here and mirrors public-facing notes in
 
 - The model store and the data connection advertise an address the other
   machines can reach. A store machine with a second private address that is
-  not on the home network (a statically addressed Thunderbolt link, a VPN, or
-  WSL and Hyper-V adapters on Windows) could advertise that address instead,
-  so the other machines downloaded every model directly from Hugging Face and
-  the dashboard's store view stayed empty. Skulk now ranks VPN tunnels,
-  Thunderbolt and point-to-point links after ordinary network interfaces and
-  prefers the address its default route uses. An address an earlier release
-  picked and saved this way is replaced automatically; no settings change or
-  workaround is needed after upgrading.
+  not on the home network (a statically addressed Thunderbolt link or a VPN)
+  could advertise that address instead, so the other machines downloaded
+  every model directly from Hugging Face and the dashboard's store view stayed
+  empty. Skulk now ranks VPN tunnels, Thunderbolt and point-to-point links
+  after ordinary network interfaces (any private address still beats a public
+  one) and prefers the address its default route uses. A Thunderbolt or
+  point-to-point address an earlier release picked and saved is replaced
+  automatically. A saved VPN address is kept, since a cross-site cluster may
+  use one on purpose; if an earlier release picked one by mistake, set the
+  store machine's home-network address under Settings, Model Store, HTTP host.
 
 ## [2.5.0] - 2026-12-14
 

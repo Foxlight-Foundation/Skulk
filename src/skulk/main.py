@@ -568,13 +568,9 @@ def _is_virtual_iface(name: str) -> bool:
     return lowered.startswith(_VIRTUAL_IFACE_PREFIXES)
 
 
-# Interfaces that carry a private address peers on the LAN usually cannot reach:
-# VPN tunnels with RFC1918 addresses, the macOS Thunderbolt Bridge, a Linux
-# Thunderbolt network, and the Windows WSL / Hyper-V default switch. They stay
-# eligible (a host with nothing else still needs an address) but rank after
-# every ordinary interface. Tailscale's CGNAT addresses are exempt: the overlay
-# is a valid cluster path, and its tier already ranks it after the LAN.
-_PEER_LIMITED_IFACE_PREFIXES: Final = (
+# VPN tunnels: an RFC1918 address on one usually reaches only the peers on
+# that VPN. Tailscale's CGNAT addresses are exempt (see _classify_interface).
+_TUNNEL_IFACE_PREFIXES: Final = (
     "utun",
     "tun",
     "tap",
@@ -584,10 +580,11 @@ _PEER_LIMITED_IFACE_PREFIXES: Final = (
     "zt",
     "gif",
     "stf",
-    "bridge",
-    "thunderbolt",
 )
-_PEER_LIMITED_IFACE_MARKERS: Final = ("(wsl", "(default switch")
+# Direct links reach a single peer: a Linux Thunderbolt network, and on macOS
+# the Thunderbolt Bridge (``bridge0``; on Linux ``bridge*`` can be the LAN).
+_THUNDERBOLT_IFACE_PREFIX: Final = "thunderbolt"
+_MACOS_BRIDGE_IFACE_PREFIX: Final = "bridge"
 # A /30 or narrower mask is a point-to-point link (the Thunderbolt guide's
 # static 10.99.0.1/30, for example), reachable from one peer only.
 _POINT_TO_POINT_MIN_PREFIX: Final = 30
@@ -603,35 +600,51 @@ class _LocalIpv4Candidate:
     Attributes:
         address: Dotted IPv4 address.
         interface: Interface name as the OS reports it.
-        peer_limited: Whether the interface or mask suggests only some peers
-            (or none) can reach it: a VPN tunnel, Thunderbolt, WSL or a
-            point-to-point link.
+        peer_limited: Whether only some peers are likely to reach it: a VPN
+            tunnel or a direct link. Peer-limited addresses stay eligible (a
+            host with nothing else still needs one) but rank after ordinary
+            private and CGNAT addresses.
+        direct_link: Whether it sits on a link to a single peer (Thunderbolt
+            or a point-to-point mask). No cluster-wide store address is
+            deliberately one of these, unlike a VPN address an operator may
+            choose for a cross-site cluster.
     """
 
     address: str
     interface: str
     peer_limited: bool
+    direct_link: bool
 
 
-def _is_peer_limited(interface: str, address: str, netmask: str | None) -> bool:
-    """Whether peers on the LAN are unlikely to reach ``address`` on ``interface``.
+def _classify_interface(
+    interface: str,
+    address: str,
+    netmask: str | None,
+    default_route: str | None,
+) -> tuple[bool, bool]:
+    """Return ``(peer_limited, direct_link)`` for one local IPv4 address.
 
-    CGNAT addresses never count: Tailscale is a deliberate cluster path.
+    CGNAT addresses are never limited: Tailscale is a deliberate cluster path.
+    The address the default route uses is the host's main network, so it is
+    not limited unless it is a VPN tunnel (a full-tunnel VPN owns the default
+    route but LAN peers still cannot reach it).
     """
     if ipaddress.IPv4Address(address) in _CGNAT_IPV4_NETWORK:
-        return False
+        return False, False
     lowered = interface.lower()
-    if lowered.startswith(_PEER_LIMITED_IFACE_PREFIXES) or any(
-        marker in lowered for marker in _PEER_LIMITED_IFACE_MARKERS
-    ):
-        return True
-    if netmask:
+    tunnel = lowered.startswith(_TUNNEL_IFACE_PREFIXES)
+    direct = lowered.startswith(_THUNDERBOLT_IFACE_PREFIX) or (
+        sys.platform == "darwin" and lowered.startswith(_MACOS_BRIDGE_IFACE_PREFIX)
+    )
+    if not direct and netmask:
         try:
             prefix = ipaddress.IPv4Network(f"0.0.0.0/{netmask}").prefixlen
         except ValueError:
-            return False
-        return prefix >= _POINT_TO_POINT_MIN_PREFIX
-    return False
+            prefix = 0
+        direct = prefix >= _POINT_TO_POINT_MIN_PREFIX
+    if address == default_route and not tunnel:
+        return False, False
+    return tunnel or direct, direct
 
 
 def _default_route_ipv4() -> str | None:
@@ -649,11 +662,12 @@ def _default_route_ipv4() -> str | None:
     return address if address and address != "0.0.0.0" else None
 
 
-def _local_ipv4_candidates() -> list[_LocalIpv4Candidate]:
+def _local_ipv4_candidates(default_route: str | None) -> list[_LocalIpv4Candidate]:
     """List this host's IPv4 addresses that could serve peers.
 
-    Container/VM bridges, loopback, link-local and unspecified addresses are
-    excluded outright; everything else is kept with its peer-limited flag.
+    Container/VM bridges (including Windows ``vEthernet`` adapters), loopback,
+    link-local and unspecified addresses are excluded outright; everything
+    else is kept with its classification.
     """
     candidates: list[_LocalIpv4Candidate] = []
     for iface_name, addresses in psutil.net_if_addrs().items():
@@ -669,11 +683,15 @@ def _local_ipv4_candidates() -> list[_LocalIpv4Candidate]:
             if ip.is_loopback or ip.is_link_local or ip.is_unspecified:
                 continue
             netmask = cast(str | None, getattr(address, "netmask", None))
+            peer_limited, direct_link = _classify_interface(
+                iface_name, address.address, netmask, default_route
+            )
             candidates.append(
                 _LocalIpv4Candidate(
                     address=address.address,
                     interface=iface_name,
-                    peer_limited=_is_peer_limited(iface_name, address.address, netmask),
+                    peer_limited=peer_limited,
+                    direct_link=direct_link,
                 )
             )
     return candidates
@@ -683,16 +701,16 @@ def _ranked_local_ipv4_candidates() -> list[_LocalIpv4Candidate]:
     """Order local IPv4 candidates from most to least peer-reachable.
 
     The groups, best first: an ordinary private LAN address, Tailscale's
-    CGNAT range, a peer-limited private address (Thunderbolt, VPN, WSL or a
-    point-to-point link), an ordinary public address, a peer-limited public
+    CGNAT range, a peer-limited private address (a VPN tunnel, Thunderbolt or
+    a point-to-point link), an ordinary public address, a peer-limited public
     one. Every private or CGNAT group precedes every public one, so the first
     candidate is a trusted fabric address whenever the host has one: the
     zero-config Zenoh listener refuses public addresses and would otherwise
     fall back to loopback. Among equals the address the default route uses
     wins, then the address string, as a deterministic tiebreak.
     """
-    candidates = _local_ipv4_candidates()
-    default_route = _default_route_ipv4() if candidates else None
+    default_route = _default_route_ipv4()
+    candidates = _local_ipv4_candidates(default_route)
 
     def _group(candidate: _LocalIpv4Candidate) -> int:
         ip = ipaddress.IPv4Address(candidate.address)
@@ -739,9 +757,9 @@ def _routable_store_advertise_host(
     cannot route to, so its downloads fail while the LAN path works fine.
 
     A configured **routable IP literal** is honored as-is, with one exception:
-    when it is one of this host's own peer-limited addresses (a VPN tunnel,
-    Thunderbolt, WSL or point-to-point link) and the host has an ordinary one,
-    the ordinary address is advertised instead. That repairs a value an earlier
+    when it is one of this host's own Thunderbolt or point-to-point addresses
+    and the host has an ordinary one, the ordinary address is advertised
+    instead. That repairs a value an earlier
     release picked and every node persisted. Anything else (a hostname, or a
     loopback/link-local literal) is replaced with this host's best routable IPv4
     (see ``_routable_local_ipv4``). Falls back to the hostname only when no
@@ -764,9 +782,10 @@ def _routable_store_advertise_host(
         ):
             # Every node persists the store host's broadcast, so a value this
             # host once picked itself comes back here as a configured literal.
-            # Releases before 2.5.1 could pick a Thunderbolt, VPN or
-            # point-to-point address; keep honoring a literal unless it is one
-            # of this host's own peer-limited addresses and a better one exists.
+            # Releases before 2.5.1 could pick a Thunderbolt or point-to-point
+            # address. Replace only those: an operator may deliberately set a
+            # VPN address for a cross-site cluster, but no cluster-wide store
+            # address is deliberately a link to a single peer.
             ranked = _ranked_local_ipv4_candidates()
             own = next(
                 (candidate for candidate in ranked if candidate.address == configured),
@@ -774,7 +793,7 @@ def _routable_store_advertise_host(
             )
             if (
                 own is not None
-                and own.peer_limited
+                and own.direct_link
                 and ranked
                 and not ranked[0].peer_limited
             ):
