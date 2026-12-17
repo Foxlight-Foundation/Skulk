@@ -194,3 +194,20 @@ def test_this_repository_matches_git_when_git_is_available() -> None:
     if expected.returncode != 0:
         pytest.skip("git could not read this checkout")
     assert read_checkout_head(root) == expected.stdout.strip()
+
+
+def test_a_packaged_build_reports_its_recorded_commit(tmp_path: Path) -> None:
+    package = tmp_path / "site-packages" / "skulk"
+    package.mkdir(parents=True)
+    (package / info_gatherer.PACKAGED_BUILD_COMMIT_FILE).write_text(COMMIT + "\n")
+    assert info_gatherer._get_git_commit(package) == COMMIT[:8]  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
+    "recorded", ["", "abc123\n", "not a commit at all\n", "z" * 40]
+)
+def test_a_malformed_build_commit_stays_unknown(tmp_path: Path, recorded: str) -> None:
+    package = tmp_path / "site-packages" / "skulk"
+    package.mkdir(parents=True)
+    (package / info_gatherer.PACKAGED_BUILD_COMMIT_FILE).write_text(recorded)
+    assert info_gatherer._get_git_commit(package) == "unknown"  # pyright: ignore[reportPrivateUsage]
