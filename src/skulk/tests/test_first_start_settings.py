@@ -243,3 +243,41 @@ def test_installer_still_writes_the_recognized_header() -> None:
     # Keeps install.sh and the recognizer from drifting apart.
     installer = Path(__file__).resolve().parents[3] / "install.sh"
     assert config_mod._INSTALLER_FIRST_START_MARKER in installer.read_text()
+
+
+def test_an_earlier_releases_self_broadcast_rewrite_is_recognized(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 2.5.0: a lone node applied its own store broadcast and rewrote its
+    # first-start file without comments, every store default spelled out.
+    monkeypatch.setattr(config_mod.socket, "gethostname", lambda: "fresh-app.local")
+    monkeypatch.setattr(config_mod, "SKULK_DATA_HOME", tmp_path / "data")
+    rewritten = (
+        "model_store:\n"
+        "  enabled: true\n"
+        "  store_host: fresh-app\n"
+        "  store_http_host: 192.168.0.50\n"
+        "  store_port: 12415\n"
+        f"  store_path: {tmp_path / 'data' / 'model-store'}\n"
+        "  download:\n    allow_hf_fallback: true\n"
+        "  staging:\n    enabled: true\n    cleanup_on_deactivate: true\n"
+        "    staging_keep_recent_gb: 40.0\n"
+        "  reconciliation:\n    enabled: true\n    inventory_only: false\n"
+        "    interval_seconds: 300\n"
+        "  node_overrides: {}\n"
+    )
+    path = tmp_path / "skulk.yaml"
+    path.write_text(rewritten)
+    assert local_config_is_first_start(path)
+    # The same text received from another node is not marked, so it is
+    # never refused on content alone.
+    assert not config_text_is_first_start(rewritten)
+    for edited in (
+        rewritten + "intelligent_fabric:\n  enabled: true\n",
+        rewritten.replace(
+            "staging_keep_recent_gb: 40.0", "staging_keep_recent_gb: 80.0"
+        ),
+        rewritten.replace("store_host: fresh-app", "store_host: kite4"),
+    ):
+        path.write_text(edited)
+        assert not local_config_is_first_start(path)
