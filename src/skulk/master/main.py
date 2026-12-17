@@ -7104,7 +7104,8 @@ class Master:
             return None
 
         try:
-            decoded_config = cast(object, yaml.safe_load(config_path.read_text()))
+            config_text = config_path.read_text()
+            decoded_config = cast(object, yaml.safe_load(config_text))
         except Exception as exc:
             logger.opt(exception=exc).warning(
                 "Failed to read local config for state-sync response"
@@ -7130,14 +7131,40 @@ class Master:
             sanitized_config.pop("hf_token", None)
         sanitized_config.pop("model_trust", None)
         model_store = sanitized_config.get("model_store")
-        if self._state_sync_store_http_host is not None and isinstance(
-            model_store, dict
+        from skulk.store.config import node_matches_store_host
+
+        # The address was resolved when this master started. Advertise it only
+        # while the settings still name this node as the store host: a fresh
+        # master that has since adopted the cluster's configured settings must
+        # not send joiners to its own first-start store.
+        if (
+            self._state_sync_store_http_host is not None
+            and isinstance(model_store, dict)
+            and node_matches_store_host(
+                str(cast("dict[str, object]", model_store).get("store_host", "")),
+                str(self.node_id),
+            )
         ):
             model_store["store_http_host"] = self._state_sync_store_http_host
-        return yaml.safe_dump(
+        from skulk.store.config import (
+            local_config_is_first_start,
+            mark_first_start_config,
+        )
+
+        payload = yaml.safe_dump(
             sanitized_config,
             default_flow_style=False,
             sort_keys=False,
+        )
+        # Settings nobody configured travel marked, so a joining node with
+        # configured settings keeps them (see refuses_first_start_config).
+        # Judged like the store-host broadcast: by this node's own file, so a
+        # first-start file an earlier release wrote without its header is
+        # marked too.
+        return (
+            mark_first_start_config(payload)
+            if local_config_is_first_start(config_path)
+            else payload
         )
 
     async def _persist_snapshot(self, force: bool = False) -> None:

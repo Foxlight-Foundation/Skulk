@@ -1062,8 +1062,21 @@ def merge_cluster_config_bootstrap(
 
     import yaml as yaml_module
 
-    from skulk.store.config import update_skulk_config_atomic
+    from skulk.store.config import (
+        config_text_is_first_start,
+        refuses_first_start_config,
+        update_skulk_config_atomic,
+    )
 
+    if refuses_first_start_config(config_yaml, config_path):
+        # Settings nobody configured never replace settings somebody did:
+        # a fresh node that happens to be master must not wipe this one.
+        logger.warning(
+            "Keeping this node's settings: the master's settings were never "
+            "configured (first-start), so they cannot replace configured ones"
+        )
+        return update_skulk_config_atomic(config_path, lambda existing: existing)
+    first_start = config_text_is_first_start(config_yaml)
     decoded: object = cast(object, yaml_module.safe_load(config_yaml))
     if not isinstance(decoded, dict):
         # A malformed payload must degrade to "keep local config" in full:
@@ -1091,7 +1104,9 @@ def merge_cluster_config_bootstrap(
             updated["model_trust"] = existing["model_trust"]
         return updated
 
-    merged = update_skulk_config_atomic(config_path, preserve_local_fields)
+    merged = update_skulk_config_atomic(
+        config_path, preserve_local_fields, first_start=first_start
+    )
     _ = promote_hf_token(merged.get("hf_token"), source="cluster config bootstrap")
     return merged
 
@@ -2132,6 +2147,55 @@ class Node:
             )
         self._mark_artifact_inventory_dirty()
 
+    async def _share_configured_settings(self) -> None:
+        """Send this node's configured settings to a cluster whose master has none.
+
+        Called when this node refused the master's first-start settings. Every
+        first-start node, the master included, adopts configured settings, so
+        the cluster runs on what the operator set (the Steward switch, restart
+        recovery, engines) rather than on defaults. The payload is prepared the
+        same way as the store host's broadcast: no unset sections, no unwritten
+        staging folder, no blank token, no deprecated trust state.
+        """
+        import copy
+
+        import yaml
+
+        from skulk.store.config import (
+            normalized_hf_token,
+            omit_unwritten_staging_paths,
+        )
+
+        config = load_skulk_config()
+        if config is None:
+            return
+        unset_sections = {
+            name for name in SkulkConfig.model_fields if getattr(config, name) is None
+        }
+        shared = copy.deepcopy(config.model_dump(exclude=unset_sections))
+        model_store = shared.get("model_store")
+        if config.model_store is not None and isinstance(model_store, dict):
+            omit_unwritten_staging_paths(
+                config.model_store, cast(dict[str, object], model_store)
+            )
+        if normalized_hf_token(shared.get("hf_token")) is None:
+            shared.pop("hf_token", None)
+        shared.pop("model_trust", None)
+        await self.router.sender(topics.DOWNLOAD_COMMANDS).send(
+            ForwarderDownloadCommand(
+                origin=SystemId(),
+                command=SyncConfig(
+                    config_yaml=yaml.safe_dump(
+                        shared, default_flow_style=False, sort_keys=False
+                    )
+                ),
+            )
+        )
+        logger.info(
+            "Settings: shared this node's configured settings with a cluster "
+            "whose master was never configured"
+        )
+
     async def _broadcast_config_if_store_host(self) -> None:
         """If this node is the store host, broadcast a valid config to all nodes.
 
@@ -2217,6 +2281,15 @@ class Node:
         broadcast_yaml = yaml.safe_dump(
             broadcast_dict, default_flow_style=False, sort_keys=False
         )
+        from skulk.store.config import (
+            local_config_is_first_start,
+            mark_first_start_config,
+        )
+
+        # A first-start store host still shares its store with other fresh
+        # nodes, but marked, so nodes with configured settings keep theirs.
+        if local_config_is_first_start():
+            broadcast_yaml = mark_first_start_config(broadcast_yaml)
 
         await self.router.sender(topics.DOWNLOAD_COMMANDS).send(
             ForwarderDownloadCommand(
@@ -2392,9 +2465,17 @@ class Node:
                         result.session_id
                     )
                     if authoritative_config_yaml is not None:
-                        await self._apply_authoritative_cluster_config(
-                            authoritative_config_yaml
-                        )
+                        from skulk.store.config import refuses_first_start_config
+
+                        if refuses_first_start_config(authoritative_config_yaml):
+                            # The master was never configured. Keep this
+                            # node's settings and send them to the cluster so
+                            # the fresh master adopts them instead.
+                            await self._share_configured_settings()
+                        else:
+                            await self._apply_authoritative_cluster_config(
+                                authoritative_config_yaml
+                            )
                 if result.is_new_master:
                     if self.download_coordinator:
                         await self.download_coordinator.shutdown()
