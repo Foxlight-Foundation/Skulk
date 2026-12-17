@@ -19,7 +19,7 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Final, cast
 
 import numpy as np
 
@@ -165,6 +165,7 @@ def _load_tts_reference_audio(audio_path: str, sample_rate: int) -> Any:
 
     from mlx_audio.utils import load_audio
 
+    _prepare_audio_decoding(str(audio_path))
     return load_audio(audio_path, sample_rate=sample_rate)
 
 
@@ -392,6 +393,28 @@ def _ensure_ffmpeg_available() -> Path:
             "discover it on PATH"
         )
     return Path(resolved_executable)
+
+
+# Formats mlx-audio decodes itself (through miniaudio). Every other upload, the
+# MP4 or WebM a browser records included, is decoded through ffmpeg.
+_NATIVELY_DECODED_AUDIO_SUFFIXES: Final = frozenset({".wav", ".mp3", ".flac"})
+
+
+def _prepare_audio_decoding(audio_path: str) -> None:
+    """Make ffmpeg reachable before mlx-audio decodes an uploaded file.
+
+    mlx-audio decodes browser recordings (MP4 from Safari, WebM from Chrome)
+    and other compressed formats by running ``ffmpeg`` from ``PATH``. A Mac
+    without Homebrew's ffmpeg, which is most of them, has none, so dashboard
+    voice input failed with "ffmpeg not found" while speech output, which
+    already prepared Skulk's bundled encoder, worked. WAV, MP3 and FLAC need
+    no ffmpeg and stay untouched.
+
+    Args:
+        audio_path: Request-scoped local file about to be decoded.
+    """
+    if Path(audio_path).suffix.lower() not in _NATIVELY_DECODED_AUDIO_SUFFIXES:
+        _ensure_ffmpeg_available()
 
 
 def _encode_audio(
@@ -719,6 +742,7 @@ class Runner(SpeechRunnerShell):
                 tmp_file.write(audio_bytes)
                 tmp_path = tmp_file.name
 
+            _prepare_audio_decoding(tmp_path)
             generate = self.model.generate
             generate_kwargs = _stt_generate_kwargs(generate, params)
             filtered_kwargs = _filter_kwargs(generate, generate_kwargs)
@@ -753,6 +777,7 @@ class Runner(SpeechRunnerShell):
             with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp_file:
                 tmp_file.write(audio_bytes)
                 tmp_path = tmp_file.name
+            _prepare_audio_decoding(tmp_path)
             generate = self.model.generate
             generated = generate(
                 tmp_path,

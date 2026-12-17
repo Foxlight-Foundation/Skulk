@@ -1414,3 +1414,35 @@ def test_failed_speech_synthesis_emits_error_chunk_and_failed_status() -> None:
     ]
     assert TaskStatus.Failed in terminal_statuses
     assert TaskStatus.Complete not in terminal_statuses
+
+
+@pytest.mark.parametrize(
+    ("upload", "needs_ffmpeg"),
+    [
+        # Safari records MP4, Chrome records WebM: decoded through ffmpeg.
+        ("recording.mp4", True),
+        ("recording.webm", True),
+        ("recording.ogg", True),
+        ("recording.m4a", True),
+        ("upload.audio", True),
+        # Decoded by mlx-audio itself.
+        ("clip.wav", False),
+        ("clip.MP3", False),
+        ("clip.flac", False),
+    ],
+)
+def test_transcription_uploads_prepare_ffmpeg_when_the_format_needs_it(
+    monkeypatch: pytest.MonkeyPatch, upload: str, needs_ffmpeg: bool
+) -> None:
+    """Dashboard voice input failed on Macs without Homebrew's ffmpeg."""
+    prepared: list[bool] = []
+
+    def _record_preparation() -> Path:
+        prepared.append(True)
+        return Path("/bundled/ffmpeg")
+
+    monkeypatch.setattr(speech_runner, "_ensure_ffmpeg_available", _record_preparation)
+
+    speech_runner._prepare_audio_decoding(f"/tmp/{upload}")
+
+    assert bool(prepared) is needs_ffmpeg

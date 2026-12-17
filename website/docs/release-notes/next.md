@@ -35,3 +35,6 @@ Changes merged after Skulk 2.5.0 appear here. The
   install took itself for the store host, could not read the store folder and
   restarted over and over. It now runs as an ordinary client of the store and
   logs the reason.
+- **Voice input works on Macs without ffmpeg.** Transcribing what you say
+  in the dashboard failed with "ffmpeg not found" on Macs that never
+  installed ffmpeg themselves. Skulk now uses the ffmpeg it ships with.
