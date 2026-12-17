@@ -794,9 +794,11 @@ class Runner(SpeechRunnerShell):
             generate = self.model.generate
             generate_kwargs = _stt_generate_kwargs(generate, params)
             filtered_kwargs = _filter_kwargs(generate, generate_kwargs)
+            # A model may return a generator that reads the file only while it
+            # is consumed, so normalize before the converted copy is removed.
             with _decodable_audio(tmp_path) as decodable_path:
                 result = generate(decodable_path, **filtered_kwargs)
-            return _normalize_transcription_result(result)
+                return _normalize_transcription_result(result)
         finally:
             if tmp_path is not None:
                 try:

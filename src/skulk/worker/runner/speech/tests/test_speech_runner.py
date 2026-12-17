@@ -2,6 +2,7 @@
 """Unit coverage for the single-node speech runner."""
 
 import base64
+import contextlib
 import hashlib
 import inspect
 import os
@@ -1473,3 +1474,48 @@ def test_browser_recordings_decode_without_system_audio_tools(
         decoded = load_audio(path, sample_rate=16000)
     assert decoded.shape[0] > 8000
     assert not Path(f"{recording}.decoded.wav").exists()
+
+
+def test_batch_transcription_reads_a_converted_upload_lazily(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A generator-style result must still find the converted WAV."""
+
+    runner, _sender = _make_runner()
+    audio_bytes = b"not-really-mp4"
+    converted = tmp_path / "converted.wav"
+
+    @contextlib.contextmanager
+    def _fake_decodable(_path: str) -> Iterator[str]:
+        converted.write_bytes(b"RIFF")
+        try:
+            yield str(converted)
+        finally:
+            converted.unlink()
+
+    class _LazyModel:
+        def generate(self, audio_path: str, **_kwargs: object) -> Iterator[dict[str, str]]:
+            # Reads the file only when the result is consumed.
+            Path(audio_path).read_bytes()
+            yield {"text": "lazy transcript"}
+
+    monkeypatch.setattr(speech_runner, "_decodable_audio", _fake_decodable)
+    runner.model = _LazyModel()
+    runner.current_status = RunnerReady()
+    task = AudioTranscription(
+        instance_id=InstanceId("speech-instance-1"),
+        command_id=CommandId("transcription-command-lazy"),
+        task_params=AudioTranscriptionTaskParams(
+            model=ModelId("mlx-community/parakeet-test"),
+            filename="recording.mp4",
+            content_type="audio/mp4",
+            total_input_chunks=1,
+            audio_sha256=hashlib.sha256(audio_bytes).hexdigest(),
+            audio_data=base64.b64encode(audio_bytes).decode("ascii"),
+        ),
+    )
+
+    text, _language, _segments = runner._run_stt(task)
+
+    assert text == "lazy transcript"
+    assert not converted.exists()
