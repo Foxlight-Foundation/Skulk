@@ -49,7 +49,7 @@ const readyCard: RunningInstanceCardProps = {
 };
 
 describe('RunningInstanceCard engine label', () => {
-  it.each([['tensorfold', 'TensorFold'], ['strata', 'Strata'], ['future', 'future']])(
+  it.each([['tensorfold', 'TensorFold'], ['strata', 'Strata'], ['future', 'future'], ['served', 'served']])(
     'renders %s with its actual accelerator', async (engine, name) => {
       await renderCard({ ...readyCard, engine, accelerator: 'Metal' });
       expect(container!.textContent).toContain(name + ' · Metal');
@@ -81,7 +81,7 @@ describe('RunningInstanceCard engine label', () => {
   });
 
   it('names served llama.cpp with its accelerator', async () => {
-    await renderCard({ ...readyCard, engine: 'served', accelerator: 'Vulkan', supportsTextChat: true });
+    await renderCard({ ...readyCard, engine: 'llama_server', accelerator: 'Vulkan', supportsTextChat: true });
     expect(container!.textContent).toContain('Served (llama.cpp) · Vulkan');
   });
 });

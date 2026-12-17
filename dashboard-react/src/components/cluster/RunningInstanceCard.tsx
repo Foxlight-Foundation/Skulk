@@ -94,11 +94,11 @@ function formatEngineLabel(
   t: SkulkTranslate,
 ): string {
   const on = (name: string) => (accelerator ? `${name} · ${accelerator}` : name);
-  if (engine === 'served') {
+  if (engine === 'llama_server') {
     // A pooled instance is served across the RPC pair; distinguish it from a
     // single-node served instance so the multi-node nature is legible.
     return instanceType === 'LlamaRpc'
-      ? t('placement.servedPooled', 'Served (pooled)')
+      ? on(t('placement.servedPooled', 'Served (pooled)'))
       : on(t('placement.served', 'Served (llama.cpp)'));
   }
   if (engine === 'llama_cpp') return on(t('placement.llamaCpp', 'llama.cpp'));

@@ -162,7 +162,7 @@ export const ServedMtp: Story = {
     modelId: 'unsloth/Qwen3.5-9B-MTP-GGUF',
     sharding: 'Pipeline',
     instanceType: 'MlxRing',
-    engine: 'served',
+    engine: 'llama_server',
     nodeStatuses: [{ name: 'kite4', state: 'ready' }],
     status: 'ready',
     // Served native MTP (llama-server --spec-type draft-mtp), depth from

@@ -3,7 +3,7 @@ import type { NodeInfo } from '../../types/topology';
 import type { DownloadProgress, PlacementPreview } from '../../types/models';
 import { FiAlertTriangle } from 'react-icons/fi';
 import { formatBytes } from '../../utils/format';
-import { backendLabel, previewBackends } from '../../utils/servingEngine';
+import { backendLabel, instanceBackends, parseBackendTag } from '../../utils/servingEngine';
 import { engineInstallNotice } from '../../utils/engineInstall';
 import { Button } from '../common/Button';
 import type { Theme } from '../../theme';
@@ -393,8 +393,10 @@ export function ModelCard({
   const hfId = modelIdOverride ?? model.id;
   const filterId = model.id.replace(/[^a-zA-Z0-9]/g, '');
   // Prefer the planner's tags over filename or transport guesses.
-  const backends = previewBackends(apiPreview?.instance);
-  const isGguf = /gguf/i.test(model.id) || /gguf/i.test(model.name ?? '');
+  const backends = instanceBackends(apiPreview?.instance);
+  const instance = apiPreview?.instance;
+  const pooled = typeof instance === 'object' && instance !== null && 'LlamaRpcInstance' in instance;
+  const driverAccelerator = pooled ? parseBackendTag(backends[0]).accelerator : null;
 
   const runtimeLabel = runtime === 'MlxRing'
     ? t('modelCard.runtime.mlxRing', 'MLX Ring')
@@ -445,12 +447,13 @@ export function ModelCard({
             {t('modelCard.runtime.engineCompatibility', 'Engine compatibility')}
           </Badge>
         )}
-        {apiPreview && !backends.length ? null : backends.some(tag => tag.split('-')[0] !== 'mlx') ? (
-          backends.map(tag => <Badge key={tag}>{backendLabel(tag)}</Badge>)
-        ) : isGguf && !backends.length ? (
-          <Badge title={t('modelCard.runtime.llamaCppTooltip', 'Runs on the llama.cpp engine (GPU-offload GGUF), single node.')}>
-            {t('placement.llamaCpp', 'llama.cpp')}
+        {!backends.length ? null : pooled ? (
+          <Badge>
+            {t('placement.servedPooled', 'Served (pooled)')}
+            {driverAccelerator && ` · ${driverAccelerator}`}
           </Badge>
+        ) : backends.some(tag => parseBackendTag(tag).engine !== 'mlx') ? (
+          backends.map(tag => <Badge key={tag}>{backendLabel(tag)}</Badge>)
         ) : (
           <>
             <Badge title={sharding === 'Pipeline'
