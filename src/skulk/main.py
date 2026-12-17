@@ -641,11 +641,71 @@ def _routable_store_advertise_host(
     return _routable_local_ipv4() or hostname_fallback
 
 
+def _store_path_access_problem(store_path: Path) -> str | None:
+    """Describe why this account cannot host the store at ``store_path``.
+
+    Returns ``None`` when the folder is usable or does not exist yet (the store
+    creates it, and a missing folder keeps its existing handling). A folder
+    that exists but this account cannot read, write or enter belongs to
+    someone else: typically a second Skulk install under another user on the
+    store host's machine, which matches the store host by hostname.
+    """
+    try:
+        resolved = store_path.expanduser()
+        if not resolved.exists():
+            return None
+        if not resolved.is_dir():
+            return f"{resolved} is not a folder"
+    except OSError as error:
+        return f"{store_path} cannot be checked ({error})"
+    if not os.access(resolved, os.R_OK | os.W_OK | os.X_OK):
+        return f"this account cannot read and write {resolved}"
+    return None
+
+
+def _store_host_refusal(skulk_config: SkulkConfig, node_id: NodeId) -> str | None:
+    """Return why a node that matches the store host cannot host it, or ``None``.
+
+    ``None`` also covers a node that is not the store host at all.
+    """
+    model_store = skulk_config.model_store
+    if model_store is None or not node_matches_store_host(
+        model_store.store_host, str(node_id), hostname=socket.gethostname()
+    ):
+        return None
+    return _store_path_access_problem(Path(model_store.store_path))
+
+
+def _hosts_model_store(skulk_config: SkulkConfig | None, node_id: NodeId) -> bool:
+    """Whether this node is the store host and can use the store folder.
+
+    A node on the store host's machine whose account cannot use the store
+    folder runs as an ordinary store client of the install that owns it,
+    instead of failing at startup.
+    """
+    if (
+        skulk_config is None
+        or skulk_config.model_store is None
+        or not skulk_config.model_store.enabled
+    ):
+        return False
+    model_store = skulk_config.model_store
+    if not node_matches_store_host(
+        model_store.store_host, str(node_id), hostname=socket.gethostname()
+    ):
+        return False
+    return _store_path_access_problem(Path(model_store.store_path)) is None
+
+
 def _configure_model_store_runtime(
     node_id: NodeId,
     skulk_config: SkulkConfig | None,
 ) -> tuple[ModelStoreClient | None, ModelStoreServer | None]:
-    """Build store client/server wiring from the current config."""
+    """Build store client/server wiring from the current config.
+
+    A node that matches the store host but cannot use the store folder runs
+    as a store client instead (see ``_hosts_model_store``) and logs why.
+    """
 
     if (
         skulk_config is None
@@ -655,11 +715,36 @@ def _configure_model_store_runtime(
         return None, None
 
     ms = skulk_config.model_store
-    is_store_host = node_matches_store_host(
-        ms.store_host,
-        str(node_id),
-        hostname=socket.gethostname(),
-    )
+    is_store_host = _hosts_model_store(skulk_config, node_id)
+    refusal = _store_host_refusal(skulk_config, node_id)
+    if refusal is not None:
+        logger.error(
+            f"ModelStore: this machine is the store host ({ms.store_host}), but "
+            f"{refusal}, so this install cannot host the store. It is probably "
+            "another account's install on the same machine. Running as a store "
+            f"client of {ms.store_http_host or ms.store_host}:{ms.store_port} "
+            "instead. To host a separate store from this install, give it its "
+            "own cluster or point the store at a folder this account can use."
+        )
+
+    store_server: ModelStoreServer | None = None
+    if is_store_host:
+        try:
+            model_store = ModelStore(Path(ms.store_path))
+        except PermissionError as error:
+            # The access check passed but a file inside the store is not
+            # this account's: the same situation, found one level deeper.
+            logger.error(
+                f"ModelStore: cannot open the store at {ms.store_path} "
+                f"({error}); running as a store client instead"
+            )
+            is_store_host = False
+        else:
+            store_server = ModelStoreServer(model_store, port=ms.store_port)
+            logger.info(
+                f"ModelStore: this node is the store host — "
+                f"store at {ms.store_path}, server on port {ms.store_port}"
+            )
 
     local_store_path: Path | None = Path(ms.store_path) if is_store_host else None
     store_client = ModelStoreClient(
@@ -667,15 +752,6 @@ def _configure_model_store_runtime(
         store_port=ms.store_port,
         local_store_path=local_store_path,
     )
-
-    store_server: ModelStoreServer | None = None
-    if is_store_host:
-        model_store = ModelStore(Path(ms.store_path))
-        store_server = ModelStoreServer(model_store, port=ms.store_port)
-        logger.info(
-            f"ModelStore: this node is the store host — "
-            f"store at {ms.store_path}, server on port {ms.store_port}"
-        )
 
     staging_cfg = resolve_node_staging(ms, str(node_id))
     staging_path = Path(staging_cfg.node_cache_path)
@@ -741,16 +817,11 @@ def _state_sync_store_http_host(
     ):
         return None
     model_store = skulk_config.model_store
-    local_hostname = socket.gethostname()
-    if not node_matches_store_host(
-        model_store.store_host,
-        str(node_id),
-        hostname=local_hostname,
-    ):
+    if not _hosts_model_store(skulk_config, node_id):
         return None
     return _routable_store_advertise_host(
         model_store.store_http_host,
-        local_hostname,
+        socket.gethostname(),
     )
 
 
@@ -1876,12 +1947,10 @@ class Node:
         if not ms.enabled:
             return
         local_hostname = socket.gethostname()
-        is_store_host = node_matches_store_host(
-            ms.store_host,
-            str(self.node_id),
-            hostname=local_hostname,
-        )
-        if not is_store_host:
+        # A second install on the store host's machine matches by hostname but
+        # does not own the store; its broadcast would compete with the real
+        # store host's, so only the install that can use the folder sends it.
+        if not _hosts_model_store(self.skulk_config, self.node_id):
             return
 
         # Advertise a routable IP, not a hostname. A bare hostname (e.g.

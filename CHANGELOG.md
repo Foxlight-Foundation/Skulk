@@ -7,6 +7,12 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- A second Skulk install under another account on the model store's machine
+  no longer fails to start. Both installs share the machine's name, so the
+  second one took itself for the store host, tried to open a store folder its
+  account cannot read, and restarted over and over. It now logs why and runs
+  as an ordinary client of the store the first install hosts.
+
 - Placement previews and running model cards use the engine Skulk selected.
   TensorFold, Strata and newly installed engines no longer appear as MLX.
   A running instance with no reported engine is labeled accordingly.

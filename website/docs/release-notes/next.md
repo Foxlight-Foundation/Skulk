@@ -15,3 +15,11 @@ Changes merged after Skulk 2.5.0 appear here. The
   Other configurations keep the full weight estimate.
 - These memory reservations also work with management-only nodes and engines
   that report their estimates through version 2 of the engine protocol.
+
+## Fixes
+
+- **A second install on the store's machine starts normally.** When another
+  account on the model store's machine also ran Skulk in the same cluster, its
+  install took itself for the store host, could not read the store folder and
+  restarted over and over. It now runs as an ordinary client of the store and
+  logs the reason.
