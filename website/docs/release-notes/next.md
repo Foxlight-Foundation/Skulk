@@ -7,6 +7,39 @@ sidebar_position: 0
 Changes merged after Skulk 2.5.0 appear here. The
 [2.5.0 release notes](2.5.0.md) describe the release itself.
 
+## Faster and lighter
+
+Skulk 2.5.1 uses noticeably less memory and responds faster, on every kind of
+node. These figures come from the measurements in the changes themselves,
+taken against 2.5.0:
+
+- **Less memory.** A Mac (MLX) runner for Llama-3.2-1B used about a quarter
+  to a third less memory, weights included, in single-node and two-Mac tests;
+  savings for larger models are smaller in proportion. Each model served
+  through llama.cpp server, vLLM, audio.cpp music or ComfyUI video saves
+  another 130 to 230 MB, because those engines no longer need a separate
+  helper process. The model catalog no longer grows in memory as the registry
+  grows.
+- **Faster answers.** A repeated or continued conversation on a Mac starts
+  answering in a fraction of the time (about 0.6 s instead of 9 s on
+  Qwen3.5-9B in one test). With several people chatting at once, Macs deliver
+  18 to 45% more tokens per second, and an AMD Strix Halo up to 56% more, with
+  the first words arriving up to 3.7 times sooner.
+- **More requests at once on Macs.** Models using a compressed context cache
+  now answer several requests together instead of queueing them.
+- **Longer contexts on GPUs.** New settings compress the context cache of
+  llama.cpp server and vLLM models (`q8_0` roughly halves it), so a model fits
+  a longer conversation or more simultaneous requests. They are off unless you
+  turn them on.
+
+## Other changes
+
+- Sharing a public backup now includes reviewing, approving and withdrawing
+  OpenFace offers, with a compatible Sovereign capability.
+- Installed plugins keep their settings through upgrades that make an
+  unchanged setting optional.
+- Stopping a music model waits until its engine has exited, so the next model
+  has the GPU memory it needs.
 - Placement previews and running model cards use the engine Skulk selected.
   TensorFold, Strata and newly installed engines no longer appear as MLX.
   A running instance with no reported engine is labeled accordingly.
