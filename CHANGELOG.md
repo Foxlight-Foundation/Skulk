@@ -7,6 +7,14 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- Placement previews and running model cards use the engine Skulk selected.
+  TensorFold, Strata and newly installed engines no longer appear as MLX.
+  A running instance with no reported engine is labeled accordingly.
+- On supported Macs, Skulk can reserve the memory a verified engine package
+  needs for loading and serving while reading part of the model from disk.
+  Other configurations keep the full weight estimate.
+- These memory reservations also work with management-only nodes and engines
+  that report their estimates through version 2 of the engine protocol.
 - The model store and the data connection advertise an address the other
   machines can reach. A store machine with a second private address that is
   not on the home network (a statically addressed Thunderbolt link or a VPN)
