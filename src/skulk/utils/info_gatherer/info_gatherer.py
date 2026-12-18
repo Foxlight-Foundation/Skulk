@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Self, cast
 
 import anyio
+import psutil
 from anyio import (
     BrokenResourceError,
     ClosedResourceError,
@@ -37,6 +38,7 @@ from skulk.shared.types.profiling import (
     NodeDataTransport,
     NodeResources,
     ThunderboltBridgeStatus,
+    gpu_wireable_memory_bytes,
     parse_vm_stat_output,
 )
 from skulk.shared.types.thunderbolt import (
@@ -120,6 +122,37 @@ def find_mactop_path(
         if is_executable(candidate):
             return candidate
     return None
+
+
+async def _psutil_memory_sample(*, override_memory: int | None) -> MemoryUsage:
+    """One psutil memory sample whose ``ram_available`` matches the load guard.
+
+    On macOS the worker's pre-spawn guard checks the GPU-wireable figure
+    (``MemoryUsage.from_local_gpu_wireable``), and the mactop telemetry path
+    gossips that same figure. Without mactop this psutil fallback used to
+    gossip psutil's ``available`` (free + inactive), which counts inactive
+    anonymous pages as free. The master then placed models the node's own
+    guard refused, and the refusal re-placed them across extra nodes (seen on
+    a fresh 24 GB Mac with no mactop: 15.6 GiB needed, 13.8 GiB wireable).
+    Gossiping the wireable figure keeps placement, context sizing and the
+    guard on one number. An explicit ``OVERRIDE_MEMORY_MB`` still wins, and a
+    failed ``vm_stat`` read keeps psutil's figure rather than dropping the
+    sample.
+
+    Args:
+        override_memory: Operator override for ``ram_available`` in bytes, or
+            ``None`` to measure.
+
+    Returns:
+        The memory sample to gossip.
+    """
+    if override_memory is None and IS_DARWIN:
+        categories = await _read_mach_memory_categories()
+        if categories is not None:
+            override_memory = gpu_wireable_memory_bytes(
+                int(psutil.virtual_memory().total), categories
+            )
+    return MemoryUsage.from_psutil(override_memory=override_memory)
 
 
 async def _read_mach_memory_categories() -> MachMemoryCategories | None:
@@ -1116,7 +1149,7 @@ class InfoGatherer:
         while True:
             try:
                 await self.info_sender.send(
-                    MemoryUsage.from_psutil(override_memory=override_memory)
+                    await _psutil_memory_sample(override_memory=override_memory)
                 )
             except (ClosedResourceError, BrokenResourceError):
                 # Consumer gone (worker shutdown/replacement): a stop signal,
