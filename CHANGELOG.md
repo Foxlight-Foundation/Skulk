@@ -62,6 +62,15 @@ This project records release notes here and mirrors public-facing notes in
   model store. Settings nobody has saved now stay with first-start machines: a
   configured machine keeps its settings and sends them to the cluster, so the
   new machine adopts them. Brand-new clusters still settle on one model store.
+- The dashboard's model list refreshes when a download starts, finishes or
+  fails, even when a script, the API or another dashboard started it. The
+  download indicator at the top of the page already showed such downloads,
+  but the list only refreshed after the page's own actions.
+- Hovering over the dashboard's download indicator lists each model being
+  downloaded with its percent complete.
+- A running model's card in the dashboard shows a small spinner while its
+  engine installs, connects, warms up or stops. An engine download, such as
+  the AMD libraries an engine fetches on first use, no longer looks frozen.
 - On an open or shared network, any Skulk on the same network can join a
   cluster that uses the default cluster name. The cluster communication guide
   now explains how to keep other machines out with a private cluster name.
