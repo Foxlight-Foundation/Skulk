@@ -22,6 +22,13 @@ interface ModelStorePageProps {
   downloads: RawDownloads;
   instances: RawInstances;
   runners: RawRunners;
+  /**
+   * The store downloads the header indicator polls. A download that someone
+   * else starts (a test, the API, another node's dashboard) appears here first;
+   * a change in which models are downloading, or in their status, makes the
+   * page read the store again so its list matches the header.
+   */
+  liveStoreDownloads?: readonly StoreDownloadProgress[];
   onChat?: (modelId: string) => void;
 }
 
@@ -45,7 +52,7 @@ const SearchIcon = () => <FiSearch size={14} />;
 /* ── Component ────────────────────────────────────────── */
 
 /** Present store inventory and retain the existing download, placement and runtime controls. */
-export function ModelStorePage({ topology, nodeResources = {}, downloads, instances, runners, onChat }: ModelStorePageProps) {
+export function ModelStorePage({ topology, nodeResources = {}, downloads, instances, runners, liveStoreDownloads, onChat }: ModelStorePageProps) {
   const { t } = useSkulkTranslation();
   const [storeEntries, setStoreEntries] = useState<StoreRegistryEntry[]>([]);
   const [storeDownloads, setStoreDownloads] = useState<StoreDownloadProgress[]>([]);
@@ -301,6 +308,30 @@ export function ModelStorePage({ topology, nodeResources = {}, downloads, instan
   useEffect(() => {
     loadRegistry();
   }, [loadRegistry]);
+
+  // The page's own poll stops once the store is idle, so a download started
+  // elsewhere would otherwise reach the header indicator but never this list.
+  // Progress alone does not count as a change: only which models are listed
+  // and their status, so a running download does not re-read the store every
+  // header poll (the page's own poll already follows its progress).
+  const liveDownloadsKey = useMemo(
+    () => (liveStoreDownloads ?? [])
+      .map((d) => `${d.modelId}\u0000${d.status}`)
+      .sort()
+      .join('\u0001'),
+    [liveStoreDownloads],
+  );
+  const seenLiveDownloadsKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (liveStoreDownloads === undefined) return;
+    const previous = seenLiveDownloadsKeyRef.current;
+    seenLiveDownloadsKeyRef.current = liveDownloadsKey;
+    // The first reading only records what the mount-time load already read.
+    if (previous === null || previous === liveDownloadsKey) return;
+    void refreshStore().then((converged) => {
+      if (!converged) scheduleStoreRefresh();
+    });
+  }, [liveDownloadsKey, liveStoreDownloads, refreshStore, scheduleStoreRefresh]);
 
   // Cleanup polling on unmount
   useEffect(() => {
