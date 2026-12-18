@@ -48,6 +48,11 @@ taken against 2.5.0:
   Other configurations keep the full weight estimate.
 - These memory reservations also work with management-only nodes and engines
   that report their estimates through version 2 of the engine protocol.
+- Hovering over the download indicator at the top of the dashboard lists each
+  model being downloaded and how far along it is.
+- A running model's card shows a small spinner while its engine installs,
+  connects, warms up or stops, so a long engine download no longer looks
+  frozen.
 
 ## Fixes
 
@@ -78,6 +83,10 @@ taken against 2.5.0:
 - **The Mac app starts without waiting for a download.** On a first start,
   the app no longer sits at "Starting" while Skulk downloads the engine for
   GGUF embedding models; that download now happens in the background.
+- **The model list shows downloads started elsewhere.** A download started by
+  a script, the API or another dashboard appeared in the download indicator at
+  the top of the page but not in the model list. The list now refreshes when a
+  download starts, finishes or fails.
 
 ## Security note
 
