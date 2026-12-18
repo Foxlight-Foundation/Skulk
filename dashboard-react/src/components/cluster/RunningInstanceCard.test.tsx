@@ -99,3 +99,26 @@ describe('RunningInstanceCard chat action', () => {
     expect([...container!.querySelectorAll('button')].some((button) => button.textContent?.includes('Chat'))).toBe(false);
   });
 });
+
+describe('RunningInstanceCard in-progress spinner', () => {
+  it('shows a spinner beside an engine install, which has no progress bar', async () => {
+    await renderCard({
+      ...readyCard,
+      status: 'loading',
+      statusMessage: 'Installing engine (about 1 GB)...',
+      onChat: undefined,
+    });
+    expect(container!.textContent).toContain('Installing engine (about 1 GB)...');
+    expect(container!.querySelector('[role="status"]')).not.toBeNull();
+  });
+
+  it('leaves the spinner out while a progress bar shows the load moving', async () => {
+    await renderCard({ ...readyCard, status: 'loading', loadProgress: 40, onChat: undefined });
+    expect(container!.querySelector('[role="status"]')).toBeNull();
+  });
+
+  it('shows no spinner on a ready instance', async () => {
+    await renderCard(readyCard);
+    expect(container!.querySelector('[role="status"]')).toBeNull();
+  });
+});

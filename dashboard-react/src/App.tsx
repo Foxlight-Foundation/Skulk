@@ -18,7 +18,7 @@ const HeaderAnchor = styled.div`
 import { ThemeProvider } from 'styled-components';
 import { darkTheme, lightTheme, GlobalStyle } from './theme';
 import { useClusterState, type RawInstances } from './hooks/useClusterState';
-import { HeaderNav } from './components/layout/HeaderNav';
+import { HeaderNav, type HeaderDownloadProgress } from './components/layout/HeaderNav';
 import { MobileMenuSheet } from './components/layout/MobileMenuSheet';
 import { useIsMobile, useCompactHeader, MOBILE_BREAKPOINT_PX } from './hooks/useMediaQuery';
 import { TopologyGraph } from './components/topology/TopologyGraph';
@@ -420,11 +420,19 @@ export function App() {
     return () => clearInterval(id);
   }, [pollStoreDownloads]);
 
-  const downloadProgress = useMemo(() => {
+  const downloadProgress = useMemo<HeaderDownloadProgress | null>(() => {
     if (storeDownloads.length === 0) return null;
     const totalPct = storeDownloads.reduce((sum, d) => sum + (d.progress * 100), 0);
     const avgPct = Math.round(totalPct / storeDownloads.length);
-    return { count: storeDownloads.length, percentage: avgPct };
+    return {
+      count: storeDownloads.length,
+      percentage: avgPct,
+      items: storeDownloads.map((d) => ({
+        modelId: d.modelId,
+        percentage: Math.round(d.progress * 100),
+        status: d.status,
+      })),
+    };
   }, [storeDownloads]);
 
   // Derive instance card data for the right panel
@@ -672,6 +680,7 @@ export function App() {
                 downloads={downloads}
                 instances={visibleInstances}
                 runners={runners}
+                liveStoreDownloads={storeDownloads}
                 onChat={(modelId) => { dispatch(chatActions.selectModel(modelId)); setActiveRoute('chat'); }}
               />
             ) : activeRoute === 'chat' && selectedModelId === STEWARD_MODEL_ID ? (

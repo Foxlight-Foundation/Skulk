@@ -12,6 +12,7 @@ import {
 import { MdHub, MdAutoAwesome } from 'react-icons/md';
 import { VscBug } from 'react-icons/vsc';
 import { Button } from '../common/Button';
+import { InfoTooltip } from '../common/InfoTooltip';
 import SkulkIcon from '../icons/SkulkIcon';
 import type { Theme } from '../../theme';
 import { useAppDispatch, useAppSelector } from '../../store/hooks';
@@ -28,6 +29,26 @@ export type NavRoute =
   | 'integrations'
   | 'plugins'
   | 'operator';
+
+/** One store download listed in the header indicator's tooltip. */
+export interface HeaderDownloadItem {
+  /** The model being downloaded. */
+  modelId: string;
+  /** Whole-number percent complete, 0 to 100. */
+  percentage: number;
+  /** The store's download status, such as `downloading` or `failed`. */
+  status: string;
+}
+
+/** What the header's download indicator draws and lists. */
+export interface HeaderDownloadProgress {
+  /** Number of downloads the ring counts. */
+  count: number;
+  /** Average percent complete across those downloads, 0 to 100. */
+  percentage: number;
+  /** Each download, for the tooltip. Omitted, the tooltip shows only the totals. */
+  items?: HeaderDownloadItem[];
+}
 
 export interface HeaderNavProps {
   showHome?: boolean;
@@ -50,7 +71,7 @@ export interface HeaderNavProps {
   onToggleMobileRight?: () => void;
   instanceCount?: number;
   instancesHealthy?: boolean;
-  downloadProgress?: { count: number; percentage: number } | null;
+  downloadProgress?: HeaderDownloadProgress | null;
   warnings?: { level: 'error' | 'warning'; items: { level: 'error' | 'warning'; message: string }[] } | null;
   /** Open the shared Steward drawer without submitting a prompt. */
   onOpenSteward?: () => void;
@@ -179,6 +200,32 @@ const DownloadBadge = styled.div`
   position: relative;
   width: 28px;
   height: 28px;
+`;
+
+const DownloadTooltipList = styled.ul`
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  white-space: normal;
+`;
+
+const DownloadTooltipItem = styled.li`
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+`;
+
+const DownloadTooltipModel = styled.span`
+  overflow-wrap: anywhere;
+`;
+
+const DownloadTooltipValue = styled.span<{ $failed: boolean }>`
+  flex-shrink: 0;
+  font-family: ${({ theme }) => theme.fonts.mono};
+  color: ${({ $failed, theme }) => $failed ? theme.colors.errorOnSurface : theme.colors.textMuted};
 `;
 
 const IconToggle = styled.button<{ $active: boolean }>`
@@ -352,6 +399,45 @@ const IntegrationsIcon = () => <FiLink size={16} />;
 const ObservabilityIcon = () => <VscBug size={16} />;
 const SettingsIcon = () => <FiSettings size={16} />;
 
+/**
+ * The tooltip body for the download indicator: which models are downloading
+ * and how far along each one is. It re-renders with every store poll, so the
+ * percentages stay current while the tooltip is open.
+ */
+function DownloadTooltipContent({ progress }: { progress: HeaderDownloadProgress }) {
+  const { t } = useSkulkTranslation();
+  const items = progress.items ?? [];
+  return (
+    <div>
+      <strong>
+        {progress.count === 1
+          ? t('header.downloads.titleOne', 'Downloading 1 model ({percentage}%)', { percentage: progress.percentage })
+          : t('header.downloads.titleMany', 'Downloading {count} models ({percentage}% overall)', {
+            count: progress.count,
+            percentage: progress.percentage,
+          })}
+      </strong>
+      {items.length > 0 && (
+        <DownloadTooltipList>
+          {items.map((item) => {
+            const failed = item.status === 'failed';
+            return (
+              <DownloadTooltipItem key={item.modelId}>
+                <DownloadTooltipModel>{item.modelId}</DownloadTooltipModel>
+                <DownloadTooltipValue $failed={failed}>
+                  {failed
+                    ? t('header.downloads.failed', 'Failed')
+                    : t('header.downloads.percent', '{percentage}%', { percentage: item.percentage })}
+                </DownloadTooltipValue>
+              </DownloadTooltipItem>
+            );
+          })}
+        </DownloadTooltipList>
+      )}
+    </div>
+  );
+}
+
 function ProgressCircle({ count, percentage }: { count: number; percentage: number }) {
   const theme = useTheme() as Theme;
   const r = 10;
@@ -482,7 +568,16 @@ export function HeaderNav({
       </LeftGroup>
 
       <RightGroup>
-        {downloadProgress && <ProgressCircle count={downloadProgress.count} percentage={downloadProgress.percentage} />}
+        {downloadProgress && (
+          <InfoTooltip
+            content={<DownloadTooltipContent progress={downloadProgress} />}
+            placement="bottom"
+            delay={0}
+            triggerLabel={t('header.downloads.label', 'Model downloads in progress')}
+          >
+            <ProgressCircle count={downloadProgress.count} percentage={downloadProgress.percentage} />
+          </InfoTooltip>
+        )}
 
         {!compact && (<>
         <NavLink $active={activeRoute === 'cluster'} onClick={() => navigate('cluster')}>
