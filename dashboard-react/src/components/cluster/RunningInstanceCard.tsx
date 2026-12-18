@@ -2,6 +2,7 @@ import styled, { keyframes, css, useTheme } from 'styled-components';
 import { FiExternalLink, FiCheckCircle, FiXCircle, FiLoader, FiClock } from 'react-icons/fi';
 import { BsChatDotsFill } from 'react-icons/bs';
 import { InfoTooltip } from '../common/InfoTooltip';
+import { Spinner } from '../common/Spinner';
 import type { Theme } from '../../theme';
 import { useSkulkTranslation, type SkulkTranslate } from '../../i18n/tolgee';
 import { backendLabel, type ServingEngine } from '../../utils/servingEngine';
@@ -289,6 +290,9 @@ const StatusLabel = styled.div<{ $color: string }>`
 `;
 
 const StatusMessage = styled.div`
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-size: ${({ theme }) => theme.fontSizes.xs};
   color: ${({ theme }) => theme.colors.metadataText};
   font-style: italic;
@@ -379,7 +383,12 @@ export function RunningInstanceCard({
     ? { ...baseCfg, defaultMessage: t('instance.status.readyForEmbedding', 'Ready for embedding') }
     : baseCfg;
   const link = hfUrl(modelId);
+  const inProgress = status === 'loading' || status === 'warming_up' || status === 'shutting_down';
   const showProgress = (status === 'loading' || status === 'warming_up') && loadProgress != null;
+  // Steps with no measured progress (installing an engine, connecting,
+  // warming up, stopping) get a small spinner so the card visibly shows work
+  // in flight; a step with a progress bar already shows it moving.
+  const showSpinner = inProgress && !showProgress;
   const canChat = (status === 'ready' || status === 'running') && !isEmbedding && supportsTextChat;
 
   return (
@@ -446,7 +455,10 @@ export function RunningInstanceCard({
       <Footer>
         <div>
           <StatusLabel $color={cfg.color}>{cfg.label.toUpperCase()}</StatusLabel>
-          <StatusMessage>{statusMessage ?? cfg.defaultMessage}</StatusMessage>
+          <StatusMessage>
+            {showSpinner && <Spinner size={10} />}
+            {statusMessage ?? cfg.defaultMessage}
+          </StatusMessage>
         </div>
         {canChat && onChat && (
           <ChatBtn onClick={onChat}>
