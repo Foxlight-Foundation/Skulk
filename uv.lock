@@ -531,8 +531,8 @@ wheels = [
 
 [[package]]
 name = "foxlight-model-preservation"
-version = "0.41.0"
-source = { git = "https://github.com/Foxlight-Foundation/foxlight-model-preservation.git?rev=057256bedc170329abb639a62f334343e8068475#057256bedc170329abb639a62f334343e8068475" }
+version = "0.41.1"
+source = { git = "https://github.com/Foxlight-Foundation/foxlight-model-preservation.git?rev=b087f0d9cbae2a9d13e201be0f78918fad857d89#b087f0d9cbae2a9d13e201be0f78918fad857d89" }
 dependencies = [
     { name = "cryptography" },
     { name = "jsonschema" },
@@ -2523,7 +2523,7 @@ wheels = [
 
 [[package]]
 name = "skulk"
-version = "2.5.0"
+version = "2.5.1"
 source = { editable = "." }
 dependencies = [
     { name = "aiofiles" },
@@ -2607,7 +2607,7 @@ requires-dist = [
     { name = "ddgs", specifier = ">=9.6.1" },
     { name = "fastapi", specifier = ">=0.116.1" },
     { name = "filelock", specifier = ">=3.18.0" },
-    { name = "foxlight-model-preservation", extras = ["peer"], git = "https://github.com/Foxlight-Foundation/foxlight-model-preservation.git?rev=057256bedc170329abb639a62f334343e8068475" },
+    { name = "foxlight-model-preservation", extras = ["peer"], git = "https://github.com/Foxlight-Foundation/foxlight-model-preservation.git?rev=b087f0d9cbae2a9d13e201be0f78918fad857d89" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "huggingface-hub", specifier = ">=1.8.0" },
     { name = "hypercorn", specifier = ">=0.18.0" },

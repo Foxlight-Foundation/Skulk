@@ -424,20 +424,47 @@ This file is intentionally dense. If you find a stale fact, fix it inline rather
   hold; `card_declares_cache_geometry` marks the layouts whose signed card
   declares the geometry instead. `gguf_cache_geometry_from_header` picks the
   mapping by architecture.
-- **On-demand weights:** `runtime.served_lazy_weight_bytes` names GGUF weights
+- **On-demand weights & served runner controls:** `runtime.served_lazy_weight_bytes` names GGUF weights
   the served engine reads from disk by row. `_lazy_mode_server_args` in the
   `llama_server` runner passes `--lazy-mode on` for such a card;
   `memory_estimate.lazy_weight_bytes` returns those bytes only for a
   `llama_server-*` resolved backend, and `engine_parameter_bytes`, the planner's
-  `filter_cycles_by_memory` and the exact-create precheck subtract them. `NodeResources.llama_server_settings` carries configured slots
-  and speculation enablement. Placement copies it to served shard metadata;
-  `memory_estimate.py` charges rollback rows separately from weights/KV, and the
-  llama-server runner rejects local settings that differ from the stamp.
+  `filter_cycles_by_memory` and the exact-create precheck subtract them. `NodeResources.llama_server_settings` carries configured slots,
+  speculation enablement, and `kv_cache_type` (`skulk.yaml` / `PUT /config`
+  `inference.llama_server_kv_cache_type` or `SKULK_LLAMA_SERVER_KV_CACHE_TYPE`:
+  `f16` default omitted on wire, `q8_0` = 34/64 FP16 KV bytes, `q4_0` = 18/64,
+  adding `--flash-attn on` for quantized caches). `EngineMemorySettings` carries
+  `vllm_kv_cache_dtype` (`skulk.yaml` / `PUT /config`
+  `inference.vllm_kv_cache_dtype` or `SKULK_VLLM_KV_CACHE_DTYPE`: `auto` default
+  omitted on wire, `fp8`/`fp8_e4m3`/`fp8_e5m2` = 1/2 FP16 KV bytes for
+  `per_token_kv_bytes` and `resolve_gpu_memory_utilization`). Placement copies
+  settings to served shard metadata; `memory_estimate.py` charges rollback rows
+  separately from weights/KV, and the llama-server runner rejects local settings
+  that differ from the stamp. Stamped external-server proxy runners
+  (`llama_server-*` text + embeddings, `vllm-*`, `RpcDonorShardMetadata`,
+  `audio_cpp-*`, and `comfy-*`) are supervised in-process via
+  `InProcessRunnerHandle` and `local_mp_channel`
+  (`SKULK_INPROCESS_SERVED_RUNNERS=0` restores subprocess supervision), with
+  thread-scoped diagnostics forwarded into `ServedConcurrentDispatch` pool jobs
+  and serialized non-blocking teardown; MLX, `llama_cpp`,
+  `stable_diffusion_cpp`, native media/speech, and all pluggable engine packages
+  stay on `mp.Process`. `facts/probe.py:probe_llama_cpp` isolates `llama_cpp`
+  import/offload detection in a cached one-shot subprocess so GPU/LLVM shared
+  libraries never remain loaded in the main daemon, and
+  `utils/memory_tuning.py:apply_linux_malloc_arena_cap` bounds Linux glibc
+  per-thread arenas via `mallopt(M_ARENA_MAX, 2)` (`SKULK_MALLOC_ARENA_MAX`,
+  respecting `MALLOC_ARENA_MAX`) before Tokio/worker threads start.
   `registry_gguf_metadata.py` defines the separate signed header target.
   `TufRegistryClient` binds it to the same catalog snapshot and targets-role
   version. `registry_model_cards` retains the exact-file evidence as
   `ModelCard.registry_gguf_metadata` and projects supported structural dimensions;
   canonical cards are unchanged and full-card approvals bind the projection.
+  In-process catalog maps (`_card_cache`, `_registry_current_cards`,
+  `_offline_catalog_cards` in `model_cards.py`) use `card_store.py:CompactModelCardMap`
+  (unnamed OS-managed temporary SQLite with a 1 MiB page cache, zlib-compressed
+  JSON blobs, secondary indexes on `registry_card_id`/`artifact_repository`/`is_custom`,
+  and a bounded `SKULK_MODEL_CARD_LRU_SIZE` LRU defaulting to 128) with streaming
+  staging ingestion so catalog memory stays O(1) even at 10,000+ cards.
 
 ### Master
 
@@ -669,7 +696,7 @@ before resuming workloads.
 - **Role:** HTTP entry point; FastAPI app; OpenAI / Ollama / Claude / Responses / Skulk-native adapters; serves dashboard
 - **Lives in:** `src/skulk/api/main.py`; adapters at `src/skulk/api/adapters/`
 - **Default port:** 52415
-- **Mounts:** dashboard at `/` (skipped when the built assets are absent, e.g. a headless/non-Mac worker node with no `dashboard-react/dist`; `DASHBOARD_DIR` is then `None` and the API serves without the UI, #333); OpenAPI at `/api/openapi.json`
+- **Mounts:** dashboard at `/` (skipped when the built assets are absent, e.g. a headless/non-Mac worker node with no `dashboard-react/dist`; `DASHBOARD_DIR` is then `None` and the API serves without the UI, #333); OpenAPI at `/api/openapi.json` (served by `_CompressedOpenAPIFastAPI`, which caches the generated schema as zlib-compressed UTF-8 JSON bytes instead of retaining the ~8 MB uncompressed Python dict graph and invalidates automatically on route signature changes)
 - **Background tasks:** `_apply_state` (consumes `GLOBAL_EVENTS` and persists merged traces), `_pause_on_new_election`, `_cleanup_expired_images` (image-store TTL), `_prune_old_traces` (hourly trace janitor backed by `prune_old_trace_files`; retention via `tracing.retention_days`)
 - **Chat-completion response models:** non-streaming responses use `ChatCompletionResponse` (`object: "chat.completion"`, choices carry a complete `message`); streaming frames use `ChatCompletionChunkResponse` (`object: "chat.completion.chunk"`, choices carry a `delta`), both in `api/types/api.py`. These were one model until the harness's external-API compatibility suite caught streaming emitting the non-streaming discriminator; strict OpenAI clients validate it and reject the stream, while lenient ones read `choices[0].delta` and never notice. Keep them separate: the shared model is what allowed the drift.
 - **Third-party surface coverage:** the OpenAI, Anthropic and Ollama wire formats are contract-tested by the `external-api-compat` suite in the test harness, and a real client application is driven against them by `client-app-compat`. Wire-shape changes to these surfaces belong with a suite update.
@@ -1198,6 +1225,8 @@ before resuming workloads.
 - **Per-model engine options:** optional bounded JSON configuration (`<= 16 KiB` canonical JSON, max nesting depth `4`) stored independently of signed model cards in `State.model_engine_options` (keyed by `(model_id, backend_key)`, set or cleared by `SetModelEngineOptions` emitting `ModelEngineOptionsSet`, mirrored to `SKULK_DATA_HOME/engine-options/model-engine-options.json` by `ModelEngineOptionsRecorder`, carried across failover). Placement merges `descriptor defaults -> per-model engine options -> per-launch overrides` via `resolve_engine_options`, rejects invalid options with `PlacementSettingsInvalidError` (`code="settings_invalid"`), and stamps `engine_options` + `engine_options_digest` onto placed shards. Ordinary models and derivatives use valid descriptor defaults with zero manual setup.
 - **Eligibility & broad descriptor matching:** a package is eligible for a model via three routes: (1) direct Schema 2 descriptor matching (`engines/compatibility.py` + `classify_model_compatibility`), which extracts generic verified artifact facts (`ModelArtifactFacts`: container format, architecture, encoding/quantization, structural features, present components, exact `artifact_identity`) and matches strictly against the selected build's `descriptor.json` without requiring any curated registry row or per-model allowlist — `compatible` and `unknown` (such as unlisted families on loaders with `allow_unlisted_architectures=True`) remain eligible, while scoped technical `incompatible` contradictions exclude only that build/operation; (2) explicit `placement.compatible_backends`; or (3) a signed `supported`, `upstream_compatibility` entry in the registry support matrix (`registry_compatible_backends_for_node`). Missing, stale, differently scoped, or failed qualification records never veto a compatible model, encoding, operation, or device, and positive qualification never creates an exclusive hardware whitelist. When static compatibility is `unknown`, the worker/runner may execute optional bounded metadata-only `inspect` on protocol 2 when model files exist (`inspect_installed_engine_model` / `Runner._load_model`); any `inspect` timeout degrades to `unknown` and never invents `incompatible`. `place_instance` keeps every package off offer for a placement with a `system_role` (`without_engine_packages`). Extra intrinsic capabilities (such as `vision`) on a chat card do not block text-capable packages from serving `chat`.
 - **Admission:** weights plus the build's declared overhead. Before dispatching a load the worker asks the adapter (`ask_engine_estimate`, 10 s), checks every reported physical memory pool against live node availability (discrete GPU VRAM and host system RAM separately, counting unified/shared-memory pools once), and sends `EnginePackageNeedStated` for the admitted primary pool; the master keeps `State.engine_package_needs[runner]` and reserves the larger of that and its own estimate. The engine reports need only, never what is free.
+- **Whole-file admission:** `shared/models/package_residency.py` binds `foxlight.whole_file_v1` to an active Metal build, exact file inventory, explicit context and options. All live readers must advertise `host:whole-file-v1`. `SKULK_DISABLE_FILE_RESERVATIONS=1` disables that advertisement and the saving. The runner checks identity, disk, RAM and the engine estimate again before load.
+
 - **Load settings (`worker/runner/engine_package/request.py`):** stated outright to the adapter for both `estimate` and `load`: the stamped context window, `parallel_streams` (`1` for Protocol 1 / single-stream builds; up to the descriptor's `max_parallel_streams`, optional `SKULK_ENGINE_PACKAGE_MAX_PARALLEL_STREAMS` host cap, and `256` when a Protocol 2 build declares `multi_stream`), cache precision `default`, resolved Schema 2 `options` + `options_digest`, and `drafting`, which is the installed build's manifest claim and nothing else. A load whose applied settings differ from the stated ones fails (`settings_changed`). Requests beyond the admitted stream count wait in the runner's own queue (`ServedConcurrentDispatch` with `queue_admitted=True`, bound `MAX_WAITING_REQUESTS` = 256, the supervisor task channel's figure), oldest first; the loop keeps reading and acknowledging while slots are busy, so the worker's `start_task` never waits on it and a `CancelTask` for any waiting request is delivered and drops it promptly before it reaches the engine. A request past the bound fails at once with `WAITING_LIMIT_MESSAGE`. Multi-stream Protocol 2 builds run up to `parallel_streams` concurrent requests independently, reconfiguring the pool cleanly at `LoadModel` if the package arrived via on-demand install.
 - **Install on demand:** an offered build is placed like a built-in on-demand engine. The worker's `InstallEngine` task (`engine` = package engine name, `expected_build` = the stamped build) installs and activates exactly that build; `LoadModel` waits. The runner process starts before the install (so the model downloads meanwhile): the worker tells it the package is on its way (`RunnerSupervisor.create(engine_package_awaited=True)`), and the generic runner then reads the package at load instead of refusing an unknown engine at start. A package nobody is installing is still refused at start. The same gates apply as for built-in engines: `SKULK_NO_ENGINE_AUTOPROVISION=1`, a node that runs no models, or packages turned off.
 - **Launch contract (`engines/launch.py`):** a Python adapter runs under this node's interpreter in isolated mode with bytecode writing off; a native adapter runs directly. Environment built from nothing: `SKULK_ENGINE_ID`, `SKULK_ENGINE_LANE`, `SKULK_ENGINE_BUILD_DIGEST`, `SKULK_ENGINE_GENERATION`, `SKULK_ENGINE_EXECUTABLE`, `SKULK_ENGINE_STATE`, `SKULK_ENGINE_REQUIREMENTS` when the package pins requirements, a private home, cache and temporary directory, `PATH=/usr/bin:/bin`. Working directory is the state directory `SKULK_ENGINES_DIR/package-state/<build identity>`; the generation is never written; standard error goes to a private log capped at 8 MiB.
@@ -1892,7 +1921,7 @@ Selectable per-cluster via `inference.kv_cache_backend` config or `SKULK_KV_CACH
 | Backend | What | Trade-off |
 |---|---|---|
 | `default` | Standard MLX, fp16 | Highest memory; baseline |
-| `mlx_quantized` | Upstream MLX quantized | Lower memory, decode overhead |
+| `mlx_quantized` | Upstream MLX quantized (`BatchableQuantizedKVCache` / `BatchQuantizedKVCache`, `kv_cache_bits` in `2`/`3`/`4`/`6`/`8`) | 2×–4× lower KV memory with full `BatchGenerator` continuous batching and prefix reuse |
 | `turboquant` | Random orthogonal rotation + scalar quant | Storage savings, no decode perf benefit |
 | `turboquant_adaptive` | TurboQuant with FP16 edges | Slightly better quality |
 | `optiq` | Rotated-space attention trick | Decode-time perf benefit; falls back to default for incompatible head dims |
@@ -1909,7 +1938,7 @@ Selection logic: `src/skulk/worker/engines/mlx/cache.py::make_kv_cache`. Some ba
 |---|---|---|
 | `model_store` | `enabled`, `host`, `port`, `path` | Shared model store config; fresh per-node bootstrap values converge on the elected master's routable store endpoint |
 | `model_store.staging` | `enabled`, `node_cache_path`, `cleanup_on_deactivate` (default true; gates the lifecycle recency pass), `staging_keep_recent_gb` (default 40, warm-cache grace budget for idle copies; 0 = strict evict-on-deactivate) | Staging behavior. Lifecycle recency runs at deactivate + startup. Independent per-transaction capacity enforcement serializes exact registered artifact admission and transfer, protects active base-plus-companion work and live runners, and may override the grace budget to fit only the additional physical allocation plus 10 GiB OS headroom, even when lifecycle cleanup is off. Store-delete (`EvictStagedModel`) and `POST /store/purge-staging` remain separate unconditional paths |
-| `inference` | `kv_cache_backend`, `served_context_tokens` (default 32768, 256 to 1,048,576) | KV cache selection; the context window llama-server, in-process llama.cpp and vLLM placements get when the placement names none (read by the master at placement time from the converged config; MLX is unaffected) |
+| `inference` | `kv_cache_backend`, `kv_cache_bits` (`2`, `3`, `4`, `6`, or `8` for `mlx_quantized`), `llama_server_kv_cache_type`, `vllm_kv_cache_dtype`, `served_context_tokens` (default 32768, 256 to 1,048,576) | KV cache selection and opt-in quantization; the context window llama-server, in-process llama.cpp and vLLM placements get when the placement names none (read by the master at placement time from the converged config; MLX is unaffected) |
 | `engines` | `packages_enabled` (default true), `package_channel` (`stable` default, or `candidate`) | Whether nodes use engine packages at all, and whether they also install builds still being tested. Cluster-synced; each worker re-reads them every 60 seconds. An absent section means the defaults and is not written until a person changes one |
 | `logging` | `enabled`, `ingest_url` | Centralized logging opt-in |
 | `tracing` | `retention_days` | Saved-trace retention for the API janitor (default 3 days; 0 disables pruning) |

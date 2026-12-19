@@ -1,11 +1,13 @@
 import contextlib
 import multiprocessing as mp
+import queue
+import threading
+from collections import deque
 from dataclasses import dataclass, field
 from math import inf
-from multiprocessing.synchronize import Event
 from queue import Empty, Full
 from types import TracebackType
-from typing import Any, Final, Self
+from typing import Any, Final, Protocol, Self, cast
 
 from anyio import (
     CapacityLimiter,
@@ -101,8 +103,43 @@ class _MpEndOfStream:
     pass
 
 
+class _QueueLike[T](Protocol):
+    def put(self, obj: T, block: bool = True, timeout: float | None = None) -> None: ...
+    def put_nowait(self, obj: T) -> None: ...
+    def get(self, block: bool = True, timeout: float | None = None) -> T: ...
+    def close(self) -> None: ...
+    def join_thread(self) -> None: ...
+
+
+class _EventLike(Protocol):
+    def is_set(self) -> bool: ...
+    def set(self) -> None: ...
+
+
+class _LocalQueue[T]:
+    """Thread-safe in-process queue matching the ``mp.Queue`` surface without pickling."""
+
+    def __init__(self, maxsize: int = 0) -> None:
+        self._q: queue.Queue[T] = queue.Queue(maxsize=maxsize)
+
+    def put(self, obj: T, block: bool = True, timeout: float | None = None) -> None:
+        self._q.put(obj, block=block, timeout=timeout)
+
+    def put_nowait(self, obj: T) -> None:
+        self._q.put_nowait(obj)
+
+    def get(self, block: bool = True, timeout: float | None = None) -> T:
+        return self._q.get(block=block, timeout=timeout)
+
+    def close(self) -> None:
+        return None
+
+    def join_thread(self) -> None:
+        return None
+
+
 class MpState[T]:
-    def __init__(self, max_buffer_size: float):
+    def __init__(self, max_buffer_size: float, *, in_process: bool = False):
         if max_buffer_size == inf:
             max_buffer_size = 0
         assert isinstance(max_buffer_size, int), (
@@ -110,12 +147,20 @@ class MpState[T]:
         )
 
         self.max_buffer_size: float = max_buffer_size
-        self.buffer: mp.Queue[T | _MpEndOfStream] = mp.Queue(max_buffer_size)
-        self.closed: Event = mp.Event()
+        if in_process:
+            self.buffer: _QueueLike[T | _MpEndOfStream] = _LocalQueue(max_buffer_size)
+            self.closed: _EventLike = threading.Event()
+        else:
+            self.buffer = cast(
+                _QueueLike[T | _MpEndOfStream], mp.Queue(max_buffer_size)
+            )
+            self.closed = cast(_EventLike, mp.Event())
 
-    def __getstate__(self):
-        d = self.__dict__.copy()
+    def __getstate__(self) -> dict[str, object]:
+        d = cast(dict[str, object], self.__dict__.copy())
         d.pop("__orig_class__", None)
+        d.pop("_pending", None)
+        d.pop("_receive_limiter", None)
         return d
 
 
@@ -192,6 +237,9 @@ end-of-stream marker. The sender sets the shared closed flag before its feeder
 thread writes the marker, so the marker, and anything queued just before it,
 can still be in flight when the flag becomes visible."""
 
+_MP_ASYNC_BATCH_LIMIT: Final = 32
+"""Maximum queued items drained per ``to_thread`` wakeup in ``MpReceiver``."""
+
 
 @dataclass(eq=False)
 class MpReceiver[T]:
@@ -205,6 +253,19 @@ class MpReceiver[T]:
     """
 
     _state: MpState[T] = field()
+    # Local-only async receive cache (never pickled across spawn boundaries).
+    _pending: deque[T | _MpEndOfStream] = field(
+        default_factory=deque, init=False, repr=False
+    )
+    _receive_limiter: CapacityLimiter | None = field(
+        default=None, init=False, repr=False
+    )
+
+    def _ensure_local_state(self) -> None:
+        if not hasattr(self, "_pending"):
+            self._pending = deque()
+        if not hasattr(self, "_receive_limiter"):
+            self._receive_limiter = None
 
     def _unwrap(self, item: T | _MpEndOfStream) -> T:
         if isinstance(item, _MpEndOfStream):
@@ -221,6 +282,9 @@ class MpReceiver[T]:
         return self._unwrap(item)
 
     def receive_nowait(self) -> T:
+        self._ensure_local_state()
+        if self._pending:
+            return self._unwrap(self._pending.popleft())
         # The shared closed flag ends the stream only once delivered items are
         # drained. A sender closes right after its last sends, and checking the
         # flag first dropped items it had already delivered: a runner's final
@@ -237,6 +301,9 @@ class MpReceiver[T]:
         return self._unwrap(item)
 
     def receive(self) -> T:
+        self._ensure_local_state()
+        if self._pending:
+            return self._unwrap(self._pending.popleft())
         try:
             item = self._state.buffer.get(block=False)
         except Empty:
@@ -253,6 +320,39 @@ class MpReceiver[T]:
             raise ClosedResourceError from None
         return self._unwrap(item)
 
+    def _receive_batch_blocking(self) -> list[T | _MpEndOfStream]:
+        """Block for one item, then non-blockingly drain up to ``_MP_ASYNC_BATCH_LIMIT``."""
+        try:
+            first: T | _MpEndOfStream = self._state.buffer.get(block=False)
+        except Empty:
+            if self._state.closed.is_set():
+                try:
+                    first = self._state.buffer.get(
+                        block=True, timeout=_CLOSED_DRAIN_SECONDS
+                    )
+                except (Empty, TypeError, OSError, ValueError):
+                    raise ClosedResourceError from None
+            else:
+                try:
+                    first = self._state.buffer.get()
+                except (TypeError, OSError, ValueError):
+                    raise ClosedResourceError from None
+        except ValueError:
+            raise ClosedResourceError from None
+
+        batch: list[T | _MpEndOfStream] = [first]
+        if isinstance(first, _MpEndOfStream):
+            return batch
+        for _ in range(_MP_ASYNC_BATCH_LIMIT - 1):
+            try:
+                nxt: T | _MpEndOfStream = self._state.buffer.get(block=False)
+            except (Empty, TypeError, OSError, ValueError):
+                break
+            batch.append(nxt)
+            if isinstance(nxt, _MpEndOfStream):
+                break
+        return batch
+
     def receive_timeout(self, timeout: float) -> T:
         """Blocking receive that gives up after ``timeout`` seconds.
 
@@ -261,6 +361,9 @@ class MpReceiver[T]:
         a runner health-checking its subprocess between tasks) without busy
         polling. A closed channel still delivers what its sender sent first.
         """
+        self._ensure_local_state()
+        if self._pending:
+            return self._unwrap(self._pending.popleft())
         try:
             item = self._state.buffer.get(block=False)
         except Empty:
@@ -278,9 +381,25 @@ class MpReceiver[T]:
         return self._unwrap(item)
 
     async def receive_async(self) -> T:
-        return await to_thread.run_sync(
-            self.receive, limiter=CapacityLimiter(1), abandon_on_cancel=True
+        self._ensure_local_state()
+        # Fast path: deliver buffered or already-queued items without a worker-thread hop.
+        if self._pending:
+            return self._unwrap(self._pending.popleft())
+        if not self._state.closed.is_set():
+            try:
+                return self.receive_nowait()
+            except WouldBlock:
+                pass
+        if self._receive_limiter is None:
+            self._receive_limiter = CapacityLimiter(1)
+        batch = await to_thread.run_sync(
+            self._receive_batch_blocking,
+            limiter=self._receive_limiter,
+            abandon_on_cancel=True,
         )
+        if len(batch) > 1:
+            self._pending.extend(batch[1:])
+        return self._unwrap(batch[0])
 
     def close(self) -> None:
         if not self._state.closed.is_set():
@@ -349,9 +468,11 @@ class MpReceiver[T]:
             out.extend(self.collect())
         return out
 
-    def __getstate__(self):
-        d = self.__dict__.copy()
+    def __getstate__(self) -> dict[str, object]:
+        d = cast(dict[str, object], self.__dict__.copy())
         d.pop("__orig_class__", None)
+        d.pop("_pending", None)
+        d.pop("_receive_limiter", None)
         return d
 
 
@@ -379,4 +500,20 @@ class mp_channel[T]:  # noqa: N801
                 "max_buffer_size must be either an integer or math.inf. 0-sized buffers are not supported by multiprocessing"
             )
         state = MpState[T](max_buffer_size)
+        return MpSender(_state=state), MpReceiver(_state=state)
+
+
+class local_mp_channel[T]:  # noqa: N801
+    """Create a zero-pickle in-process channel pair matching ``mp_channel``."""
+
+    def __new__(cls, max_buffer_size: float = inf) -> tuple[MpSender[T], MpReceiver[T]]:
+        if (
+            max_buffer_size == 0
+            or max_buffer_size != inf
+            and not isinstance(max_buffer_size, int)
+        ):
+            raise ValueError(
+                "max_buffer_size must be either an integer or math.inf. 0-sized buffers are not supported"
+            )
+        state = MpState[T](max_buffer_size, in_process=True)
         return MpSender(_state=state), MpReceiver(_state=state)

@@ -6,6 +6,7 @@ from typing import Final, Literal, final
 from pydantic import Field
 
 from skulk.shared.backends import memory_settings_key, package_engine_of
+from skulk.shared.models.package_residency import FileReservation
 from skulk.utils.pydantic_ext import FrozenModel
 
 CacheBackend = Literal[
@@ -20,10 +21,36 @@ CACHE_BACKENDS: tuple[CacheBackend, ...] = (
 )
 
 VLLM_DEFAULT_MAX_CONCURRENT_REQUESTS: Final = 32
+VllmKvCacheDtype = Literal["auto", "fp8", "fp8_e4m3", "fp8_e5m2"]
+VLLM_KV_CACHE_DTYPES: Final[tuple[VllmKvCacheDtype, ...]] = (
+    "auto",
+    "fp8",
+    "fp8_e4m3",
+    "fp8_e5m2",
+)
+VLLM_DEFAULT_KV_CACHE_DTYPE: Final[VllmKvCacheDtype] = "auto"
+VLLM_KV_CACHE_DTYPE_ENV: Final = "SKULK_VLLM_KV_CACHE_DTYPE"
 
 
 def _is_none(value: object) -> bool:
     return value is None
+
+
+def _is_default_vllm_kv_dtype(value: object) -> bool:
+    return value == VLLM_DEFAULT_KV_CACHE_DTYPE
+
+
+def vllm_kv_scale(fp16_bytes: int, kv_cache_dtype: VllmKvCacheDtype) -> int:
+    """Scale FP16/BF16 attention KV bytes for vLLM FP8 KV caches.
+
+    FP8 stores 1 byte per element instead of 2 bytes (50% KV reduction),
+    rounded up so admission and ``--gpu-memory-utilization`` never underestimate.
+    """
+    if fp16_bytes <= 0 or kv_cache_dtype == "auto":
+        return fp16_bytes
+    return (fp16_bytes + 1) // 2
+
+
 VLLM_MAX_CONCURRENT_REQUESTS_ENV: Final = "SKULK_VLLM_MAX_CONCURRENT_REQUESTS"
 
 
@@ -36,6 +63,11 @@ class EngineMemorySettings(FrozenModel):
     Bit widths describe quantizer precision; they do not imply packed storage.
     """
 
+    file_reservation: FileReservation | None = Field(
+        default=None,
+        exclude_if=_is_none,
+        description="One exact signed whole-file reservation, only on admitted shards.",
+    )
     cache_backend: CacheBackend = Field(
         default="default",
         description="Effective cache implementation, after runner fallback for unknown selectors.",
@@ -73,6 +105,11 @@ class EngineMemorySettings(FrozenModel):
         ge=1,
         description="Effective vLLM sequence/admission limit, used for native MTP workspace sizing; ignored by other engines.",
     )
+    vllm_kv_cache_dtype: VllmKvCacheDtype = Field(
+        default=VLLM_DEFAULT_KV_CACHE_DTYPE,
+        exclude_if=_is_default_vllm_kv_dtype,
+        description="Effective vLLM --kv-cache-dtype (auto or fp8 variant); omitted on the wire at default auto.",
+    )
     package_overhead_bytes: int | None = Field(
         default=None,
         ge=0,
@@ -95,11 +132,23 @@ def resolve_engine_memory_settings(
     """
     if engine == "vllm":
         try:
-            capacity = int(environment.get(VLLM_MAX_CONCURRENT_REQUESTS_ENV, "") or VLLM_DEFAULT_MAX_CONCURRENT_REQUESTS)
+            capacity = int(
+                environment.get(VLLM_MAX_CONCURRENT_REQUESTS_ENV, "")
+                or VLLM_DEFAULT_MAX_CONCURRENT_REQUESTS
+            )
         except ValueError:
             capacity = VLLM_DEFAULT_MAX_CONCURRENT_REQUESTS
+        raw_dtype = environment.get(VLLM_KV_CACHE_DTYPE_ENV, "").strip().lower()
+        kv_dtype: VllmKvCacheDtype = VLLM_DEFAULT_KV_CACHE_DTYPE
+        for candidate in VLLM_KV_CACHE_DTYPES:
+            if candidate == raw_dtype:
+                kv_dtype = candidate
+                break
         return EngineMemorySettings(
-            vllm_max_concurrent_requests=capacity if capacity > 0 else VLLM_DEFAULT_MAX_CONCURRENT_REQUESTS
+            vllm_max_concurrent_requests=capacity
+            if capacity > 0
+            else VLLM_DEFAULT_MAX_CONCURRENT_REQUESTS,
+            vllm_kv_cache_dtype=kv_dtype,
         )
     if engine != "mlx":
         return EngineMemorySettings()
@@ -162,9 +211,7 @@ def backend_engine_memory_settings(
     overhead = package_overhead_bytes.get(backend)
     if overhead is not None and package_engine_of(backend) is not None:
         return engine_package_memory_settings(overhead)
-    return observe_engine_memory_settings(
-        environment, engine=backend.split("-", 1)[0]
-    )
+    return observe_engine_memory_settings(environment, engine=backend.split("-", 1)[0])
 
 
 def node_engine_memory_settings(

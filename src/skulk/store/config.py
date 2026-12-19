@@ -68,6 +68,7 @@ Example ``skulk.yaml``::
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import socket
@@ -79,9 +80,21 @@ from typing import Final, Literal, cast, final
 
 import yaml
 from loguru import logger
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, ValidationError, field_validator, model_validator
 
 from skulk.shared.constants import SKULK_DATA_HOME, SKULK_HOME_IS_SET
+from skulk.shared.models.engine_memory_settings import (
+    VLLM_DEFAULT_KV_CACHE_DTYPE,
+    VLLM_KV_CACHE_DTYPE_ENV,
+    VLLM_KV_CACHE_DTYPES,
+    VllmKvCacheDtype,
+)
+from skulk.shared.models.llama_server_settings import (
+    LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE,
+    LLAMA_SERVER_KV_CACHE_TYPE_ENV,
+    LLAMA_SERVER_KV_CACHE_TYPES,
+    LlamaServerKvCacheType,
+)
 from skulk.shared.models.memory_estimate import (
     MAX_REQUESTED_CONTEXT_TOKENS,
     MIN_REQUESTED_CONTEXT_TOKENS,
@@ -164,9 +177,7 @@ def stamp_hf_token_provenance() -> None:
     every ``/admin/restart`` and block rotation forever.
     """
     if HF_TOKEN_USER_SET_MARKER not in os.environ:
-        os.environ[HF_TOKEN_USER_SET_MARKER] = (
-            "1" if "HF_TOKEN" in os.environ else ""
-        )
+        os.environ[HF_TOKEN_USER_SET_MARKER] = "1" if "HF_TOKEN" in os.environ else ""
 
 
 def promote_hf_token(value: object, *, source: str) -> bool:
@@ -393,7 +404,9 @@ class ModelStoreConfig(FrozenModel):
         Settings API's pre-persist check. Disagreement is loud by doctrine;
         running without a store is spelled ``enabled: false``.
         """
-        if self.enabled and (not self.store_host.strip() or not self.store_path.strip()):
+        if self.enabled and (
+            not self.store_host.strip() or not self.store_path.strip()
+        ):
             raise ValueError(
                 "model_store.enabled is true but "
                 + ("store_host" if not self.store_host.strip() else "store_path")
@@ -599,9 +612,13 @@ class ModelTrustConfig(FrozenModel):
     def validate_approved_remote_code_identities(cls, values: list[str]) -> list[str]:
         """Validate, deduplicate, and deterministically order trust identities."""
         identity_pattern = re.compile(r"^(?:card|local)_[a-z2-7]{52}$")
-        invalid = [value for value in values if identity_pattern.fullmatch(value) is None]
+        invalid = [
+            value for value in values if identity_pattern.fullmatch(value) is None
+        ]
         if invalid:
-            raise ValueError("model trust identities must be immutable card_ or local_ ids")
+            raise ValueError(
+                "model trust identities must be immutable card_ or local_ ids"
+            )
         return sorted(set(values))
 
 
@@ -819,12 +836,103 @@ class TracingConfig(FrozenModel):
     retention_days: int = 3
 
 
+_LLAMA_SERVER_KV_USER_SET_ENV: Final = "_SKULK_LLAMA_SERVER_KV_USER_SET"
+_VLLM_KV_USER_SET_ENV: Final = "_SKULK_VLLM_KV_USER_SET"
+_MLX_KV_BITS_ENV: Final = "SKULK_KV_CACHE_BITS"
+_MLX_KV_BITS_USER_SET_ENV: Final = "_SKULK_KV_BITS_USER_SET"
+_VALID_MLX_KV_BITS: Final[tuple[int, ...]] = (2, 3, 4, 6, 8)
+MlxKvCacheBits = Literal[2, 3, 4, 6, 8]
+
+
+def stamp_served_kv_env_provenance() -> None:
+    """Record whether KV-quantization env vars were supplied by the operator at launch.
+
+    Preserves inherited provenance markers across in-place ``os.execv`` restarts
+    so config-promoted values continue to converge on cluster sync while
+    operator-exported launch overrides are never overwritten.
+    """
+    if _LLAMA_SERVER_KV_USER_SET_ENV not in os.environ:
+        os.environ[_LLAMA_SERVER_KV_USER_SET_ENV] = (
+            "1" if LLAMA_SERVER_KV_CACHE_TYPE_ENV in os.environ else ""
+        )
+    if _VLLM_KV_USER_SET_ENV not in os.environ:
+        os.environ[_VLLM_KV_USER_SET_ENV] = (
+            "1" if VLLM_KV_CACHE_DTYPE_ENV in os.environ else ""
+        )
+    if _MLX_KV_BITS_USER_SET_ENV not in os.environ:
+        os.environ[_MLX_KV_BITS_USER_SET_ENV] = (
+            "1" if _MLX_KV_BITS_ENV in os.environ else ""
+        )
+
+
+def apply_served_kv_config_to_env(
+    inference: "Mapping[str, object] | InferenceConfig | None",
+) -> None:
+    """Promote KV quantization settings (served engines and MLX bits) into env.
+
+    Replacement-style config updates (``PUT /config`` and cluster
+    ``SyncConfig``) omit fields that return to their schema defaults; missing
+    or ``None`` keys therefore resolve to defaults (clearing previously
+    config-promoted env values). Operator-supplied launch overrides stamped by
+    ``stamp_served_kv_env_provenance()`` are never modified. Unrecognized
+    non-empty values are ignored.
+    """
+    if isinstance(inference, InferenceConfig):
+        raw_llama: object = inference.llama_server_kv_cache_type
+        raw_vllm: object = inference.vllm_kv_cache_dtype
+        raw_mlx_bits: object = inference.kv_cache_bits
+    elif inference is None:
+        raw_llama = LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE
+        raw_vllm = VLLM_DEFAULT_KV_CACHE_DTYPE
+        raw_mlx_bits = None
+    else:
+        raw_llama = inference.get("llama_server_kv_cache_type")
+        if raw_llama is None:
+            raw_llama = LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE
+        raw_vllm = inference.get("vllm_kv_cache_dtype")
+        if raw_vllm is None:
+            raw_vllm = VLLM_DEFAULT_KV_CACHE_DTYPE
+        raw_mlx_bits = inference.get("kv_cache_bits")
+
+    if (
+        isinstance(raw_llama, str)
+        and raw_llama in LLAMA_SERVER_KV_CACHE_TYPES
+        and not os.environ.get(_LLAMA_SERVER_KV_USER_SET_ENV)
+    ):
+        if raw_llama == LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE:
+            os.environ.pop(LLAMA_SERVER_KV_CACHE_TYPE_ENV, None)
+        else:
+            os.environ[LLAMA_SERVER_KV_CACHE_TYPE_ENV] = raw_llama
+    if (
+        isinstance(raw_vllm, str)
+        and raw_vllm in VLLM_KV_CACHE_DTYPES
+        and not os.environ.get(_VLLM_KV_USER_SET_ENV)
+    ):
+        if raw_vllm == VLLM_DEFAULT_KV_CACHE_DTYPE:
+            os.environ.pop(VLLM_KV_CACHE_DTYPE_ENV, None)
+        else:
+            os.environ[VLLM_KV_CACHE_DTYPE_ENV] = raw_vllm
+    if not os.environ.get(_MLX_KV_BITS_USER_SET_ENV):
+        if raw_mlx_bits is None:
+            os.environ.pop(_MLX_KV_BITS_ENV, None)
+        elif (
+            isinstance(raw_mlx_bits, int)
+            and not isinstance(raw_mlx_bits, bool)
+            and raw_mlx_bits in _VALID_MLX_KV_BITS
+        ):
+            os.environ[_MLX_KV_BITS_ENV] = str(raw_mlx_bits)
+
+
 @final
 class InferenceConfig(FrozenModel):
     """Inference-related configuration.
 
     Attributes:
-        kv_cache_backend: KV cache backend to use.
+        kv_cache_backend: MLX KV cache backend to use.
+        llama_server_kv_cache_type: GGML KV cache quantization type for
+            ``llama-server`` (``f16``, ``q8_0``, or ``q4_0``).
+        vllm_kv_cache_dtype: KV cache dtype for ``vLLM`` (``auto``, ``fp8``,
+            ``fp8_e4m3``, or ``fp8_e5m2``).
         served_context_tokens: Fleet default context window for engines that
             reserve their whole KV cache at load (llama-server, in-process
             llama.cpp, vLLM) when a placement names none.
@@ -833,6 +941,30 @@ class InferenceConfig(FrozenModel):
     kv_cache_backend: Literal[
         "default", "mlx_quantized", "turboquant", "turboquant_adaptive", "optiq"
     ] = "default"
+    kv_cache_bits: MlxKvCacheBits | None = Field(
+        default=None,
+        description=(
+            "Quantization bit width (2, 3, 4, 6, or 8) for MLX when "
+            "kv_cache_backend is 'mlx_quantized'. Supported in both "
+            "BatchGenerator (continuous batching) and SequentialGenerator."
+        ),
+    )
+    llama_server_kv_cache_type: LlamaServerKvCacheType = Field(
+        default=LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE,
+        description=(
+            "GGML KV-cache quantization type for llama-server (f16, q8_0, or "
+            "q4_0). Quantized caches enable --flash-attn on and reduce KV RAM "
+            "by ~47% (q8_0) or ~72% (q4_0) in lockstep with placement admission."
+        ),
+    )
+    vllm_kv_cache_dtype: VllmKvCacheDtype = Field(
+        default=VLLM_DEFAULT_KV_CACHE_DTYPE,
+        description=(
+            "KV-cache dtype passed to vLLM --kv-cache-dtype (auto, fp8, "
+            "fp8_e4m3, or fp8_e5m2). FP8 halves KV RAM and shrinks vLLM's "
+            "placement-sized --gpu-memory-utilization share."
+        ),
+    )
     served_context_tokens: int = Field(
         default=SERVED_CONTEXT_DEFAULT_TOKENS,
         ge=MIN_REQUESTED_CONTEXT_TOKENS,
@@ -883,6 +1015,198 @@ _BOOTSTRAP_CONFIG_HEADER: Final = """\
 # them on the elected master's store. Set an explicit shared store_host on
 # every node to override that choice (see the Model Store page in the docs).
 """
+
+
+FIRST_START_CONFIG_MARKER: Final = _BOOTSTRAP_CONFIG_HEADER.splitlines()[0]
+"""First line of the header Skulk writes into a ``skulk.yaml`` nobody configured.
+
+Its presence, with a matching :data:`_FIRST_START_DIGEST_PREFIX` line, marks
+settings with first-start origin: written by Skulk itself at first start, or
+adopted from another first-start node, and never changed by a person. Cluster
+config payloads carry the same lines as leading YAML comments, which older
+builds ignore, so receivers can tell first-start settings apart without a
+schema or wire change."""
+
+_FIRST_START_DIGEST_PREFIX: Final = "# first-start settings digest: "
+"""Comment line holding the SHA-256 of the settings below it. Any edit to the
+settings, by hand or by Skulk, changes them away from this digest, so an edited
+file reads as configured even when its header comments were kept."""
+
+_INSTALLER_FIRST_START_MARKER: Final = (
+    "# Generated by install.sh: bootstrap model-store defaults"
+)
+"""First line of the ``skulk.yaml`` that ``install.sh`` writes on a fresh box.
+
+That file holds the same single-node store the runtime writes and carries no
+digest, so it counts as first-start while it still holds only that store."""
+
+
+def _holds_only_the_first_start_store(config_text: str) -> bool:
+    """Whether YAML holds exactly the store this machine set up at first start.
+
+    Files without a digest count as first-start only when they hold nothing
+    but the default model store, naming this machine as its host, on the
+    default port, in one of the two default store folders. That covers the
+    file an earlier release wrote at first start, the one ``install.sh``
+    writes, and the comment-free copy an earlier release left behind after a
+    lone node applied its own store broadcast (every other store setting at
+    its default, the HTTP host resolved to an address). Anything else is
+    somebody's choice and stays configured.
+    """
+    try:
+        decoded = cast(object, yaml.safe_load(config_text))
+        if not isinstance(decoded, dict):
+            return False
+        config = SkulkConfig.model_validate(decoded)
+    except (yaml.YAMLError, ValidationError, ValueError):
+        return False
+    store = config.model_store
+    # Earlier releases also wrote an empty legacy trust section on their own
+    # (snapshot hydration), so an empty one is still nobody's choice.
+    automatic_trust = config.model_trust is None or (
+        config.model_trust == ModelTrustConfig()
+    )
+    if (
+        store is None
+        or not automatic_trust
+        or any(
+            getattr(config, name) is not None
+            for name in SkulkConfig.model_fields
+            if name not in ("model_store", "model_trust")
+        )
+    ):
+        return False
+    default_paths = {
+        str(SKULK_DATA_HOME / BOOTSTRAP_STORE_DIRECTORY_NAME),
+        str(Path.home() / ".skulk" / BOOTSTRAP_STORE_DIRECTORY_NAME),
+    }
+    first_start_store = ModelStoreConfig(
+        store_host=store.store_host,
+        store_http_host=store.store_http_host,
+        store_port=DEFAULT_MODEL_STORE_PORT,
+        store_path=store.store_path,
+    )
+    return (
+        store == first_start_store
+        and _normalize_hostname(store.store_host)
+        in hostname_aliases(socket.gethostname())
+        and store.store_path in default_paths
+    )
+
+
+def _first_start_digest(body: str) -> str:
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+_CONFIGURED_SETTINGS_MARKER: Final = "# Skulk settings origin: configured"
+"""First line of a ``skulk.yaml`` whose settings somebody chose.
+
+Written by a Settings save and by adopting configured settings from the
+cluster, and kept by automatic writes. Only a file with neither this line nor
+the first-start header (one an earlier release wrote) is judged by content."""
+
+
+def config_text_is_first_start(config_text: str) -> bool:
+    """Return whether a sync payload carries untouched first-start settings.
+
+    The text must begin with :data:`FIRST_START_CONFIG_MARKER`, only that
+    header may precede the digest line, and the digest must match the settings
+    below it. Payloads are judged by this marker alone, so a real Settings
+    change that happens to look like defaults is never refused.
+
+    Args:
+        config_text: Raw YAML text, comments included.
+
+    Returns:
+        True for marked, untouched first-start settings.
+    """
+    if not config_text.lstrip().startswith(FIRST_START_CONFIG_MARKER):
+        return False
+    for line in config_text.splitlines(keepends=True):
+        if line.startswith(_FIRST_START_DIGEST_PREFIX):
+            head, body = config_text.split(line, 1)
+            # Only the header may precede the digest: a setting slipped in
+            # above it would otherwise escape the digest.
+            if head.lstrip() != _BOOTSTRAP_CONFIG_HEADER:
+                return False
+            recorded = line[len(_FIRST_START_DIGEST_PREFIX) :].strip()
+            return recorded == _first_start_digest(body)
+    return False
+
+
+def _local_text_is_first_start(config_text: str) -> bool:
+    """Classify this node's own ``skulk.yaml`` text by its recorded origin.
+
+    A configured marker means configured, and a first-start header with a
+    digest is judged by that digest (an edit that broke it is configured). A
+    file that records no origin came from an earlier release or from
+    ``install.sh``; it is first-start only while it holds nothing but the
+    store first start set up on this machine (see
+    :func:`_holds_only_the_first_start_store`).
+    """
+    stripped = config_text.lstrip()
+    if stripped.startswith(_CONFIGURED_SETTINGS_MARKER):
+        return False
+    if any(
+        line.startswith(_FIRST_START_DIGEST_PREFIX) for line in config_text.splitlines()
+    ):
+        return config_text_is_first_start(config_text)
+    return _holds_only_the_first_start_store(config_text)
+
+
+def local_config_is_first_start(path: Path | None = None) -> bool:
+    """Return whether this node's ``skulk.yaml`` still has first-start origin.
+
+    A missing file counts as first-start: the node has no settings to protect.
+    An unreadable one does not, so a node that cannot tell keeps refusing
+    first-start settings rather than risk losing configured ones.
+
+    Args:
+        path: Config path override; defaults to :func:`resolve_config_path`.
+    """
+    if path is None:
+        path = resolve_config_path()
+    try:
+        if not path.exists():
+            return True
+        return _local_text_is_first_start(path.read_text(encoding="utf-8"))
+    except OSError:
+        return False
+
+
+def mark_first_start_config(config_yaml: str) -> str:
+    """Prefix serialized settings with the first-start header.
+
+    Args:
+        config_yaml: YAML produced from a first-start node's settings.
+
+    Returns:
+        The same YAML, marked as first-start for receivers and for disk.
+    """
+    return (
+        _BOOTSTRAP_CONFIG_HEADER
+        + _FIRST_START_DIGEST_PREFIX
+        + _first_start_digest(config_yaml)
+        + "\n"
+        + config_yaml
+    )
+
+
+def refuses_first_start_config(config_yaml: str, path: Path | None = None) -> bool:
+    """Whether a received payload must not replace this node's settings.
+
+    Settings nobody configured never overwrite settings somebody did: a
+    first-start payload is refused when this node's own file is not
+    first-start. Two first-start nodes still converge (so a brand-new fleet
+    shares one store), and configured settings are adopted everywhere.
+
+    Args:
+        config_yaml: Received payload text.
+        path: Local config path override.
+    """
+    return config_text_is_first_start(config_yaml) and not local_config_is_first_start(
+        path
+    )
 
 
 def bootstrap_model_store_config() -> ModelStoreConfig:
@@ -939,7 +1263,7 @@ def write_bootstrap_config_if_absent(
         },
         sort_keys=False,
     )
-    write_skulk_config_atomic(path, _BOOTSTRAP_CONFIG_HEADER + body)
+    write_skulk_config_atomic(path, mark_first_start_config(body))
     return store
 
 
@@ -1019,12 +1343,21 @@ def write_skulk_config_atomic(path: Path, config_yaml: str) -> None:
 def update_skulk_config_atomic(
     path: Path,
     update: Callable[[dict[str, object]], dict[str, object]],
+    *,
+    first_start: bool | None = None,
 ) -> dict[str, object]:
     """Read, transform, and atomically replace cluster config under one lock.
 
     Args:
         path: Destination ``skulk.yaml`` path.
         update: Pure transformation receiving the current YAML object.
+        first_start: Settings origin to record (see
+            :func:`refuses_first_start_config`). ``None``, for automatic
+            writes, keeps the file's current origin. ``False`` records the
+            settings as configured (:data:`_CONFIGURED_SETTINGS_MARKER`): a
+            person saved them, or configured settings arrived from the
+            cluster. ``True`` keeps them first-start: they came from another
+            first-start node.
 
     Returns:
         The complete object written to disk.
@@ -1035,16 +1368,18 @@ def update_skulk_config_atomic(
     """
     with _CONFIG_UPDATE_LOCK:
         current: dict[str, object] = {}
+        # A missing file counts as first-start (see local_config_is_first_start).
+        keep_first_start = True if first_start is None else first_start
         if path.exists():
-            decoded = yaml.safe_load(path.read_text(encoding="utf-8"))
+            current_text = path.read_text(encoding="utf-8")
+            if first_start is None:
+                keep_first_start = _local_text_is_first_start(current_text)
+            decoded = yaml.safe_load(current_text)
             if decoded is not None:
                 if not isinstance(decoded, dict):
                     raise ValueError("Skulk config must be a YAML object")
                 decoded_mapping = cast("Mapping[object, object]", decoded)
-                current = {
-                    str(key): value
-                    for key, value in decoded_mapping.items()
-                }
+                current = {str(key): value for key, value in decoded_mapping.items()}
         updated = update(current)
         # Leave unset sections out of the file (see without_unset_sections).
         written = cast("dict[str, object]", without_unset_sections(updated))
@@ -1053,6 +1388,10 @@ def update_skulk_config_atomic(
             default_flow_style=False,
             sort_keys=False,
         )
+        if keep_first_start:
+            config_yaml = mark_first_start_config(config_yaml)
+        else:
+            config_yaml = f"{_CONFIGURED_SETTINGS_MARKER}\n{config_yaml}"
         _write_skulk_config_atomic_unlocked(path, config_yaml)
         # Callers broadcast this, so it must be what was written: returning
         # the unfiltered mapping would send unset sections back out as null.

@@ -1,18 +1,26 @@
 """Coverage for resource telemetry from nodes started without a worker."""
 
 import anyio
+import pytest
 
 from skulk.main import (
     _publish_management_node_resources,  # pyright: ignore[reportPrivateUsage]
 )
+from skulk.shared.models.package_residency import RESERVATION_READER
 from skulk.shared.types.common import NodeId
 from skulk.shared.types.profiling import NodeResources
 from skulk.shared.types.telemetry import NodeTelemetry
 from skulk.utils.channels import channel
 
 
-async def test_management_node_advertises_transport_without_placement() -> None:
+@pytest.mark.parametrize("disabled", [False, True])
+async def test_management_node_advertises_transport_without_placement(
+    monkeypatch: pytest.MonkeyPatch, disabled: bool
+) -> None:
     """A no-worker node remains visible to transport checks but not placement."""
+    monkeypatch.delenv("SKULK_DISABLE_FILE_RESERVATIONS", raising=False)
+    if disabled:
+        monkeypatch.setenv("SKULK_DISABLE_FILE_RESERVATIONS", "1")
     telemetry_send, telemetry_recv = channel[NodeTelemetry]()
 
     with anyio.fail_after(30):
@@ -33,6 +41,7 @@ async def test_management_node_advertises_transport_without_placement() -> None:
             assert telemetry.info.api_available is True
             assert telemetry.info.participation == "management"
             assert telemetry.info.backends == frozenset()
+            assert (RESERVATION_READER in telemetry.info.hardware_classes) == (not disabled)
             task_group.cancel_scope.cancel()
 
 

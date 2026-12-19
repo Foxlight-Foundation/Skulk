@@ -119,6 +119,8 @@ class NativeImageServer:
         backend: str,
         arguments: Sequence[str],
         log_path: Path,
+        *,
+        cancel_event: threading.Event | None = None,
     ):
         """Bind an exact verified GPU, spawn a private server, and wait for readiness.
 
@@ -149,6 +151,8 @@ class NativeImageServer:
         environment["SKULK_SDCPP_AUTH_TOKEN"] = token
         environment["SKULK_SDCPP_PARENT_PID"] = str(os.getpid())
         try:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError("native image server startup cancelled")
             command = [
                 str(binary),
                 *arguments,
@@ -195,12 +199,22 @@ class NativeImageServer:
             )
             deadline = time.monotonic() + 600
             while time.monotonic() < deadline:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RuntimeError("native image server startup cancelled")
                 self.check_alive()
                 try:
                     self._request("GET", "/sdcpp/v1/capabilities")
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise RuntimeError("native image server startup cancelled")
                     return
                 except httpx.TransportError:
-                    time.sleep(0.25)
+                    if cancel_event is not None:
+                        if cancel_event.wait(0.25):
+                            raise RuntimeError(
+                                "native image server startup cancelled"
+                            ) from None
+                    else:
+                        time.sleep(0.25)
             raise TimeoutError("native image server exceeded its readiness deadline")
         except BaseException:
             self.close()

@@ -86,7 +86,9 @@ def truncate_inputs(
             continue
         tokens = tokenize(text)
         truncated.append(
-            text if len(tokens) <= max_text_tokens else detokenize(tokens[:max_text_tokens])
+            text
+            if len(tokens) <= max_text_tokens
+            else detokenize(tokens[:max_text_tokens])
         )
     return truncated
 
@@ -122,7 +124,9 @@ def parse_embeddings_response(
         vector = item.get("embedding")
         if not isinstance(index, int) or not isinstance(vector, list):
             raise ValueError("embedding entry lacks an index or a vector")
-        by_index[index] = [float(cast(float, value)) for value in cast(list[object], vector)]
+        by_index[index] = [
+            float(cast(float, value)) for value in cast(list[object], vector)
+        ]
     if sorted(by_index) != list(range(expected)):
         raise ValueError(
             f"embedding reply covers inputs {sorted(by_index)}, expected 0..{expected - 1}"
@@ -137,12 +141,24 @@ def parse_embeddings_response(
 
 
 def server_tokenize(
-    client: httpx.Client, base_url: str, text: str, *, add_special: bool
+    client: httpx.Client,
+    base_url: str,
+    text: str,
+    *,
+    add_special: bool,
+    timeout: httpx.Timeout | float | None = None,
 ) -> list[int]:
     """Tokenize through the server's ``/tokenize``, which uses the model's own vocabulary."""
-    response = client.post(
-        f"{base_url}/tokenize", json={"content": text, "add_special": add_special}
-    )
+    if timeout is None:
+        response = client.post(
+            f"{base_url}/tokenize", json={"content": text, "add_special": add_special}
+        )
+    else:
+        response = client.post(
+            f"{base_url}/tokenize",
+            json={"content": text, "add_special": add_special},
+            timeout=timeout,
+        )
     response.raise_for_status()
     body = cast(dict[str, object], response.json())
     tokens = body.get("tokens")
@@ -151,9 +167,20 @@ def server_tokenize(
     return [int(cast(int, token)) for token in cast(list[object], tokens)]
 
 
-def server_detokenize(client: httpx.Client, base_url: str, tokens: list[int]) -> str:
+def server_detokenize(
+    client: httpx.Client,
+    base_url: str,
+    tokens: list[int],
+    *,
+    timeout: httpx.Timeout | float | None = None,
+) -> str:
     """Decode tokens through the server's ``/detokenize``."""
-    response = client.post(f"{base_url}/detokenize", json={"tokens": tokens})
+    if timeout is None:
+        response = client.post(f"{base_url}/detokenize", json={"tokens": tokens})
+    else:
+        response = client.post(
+            f"{base_url}/detokenize", json={"tokens": tokens}, timeout=timeout
+        )
     response.raise_for_status()
     content = cast(dict[str, object], response.json()).get("content")
     if not isinstance(content, str):

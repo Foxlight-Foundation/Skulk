@@ -340,6 +340,11 @@ uv run basedpyright && uv run ruff check && nix fmt && uv run pytest
 
 If `nix fmt` changes any files, stage them before committing. The CI runs `nix flake check` which verifies formatting, linting, and runs Rust tests. A PR touching the networking crate's wire surfaces (swarm.rs, discovery.rs, zenoh_session.rs, its Cargo.toml, or the root workspace Cargo.toml/Cargo.lock) must update `rust/networking/WIRE_COMPAT.md`: bump `NETWORK_VERSION` and record it for wire-behavior changes, or record the wire-neutrality judgment (CI enforces via the wire-compat-guard job). The service startup script rebuilds the Rust bindings whenever the last commit touching rust/ or the root Cargo inputs moves. The workspace patches `libp2p-gossipsub` to the pinned source in `rust/vendor/libp2p-gossipsub/`; keep its provenance and focused subscription-reannouncement tests with the backport. It patches `zenoh-link-tls` the same way, to `rust/vendor/zenoh-link-tls/` (1.9.0 plus upstream's fix, which no Zenoh release through 1.10.2 has): the released TLS link returns from a write without flushing, so the end of a large data-plane message can wait 2.5 s for the next keep-alive. Remove that pin only when the workspace moves to a Zenoh release containing the fix, and keep its flush test's behavior covered. CI also runs its complete library unit suite using its own frozen development lock; the Core workspace lock continues to own production dependency resolution. CI also extracts the real Maturin source archive and checks its production lock, exact backport source and root typing stub with `scripts/check_bindings_sdist.py`. The bindings source archive explicitly elevates its `.pyi` beside the relocated `pyproject.toml`, so rebuilding the archive retains PEP 561 wheel typing. Keep the direct path dependency/alias: registry overrides alone are not collected into the source archive. The reserved upstream `Cargo.toml.orig` stays in Git and is excluded only from repackaging. Announcements repeat on additional connections and on close-with-remaining so a dying handler cannot permanently take a peer's subscription knowledge with it.
 
+The main pipeline (`.github/workflows/pipeline.yml`) runs on pushes to `main`,
+`dev`, `staging` and `release/**`, and on pull requests into those branches and
+`initiative/**`. A release branch cut from `dev` therefore gets the same full
+run for every fix PR and merge while `dev` keeps taking features.
+
 The full Python CI job runs on macOS. A separate lightweight Linux job runs
 `src/skulk/utils/tests/test_directory_publication.py` with Python 3.13 and pytest
 only, without project conftests or runtime dependencies. It exercises the Linux
@@ -1015,6 +1020,17 @@ A model card's `placement.compatible_backends` selects which engine serves it
   scheduling: text-only cohorts use `BatchGenerator`, image-bearing requests
   use `SequentialGenerator`, and the two paths are mutually exclusive with
   FIFO mode boundaries. Terminal generation provenance is task-local.
+  `mlx_quantized` runs in `BatchGenerator` (and `DualModeGenerator`) via
+  `BatchableQuantizedKVCache` / `BatchQuantizedKVCache`
+  (`worker/engines/mlx/batch_quantized_cache.py`) and can be configured via
+  `inference.kv_cache_backend` + `inference.kv_cache_bits` (`2`|`3`|`4`|`6`|`8`)
+  in `skulk.yaml` / `PUT /config` (or `SKULK_KV_CACHE_BITS`). Single-rank
+  `SkulkBatchGenerator` batches and interleaves text prefill through
+  `PromptProcessingBatch` (`insert_segments`) across plain `KVCache`,
+  `BatchableQuantizedKVCache`, and hybrid `ArraysCache` + KV models (including
+  text-only requests on VLM cards, non-zero temperature, and
+  `repetition_penalty`, with full prompt history seeding and SSM checkpoint
+  snapshots for `KVPrefixCache`).
   After load, each runner caps MLX's freed-buffer cache at a tenth of the
   recommended working set, at least 512 MiB (`SKULK_MLX_CACHE_LIMIT_MIB`
   overrides; 0 disables): left uncapped, generation filled it to about 9.5 GB
@@ -1149,7 +1165,16 @@ A model card's `placement.compatible_backends` selects which engine serves it
   previous ignore-the-toggle behavior.
 - **`llama_server`** (`worker/runner/llama_server/`): served-backend engine; the
   worker launches an external `llama-server` subprocess and proxies its OpenAI
-  HTTP API. The only path to llama.cpp's **native MTP** (`--spec-type draft-mtp`),
+  HTTP API (supervised in-process via `InProcessRunnerHandle` + `local_mp_channel`
+  alongside `vllm`, `rpc_donor`, `audio_cpp`, and `comfy`
+  unless `SKULK_INPROCESS_SERVED_RUNNERS=0`; opt-in wire-compatible KV
+  quantization via `skulk.yaml` / `PUT /config` `inference.llama_server_kv_cache_type`
+  & `inference.vllm_kv_cache_dtype` or env overrides
+  `SKULK_LLAMA_SERVER_KV_CACHE_TYPE=f16|q8_0|q4_0` and
+  `SKULK_VLLM_KV_CACHE_DTYPE=auto|fp8|fp8_e4m3|fp8_e5m2`; `facts/probe.py:probe_llama_cpp`
+  isolates `llama_cpp` probing in a cached one-shot subprocess to avoid mapping
+  GPU/LLVM drivers into the main daemon, and `utils/memory_tuning.py` caps Linux
+  glibc arenas via `mallopt(M_ARENA_MAX, 2)` / `SKULK_MALLOC_ARENA_MAX`). The only path to llama.cpp's **native MTP** (`--spec-type draft-mtp`),
   whose orchestration lives in the server app, not `libllama` / the Python binding.
   Enabled per node via `SKULK_LLAMA_SERVER_BIN`; configured per model via the card
   `served_spec_type` / `served_spec_n_max` runtime fields. The node's
@@ -1737,7 +1762,7 @@ The system uses event sourcing for state management:
     carries every original stable ID, `place_instance` resolves it through
     `node_install_ids`, and every repair builder preserves it
 - `src/skulk/shared/models/`: persisted model metadata and capability resolution
-  - `model_cards.py`: declarative model cards plus remote-first signed-catalog loading (a snapshot's integrity checks are atomic; a card this build's `ModelCard` cannot parse is skipped with a warning so a newer card class never takes the whole catalog away, and a card whose `min_skulk_version` floor is above the running release is skipped the same way wherever it loads); `ModelCard.load` is catalog-only so API reads and launches cannot implicitly authorize an unknown Hub repository, while trusted local tools opt into `load_or_fetch_from_hf`; registry artifact aliases are distinct from `source_repository`; Skulk ships no cards (catalog = signed registry + installed `.skulk/installed-card.json` records + custom overrides; an empty catalog logs one warning naming the remedies)
+  - `model_cards.py`: declarative model cards plus remote-first signed-catalog loading (a snapshot's integrity checks are atomic; a card this build's `ModelCard` cannot parse is skipped with a warning so a newer card class never takes the whole catalog away, and a card whose `min_skulk_version` floor is above the running release is skipped the same way wherever it loads); `ModelCard.load` is catalog-only so API reads and launches cannot implicitly authorize an unknown Hub repository, while trusted local tools opt into `load_or_fetch_from_hf`; registry artifact aliases are distinct from `source_repository`; Skulk ships no cards (catalog = signed registry + installed `.skulk/installed-card.json` records + custom overrides; an empty catalog logs one warning naming the remedies); in-process catalog maps (`_card_cache`, `_registry_current_cards`, `_offline_catalog_cards`) are backed by `card_store.py:CompactModelCardMap` (unnamed OS-managed temp SQLite with 1 MiB page cache + zlib JSON + bounded `SKULK_MODEL_CARD_LRU_SIZE` LRU, default 128) with streaming staging ingestion so RAM stays O(1) at 10,000+ cards
   - `registry.py`: python-tuf client, embedded root trust, serialized 60-second refresh, and hash-bound last-known-good catalog
   - `remote_code_approval.py`: repository-code authorization and immutable execution checks; signed publication or explicit addition authorizes the exact pinned card regardless of evidence provenance, an installed card without a registry identity (recorded from a card an earlier release shipped) stays authorized, legacy executable custom cards without immutable revisions fail closed until re-added, and installed artifact identity remains independently verified
   - `capabilities.py`: normalized runtime capability profiles derived from model cards plus conservative family defaults

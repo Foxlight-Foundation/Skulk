@@ -40,6 +40,17 @@ bindings while `versionStatus` reported "consistent".
 
 ## Entries (newest first)
 
+- **wire-neutral** (2026-12-15): local host-side performance and resource bounds
+  only. `ZenohSession` bounds its cached publisher map with a 512-entry LRU so
+  churned peer node IDs do not accumulate stale publisher handles across
+  restarts (active peers retain single-publisher-per-key FIFO ordering) and adds
+  `recv_many` to drain already-queued inbound samples in one batch. `Swarm` adds
+  `into_stream_with_peer_count` to mirror `swarm.connected_peers().count()` into
+  an atomic counter for lock-free peerless publish short-circuiting. Protocol
+  ids, topics, framing, behaviour composition, key derivation, TLS/access
+  policy, and Zenoh session configuration are completely unchanged, so
+  `NETWORK_VERSION` remains v0.0.3.
+
 - **wire-neutral** (2026-12-09): security patch releases plus one vendored
   backport. The pinned `libp2p-gossipsub` 0.49.5 copy now ignores a PRUNE
   entry for a topic the node has no mesh for (upstream 0.50.1,

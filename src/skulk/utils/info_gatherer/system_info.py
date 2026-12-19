@@ -7,7 +7,7 @@ import sysconfig
 from subprocess import CalledProcessError
 
 import psutil
-from anyio import run_process
+from anyio import run_process, to_thread
 
 from skulk.shared.types.profiling import InterfaceType, NetworkInterfaceInfo
 from skulk.utils.info_gatherer.nvidia_gpu import (
@@ -422,8 +422,8 @@ async def get_model_and_chip() -> tuple[str, str]:
     model = model_line.split(": ")[1] if model_line else "Unknown Model"
 
     chip_line = next((line for line in output.split("\n") if "Chip" in line), None)
-    chip = observe_apple_chip() or (
-        chip_line.split(": ")[1] if chip_line else "Unknown Chip"
-    )
+    # Run sysctl off the event loop so it never blocks asyncio heartbeats/SSE.
+    observed_chip = await to_thread.run_sync(observe_apple_chip)
+    chip = observed_chip or (chip_line.split(": ")[1] if chip_line else "Unknown Chip")
 
     return (model, chip)

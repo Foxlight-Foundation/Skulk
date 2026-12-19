@@ -630,6 +630,18 @@ trust-based node or model filter. Historical `model_trust` configuration and
 approval endpoints remain inert compatibility surfaces for rolling upgrades.
 Card lookup is deliberately non-mutating: read and launch paths may refresh the
 signed registry but never synthesize or persist an unknown Hugging Face card.
+To keep node memory constant as the signed catalog grows to thousands of
+models, Skulk stores the in-process catalog maps (`_card_cache`,
+`_registry_current_cards`, `_offline_catalog_cards`) in
+`CompactModelCardMap` (`src/skulk/shared/models/card_store.py`): an OS-managed
+unnamed temporary SQLite database (`sqlite3.connect("")`, bounded to a 1 MiB
+page cache and deleted automatically on exit) holding zlib-compressed JSON with
+secondary indexes on `registry_card_id`, `artifact_repository`, and
+`is_custom`, paired with a bounded in-memory LRU of hydrated cards controlled
+by `SKULK_MODEL_CARD_LRU_SIZE` (default `128`). Catalog refreshes stream
+verified cards through a temporary staging store and copy compressed rows in
+bounded batches, while recurring background scans iterate bounded off-loop
+batches via `iter_model_cards()`.
 Only the authenticated add endpoints cross that boundary. A caller-specified
 exact placement must also reproduce the effective local catalog card byte for
 byte across its shard assignments; matching an alias alone cannot substitute
@@ -703,6 +715,45 @@ reserves the whole pool and runs alone instead of risking an underestimate.
 Thus the shipped 16-slot ceiling supports concurrent bounded traffic without
 allowing a burst of long requests to exhaust and terminate the server.
 `SKULK_LLAMA_SERVER_PARALLEL=1` remains an explicit serial-isolation option.
+
+External-server proxy runners (`llama_server` text/embeddings, `vllm`,
+`rpc_donor`, `audio_cpp`, and `comfy`) run in-process on a worker supervision
+thread (`InProcessRunnerHandle` over zero-pickle `local_mp_channel` queues with
+thread-scoped diagnostics propagated to `ServedConcurrentDispatch` pool
+workers), avoiding a separate Python wrapper subprocess per mounted model; set
+`SKULK_INPROCESS_SERVED_RUNNERS=0` to revert to `multiprocessing.Process`
+supervision. Native engines (MLX, `llama_cpp`, `stable_diffusion_cpp`, native
+media/speech) and all pluggable engine packages remain subprocess-isolated.
+To keep idle node memory low on Linux GPU hosts, `facts/probe.py:probe_llama_cpp`
+runs `llama_cpp` import and GPU-offload detection in a cached one-shot subprocess
+(preventing CUDA/Vulkan/LLVM driver libraries and driver threads from staying
+mapped inside the main `skulk` process), and `skulk.cli` / `skulk.main` cap
+Linux glibc per-thread malloc arenas via `mallopt(M_ARENA_MAX, 2)`
+(`SKULK_MALLOC_ARENA_MAX` overrides or disables with `0`, while honoring an
+operator-exported `MALLOC_ARENA_MAX`).
+
+Cluster-wide or per-node KV-cache quantization is opt-in and wire-compatible
+with older nodes (default values are omitted on the wire). Fleet defaults live
+in `skulk.yaml` / `PUT /config` (`inference.kv_cache_backend`,
+`inference.kv_cache_bits`, `inference.llama_server_kv_cache_type`, and
+`inference.vllm_kv_cache_dtype`, surfaced in `GET /config` under `effective`
+and propagated via `SyncConfig`), while explicit node environment variables
+take precedence: `SKULK_KV_CACHE_BACKEND=mlx_quantized` with
+`SKULK_KV_CACHE_BITS` (`2`, `3`, `4`, `6`, or `8`) runs MLX with
+`BatchableQuantizedKVCache` / `BatchQuantizedKVCache`
+(`src/skulk/worker/engines/mlx/batch_quantized_cache.py`), preserving full
+`BatchGenerator` continuous batching and `KVPrefixCache` reuse (and
+single-rank `SkulkBatchGenerator` batches/interleaves text prefill via
+`PromptProcessingBatch` across `KVCache`, `BatchableQuantizedKVCache`, and
+hybrid `ArraysCache` + KV models, including VLM-card text-only requests,
+non-zero temperature, and `repetition_penalty`);
+`SKULK_LLAMA_SERVER_KV_CACHE_TYPE`
+(`f16` default, `q8_0`, or `q4_0`) flows through `NodeResources.llama_server_settings`
+into placement/load-guard `per_token_kv_bytes` and launches `llama-server` with
+`--cache-type-k`/`--cache-type-v` plus `--flash-attn on` for quantized caches;
+`SKULK_VLLM_KV_CACHE_DTYPE` (`auto` default, `fp8`, `fp8_e4m3`, or `fp8_e5m2`)
+flows through `EngineMemorySettings` into `--kv-cache-dtype`,
+`per_token_kv_bytes`, and `resolve_gpu_memory_utilization`.
 
 Context sizing for the GGUF engines is dynamic rather than a fixed constant.
 Placement reserves KV cache for an 8192-token admission floor, but the window a
@@ -921,6 +972,12 @@ See [Node facts, the doctor and installation](architecture/node-facts.md) for en
 ### Engine packages (add-on engines)
 
 See [Add-on engines](architecture/add-on-engines.md) for engine packages: their identity, trust, install, launch, control protocol, eligibility and fallback. Schema 2 packages carry signed `descriptor.json` capability and option metadata per exact build digest so placement evaluates broad structural compatibility (`compatible`, `unknown`, `incompatible`) from generic artifact facts without per-model allowlists or qualification gates, supports optional bounded metadata-only `inspect` (timeout degrades to `unknown`), caches `unsupported_model` refusals strictly per `(build, artifact_identity, operation, options_digest, node_conditions)` scope, and resolves optional per-model engine options (`State.model_engine_options`, `SetModelEngineOptions` / `ModelEngineOptionsSet`, persisted by `ModelEngineOptionsRecorder`) independently of signed model cards.
+
+Installed single-stream Metal packages can declare an exact disk-backed weight file
+through the signed `foxlight.whole_file_v1` extension. The planner keeps the higher
+of the host's resident estimate and both signed memory peaks. Every current node
+must advertise a compatible reader. Set `SKULK_DISABLE_FILE_RESERVATIONS=1`
+before startup to retain full accounting. See [memory admission](architecture/add-on-engines.md#memory-admission).
 
 Protocol 1 / Schema 1 builds and single-stream builds stay at `parallel_streams` = 1. Protocol 2 builds that declare `multi_stream` admit concurrent streams up to the descriptor's `max_parallel_streams`, bounded by the optional per-node `SKULK_ENGINE_PACKAGE_MAX_PARALLEL_STREAMS` environment variable (unset by default, meaning no host cap beyond the descriptor's declaration up to the hard upper bound of 256; integer values are clamped to 1 through 256, with 1 forcing single-slot execution).
 

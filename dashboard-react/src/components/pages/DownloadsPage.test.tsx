@@ -449,3 +449,90 @@ describe('ModelStorePage quick launch', () => {
     expect(addToast).toHaveBeenCalledWith({ type: 'success', message: 'Launching org/video-model' });
   });
 });
+
+describe('ModelStorePage follows downloads started elsewhere', () => {
+  type LiveDownload = { modelId: string; progress: number; status: string };
+
+  function renderWithLiveDownloads(liveStoreDownloads: LiveDownload[]): Promise<void> {
+    return act(async () => {
+      root?.render(
+        <ThemeProvider theme={darkTheme}>
+          <ModelStorePage
+            topology={null}
+            downloads={{}}
+            nodeResources={{}}
+            instances={{}}
+            runners={{}}
+            liveStoreDownloads={liveStoreDownloads}
+          />
+        </ThemeProvider>,
+      );
+    });
+  }
+
+  function stubStore(state: { registry: string[]; downloads: LiveDownload[] }) {
+    const registryRequests = { count: 0 };
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path === '/models') return jsonResponse({ data: [] });
+      if (path === '/store/downloads') return jsonResponse({ downloads: state.downloads });
+      if (path === '/store/reconciliation') return reconciliationResponse();
+      if (path === '/store/registry') {
+        registryRequests.count += 1;
+        return jsonResponse({
+          entries: state.registry.map((modelId) => ({
+            model_id: modelId,
+            total_bytes: 1024,
+            files: ['model.safetensors'],
+            downloaded_at: '2026-12-17T00:00:00Z',
+          })),
+        });
+      }
+      throw new Error(`unexpected fetch: ${path}`);
+    }));
+    return registryRequests;
+  }
+
+  it('reads the store again when the header sees a new download', async () => {
+    const store = { registry: ['org/existing'], downloads: [] as LiveDownload[] };
+    const registryRequests = stubStore(store);
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+
+    await renderWithLiveDownloads([]);
+    await flushEffects();
+    const settledRequests = registryRequests.count;
+    expect(container.querySelector('[data-testid="store-registry"]')?.textContent).toBe('org/existing');
+
+    // A test or another dashboard starts a download; the store lists it.
+    const started = { modelId: 'org/started-elsewhere', progress: 0.05, status: 'downloading' };
+    store.registry = ['org/existing', 'org/started-elsewhere'];
+    store.downloads = [started];
+    await renderWithLiveDownloads([started]);
+    await flushEffects();
+
+    expect(registryRequests.count).toBeGreaterThan(settledRequests);
+    expect(container.querySelector('[data-testid="store-registry"]')?.textContent)
+      .toBe('org/existing,org/started-elsewhere');
+  });
+
+  it('does not read the store again when only the progress changes', async () => {
+    vi.useFakeTimers();
+    const running = { modelId: 'org/running', progress: 0.1, status: 'downloading' };
+    const store = { registry: ['org/running'], downloads: [running] };
+    const registryRequests = stubStore(store);
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+
+    await renderWithLiveDownloads([running]);
+    await flushEffects();
+    const before = registryRequests.count;
+
+    await renderWithLiveDownloads([{ ...running, progress: 0.6 }]);
+    await flushEffects();
+
+    expect(registryRequests.count).toBe(before);
+  });
+});

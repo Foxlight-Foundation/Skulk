@@ -259,3 +259,46 @@ def test_published_documentation_covers_every_production_operation(
         ("POST", "/v1/auth/remote-pairing"),
         ("DELETE", "/v1/auth/remote-pairing"),
     } <= published
+
+
+async def test_compressed_openapi_cache_avoids_retaining_dict_and_invalidates(
+    documented_app: FastAPI,
+) -> None:
+    """OpenAPI schema should be cached compressed and invalidate on route changes."""
+    schema_first = documented_app.openapi()
+    assert documented_app.openapi_schema is None
+    compressed = getattr(documented_app, "_openapi_zlib", None)
+    assert isinstance(compressed, bytes)
+    assert 0 < len(compressed) < 512 * 1024
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=documented_app),
+        base_url="http://localhost",
+    ) as client:
+        response = await client.get("/api/openapi.json")
+        assert response.status_code == 200
+        assert response.json() == schema_first
+        assert documented_app.openapi_schema is None
+
+        async def _probe() -> dict[str, bool]:
+            return {"ok": True}
+
+        documented_app.add_api_route(
+            "/_test_openapi_invalidation", _probe, methods=["GET"]
+        )
+
+        refreshed = await client.get("/api/openapi.json")
+        assert refreshed.status_code == 200
+        refreshed_schema = TypeAdapter(dict[str, JsonValue]).validate_json(
+            refreshed.content
+        )
+        refreshed_paths = refreshed_schema["paths"]
+        assert isinstance(refreshed_paths, dict)
+        assert "/_test_openapi_invalidation" in refreshed_paths
+        live_schema = TypeAdapter(dict[str, JsonValue]).validate_python(
+            documented_app.openapi()
+        )
+        live_paths = live_schema["paths"]
+        assert isinstance(live_paths, dict)
+        assert "/_test_openapi_invalidation" in live_paths
+        assert documented_app.openapi_schema is None

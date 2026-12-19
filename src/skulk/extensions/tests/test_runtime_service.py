@@ -481,3 +481,45 @@ def test_owner_bootstrap_follows_the_bundle_shape(tmp_path: Path) -> None:
     assert "entry_points(group='skulk.capability_runtime')" in launcher
     assert "e.name=='owner'" in launcher
     assert "run_module" not in launcher
+
+
+async def test_running_service_skips_periodic_full_rehash_until_audit_interval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Periodic 30s ticks avoid re-hashing venv files until the deep-audit interval."""
+    from skulk.extensions import runtime_install
+
+    selector = await installed(tmp_path, monkeypatch)
+    monkeypatch.setattr("skulk.extensions.runtime_service._CHECK_SECONDS", 0.02)
+    monkeypatch.setattr(
+        "skulk.extensions.runtime_service._FULL_VERIFY_INTERVAL_CHECKS", 3
+    )
+
+    deep_verify_calls = 0
+    original_verify = runtime_install.verify_or_adopt_installed_runtime
+
+    def counting_verify(generation: Path, digest: str) -> None:
+        nonlocal deep_verify_calls
+        deep_verify_calls += 1
+        original_verify(generation, digest)
+
+    monkeypatch.setattr(
+        runtime_install, "verify_or_adopt_installed_runtime", counting_verify
+    )
+
+    stopped = asyncio.Event()
+    service = RuntimeService(selector.root)
+    task = asyncio.create_task(service.serve(stopped))
+    try:
+        await running(service)
+        # Startup always performs one full verification before spawn.
+        assert deep_verify_calls == 1
+        # Wait for the 3rd periodic tick to trigger a scheduled deep audit.
+        async with asyncio.timeout(5):
+            while deep_verify_calls < 2:
+                await asyncio.sleep(0.01)
+        assert deep_verify_calls == 2
+    finally:
+        stopped.set()
+        async with asyncio.timeout(10):
+            assert await task

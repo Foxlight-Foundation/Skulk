@@ -171,12 +171,37 @@ A model card's `placement.compatible_backends` selects which engine serves it
   the worker assembles them in bounded process-local memory and the runner
   removes its request-scoped temporary file after generation.
 - **`llama_cpp`**: in-process `llama-cpp-python` for GGUF on GPU/Linux nodes.
-  Single-node.
+  Single-node. Capability probing (`facts/probe.py:probe_llama_cpp`) checks
+  `find_spec("llama_cpp")` first and runs the import/offload check in a cached
+  one-shot subprocess so CUDA/Vulkan/LLVM driver libraries never remain mapped
+  in the main `skulk` daemon. On Linux, `skulk.utils.memory_tuning.apply_linux_malloc_arena_cap()`
+  calls glibc `mallopt(M_ARENA_MAX, 2)` before threads spawn (configurable/disableable
+  via `SKULK_MALLOC_ARENA_MAX`, honoring operator `MALLOC_ARENA_MAX`).
 - **`llama_server`**: served-backend engine; the worker launches an external
   `llama-server` subprocess and proxies its OpenAI HTTP API on Linux, Windows
   (auto-provisioning the pinned CUDA+cudart, Vulkan, or CPU `.zip` build and
   binding `llama-server.exe` to a kill-on-close Win32 Job Object), and Apple
-  Silicon macOS (`llama_server-metal` embedding lane).
+  Silicon macOS (`llama_server-metal` embedding lane). Stamped proxy runners
+  (`llama_server-*`, `vllm-*`, `rpc_donor`, `audio_cpp-*`, and `comfy-*`)
+  supervise their child server in-process via `InProcessRunnerHandle` +
+  `local_mp_channel` (`SKULK_INPROCESS_SERVED_RUNNERS=0` reverts to subprocess
+  supervision).
+  Opt-in wire-compatible KV quantization is configured via `skulk.yaml` /
+  `PUT /config` (`inference.kv_cache_backend`, `inference.kv_cache_bits`,
+  `inference.llama_server_kv_cache_type`, `inference.vllm_kv_cache_dtype`) or
+  per-node env overrides `SKULK_KV_CACHE_BACKEND` / `SKULK_KV_CACHE_BITS`
+  (`2`|`3`|`4`|`6`|`8`), `SKULK_LLAMA_SERVER_KV_CACHE_TYPE`
+  (`f16`|`q8_0`|`q4_0`), and `SKULK_VLLM_KV_CACHE_DTYPE`
+  (`auto`|`fp8`|`fp8_e4m3`|`fp8_e5m2`). On MLX, `mlx_quantized` uses
+  `BatchableQuantizedKVCache` / `BatchQuantizedKVCache`
+  (`src/skulk/worker/engines/mlx/batch_quantized_cache.py`) so quantized KV
+  runs with full `BatchGenerator` continuous batching rather than forcing
+  `SequentialGenerator`; single-rank `SkulkBatchGenerator` also routes VLM-card
+  text-only requests, hybrid `ArraysCache` + KV models, quantized KV caches,
+  non-zero temperature, and `repetition_penalty` requests through MLX's
+  `PromptProcessingBatch` (`insert_segments`) with prefix-history seeding and
+  SSM checkpoint capture so concurrent prompts batch and interleave with active
+  decode streams.
 
 ### Message Flow
 Components communicate via typed pub/sub topics (src/skulk/routing/topics.py):
@@ -205,7 +230,7 @@ The system uses event sourcing for state management:
   - `tasks.py`: Task types for worker execution
   - `state.py`: Cluster state model
 - `src/skulk/shared/models/`: persisted model metadata and capability resolution
-  - `model_cards.py`: declarative model cards, including optional advanced capability sections
+  - `model_cards.py`: declarative model cards, including optional advanced capability sections; verified/custom catalog maps (`_card_cache`, `_registry_current_cards`, `_offline_catalog_cards`) are backed by `card_store.py:CompactModelCardMap` (OS-managed unnamed temp SQLite with 1 MiB page cache + zlib-compressed JSON + bounded `SKULK_MODEL_CARD_LRU_SIZE` LRU, default 128) so catalog RAM stays O(1) as the registry grows to thousands of cards
   - `capabilities.py`: normalized runtime capability profiles derived from model cards plus conservative family defaults
 
 ### Rust Components

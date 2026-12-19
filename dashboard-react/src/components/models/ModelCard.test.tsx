@@ -30,14 +30,14 @@ const BASE_PREVIEW: PlacementPreview = {
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;
 
-function render(preview: PlacementPreview): HTMLDivElement {
+function render(preview: PlacementPreview | null, id = 'org/model'): HTMLDivElement {
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
   act(() => {
     root?.render(
       <ThemeProvider theme={darkTheme}>
-        <ModelCard model={{ id: preview.model_id }} apiPreview={preview} hideActions />
+        <ModelCard model={{ id: preview?.model_id ?? id }} apiPreview={preview} hideActions />
       </ThemeProvider>,
     );
   });
@@ -91,5 +91,43 @@ describe('ModelCard engine install notice', () => {
   it('shows no notice when the engine is already installed', () => {
     const view = render({ ...BASE_PREVIEW, engine_install: null });
     expect(view.querySelector('[data-testid="engine-install-notice"]')).toBeNull();
+  });
+});
+
+
+describe('Placement preview engine', () => {
+  it('uses the stamped backend even inside a ring wrapper', () => {
+    const view = render({
+      ...BASE_PREVIEW,
+      instance: { MlxRingInstance: { shardAssignments: { runnerToShard: {
+        worker: { PipelineShardMetadata: { resolvedBackend: 'tensorfold-cuda' } },
+      } } } },
+    });
+    expect(view.textContent).toContain('TensorFold · CUDA');
+    expect(view.textContent).not.toContain('MLX Ring');
+  });
+
+  it.each(['org/model', 'org/model-GGUF'])('does not guess an engine without a preview for %s', id => {
+    expect(render(null, id).textContent).not.toMatch(/MLX Ring|llama\.cpp/);
+  });
+
+  it('names the pooled driver and its accelerator even when a donor appears first', () => {
+    const view = render({
+      ...BASE_PREVIEW,
+      instance_meta: 'LlamaRpc',
+      instance: { LlamaRpcInstance: { driver_node: 'node', shard_assignments: {
+        node_to_runner: { node: 'driver' },
+        runner_to_shard: {
+          donor: { RpcDonorShardMetadata: { resolved_backend: 'llama_server-cuda' } },
+          driver: { PipelineShardMetadata: { resolved_backend: 'llama_server-vulkan' } },
+        },
+      } } },
+    });
+    expect(view.textContent).toContain('Served (pooled) · Vulkan');
+    expect(view.textContent).not.toContain('CUDA');
+  });
+
+  it('avoids guessing MLX when a preview has no resolved engine', () => {
+    expect(render(BASE_PREVIEW).textContent).not.toContain('MLX Ring');
   });
 });

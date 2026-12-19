@@ -1,5 +1,5 @@
 from collections.abc import Generator
-from typing import Any, Literal, final
+from typing import Annotated, Any, Literal, final
 
 from pydantic import ConfigDict, Field, model_validator
 
@@ -21,7 +21,11 @@ from skulk.shared.types.video import (
     VideoOutputManifest,
     VideoStage,
 )
-from skulk.utils.pydantic_ext import CamelCaseModel, TaggedModel
+from skulk.utils.pydantic_ext import (
+    CamelCaseModel,
+    TaggedModel,
+    tagged_union_dispatch,
+)
 
 from .common import CommandId, NodeId
 from .streaming import StreamFrameKind, is_terminal_stream_frame_kind
@@ -267,9 +271,15 @@ class MusicEditingChunk(BaseChunk):
 
     model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
 
-    output: MusicEditingOutput | None = Field(default=None, description="Complete native edit/source provenance.")
-    finish_reason: Literal["stop", "error"] = Field(description="Successful native completion or terminal failure.")
-    error_message: str | None = Field(default=None, max_length=1024, description="Bounded failure detail.")
+    output: MusicEditingOutput | None = Field(
+        default=None, description="Complete native edit/source provenance."
+    )
+    finish_reason: Literal["stop", "error"] = Field(
+        description="Successful native completion or terminal failure."
+    )
+    error_message: str | None = Field(
+        default=None, max_length=1024, description="Bounded failure detail."
+    )
 
     @model_validator(mode="after")
     def validate_result(self) -> "MusicEditingChunk":
@@ -296,6 +306,8 @@ GenerationChunk = (
     | MusicEditingChunk
 )
 
+WireGenerationChunk = Annotated[GenerationChunk, tagged_union_dispatch(GenerationChunk)]
+
 
 class DataChunk(CamelCaseModel):
     """One ordered lifecycle frame on the serving data plane.
@@ -320,7 +332,7 @@ class DataChunk(CamelCaseModel):
             "cancelled terminal frame."
         ),
     )
-    chunk: GenerationChunk | None = Field(
+    chunk: WireGenerationChunk | None = Field(
         default=None,
         description=(
             "Endpoint payload for chunk frames and terminal frames that carry a "

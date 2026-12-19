@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import threading
 from hashlib import sha256
 from pathlib import Path
 from typing import final
@@ -77,12 +78,16 @@ def _compute_backend(resolved_backend: str | None) -> str:
     if not resolved_backend.startswith("audio_cpp-"):
         raise RuntimeError(f"invalid music placement backend {resolved_backend}")
     if resolved_backend not in probe_node_backends():
-        raise RuntimeError(f"placed audio.cpp lane {resolved_backend} is no longer ready")
+        raise RuntimeError(
+            f"placed audio.cpp lane {resolved_backend} is no longer ready"
+        )
     compute = resolved_backend.removeprefix("audio_cpp-")
     return "hip" if compute == "rocm" else compute
 
 
-def verify_audio_cpp_launch(binary: Path, expected_build: str | None, backend: str) -> None:
+def verify_audio_cpp_launch(
+    binary: Path, expected_build: str | None, backend: str
+) -> None:
     """Require the placed build and compute lane on the executable about to launch."""
     if expected_build is None:
         raise RuntimeError("music placement has no stamped audio.cpp build")
@@ -134,6 +139,7 @@ class Runner(ServedConcurrentDispatch):
 
     _generation_kinds = (MusicGeneration,)
     _teardown_before_pool_drain = True
+    _shutdown_event: threading.Event | None = None
 
     def __init__(
         self,
@@ -151,6 +157,7 @@ class Runner(ServedConcurrentDispatch):
         self.card = self.shard_metadata.model_card
         self.model_id = self.card.model_id
         self.server: AudioCppServer | None = None
+        self._shutdown_event = threading.Event()
         self.work_dir = SKULK_CACHE_HOME / "audio_cpp" / str(self.runner_id)
         self.cancelled_tasks: set[TaskId] = set()
         self.seen: set[TaskId] = set()
@@ -161,11 +168,15 @@ class Runner(ServedConcurrentDispatch):
     def update_status(self, status: RunnerStatus) -> None:
         """Publish one runner lifecycle transition."""
         self.current_status = status
-        self.event_sender.send(RunnerStatusUpdated(runner_id=self.runner_id, runner_status=status))
+        self.event_sender.send(
+            RunnerStatusUpdated(runner_id=self.runner_id, runner_status=status)
+        )
 
     def send_task_status(self, task: Task, status: TaskStatus) -> None:
         """Publish one task lifecycle transition."""
-        self.event_sender.send(TaskStatusUpdated(task_id=task.task_id, task_status=status))
+        self.event_sender.send(
+            TaskStatusUpdated(task_id=task.task_id, task_status=status)
+        )
 
     def acknowledge_task(self, task: Task) -> None:
         """Tell the worker this task entered the serial dispatch queue."""
@@ -175,11 +186,20 @@ class Runner(ServedConcurrentDispatch):
         """Run the bounded served-engine dispatch loop until shutdown."""
         self.run_dispatch_loop()
 
-    def _teardown_server(self) -> None:
+    def _is_shutdown_requested(self) -> bool:
+        return self._shutdown_event is not None and self._shutdown_event.is_set()
+
+    def _reset_server(self) -> None:
         server = self.server
-        self.server = None
         if server is not None:
             server.teardown()
+            if not server.alive() and self.server is server:
+                self.server = None
+
+    def _teardown_server(self) -> None:
+        if self._shutdown_event is not None:
+            self._shutdown_event.set()
+        self._reset_server()
 
     def _ensure_server_alive(self) -> None:
         server = self.server
@@ -189,7 +209,9 @@ class Runner(ServedConcurrentDispatch):
             if generation_active:
                 return
             if isinstance(self.current_status, (RunnerReady, RunnerRunning)):
-                raise RuntimeError("audio.cpp server stopped; runner restart is required")
+                raise RuntimeError(
+                    "audio.cpp server stopped; runner restart is required"
+                )
             return
         if not server.alive():
             # Cancellation stops this sidecar while the active generation is
@@ -204,11 +226,15 @@ class Runner(ServedConcurrentDispatch):
     def handle_task(self, task: Task) -> None:
         """Connect, load, and warm one model before generations are admitted."""
         match task:
-            case ConnectToGroup() if isinstance(self.current_status, (RunnerIdle, RunnerFailed)):
+            case ConnectToGroup() if isinstance(
+                self.current_status, (RunnerIdle, RunnerFailed)
+            ):
                 self.update_status(RunnerConnecting())
                 self.acknowledge_task(task)
                 self.current_status = RunnerConnected()
-            case LoadModel() if isinstance(self.current_status, (RunnerIdle, RunnerConnected)):
+            case LoadModel() if isinstance(
+                self.current_status, (RunnerIdle, RunnerConnected)
+            ):
                 self.update_status(RunnerLoading())
                 self.acknowledge_task(task)
                 self._load_model()
@@ -240,6 +266,8 @@ class Runner(ServedConcurrentDispatch):
 
         for component in bundle.files:
             resolve_artifact_file(model_dir, bundle.root, component.path)
+        if self._is_shutdown_requested():
+            raise RuntimeError("audio.cpp startup cancelled")
         server = AudioCppServer(
             binary=binary,
             model_specs=specs,
@@ -248,8 +276,16 @@ class Runner(ServedConcurrentDispatch):
             backend=backend,
             work_dir=self.work_dir,
         )
-        server.start()
         self.server = server
+        if self._is_shutdown_requested():
+            self._reset_server()
+            raise RuntimeError("audio.cpp startup cancelled")
+        try:
+            server.start()
+        except BaseException:
+            if self.server is server:
+                self._reset_server()
+            raise
         logger.info(f"audio.cpp serving {self.model_id} from {model_dir}")
 
     def _generate(self, task: Task) -> None:
@@ -273,17 +309,20 @@ class Runner(ServedConcurrentDispatch):
             )
         except Exception:
             shutil.rmtree(output_dir, ignore_errors=True)
-            self._teardown_server()
+            self._reset_server()
             raise
         finally:
             if (
-                not isinstance(self.current_status, (RunnerShuttingDown, RunnerShutdown))
+                not self._is_shutdown_requested()
+                and not isinstance(
+                    self.current_status, (RunnerShuttingDown, RunnerShutdown)
+                )
                 and (self.server is None or not self.server.alive())
             ):
                 # Cancellation, oversized responses, and HTTP failures must
                 # restore the sidecar before another queued job gets the
                 # serial permit, including when the active job raises.
-                self._teardown_server()
+                self._reset_server()
                 self._load_model()
 
     def _render(
@@ -302,7 +341,9 @@ class Runner(ServedConcurrentDispatch):
             seconds=params.seconds,
             seed=params.seed,
         )
-        wav = server.generate(body, is_cancelled=lambda: self._is_cancelled(task.task_id))
+        wav = server.generate(
+            body, is_cancelled=lambda: self._is_cancelled(task.task_id)
+        )
         if wav is None or self._is_cancelled(task.task_id):
             shutil.rmtree(output_dir, ignore_errors=True)
             return

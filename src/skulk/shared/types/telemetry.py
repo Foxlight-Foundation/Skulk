@@ -20,6 +20,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
+from typing import Annotated
 
 from skulk.shared.types.artifact_inventory import NodeArtifactInventory
 from skulk.shared.types.capability_nodes import CapabilityNodeSummary
@@ -63,7 +64,7 @@ from skulk.utils.info_gatherer.info_gatherer import (
     RdmaCtlStatus,
     StaticNodeInformation,
 )
-from skulk.utils.pydantic_ext import CamelCaseModel
+from skulk.utils.pydantic_ext import CamelCaseModel, tagged_union_dispatch
 
 _DOWNLOAD_EVICTION_TOMBSTONE_CAPACITY = 4_096
 
@@ -106,13 +107,30 @@ TELEMETRY_PLANE_INFO = (
 )
 
 
+TelemetryInfo = (
+    GatheredInfo | LiveDownloadProgress | NodeArtifactInventory | RestartRecoveryAdvert
+)
+
+WireTelemetryInfo = Annotated[
+    TelemetryInfo,
+    tagged_union_dispatch(
+        TelemetryInfo,
+        field_hints={
+            "ram_total": MemoryUsage,
+            "ramTotal": MemoryUsage,
+            "backends": NodeResources,
+        },
+    ),
+]
+
+
 class NodeTelemetry(CamelCaseModel):
     """A single node's latest telemetry reading, published on the TELEMETRY
     topic. Mirrors ``NodeGatheredInfo`` but is a plain message, not a log
     event: it is gossiped node -> all and never enters the event log."""
 
     node_id: NodeId
-    info: GatheredInfo | LiveDownloadProgress | NodeArtifactInventory | RestartRecoveryAdvert
+    info: WireTelemetryInfo
 
     def coalescing_key(self) -> str:
         """Return the bounded latest-value identity used before network egress.
@@ -160,9 +178,7 @@ class TelemetryView:
         self.node_capabilities: dict[NodeId, frozenset[str]] = {}
         # Capability-node summaries per host plus their local receipt time, so
         # the dashboard can mute a satellite whose host stopped publishing.
-        self.node_capability_nodes: dict[
-            NodeId, tuple[CapabilityNodeSummary, ...]
-        ] = {}
+        self.node_capability_nodes: dict[NodeId, tuple[CapabilityNodeSummary, ...]] = {}
         self.node_capability_nodes_received_at: dict[NodeId, datetime] = {}
         # Compact launchable-artifact availability. Canonical card/manifests
         # stay in the store; this is only the latest per-node observation.
@@ -471,12 +487,9 @@ class TelemetryView:
                 eviction_restarts[progress.node_id] = progress.attempt_id
             if live_by_model is not None:
                 current = live_by_model.get(model_id)
-                if (
-                    current is not None
-                    and (
-                        progress.attempt_id is None
-                        or current.attempt_id != progress.attempt_id
-                    )
+                if current is not None and (
+                    progress.attempt_id is None
+                    or current.attempt_id != progress.attempt_id
                 ):
                     live_by_model.pop(model_id, None)
             return
@@ -505,13 +518,10 @@ class TelemetryView:
         self._node_download_terminal_attempts[key] = progress.attempt_id
         if live_by_model is not None:
             current = live_by_model.get(model_id)
-            if (
-                current is not None
-                and (
-                    progress.attempt_id is None
-                    or current.attempt_id is None
-                    or current.attempt_id == progress.attempt_id
-                )
+            if current is not None and (
+                progress.attempt_id is None
+                or current.attempt_id is None
+                or current.attempt_id == progress.attempt_id
             ):
                 live_by_model.pop(model_id, None)
 
@@ -537,7 +547,10 @@ class TelemetryView:
             self._node_download_terminal_attempts.pop(key, None)
         self._download_eviction_tombstones.pop(model_id, None)
         self._download_eviction_tombstones[model_id] = {}
-        while len(self._download_eviction_tombstones) > _DOWNLOAD_EVICTION_TOMBSTONE_CAPACITY:
+        while (
+            len(self._download_eviction_tombstones)
+            > _DOWNLOAD_EVICTION_TOMBSTONE_CAPACITY
+        ):
             self._download_eviction_tombstones.popitem(last=False)
 
     def record_download_snapshot(

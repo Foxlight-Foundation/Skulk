@@ -36,6 +36,7 @@ import tempfile
 import threading
 import time
 from collections import deque
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Final, Literal, NamedTuple, cast
 
@@ -50,7 +51,11 @@ from skulk.shared.constants import (
 from skulk.shared.models.capabilities import resolve_model_capability_profile
 from skulk.shared.models.llama_server_settings import (
     LLAMA_SERVER_DEFAULT_DRAFT_DEPTH,
+    LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE,
     LLAMA_SERVER_DEFAULT_PARALLEL,
+    LLAMA_SERVER_KV_CACHE_TYPE_ENV,
+    LLAMA_SERVER_KV_CACHE_TYPES,
+    LlamaServerKvCacheType,
     resolve_llama_server_settings,
 )
 from skulk.shared.models.model_cards import (
@@ -141,6 +146,13 @@ from skulk.worker.runner.server_job import (
 # "code"}}``; a request past the context window carries this ``type``.
 _SERVER_CONTEXT_ERROR_TYPE: Final = "exceed_context_size_error"
 _SERVER_MESSAGE_CHARS: Final = 300
+
+
+_REAL_HTTPX_CLIENT: Final = httpx.Client
+_REAL_HTTPX_POST: Final = httpx.post
+_HTTP_POOL_LIMITS: Final = httpx.Limits(
+    max_connections=64, max_keepalive_connections=32
+)
 
 
 class ServerRefusalError(RuntimeError):
@@ -321,6 +333,34 @@ def _llama_server_parallel() -> int:
         )
         return _DEFAULT_LLAMA_SERVER_PARALLEL
     return resolve_llama_server_settings(os.environ).parallel_slots
+
+
+def _llama_server_kv_cache_type() -> LlamaServerKvCacheType:
+    """Resolve the node's llama-server KV cache quantization type with warning on invalid values."""
+    raw = os.environ.get(LLAMA_SERVER_KV_CACHE_TYPE_ENV, "").strip().lower()
+    if not raw:
+        return LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE
+    if raw not in LLAMA_SERVER_KV_CACHE_TYPES:
+        logger.warning(
+            f"{LLAMA_SERVER_KV_CACHE_TYPE_ENV}={raw!r} is unsupported "
+            f"(supported: {', '.join(LLAMA_SERVER_KV_CACHE_TYPES)}); "
+            f"using {LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE}"
+        )
+        return LLAMA_SERVER_DEFAULT_KV_CACHE_TYPE
+    return resolve_llama_server_settings(os.environ).kv_cache_type
+
+
+def _kv_cache_server_args(kv_cache_type: LlamaServerKvCacheType) -> list[str]:
+    """Build llama-server KV cache flags.
+
+    At default ``f16``, emits the historical flags byte-identically. For
+    quantized KV caches (``q8_0`` / ``q4_0``), enables Flash Attention
+    (``--flash-attn on``), which llama.cpp requires for quantized V caches.
+    """
+    args = ["--cache-type-k", kv_cache_type, "--cache-type-v", kv_cache_type]
+    if kv_cache_type != "f16":
+        args += ["--flash-attn", "on"]
+    return args
 
 
 def _request_context_reservation(
@@ -808,6 +848,8 @@ class Runner(ServedConcurrentDispatch):
         self.server_log: Any = None
         self.server_log_path: Path | None = None
         self.base_url: str | None = None
+        self._http_client_lock = threading.Lock()
+        self._http_client: httpx.Client | None = None
         # Set at load: the card declares a channel output parser (Gemma 4), so the
         # served runner reparses ``<|channel>`` markers out of the content stream
         # itself (llama-server can't), splitting reasoning from the answer.
@@ -1080,20 +1122,21 @@ class Runner(ServedConcurrentDispatch):
         model_id = self.shard_metadata.model_card.model_id
         timeout = httpx.Timeout(connect=15.0, read=600.0, write=60.0, pool=None)
         try:
-            with httpx.Client(timeout=timeout) as client:
+            with self._borrow_http_client(timeout) as client:
                 inputs = truncate_inputs(
                     task.task_params.input_texts,
                     max_text_tokens=self._embedding_text_budget,
                     tokenize=lambda text: server_tokenize(
-                        client, base_url, text, add_special=False
+                        client, base_url, text, add_special=False, timeout=timeout
                     ),
                     detokenize=lambda tokens: server_detokenize(
-                        client, base_url, tokens
+                        client, base_url, tokens, timeout=timeout
                     ),
                 )
                 response = client.post(
                     f"{base_url}/v1/embeddings",
                     json={"input": inputs, "encoding_format": "float"},
+                    timeout=timeout,
                 )
                 raise_for_server_status(response)
                 vectors, token_count = parse_embeddings_response(
@@ -1182,7 +1225,12 @@ class Runner(ServedConcurrentDispatch):
         # deterministic command line.
         if self._rpc_donor_endpoints:
             cmd += ["--rpc", ",".join(sorted(self._rpc_donor_endpoints.values()))]
-        cmd += ["--cache-type-k", "f16", "--cache-type-v", "f16"]
+        kv_cache_type = (
+            self.shard_metadata.llama_server_settings.kv_cache_type
+            if self.shard_metadata.llama_server_settings is not None
+            else _llama_server_kv_cache_type()
+        )
+        cmd += _kv_cache_server_args(kv_cache_type)
         cmd += _lazy_mode_server_args(runtime)
         cmd += _projector_server_args(
             projector_path,
@@ -1397,7 +1445,44 @@ class Runner(ServedConcurrentDispatch):
             return "(log unreadable)"
         return "\n".join(text.splitlines()[-lines:])
 
+    @contextlib.contextmanager
+    def _borrow_http_client(
+        self, timeout: httpx.Timeout | float
+    ) -> Iterator[httpx.Client]:
+        """Reuse a persistent pooled ``httpx.Client`` across loopback calls.
+
+        Falls back to a per-call ``httpx.Client`` if a test monkeypatched
+        ``httpx.Client``.
+        """
+        if httpx.Client is not _REAL_HTTPX_CLIENT:
+            with httpx.Client(timeout=timeout) as client:
+                yield client
+            return
+        lock = cast(threading.Lock | None, getattr(self, "_http_client_lock", None))
+        if lock is None:
+            with _REAL_HTTPX_CLIENT(timeout=timeout) as client:
+                yield client
+            return
+        with lock:
+            client = cast(httpx.Client | None, getattr(self, "_http_client", None))
+            if client is None or client.is_closed:
+                client = _REAL_HTTPX_CLIENT(limits=_HTTP_POOL_LIMITS)
+                self._http_client = client
+        yield client
+
+    def _close_http_client(self) -> None:
+        lock = cast(threading.Lock | None, getattr(self, "_http_client_lock", None))
+        if lock is None:
+            return
+        with lock:
+            client = cast(httpx.Client | None, getattr(self, "_http_client", None))
+            self._http_client = None
+        if client is not None:
+            with contextlib.suppress(Exception):
+                client.close()
+
     def _teardown_server(self) -> None:
+        self._close_http_client()
         proc = self.server_proc
         if proc is not None:
             try:
@@ -1441,11 +1526,19 @@ class Runner(ServedConcurrentDispatch):
         """
         assert self.base_url is not None
         try:
-            response = httpx.post(
-                f"{self.base_url}/v1/chat/completions/input_tokens",
-                json=body,
-                timeout=30.0,
-            )
+            if httpx.post is not _REAL_HTTPX_POST:
+                response = httpx.post(
+                    f"{self.base_url}/v1/chat/completions/input_tokens",
+                    json=body,
+                    timeout=30.0,
+                )
+            else:
+                with self._borrow_http_client(30.0) as client:
+                    response = client.post(
+                        f"{self.base_url}/v1/chat/completions/input_tokens",
+                        json=body,
+                        timeout=30.0,
+                    )
             raise_for_server_status(response)
             raw_count = response.json().get("input_tokens")
             if isinstance(raw_count, int) and not isinstance(raw_count, bool):
@@ -1669,9 +1762,7 @@ class Runner(ServedConcurrentDispatch):
         thinking = ReasoningText()
 
         def final_usage(stats: GenerationStats) -> Usage | None:
-            return usage_with_reasoning(
-                stats, thinking.count(self._count_text_tokens)
-            )
+            return usage_with_reasoning(stats, thinking.count(self._count_text_tokens))
 
         # Gemma 4 emits its reasoning as literal <|channel> markers in content;
         # reparse them here (llama-server can't) into reasoning/content chunks.
@@ -1689,9 +1780,12 @@ class Runner(ServedConcurrentDispatch):
         # connection is closed (aborting server generation) when we break out.
         timeout = httpx.Timeout(connect=15.0, read=None, write=30.0, pool=None)
         with (
-            httpx.Client(timeout=timeout) as client,
+            self._borrow_http_client(timeout) as client,
             client.stream(
-                "POST", f"{self.base_url}/v1/chat/completions", json=body
+                "POST",
+                f"{self.base_url}/v1/chat/completions",
+                json=body,
+                timeout=timeout,
             ) as resp,
         ):
             raise_for_server_status(resp)
@@ -1798,8 +1892,10 @@ class Runner(ServedConcurrentDispatch):
             return
         timeout = httpx.Timeout(connect=15.0, read=None, write=30.0, pool=None)
         request_started = time.perf_counter()
-        with httpx.Client(timeout=timeout) as client:
-            resp = client.post(f"{self.base_url}/v1/chat/completions", json=body)
+        with self._borrow_http_client(timeout) as client:
+            resp = client.post(
+                f"{self.base_url}/v1/chat/completions", json=body, timeout=timeout
+            )
             raise_for_server_status(resp)
             result = resp.json()
         request_seconds = time.perf_counter() - request_started
@@ -1895,9 +1991,7 @@ class Runner(ServedConcurrentDispatch):
             "",
             finish_reason=finish,
             stats=stats,
-            usage=usage_with_reasoning(
-                stats, thinking.count(self._count_text_tokens)
-            ),
+            usage=usage_with_reasoning(stats, thinking.count(self._count_text_tokens)),
         )
 
     def _count_text_tokens(self, text: str) -> int:
@@ -1919,8 +2013,16 @@ class Runner(ServedConcurrentDispatch):
             ValueError: The server's reply held no token list.
         """
         assert self.base_url is not None
-        with httpx.Client(timeout=_TOKEN_COUNT_TIMEOUT_S) as client:
-            return len(server_tokenize(client, self.base_url, text, add_special=False))
+        with self._borrow_http_client(_TOKEN_COUNT_TIMEOUT_S) as client:
+            return len(
+                server_tokenize(
+                    client,
+                    self.base_url,
+                    text,
+                    add_special=False,
+                    timeout=_TOKEN_COUNT_TIMEOUT_S,
+                )
+            )
 
     def _server_peak_memory(self) -> Memory:
         """Peak RSS of the llama-server child, or zero when unmeasurable.

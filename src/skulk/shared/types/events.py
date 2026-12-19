@@ -1,7 +1,17 @@
 from datetime import datetime
-from typing import Literal, cast, final
+from typing import Annotated, Literal, cast, final, get_args
 
-from pydantic import ConfigDict, Field, JsonValue, field_validator, model_validator
+from pydantic import (
+    ConfigDict,
+    Field,
+    GetCoreSchemaHandler,
+    GetJsonSchemaHandler,
+    JsonValue,
+    field_validator,
+    model_validator,
+)
+from pydantic.json_schema import JsonSchemaValue
+from pydantic_core import core_schema
 
 from skulk.shared.models.model_cards import ModelCard
 from skulk.shared.topology import Connection
@@ -192,8 +202,9 @@ class AceStepPreparationRequested(BaseEvent):
     )
     device: NativeMusicDevice = Field(description="Explicit native compute lane.")
     expires_at: float = Field(
-        gt=0, allow_inf_nan=False,
-        description="Absolute Unix deadline covering queue, verification and execution."
+        gt=0,
+        allow_inf_nan=False,
+        description="Absolute Unix deadline covering queue, verification and execution.",
     )
 
 
@@ -212,11 +223,14 @@ class AceStepPreparationCompleted(BaseEvent):
     device: NativeMusicDevice = Field(description="Requested explicit compute lane.")
     success: bool = Field(description="Exact package/device verification succeeded.")
     error: str | None = Field(
-        default=None, min_length=1, max_length=1024,
-        description="Bounded diagnostic on failed preparation only."
+        default=None,
+        min_length=1,
+        max_length=1024,
+        description="Bounded diagnostic on failed preparation only.",
     )
     resources: NodeResources | None = Field(
-        default=None, description="Fresh worker-owned verified snapshot on success only."
+        default=None,
+        description="Fresh worker-owned verified snapshot on success only.",
     )
 
     @model_validator(mode="after")
@@ -224,13 +238,19 @@ class AceStepPreparationCompleted(BaseEvent):
         """Bind successful evidence and unsuccessful diagnostics without ambiguity."""
         if self.success:
             if self.resources is None or self.error is not None:
-                raise ValueError("native music verification needs resources and no error")
-            backend = "ace_step-metal" if self.device == "mps" else f"ace_step-{self.device}"
+                raise ValueError(
+                    "native music verification needs resources and no error"
+                )
+            backend = (
+                "ace_step-metal" if self.device == "mps" else f"ace_step-{self.device}"
+            )
             probe = self.resources.native_music_probes.get(backend)
             if probe is None or probe.device != self.device:
                 raise ValueError("native music success needs its executed library lane")
         elif self.resources is not None or self.error is None:
-            raise ValueError("native music failure needs a diagnostic without resources")
+            raise ValueError(
+                "native music failure needs a diagnostic without resources"
+            )
         return self
 
 
@@ -383,9 +403,7 @@ class EnginePackagePinRefused(BaseEvent):
     code: EnginePinRefusalCode
     expected_revision: int = Field(ge=0)
     current_revision: int = Field(ge=0)
-    current_pinned_build: str | None = Field(
-        default=None, pattern=ENGINE_BUILD_PATTERN
-    )
+    current_pinned_build: str | None = Field(default=None, pattern=ENGINE_BUILD_PATTERN)
 
 
 class EnginePackageOperationRequested(BaseEvent):
@@ -600,9 +618,7 @@ class TraceEventData(FrozenModel):
     model_id: str | None = None
     task_kind: Literal["image", "text", "embedding", "speech"] | None = None
     tags: list[str] = Field(default_factory=list)
-    attrs: dict[str, str | int | float | bool | list[str]] = Field(
-        default_factory=dict
-    )
+    attrs: dict[str, str | int | float | bool | list[str]] = Field(default_factory=dict)
 
 
 @final
@@ -659,8 +675,7 @@ class RestartRecoveryStarted(BaseEvent):
     intents: tuple[PlacementIntent, ...] | None = Field(
         default=None,
         description=(
-            "The placements themselves, in order; None when only the count is "
-            "known."
+            "The placements themselves, in order; None when only the count is known."
         ),
     )
 
@@ -827,11 +842,58 @@ def is_persistable_control_event(event: Event) -> bool:
     return isinstance(event, _PERSISTED_CONTROL_EVENT_TYPES)
 
 
+class _EventDispatch:
+    """Use the existing single-key TaggedModel envelope to select a validator.
+
+    Keep Pydantic's full union for legacy unwrapped inputs and local snapshot
+    hydration. Registering StateSnapshotHydrated twice makes Pydantic emit a
+    JSON schema reference to the non-JSON rustworkx graph inside State.
+    """
+
+    @classmethod
+    def __get_pydantic_core_schema__(
+        cls, source: object, handler: GetCoreSchemaHandler
+    ) -> core_schema.CoreSchema:
+        original = handler(source)
+        choices: dict[str, core_schema.CoreSchema] = {
+            variant.__name__: handler.generate_schema(variant)
+            for variant in cast(tuple[type[BaseEvent], ...], get_args(Event))
+            if variant is not StateSnapshotHydrated
+        }
+
+        def tag(value: object) -> str:
+            if isinstance(value, BaseEvent):
+                key = type(value).__name__
+            elif isinstance(value, dict):
+                envelope = cast(dict[object, object], value)
+                if len(envelope) != 1:
+                    return ""
+                key = next(iter(envelope))
+            else:
+                return ""
+            return key if isinstance(key, str) and key in choices else ""
+
+        choices[""] = original
+        return core_schema.tagged_union_schema(choices, tag)
+
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls, schema: core_schema.CoreSchema, handler: GetJsonSchemaHandler
+    ) -> JsonSchemaValue:
+        if schema["type"] == "tagged-union":
+            # Keep the original public union schema in both JSON modes.
+            return handler(schema["choices"][""])
+        return handler(schema)
+
+
+WireEvent = Annotated[Event, _EventDispatch]
+
+
 class IndexedEvent(CamelCaseModel):
     """An event indexed by the master, with a globally unique index"""
 
     idx: int = Field(ge=0)
-    event: Event
+    event: WireEvent
 
 
 class GlobalForwarderEvent(CamelCaseModel):
@@ -840,7 +902,7 @@ class GlobalForwarderEvent(CamelCaseModel):
     origin_idx: int = Field(ge=0)
     origin: NodeId
     session: SessionId
-    event: Event
+    event: WireEvent
 
 
 class LocalForwarderEvent(CamelCaseModel):
@@ -849,4 +911,4 @@ class LocalForwarderEvent(CamelCaseModel):
     origin_idx: int = Field(ge=0)
     origin: SystemId
     session: SessionId
-    event: Event
+    event: WireEvent

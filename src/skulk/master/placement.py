@@ -87,6 +87,11 @@ from skulk.shared.models.native_music_admission import (
     NativeMusicPlacementAssessment,
     assess_native_music_placement,
 )
+from skulk.shared.models.package_residency import (
+    RESERVATION_READER,
+    file_reservation,
+    reservations_enabled,
+)
 from skulk.shared.models.remote_code_approval import (
     remote_code_approval_required,
     remote_code_trust_identity,
@@ -478,9 +483,7 @@ def add_instance_to_placements(
         approved_remote_code_identities,
     )
     if node_resources is not None and engine_package_pins:
-        node_resources = with_engine_package_pins(
-            node_resources, engine_package_pins
-        )
+        node_resources = with_engine_package_pins(node_resources, engine_package_pins)
     if not isinstance(command.instance, LlamaRpcInstance):
         resolved_shards = dict(assignments.runner_to_shard)
         for node_id, runner_id in assignments.node_to_runner.items():
@@ -752,6 +755,22 @@ def add_instance_to_placements(
         assignments = assignments.model_copy(
             update={"runner_to_shard": resolved_shards}
         )
+    if node_resources and len(assignments.node_to_runner) == 1:
+        assigned_node, assigned_runner = next(iter(assignments.node_to_runner.items()))
+        only_shard = assignments.runner_to_shard[assigned_runner]
+        if assigned_node in node_resources and only_shard.world_size == 1:
+            node_resources = dict(node_resources)
+            node_resources[assigned_node] = _file_settings(
+                node_resources[assigned_node],
+                only_shard.model_card,
+                command.instance.context_token_limit
+                if _can_stamp_reservations(topology, node_resources)
+                else None,
+                model_engine_options,
+                engine_options
+                if engine_options is not None
+                else only_shard.engine_options or None,
+            )
     assignments = _stamp_llama_server_settings(assignments, node_resources or {})
     assignments = _stamp_separation_policy(assignments)
     assignments = _stamp_engine_package_options(
@@ -837,6 +856,7 @@ def add_instance_to_placements(
                 # are reserved and must not charge that same footprint again.
                 continue
             fraction = shard_fraction_of_model(shard)
+            _check_file_settings(shard, ceiling)
             uses_vram = backend_offloads_to_vram(shard.resolved_backend)
             # A served speech model on its CPU lane carries a working reserve
             # beyond its weights, like a music model, so it is checked against
@@ -847,6 +867,9 @@ def add_instance_to_placements(
                 and not music_instance
                 and not separation_instance
                 and not speech_host_lane
+                and not (
+                    shard.memory_settings and shard.memory_settings.file_reservation
+                )
             ):
                 continue
             available = (
@@ -994,6 +1017,80 @@ def _stamp_separation_policy(assignments: ShardAssignments) -> ShardAssignments:
     return assignments.model_copy(update={"runner_to_shard": shards})
 
 
+def _check_file_settings(shard: ShardMetadata, context: int | None) -> None:
+    """Decline a changed window or option set after final resolution."""
+    bounds = shard.memory_settings.file_reservation if shard.memory_settings else None
+    if bounds and (
+        context != bounds.profile.context
+        or shard.engine_options_digest != bounds.profile.options
+    ):
+        raise PlacementError("Disk-backed placement changed context or options")
+
+
+def _can_stamp_reservations(
+    topology: Topology, resources: Mapping[NodeId, NodeResources]
+) -> bool:
+    """Require every current reader to understand the replicated reservation."""
+    return reservations_enabled() and all(
+        node in resources and RESERVATION_READER in resources[node].hardware_classes
+        for node in topology.list_nodes()
+    )
+
+
+def _file_settings(
+    resources: NodeResources,
+    card: ModelCard,
+    context: int | None,
+    model_options: ModelEngineOptionsMap | None,
+    overrides: Mapping[str, JsonValue] | None,
+) -> NodeResources:
+    """Bind signed bounds to a single candidate without editing node telemetry."""
+    settings = dict(resources.engine_memory_settings)
+    # A reservation is a derived placement fact, never accepted from telemetry.
+    for tag, policy in settings.items():
+        if policy.file_reservation is not None:
+            settings[tag] = policy.model_copy(update={"file_reservation": None})
+    if (
+        context
+        and {"platform:darwin", RESERVATION_READER} <= resources.hardware_classes
+    ):
+        for package in resources.engine_packages:
+            tag, build = package.backend_tag, package.build
+            policy = settings.get(tag)
+            if (
+                package.status != "active"
+                or not build
+                or resources.engine_builds.get(tag) != build
+                or package.lane != "metal"
+                or policy is None
+                or policy.package_overhead_bytes is None
+                or not package.descriptor
+                or tag in resources.on_demand_backends
+            ):
+                continue
+            descriptor = node_descriptors_by_build(resources).get(build)
+            options = _effective_options_digest_for_scope(
+                card,
+                tag,
+                descriptor,
+                model_engine_options=model_options,
+                launch_overrides=overrides,
+            )
+            bounds = file_reservation(
+                descriptor,
+                card,
+                backend=tag,
+                build=build,
+                context=context,
+                options=options,
+            )
+            if bounds is not None:
+                settings[tag] = policy.model_copy(update={"file_reservation": bounds})
+    if settings == resources.engine_memory_settings:
+        return resources
+    return resources.model_copy(update={"engine_memory_settings": settings})
+
+
 def _stamp_llama_server_settings(
     assignments: ShardAssignments, resources_by_node: Mapping[NodeId, NodeResources]
 ) -> ShardAssignments:
@@ -1017,6 +1114,13 @@ def _stamp_llama_server_settings(
             )
             if "TextGeneration" not in shard.model_card.tasks:
                 settings = EngineMemorySettings()
+            if settings.file_reservation is not None and (
+                len(assignments.node_to_runner) != 1
+                or settings.file_reservation.build != shard.resolved_engine_build
+            ):
+                raise PlacementError(
+                    "Whole-file reservation requires one matching engine build"
+                )
             if shard.memory_settings is not None and shard.memory_settings != settings:
                 raise PlacementError(
                     "Engine/cache settings changed since this exact placement; refresh resources and retry"
@@ -1440,7 +1544,9 @@ def without_scoped_unsupporting_builds(
         return target_node_resources, frozenset()
     artifact_identity = model_artifact_identity(card)
     resolved_op = (
-        operation if operation is not None else (model_primary_operation(card) or "chat")
+        operation
+        if operation is not None
+        else (model_primary_operation(card) or "chat")
     )
     cluster_descriptors = _collect_cluster_descriptors(
         source_resources, engine_descriptors
@@ -2131,16 +2237,20 @@ def place_instance(
     ):
         _raise_model_code_approval_error(command.model_card)
 
-    cycles = topology.get_cycles()
-    candidate_cycles = list(filter(lambda it: len(it) >= command.min_nodes, cycles))
-    if (
+    single_node_only = (
         command.model_card.music is not None
         or command.model_card.image is not None
         or command.model_card.separation is not None
-    ):
-        # audio.cpp runs one complete model on one host; a larger cycle could
-        # otherwise be selected when no single node passes memory admission.
-        candidate_cycles = [cycle for cycle in candidate_cycles if len(cycle) == 1]
+    )
+    if single_node_only:
+        # Single-host model families never use multi-node cycles; skipping
+        # ``rx.simple_cycles`` avoids super-exponential graph enumeration on meshes.
+        candidate_cycles = (
+            topology.get_singleton_cycles() if command.min_nodes <= 1 else []
+        )
+    else:
+        cycles = topology.get_cycles()
+        candidate_cycles = list(filter(lambda it: len(it) >= command.min_nodes, cycles))
     if command.model_card.separation is not None:
         observations = node_resources or {}
         candidate_cycles = [
@@ -2257,7 +2367,21 @@ def place_instance(
     # legacy optimistic behavior only when the card has a static projection.
     # A card without a declared engine needs node resources to resolve its
     # upstream compatibility mapping instead of guessing a default engine.
-    resolved_node_resources = node_resources or {}
+    allow_profile = (
+        command.sharding == Sharding.Pipeline
+        and command.min_nodes == 1
+        and _can_stamp_reservations(topology, node_resources or {})
+    )
+    resolved_node_resources = {
+        node: _file_settings(
+            res,
+            command.model_card,
+            command.requested_context_tokens if allow_profile else None,
+            model_engine_options,
+            effective_launch_options,
+        )
+        for node, res in (node_resources or {}).items()
+    }
     matrix_only = not command.model_card.placement.compatible_backends
     pending_matrix_nodes: set[NodeId] = set()
     ineligible_nodes: set[NodeId] = set()
@@ -2579,24 +2703,17 @@ def place_instance(
                         if not backend_offloads_to_vram(tag)
                     )
                     if (
-                        (
-                            _card_platform_backends(
-                                command.model_card,
-                                resources.model_copy(
-                                    update={"backends": non_gpu_backends}
-                                ),
-                            )
-                            if engine_descriptors is None
-                            else _card_platform_backends(
-                                command.model_card,
-                                resources.model_copy(
-                                    update={"backends": non_gpu_backends}
-                                ),
-                                engine_descriptors=engine_descriptors,
-                            )
+                        _card_platform_backends(
+                            command.model_card,
+                            resources.model_copy(update={"backends": non_gpu_backends}),
                         )
-                        & non_gpu_backends
-                    ):
+                        if engine_descriptors is None
+                        else _card_platform_backends(
+                            command.model_card,
+                            resources.model_copy(update={"backends": non_gpu_backends}),
+                            engine_descriptors=engine_descriptors,
+                        )
+                    ) & non_gpu_backends:
                         cpu_fallback_resources[node_id] = resources.model_copy(
                             update={"backends": non_gpu_backends}
                         )
@@ -2960,6 +3077,16 @@ def place_instance(
             for node_id in selected_cycle.node_ids
             if (resources := resolved_node_resources.get(node_id)) is not None
         }
+        eligible_bytes = 0
+        if len(selected_cycle) == 1:
+            only_node = selected_cycle.node_ids[0]
+            only_resources = resolved_node_resources.get(only_node)
+            if only_resources is not None:
+                policy = only_resources.engine_memory_settings.get(
+                    selected_resolved_backends.get(only_node) or ""
+                )
+                if policy and policy.file_reservation:
+                    eligible_bytes = policy.file_reservation.eligible
         shard_assignments = get_shard_assignments(
             command.model_card,
             selected_cycle,
@@ -2972,6 +3099,7 @@ def place_instance(
             # way the cycle filter resolved it, so both memory checks count
             # the same resident weights.
             resolved_backends=selected_resolved_backends,
+            eligible_bytes=eligible_bytes,
         )
 
     # Persist the per-node resolved backend tag on each shard (#330). The worker
@@ -3128,6 +3256,9 @@ def place_instance(
         requested=command.requested_context_tokens,
         served_default=served_context_default,
     )
+
+    for assigned in shard_assignments.runner_to_shard.values():
+        _check_file_settings(assigned, context_token_limit)
 
     cycle_digraph: Topology = topology.get_subgraph_from_nodes(selected_cycle.node_ids)
 

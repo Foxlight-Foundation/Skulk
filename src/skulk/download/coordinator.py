@@ -1,7 +1,7 @@
 import asyncio
 import os
 import shutil
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import ClassVar, cast
@@ -26,9 +26,13 @@ from skulk.shared.models.model_cards import (
     ModelCard,
     ModelId,
     get_model_cards,
+    iter_model_cards,
     register_installed_card_record,
     same_model_artifact,
     unregister_installed_card_record,
+)
+from skulk.shared.models.model_cards import (
+    get_model_cards as _default_get_model_cards,
 )
 from skulk.shared.types.commands import (
     CancelDownload,
@@ -115,9 +119,7 @@ class DownloadCoordinator:
     _last_progress_fraction: dict[ModelId, float] = field(default_factory=dict)
     _attempt_ids: dict[ModelId, DownloadAttemptId] = field(default_factory=dict)
     _suppressed_progress: set[ModelId] = field(default_factory=set)
-    _pending_download_starts: dict[ModelId, ShardMetadata] = field(
-        default_factory=dict
-    )
+    _pending_download_starts: dict[ModelId, ShardMetadata] = field(default_factory=dict)
     # A cleanup handoff can run outside the command actor. Keep its complete
     # preflight and registration ordered with starts, cancellation and deletion.
     _download_admission_lock: anyio.Lock = field(default_factory=anyio.Lock)
@@ -192,20 +194,27 @@ class DownloadCoordinator:
             # Ordinary store generations include source/bundle suffixes that
             # the legacy model-layout lookup cannot discover. Native readiness
             # must use recorded complete selections and exact owning policy.
-            native = await asyncio.to_thread(resolve_native_music_source_directory,
-                card, str(card.artifact_repository), card.source_revision,
+            native = await asyncio.to_thread(
+                resolve_native_music_source_directory,
+                card,
+                str(card.artifact_repository),
+                card.source_revision,
                 require_card_identity=True,
             )
             if native is not None:
                 return native
             if card.registry_card_id is not None:
-                retained = await asyncio.to_thread(resolve_native_music_source_directory,
-                    card, str(card.artifact_repository), card.source_revision,
+                retained = await asyncio.to_thread(
+                    resolve_native_music_source_directory,
+                    card,
+                    str(card.artifact_repository),
+                    card.source_revision,
                 )
                 if retained is not None:
                     refreshed = await asyncio.to_thread(
                         refresh_registry_installed_card_if_same_artifact,
-                        retained, card,
+                        retained,
+                        card,
                     )
                     if refreshed is not None:
                         register_installed_card_record(refreshed)
@@ -236,12 +245,11 @@ class DownloadCoordinator:
             # A byte-complete startup probe is not proof that a cardless loader
             # can find this copy. Store-direct canonical copies must pass the
             # exact index lookup above; a supplied path cannot replace it.
-            if (
-                directory.resolve() == Path(self._model_dir(card.model_id)).resolve()
-                or (
-                    retained_path is not None
-                    and directory.resolve() == retained_path.resolve()
-                )
+            if directory.resolve() == Path(
+                self._model_dir(card.model_id)
+            ).resolve() or (
+                retained_path is not None
+                and directory.resolve() == retained_path.resolve()
             ):
                 candidates.append(directory)
         if retained_path is not None:
@@ -374,7 +382,10 @@ class DownloadCoordinator:
         self, callback_shard: ShardMetadata, progress: RepoDownloadProgress
     ) -> None:
         model_id = callback_shard.model_card.model_id
-        if model_id in self._suppressed_progress or model_id not in self.active_downloads:
+        if (
+            model_id in self._suppressed_progress
+            or model_id not in self.active_downloads
+        ):
             # Nested companion transfers belong to their parent's installation.
             # Recording them as separate ongoing jobs strands those entries:
             # only the requested shard has an owned finalization task.
@@ -494,6 +505,24 @@ class DownloadCoordinator:
         """Write received config YAML to the local config file and
         apply runtime-effective settings (e.g., KV cache backend)."""
         config_path = resolve_config_path()
+        from skulk.store.config import (
+            config_text_is_first_start,
+            refuses_first_start_config,
+        )
+
+        if refuses_first_start_config(config_yaml, config_path):
+            # Settings nobody configured never replace settings somebody did.
+            logger.warning(
+                "DownloadCoordinator: kept this node's settings; the synced "
+                "settings were never configured (first-start)"
+            )
+            return
+        first_start = config_text_is_first_start(config_yaml)
+        from skulk.store.config import local_config_is_first_start
+
+        adopting_configured = not first_start and local_config_is_first_start(
+            config_path
+        )
         try:
             received = _coerce_json_object(cast(object, yaml.safe_load(config_yaml)))
 
@@ -518,7 +547,9 @@ class DownloadCoordinator:
                     updated["model_trust"] = existing["model_trust"]
                 return updated
 
-            raw = update_skulk_config_atomic(config_path, preserve_local_fields)
+            raw = update_skulk_config_atomic(
+                config_path, preserve_local_fields, first_start=first_start
+            )
             local_config_yaml = yaml.safe_dump(
                 raw,
                 default_flow_style=False,
@@ -527,6 +558,13 @@ class DownloadCoordinator:
             logger.info(
                 f"DownloadCoordinator: synced {config_path.name} from cluster ({len(local_config_yaml)} bytes)"
             )
+            if adopting_configured:
+                logger.info(
+                    "Settings: this node took on the cluster's configured "
+                    "settings in place of its first-start ones; a different "
+                    "model store takes effect for this node after its next "
+                    "restart"
+                )
             # Apply inference config to env var so next runner spawn picks it up
             inference = _coerce_json_object(raw.get("inference"))
             if "kv_cache_backend" in inference:
@@ -542,6 +580,9 @@ class DownloadCoordinator:
                     logger.info(
                         "DownloadCoordinator: skipping KV backend update (user env var override active)"
                     )
+            from skulk.store.config import apply_served_kv_config_to_env
+
+            apply_served_kv_config_to_env(inference)
             # Promote the merged token: replaces a config-derived value so
             # rotation converges, never an operator-supplied launch value,
             # and whitespace never lands in the environment.
@@ -717,8 +758,7 @@ class DownloadCoordinator:
                 self._is_store_custody, hf_cache
             ):
                 logger.warning(
-                    f"PurgeStagingCache: keeping {hf_cache}: it holds model "
-                    "store files"
+                    f"PurgeStagingCache: keeping {hf_cache}: it holds model store files"
                 )
             elif hf_cache.exists():
                 logger.info(
@@ -746,12 +786,9 @@ class DownloadCoordinator:
         """Admit one shard attempt, consuming a remembered failure only on retry."""
         model_id = shard.model_card.model_id
         status = self.download_status.get(model_id)
-        artifact_changed = (
-            status is not None
-            and not same_model_artifact(
-                status.shard_metadata.model_card,
-                shard.model_card,
-            )
+        artifact_changed = status is not None and not same_model_artifact(
+            status.shard_metadata.model_card,
+            shard.model_card,
         )
 
         active_scope = self.active_downloads.get(model_id)
@@ -798,10 +835,14 @@ class DownloadCoordinator:
         except ValueError as error:
             self._begin_attempt(model_id)
             self._reset_progress_throttle(model_id)
-            await self._emit_status(DownloadFailed(
-                shard_metadata=shard, node_id=self.node_id,
-                error_message=str(error), model_directory=self._model_dir(model_id),
-            ))
+            await self._emit_status(
+                DownloadFailed(
+                    shard_metadata=shard,
+                    node_id=self.node_id,
+                    error_message=str(error),
+                    model_directory=self._model_dir(model_id),
+                )
+            )
             return
 
         if retrying_failed:
@@ -826,14 +867,23 @@ class DownloadCoordinator:
             # clear the stale status and re-download from scratch.
             elif isinstance(status, DownloadCompleted) and status.model_directory:
                 model_dir = Path(status.model_directory)
-                native_path = await self._resolve_or_refresh_complete_artifact(shard) if native_sources else None
+                native_path = (
+                    await self._resolve_or_refresh_complete_artifact(shard)
+                    if native_sources
+                    else None
+                )
                 if (
                     not model_dir.is_dir()
                     or not (model_dir / "config.json").exists()
-                    or (native_sources and (
-                        native_path != model_dir
-                        or not await asyncio.to_thread(model_companions_present_on_disk, shard.model_card)
-                    ))
+                    or (
+                        native_sources
+                        and (
+                            native_path != model_dir
+                            or not await asyncio.to_thread(
+                                model_companions_present_on_disk, shard.model_card
+                            )
+                        )
+                    )
                 ):
                     logger.info(
                         f"DownloadCoordinator: {model_id} was DownloadCompleted but "
@@ -904,10 +954,14 @@ class DownloadCoordinator:
             # A successful listing can still contradict its exact selection.
             # This request must fail without retiring the shared command loop.
             self._reset_progress_throttle(model_id)
-            await self._emit_status(DownloadFailed(
-                shard_metadata=shard, node_id=self.node_id,
-                error_message=str(error), model_directory=self._model_dir(model_id),
-            ))
+            await self._emit_status(
+                DownloadFailed(
+                    shard_metadata=shard,
+                    node_id=self.node_id,
+                    error_message=str(error),
+                    model_directory=self._model_dir(model_id),
+                )
+            )
             return
 
         completed_path = (
@@ -1155,7 +1209,16 @@ class DownloadCoordinator:
                         f"DownloadCoordinator: SKULK_MODELS_PATH={_dbg_constants.SKULK_MODELS_PATH}"
                     )
                     models_path_logged = True
-                for card in await get_model_cards():
+                if get_model_cards is _default_get_model_cards:
+                    card_stream = iter_model_cards()
+                else:
+
+                    async def _compat_cards() -> AsyncIterator[ModelCard]:
+                        for c in await get_model_cards():
+                            yield c
+
+                    card_stream = _compat_cards()
+                async for card in card_stream:
                     # Filesystem scans and card validation can outlast managed
                     # owner deadlines. Yield the event loop while preserving
                     # the same ordering with starts, cancellation and deletion;
@@ -1174,7 +1237,9 @@ class DownloadCoordinator:
                             mid,
                             card.source_revision,
                             expected_card=card,
-                            include_store_index=self._can_reuse_canonical_separator(card),
+                            include_store_index=self._can_reuse_canonical_separator(
+                                card
+                            ),
                             artifact_root=(
                                 card.artifact_bundle.root
                                 if card.artifact_bundle is not None
