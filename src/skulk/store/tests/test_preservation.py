@@ -1365,11 +1365,17 @@ def test_sovereign_stage_isolated_bytes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Local store reuse never changes or shares a mutable file with the archive."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from foxlight_model_preservation import safefs
     from foxlight_model_preservation.archives import verify_archive
     from foxlight_model_preservation.local_host.skulk_link import selection
 
     from skulk.shared.models.model_cards import ModelCard, ModelId
     from skulk.store import sovereign_library as library
+    from skulk.store.installed_cards import discover_installed_cards
+    from skulk.store.staging_eviction import MINIMUM_STAGING_FREE_DISK_BYTES
 
     capture = _capture(tmp_path, monkeypatch, registry=True)
     archive = verify_archive(capture.store, capture.manifest_id, capture.trust)
@@ -1391,11 +1397,31 @@ def test_sovereign_stage_isolated_bytes(
     with pytest.raises(PreservationError):
         library.stage_copy(store, model, lambda: False)
     assert not store.list_models()
-    library.stage_copy(store, model, lambda: True)
+    with (
+        patch.object(safefs, "clone_file_at", return_value=False),
+        patch.object(
+            shutil,
+            "disk_usage",
+            return_value=SimpleNamespace(free=MINIMUM_STAGING_FREE_DISK_BYTES),
+        ),
+        pytest.raises(PreservationError, match="insufficient_space"),
+    ):
+        library.stage_copy(store, model, lambda: True)
+    assert not store.list_models()
+    assert not list(path.glob("*sovereign-*"))
+    # Exercise actual byte-copy fallback even on clone-capable filesystems.
+    with patch.object(safefs, "clone_file_at", return_value=False):
+        library.stage_copy(store, model, lambda: True)
     installed = store.get_store_path(alias)
     assert installed is not None
     library.stage_copy(store, model, lambda: True)
     assert store.get_store_path(alias) == installed
+    assert any(
+        card.installed_identity == model.registry_id
+        for card in discover_installed_cards([path])
+    )
+    (path / "registry.json").unlink()
+    assert ModelStore(path).get_store_path(alias) == installed
     (installed / "model.gguf").write_bytes(b"changed")
     with pytest.raises(PreservationError):
         library.stage_copy(store, model, lambda: True)

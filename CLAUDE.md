@@ -3671,6 +3671,22 @@ and never fetches, re-admits removed data or deletes partial files. Accepted job
 survive client loss; Core restart records interruption without replay. Clients
 negotiate this action independently through the request/job kind enum.
 
+The configured preservation host owns managed Sovereign Find. Its
+`/preservation/find` route delegates a bounded set of controls to
+`store/sovereign_find.py`. The managed Library has its own journal and
+does not confer desktop access or sharing authority. An older host keeps
+catalog search. The local desktop exchange in `store/sovereign_desktop.py`
+uses private same-account files. A revocable grant binds the installation,
+cluster and Library independently of permission to launch Skulk.
+
+Only a direct loopback operator can review `/store/sovereign` and request
+`/store/sovereign/place`. The placement service in `api/sovereign.py`
+rechecks the grant and exact selection. Under the transfer lease,
+`store/sovereign_library.py` requires a current signed registry card,
+verified files and enough space for every file that could not be cloned.
+The normal placement path decides admission. Repeated requests observe
+the existing command, and only live runner state establishes readiness.
+
 Sovereign sharing on the persistent mirror: nullable upload caps; `intake`
 decisions keep the core `IntakePolicy` under the grant; `offer_public_copy`
 admits a covered new public copy with stop, retain (`admitted_by: intake`),

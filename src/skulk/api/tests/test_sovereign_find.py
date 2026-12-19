@@ -166,3 +166,73 @@ async def test_delayed_placement_retry_observes_original_command(
     timed_out = await service._previous("first", card)
     assert timed_out is not None and timed_out.state == "failed"
     assert await service._previous("new-review", card) is None
+
+
+@pytest.mark.asyncio
+async def test_sovereign_observes_correlated_master_refusal(tmp_path: Path) -> None:
+    """The exact failure survives teardown without exposing the cluster's error."""
+    import time
+    from datetime import UTC, datetime
+
+    from skulk.api.sovereign import SovereignPlacement
+    from skulk.shared.models.model_cards import ModelId
+    from skulk.shared.types.state import State
+    from skulk.shared.types.worker.instances import InstanceFailure, InstanceId
+
+    api = object.__new__(API)
+    service = SovereignPlacement(api, tmp_path, "b" * 64)
+    failed = InstanceId()
+    api.state = State(
+        instance_failures=(
+            InstanceFailure(
+                instance_id=failed,
+                model_id=ModelId("test/model"),
+                error_code="placement_failed",
+                error_message="Internal reason",
+                recorded_at=datetime.now(UTC),
+            ),
+        )
+    )
+    service._operations["other"] = (InstanceId(), "card", time.monotonic())
+    service._operations["matching"] = (failed, "card", time.monotonic())
+    assert (await service._observe("other")).state == "starting"
+    reply = await service._observe("matching")
+    assert reply.state == "failed"
+    assert "Internal reason" not in reply.model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_sovereign_inventory_checks_store_off_loop(tmp_path: Path) -> None:
+    """A slow store lookup cannot block the API while filtering installed copies."""
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    from skulk.api.sovereign import SovereignPlacement
+    from skulk.store.sovereign_session import Connection
+
+    host = empty_host(tmp_path)
+    api = object.__new__(API)
+    service = SovereignPlacement(api, tmp_path, "b" * 64)
+    identity = Connection(installation="a" * 64, cluster_id="b" * 64, label="Test")
+    item = SimpleNamespace(
+        registry_id="card", card=SimpleNamespace(model_id="test/model")
+    )
+    main = threading.get_ident()
+
+    def installed(alias: str) -> Path:
+        assert alias == "test/model"
+        assert threading.get_ident() != main
+        return tmp_path
+
+    try:
+        with (
+            patch.object(api, "preservation_host", AsyncMock(return_value=host)),
+            patch.object(api, "sovereign_connection", return_value=identity),
+            patch("skulk.api.sovereign.browse_library", return_value=([item], 0)),
+            patch.object(host.store, "get_store_path", side_effect=installed) as lookup,
+        ):
+            assert not (await service.inventory()).models
+            lookup.assert_called_once_with("test/model")
+    finally:
+        await host.close()

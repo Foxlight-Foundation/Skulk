@@ -2,22 +2,27 @@
 
 from __future__ import annotations
 
+import os
 import shutil
+import sys
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from foxlight_model_preservation import safefs
 from foxlight_model_preservation.archives import verify_archive_manifest
 from foxlight_model_preservation.local_host.selection import NOTICE, NOTICE_PATH
 from foxlight_model_preservation.local_host.skulk_link import Selection, selection
 from foxlight_model_preservation.models import PreservationError, TrustProfile
 from foxlight_model_preservation.signing import digest
 from foxlight_model_preservation.storage import (
+    copy_exact,
     directory,
     manifest_path,
-    materialize_object,
     object_path,
+    open_file,
+    parent_directory,
     read_metadata,
 )
 
@@ -27,6 +32,7 @@ from skulk.store.installed_cards import (
     build_installed_card_record,
     read_installed_card,
     verify_installed_card,
+    write_installed_card,
 )
 from skulk.store.model_store import ModelStore
 from skulk.store.preservation import (
@@ -34,6 +40,8 @@ from skulk.store.preservation import (
     inspect_verified_manifest,
 )
 from skulk.store.preservation_pmf import read_capture, verify_capture
+from skulk.store.staging_eviction import MINIMUM_STAGING_FREE_DISK_BYTES
+from skulk.utils.directory_publication import publish_directory
 
 
 @dataclass(frozen=True)
@@ -136,6 +144,42 @@ def eligible(store: ModelStore, model: LibraryModel) -> bool:
     )
 
 
+def _stage_bundle(
+    source: int,
+    target: int,
+    folder: Path,
+    files: dict[str, tuple[int, str]],
+    authorized: Callable[[], bool],
+) -> None:
+    """Credit only completed clones before admitting the full remaining copy."""
+    pending: list[tuple[str, int, str]] = []
+    for path, (size, sha) in files.items():
+        if not authorized():
+            raise PreservationError("selection_changed")
+        with (
+            open_file(source, object_path(sha)) as origin,
+            parent_directory(target, path, create=True) as (parent, name),
+        ):
+            if safefs.clone_file_at(origin.fileno(), parent, name):
+                os.fsync(parent)
+            else:
+                pending.append((path, size, sha))
+
+    required = sum(size for _, size, _ in pending) + MINIMUM_STAGING_FREE_DISK_BYTES
+    if shutil.disk_usage(folder).free < required:
+        raise PreservationError("insufficient_space")
+    for path, size, sha in pending:
+        if not authorized():
+            raise PreservationError("selection_changed")
+        with (
+            open_file(source, object_path(sha)) as origin,
+            open_file(target, path, write=True) as output,
+        ):
+            copy_exact(origin, output, size)
+            output.flush()
+            os.fsync(output.fileno())
+
+
 def stage_copy(
     store: ModelStore, model: LibraryModel, authorized: Callable[[], bool]
 ) -> None:
@@ -178,9 +222,7 @@ def stage_copy(
                     raise PreservationError("selection_changed")
                 sha = item.object_id.removeprefix("sha256:")
                 expected[item.path] = (item.size_bytes, sha)
-                materialize_object(
-                    source, object_path(sha), target, item.path, item.size_bytes
-                )
+            _stage_bundle(source, target, folder, expected, authorized)
         write_source_revision_marker(folder, current.source_revision)
         record = build_installed_card_record(folder, current)
         if (
@@ -192,6 +234,19 @@ def stage_copy(
             or not authorized()
         ):
             raise PreservationError("selection_changed")
+        # Recovery and local card discovery ignore hidden staging folders.
+        # Make the verified sidecar visible with its bytes in a single move.
+        write_installed_card(folder, record)
+        destination = folder.with_name(folder.name.removeprefix("."))
+        if not authorized():
+            raise PreservationError("selection_changed")
+        if sys.platform == "win32":
+            # Windows rename refuses an existing destination.
+            folder.rename(destination)
+        else:
+            with directory(store.store_path) as root:
+                publish_directory(folder.name, root, destination.name, root)
+        folder = destination
         store.register_model(
             alias,
             folder,

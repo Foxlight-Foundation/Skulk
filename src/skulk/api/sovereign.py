@@ -168,7 +168,8 @@ class SovereignPlacement:
                     alias = str(model.card.model_id)
                     if (
                         model.registry_id in seen
-                        or host.store.get_store_path(alias) is not None
+                        or await asyncio.to_thread(host.store.get_store_path, alias)
+                        is not None
                     ):
                         continue
                     seen.add(model.registry_id)
@@ -316,6 +317,11 @@ class SovereignPlacement:
         instance_id, card_id, began = pending
         reference = digest(str(instance_id).encode())
         instance = self._api.state.instances.get(instance_id)
+        if instance is None and any(
+            failure.instance_id == instance_id
+            for failure in self._api.state.instance_failures
+        ):
+            return Progress(state="failed", instance_id=reference)
         if instance is not None:
             assignments = instance.shard_assignments
             shards = assignments.runner_to_shard
