@@ -107,6 +107,7 @@ class _QueueLike[T](Protocol):
     def put(self, obj: T, block: bool = True, timeout: float | None = None) -> None: ...
     def put_nowait(self, obj: T) -> None: ...
     def get(self, block: bool = True, timeout: float | None = None) -> T: ...
+    def empty(self) -> bool: ...
     def close(self) -> None: ...
     def join_thread(self) -> None: ...
 
@@ -130,6 +131,9 @@ class _LocalQueue[T]:
 
     def get(self, block: bool = True, timeout: float | None = None) -> T:
         return self._q.get(block=block, timeout=timeout)
+
+    def empty(self) -> bool:
+        return self._q.empty()
 
     def close(self) -> None:
         return None
@@ -172,6 +176,9 @@ class MpSender[T]:
     """
 
     _state: MpState[T] = field()
+    _send_limiter: CapacityLimiter | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def send_nowait(self, item: T) -> None:
         if self._state.closed.is_set():
@@ -194,8 +201,10 @@ class MpSender[T]:
             self._state.buffer.put(item, block=True)
 
     async def send_async(self, item: T) -> None:
+        if self._send_limiter is None:
+            self._send_limiter = CapacityLimiter(1)
         await to_thread.run_sync(
-            self.send, item, limiter=CapacityLimiter(1), abandon_on_cancel=True
+            self.send, item, limiter=self._send_limiter, abandon_on_cancel=True
         )
 
     def close(self) -> None:
@@ -228,6 +237,7 @@ class MpSender[T]:
     def __getstate__(self) -> dict[str, Any]:
         d = self.__dict__.copy()
         d.pop("__orig_class__", None)
+        d.pop("_send_limiter", None)
         return d
 
 
@@ -253,6 +263,9 @@ class MpReceiver[T]:
     """
 
     _state: MpState[T] = field()
+    _send_limiter: CapacityLimiter | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     # Local-only async receive cache (never pickled across spawn boundaries).
     _pending: deque[T | _MpEndOfStream] = field(
         default_factory=deque, init=False, repr=False
@@ -280,6 +293,15 @@ class MpReceiver[T]:
         except (Empty, TypeError, OSError, ValueError):
             raise ClosedResourceError from None
         return self._unwrap(item)
+
+    def has_pending(self) -> bool:
+        """Fast check whether any item is queued locally or in the backing queue."""
+        if self._pending:
+            return True
+        try:
+            return not self._state.buffer.empty()
+        except Exception:  # noqa: BLE001 - mp.Queue.empty() may raise NotImplementedError on some platforms
+            return True
 
     def receive_nowait(self) -> T:
         self._ensure_local_state()

@@ -24,6 +24,7 @@ from collections.abc import (
     Awaitable,
     Callable,
     Iterable,
+    Mapping,
     Sequence,
 )
 from dataclasses import dataclass, field
@@ -74,7 +75,7 @@ from fastapi.staticfiles import StaticFiles
 from hypercorn.config import Config
 from hypercorn.typing import ASGIFramework
 from loguru import logger
-from pydantic import UUID4, JsonValue, ValidationError
+from pydantic import UUID4, BaseModel, JsonValue, ValidationError
 from starlette.datastructures import FormData
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -2451,7 +2452,10 @@ class API:
         self._vision_media_ingress_provider: (
             Callable[[], VisionMediaIngressDiagnostics] | None
         ) = None
-        self._sent_image_hashes: set[str] = set()
+        self._sent_image_hashes: dict[str, None] = {}
+        self._cached_telemetry_dumps: dict[
+            str, dict[NodeId, tuple[object, dict[str, object]]]
+        ] = {}
         # Initialize optimizer if store path is available
         if (
             skulk_config
@@ -6898,38 +6902,49 @@ class API:
                         | PrefillProgressChunk
                         | None
                     ) = None
+                    # Fast path: drain an already-buffered chunk without arming
+                    # two nested asyncio cancel-scope timers per token.
+                    try:
+                        chunk = token_chunks.receive_nowait()
+                    except WouldBlock:
+                        pass
+                    except (EndOfStream, ClosedResourceError):
+                        return  # producer closed normally
                     delay = _STREAM_IDLE_TIMEOUT_SECONDS if started else None
                     failure_message: str | None = None
-                    with anyio.move_on_after(delay) as scope:
-                        while chunk is None:
-                            with anyio.move_on_after(
-                                _DATA_PATH_HEALTH_POLL_SECONDS
-                            ) as poll:
-                                try:
-                                    chunk = await token_chunks.receive()
-                                except (EndOfStream, ClosedResourceError):
-                                    return  # producer closed normally
-                            if poll.cancelled_caught:
-                                # A frame can arrive as the poll is cancelled.
-                                # Prefer that buffered output/terminal to a new
-                                # inference from a resource sample.
-                                try:
-                                    chunk = token_chunks.receive_nowait()
-                                except WouldBlock:
-                                    failure_message = (
-                                        self._required_text_data_path_error(command_id)
-                                    )
-                                    if failure_message is not None:
-                                        break
-                                except (EndOfStream, ClosedResourceError):
-                                    return
-                    if scope.cancelled_caught:
-                        self._data_plane_observer.record_idle_timeout()
-                        failure_message = (
-                            "Stream stalled: no output for "
-                            f"{_STREAM_IDLE_TIMEOUT_SECONDS:g}s; the response "
-                            "may be incomplete."
-                        )
+                    if chunk is None:
+                        with anyio.move_on_after(delay) as scope:
+                            while chunk is None:
+                                with anyio.move_on_after(
+                                    _DATA_PATH_HEALTH_POLL_SECONDS
+                                ) as poll:
+                                    try:
+                                        chunk = await token_chunks.receive()
+                                    except (EndOfStream, ClosedResourceError):
+                                        return  # producer closed normally
+                                if poll.cancelled_caught:
+                                    # A frame can arrive as the poll is cancelled.
+                                    # Prefer that buffered output/terminal to a new
+                                    # inference from a resource sample.
+                                    try:
+                                        chunk = token_chunks.receive_nowait()
+                                    except WouldBlock:
+                                        failure_message = (
+                                            self._required_text_data_path_error(
+                                                command_id
+                                            )
+                                        )
+                                        if failure_message is not None:
+                                            break
+                                    except (EndOfStream, ClosedResourceError):
+                                        return
+                        if scope.cancelled_caught:
+                            self._data_plane_observer.record_idle_timeout()
+                            failure_message = (
+                                "Stream stalled: no output for "
+                                f"{_STREAM_IDLE_TIMEOUT_SECONDS:g}s; the response "
+                                "may be incomplete."
+                            )
                     if failure_message is not None:
                         # Both known isolation and a mid-stream idle stall must
                         # distinguish the master's task status (#298 review):
@@ -7246,39 +7261,49 @@ class API:
                 ]
                 for node_id, entries in effective_downloads.items()
             }
-        payload["nodeMemory"] = {
-            str(node_id): usage.model_dump(mode="json", by_alias=True)
-            for node_id, usage in self._telemetry_view.node_memory.items()
-            if node_id in live
-        }
-        payload["nodeSystem"] = {
-            str(node_id): profile.model_dump(mode="json", by_alias=True)
-            for node_id, profile in self._telemetry_view.node_system.items()
-            if node_id in live
-        }
-        payload["nodeResources"] = {
-            str(node_id): resources.model_dump(mode="json", by_alias=True)
-            for node_id, resources in self._telemetry_view.node_resources.items()
-            if node_id in live
-        }
+
+        def _dump_telemetry_map(
+            cache_key: str,
+            source: Mapping[NodeId, BaseModel],
+        ) -> dict[str, dict[str, object]]:
+            bucket = self._cached_telemetry_dumps.setdefault(cache_key, {})
+            out: dict[str, dict[str, object]] = {}
+            for node_id, model in source.items():
+                if node_id not in live:
+                    continue
+                cached = bucket.get(node_id)
+                if cached is not None and cached[0] is model:
+                    out[str(node_id)] = cached[1]
+                else:
+                    dumped = model.model_dump(mode="json", by_alias=True)
+                    bucket[node_id] = (model, dumped)
+                    out[str(node_id)] = dumped
+            if len(bucket) > len(live):
+                for stale_id in [nid for nid in bucket if nid not in live]:
+                    bucket.pop(stale_id, None)
+            return out
+
+        payload["nodeMemory"] = _dump_telemetry_map(
+            "nodeMemory", self._telemetry_view.node_memory
+        )
+        payload["nodeSystem"] = _dump_telemetry_map(
+            "nodeSystem", self._telemetry_view.node_system
+        )
+        payload["nodeResources"] = _dump_telemetry_map(
+            "nodeResources", self._telemetry_view.node_resources
+        )
         # Observational readings moved to telemetry in #279 slice 3; merge them
         # back under their original camelCase keys so the dashboard wire shape is
         # unchanged.
-        payload["nodeIdentities"] = {
-            str(node_id): identity.model_dump(mode="json", by_alias=True)
-            for node_id, identity in self._telemetry_view.node_identities.items()
-            if node_id in live
-        }
-        payload["nodeDisk"] = {
-            str(node_id): disk.model_dump(mode="json", by_alias=True)
-            for node_id, disk in self._telemetry_view.node_disk.items()
-            if node_id in live
-        }
-        payload["nodeRdmaCtl"] = {
-            str(node_id): status.model_dump(mode="json", by_alias=True)
-            for node_id, status in self._telemetry_view.node_rdma_ctl.items()
-            if node_id in live
-        }
+        payload["nodeIdentities"] = _dump_telemetry_map(
+            "nodeIdentities", self._telemetry_view.node_identities
+        )
+        payload["nodeDisk"] = _dump_telemetry_map(
+            "nodeDisk", self._telemetry_view.node_disk
+        )
+        payload["nodeRdmaCtl"] = _dump_telemetry_map(
+            "nodeRdmaCtl", self._telemetry_view.node_rdma_ctl
+        )
         # Extension-advertised capability tags (fabric-citizenship): the light
         # discovery layer, made operator-visible. Full descriptors are fetched
         # via GET /v1/capabilities, not carried here.
@@ -8081,7 +8106,9 @@ class API:
                 if h in self._sent_image_hashes:
                     cached_hashes[idx] = h
                 else:
-                    self._sent_image_hashes.add(h)
+                    self._sent_image_hashes[h] = None
+                    if len(self._sent_image_hashes) > 4096:
+                        self._sent_image_hashes.pop(next(iter(self._sent_image_hashes)))
                     new_images.append((idx, img))
         else:
             # The worker cache is local, in-memory, and not placement-aware. Sending

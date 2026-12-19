@@ -257,7 +257,9 @@ def test_llama_batched_quantized_kv_matches_single_sequence_and_reuses_prefix(
 
             # Exact prefix hit on quantized cache reuses saved quantized prefix.
             assert store.prompts
-            assert all(isinstance(c, BatchableQuantizedKVCache) for c in store.caches[0])
+            assert all(
+                isinstance(c, BatchableQuantizedKVCache) for c in store.caches[0]
+            )
             u_hit = eng.submit(TaskId(), _task(), prompts[0])
             assert eng._active_tasks[u_hit].prefix_hit_length == len(prompts[0]) - 1
             assert _drain(eng)[u_hit] == solo[0]
@@ -277,7 +279,9 @@ def test_hybrid_qwen3_5_batched_prefill_with_vision_processor_and_prefix_reuse(
     prompts = ["abcdefghij", "klmnopqrstuvw", "abcdefghXYZ", "pqrstuvwxyz"]
 
     def _forbid_sync_prefill(*args: object, **kwargs: object) -> None:
-        raise AssertionError("text-only hybrid request should use segmented batched prefill")
+        raise AssertionError(
+            "text-only hybrid request should use segmented batched prefill"
+        )
 
     monkeypatch.setattr(batch_generate, "prefill", _forbid_sync_prefill)
 
@@ -292,7 +296,11 @@ def test_hybrid_qwen3_5_batched_prefill_with_vision_processor_and_prefix_reuse(
                 toks = _DummyTokenizer().encode(p, add_special_tokens=False)
                 cache = [
                     BatchableQuantizedKVCache(group_size=64, bits=bits)
-                    if (kv_backend == "mlx_quantized" and bits is not None and isinstance(c, KVCache))
+                    if (
+                        kv_backend == "mlx_quantized"
+                        and bits is not None
+                        and isinstance(c, KVCache)
+                    )
                     else c
                     for c in model.make_cache()
                 ]
@@ -326,10 +334,10 @@ def test_hybrid_qwen3_5_batched_prefill_with_vision_processor_and_prefix_reuse(
             for idx, uid in enumerate(uids):
                 assert batched[uid] == solo[idx]
 
-            # Saved SSM snapshots allow follow-up exact & prefix reuse.
+            # Saved SSM snapshots allow follow-up exact & prefix reuse (including assistant tokens).
             assert len(store.prompts) == len(prompts)
             assert store._snapshots[0] is not None
-            assert cache_length(store.caches[0]) == len(prompts[0]) - 1
+            assert cache_length(store.caches[0]) == len(prompts[0]) + len(solo[0])
 
             u_hit = eng.submit(TaskId(), _task(), prompts[0])
             assert eng._active_tasks[u_hit].prefix_hit_length == len(prompts[0]) - 1
@@ -370,12 +378,14 @@ def test_segmented_prefill_preserves_prefix_history_for_repetition_penalty(
             _task(temperature=0.7, repetition_penalty=1.2),
             prompt2,
         )
-        assert eng._active_tasks[u1].prefix_hit_length == len("abcdefghij") - 1
+        assert eng._active_tasks[u1].prefix_hit_length == len("abcdefghij")
         # Inspect queued unprocessed sequence's all_tokens before stepping.
         queued = list(eng._mlx_gen._unprocessed_sequences)
         assert len(queued) == 1
         seeded_prefix = cast(list[int], cast(object, queued[0][4]))
-        expected_prefix = _DummyTokenizer().encode("abcdefghij", add_special_tokens=False)[:-1]
+        expected_prefix = _DummyTokenizer().encode(
+            "abcdefghij", add_special_tokens=False
+        )
         assert seeded_prefix == expected_prefix
         assert len(_drain(eng)[u1]) == 8
     finally:

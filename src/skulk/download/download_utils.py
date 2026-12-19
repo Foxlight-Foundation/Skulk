@@ -19,9 +19,6 @@ import aiofiles
 import aiofiles.os as aios
 import aiohttp
 import certifi
-from huggingface_hub import (
-    snapshot_download,  # pyright: ignore[reportUnknownVariableType]
-)
 from loguru import logger
 from pydantic import (
     TypeAdapter,
@@ -591,7 +588,6 @@ def companion_download_specs(
     run-without-speculation (best-effort).
     """
 
-
     def _bare_shard(
         repo: str,
         source_revision: str | None,
@@ -626,11 +622,17 @@ def companion_download_specs(
     specs: list[tuple[PipelineShardMetadata, list[str], bool]] = []
     for source in model_card.native_music_artifact_sources():
         if source.repository != str(model_card.artifact_repository):
-            specs.append((
-                _bare_shard(source.repository, source.revision, artifact_bundle=source.download_bundle()),
-                [item.path for item in source.files],
-                True,
-            ))
+            specs.append(
+                (
+                    _bare_shard(
+                        source.repository,
+                        source.revision,
+                        artifact_bundle=source.download_bundle(),
+                    ),
+                    [item.path for item in source.files],
+                    True,
+                )
+            )
     if model_card.image is not None:
         groups: dict[tuple[str, str], list[str]] = {}
         for component in model_card.image.components:
@@ -840,7 +842,12 @@ def model_companions_present_on_disk(model_card: ModelCard) -> bool:
     within a session.
     """
     for source in model_card.native_music_artifact_sources():
-        if resolve_native_music_source_directory(model_card, source.repository, source.revision) is None:
+        if (
+            resolve_native_music_source_directory(
+                model_card, source.repository, source.revision
+            )
+            is None
+        ):
             return False
     if model_card.image is not None:
         for component in model_card.image.components:
@@ -967,8 +974,11 @@ def _apply_artifact_root(model_directory: Path, artifact_root: str | None) -> Pa
 
 
 def resolve_native_music_source_directory(
-    model_card: ModelCard, repository: str, revision: str,
-    *, require_card_identity: bool = False,
+    model_card: ModelCard,
+    repository: str,
+    revision: str,
+    *,
+    require_card_identity: bool = False,
 ) -> Path | None:
     """Resolve one complete recorded native source, without downloading bytes.
 
@@ -996,14 +1006,22 @@ def resolve_native_music_source_directory(
     expected = model_card.native_music_files_for_source(repository, revision)
     if not expected:
         return None
-    identifier, effective_revision = companion_artifact_location(model_card, repository, revision)
+    identifier, effective_revision = companion_artifact_location(
+        model_card, repository, revision
+    )
     directories: list[Path] = []
     # A first-match file lookup can hide a later verified generation when an
     # interrupted earlier copy has all names but lacks an installed record.
     # Enumerate locations independently of individual files, then verify each
     # complete source. A store index is only a bounded-path location hint.
-    identifiers = (identifier,) if identifier == model_card.model_id else tuple(dict.fromkeys((identifier, ModelId(repository))))
-    for search_root in dict.fromkeys([*(_constants.SKULK_MODELS_PATH or ()), SKULK_MODELS_DIR]):
+    identifiers = (
+        (identifier,)
+        if identifier == model_card.model_id
+        else tuple(dict.fromkeys((identifier, ModelId(repository))))
+    )
+    for search_root in dict.fromkeys(
+        [*(_constants.SKULK_MODELS_PATH or ()), SKULK_MODELS_DIR]
+    ):
         try:
             deleted = read_reconciliation_tombstones(search_root)
         except (OSError, ValueError):
@@ -1012,11 +1030,18 @@ def resolve_native_music_source_directory(
             continue
         if str(identifier) in deleted or str(model_card.model_id) in deleted:
             continue
-        candidates = [candidate for alias in identifiers
+        candidates = [
+            candidate
+            for alias in identifiers
             if str(alias) not in deleted
-            for candidate in _artifact_candidates(search_root, alias, effective_revision)]
+            for candidate in _artifact_candidates(
+                search_root, alias, effective_revision
+            )
+        ]
         try:
-            index = StoreRegistryIndex.model_validate_json((search_root / "registry.json").read_bytes())
+            index = StoreRegistryIndex.model_validate_json(
+                (search_root / "registry.json").read_bytes()
+            )
             for alias in identifiers:
                 entry = index.entries.get(str(alias))
                 if entry is not None and (
@@ -1029,7 +1054,9 @@ def resolve_native_music_source_directory(
                 ):
                     candidate = (search_root / entry.store_path).resolve()
                     resolved_root = search_root.resolve()
-                    if candidate != resolved_root and candidate.is_relative_to(resolved_root):
+                    if candidate != resolved_root and candidate.is_relative_to(
+                        resolved_root
+                    ):
                         candidates.insert(0, candidate)
         except (OSError, ValueError):
             pass
@@ -1041,7 +1068,10 @@ def resolve_native_music_source_directory(
                 record.artifact_repository == repository
                 and record.artifact_revision == revision
                 and _source_revision_matches(directory, revision)
-                and record.model_card.native_music_files_for_source(repository, revision) == expected
+                and record.model_card.native_music_files_for_source(
+                    repository, revision
+                )
+                == expected
                 and verify_installed_card(directory, record)
             ):
                 if require_card_identity:
@@ -1392,11 +1422,18 @@ def selected_gguf_group_complete(directory: Path, selected: str | None) -> bool:
     if not chosen.is_file():
         return False
     parts = chosen.stem.rsplit("-", 3)
-    if not (len(parts) == 4 and parts[1].isdigit() and parts[2] == "of" and parts[3].isdigit()):
+    if not (
+        len(parts) == 4
+        and parts[1].isdigit()
+        and parts[2] == "of"
+        and parts[3].isdigit()
+    ):
         return True
     base, index_token, _, total_token = parts
     return all(
-        (chosen.parent / f"{base}-{index:0{len(index_token)}d}-of-{total_token}.gguf").is_file()
+        (
+            chosen.parent / f"{base}-{index:0{len(index_token)}d}-of-{total_token}.gguf"
+        ).is_file()
         for index in range(1, int(total_token) + 1)
     )
 
@@ -1545,31 +1582,47 @@ def _installed_bundle_covers_card(
         or not _source_revision_matches(model_dir, card.source_revision)
     ):
         return False
-    requested: list[tuple[str, int, str | None]] = [
-        (entry.path, entry.size_bytes, entry.object_id)
-        for entry in card.artifact_bundle.files
-    ] if card.artifact_bundle is not None else []
-    identities: dict[str, str | None] = {
-        entry.path: entry.object_id
-        for entry in record.model_card.artifact_bundle.files
-    } if record.model_card.artifact_bundle is not None else {}
+    requested: list[tuple[str, int, str | None]] = (
+        [
+            (entry.path, entry.size_bytes, entry.object_id)
+            for entry in card.artifact_bundle.files
+        ]
+        if card.artifact_bundle is not None
+        else []
+    )
+    identities: dict[str, str | None] = (
+        {
+            entry.path: entry.object_id
+            for entry in record.model_card.artifact_bundle.files
+        }
+        if record.model_card.artifact_bundle is not None
+        else {}
+    )
     requested.extend(
         (entry.path, entry.size_bytes, entry.object_id)
-        for entry in card.native_music_files_for_source(str(card.artifact_repository), card.source_revision)
+        for entry in card.native_music_files_for_source(
+            str(card.artifact_repository), card.source_revision
+        )
     )
     identities.update(
         (entry.path, entry.object_id)
-        for entry in record.model_card.native_music_files_for_source(record.artifact_repository, record.artifact_revision)
+        for entry in record.model_card.native_music_files_for_source(
+            record.artifact_repository, record.artifact_revision
+        )
     )
     if card.image is not None:
         requested.extend(
             (entry.path, entry.size_bytes, entry.object_id)
-            for entry in card.image.files_for_source(str(card.artifact_repository), card.source_revision or "main")
+            for entry in card.image.files_for_source(
+                str(card.artifact_repository), card.source_revision or "main"
+            )
         )
     if record.model_card.image is not None:
         identities.update(
             (entry.path, entry.object_id)
-            for entry in record.model_card.image.files_for_source(record.artifact_repository, record.artifact_revision or "main")
+            for entry in record.model_card.image.files_for_source(
+                record.artifact_repository, record.artifact_revision or "main"
+            )
         )
     inventory = {entry.path: entry for entry in record.files}
     for path, size, object_id in requested:
@@ -1611,11 +1664,15 @@ async def _build_file_list_from_local_directory(
     # probes, so a missing bundle member cannot hide behind an old index.
     record = await asyncio.to_thread(_installed_bundle_record, model_dir)
     if record is not None:
-        if not await asyncio.to_thread(_installed_bundle_verdict, model_dir, record=record):
+        if not await asyncio.to_thread(
+            _installed_bundle_verdict, model_dir, record=record
+        ):
             return None
         if revision not in (None, "main") and record.artifact_revision != revision:
             return None
-        if card is not None and not await asyncio.to_thread(_installed_bundle_covers_card, record, model_dir, card):
+        if card is not None and not await asyncio.to_thread(
+            _installed_bundle_covers_card, record, model_dir, card
+        ):
             return None
         # A retained manifest proves only its members. Walking the directory
         # could admit a different selection or fail on an unrelated symlink.
@@ -1696,7 +1753,10 @@ async def fetch_file_list_with_cache(
             async with aiofiles.open(cache_file, "r") as f:
                 return TypeAdapter(list[FileListEntry]).validate_json(await f.read())
         local_file_list = await _build_file_list_from_local_directory(
-            local_model_id or model_id, recursive, card=local_model_card, revision=revision
+            local_model_id or model_id,
+            recursive,
+            card=local_model_card,
+            revision=revision,
         )
         if local_file_list is not None:
             logger.warning(
@@ -1732,7 +1792,10 @@ async def fetch_file_list_with_cache(
             async with aiofiles.open(cache_file, "r") as f:
                 return TypeAdapter(list[FileListEntry]).validate_json(await f.read())
         local_file_list = await _build_file_list_from_local_directory(
-            local_model_id or model_id, recursive, card=local_model_card, revision=revision
+            local_model_id or model_id,
+            recursive,
+            card=local_model_card,
+            revision=revision,
         )
         if local_file_list is not None:
             logger.warning(
@@ -2069,9 +2132,7 @@ async def _download_file(
         if local_size != remote_size or not await _cached_file_matches_pin(
             target_path, local_size, expected_size, expected_object_id
         ):
-            logger.info(
-                f"File {path} size or pinned identity mismatch, re-downloading"
-            )
+            logger.info(f"File {path} size or pinned identity mismatch, re-downloading")
             await aios.remove(target_path)
         else:
             return target_path
@@ -2180,9 +2241,10 @@ async def _cached_file_matches_pin(
     algorithm, separator, digest = expected_object_id.partition(":")
     if not separator or algorithm not in {"sha256", "git-sha1"}:
         raise ValueError("Cached file object mismatch: invalid immutable identity")
-    return await calc_hash(
-        path, hash_type="sha256" if algorithm == "sha256" else "sha1"
-    ) == digest
+    return (
+        await calc_hash(path, hash_type="sha256" if algorithm == "sha256" else "sha1")
+        == digest
+    )
 
 
 def _require_expected_remote_identity(
@@ -2290,6 +2352,10 @@ def calculate_repo_progress(
 async def get_weight_map(model_id: ModelId, revision: str = "main") -> dict[str, str]:
     target_dir = (await ensure_models_dir()) / model_id.normalize()
     await aios.makedirs(target_dir, exist_ok=True)
+
+    from huggingface_hub import (
+        snapshot_download,  # pyright: ignore[reportUnknownVariableType]
+    )
 
     index_files_dir = snapshot_download(
         repo_id=model_id,
@@ -2492,34 +2558,53 @@ async def download_shard(
         filter_repo_objects(
             file_list,
             allow_patterns=allow_patterns,
-            ignore_patterns=[] if shard.model_card.artifact_bundle is not None or shard.model_card.image is not None or shard.model_card.native_music_artifact_sources() else ["original/*", "metal/*"],
+            ignore_patterns=[]
+            if shard.model_card.artifact_bundle is not None
+            or shard.model_card.image is not None
+            or shard.model_card.native_music_artifact_sources()
+            else ["original/*", "metal/*"],
             key=lambda x: x.path,
         )
     )
     bundle = shard.model_card.artifact_bundle
-    expected_files = {item.path: (item.size_bytes, item.object_id) for item in bundle.files} if bundle is not None else {}
+    expected_files = (
+        {item.path: (item.size_bytes, item.object_id) for item in bundle.files}
+        if bundle is not None
+        else {}
+    )
     expected_files.update(
         (item.path, (item.size_bytes, item.object_id))
-        for item in shard.model_card.native_music_files_for_source(str(shard.model_card.artifact_repository), revision)
+        for item in shard.model_card.native_music_files_for_source(
+            str(shard.model_card.artifact_repository), revision
+        )
     )
     if shard.model_card.image is not None:
         # A primary bundle does not replace same-repository component sources.
         # Their exact manifest outranks the legacy MLX layout exclusions.
-        for item in shard.model_card.image.files_for_source(str(shard.model_card.artifact_repository), revision):
+        for item in shard.model_card.image.files_for_source(
+            str(shard.model_card.artifact_repository), revision
+        ):
             previous = expected_files.get(item.path)
-            if previous is not None and (previous[0] != item.size_bytes or (previous[1] is not None and previous[1] != item.object_id)):
-                raise ValueError(f"Image component conflicts with artifact bundle: {item.path}")
+            if previous is not None and (
+                previous[0] != item.size_bytes
+                or (previous[1] is not None and previous[1] != item.object_id)
+            ):
+                raise ValueError(
+                    f"Image component conflicts with artifact bundle: {item.path}"
+                )
             expected_files[item.path] = (item.size_bytes, item.object_id)
     if expected_files:
-        manifest_label = "Image component" if shard.model_card.image is not None else "Signed artifact bundle"
+        manifest_label = (
+            "Image component"
+            if shard.model_card.image is not None
+            else "Signed artifact bundle"
+        )
         listed_by_path = {item.path: item for item in filtered_file_list}
         exact_files: list[FileListEntry] = []
         for path, (size, _object_id) in expected_files.items():
             observed = listed_by_path.get(path)
             if observed is None:
-                raise FileNotFoundError(
-                    f"{manifest_label} file is absent: {path}"
-                )
+                raise FileNotFoundError(f"{manifest_label} file is absent: {path}")
             if observed.size != size:
                 raise ValueError(
                     f"{manifest_label} size mismatch for {path}: "

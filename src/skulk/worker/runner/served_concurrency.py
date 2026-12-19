@@ -195,6 +195,7 @@ class ServedConcurrentDispatch:
         # are lock-guarded; never hold both locks at once (no nested acquisition).
         self._status_lock = threading.Lock()
         self._cancel_lock = threading.Lock()
+        self._has_cancelled_tasks = False
         self._seen_lock = threading.Lock()
         self._recent_finished_ids: OrderedDict[TaskId, None] = OrderedDict()
         self._failed_generation_ids: set[TaskId] = set()
@@ -247,6 +248,7 @@ class ServedConcurrentDispatch:
                     while len(self._pending_cancelled_ids) > _RECENT_TASK_ID_LIMIT:
                         expired, _ = self._pending_cancelled_ids.popitem(last=False)
                         self.cancelled_tasks.discard(expired)
+            self._has_cancelled_tasks = bool(self.cancelled_tasks)
 
     def _remember_task_id(self, task_id: TaskId) -> bool:
         """Admit a new task ID while retaining a bounded replay history."""
@@ -274,9 +276,14 @@ class ServedConcurrentDispatch:
             self._outstanding_task_ids.discard(task_id)
             self._pending_cancelled_ids.pop(task_id, None)
             self.cancelled_tasks.discard(task_id)
+            self._has_cancelled_tasks = bool(self.cancelled_tasks)
 
     def _is_cancelled(self, task_id: TaskId) -> bool:
-        self._drain_cancellations()
+        has_pending = getattr(self.cancel_receiver, "has_pending", None)
+        if has_pending is None or has_pending():
+            self._drain_cancellations()
+        if not self._has_cancelled_tasks:
+            return False
         return self._was_cancelled(task_id)
 
     def _mark_generation_failed(self, task_id: TaskId) -> None:

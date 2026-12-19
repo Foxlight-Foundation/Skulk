@@ -34,7 +34,6 @@ import aiofiles
 import aiofiles.os as aios
 import tomlkit
 from anyio import Path, open_file, to_thread
-from huggingface_hub import model_info
 from loguru import logger
 from packaging.version import InvalidVersion, Version
 from pydantic import (
@@ -83,8 +82,10 @@ from skulk.shared.models.registry import (
     RegistryAdvisory,
     RegistryCapabilityClaim,
     RegistryCard,
+    RegistryCardMetadata,
     RegistryCatalog,
     RegistryEngineSupportClaim,
+    StreamedCatalogCard,
     TufRegistryClient,
 )
 from skulk.shared.models.registry_gguf_metadata import RegistryGgufArtifactMetadata
@@ -99,6 +100,8 @@ from skulk.shared.version import get_skulk_version
 from skulk.utils.pydantic_ext import CamelCaseModel, FrozenModel
 
 if TYPE_CHECKING:
+    from huggingface_hub import ModelInfo
+
     from skulk.store.installed_cards import InstalledCardRecord
 
 # Revision of the machine card generator (`fetch_from_hf`). Bump whenever the
@@ -422,6 +425,112 @@ def _check_envelope_bundle_agreement(
         )
 
 
+def _build_registry_model_card(
+    snapshot_id: str,
+    envelope: RegistryCard,
+    metadata: RegistryCardMetadata,
+    header_evidence: RegistryGgufArtifactMetadata | None,
+    aliases: set[ModelId],
+) -> "ModelCard | None":
+    alias = ModelId(envelope.alias)
+    if alias in aliases:
+        raise ValueError(f"signed registry contains duplicate alias {alias}")
+    aliases.add(alias)
+    payload = dict(envelope.card)
+    if payload.get("source_revision") != envelope.artifact.revision:
+        raise ValueError(
+            f"registry envelope revision disagrees with card {envelope.card_id}"
+        )
+    if payload.get("gguf_file") != envelope.artifact.selected_file:
+        raise ValueError(
+            f"registry envelope file disagrees with card {envelope.card_id}"
+        )
+    if payload.get("quantization") != envelope.artifact.quantization:
+        raise ValueError(
+            f"registry envelope quantization disagrees with card {envelope.card_id}"
+        )
+    payload.update(
+        {
+            "model_id": alias,
+            "source_repository": ModelId(envelope.artifact.repository),
+            "registry_card_id": envelope.card_id,
+            "registry_snapshot_id": snapshot_id,
+            "registry_provenance": metadata.provenance,
+            "registry_architecture": metadata.architecture,
+            "registry_artifact_format": envelope.artifact.format,
+            "registry_capability_claims": metadata.capability_claims,
+            # Only cards loaded from the operator-owned custom directory
+            # receive override semantics. Signed content cannot opt itself
+            # out of registry replacement or revocation.
+            "is_custom": False,
+        }
+    )
+    payload["registry_gguf_metadata"] = header_evidence
+    if header_evidence is not None:
+        header = header_evidence.header
+        geometry = gguf_cache_geometry_from_header(
+            header.architecture,
+            header.scalars,
+            has_recurrent_layer_override=header.has_recurrent_layer_override,
+        )
+        if geometry is not None or not card_declares_cache_geometry(
+            header.architecture
+        ):
+            # The signed header facts decide wherever they resolve a layout.
+            # Qwen 4 needs facts this evidence format does not carry (the
+            # layer vector and indexer width), so its signed card declares
+            # the geometry and that declaration stands.
+            payload["gguf_cache_geometry"] = geometry
+        if geometry is not None:
+            # Repository config can omit an embedded NextN block. Exact
+            # signed header facts govern this runtime projection, while
+            # canonical card bytes and their content-derived ID stay intact.
+            payload["n_layers"] = header.scalars["block_count"]
+            if "embedding_length" in header.scalars:
+                payload["hidden_size"] = header.scalars["embedding_length"]
+            payload["num_key_value_heads"] = header.scalars["attention.head_count_kv"]
+    # Integrity before readability: the bundle agreement is checked on
+    # the raw body so it also covers a card this build then skips.
+    _check_envelope_bundle_agreement(payload, envelope)
+    try:
+        card = ModelCard.model_validate(payload)
+    except ValidationError as error:
+        if not _is_vocabulary_skew(error, payload):
+            raise
+        unknown = ", ".join(
+            ".".join(str(part) for part in item["loc"]) or "card"
+            for item in error.errors()
+        )
+        logger.warning(
+            f"signed registry card {envelope.card_id} ({alias}) carries "
+            f"vocabulary this Skulk build does not know and is skipped: "
+            f"{unknown}"
+        )
+        return None
+    floor_reason = card_requires_newer_skulk(card)
+    if floor_reason is not None:
+        _warn_card_floor_once(
+            "registry",
+            envelope.card_id,
+            f"signed registry card {envelope.card_id} is skipped: {floor_reason}",
+        )
+        return None
+    return card
+
+
+def _iter_streamed_registry_model_cards(
+    snapshot_id: str,
+    entries: Iterable[StreamedCatalogCard],
+) -> Iterator["ModelCard"]:
+    aliases: set[ModelId] = set()
+    for envelope, metadata, header_evidence in entries:
+        card = _build_registry_model_card(
+            snapshot_id, envelope, metadata, header_evidence, aliases
+        )
+        if card is not None:
+            yield card
+
+
 def iter_registry_model_cards(catalog: RegistryCatalog) -> Iterator["ModelCard"]:
     """Validate and stream :class:`ModelCard` instances from a verified catalog.
 
@@ -441,102 +550,21 @@ def iter_registry_model_cards(catalog: RegistryCatalog) -> Iterator["ModelCard"]
     if set(catalog.card_metadata) != card_ids:
         raise ValueError("registry catalog metadata does not match its card set")
     for envelope in catalog.cards:
-        alias = ModelId(envelope.alias)
-        if alias in aliases:
-            raise ValueError(f"signed registry contains duplicate alias {alias}")
-        aliases.add(alias)
-        payload = dict(envelope.card)
-        if payload.get("source_revision") != envelope.artifact.revision:
-            raise ValueError(
-                f"registry envelope revision disagrees with card {envelope.card_id}"
-            )
-        if payload.get("gguf_file") != envelope.artifact.selected_file:
-            raise ValueError(
-                f"registry envelope file disagrees with card {envelope.card_id}"
-            )
-        if payload.get("quantization") != envelope.artifact.quantization:
-            raise ValueError(
-                f"registry envelope quantization disagrees with card {envelope.card_id}"
-            )
         metadata = catalog.card_metadata.get(envelope.card_id)
         if metadata is None:
             raise ValueError(
                 f"registry catalog omits provenance for {envelope.card_id}"
             )
-        payload.update(
-            {
-                "model_id": alias,
-                "source_repository": ModelId(envelope.artifact.repository),
-                "registry_card_id": envelope.card_id,
-                "registry_snapshot_id": catalog.snapshot_id,
-                "registry_provenance": metadata.provenance,
-                "registry_architecture": metadata.architecture,
-                "registry_artifact_format": envelope.artifact.format,
-                "registry_capability_claims": metadata.capability_claims,
-                # Only cards loaded from the operator-owned custom directory
-                # receive override semantics. Signed content cannot opt itself
-                # out of registry replacement or revocation.
-                "is_custom": False,
-            }
-        )
         header_evidence = (
             catalog.gguf_metadata.artifacts.get(envelope.card_id)
             if catalog.gguf_metadata is not None
             else None
         )
-        payload["registry_gguf_metadata"] = header_evidence
-        if header_evidence is not None:
-            header = header_evidence.header
-            geometry = gguf_cache_geometry_from_header(
-                header.architecture,
-                header.scalars,
-                has_recurrent_layer_override=header.has_recurrent_layer_override,
-            )
-            if geometry is not None or not card_declares_cache_geometry(
-                header.architecture
-            ):
-                # The signed header facts decide wherever they resolve a layout.
-                # Qwen 4 needs facts this evidence format does not carry (the
-                # layer vector and indexer width), so its signed card declares
-                # the geometry and that declaration stands.
-                payload["gguf_cache_geometry"] = geometry
-            if geometry is not None:
-                # Repository config can omit an embedded NextN block. Exact
-                # signed header facts govern this runtime projection, while
-                # canonical card bytes and their content-derived ID stay intact.
-                payload["n_layers"] = header.scalars["block_count"]
-                if "embedding_length" in header.scalars:
-                    payload["hidden_size"] = header.scalars["embedding_length"]
-                payload["num_key_value_heads"] = header.scalars[
-                    "attention.head_count_kv"
-                ]
-        # Integrity before readability: the bundle agreement is checked on
-        # the raw body so it also covers a card this build then skips.
-        _check_envelope_bundle_agreement(payload, envelope)
-        try:
-            card = ModelCard.model_validate(payload)
-        except ValidationError as error:
-            if not _is_vocabulary_skew(error, payload):
-                raise
-            unknown = ", ".join(
-                ".".join(str(part) for part in item["loc"]) or "card"
-                for item in error.errors()
-            )
-            logger.warning(
-                f"signed registry card {envelope.card_id} ({alias}) carries "
-                f"vocabulary this Skulk build does not know and is skipped: "
-                f"{unknown}"
-            )
-            continue
-        floor_reason = card_requires_newer_skulk(card)
-        if floor_reason is not None:
-            _warn_card_floor_once(
-                "registry",
-                envelope.card_id,
-                f"signed registry card {envelope.card_id} is skipped: {floor_reason}",
-            )
-            continue
-        yield card
+        card = _build_registry_model_card(
+            catalog.snapshot_id, envelope, metadata, header_evidence, aliases
+        )
+        if card is not None:
+            yield card
 
 
 def registry_model_cards(catalog: RegistryCatalog) -> list["ModelCard"]:
@@ -600,41 +628,90 @@ async def _load_cards_from_registry() -> bool:
         )
         return staged_count
 
+    def _validate_and_stage_stream(
+        snap_id: str,
+        entries: Iterable[StreamedCatalogCard],
+    ) -> int:
+        nonlocal staged_count
+        staged_count = staged.bulk_put_cold(
+            _iter_streamed_registry_model_cards(snap_id, entries),
+            clear_first=True,
+        )
+        return staged_count
+
     try:
-        try:
-            catalog = await to_thread.run_sync(
-                _registry_client.load_catalog,
-                _validate_and_stage,
-            )
-            if staged_count is None:
-                staged_count = staged.bulk_put_cold(
-                    _stream_registry_model_cards(catalog),
-                    clear_first=True,
+        use_bundle = (
+            type(_registry_client) is TufRegistryClient
+            and registry_model_cards is _default_registry_model_cards
+        )
+        if use_bundle:
+            try:
+                bundle = await to_thread.run_sync(
+                    _registry_client.load_bundle,
+                    _validate_and_stage_stream,
                 )
-            snapshot_id = catalog.snapshot_id
-            del catalog
-        except Exception as error:  # noqa: BLE001 - transition fallback boundary
-            logger.warning(
-                f"signed model registry unavailable ({error}); the catalog holds "
-                "installed and custom models until it answers"
-            )
-            _registry_current_cards.clear()
-            _registry_engine_support = await _cached_engine_support_claims()
-            _delete_non_custom(_card_cache, registry_only=True)
-            return False
-        try:
-            advisories = await to_thread.run_sync(_registry_client.load_advisories)
-            _registry_advisories = tuple(
-                advisory for advisory in advisories.advisories if advisory.active
-            )
-        except Exception as error:  # noqa: BLE001 - warning channel fallback
-            logger.warning(f"signed model advisories unavailable ({error})")
-        refreshed_engine_support: tuple[RegistryEngineSupportClaim, ...] = ()
-        try:
-            support = await to_thread.run_sync(_registry_client.load_engine_support)
-            refreshed_engine_support = support.active_claims()
-        except Exception as error:  # noqa: BLE001 - additive compatibility fallback
-            logger.warning(f"signed engine support unavailable ({error})")
+            except Exception as error:  # noqa: BLE001 - transition fallback boundary
+                logger.warning(
+                    f"signed model registry unavailable ({error}); the catalog holds "
+                    "installed and custom models until it answers"
+                )
+                _registry_current_cards.clear()
+                _registry_engine_support = await _cached_engine_support_claims()
+                _delete_non_custom(_card_cache, registry_only=True)
+                return False
+            snapshot_id = bundle.snapshot_id
+            if bundle.advisories is not None:
+                _registry_advisories = tuple(
+                    advisory
+                    for advisory in bundle.advisories.advisories
+                    if advisory.active
+                )
+            elif bundle.advisories_error is not None:
+                logger.warning(
+                    f"signed model advisories unavailable ({bundle.advisories_error})"
+                )
+            refreshed_engine_support: tuple[RegistryEngineSupportClaim, ...] = ()
+            if bundle.engine_support is not None:
+                refreshed_engine_support = bundle.engine_support.active_claims()
+            elif bundle.engine_support_error is not None:
+                logger.warning(
+                    f"signed engine support unavailable ({bundle.engine_support_error})"
+                )
+        else:
+            try:
+                catalog = await to_thread.run_sync(
+                    _registry_client.load_catalog,
+                    _validate_and_stage,
+                )
+                if staged_count is None:
+                    staged_count = staged.bulk_put_cold(
+                        _stream_registry_model_cards(catalog),
+                        clear_first=True,
+                    )
+                snapshot_id = catalog.snapshot_id
+                del catalog
+            except Exception as error:  # noqa: BLE001 - transition fallback boundary
+                logger.warning(
+                    f"signed model registry unavailable ({error}); the catalog holds "
+                    "installed and custom models until it answers"
+                )
+                _registry_current_cards.clear()
+                _registry_engine_support = await _cached_engine_support_claims()
+                _delete_non_custom(_card_cache, registry_only=True)
+                return False
+            try:
+                advisories = await to_thread.run_sync(_registry_client.load_advisories)
+                _registry_advisories = tuple(
+                    advisory for advisory in advisories.advisories if advisory.active
+                )
+            except Exception as error:  # noqa: BLE001 - warning channel fallback
+                logger.warning(f"signed model advisories unavailable ({error})")
+            refreshed_engine_support = ()
+            try:
+                support = await to_thread.run_sync(_registry_client.load_engine_support)
+                refreshed_engine_support = support.active_claims()
+            except Exception as error:  # noqa: BLE001 - additive compatibility fallback
+                logger.warning(f"signed engine support unavailable ({error})")
         _copy_staged_cards(_registry_current_cards, staged, clear_first=True)
         _registry_engine_support = refreshed_engine_support
         _copy_staged_cards(
@@ -766,6 +843,22 @@ async def _load_cards_from_dir(directory: Path, *, is_custom: bool) -> None:
                 )
 
 
+def model_info(
+    repo_id: str,
+    *,
+    revision: str | None = None,
+    files_metadata: bool = False,
+) -> "ModelInfo":
+    """Lazy wrapper around ``huggingface_hub.model_info`` to keep startup RSS lean."""
+    from huggingface_hub import model_info as _hf_model_info
+
+    return _hf_model_info(
+        repo_id,
+        revision=revision,
+        files_metadata=files_metadata,
+    )
+
+
 async def _refresh_card_cache() -> None:
     global _card_cache_dirty, _card_cache_loaded_for, _last_registry_refresh  # noqa: PLW0603
     # Clear at refresh start so a concurrent artifact deletion can mark the
@@ -775,13 +868,16 @@ async def _refresh_card_cache() -> None:
     # air-gapped restart never depends on registry freshness. It is applied
     # again after catalog discovery to keep the installed generation active
     # while retaining the newer signed card as update information.
-    await _refresh_installed_cards()
+    discovered, scan_version = await _refresh_installed_cards()
     registry_loaded = await _load_cards_from_registry()
     if registry_loaded:
         _offline_catalog_cards.clear()
     else:
         await _load_offline_catalog_cards()
-    await _refresh_installed_cards()
+    if _installed_card_cache_version == scan_version:
+        _apply_installed_card_snapshot(discovered, scan_version)
+    else:
+        await _refresh_installed_cards()
     await _load_cards_from_dir(_custom_cards_dir, is_custom=True)
     _last_registry_refresh = time.monotonic()
     _card_cache_loaded_for = _card_cache
@@ -819,12 +915,13 @@ def _explain_an_empty_catalog(registry_loaded: bool) -> None:
     )
 
 
-async def _refresh_installed_cards() -> None:
+async def _refresh_installed_cards() -> tuple[list["InstalledCardRecord"], int]:
     """Discover sidecars off-thread and apply their snapshot on the event loop."""
 
     scan_version = _installed_card_cache_version
     discovered = await to_thread.run_sync(_discover_installed_cards)
     _apply_installed_card_snapshot(discovered, scan_version)
+    return discovered, scan_version
 
 
 def _discover_installed_cards() -> list["InstalledCardRecord"]:
@@ -1436,6 +1533,11 @@ async def _refresh_card_cache_if_due() -> None:
             )
             if refresh_still_due:
                 await _refresh_card_cache()
+
+
+async def ensure_card_cache_loaded() -> None:
+    """Populate the compact card store without hydrating all cards into a list."""
+    await _refresh_card_cache_if_due()
 
 
 async def get_all_model_cards() -> list["ModelCard"]:

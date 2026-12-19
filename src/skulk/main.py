@@ -73,6 +73,7 @@ from skulk.shared.logging import (
     logger_setup,
 )
 from skulk.shared.models.model_cards import (
+    ensure_card_cache_loaded,
     get_all_model_cards,
     get_association_cards,
     get_current_registry_cards,
@@ -144,6 +145,15 @@ from skulk.utils.pydantic_ext import CamelCaseModel
 from skulk.utils.stack_dump import install_stack_dump_signal
 from skulk.utils.task_group import TaskGroup
 from skulk.worker.main import Worker
+
+_default_get_all_model_cards = get_all_model_cards
+
+
+async def _ensure_startup_model_cards() -> None:
+    if get_all_model_cards is _default_get_all_model_cards:
+        await ensure_card_cache_loaded()
+    else:
+        await get_all_model_cards()
 
 # One read of the model store's registry per inventory pass; a store that does
 # not answer in time leaves the last answer in place.
@@ -1648,7 +1658,7 @@ class Node:
         # Command ownership and persistence collision checks are synchronous.
         # Load durable card truth before any API or master task can accept a
         # mutation, including on nodes that do not host the model store.
-        await get_all_model_cards()
+        await _ensure_startup_model_cards()
         if self.store_server is not None:
             await self.store_server.refresh_recovered_generations(
                 get_current_registry_cards(),
@@ -2158,7 +2168,7 @@ class Node:
                 if previous_store_server is not None
                 else new_store_server
             )
-            await get_all_model_cards()
+            await _ensure_startup_model_cards()
             await self.store_server.refresh_recovered_generations(
                 get_current_registry_cards(),
             )

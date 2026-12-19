@@ -596,27 +596,28 @@ class PipelineLastLayer(CustomMlxLayer):
                 )
                 if hasattr(_cache, "keys"):
                     _cache.keys = mx.depends(_cache.keys, output)  # type: ignore
-            with _hang_debug_watch(
-                f"pipeline_last eval_send rank={self.r} dst={_dst} prefill={self.is_prefill}"
-            ):
-                eval_with_timeout(
-                    output,
-                    timeout_seconds=timeout_s,
-                    on_timeout=pipeline_timeout_callback(
-                        "pipeline_last_eval_send", _attrs_send, self.is_prefill
-                    ),
-                )
             if cache is not None and hasattr(_cache, "keys"):  # type: ignore
                 with _hang_debug_watch(
-                    f"pipeline_last eval_cache_dep rank={self.r} dst={_dst} prefill={self.is_prefill}"
+                    f"pipeline_last eval_send_and_cache rank={self.r} dst={_dst} prefill={self.is_prefill}"
                 ):
                     eval_with_timeout(
-                        _cache.keys,  # type: ignore
+                        [output, _cache.keys],  # type: ignore
                         timeout_seconds=timeout_s,
                         on_timeout=pipeline_timeout_callback(
-                            "pipeline_last_eval_cache_dep",
+                            "pipeline_last_eval_send",
                             _attrs_send,
                             self.is_prefill,
+                        ),
+                    )
+            else:
+                with _hang_debug_watch(
+                    f"pipeline_last eval_send rank={self.r} dst={_dst} prefill={self.is_prefill}"
+                ):
+                    eval_with_timeout(
+                        output,
+                        timeout_seconds=timeout_s,
+                        on_timeout=pipeline_timeout_callback(
+                            "pipeline_last_eval_send", _attrs_send, self.is_prefill
                         ),
                     )
 
@@ -973,20 +974,40 @@ def _slice_qwen3_vl_deepstack_inputs(
         return
 
     original_call = cls.__call__
-    call_signature = signature(original_call)
+    deepstack_arg_index: int | None = None
+    for idx, (param_name, param) in enumerate(
+        list(signature(original_call).parameters.items())[1:]
+    ):
+        if param_name == "deepstack_visual_embeds" and param.kind in (
+            param.POSITIONAL_ONLY,
+            param.POSITIONAL_OR_KEYWORD,
+        ):
+            deepstack_arg_index = idx
+            break
 
     def patched_call(
         self: object,
         *args: object,
         **kwargs: object,
     ) -> mx.array:
-        bound = call_signature.bind_partial(self, *args, **kwargs)
-        deepstack = bound.arguments.get("deepstack_visual_embeds")
-        if deepstack is not None:
+        if "deepstack_visual_embeds" in kwargs:
+            deepstack = kwargs["deepstack_visual_embeds"]
+            if deepstack is not None:
+                start = cast(int, self._skulk_deepstack_start_layer)  # type: ignore[attr-defined]
+                end = cast(int, self._skulk_deepstack_end_layer)  # type: ignore[attr-defined]
+                kwargs = dict(kwargs)
+                kwargs["deepstack_visual_embeds"] = deepstack[start:end]  # type: ignore[index]
+        elif (
+            deepstack_arg_index is not None
+            and deepstack_arg_index < len(args)
+            and args[deepstack_arg_index] is not None
+        ):
             start = cast(int, self._skulk_deepstack_start_layer)  # type: ignore[attr-defined]
             end = cast(int, self._skulk_deepstack_end_layer)  # type: ignore[attr-defined]
-            bound.arguments["deepstack_visual_embeds"] = deepstack[start:end]
-        return original_call(*bound.args, **bound.kwargs)  # type: ignore[misc]
+            args_list = list(args)
+            args_list[deepstack_arg_index] = args[deepstack_arg_index][start:end]  # type: ignore[index]
+            args = tuple(args_list)
+        return original_call(self, *args, **kwargs)  # type: ignore[misc]
 
     cls.__call__ = patched_call
     cls._skulk_deepstack_pipeline_patched = True  # type: ignore[attr-defined]
@@ -1191,7 +1212,16 @@ def patch_pipeline_model[T](model: T, group: mx.distributed.Group) -> T:
             return
 
         original_call = cls.__call__
-        call_signature = signature(original_call)
+        cache_arg_index: int | None = None
+        for idx, (param_name, param) in enumerate(
+            list(signature(original_call).parameters.items())[1:]
+        ):
+            if param_name == "cache" and param.kind in (
+                param.POSITIONAL_ONLY,
+                param.POSITIONAL_OR_KEYWORD,
+            ):
+                cache_arg_index = idx
+                break
 
         def patched_call(
             self: object,
@@ -1199,9 +1229,13 @@ def patch_pipeline_model[T](model: T, group: mx.distributed.Group) -> T:
             **kwargs: object,
         ) -> mx.array:
             logits: mx.array = original_call(self, *args, **kwargs)  # type: ignore[misc]
-            cache = call_signature.bind_partial(self, *args, **kwargs).arguments.get(
-                "cache", None
-            )
+            cache = kwargs.get("cache")
+            if (
+                cache is None
+                and cache_arg_index is not None
+                and cache_arg_index < len(args)
+            ):
+                cache = args[cache_arg_index]
 
             # Add dependency to the final cache entry so MLX evaluates any
             # distributed send/recv work before callers observe the logits.
@@ -1233,7 +1267,16 @@ def patch_tensor_model[T](model: T) -> T:
     """Patch model's __call__ to ensure distributed ops sync during inference."""
     cls = model.__class__
     original_call = cls.__call__
-    call_signature = signature(original_call)
+    cache_arg_index: int | None = None
+    for idx, (param_name, param) in enumerate(
+        list(signature(original_call).parameters.items())[1:]
+    ):
+        if param_name == "cache" and param.kind in (
+            param.POSITIONAL_ONLY,
+            param.POSITIONAL_OR_KEYWORD,
+        ):
+            cache_arg_index = idx
+            break
 
     def patched_call(
         self: T,
@@ -1241,23 +1284,23 @@ def patch_tensor_model[T](model: T) -> T:
         **kwargs: object,
     ) -> mx.array:
         logits: mx.array = original_call(self, *args, **kwargs)  # pyright: ignore[reportAny]
-        bound_arguments = cast(
-            Mapping[str, object],
-            cast(
-                object,
-                call_signature.bind_partial(self, *args, **kwargs).arguments,
-            ),
-        )
-        cache = bound_arguments.get("cache")
+        cache: object = kwargs.get("cache")
+        if (
+            cache is None
+            and cache_arg_index is not None
+            and cache_arg_index < len(args)
+        ):
+            cache = args[cache_arg_index]
         if cache is None:
-            cache = next(
-                (
-                    cast(Mapping[object, object], value).get("cache")
-                    for value in bound_arguments.values()
-                    if isinstance(value, Mapping) and "cache" in value
-                ),
-                None,
-            )
+            for value in args:
+                if isinstance(value, Mapping) and "cache" in value:
+                    cache = cast(Mapping[object, object], value).get("cache")
+                    break
+        if cache is None:
+            for value in kwargs.values():
+                if isinstance(value, Mapping) and "cache" in value:
+                    cache = cast(Mapping[object, object], value).get("cache")
+                    break
 
         # Add dependency to last cache entry to ensure distributed ops are evaluated
         if isinstance(cache, (list, tuple)) and cache:

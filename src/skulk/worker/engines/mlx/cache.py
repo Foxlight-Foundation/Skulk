@@ -104,6 +104,9 @@ def _default_memory_threshold() -> float:
 _MEMORY_THRESHOLD = float(
     os.environ.get("SKULK_MEMORY_THRESHOLD", _default_memory_threshold())
 )
+_MAX_PREFIX_CACHE_ENTRIES = max(
+    1, int(os.environ.get("SKULK_PREFIX_CACHE_MAX_ENTRIES", "32"))
+)
 
 
 class CacheSnapshot:
@@ -985,11 +988,30 @@ class KVPrefixCache:
         return match_length
 
     def _evict_if_needed(self, *, protect_index: int | None = None) -> None:
-        """Evict least recently used entries while memory usage is high."""
+        """Evict least recently used entries while over entry cap or memory threshold."""
         protected = protect_index
         min_remaining = 1 if protected is not None else 0
         if len(self.caches) <= min_remaining:
             return
+
+        # Deterministic entry cap (collective-free, identical across all ranks)
+        while len(self.caches) > max(min_remaining, _MAX_PREFIX_CACHE_ENTRIES):
+            lru_index = min(
+                (i for i in range(len(self._last_used)) if i != protected),
+                key=lambda i: self._last_used[i],
+            )
+            evicted_tokens = len(self.prompts[lru_index])
+            self.prompts.pop(lru_index)
+            self.caches.pop(lru_index)
+            self._snapshots.pop(lru_index)
+            self._media_regions.pop(lru_index)
+            self._last_used.pop(lru_index)
+            if protected is not None and lru_index < protected:
+                protected -= 1
+            mx.clear_cache()
+            logger.info(
+                f"KV cache evicted LRU entry ({evicted_tokens} tokens) due to entry cap ({_MAX_PREFIX_CACHE_ENTRIES})"
+            )
 
         # Evict LRU entries until below threshold
         while (

@@ -688,6 +688,49 @@ class _StreamDelta(NamedTuple):
     # when the request asked for them (timings_per_token); source of the
     # engine-exact GenerationStats (#532).
     timings: dict[str, object] | None = None
+    tool_calls: list[dict[str, object]] | None = None
+    raw_finish: str | None = None
+
+
+def _accumulate_streamed_tool_calls(
+    acc: dict[int, dict[str, object]],
+    deltas: list[dict[str, object]],
+) -> None:
+    """Merge OpenAI streaming ``delta.tool_calls`` fragments into assembled calls."""
+    for entry in deltas:
+        raw_index = entry.get("index")
+        index = (
+            raw_index
+            if isinstance(raw_index, int) and not isinstance(raw_index, bool)
+            else len(acc)
+        )
+        slot = acc.get(index)
+        if slot is None:
+            slot = cast(
+                "dict[str, object]",
+                {
+                    "id": "",
+                    "type": "function",
+                    "function": {"name": "", "arguments": ""},
+                },
+            )
+            acc[index] = slot
+        call_id = entry.get("id")
+        if isinstance(call_id, str) and call_id:
+            slot["id"] = call_id
+        call_type = entry.get("type")
+        if isinstance(call_type, str) and call_type:
+            slot["type"] = call_type
+        fn_delta = entry.get("function")
+        if isinstance(fn_delta, dict):
+            fn_slot = cast("dict[str, str]", slot["function"])
+            fn_delta_map = cast("dict[str, object]", fn_delta)
+            name = fn_delta_map.get("name")
+            if isinstance(name, str) and name:
+                fn_slot["name"] += name
+            arguments = fn_delta_map.get("arguments")
+            if isinstance(arguments, str) and arguments:
+                fn_slot["arguments"] += arguments
 
 
 class _ContextWaiter(NamedTuple):
@@ -765,12 +808,25 @@ def _parse_sse_line(line: str) -> _StreamDelta | None:
     # not raised: one stray line must never break the whole stream.
     delta = raw_delta if isinstance(raw_delta, dict) else {}
     raw_timings = chunk.get("timings")
+    raw_finish = choice.get("finish_reason")
+    raw_tool_calls = delta.get("tool_calls")
+    tool_calls_list: list[dict[str, object]] | None = None
+    if isinstance(raw_tool_calls, list):
+        filtered = [
+            cast("dict[str, object]", item)
+            for item in raw_tool_calls
+            if isinstance(item, dict)
+        ]
+        if filtered:
+            tool_calls_list = filtered
     return _StreamDelta(
         reasoning=delta.get("reasoning_content") or "",
         content=delta.get("content") or "",
-        finish=map_finish_reason(choice.get("finish_reason")),
+        finish=map_finish_reason(raw_finish),
         done=False,
         timings=raw_timings if isinstance(raw_timings, dict) else None,
+        tool_calls=tool_calls_list,
+        raw_finish=raw_finish if isinstance(raw_finish, str) else None,
     )
 
 
@@ -1688,10 +1744,7 @@ class Runner(ServedConcurrentDispatch):
                     task_id=task.task_id,
                     command_id=str(command_id),
                 )
-                if task.task_params.tools:
-                    self._generate_with_tools(task, body, model_id, command_id)
-                else:
-                    self._generate_streaming(task, body, model_id, command_id)
+                self._generate_streaming(task, body, model_id, command_id)
             except Exception as exc:  # noqa: BLE001 - surface as an ErrorChunk
                 record_runner_phase(
                     "error",
@@ -1757,6 +1810,7 @@ class Runner(ServedConcurrentDispatch):
             return self.stamp_runner_stats(base, admission_in_flight)
 
         emitted_finish = False
+        tool_call_acc: dict[int, dict[str, object]] = {}
         # llama-server reports one completion count; the thinking part of it
         # is counted from the thinking text when the reply ends.
         thinking = ReasoningText()
@@ -1800,9 +1854,11 @@ class Runner(ServedConcurrentDispatch):
                     break
                 if delta.timings is not None:
                     last_timings = delta.timings
-                if delta.reasoning or delta.content:
+                if delta.reasoning or delta.content or delta.tool_calls:
                     # One SSE delta per generated token piece.
                     clock.mark_piece()
+                if delta.tool_calls:
+                    _accumulate_streamed_tool_calls(tool_call_acc, delta.tool_calls)
                 if delta.reasoning:
                     thinking.add(delta.reasoning)
                     self._send_token(
@@ -1822,7 +1878,7 @@ class Runner(ServedConcurrentDispatch):
                         emit = _content_pieces(delta.content)
                         if emit:
                             self._send_token(command_id, model_id, emit)
-                if delta.finish is not None:
+                if delta.finish is not None or delta.raw_finish == "tool_calls":
                     if parser is not None:
                         for text, is_thinking in parser.flush():
                             emit = text if is_thinking else _content_pieces(text)
@@ -1837,14 +1893,38 @@ class Runner(ServedConcurrentDispatch):
                         if tail:
                             self._send_token(command_id, model_id, tail)
                     stats = final_stats()
-                    self._send_token(
-                        command_id,
-                        model_id,
-                        "",
-                        finish_reason=delta.finish,
-                        stats=stats,
-                        usage=final_usage(stats),
+                    assembled_tools = (
+                        tool_calls_from_message(
+                            {
+                                "tool_calls": [
+                                    tool_call_acc[i] for i in sorted(tool_call_acc)
+                                ]
+                            }
+                        )
+                        if tool_call_acc
+                        else []
                     )
+                    if assembled_tools:
+                        self.event_sender.send(
+                            ChunkGenerated(
+                                command_id=command_id,
+                                chunk=ToolCallChunk(
+                                    model=model_id,
+                                    tool_calls=assembled_tools,
+                                    usage=final_usage(stats),
+                                    stats=stats,
+                                ),
+                            )
+                        )
+                    else:
+                        self._send_token(
+                            command_id,
+                            model_id,
+                            "",
+                            finish_reason=delta.finish or "stop",
+                            stats=stats,
+                            usage=final_usage(stats),
+                        )
                     emitted_finish = True
         # Guarantee a terminal chunk so the consumer's stream closes even if the
         # server ended without an explicit finish_reason; drain any held tail.
@@ -1863,14 +1943,34 @@ class Runner(ServedConcurrentDispatch):
                 if tail:
                     self._send_token(command_id, model_id, tail)
             stats = final_stats()
-            self._send_token(
-                command_id,
-                model_id,
-                "",
-                finish_reason="stop",
-                stats=stats,
-                usage=final_usage(stats),
+            assembled_tools = (
+                tool_calls_from_message(
+                    {"tool_calls": [tool_call_acc[i] for i in sorted(tool_call_acc)]}
+                )
+                if tool_call_acc
+                else []
             )
+            if assembled_tools:
+                self.event_sender.send(
+                    ChunkGenerated(
+                        command_id=command_id,
+                        chunk=ToolCallChunk(
+                            model=model_id,
+                            tool_calls=assembled_tools,
+                            usage=final_usage(stats),
+                            stats=stats,
+                        ),
+                    )
+                )
+            else:
+                self._send_token(
+                    command_id,
+                    model_id,
+                    "",
+                    finish_reason="stop",
+                    stats=stats,
+                    usage=final_usage(stats),
+                )
 
     def _generate_with_tools(
         self,

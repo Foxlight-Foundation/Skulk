@@ -96,16 +96,22 @@ def _drain(engine: SkulkBatchGenerator) -> dict[int, list[int]]:
 
 
 def test_save_only_prompt_and_reuse_exact_hit(engine: SkulkBatchGenerator) -> None:
-    """The saved cache stops immediately before the token that begins decoding."""
+    """Completed generations retain prompt + assistant tokens while reusing exact prompt hits."""
     prompt = "abcdefghi"
     first = engine.submit(TaskId(), _task(), prompt)
     tokens = _drain(engine)[first]
     store = engine.kv_prefix_cache
     assert store is not None
-    assert cache_length(store.caches[0]) == len(prompt) - 1
+    assert cache_length(store.caches[0]) == len(prompt) + len(tokens)
     second = engine.submit(TaskId(), _task(), prompt)
     assert engine._active_tasks[second].prefix_hit_length == len(prompt) - 1
     assert _drain(engine)[second] == tokens
+
+    # Multi-turn follow-up reuses both the prompt AND the generated assistant turn.
+    assistant_text = "".join(chr(t) for t in tokens)
+    third = engine.submit(TaskId(), _task(), prompt + assistant_text + "next")
+    assert engine._active_tasks[third].prefix_hit_length == len(prompt) + len(tokens)
+    _drain(engine)
 
 
 @pytest.mark.parametrize("cancel", [False, True])
@@ -139,7 +145,7 @@ def test_prefill_shares_steps_and_cancels_cleanly(
     else:
         assert result[long] == 12
         assert progress[-2:] == [(1024, 1100), (1100, 1100)]
-        assert cache_length(store.caches[1]) == 1100
+        assert cache_length(store.caches[1]) == 1101 + 12
 
 
 def _drain_remaining(engine: SkulkBatchGenerator) -> dict[int, int]:

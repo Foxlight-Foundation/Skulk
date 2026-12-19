@@ -238,6 +238,45 @@ class _StreamDelta(NamedTuple):
     finish: Literal["stop", "length", "content_filter"] | None
     done: bool  # the terminal ``data: [DONE]`` sentinel
     usage: dict[str, Any] | None = None  # the include_usage final-chunk counts
+    tool_calls: list[dict[str, Any]] | None = None
+    raw_finish: str | None = None
+
+
+def _accumulate_streamed_tool_calls(
+    acc: dict[int, dict[str, Any]],
+    deltas: list[dict[str, Any]],
+) -> None:
+    """Merge OpenAI streaming ``delta.tool_calls`` fragments into assembled calls."""
+    for entry in deltas:
+        raw_index = entry.get("index")
+        index = (
+            raw_index
+            if isinstance(raw_index, int) and not isinstance(raw_index, bool)
+            else len(acc)
+        )
+        slot = acc.get(index)
+        if slot is None:
+            slot = {
+                "id": "",
+                "type": "function",
+                "function": {"name": "", "arguments": ""},
+            }
+            acc[index] = slot
+        call_id = entry.get("id")
+        if isinstance(call_id, str) and call_id:
+            slot["id"] = call_id
+        call_type = entry.get("type")
+        if isinstance(call_type, str) and call_type:
+            slot["type"] = call_type
+        fn_delta = entry.get("function")
+        if isinstance(fn_delta, dict):
+            fn_slot = cast("dict[str, str]", slot["function"])
+            name = fn_delta.get("name")
+            if isinstance(name, str) and name:
+                fn_slot["name"] += name
+            arguments = fn_delta.get("arguments")
+            if isinstance(arguments, str) and arguments:
+                fn_slot["arguments"] += arguments
 
 
 def _configured_gpu_memory_utilization() -> float | None:
@@ -801,6 +840,12 @@ def parse_openai_sse_line(line: str) -> _StreamDelta | None:
         if raw_finish == "content_filter"
         else map_finish_reason(raw_finish)
     )
+    raw_tool_calls = delta.get("tool_calls")
+    tool_calls_list: list[dict[str, Any]] | None = None
+    if isinstance(raw_tool_calls, list):
+        filtered = [item for item in raw_tool_calls if isinstance(item, dict)]
+        if filtered:
+            tool_calls_list = filtered
     return _StreamDelta(
         # vLLM has streamed reasoning under `reasoning_content` (DeepSeek-style)
         # and, in newer versions, `reasoning`; accept both so a reasoning model's
@@ -810,6 +855,8 @@ def parse_openai_sse_line(line: str) -> _StreamDelta | None:
         finish=finish,
         done=False,
         usage=usage,
+        tool_calls=tool_calls_list,
+        raw_finish=raw_finish if isinstance(raw_finish, str) else None,
     )
 
 
@@ -1369,9 +1416,10 @@ class Runner(ServedConcurrentDispatch):
                 command_id=str(command_id),
             )
             if task.task_params.tools:
-                self._generate_with_tools(task, body, model_id, command_id)
-            else:
-                self._generate_streaming(task, body, model_id, command_id)
+                body["tools"] = task.task_params.tools
+                if task.task_params.tool_choice is not None:
+                    body["tool_choice"] = task.task_params.tool_choice
+            self._generate_streaming(task, body, model_id, command_id)
         except Exception as exc:  # noqa: BLE001 - surface as an ErrorChunk
             record_runner_phase(
                 "error",
@@ -1563,6 +1611,8 @@ class Runner(ServedConcurrentDispatch):
             return self.stamp_runner_stats(base, admission_in_flight)
 
         finish_reason: Literal["stop", "length", "content_filter"] | None = None
+        raw_finish_reason: str | None = None
+        tool_call_acc: dict[int, dict[str, Any]] = {}
         # With no tools offered the server's tool parser never runs, so a model
         # writing a call anyway would leak dialect markers as content (#889).
         # Same invariant the MLX path enforces with emit_calls=False.
@@ -1591,9 +1641,11 @@ class Runner(ServedConcurrentDispatch):
                     break
                 if delta.usage is not None:
                     last_usage = delta.usage
-                if delta.reasoning or delta.content:
+                if delta.reasoning or delta.content or delta.tool_calls:
                     # One SSE delta per generated token piece.
                     clock.mark_piece()
+                if delta.tool_calls:
+                    _accumulate_streamed_tool_calls(tool_call_acc, delta.tool_calls)
                 if delta.reasoning:
                     self._send_token(
                         command_id, model_id, delta.reasoning, is_thinking=True
@@ -1606,11 +1658,13 @@ class Runner(ServedConcurrentDispatch):
                     )
                     if emit:
                         self._send_token(command_id, model_id, emit)
-                if delta.finish is not None:
+                if delta.finish is not None or delta.raw_finish is not None:
                     # The terminal chunk is deferred past the loop: the
                     # include_usage counts arrive AFTER the finish_reason
                     # chunk, and stats must include them (#631).
                     finish_reason = delta.finish
+                    if delta.raw_finish is not None:
+                        raw_finish_reason = delta.raw_finish
         # One guaranteed terminal chunk (with final stats) once the stream is
         # fully drained, whether or not the server sent an explicit
         # finish_reason.
@@ -1619,17 +1673,37 @@ class Runner(ServedConcurrentDispatch):
                 tail = scrub.flush()
                 if tail:
                     self._send_token(command_id, model_id, tail)
-            # vLLM counts the reply's thinking tokens itself when the model
-            # has a reasoning parser, and the reused part of the prompt; its
-            # usage is passed on as it stands.
-            self._send_token(
-                command_id,
-                model_id,
-                "",
-                finish_reason=finish_reason or "stop",
-                stats=final_stats(),
-                usage=engine_usage(last_usage),
+            assembled_tools = (
+                tool_calls_from_message(
+                    {"tool_calls": [tool_call_acc[i] for i in sorted(tool_call_acc)]}
+                )
+                if tool_call_acc
+                else []
             )
+            if assembled_tools and tool_call_finish_surfaces(raw_finish_reason):
+                self.event_sender.send(
+                    ChunkGenerated(
+                        command_id=command_id,
+                        chunk=ToolCallChunk(
+                            model=model_id,
+                            tool_calls=assembled_tools,
+                            usage=engine_usage(last_usage),
+                            stats=final_stats(),
+                        ),
+                    )
+                )
+            else:
+                # vLLM counts the reply's thinking tokens itself when the model
+                # has a reasoning parser, and the reused part of the prompt; its
+                # usage is passed on as it stands.
+                self._send_token(
+                    command_id,
+                    model_id,
+                    "",
+                    finish_reason=finish_reason or "stop",
+                    stats=final_stats(),
+                    usage=engine_usage(last_usage),
+                )
 
     def _server_peak_memory(self) -> Memory:
         """Peak RSS of the ``vllm serve`` child, or zero when unmeasurable.

@@ -1945,6 +1945,11 @@ def mx_all_gather_tasks(
         observed on every rank.
     """
 
+    if group is None:
+        if preserve_rank_zero_order:
+            return list(tasks), []
+        return sorted(tasks, key=lambda task: task.task_id), []
+
     def encode_task_id(task_id: TaskId) -> list[int]:
         utf8_task_id = task_id.encode()
         return [
@@ -1957,14 +1962,17 @@ def mx_all_gather_tasks(
         )
 
     uuid_byte_length = 36
+    cpu_stream = mx.default_stream(mx.Device(mx.cpu))
 
     n_tasks = len(tasks)
     all_counts = cast(
         list[int],
-        mx.distributed.all_gather(mx.array([n_tasks]), group=group).tolist(),
+        mx.distributed.all_gather(
+            mx.array([n_tasks]), group=group, stream=cpu_stream
+        ).tolist(),
     )
     max_tasks = max(all_counts)
-    world_size: int = 1 if group is None else group.size()
+    world_size: int = group.size()
 
     if max_tasks == 0:
         return [], []
@@ -1977,7 +1985,7 @@ def mx_all_gather_tasks(
 
     gathered = cast(
         list[list[list[int]]],
-        mx.distributed.all_gather(mx.array(padded), group=group)
+        mx.distributed.all_gather(mx.array(padded), group=group, stream=cpu_stream)
         .reshape(world_size, max_tasks, -1)
         .tolist(),
     )

@@ -120,6 +120,7 @@ WireTelemetryInfo = Annotated[
             "ramTotal": MemoryUsage,
             "backends": NodeResources,
         },
+        lazy=False,
     ),
 ]
 

@@ -14,7 +14,15 @@ from pydantic import Field, TypeAdapter
 from skulk.shared.types.events import Event, WireEvent
 from skulk.utils.pydantic_ext import CamelCaseModel
 
-_EVENT_ADAPTER: TypeAdapter[Event] = TypeAdapter(WireEvent)
+_event_adapter: TypeAdapter[Event] | None = None
+
+
+def _get_event_adapter() -> TypeAdapter[Event]:
+    global _event_adapter  # noqa: PLW0603
+    if _event_adapter is None:
+        _event_adapter = TypeAdapter(WireEvent)
+    return _event_adapter
+
 
 _HEADER_SIZE = 4  # uint32 big-endian
 _OFFSET_CACHE_SIZE = 128
@@ -69,7 +77,7 @@ def _deserialize_event(raw: bytes) -> Event:
     # (e.g. string -> enum) even under strict=True, whereas validate_python()
     # does not.
     as_json = msgspec.json.encode(msgspec.msgpack.decode(raw, type=dict))
-    return _EVENT_ADAPTER.validate_json(as_json)
+    return _get_event_adapter().validate_json(as_json)
 
 
 def _unpack_header(header: bytes) -> int:

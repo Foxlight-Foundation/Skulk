@@ -678,7 +678,7 @@ class RunnerSupervisor:
                 context_token_limit=context_token_limit,
             )
         else:
-            ev_send, ev_recv = mp_channel[Event]()
+            ev_send, ev_recv = mp_channel[Event](max_buffer_size=1024)
             diag_send, diag_recv = mp_channel[RunnerDiagnosticUpdate](
                 max_buffer_size=256
             )
@@ -687,7 +687,7 @@ class RunnerSupervisor:
             # upstream has already gone wrong -- and then send_async parks in its
             # worker thread (backpressure) instead of growing runner memory silently.
             task_sender, task_recv = mp_channel[Task](max_buffer_size=256)
-            cancel_sender, cancel_recv = mp_channel[TaskId]()
+            cancel_sender, cancel_recv = mp_channel[TaskId](max_buffer_size=256)
             realtime_audio_sender, realtime_audio_recv = mp_channel[
                 RealtimeAudioInputFrame
             ](max_buffer_size=256)

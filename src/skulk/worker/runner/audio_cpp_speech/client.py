@@ -203,9 +203,7 @@ class LiveTranscription:
         raises the error, so a caller polling until done cannot take text
         received before a failure for a finished transcript.
         """
-        return (
-            self._finished.is_set() and self._deltas.empty() and self._error is None
-        )
+        return self._finished.is_set() and self._deltas.empty() and self._error is None
 
     def _write(self, data: bytes) -> None:
         """Write bytes to the connection without ever blocking for long.
@@ -366,6 +364,9 @@ class LiveTranscription:
             self._finished.set()
 
 
+_REAL_HTTPX_CLIENT = httpx.Client
+
+
 @final
 class AudioCppSpeechClient:
     """Requests against one running audio.cpp speech server."""
@@ -374,13 +375,33 @@ class AudioCppSpeechClient:
         self.base_url = base_url
         self.port = port
         self._timeout = httpx.Timeout(_REQUEST_SECONDS, connect=10.0)
+        self._pooled_client: httpx.Client | None = None
+
+    @contextlib.contextmanager
+    def _borrow_client(self) -> Generator[httpx.Client, None, None]:
+        if httpx.Client is not _REAL_HTTPX_CLIENT:
+            with httpx.Client(timeout=self._timeout) as client:
+                yield client
+            return
+        if self._pooled_client is None or self._pooled_client.is_closed:
+            self._pooled_client = _REAL_HTTPX_CLIENT(
+                timeout=self._timeout,
+                limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+            )
+        yield self._pooled_client
+
+    def close(self) -> None:
+        """Close the pooled HTTP client when the speech runner stops."""
+        if self._pooled_client is not None and not self._pooled_client.is_closed:
+            self._pooled_client.close()
+        self._pooled_client = None
 
     def synthesize(self, body: Mapping[str, object]) -> tuple[bytes, int]:
         """Return one complete synthesis as mono PCM16 and its sample rate.
 
         For a model entry in offline mode: the server answers with one WAV.
         """
-        with httpx.Client(timeout=self._timeout) as client:
+        with self._borrow_client() as client:
             response = client.post(f"{self.base_url}/v1/audio/speech", json=dict(body))
         if response.status_code != 200:
             raise SpeechServerError(_error_text(response.status_code, response.content))
@@ -400,7 +421,7 @@ class AudioCppSpeechClient:
         """
         request = {**body, "response_format": "pcm", "stream_format": "sse"}
         with (
-            httpx.Client(timeout=self._timeout) as client,
+            self._borrow_client() as client,
             client.stream(
                 "POST",
                 f"{self.base_url}/v1/audio/speech",
@@ -465,7 +486,7 @@ class AudioCppSpeechClient:
                 produces them.
         """
         route = "/v1/audio/transcriptions" + ("/details" if details else "")
-        with httpx.Client(timeout=self._timeout) as client:
+        with self._borrow_client() as client:
             response = client.post(
                 f"{self.base_url}{route}",
                 data=self._transcription_form(
@@ -495,7 +516,7 @@ class AudioCppSpeechClient:
                 error event, or it ended without a completion event.
         """
         with (
-            httpx.Client(timeout=self._timeout) as client,
+            self._borrow_client() as client,
             client.stream(
                 "POST",
                 f"{self.base_url}/v1/audio/transcriptions",
