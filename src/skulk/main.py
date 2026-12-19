@@ -80,6 +80,7 @@ from skulk.shared.models.model_cards import (
     register_installed_card_record,
 )
 from skulk.shared.models.package_residency import reservation_reader_classes
+from skulk.shared.profile_readers import ReaderRoster, enabled_version
 from skulk.shared.session_carryover import seed_state_for_new_session
 from skulk.shared.types.artifact_inventory import (
     ARTIFACT_INVENTORY_DEBOUNCE_SECONDS,
@@ -206,6 +207,7 @@ async def _publish_management_node_resources(
     ) = None,
     capability_nodes_republish_interval: float = _CAPABILITY_NODES_REPUBLISH_SECONDS,
     pairing_gateway_provider: Callable[[], bool] | None = None,
+    profile_readers: ReaderRoster | None = None,
 ) -> None:
     """Advertise resource truth for a node started without a worker.
 
@@ -242,6 +244,8 @@ async def _publish_management_node_resources(
             relay route; published as :class:`PairingGatewayAdvertisement`
             decides (each tick while held, then the withdrawal about once a
             minute, never on a node that never held it).
+        profile_readers: Optional local roster that adds the elected session's
+            registration to resource advertisements when profiles are enabled.
 
     Side effects:
         Publishes one immediate and then periodic ``NodeResources`` reading until
@@ -267,6 +271,8 @@ async def _publish_management_node_resources(
                     else None
                 ),
             )
+            if profile_readers is not None:
+                resources = profile_readers.advertise(node_id, resources)
             await telemetry_sender.send(NodeTelemetry(node_id=node_id, info=resources))
             await telemetry_sender.send(
                 NodeTelemetry(
@@ -1310,6 +1316,18 @@ class Node:
         await router.register_topic(topics.VISION_MEDIA)
         await router.register_topic(topics.OUTPUT_MEDIA)
         telemetry_view = TelemetryView()
+        if enabled_version():
+            from skulk.operator.identity import OperatorIdentityRepository
+
+            try:
+                identity = await to_thread.run_sync(
+                    OperatorIdentityRepository().load_or_create_node_identity
+                )
+                telemetry_view.profile_readers.installation = identity.node_install_id
+            except (ValueError, OSError):
+                logger.warning(
+                    "Engine profiles disabled because the installation identity is unavailable"
+                )
         realtime_audio_sender, realtime_audio_receiver = channel[
             RealtimeAudioInputFrame
         ](64)
@@ -1683,6 +1701,7 @@ class Node:
                     lambda: tuple(self.telemetry_view.local_capability_nodes.values()),
                     _CAPABILITY_NODES_REPUBLISH_SECONDS,
                     lambda: self.telemetry_view.local_pairing_gateway_active,
+                    self.telemetry_view.profile_readers if enabled_version() else None,
                 )
             tg.start_soon(self._monitor_zenoh_isolation)
             tg.start_soon(
@@ -2331,6 +2350,7 @@ class Node:
     async def _elect_loop(self):
         with self.election_result_receiver as results:
             async for result in results:
+                self.telemetry_view.profile_readers.elect(result.session_id)
                 # This function continues to have a lot of very specific entangled logic
                 # At least it's somewhat contained
 

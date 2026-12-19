@@ -1426,6 +1426,27 @@ def _order_text_cancellation(state: State, event: Event) -> Event | None:
     return TaskDeleted(task_id=event.task_id)
 
 
+@dataclass(frozen=True, slots=True)
+class _PendingPin:
+    request: CommandId
+    owner: NodeId
+    operation: str | None
+    action: EnginePinAction
+    build: str | None
+    revision: int
+    expires: float
+
+
+@dataclass(frozen=True, slots=True)
+class _ResourceRequest:
+    request: CommandId
+    owner: NodeId
+    operation: str | None
+    expires: float
+    resource: int
+    received: datetime | None
+
+
 class Master:
     def __init__(
         self,
@@ -1579,9 +1600,8 @@ class Master:
                 initial_engine_package_pins,
             )
         )
-        self._pending_pin_mutations: dict[
-            tuple[NodeId, str], tuple[CommandId, float]
-        ] = {}
+        self._engine_resource_requests: dict[NodeId, _ResourceRequest] = {}
+        self._pending_pin_mutations: dict[tuple[NodeId, str], _PendingPin] = {}
         self._pending_pin_events: list[Event] = []
         if (
             initial_state is not None
@@ -1917,6 +1937,12 @@ class Master:
         if isinstance(indexed.event, TaskCreated):
             self._pending_native_audio_reservations.pop(indexed.event.task_id, None)
         record_membership_from_event(self._telemetry_view, indexed.event)
+        if isinstance(indexed.event, NodeTimedOut):
+            retired = indexed.event.node_id
+            self._engine_resource_requests.pop(retired, None)
+            for key, pending in tuple(self._pending_pin_mutations.items()):
+                if retired in (key[0], pending.owner):
+                    self._pending_pin_mutations.pop(key, None)
         if isinstance(indexed.event, DemucsPreparationCompleted):
             result = indexed.event
             resources = result.resources
@@ -2314,7 +2340,7 @@ class Master:
         self,
     ) -> tuple[
         dict[NodeId, dict[str, EnginePackagePin]],
-        dict[tuple[NodeId, str], tuple[CommandId, float]],
+        dict[tuple[NodeId, str], _PendingPin],
         list[Event],
     ]:
         try:
@@ -2338,8 +2364,8 @@ class Master:
         _, pending_mutations, _ = self._ensure_pin_tracking()
         expired = [
             key
-            for key, (_, deadline) in pending_mutations.items()
-            if deadline <= now
+            for key, reservation in pending_mutations.items()
+            if reservation.expires <= now
             or key[0] not in self.state.topology.list_nodes()
         ]
         for key in expired:
@@ -2349,6 +2375,8 @@ class Master:
         self,
         *,
         request_id: CommandId,
+        owner_node: NodeId,
+        operation_id: str | None,
         target_node: NodeId,
         engine_id: str,
         lane: EnginePackageLane,
@@ -2381,8 +2409,13 @@ class Master:
                 >= MAX_ENGINE_PACKAGE_PINS
             ):
                 return None, "pin_limit_reached"
-            pending_mutations[(target_node, slot)] = (
+            pending_mutations[(target_node, slot)] = _PendingPin(
                 request_id,
+                owner_node,
+                operation_id,
+                pin_action,
+                target_build,
+                expected_pin_revision,
                 expires_at,
             )
             return None, None
@@ -2399,6 +2432,8 @@ class Master:
         self,
         *,
         request_id: CommandId,
+        owner_node: NodeId,
+        operation_id: str | None,
         target_node: NodeId,
         engine_id: str | None,
         lane: EnginePackageLane | None,
@@ -2412,10 +2447,23 @@ class Master:
             return
         pins, pending_mutations, pending_events = self._ensure_pin_tracking()
         slot = engine_pin_slot(engine_id, lane)
+        self._expire_pending_pin_mutations(time.time())
         pending = pending_mutations.get((target_node, slot))
-        if pending is not None and pending[0] == request_id:
-            pending_mutations.pop((target_node, slot), None)
-        if not succeeded or pin_action == "keep":
+        if (
+            pending is None
+            or pending.request != request_id
+            or pending.owner != owner_node
+            or pending.operation != operation_id
+            or pending.action != pin_action
+            or pending.revision != expected_pin_revision
+        ):
+            return
+        pending_mutations.pop((target_node, slot), None)
+        if (
+            not succeeded
+            or not committed_active_build
+            or (pending.build is not None and committed_active_build != pending.build)
+        ):
             return
         current = engine_package_pin(
             pins, target_node, engine_id, lane
@@ -2424,8 +2472,6 @@ class Master:
         if expected_pin_revision is not None and cur_rev != expected_pin_revision:
             return
         if pin_action == "pin_target":
-            if committed_active_build is None:
-                return
             new_build: str | None = committed_active_build
         else:
             new_build = None
@@ -2458,6 +2504,9 @@ class Master:
         cur_rev = 0 if current is None else current.revision
         cur_build = None if current is None else current.pinned_build
         slot = engine_pin_slot(command.engine_id, command.lane)
+        prior = self._telemetry_view.profile_readers.prior_revision(
+            command.node_id, slot, pins
+        )
         if (command.node_id, slot) in pending_mutations:
             return EnginePackagePinRefused(
                 mutation_command_id=command.command_id,
@@ -2471,6 +2520,7 @@ class Master:
             )
         if (
             current is not None
+            and prior < cur_rev
             and cur_build == command.pinned_build
             and command.expected_revision <= cur_rev
         ):
@@ -2508,7 +2558,7 @@ class Master:
             node_id=command.node_id,
             engine_id=command.engine_id,
             lane=command.lane,
-            revision=cur_rev + 1,
+            revision=max(cur_rev, prior) + 1,
             pinned_build=command.pinned_build,
         )
         self._engine_package_pins = put_engine_package_pin(
@@ -2518,6 +2568,59 @@ class Master:
             pin=pin,
             mutation_command_id=command.command_id,
         )
+
+    def _expect_engine_resources(
+        self, command: ChangeEnginePackage | StartEnginePackageOperation, expires: float
+    ) -> None:
+        node = command.target_node
+        view = self._telemetry_view
+        self._engine_resource_requests[node] = _ResourceRequest(
+            command.command_id,
+            command.owner_node,
+            command.operation_id
+            if isinstance(command, StartEnginePackageOperation)
+            else None,
+            expires,
+            id(view.node_resources.get(node)),
+            view.node_resources_received_at.get(node),
+        )
+
+    def _accept_engine_resources(
+        self, event: EnginePackageChangeCompleted | EnginePackageOperationCompleted
+    ) -> None:
+        """A command response cannot refresh registration or overwrite newer telemetry."""
+        view = self._telemetry_view
+        node = event.target_node
+        pending = self._engine_resource_requests.get(node)
+        operation = (
+            event.operation.operation_id
+            if isinstance(event, EnginePackageOperationCompleted)
+            else None
+        )
+        if (
+            not pending
+            or pending.request != event.request_id
+            or pending.owner != event.owner_node
+            or pending.operation != operation
+        ):
+            return
+        self._engine_resource_requests.pop(node, None)
+        if (
+            event.resources is not None
+            and pending.expires > time.time()
+            and node in self.state.topology.list_nodes()
+            and (
+                event.success
+                if isinstance(event, EnginePackageChangeCompleted)
+                else event.operation.phase == "completed"
+                and event.operation.node_id == str(node)
+            )
+            and id(view.node_resources.get(node)) == pending.resource
+            and view.node_resources_received_at.get(node) == pending.received
+            and node not in view.profile_readers.current
+            and event.pin_action == "keep"
+        ):
+            view.node_resources[node] = event.resources
 
     def _order_engine_package_change(
         self, command: ChangeEnginePackage
@@ -2538,6 +2641,8 @@ class Master:
         expires_at = time.time() + _ENGINE_PACKAGE_CHANGE_SECONDS
         effective_pin, refusal_code = self._validate_action_pin_guard(
             request_id=command.command_id,
+            owner_node=command.owner_node,
+            operation_id=None,
             target_node=command.target_node,
             engine_id=command.engine_id,
             lane=command.lane,
@@ -2555,6 +2660,7 @@ class Master:
                 success=False,
                 code=refusal_code,
             )
+        self._expect_engine_resources(command, expires_at)
         return EnginePackageChangeRequested(
             request_id=command.command_id,
             target_node=command.target_node,
@@ -2603,6 +2709,8 @@ class Master:
             assert command.engine_id is not None and command.lane is not None
             effective_pin, refusal_code = self._validate_action_pin_guard(
                 request_id=command.command_id,
+                owner_node=command.owner_node,
+                operation_id=command.operation_id,
                 target_node=command.target_node,
                 engine_id=command.engine_id,
                 lane=command.lane,
@@ -2633,6 +2741,7 @@ class Master:
                         updated_at_unix_ms=now_ms,
                     ),
                 )
+        self._expect_engine_resources(command, expires_at)
         return EnginePackageOperationRequested(
             request_id=command.command_id,
             operation_id=command.operation_id,
@@ -2672,14 +2781,11 @@ class Master:
         self, event: EnginePackageChangeCompleted
     ) -> None:
         """Let placement see a changed node's packages before the answer is broadcast."""
-        if (
-            event.success
-            and event.resources is not None
-            and event.target_node in self.state.topology.list_nodes()
-        ):
-            self._telemetry_view.node_resources[event.target_node] = event.resources
+        self._accept_engine_resources(event)
         self._commit_action_pin_mutation(
             request_id=event.request_id,
+            owner_node=event.owner_node,
+            operation_id=None,
             target_node=event.target_node,
             engine_id=event.engine_id,
             lane=event.lane,
@@ -2693,17 +2799,16 @@ class Master:
         self, event: EnginePackageOperationCompleted
     ) -> None:
         """Update cached node resources and commit any guarded pin transition."""
-        if (
-            event.resources is not None
-            and event.target_node in self.state.topology.list_nodes()
-        ):
-            self._telemetry_view.node_resources[event.target_node] = event.resources
+        self._accept_engine_resources(event)
         self._commit_action_pin_mutation(
             request_id=event.request_id,
+            owner_node=event.owner_node,
+            operation_id=event.operation.operation_id,
             target_node=event.target_node,
             engine_id=event.operation.engine_id,
             lane=event.operation.lane,
-            succeeded=event.operation.phase == "completed",
+            succeeded=event.operation.phase == "completed"
+            and event.operation.node_id == str(event.target_node),
             committed_active_build=event.operation.committed_active_build,
             pin_action=event.pin_action,
             expected_pin_revision=event.expected_pin_revision,

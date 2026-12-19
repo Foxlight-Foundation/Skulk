@@ -33,6 +33,11 @@ from skulk.engines.adapter import (
     AdapterRefusedError,
     AdapterSession,
 )
+from skulk.engines.artifact_facts import ArtifactEvidence
+from skulk.engines.compatibility_profiles import (
+    CompatibilityProfile,
+    negotiate_profiled_operation,
+)
 from skulk.engines.descriptor import (
     DEFAULT_HOST_OPERATIONS,
     CompatibilityResult,
@@ -291,8 +296,10 @@ def node_conditions_fingerprint(
     hardware_classes: AbstractSet[str] = frozenset(),
 ) -> str:
     """Canonical bounded fingerprint of relevant node execution conditions."""
+    from skulk.shared.profile_readers import stable_class
+
     hw_list: list[JsonValue] = [
-        item.lower() for item in sorted(hardware_classes) if item
+        stable_class(item).lower() for item in sorted(hardware_classes) if item
     ]
     payload: dict[str, JsonValue] = {
         "platform": platform.lower() if platform else None,
@@ -350,6 +357,58 @@ def selected_package_build_for_tag(
     )
 
 
+def evaluate_profiled_card(
+    card: ModelCard,
+    serving: EnginePackageDescriptor,
+    operation: str,
+    profile: CompatibilityProfile,
+    evidence: ArtifactEvidence,
+) -> ModelCompatibilityVerdict:
+    """Combine hard descriptor limits and the independent profile verdict.
+
+    Only bound observations establish architecture and component status.
+    A task default or a partial file list cannot establish absence. Evaluate
+    both checks before returning unknown so contradictions always win.
+    """
+    facts = dict(evidence.facts)
+    if card.registry_artifact_format:
+        facts["format"] = card.registry_artifact_format
+    outcome = profile.evaluate(facts)
+    if outcome.result == "incompatible":
+        return outcome
+    architecture = facts.get("architecture")
+    components = frozenset(serving.required_components)
+    if any(facts.get(key) == "absent" for key in components):
+        return ModelCompatibilityVerdict("incompatible", "missing_required_component")
+    legacy = extract_model_artifact_facts(card)
+    broad = classify_model_compatibility(
+        serving,
+        operation=operation,
+        artifact_format=card.registry_artifact_format,
+        architecture=architecture if isinstance(architecture, str) else None,
+        encoding=legacy.encoding,
+        structural_features=legacy.structural_features,
+        available_components=components
+        if all(facts.get(key) == "present" for key in components)
+        else None,
+    )
+    if broad.result == "incompatible":
+        return broad
+    if outcome.result == "unknown":
+        return outcome
+    if broad.result == "unknown":
+        return broad
+    if serving.structural_requirements or serving.excluded_structural_features:
+        # V1 does not prove an exhaustive inventory of structure. A filename
+        # alone cannot promote a route to confirmed compatibility.
+        return ModelCompatibilityVerdict(
+            "unknown", "structural_requirements_unverified"
+        )
+    if legacy.encoding is None and (serving.encodings or serving.excluded_encodings):
+        return ModelCompatibilityVerdict("unknown", "encoding_unverified")
+    return outcome
+
+
 def evaluate_card_descriptor_compatibility(
     card: ModelCard,
     descriptor: EnginePackageDescriptor,
@@ -366,6 +425,45 @@ def evaluate_card_descriptor_compatibility(
             result="incompatible",
             reason_code="operation_unsupported",
             detail="model card declares no operation served by engine packages",
+        )
+    negotiated = negotiate_profiled_operation(
+        descriptor, resolved_op, host_operations=host_operations
+    )
+    if not negotiated.negotiated.supported:
+        return ModelCompatibilityVerdict(
+            "incompatible",
+            negotiated.negotiated.refusal_code or "operation_unsupported",
+            negotiated.negotiated.reason or "",
+        )
+    if negotiated.profile and negotiated.serving_descriptor:
+        from skulk.engines.profile_authority import (
+            SelectionUnavailableError,
+            authorized_selection,
+        )
+
+        try:
+            _, evidence = authorized_selection(card)
+        except SelectionUnavailableError as error:
+            # The current signed envelope alone can rule a format out. Lack of
+            # an exact selection cannot turn that negative into a possible load.
+            verdict = classify_model_compatibility(
+                negotiated.serving_descriptor,
+                operation=resolved_op,
+                artifact_format=error.artifact_format,
+                architecture=None,
+                host_operations=host_operations,
+            )
+            if verdict.reason_code == "artifact_format_unsupported":
+                return verdict
+            return ModelCompatibilityVerdict("unknown", "profile_selection_unavailable")
+        except (OSError, ValueError):
+            return ModelCompatibilityVerdict("unknown", "profile_selection_unavailable")
+        return evaluate_profiled_card(
+            card,
+            negotiated.serving_descriptor,
+            resolved_op,
+            negotiated.profile,
+            evidence,
         )
     facts = extract_model_artifact_facts(
         card,
@@ -457,7 +555,11 @@ def assess_model_package_compatibility(
                 compatibility=verdict.result,
                 reason_code=verdict.reason_code,
                 detail=verdict.detail,
-                readiness=readiness,
+                readiness=(
+                    "unavailable"
+                    if verdict.reason_code == "profile_selection_unavailable"
+                    else readiness
+                ),
                 qualification=qualification,
                 inspect_available=descriptor.inspect.supported,
             )
@@ -491,6 +593,10 @@ def inspect_installed_engine_model(
             reason_code="inspect_unsupported",
             detail="package descriptor does not declare metadata-only inspect support",
         )
+    from skulk.engines.compatibility_profiles import has_profile_requirement
+
+    if has_profile_requirement(descriptor):
+        return ModelCompatibilityVerdict("unknown", "profile_authorization_required")
     if not Path(model.directory).is_dir():
         return ModelCompatibilityVerdict(
             result="unknown",

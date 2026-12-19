@@ -973,6 +973,17 @@ See [Node facts, the doctor and installation](architecture/node-facts.md) for en
 
 See [Add-on engines](architecture/add-on-engines.md) for engine packages: their identity, trust, install, launch, control protocol, eligibility and fallback. Schema 2 packages carry signed `descriptor.json` capability and option metadata per exact build digest so placement evaluates broad structural compatibility (`compatible`, `unknown`, `incompatible`) from generic artifact facts without per-model allowlists or qualification gates, supports optional bounded metadata-only `inspect` (timeout degrades to `unknown`), caches `unsupported_model` refusals strictly per `(build, artifact_identity, operation, options_digest, node_conditions)` scope, and resolves optional per-model engine options (`State.model_engine_options`, `SetModelEngineOptions` / `ModelEngineOptionsSet`, persisted by `ModelEngineOptionsRecorder`) independently of signed model cards.
 
+The optional [artifact compatibility reader](architecture/add-on-engines.md#artifact-compatibility-profiles)
+is off by default. `SKULK_ENGINE_PROFILE_VERSION` must match the installed
+release on every participant. A new election or worker restart requires
+fresh registrations before a profiled chat operation can place. Discovery
+verifies manifests and pinned descriptors in advance so preview and placement
+can use local evidence. For a profiled operation the master binds the exact
+file selection, build, node, pin revision and settings to the shard's
+`engineProfile`. The worker rechecks that decision before activation and
+load. When the descriptor requires inspection, a timeout blocks the load.
+Legacy shards omit the field.
+
 Installed single-stream Metal packages can declare an exact disk-backed weight file
 through the signed `foxlight.whole_file_v1` extension. The planner keeps the higher
 of the host's resident estimate and both signed memory peaks. Every current node

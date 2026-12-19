@@ -64,6 +64,7 @@ from skulk.provisioning.demucs_runtime import (
     DemucsBuildMismatchError,
     DemucsStorageError,
 )
+from skulk.provisioning.engine_install import InstalledEngine
 from skulk.routing.connection_message import ConnectionMessage
 from skulk.routing.output_media import OutputMediaPacket
 from skulk.routing.realtime_audio import RealtimeAudioPacket
@@ -157,7 +158,11 @@ from skulk.shared.types.engine_packages import (
     EnginePackageOperation,
     NodeEngineLoadResult,
 )
-from skulk.shared.types.engine_pins import EnginePackagePinMap, active_pinned_build
+from skulk.shared.types.engine_pins import (
+    EnginePackagePinMap,
+    active_pinned_build,
+    engine_package_pin,
+)
 from skulk.shared.types.events import (
     AceStepPreparationCompleted,
     AceStepPreparationRequested,
@@ -249,6 +254,7 @@ from skulk.shared.types.worker.runners import (
     RunnerStatus,
 )
 from skulk.shared.types.worker.shards import (
+    PipelineShardMetadata,
     RpcDonorShardMetadata,
     ShardMetadata,
     TensorShardMetadata,
@@ -803,6 +809,12 @@ def engine_package_load_results(
                     else frozenset()
                 ),
             )
+        if (
+            isinstance(shard, (PipelineShardMetadata, TensorShardMetadata))
+            and shard.engine_profile
+        ):
+            artifact_identity = "profile:" + shard.engine_profile.digest
+            conditions = shard.engine_profile.conditions
         results.append(
             (
                 tag,
@@ -2030,16 +2042,20 @@ class Worker:
         pins_for_node = self._worker_engine_package_pins().get(self.node_id)
         if pins_for_node:
             from skulk.engines.on_demand import constrain_resources_to_pins
+            from skulk.facts import current_node_facts
 
-            assembled = constrain_resources_to_pins(
-                assembled,
-                pins_for_node,
-                root=(
-                    self._worker_engine_packages_root()
-                    or (SKULK_ENGINES_DIR / "packages")
-                ),
+            assembled = await to_thread.run_sync(
+                lambda snapshot=assembled: constrain_resources_to_pins(
+                    snapshot,
+                    pins_for_node,
+                    root=self._worker_engine_packages_root()
+                    or (SKULK_ENGINES_DIR / "packages"),
+                    facts=current_node_facts(),
+                )
             )
         self._on_demand_backends = assembled.on_demand_backends
+        if (view := self._telemetry_view) is not None:
+            assembled = view.profile_readers.advertise(self.node_id, assembled)
         return assembled
 
     @asynccontextmanager
@@ -2289,6 +2305,116 @@ class Worker:
             )
         )
 
+    def _engine_commit_guard(
+        self, request: EnginePackageChangeRequested | EnginePackageOperationRequested
+    ) -> Callable[[InstalledEngine], None]:
+        """Bind the ordered request to this worker and policy until the pointer flip."""
+        from skulk.engines.actions import EngineActionRefusedError
+        from skulk.shared.profile_readers import enabled_version
+
+        node = self.node_id
+        view = self._telemetry_view
+        roster = view.profile_readers if view is not None else None
+        session = roster.session if roster else None
+        version = enabled_version()
+        participants = {node, request.owner_node}
+        owners = {n: roster.current.get(n) for n in participants} if roster else {}
+        engine, lane = request.engine_id, request.lane
+
+        def current_pin():
+            if engine is None or lane is None:
+                return None
+            return engine_package_pin(
+                self._worker_engine_package_pins(), node, engine, lane
+            )
+
+        pin = current_pin()
+        remaining = request.expires_at - time.time()
+        deadline = time.monotonic() + remaining
+
+        def authorize(installed: InstalledEngine) -> None:
+            from skulk.engines.compatibility_profiles import has_profile_requirement
+
+            profiled = installed.descriptor is not None and has_profile_requirement(
+                installed.descriptor
+            )
+            now = time.time()
+            if (
+                not math.isfinite(request.expires_at)
+                or not now < request.expires_at
+                or not time.monotonic() < deadline
+                or self.node_id != node
+                or request.target_node != node
+                or getattr(self, "_shutdown_requested", False)
+                or view is not self._telemetry_view
+                or (
+                    roster
+                    and (
+                        roster.session != session
+                        or any(
+                            owners[n] is not None and roster.current.get(n) != owners[n]
+                            for n in participants
+                        )
+                    )
+                )
+                or version != enabled_version()
+            ):
+                raise EngineActionRefusedError(
+                    "node_unavailable",
+                    "Engine operation expired or worker ownership changed.",
+                )
+            if view is not None and node not in self.state.topology.list_nodes():
+                raise EngineActionRefusedError(
+                    "node_unavailable", "Target has left the roster."
+                )
+            if profiled:
+                from skulk.engines.profile_authority import readers_ready
+
+                if (
+                    not version
+                    or not view
+                    or not roster
+                    or not roster.local_reader(node)
+                    or not all(owners.values())
+                    or not readers_ready(self.state.topology, view.node_resources)
+                    or any(roster.current.get(n) != owners[n] for n in participants)
+                ):
+                    raise EngineActionRefusedError(
+                        "node_unavailable", "Reader registration changed."
+                    )
+                packages = [
+                    pkg
+                    for pkg in view.node_resources[node].engine_packages
+                    if pkg.engine_id == engine and pkg.lane == lane
+                ]
+                if (
+                    roster.needs_rebind(
+                        node, f"{engine}:{lane}", self._worker_engine_package_pins()
+                    )
+                    or len(packages) != 1
+                    or packages[0].pin_revision != (pin.revision if pin else 0)
+                    or packages[0].pinned_build != (pin.pinned_build if pin else None)
+                ):
+                    raise EngineActionRefusedError(
+                        "pin_revision_conflict",
+                        "Reconcile pin policy on this installation.",
+                    )
+            if (
+                current_pin() != pin
+                or request.expected_pin_revision
+                not in (None, pin.revision if pin else 0)
+                or request.pin_action != "keep"
+                and request.expected_pin_revision is None
+                or request.effective_pinned_build is not None
+                and request.effective_pinned_build
+                != (pin.pinned_build if pin else None)
+            ):
+                raise EngineActionRefusedError(
+                    "pin_revision_conflict", "Pin ownership or revision changed."
+                )
+
+        return authorize
+
     async def _change_engine_package(
         self, request: EnginePackageChangeRequested
     ) -> None:
@@ -2310,6 +2436,7 @@ class Worker:
         code: str | None = None
         committed_active: str | None = None
         resources: NodeResources | None = None
+        authorize_commit = self._engine_commit_guard(request)
         effective_pin = (
             None
             if request.pin_action != "keep"
@@ -2341,6 +2468,7 @@ class Worker:
                         request.lane,
                         request.action,
                         request.build,
+                        authorize_commit=authorize_commit,
                         builds_in_use=in_use,
                     )
                 )
@@ -2356,6 +2484,7 @@ class Worker:
                         request.lane,
                         request.action,
                         request.build,
+                        authorize_commit=authorize_commit,
                         builds_in_use=in_use,
                         root=effective_root,
                         expected_active_build=request.expected_active_build,
@@ -2412,6 +2541,7 @@ class Worker:
             refresh_node_facts,
         )
 
+        authorize_commit = self._engine_commit_guard(request)
         effective_pin = (
             None
             if request.pin_action != "keep"
@@ -2472,6 +2602,18 @@ class Worker:
                             expected_active_build=request.expected_active_build,
                             require_expected_active_build=request.require_expected_active_build,
                             pinned_build=effective_pin,
+                            pin_state=engine_package_pin(
+                                self._worker_engine_package_pins(),
+                                self.node_id,
+                                request.engine_id,
+                                request.lane,
+                            )
+                            if request.engine_id and request.lane
+                            else None,
+                            pin_action=request.pin_action,
+                            expected_pin_revision=request.expected_pin_revision,
+                            request_owner=str(request.owner_node),
+                            authorize_commit=authorize_commit,
                             builds_in_use=in_use,
                             on_update=_notify_progress,
                             root=(
@@ -3205,8 +3347,12 @@ class Worker:
         await checkpoint_if_cancelled()
 
         info_send, info_recv = channel[GatheredInfo]()
+        from skulk.shared.profile_readers import enabled_version
+
         info_gatherer: InfoGatherer = InfoGatherer(
             info_send,
+            node_resources_poll_interval=15 if enabled_version() else 60,
+            static_info_poll_interval=30 if enabled_version() else 60,
             api_available=self._api_available,
             data_transport=self._data_transport,
             node_resources_provider=self._gather_node_resources,
@@ -6172,11 +6318,61 @@ class Worker:
                     "the placement check",
                     "engine package placement lacks backend/build identity",
                 )
+            from skulk.engines.profile_authority import check_worker_profile
+
             facts = await to_thread.run_sync(current_node_facts)
+            previous = facts.engine_package_builds.get(backend)
+            initial_pins = self._worker_engine_package_pins().get(self.node_id, {})
+
+            def before_activation(
+                installed: InstalledEngine, active: str | None
+            ) -> None:
+                slot = f"{installed.claims.engine_id}:{installed.claims.lane}"
+                waiters = tuple(job.waiters)
+                if not waiters or active not in (previous, build):
+                    raise EnginePackageInstallError(
+                        "activation", "active build or placement changed"
+                    )
+                for instance_id in waiters:
+                    instance = self.state.instances.get(instance_id)
+                    if instance is None:
+                        raise EnginePackageInstallError(
+                            "activation", "placement withdrawn"
+                        )
+                    check_worker_profile(
+                        instance,
+                        self.node_id,
+                        installed,
+                        active=active,
+                        state=self.state,
+                        telemetry=self._telemetry_view,
+                        activating=True,
+                    )
+                    if self.state.instances.get(instance_id) != instance:
+                        raise EnginePackageInstallError(
+                            "activation", "placement changed"
+                        )
+                if (
+                    stop.is_set()
+                    or getattr(self, "_shutdown_requested", False)
+                    or tuple(job.waiters) != waiters
+                    or self._worker_engine_package_pins()
+                    .get(self.node_id, {})
+                    .get(slot)
+                    != initial_pins.get(slot)
+                ):
+                    raise EnginePackageInstallError(
+                        "activation", "pin or placement changed"
+                    )
+
             try:
                 await to_thread.run_sync(
                     lambda: install_engine_package_on_demand(
-                        backend, build, facts, stop=stop
+                        backend,
+                        build,
+                        facts,
+                        stop=stop,
+                        before_activation=before_activation,
                     ),
                     abandon_on_cancel=True,
                 )
@@ -6244,8 +6440,8 @@ class Worker:
         would offer changed. Every failure is quiet: the node keeps reporting
         what it reported before.
         """
+        from skulk.engines.offer_store import package_facts
         from skulk.engines.on_demand import (
-            installable_engine_package_builds,
             on_demand_gates_pass,
             refresh_engine_package_list,
         )
@@ -6278,10 +6474,8 @@ class Worker:
                 switched = off_now != packages_off
                 packages_off = off_now
                 facts = await to_thread.run_sync(current_node_facts)
-                offered = await to_thread.run_sync(
-                    lambda facts=facts: installable_engine_package_builds(facts)
-                )
-                if switched or offered != facts.engine_package_installable_builds:
+                refreshed = await to_thread.run_sync(package_facts, facts)
+                if switched or refreshed != facts:
                     await to_thread.run_sync(refresh_node_facts)
                     derivation = await to_thread.run_sync(current_backend_derivation)
                     self._on_demand_backends = derivation.on_demand_backends
@@ -6796,6 +6990,46 @@ class Worker:
                         model_directory,
                         shard.model_card,
                     )
+                    if shard.engine_profile is not None:
+                        from skulk.engines.inventory import installed_engine_for_backend
+                        from skulk.engines.profile_authority import check_worker_profile
+                        from skulk.provisioning.engine_install import (
+                            active_engine_generation,
+                        )
+
+                        def check_profile() -> None:
+                            root = (
+                                self._worker_engine_packages_root()
+                                or SKULK_ENGINES_DIR / "packages"
+                            )
+                            try:
+                                installed = installed_engine_for_backend(
+                                    shard.resolved_backend or "",
+                                    shard.resolved_engine_build,
+                                    root=root,
+                                )
+                                if not installed:
+                                    raise ValueError("worker_build_unavailable")
+                                active = active_engine_generation(
+                                    installed.claims.engine_id,
+                                    installed.claims.lane,
+                                    root=root,
+                                )
+                                check_worker_profile(
+                                    instance,
+                                    self.node_id,
+                                    installed,
+                                    active=active,
+                                    state=self.state,
+                                    telemetry=self._telemetry_view,
+                                    activating=False,
+                                )
+                            except Exception as error:
+                                raise PermissionError(
+                                    "Engine profile changed. Replan this placement."
+                                ) from error
+
+                        await to_thread.run_sync(check_profile)
                 except (FileNotFoundError, PermissionError) as error:
                     message = (
                         _model_files_incomplete_message(error)

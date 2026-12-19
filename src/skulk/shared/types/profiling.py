@@ -12,6 +12,7 @@ from pydantic import (
     UUID4,
     BaseModel,
     Field,
+    PrivateAttr,
     field_serializer,
     field_validator,
     model_validator,
@@ -26,6 +27,7 @@ from skulk.shared.models.llama_server_settings import (
     resolve_llama_server_settings,
 )
 from skulk.shared.models.package_residency import reservation_reader_classes
+from skulk.shared.profile_readers import ReaderRoster
 from skulk.shared.types.engine_packages import (
     MAX_NODE_ENGINE_PACKAGES,
     MAX_REPORTED_ENGINE_OPERATIONS,
@@ -390,6 +392,30 @@ class NodeResources(CamelCaseModel):
     describe a normal Apple-Silicon
     full-participation node so pre-upgrade telemetry stays non-breaking.
     """
+
+    _profile_received_at: int | None = PrivateAttr(default=None)
+
+    _reader_roster: ReaderRoster | None = PrivateAttr(default=None)
+
+    @property
+    def reader_roster(self) -> ReaderRoster | None:
+        """Return the process-local roster that validated this report, omitted from telemetry."""
+        return self._reader_roster
+
+    def observed_at(
+        self, timestamp: int, *, roster: ReaderRoster | None = None
+    ) -> Self:
+        """Attach local receipt time without trusting the sender's clock or changing the wire."""
+        snapshot = self.model_copy()
+        snapshot._profile_received_at = timestamp
+        if roster is not None:
+            snapshot._reader_roster = roster
+        return snapshot
+
+    @property
+    def profile_received_at(self) -> int | None:
+        """Return local Unix receipt time for this registration, or None before validation."""
+        return self._profile_received_at
 
     backends: frozenset[str] = frozenset({"mlx"})
     on_demand_backends: frozenset[str] = Field(

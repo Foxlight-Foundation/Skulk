@@ -1380,6 +1380,22 @@ A model card's `placement.compatible_backends` selects which engine serves it
 
 ### Engine packages (add-on engines)
 
+Artifact compatibility profiles are off by default. Keep the deployment
+gate in `shared/profile_readers.py` separate from package feature negotiation.
+`SKULK_ENGINE_PROFILE_VERSION` must equal a supported final installed version
+on every participant. Rebuild local evidence after election or retirement.
+Preserve existing capability tags when advertising `host:compatibility-v1`.
+The operation requirement `foxlight.compatibility_v1` is consumed by
+`engines/compatibility_profiles.py` before chat feature negotiation.
+
+Use `engines/offer_store.py` for verified first-use offers and
+`engines/profile_authority.py` to stamp and recheck `engine_profile` on
+single-worker chat shards. Legacy shards omit it. Match the actual worker's
+pin revision even for an unpin or a pin to the same digest. Recheck the
+catalog selection against the local inventory in `engines/selection_receipt.py`
+before handing a private receipt to the adapter. A required inspection must
+finish on the live session. See [artifact compatibility profiles](website/docs/architecture/add-on-engines.md#artifact-compatibility-profiles).
+
 An engine Skulk does not name in its own code reaches a node as a signed
 **engine package**: one engine build for one platform and one accelerator class
 (the lane: metal, cuda, rocm, vulkan or cpu) plus an adapter program. Core holds

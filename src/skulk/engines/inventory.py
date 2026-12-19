@@ -47,9 +47,13 @@ from skulk.shared.types.engine_packages import (
     MAX_REPORTED_ENGINE_BUILDS,
     NodeEnginePackage,
 )
+from skulk.shared.types.node_facts import NodeFacts
 from skulk.shared.version import get_skulk_version
 
-UnusableReason = EnginePackageRefusal | Literal["backend_tag_ambiguous"]
+UnusableReason = (
+    EnginePackageRefusal
+    | Literal["backend_tag_ambiguous", "runtime_requirements_unproven"]
+)
 """Why a lane's active generation is not offered: the installer's refusal, or
 a backend tag that is reserved, built in, or claimed by another engine ID."""
 
@@ -153,6 +157,7 @@ def read_engine_package_inventory(
     root: Path = ENGINE_PACKAGES_DIR,
     skulk_version: str | None = None,
     python_version: str | None = None,
+    facts: NodeFacts | None = None,
 ) -> EnginePackageInventory:
     """Read the active generation of every installed engine lane.
 
@@ -177,6 +182,13 @@ def read_engine_package_inventory(
     running_python = (
         python_version if python_version is not None else platform.python_version()
     )
+    from skulk.engines.compatibility_profiles import profile_runtime_ready
+    from skulk.engines.on_demand import (
+        check_installed_build_not_revoked,
+        retained_engine_trust_or_none,
+    )
+
+    trust = retained_engine_trust_or_none()
     found: list[InstalledEngine] = []
     unusable: list[UnusableEnginePackage] = []
     if root.is_dir():
@@ -198,6 +210,8 @@ def read_engine_package_inventory(
                 lane = cast(EngineLane, lane_directory.name)
                 try:
                     installed = active_engine(engine_directory.name, lane, root=root)
+                    if installed is not None:
+                        check_installed_build_not_revoked(installed, trust)
                 except EnginePackageRefusedError as refused:
                     unusable.append(
                         UnusableEnginePackage(engine_directory.name, lane, refused.code)
@@ -220,6 +234,15 @@ def read_engine_package_inventory(
                 if unfit is not None:
                     unusable.append(
                         UnusableEnginePackage(engine_directory.name, lane, unfit)
+                    )
+                    continue
+                if facts is not None and not profile_runtime_ready(
+                    installed.descriptor, lane, facts
+                ):
+                    unusable.append(
+                        UnusableEnginePackage(
+                            engine_directory.name, lane, "runtime_requirements_unproven"
+                        )
                     )
                     continue
                 found.append(installed)
@@ -368,7 +391,7 @@ def _held_packages(
 
 
 def node_engine_package_report(
-    *, root: Path = ENGINE_PACKAGES_DIR
+    *, root: Path = ENGINE_PACKAGES_DIR, facts: NodeFacts | None = None
 ) -> EnginePackageReport:
     """What a node says about its engine packages when it gathers its facts.
 
@@ -377,7 +400,7 @@ def node_engine_package_report(
     starting or change what its built-in engines report.
     """
     try:
-        inventory = read_engine_package_inventory(root=root)
+        inventory = read_engine_package_inventory(root=root, facts=facts)
     except OSError as error:
         logger.warning(
             f"Installed engine packages could not be read and none is offered: "
@@ -430,4 +453,11 @@ def installed_engine_for_backend(
     generation = offered.root.parent / build_digest
     if not generation.is_dir() or generation.is_symlink():
         return None
-    return verify_installed_engine(generation, deep=False)
+    from skulk.engines.on_demand import (
+        check_installed_build_not_revoked,
+        retained_engine_trust_or_none,
+    )
+
+    installed = verify_installed_engine(generation, deep=False)
+    check_installed_build_not_revoked(installed, retained_engine_trust_or_none())
+    return installed

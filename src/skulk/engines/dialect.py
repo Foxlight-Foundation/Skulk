@@ -40,9 +40,9 @@ from skulk.api.types import (
     TopLogprobItem,
     Usage,
 )
+from skulk.engines.compatibility_profiles import negotiate_profiled_operation
 from skulk.engines.descriptor import (
     EnginePackageDescriptor,
-    negotiate_operation,
     parse_engine_descriptor,
 )
 from skulk.provisioning.engine_packages import EnginePackageRefusedError
@@ -106,7 +106,7 @@ def negotiated_chat_features(
     parsed = _coerce_descriptor(descriptor)
     if parsed is None:
         return frozenset()
-    negotiated = negotiate_operation(parsed, "chat")
+    negotiated = negotiate_profiled_operation(parsed, "chat").negotiated
     if not negotiated.supported:
         return frozenset()
     if negotiated.interface_version < 2:
@@ -129,7 +129,7 @@ def negotiated_chat_parallel_streams(
     parsed = _coerce_descriptor(descriptor)
     if parsed is None:
         return 1
-    negotiated = negotiate_operation(parsed, "chat")
+    negotiated = negotiate_profiled_operation(parsed, "chat").negotiated
     if (
         not negotiated.supported
         or negotiated.interface_version < 2

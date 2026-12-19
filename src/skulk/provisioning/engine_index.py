@@ -312,7 +312,7 @@ def verify_engine_index(
         EngineIndexRefusedError: With the code of the first failed check.
     """
     if len(document) > MAX_ENGINE_INDEX_BYTES:
-        raise _refuse("index_invalid", "the index document is too large")
+        raise _refuse("index_invalid", "the engine store document is too large")
     try:
         signed = _SignedEngineIndex.model_validate_json(document)
     except ValidationError:
@@ -454,7 +454,8 @@ class EngineIndexClient:
         if not base_url.startswith("https://"):
             raise ValueError("engine store must be an HTTPS address")
         self.cache_dir: Final = cache_dir
-        self.address: Final = base_url.rstrip("/") + "/" + document
+        self.base_url: Final = base_url.rstrip("/") + "/"
+        self.address: Final = self.base_url + document
         self.retained_path: Final = cache_dir / _RETAINED_NAME
         self._transport: Final = transport
         self._timeout_seconds: Final = timeout_seconds
@@ -528,6 +529,24 @@ class EngineIndexClient:
 
     def _fetch(self) -> bytes:
         """Read the index document, stopping at its size bound."""
+        return self._fetch_bytes(self.address, MAX_ENGINE_INDEX_BYTES)
+
+    def fetch_metadata(
+        self, entry: EngineIndexEntry, filename: str, limit: int
+    ) -> bytes:
+        """Fetch a bounded sibling of a verified index entry without redirects."""
+        if (
+            not filename
+            or "/" in filename
+            or "\\" in filename
+            or filename in {".", ".."}
+        ):
+            raise ValueError("invalid package metadata name")
+        return self._fetch_bytes(
+            self.base_url + entry.directory + "/" + filename, limit
+        )
+
+    def _fetch_bytes(self, address: str, limit: int) -> bytes:
         received = bytearray()
         with (
             httpx.Client(
@@ -537,13 +556,15 @@ class EngineIndexClient:
                 # host that serves it choose another one.
                 follow_redirects=False,
             ) as client,
-            client.stream("GET", self.address) as response,
+            client.stream("GET", address) as response,
         ):
             if response.status_code != 200:
-                raise ValueError("the engine store did not serve an index")
+                raise ValueError(
+                    "the engine store did not serve the requested document"
+                )
             for block in response.iter_bytes(65536):
                 received.extend(block)
-                if len(received) > MAX_ENGINE_INDEX_BYTES:
+                if len(received) > limit:
                     raise ValueError("the index document is too large")
         return bytes(received)
 

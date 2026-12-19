@@ -1,0 +1,587 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "name": "legacy",
+      "selection": {
+        "repository": "example/demo",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "root": null,
+        "selected_file": null,
+        "index_file": null,
+        "files": [
+          {
+            "path": "model.safetensors",
+            "size_bytes": 128,
+            "object_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          },
+          {
+            "path": "config.json",
+            "size_bytes": 52,
+            "object_id": "git-sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ]
+      },
+      "expected": "02e99ca9fd76a7201df51efedd15532a2c380aa23114330c55a9f88d5ee23aaa",
+      "artifact_facts": {
+        "schema_version": 1,
+        "extractor_version": 1,
+        "binding": {
+          "repository": "example/demo",
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "root": null,
+          "selected_file": null,
+          "card_id": "card_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bundle_id": null,
+          "selection_sha256": "02e99ca9fd76a7201df51efedd15532a2c380aa23114330c55a9f88d5ee23aaa"
+        },
+        "complete_components": [
+          "config"
+        ],
+        "facts": {
+          "config": "present",
+          "hidden_size": 2048
+        }
+      }
+    },
+    {
+      "name": "reordered",
+      "selection": {
+        "repository": "example/demo",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "root": null,
+        "selected_file": null,
+        "index_file": null,
+        "files": [
+          {
+            "path": "config.json",
+            "size_bytes": 52,
+            "object_id": "git-sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          {
+            "path": "model.safetensors",
+            "size_bytes": 128,
+            "object_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          }
+        ]
+      },
+      "expected": "02e99ca9fd76a7201df51efedd15532a2c380aa23114330c55a9f88d5ee23aaa",
+      "artifact_facts": {
+        "schema_version": 1,
+        "extractor_version": 1,
+        "binding": {
+          "repository": "example/demo",
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "root": null,
+          "selected_file": null,
+          "card_id": "card_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bundle_id": null,
+          "selection_sha256": "02e99ca9fd76a7201df51efedd15532a2c380aa23114330c55a9f88d5ee23aaa"
+        },
+        "complete_components": [
+          "config"
+        ],
+        "facts": {
+          "config": "present",
+          "hidden_size": 2048
+        }
+      }
+    },
+    {
+      "name": "other_revision",
+      "selection": {
+        "repository": "example/demo",
+        "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "root": null,
+        "selected_file": null,
+        "index_file": null,
+        "files": [
+          {
+            "path": "model.safetensors",
+            "size_bytes": 128,
+            "object_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          },
+          {
+            "path": "config.json",
+            "size_bytes": 52,
+            "object_id": "git-sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ]
+      },
+      "expected": "f9a4d152597bcf4a59036b86bc3ded635f531e2479490efb982e15e8e30e0b4f",
+      "artifact_facts": {
+        "schema_version": 1,
+        "extractor_version": 1,
+        "binding": {
+          "repository": "example/demo",
+          "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "root": null,
+          "selected_file": null,
+          "card_id": "card_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bundle_id": null,
+          "selection_sha256": "f9a4d152597bcf4a59036b86bc3ded635f531e2479490efb982e15e8e30e0b4f"
+        },
+        "complete_components": [
+          "config"
+        ],
+        "facts": {
+          "config": "present",
+          "hidden_size": 2048
+        }
+      }
+    },
+    {
+      "name": "other_repository",
+      "selection": {
+        "repository": "example/other",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "root": null,
+        "selected_file": null,
+        "index_file": null,
+        "files": [
+          {
+            "path": "model.safetensors",
+            "size_bytes": 128,
+            "object_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          },
+          {
+            "path": "config.json",
+            "size_bytes": 52,
+            "object_id": "git-sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ]
+      },
+      "expected": "4022d8b679e36e6d7c5b00fee99edb2ad79462f980e001dacf260c4d737c84cb",
+      "artifact_facts": {
+        "schema_version": 1,
+        "extractor_version": 1,
+        "binding": {
+          "repository": "example/other",
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "root": null,
+          "selected_file": null,
+          "card_id": "card_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bundle_id": null,
+          "selection_sha256": "4022d8b679e36e6d7c5b00fee99edb2ad79462f980e001dacf260c4d737c84cb"
+        },
+        "complete_components": [
+          "config"
+        ],
+        "facts": {
+          "config": "present",
+          "hidden_size": 2048
+        }
+      }
+    },
+    {
+      "name": "other_id",
+      "selection": {
+        "repository": "example/demo",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "root": null,
+        "selected_file": null,
+        "index_file": null,
+        "files": [
+          {
+            "path": "model.safetensors",
+            "size_bytes": 128,
+            "object_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          },
+          {
+            "path": "config.json",
+            "size_bytes": 52,
+            "object_id": "git-sha1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        ]
+      },
+      "expected": "8817e804b4d8ec406f4ac62ea0b923532a019b707232fc04de25bd430c11fe7d",
+      "artifact_facts": {
+        "schema_version": 1,
+        "extractor_version": 1,
+        "binding": {
+          "repository": "example/demo",
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "root": null,
+          "selected_file": null,
+          "card_id": "card_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bundle_id": null,
+          "selection_sha256": "8817e804b4d8ec406f4ac62ea0b923532a019b707232fc04de25bd430c11fe7d"
+        },
+        "complete_components": [
+          "config"
+        ],
+        "facts": {
+          "config": "present",
+          "hidden_size": 2048
+        }
+      }
+    },
+    {
+      "name": "nested_index",
+      "selection": {
+        "repository": "example/demo",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "root": "q/é",
+        "selected_file": null,
+        "index_file": "q/é/weights.index.json",
+        "files": [
+          {
+            "path": "q/é/model.safetensors",
+            "size_bytes": 128,
+            "object_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          },
+          {
+            "path": "q/é/config.json",
+            "size_bytes": 52,
+            "object_id": "git-sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          {
+            "path": "q/é/weights.index.json",
+            "size_bytes": 48,
+            "object_id": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+          }
+        ]
+      },
+      "expected": "555917b60d60a5adc532a549f8d57551b6baf14aaba8836eebc939e853a6a7f1",
+      "artifact_facts": {
+        "schema_version": 1,
+        "extractor_version": 1,
+        "binding": {
+          "repository": "example/demo",
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "root": "q/é",
+          "selected_file": null,
+          "card_id": "card_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bundle_id": "bundle_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "selection_sha256": "555917b60d60a5adc532a549f8d57551b6baf14aaba8836eebc939e853a6a7f1"
+        },
+        "complete_components": [
+          "config"
+        ],
+        "facts": {
+          "config": "present",
+          "hidden_size": 2048
+        }
+      }
+    },
+    {
+      "name": "selected_file",
+      "selection": {
+        "repository": "example/demo",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "root": null,
+        "selected_file": "model.safetensors",
+        "index_file": null,
+        "files": [
+          {
+            "path": "model.safetensors",
+            "size_bytes": 128,
+            "object_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          },
+          {
+            "path": "config.json",
+            "size_bytes": 52,
+            "object_id": "git-sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ]
+      },
+      "expected": "b4c5a416cf9c28bac98313e5cfe8fa4217444b8da150e5e06e8e28c729e1615b",
+      "artifact_facts": {
+        "schema_version": 1,
+        "extractor_version": 1,
+        "binding": {
+          "repository": "example/demo",
+          "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "root": null,
+          "selected_file": "model.safetensors",
+          "card_id": "card_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "bundle_id": null,
+          "selection_sha256": "b4c5a416cf9c28bac98313e5cfe8fa4217444b8da150e5e06e8e28c729e1615b"
+        },
+        "complete_components": [
+          "config"
+        ],
+        "facts": {
+          "config": "present",
+          "hidden_size": 2048
+        }
+      }
+    }
+  ],
+  "invalid_selections": [
+    {
+      "name": "path_0",
+      "selection": {
+        "repository": "example/demo",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "root": null,
+        "selected_file": null,
+        "index_file": null,
+        "files": [
+          {
+            "path": "../x",
+            "size_bytes": 128,
+            "object_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          }
+        ]
+      }
+    },
+    {
+      "name": "path_1",
+      "selection": {
+        "repository": "example/demo",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "root": null,
+        "selected_file": null,
+        "index_file": null,
+        "files": [
+          {
+            "path": "./x",
+            "size_bytes": 128,
+            "object_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          }
+        ]
+      }
+    },
+    {
+      "name": "path_2",
+      "selection": {
+        "repository": "example/demo",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "root": null,
+        "selected_file": null,
+        "index_file": null,
+        "files": [
+          {
+            "path": "a//b",
+            "size_bytes": 128,
+            "object_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          }
+        ]
+      }
+    },
+    {
+      "name": "path_3",
+      "selection": {
+        "repository": "example/demo",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "root": null,
+        "selected_file": null,
+        "index_file": null,
+        "files": [
+          {
+            "path": "/x",
+            "size_bytes": 128,
+            "object_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          }
+        ]
+      }
+    },
+    {
+      "name": "path_4",
+      "selection": {
+        "repository": "example/demo",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "root": null,
+        "selected_file": null,
+        "index_file": null,
+        "files": [
+          {
+            "path": "a\\b",
+            "size_bytes": 128,
+            "object_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          }
+        ]
+      }
+    },
+    {
+      "name": "path_5",
+      "selection": {
+        "repository": "example/demo",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "root": null,
+        "selected_file": null,
+        "index_file": null,
+        "files": [
+          {
+            "path": "é",
+            "size_bytes": 128,
+            "object_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          }
+        ]
+      }
+    },
+    {
+      "name": "path_6",
+      "selection": {
+        "repository": "example/demo",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "root": null,
+        "selected_file": null,
+        "index_file": null,
+        "files": [
+          {
+            "path": "a/../x",
+            "size_bytes": 128,
+            "object_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          }
+        ]
+      }
+    },
+    {
+      "name": "path_7",
+      "selection": {
+        "repository": "example/demo",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "root": null,
+        "selected_file": null,
+        "index_file": null,
+        "files": [
+          {
+            "path": "a\u0000b",
+            "size_bytes": 128,
+            "object_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          }
+        ]
+      }
+    },
+    {
+      "name": "duplicate",
+      "selection": {
+        "repository": "example/demo",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "root": null,
+        "selected_file": null,
+        "index_file": null,
+        "files": [
+          {
+            "path": "model.safetensors",
+            "size_bytes": 128,
+            "object_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          },
+          {
+            "path": "config.json",
+            "size_bytes": 52,
+            "object_id": "git-sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          },
+          {
+            "path": "model.safetensors",
+            "size_bytes": 128,
+            "object_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          }
+        ]
+      }
+    },
+    {
+      "name": "wrong_root",
+      "selection": {
+        "repository": "example/demo",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "root": "foo",
+        "selected_file": null,
+        "index_file": null,
+        "files": [
+          {
+            "path": "model.safetensors",
+            "size_bytes": 128,
+            "object_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          },
+          {
+            "path": "config.json",
+            "size_bytes": 52,
+            "object_id": "git-sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ]
+      }
+    },
+    {
+      "name": "missing_id",
+      "selection": {
+        "repository": "example/demo",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "root": null,
+        "selected_file": null,
+        "index_file": null,
+        "files": [
+          {
+            "path": "model.safetensors",
+            "size_bytes": 128,
+            "object_id": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "missing_index",
+      "selection": {
+        "repository": "example/demo",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "root": null,
+        "selected_file": null,
+        "index_file": "foo",
+        "files": [
+          {
+            "path": "model.safetensors",
+            "size_bytes": 128,
+            "object_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          },
+          {
+            "path": "config.json",
+            "size_bytes": 52,
+            "object_id": "git-sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ]
+      }
+    },
+    {
+      "name": "boolean_size",
+      "selection": {
+        "repository": "example/demo",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "root": null,
+        "selected_file": null,
+        "index_file": null,
+        "files": [
+          {
+            "path": "model.safetensors",
+            "size_bytes": true,
+            "object_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          }
+        ]
+      }
+    },
+    {
+      "name": "absent_member",
+      "selection": {
+        "repository": "example/demo",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "root": null,
+        "selected_file": "foo",
+        "index_file": null,
+        "files": [
+          {
+            "path": "model.safetensors",
+            "size_bytes": 128,
+            "object_id": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+          },
+          {
+            "path": "config.json",
+            "size_bytes": 52,
+            "object_id": "git-sha1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ]
+      }
+    },
+    {
+      "name": "empty",
+      "selection": {
+        "repository": "example/demo",
+        "revision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "root": null,
+        "selected_file": null,
+        "index_file": null,
+        "files": []
+      }
+    }
+  ]
+}

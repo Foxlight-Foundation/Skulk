@@ -113,7 +113,12 @@ def plan(
         or _cancel_tasks(runners, tasks)
         or _create_runner(node_id, runners, instances, runner_creation_pending)
         or _model_needs_download(node_id, runners, global_download_status)
-        or _engine_needs_install(runners, on_demand_backends, engine_install_requested)
+        or _engine_needs_install(
+            runners,
+            on_demand_backends,
+            engine_install_requested,
+            global_download_status.get(node_id, ()),
+        )
         or _init_distributed_backend(runners, all_runners)
         or _load_model(
             runners,
@@ -357,6 +362,7 @@ def _engine_needs_install(
     runners: Mapping[RunnerId, RunnerSupervisor],
     on_demand_backends: Set[str],
     engine_install_requested: Set[InstanceId],
+    local_downloads: Sequence[DownloadProgress] = (),
 ) -> InstallEngine | None:
     """Request the on-demand engine an idle runner needs, once per instance.
 
@@ -389,6 +395,15 @@ def _engine_needs_install(
             runner.bound_instance.bound_shard, on_demand_backends
         )
         if package is not None:
+            shard = runner.bound_instance.bound_shard
+            if shard.engine_profile is not None and not any(
+                isinstance(item, DownloadCompleted)
+                and same_model_artifact(
+                    item.shard_metadata.model_card, shard.model_card
+                )
+                for item in local_downloads
+            ):
+                continue
             return InstallEngine(
                 instance_id=instance_id,
                 engine=package,

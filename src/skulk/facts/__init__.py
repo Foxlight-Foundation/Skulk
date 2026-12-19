@@ -90,12 +90,7 @@ def _with_install_eligibility(facts: NodeFacts) -> NodeFacts:
     switch), so it joins the process snapshot here rather than in the
     probe, which tests drive with an injected environment.
     """
-    from skulk.engines.inventory import node_engine_package_report
-    from skulk.engines.on_demand import (
-        engine_package_offers,
-        recommended_engine_packages,
-        with_available_engine_updates,
-    )
+    from skulk.engines.offer_store import package_facts
     from skulk.provisioning.audio_cpp_speech import (
         installable_audio_cpp_speech_builds,
     )
@@ -125,45 +120,22 @@ def _with_install_eligibility(facts: NodeFacts) -> NodeFacts:
         facts = gather_node_facts()
     image_builds = installable_image_builds(facts, classes)
     extension_offers, extension_installed = comfy_extension_inventory(facts)
-    packages = node_engine_package_report()
-    facts_with_builds = facts.model_copy(
-        update={"engine_package_builds": packages.builds}
+    return package_facts(facts).model_copy(
+        update={
+            "comfy_on_demand_variants": variants,
+            "comfy_extension_installable_builds": extension_offers,
+            "comfy_extension_installed_builds": extension_installed,
+            "vllm_installable_builds": vllm_builds,
+            "vllm_managed_variant": managed_vllm_variant(
+                facts.vllm_binary.configured_path or ""
+            ),
+            "stable_diffusion_cpp_installable_builds": image_builds,
+            "mlx_video_installable_builds": installable_video_builds(facts),
+            "audio_cpp_speech_installable_builds": installable_audio_cpp_speech_builds(
+                facts, classes
+            ),
+        }
     )
-    # Read from the package list this node last verified and kept; no network.
-    package_offers = engine_package_offers(facts_with_builds)
-    package_recommendations = recommended_engine_packages(facts_with_builds)
-    return facts.model_copy(update={
-        "engine_package_builds": packages.builds,
-        "engine_package_installable_builds": {
-            tag: entry.manifest_digest for tag, entry in sorted(package_offers.items())
-        },
-        # A tag is either held or offered, never both, so the two cannot clash.
-        "engine_package_overhead_bytes": {
-            **{
-                tag: entry.conservative_overhead_bytes
-                for tag, entry in sorted(package_offers.items())
-            },
-            **packages.overhead_bytes,
-        },
-        "engine_package_problems": packages.problems,
-        "engine_packages": with_available_engine_updates(
-            packages.packages,
-            package_offers,
-            package_recommendations,
-        ),
-        "comfy_on_demand_variants": variants,
-        "comfy_extension_installable_builds": extension_offers,
-        "comfy_extension_installed_builds": extension_installed,
-        "vllm_installable_builds": vllm_builds,
-        "vllm_managed_variant": managed_vllm_variant(
-            facts.vllm_binary.configured_path or ""
-        ),
-        "stable_diffusion_cpp_installable_builds": image_builds,
-        "mlx_video_installable_builds": installable_video_builds(facts),
-        "audio_cpp_speech_installable_builds": installable_audio_cpp_speech_builds(
-            facts, classes
-        ),
-    })
 
 
 def current_node_facts() -> NodeFacts:

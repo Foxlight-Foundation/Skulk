@@ -476,6 +476,11 @@ class TopicRouter[T: CamelCaseModel]:
             await checkpoint()
 
     async def publish_bytes(self, data: bytes, origin: str | None):
+        """Decode a network frame and publish it locally with its transport origin.
+
+        Drop malformed frames, media addressed elsewhere and, when the profile
+        reader is enabled, telemetry whose claimed node differs from the origin.
+        """
         # Wire-format payloads are deserialized strictly (extra="forbid"). During
         # rolling upgrades, an older node may receive a message containing fields
         # it doesn't know about. Catch the validation failure so the gossipsub
@@ -496,6 +501,11 @@ class TopicRouter[T: CamelCaseModel]:
             # On the gossipsub fallback every node receives the broadcast;
             # node-addressed media is delivered only to its target.
             return
+        if isinstance(item, NodeTelemetry) and origin != str(item.node_id):
+            from skulk.shared.profile_readers import enabled_version
+
+            if enabled_version():
+                return
         await self.publish(item, origin=origin)
 
     async def publish_to_network(self, item: T) -> None:

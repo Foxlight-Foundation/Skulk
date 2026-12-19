@@ -119,7 +119,9 @@ def test_a_change_for_a_node_that_left_is_answered_at_once() -> None:
 
 
 def test_placement_sees_the_changed_node_before_the_answer_is_broadcast() -> None:
+    """Check that placement sees a matching completion's fresh resources immediately."""
     master = _master(NODE)
+    _order(master, _command(command_id=CommandId("change")))
     fresh = NodeResources(engine_packages=(HELD,))
 
     master._record_engine_package_change(_completed(fresh))  # pyright: ignore[reportPrivateUsage]
@@ -192,3 +194,19 @@ def test_a_malformed_change_is_refused_where_the_command_is_built(
     fields = _command().model_dump() | changes
     with pytest.raises(ValidationError):
         ChangeEnginePackage.model_validate(fields)
+
+
+def test_completed_command_cannot_replace_a_newer_report_or_replay() -> None:
+    """Keep fresher telemetry when a command completion arrives late or twice."""
+    master = _master(NODE)
+    view = master._telemetry_view  # pyright: ignore[reportPrivateUsage]
+    request = _order(master, _command(command_id=CommandId("change")))
+    assert isinstance(request, EnginePackageChangeRequested)
+    current = NodeResources(backends=frozenset({"current"}))
+    view.node_resources[NODE] = current
+    lagging = _completed(NodeResources(engine_packages=(HELD,)))
+    master._record_engine_package_change(lagging)  # pyright: ignore[reportPrivateUsage]
+    assert view.node_resources[NODE] is current
+    view.node_resources.clear()
+    master._record_engine_package_change(lagging)  # pyright: ignore[reportPrivateUsage]
+    assert NODE not in view.node_resources

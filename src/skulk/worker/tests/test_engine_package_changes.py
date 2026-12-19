@@ -60,6 +60,7 @@ def _runners(*supervisors: object) -> dict[RunnerId, RunnerSupervisor]:
 def _worker(*supervisors: object) -> Any:
     worker: Any = object.__new__(Worker)
     worker.node_id = NodeId("worker-node")
+    worker._telemetry_view = None
     worker.runners = _runners(*supervisors)
     worker._on_demand_backends = frozenset({"stale"})
     worker._telemetry_sender = SimpleNamespace(send=AsyncMock())
@@ -130,6 +131,7 @@ def test_a_runner_with_no_stamped_build_holds_every_build_of_its_lane() -> None:
 async def test_a_change_is_made_then_facts_are_read_again_then_it_is_answered(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Verify that the worker replies only after refreshing facts for the changed lane."""
     steps = _fresh_facts(monkeypatch)
     seen: dict[str, object] = {}
 
@@ -140,6 +142,7 @@ async def test_a_change_is_made_then_facts_are_read_again_then_it_is_answered(
         build: str | None,
         *,
         builds_in_use: Container[str],
+        authorize_commit: object,
     ) -> None:
         steps.append("change")
         seen.update(asked=(engine_id, lane, action, build), in_use=builds_in_use)

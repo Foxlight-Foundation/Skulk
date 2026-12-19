@@ -39,9 +39,9 @@ import httpx
 from filelock import BaseFileLock, FileLock
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from skulk.engines.compatibility_profiles import delivery_descriptor
 from skulk.engines.descriptor import (
     EnginePackageDescriptor,
-    parse_engine_descriptor,
 )
 from skulk.extensions.runtime_artifacts import Digest
 from skulk.provisioning.engine_packages import (
@@ -655,7 +655,7 @@ def verify_installed_engine(generation: Path, *, deep: bool = True) -> Installed
                 "the generation's descriptor does not match its signed manifest",
             )
         try:
-            descriptor = parse_engine_descriptor(raw_descriptor)
+            descriptor = delivery_descriptor(raw_descriptor, claims.skulk_versions)
         except EnginePackageRefusedError:
             raise _refuse(
                 "installation_damaged",
@@ -757,7 +757,7 @@ def _stage(
                 "archive_corrupt",
                 f"{claims.descriptor.filename} could not be read ({error.strerror})",
             ) from None
-        _ = parse_engine_descriptor(raw_descriptor)
+        _ = delivery_descriptor(raw_descriptor, claims.skulk_versions)
     if progress is not None:
         progress("unpacking", total_bytes, total_bytes)
     archive_path = fetched[claims.archive.filename]

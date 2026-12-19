@@ -12,6 +12,7 @@ from skulk.engines.inventory import (
     read_engine_package_inventory,
 )
 from skulk.engines.tests.package_fixtures import install_test_package
+from skulk.provisioning.engine_install import activate_engine_generation
 from skulk.shared.backends import ENGINE_PACKAGES_DISABLE_ENV
 
 
@@ -30,7 +31,10 @@ def test_only_an_active_generation_is_offered(tmp_path: Path) -> None:
     inventory = read_engine_package_inventory(root=packages)
     assert inventory.active == {} and inventory.unusable == ()
 
-    active = install_test_package(tmp_path, packages)
+    # Rebuilding the archive could change its gzip timestamp and signed digest.
+    active = activate_engine_generation(
+        waiting.claims.engine_id, waiting.claims.lane, waiting.digest, root=packages
+    )
     assert active.digest == waiting.digest
     inventory = read_engine_package_inventory(root=packages)
     assert inventory.builds == {"tensorfold-rocm": active.digest}
@@ -200,8 +204,12 @@ def test_a_package_this_build_can_no_longer_run_is_reported_not_offered(
     install_test_package(tmp_path, packages)
     install_test_package(tmp_path, packages, lane="cuda", protocol=(3, 4))
 
-    def reasons(**running: str) -> dict[str, str]:
-        found = read_engine_package_inventory(root=packages, **running)
+    def reasons(
+        *, skulk_version: str | None = None, python_version: str | None = None
+    ) -> dict[str, str]:
+        found = read_engine_package_inventory(
+            root=packages, skulk_version=skulk_version, python_version=python_version
+        )
         return {entry.lane: entry.reason for entry in found.unusable}
 
     now = read_engine_package_inventory(root=packages)

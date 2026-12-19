@@ -126,17 +126,20 @@ revoked is dropped from the index rather than failing the whole list.
 
 A node keeps the last index it verified
 (`SKULK_DATA_HOME/engine-index/last-known-good-index.json`). That copy is the
-**revision floor**: an older index, or a different document at the same
-revision, is refused and the kept copy stays in force. Deciding what a node
-offers reads only the kept copy, so it needs no network and adds no start-up
-wait. Each worker asks for a newer index about a minute after it starts and
-then hourly (`_keep_engine_package_list_fresh` in `worker/main.py`).
+**revision floor**. An older index or a different document at the same
+revision is refused. Each worker asks for a newer index about a minute after
+it starts and then hourly (`_keep_engine_package_list_fresh` in `worker/main.py`).
+An online refresh also verifies each build's signed manifest and any
+descriptor it pins, then saves the pair under `engine-index/offers/<digest>`.
+The index alone cannot authorize an installation.
 
-**The index decides offers only.** It never causes an installation and is not
-trusted for one: at install, the build's own manifest is fetched and verified,
-and its identity must be the one the index named. A wrong index can make a node
-offer something it then refuses to install; it cannot make a node run anything
-a manifest signature does not cover.
+Preview and placement use local evidence. For first use the selected build
+must have a current, verified manifest and any required descriptor. Missing,
+expired or revoked evidence withholds that offer. The node never infers
+Schema 1 from a missing descriptor or silently substitutes an older build.
+An upgrade with only an index in the cache needs one successful online
+refresh to establish first-use offers. Installation verifies the exact build
+again. Active builds remain in the separate installed inventory.
 
 ### What a node offers and reports
 
@@ -159,9 +162,9 @@ access:
   every stated requirement (`engine_host_refusal`, the same rule install
   uses). Among fitting builds the highest generation wins; at the same
   generation a build compiled for the node's exact device beats a generic one,
-  and `stable` beats `candidate`. A tag the node already holds is not offered
-  again: moving to a newer build is an explicit action, never a side effect of
-  launching a model.
+  and `stable` beats `candidate`. An active build stays selected until an
+  explicit change or pin. A lane with only staged builds can still require a
+  verified first-use offer.
 
 A device target the node could not detect is treated as unknown, not as a
 mismatch: the engine's own start-up is the final check. Nothing here is a list
@@ -298,7 +301,11 @@ limits. They accept the top-level fields or a single host entry in Protocol
 2's `pools` array. Unknown, extra or over-budget pools stop the load before
 conversion. A changed setting or file requires a new placement.
 
-Just before it dispatches the load, the worker asks the adapter what this exact
+For a build with an artifact compatibility profile, the worker uses the
+conservative reservation outside the authorized load session. The separate
+estimate process would lack a verified selection receipt.
+
+For other builds, just before dispatch the worker asks the adapter what this exact
 load needs (`engines/estimate.py`, `_engine_package_stated_need` in
 `worker/main.py`). It starts a short separate session, with its own state
 directory that is removed afterwards, sends `estimate` with the same model and
@@ -525,7 +532,7 @@ operations the build serves in `operations` (1 to 16 entries):
 - Extension keys on an operation or on the top-level descriptor must be
   namespaced (`^[a-z0-9_]+\.[a-z0-9_.-]+$`) and bounded to 16 KiB canonical
   JSON. Unknown optional features and unknown namespaced extensions are ignored
-  harmlessly.
+  outside the reserved `foxlight.compatibility_` namespace.
 - An unknown entry in `required_features` marks **only that operation**
   unsupported with refusal code `feature_unsupported`. Other operations on the
   same package remain usable; the package as a whole becomes unusable on a host
@@ -565,6 +572,101 @@ allowlists or per-repository qualification gates:
     unverified), **or** `architecture` is unlisted on a general format loader
     (`allow_unlisted_architectures: true`), so the host can consult `inspect` or
     attempt a load instead of falsely blocking new families.
+
+### Artifact compatibility profiles
+
+This optional reader is **off by default**. For controlled testing,
+`SKULK_ENGINE_PROFILE_VERSION` must equal the installed final release on
+every participant. It accepts exact `x.y.z` versions starting at `2.6.1`
+and below `3.0.0`. A package must also set a `skulk_versions` lower bound
+that excludes earlier hosts, for example `>=2.6.1`. The version check alone
+cannot enable a profiled placement.
+
+A Schema 2 package can require technical predicates in the signed
+`operations.chat` object. The host consumes the matching requirement and
+extension before negotiating chat features. This example shows the relevant
+fields of one operation.
+
+```json
+{
+  "required_features": ["foxlight.compatibility_v1"],
+  "extensions": {
+    "foxlight.compatibility_v1": {
+      "schema_version": 1,
+      "profiles": [
+        {"all": [{"field": "hidden_size", "op": "eq", "value": 2048}]}
+      ],
+      "requires_inspection": true
+    }
+  }
+}
+```
+
+The marker must occur once in `required_features` and once in that
+operation's `extensions`. Optional placement of the marker, a descriptor-level
+marker, an unknown version or malformed rules disable the operation.
+`requires_inspection` can be omitted. If present it must be `true` and the
+descriptor must declare `inspect.supported` as `true`.
+
+Each of 1–16 alternatives contains 1–32 distinct tests, within the 16 KiB
+extension limit. Use `eq` for one value or `in` for 1–16 distinct values.
+Reordering an `in` set does not make a predicate distinct. Only integer
+fields also accept `gte` and `lte`.
+
+| Type | Fields |
+| --- | --- |
+| Positive 32-bit signed integer | `hidden_size`, `layers`, `attention_heads`, `kv_heads`, `bits`, `group_size`, `experts`, `gate_rows`, `gate_cols`, `gate_bits`, `gate_group_size` |
+| Case-sensitive ASCII identifier | `format`, `container`, `architecture`, `model_type`, `scheme`, `gate_dtype` |
+| Boolean | `tie_word_embeddings` |
+| `present` or `absent` | `config`, `tokenizer` |
+
+`model_type` comes only from the root of `config.json`. A nested text
+configuration may differ. The `gate_*` fields describe the first layer's
+physical MLP router weight and its own quantization. A global bit depth
+cannot establish those values.
+
+One complete alternative satisfies the profile. A conflict eliminates that
+alternative even if another field is missing. If every alternative conflicts,
+the build is incompatible for this operation. Otherwise incomplete evidence
+remains `unknown`. A complete match with required inspection also remains
+`unknown` (`profile_inspection_required`). Ordinary format, runtime and
+capacity checks still apply.
+
+**From preview to load**
+
+1. Every participant, including the master and observers, must advertise
+   `host:compatibility-v1` with a unique installation and current boot in
+   the elected session. Workers must also report matching installation and
+   version information and current memory. Evidence expires after 60 seconds.
+   After a restart wait for retirement of the old registration and fresh
+   reports. An election also requires fresh reports.
+2. The current verified catalog must bind the card and source revision to
+   an exact file list. Bundles supply their own list. Other cards require
+   matching `artifact_selection` and `artifact_facts` in the same signed
+   catalog target. Missing technical facts can leave a selection eligible.
+   Missing authorization for the files blocks profiled placement.
+3. For single-worker chat, the master stamps `engineProfile` with the
+   selected node, conditions, pin revision, overhead and a digest covering
+   the build, descriptor, selection, facts, resolved settings and memory
+   policy. Legacy shards omit this field. The worker compares the stamp
+   to its current evidence before activation and load. A prior identity's
+   unresolved pin requires an [explicit pin or clear](../api-guide.md#refresh-discovery-stage-update-cancel-and-pin-engine-packages)
+   and acknowledgement from the replacement worker.
+4. The host verifies every selected file, including companions outside
+   the weight map. Links and unexpected files fail verification. Skulk's
+   own revision and installed-card sidecars cannot authorize files.
+   Each new adapter session gets a private `SKULK_ENGINE_STATE/selection-v1.json`
+   receipt of at most 4 MiB. Estimates outside an authorized session use
+   conservative accounting.
+5. A required Protocol 2 inspection must finish on the live session before
+   load. A genuine `unknown` response permits the adapter's guarded load.
+   An explicit contradiction vetoes it. A failed or timed-out exchange
+   blocks the attempt without recording a technical incompatibility.
+
+For rollback, select a verified earlier build, reconcile any explicit pin
+and wait for the worker's current report. Running instances retain their
+original build. Unset the opt-in before restarting participants to withdraw
+profile support.
 
 ### Declarative options schema subset and placement stamping
 
@@ -827,6 +929,10 @@ Paths are under `src/skulk/`.
 | `provisioning/engine_install.py` | Install, activate, roll back and remove generations; directory and HTTPS file sources; the inventory check |
 | `engines/inventory.py` | What a node holds, quick-checked; unusable and ambiguous lanes; finding a stamped build |
 | `engines/on_demand.py` | What a node could install, refreshing trust and index, installing the exact stamped build |
+| `engines/offer_store.py`, `engines/verified_offers.py` | Retained manifest and descriptor verification for first use |
+| `engines/artifact_facts.py`, `engines/compatibility_profiles.py` | Exact catalog selections, typed technical evidence and operation requirements |
+| `shared/profile_readers.py`, `engines/profile_authority.py` | Reader registration, pin acknowledgement and shard authorization |
+| `engines/selection_receipt.py`, `engines/worker_observation.py` | Local byte verification, per-session receipts and private operator snapshots |
 | `engines/launch.py` | The launch contract: command, environment built from nothing, state directory, log |
 | `engines/descriptor.py` | Schema 2 `descriptor.json` contract, feature negotiation, broad compatibility classifier, declarative options subset & resolver, frozen JSON Schema generators |
 | `engines/schemas/` | Frozen `manifest-v2.schema.json` and `descriptor-v2.schema.json` |
@@ -857,6 +963,10 @@ Paths are under `src/skulk/`.
 | Running packages' writable state | `SKULK_ENGINES_DIR/package-state/<build identity>/instances/<instance>/` (removed at teardown) and `.../estimates/<instance>/` (removed after the estimate) | The runner and the worker |
 | Engine publisher trust | `SKULK_DATA_HOME/engine-trust/` (TUF metadata and the retained document) | Each node |
 | Package index | `SKULK_DATA_HOME/engine-index/last-known-good-index.json` | Each node |
+| Verified offer documents | `SKULK_DATA_HOME/engine-index/offers/<digest>` | Each node |
+| Current reader registrations and retired boots | Local telemetry view, with fresh registrations required after election | Each participant |
+| Profiled launch authorization | Optional `engineProfile` in shard metadata | Master, rechecked by the worker |
+| Local selection receipt | `SKULK_ENGINE_STATE/selection-v1.json` | Runner for the current adapter session |
 | Person-set engine orders | `State.model_engine_orders`, mirrored in `SKULK_DATA_HOME/engine-orders/model-engine-orders.json` | Master orders it; every node keeps the file |
 | Engine-stated memory need per runner | `State.engine_package_needs` | Master, from `EnginePackageNeedStated` |
 | Held and offered builds, overhead, per-lane report | `NodeResources` on the telemetry plane | Each node |
