@@ -194,6 +194,8 @@ The Ollama group also serves alias paths (`/ollama/api/api/...`,
 - `PUT /config`
 - `GET /store/health`
 - `GET /store/registry`
+- `GET /store/sovereign` lists compatible local Library copies absent from the store. Direct loopback operators only. Reading verifies signed metadata and never stages model files. Standalone copies require a separate Library grant for this installation and cluster.
+- `POST /store/sovereign/place` accepts only a recent `review_id` from the local inventory. Revalidates access, exact registry identity and bytes. Skulk reuses the existing artifact or materializes a private runtime copy before normal placement. A starting receipt still requires runner readiness.
 - `GET /store/downloads`
 - `POST /store/models/{model_id}/download`
 - `DELETE /store/models/{model_id}/download`
@@ -6817,6 +6819,7 @@ paths or signing keys.
 
 | Method | Path | Parameters and behavior |
 | --- | --- | --- |
+| POST | `/preservation/find` | Available when the Library advertises `sovereign_find` as `sovereign.find.v1`. Send that `schema_version`, the discovery `owner_id`, an `action` and its `input` object. `find-page` reads local status. Search and review use Sovereign’s source preferences. Only a reviewed private download can start, with the same owner and plan within ten minutes. Reuse the operation ID for retries. `cancel` stops a job. No standalone app, folder access, credentials or sharing approval required. |
 | GET | `/preservation/library` | Optional `offset` (default 0); up to 4 installed selections, copies and jobs (bounded for SDK wire encoding), up to 16 enrolled private destinations with availability/free space, durable `default_location_id` and `next_offset`. Installed selections may include `details` derived from public card semantics, attributed registry capability claims and the installed selected file paths; these display-only claims are not inserted into an owner-asserted public card. `copy_details` maps exact copy handles on this page to authenticated archive excerpts. Each optional description is bounded to 1,536 JSON bytes and remains a descriptive claim, separate from signed cards, byte verification, registry trust and execution permission. Missing, oversized, older-format or disconnected metadata leaves recovery available. Reads never start/replay jobs or sharing. |
 | POST | `/preservation/setup/device` | Explicitly enroll **Use this device** private storage and its protected capture identity. No arbitrary path/key input. Repeating setup retains the identity; unavailable enrolled storage is not recreated. |
 | POST | `/preservation/setup/folder/review` | Trusted-operator-only `path` (absolute Core-host folder, up to 4096 characters) and `label` (1–80 characters). Review an empty owner-only folder or one missing leaf below an existing mounted parent. Returns a ten-minute `review_id`, label, `creates_folder`, observed `free_bytes` and expiry; no archive/key writes. |
