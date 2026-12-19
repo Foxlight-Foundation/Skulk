@@ -159,6 +159,9 @@ class LibrarySession:
             try:
                 if isinstance(request, _Inspect):
                     review = await self._inspect(request)
+                    if review is not None and review.progress is not None:
+                        # Reopening the sheet may reuse a completed operation.
+                        review = await self._refresh(review)
                 else:
                     review = await self._follow(request)
             except (ValueError, OSError):
@@ -224,11 +227,16 @@ class LibrarySession:
             review.progress = Progress(state="starting")
             review.progress = await self._place(model, request.operation_id)
         elif request.action == "observe":
-            if current is None or review.submitted is None:
-                return None
-            if current.state == "starting":
-                updated = await self._observe(review.submitted)
-                if current.instance_id and current.instance_id != updated.instance_id:
-                    return None
-                review.progress = updated
+            return await self._refresh(review)
+        return review
+
+    async def _refresh(self, review: _Review) -> _Review | None:
+        """Observe the original submission even after the runner first became ready."""
+        current = review.progress
+        if current is None or review.submitted is None:
+            return None
+        updated = await self._observe(review.submitted)
+        if current.instance_id and current.instance_id != updated.instance_id:
+            return None
+        review.progress = updated
         return review

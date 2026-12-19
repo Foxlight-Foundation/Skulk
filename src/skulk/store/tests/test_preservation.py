@@ -1225,8 +1225,9 @@ def test_cached_registry_proofs_anchor_at_the_first_root_and_carry_shipped_roots
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reopen", [False, True])
 async def test_sovereign_exact_copy_session(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reopen: bool
 ) -> None:
     """A real Sovereign client can review, start once, observe and lose access."""
     import asyncio
@@ -1251,6 +1252,8 @@ async def test_sovereign_exact_copy_session(
     grant = [connection]
     submitted: list[str] = []
     verified: list[bool] = []
+    observations: list[bytes] = []
+    live = Progress(state="ready", instance_id="4" * 64)
 
     async def place(model: LibraryModel, operation: str) -> Progress:
         assert str(model.card.model_id) == "example/recovered"
@@ -1260,7 +1263,7 @@ async def test_sovereign_exact_copy_session(
 
     async def observe(operation: str) -> Progress:
         assert submitted == [operation]
-        return Progress(state="ready", instance_id="4" * 64)
+        return live
 
     session = LibrarySession(
         connection,
@@ -1273,6 +1276,8 @@ async def test_sovereign_exact_copy_session(
     loop = asyncio.get_running_loop()
 
     def transport(message: bytes) -> bytes:
+        if json.loads(message)["action"] == "observe":
+            observations.append(message)
         return asyncio.run_coroutine_threadsafe(session.exchange(message), loop).result(
             timeout=10
         )
@@ -1305,6 +1310,25 @@ async def test_sovereign_exact_copy_session(
         assert (await control(action="place", operation_id=op))["state"] == "starting"
     assert submitted == [op] and verified == [False, True]
     assert (await control(action="observe", operation_id=op))["state"] == "ready"
+    live = Progress(state="failed", instance_id="4" * 64)
+    if reopen:
+        # Reopening the desktop sheet sends a fresh inspection for this copy.
+        reopened = await control(
+            action="inspect",
+            copy_id=identity.copy_id,
+            manifest_id=identity.manifest_id,
+            cluster_id=connection.cluster_id,
+        )
+        assert reopened["state"] == "unavailable"
+    else:
+        # Replay a real wire observation. The client stops polling after ready.
+        assert len(observations) == 1
+        reply = cast(
+            dict[str, JsonValue], json.loads(await session.exchange(observations[0]))
+        )
+        assert reply["state"] == "failed"
+        assert reply["instance_id"] == live.instance_id
+    assert submitted == [op]
     grant[0] = connection.model_copy(update={"installation": "5" * 64})
     assert await asyncio.to_thread(link.status) == {"state": "running"}
     grant[0] = connection
