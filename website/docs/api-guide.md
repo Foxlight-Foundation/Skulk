@@ -6303,7 +6303,8 @@ POST /v1/capabilities/call
 Dispatch one unary capability call to this node's provider extensions. The
 body is the typed call envelope: `call_id`, `capability_id`, exact `version`,
 the `descriptor_revision` pinned at discovery, `caller_node`, `target_node`,
-`timeout_seconds`, and the opaque `payload`. The payload is validated against
+`timeout_seconds`, the opaque `payload`, and an optional `caller_context`
+object. The payload is validated against
 the descriptor's input schema before the provider runs, the result against
 its output schema after, and payloads are capped at 1 MiB in each direction.
 A syntactically valid envelope always gets HTTP 200 with a typed result
@@ -6315,7 +6316,30 @@ transport status. A body that does not parse as the envelope at all
 (malformed JSON, missing fields, out-of-range values) gets the standard 422,
 since there is no call id to correlate a typed result to. Extensions
 normally use this through their context's `call_capability` rather than
-calling the endpoint directly.
+calling the endpoint directly; when both peers run Zenoh and advertise
+`host:provider_rpc_zenoh_v1` in `NodeResources.hardware_classes`, peer
+discovery, calls, stream opening, and stream cancellation ride unicast
+`PROVIDER_RPC` (`provider_rpc/<target_node>`) directly without HTTP.
+
+Optional `caller_context` (`ScopedCallerContext`) lets multi-user App Nodes
+forward end-user or tenant scope alongside a call or stream open:
+
+| Field | Type | Constraints |
+|-------|------|-------------|
+| `app_id` | string \| null | Optional; 1–128 characters when set |
+| `subject_id` | string \| null | Optional; 1–128 characters when set |
+| `tenant_id` | string \| null | Optional; 1–128 characters when set |
+| `session_id` | string \| null | Optional; 1–128 characters when set |
+
+When `caller_context` is supplied, unknown fields are rejected (`extra="forbid"`)
+and at least one of the four identifiers must be set. When `caller_context` is
+omitted or `null`, the key is omitted from the serialized JSON envelope so
+peers without multi-user context stay wire-compatible. `caller_context` is
+caller-supplied metadata inside the cluster mutual-TLS trust boundary:
+providers serving multi-user state must namespace it under `(caller_node,
+caller_context.app_id, caller_context.tenant_id, caller_context.subject_id)`
+rather than treating `subject_id` as globally authoritative across nodes or
+apps.
 
 ### Open a streaming capability on this node
 
@@ -6326,7 +6350,8 @@ POST /v1/capabilities/stream
 This is the control-sized node-to-node opening verb for a provider descriptor
 whose `io_mode` is `server_streaming`, `client_streaming`, or `bidirectional`.
 The request body is the same pinned
-`CapabilityCall` envelope used by unary calls. Skulk checks target identity,
+`CapabilityCall` envelope used by unary calls (including optional
+`caller_context` with the same validation, omission, and scoping rules). Skulk checks target identity,
 handler/version/revision, the 1 MiB request limit, the descriptor's input
 schema, the per-node stream concurrency bound, and the single deadline budget.
 Providers may then perform dynamic admission, such as checking that a requested

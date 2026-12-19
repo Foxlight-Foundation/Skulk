@@ -504,6 +504,11 @@ class DownloadCoordinator:
     async def _sync_config(self, config_yaml: str) -> None:
         """Write received config YAML to the local config file and
         apply runtime-effective settings (e.g., KV cache backend)."""
+        if os.environ.get("SKULK_NODE_PARTICIPATION", "").strip().lower() == "capability":
+            logger.debug(
+                "DownloadCoordinator: ignoring SyncConfig on capability-participation node"
+            )
+            return
         config_path = resolve_config_path()
         from skulk.store.config import (
             config_text_is_first_start,

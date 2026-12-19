@@ -17,6 +17,7 @@ import socket
 import time
 import weakref
 import zlib
+from collections import OrderedDict
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
@@ -456,6 +457,14 @@ from skulk.recovery.fetch import RECORD_PATH as RESTART_RECOVERY_RECORD_PATH
 from skulk.recovery.record import RestartRecoveryRecordResponse, read_record
 from skulk.recovery.recorder import RECOVERY_RECORD_PATH
 from skulk.routing.output_media import OutputMediaPacket
+from skulk.routing.provider_rpc import (
+    MAX_DESCRIBE_PAGE_BYTES,
+    MAX_DESCRIBE_PAGES,
+    MAX_PROVIDER_RPC_BYTES,
+    ProviderRpcPacket,
+    ProviderRpcVerb,
+    descriptors_bundle_revision,
+)
 from skulk.routing.provider_streams import ProviderStreamPacket
 from skulk.routing.realtime_audio import RealtimeAudioPacket
 from skulk.routing.speech_media import SpeechMediaPacket
@@ -705,6 +714,7 @@ from skulk.shared.types.events import (
 from skulk.shared.types.memory import Memory
 from skulk.shared.types.music import MusicGenerationTaskParams
 from skulk.shared.types.profiling import (
+    PROVIDER_RPC_ZENOH,
     MemoryUsage,
     NodeResources,
     SystemPerformanceProfile,
@@ -1536,6 +1546,28 @@ class _PendingTraceData:
     updated_at: float
 
 
+_MAX_CONCURRENT_PROVIDER_RPCS: Final = 64
+_MAX_REMOTE_DESCRIPTOR_CACHE_ENTRIES: Final = 256
+
+
+@dataclass(slots=True)
+class _PendingProviderRpc:
+    """Correlation slot awaiting one unicast ``PROVIDER_RPC`` response."""
+
+    expected_source: NodeId
+    expected_verb: ProviderRpcVerb
+    event: anyio.Event
+    response: ProviderRpcPacket | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _ProviderRpcExchange:
+    """Outcome of one outbound unicast ``PROVIDER_RPC`` round-trip."""
+
+    response: ProviderRpcPacket | None
+    timed_out: bool
+
+
 # Task statuses for which the runner has stopped producing — a mid-stream idle
 # stall on such a command is a dropped FINAL chunk, not a stuck runner, so it
 # must clean up via the normal TaskFinished path, not TaskCancelled (#298 review).
@@ -2127,6 +2159,8 @@ class API:
         data_receiver: "Receiver[DataChunk] | None" = None,
         provider_stream_sender: "Sender[ProviderStreamPacket] | None" = None,
         provider_stream_receiver: "Receiver[ProviderStreamPacket] | None" = None,
+        provider_rpc_sender: "Sender[ProviderRpcPacket] | None" = None,
+        provider_rpc_receiver: "Receiver[ProviderRpcPacket] | None" = None,
         realtime_audio_sender: "Sender[RealtimeAudioInputFrame] | None" = None,
         realtime_audio_packet_sender: "Sender[RealtimeAudioPacket] | None" = None,
         realtime_audio_packet_receiver: "Receiver[RealtimeAudioPacket] | None" = None,
@@ -2247,6 +2281,13 @@ class API:
         self._chat_catalog_snapshot: list[ChatCatalog] = []
         self._provider_stream_sender = provider_stream_sender
         self._provider_stream_receiver = provider_stream_receiver
+        self._provider_rpc_sender = provider_rpc_sender
+        self._provider_rpc_receiver = provider_rpc_receiver
+        self._pending_provider_rpcs: dict[str, _PendingProviderRpc] = {}
+        self._active_provider_rpcs = 0
+        self._remote_descriptor_cache: OrderedDict[
+            NodeId, tuple[str, tuple[CapabilityDescriptor, ...]]
+        ] = OrderedDict()
         self._realtime_audio_sender = realtime_audio_sender
         self._realtime_audio_packet_sender = realtime_audio_packet_sender
         self._realtime_audio_packet_receiver = realtime_audio_packet_receiver
@@ -10144,6 +10185,34 @@ class API:
 
         if node_id == self.node_id:
             opened = await self._dispatch_capability_stream(call)
+        elif self._peer_supports_provider_rpc(node_id):
+            exchange = await self._send_provider_rpc(
+                node_id,
+                "stream_open",
+                call.model_dump(mode="json"),
+                timeout_seconds=requested_timeout + 5.0,
+            )
+            if exchange.response is not None:
+                try:
+                    opened = CapabilityResult.model_validate(exchange.response.payload)
+                except ValidationError as exc:
+                    opened = call_failure(
+                        call_id,
+                        "unreachable",
+                        f"stream open to {node_id} returned invalid result: {exc}",
+                    )
+            elif exchange.timed_out:
+                opened = call_failure(
+                    call_id,
+                    "timeout",
+                    f"stream open to {node_id} timed out over provider RPC",
+                )
+            else:
+                opened = call_failure(
+                    call_id,
+                    "unreachable",
+                    f"stream open to {node_id} failed over provider RPC",
+                )
         else:
             base_url: str | None = None
             with anyio.move_on_after(requested_timeout) as lookup_scope:
@@ -10404,6 +10473,24 @@ class API:
             if require_confirmation and not result.ok:
                 raise OSError("Provider cancellation was not confirmed")
             return
+        target_node = NodeId(call.target_node)
+        if self._peer_supports_provider_rpc(target_node):
+            exchange = await self._send_provider_rpc(
+                target_node,
+                "stream_cancel",
+                request.model_dump(mode="json"),
+                timeout_seconds=2.0,
+            )
+            if require_confirmation:
+                if exchange.response is None:
+                    raise OSError("Provider cancellation was not confirmed")
+                try:
+                    result = CapabilityResult.model_validate(exchange.response.payload)
+                except ValidationError:
+                    raise OSError("Provider cancellation was not confirmed") from None
+                if result.call_id != call.call_id or not result.ok:
+                    raise OSError("Provider cancellation was not confirmed")
+            return
         try:
             with anyio.fail_after(2.0):
                 base_url = await self._peer_api_url_for(NodeId(call.target_node))
@@ -10534,6 +10621,33 @@ class API:
 
         if node_id == self.node_id:
             return await self._dispatch_capability_call(call)
+        if self._peer_supports_provider_rpc(node_id):
+            exchange = await self._send_provider_rpc(
+                node_id,
+                "call",
+                call.model_dump(mode="json"),
+                timeout_seconds=requested_timeout + 5.0,
+            )
+            if exchange.response is not None:
+                try:
+                    return CapabilityResult.model_validate(exchange.response.payload)
+                except ValidationError as exc:
+                    return call_failure(
+                        call.call_id,
+                        "unreachable",
+                        f"call to {node_id} returned invalid result: {exc}",
+                    )
+            if exchange.timed_out:
+                return call_failure(
+                    call.call_id,
+                    "timeout",
+                    f"call to {node_id} timed out over provider RPC",
+                )
+            return call_failure(
+                call.call_id,
+                "unreachable",
+                f"call to {node_id} failed over provider RPC",
+            )
         # One budget clock spans the WHOLE remote call (#513): target
         # resolution consumes from the same deadline the provider gets, so the
         # caller can never wait materially longer than it asked for (the old
@@ -10637,6 +10751,8 @@ class API:
             if self._extensions is None:
                 return ()
             return self._extensions.capability_descriptors
+        if self._peer_supports_provider_rpc(node_id):
+            return await self._describe_node_capabilities_via_rpc(node_id)
         peer_urls = await self._reachable_peer_api_urls()
         base_url = peer_urls.get(str(node_id))
         if base_url is None:
@@ -13472,6 +13588,7 @@ class API:
                 # it is NOT re-spawned by reset().
                 tg.start_soon(self._apply_data)
                 tg.start_soon(self._apply_provider_data)
+                tg.start_soon(self._apply_provider_rpc)
                 tg.start_soon(self._apply_realtime_audio_transport)
                 tg.start_soon(self._apply_speech_media_transport)
                 tg.start_soon(self._apply_trace_data)
@@ -14052,6 +14169,336 @@ class API:
                     if state.input_stream is not None:
                         self._schedule_provider_input_close(state.input_stream)
                     state.output_sender.close()
+
+    def _cache_remote_descriptors(
+        self,
+        node_id: NodeId,
+        revision: str,
+        descriptors: tuple[CapabilityDescriptor, ...],
+    ) -> None:
+        """Store or refresh one peer's cached descriptors under the LRU bound."""
+        self._remote_descriptor_cache[node_id] = (revision, descriptors)
+        self._remote_descriptor_cache.move_to_end(node_id)
+        while len(self._remote_descriptor_cache) > _MAX_REMOTE_DESCRIPTOR_CACHE_ENTRIES:
+            self._remote_descriptor_cache.popitem(last=False)
+
+    async def _describe_node_capabilities_via_rpc(
+        self, node_id: NodeId
+    ) -> tuple[CapabilityDescriptor, ...]:
+        """Fetch (and paginate if needed) a peer's descriptors over ``PROVIDER_RPC``."""
+        cached = self._remote_descriptor_cache.get(node_id)
+        parsed_descriptors: list[CapabilityDescriptor] = []
+        offset = 0
+        expected_rev: str | None = None
+        restarted = False
+        use_if_none_match = cached is not None
+
+        for _ in range(MAX_DESCRIBE_PAGES):
+            request_payload: dict[str, object] = {}
+            if offset > 0:
+                request_payload["offset"] = offset
+            elif use_if_none_match and cached is not None:
+                request_payload["if_none_match"] = cached[0]
+
+            exchange = await self._send_provider_rpc(
+                node_id,
+                "describe",
+                request_payload,
+                timeout_seconds=10.0,
+            )
+            if exchange.response is None:
+                logger.warning(
+                    f"describe_node: peer {node_id} provider RPC describe failed"
+                )
+                return ()
+            rpc_payload = exchange.response.payload
+            returned_rev = rpc_payload.get("descriptors_revision")
+            rev_str = (
+                returned_rev
+                if isinstance(returned_rev, str) and returned_rev
+                else None
+            )
+            if offset == 0 and rpc_payload.get("not_modified") is True:
+                if cached is not None and (rev_str is None or rev_str == cached[0]):
+                    self._cache_remote_descriptors(node_id, cached[0], cached[1])
+                    return cached[1]
+                self._remote_descriptor_cache.pop(node_id, None)
+                return ()
+
+            if expected_rev is None:
+                expected_rev = rev_str
+            elif rev_str is not None and rev_str != expected_rev:
+                if restarted:
+                    logger.warning(
+                        f"describe_node: peer {node_id} descriptors kept drifting "
+                        f"during pagination"
+                    )
+                    return ()
+                restarted = True
+                use_if_none_match = False
+                offset = 0
+                expected_rev = None
+                parsed_descriptors.clear()
+                continue
+
+            raw_rpc_descriptors = rpc_payload.get("capabilities")
+            if not isinstance(raw_rpc_descriptors, list):
+                return ()
+            for entry in cast("list[object]", raw_rpc_descriptors):
+                try:
+                    parsed_descriptors.append(
+                        CapabilityDescriptor.model_validate(entry)
+                    )
+                except ValidationError as exc:
+                    logger.warning(
+                        f"describe_node: peer {node_id} returned an invalid "
+                        f"capability descriptor; skipping it: {exc}"
+                    )
+
+            raw_next = rpc_payload.get("next_offset")
+            if (
+                isinstance(raw_next, int)
+                and not isinstance(raw_next, bool)
+                and raw_next > offset
+            ):
+                offset = raw_next
+                continue
+
+            descriptor_tuple = tuple(parsed_descriptors)
+            revision = expected_rev or descriptors_bundle_revision(descriptor_tuple)
+            self._cache_remote_descriptors(node_id, revision, descriptor_tuple)
+            return descriptor_tuple
+
+        logger.warning(
+            f"describe_node: peer {node_id} exceeded {MAX_DESCRIBE_PAGES} describe pages"
+        )
+        return ()
+
+    def _peer_supports_provider_rpc(self, node_id: NodeId) -> bool:
+        """Return whether ``node_id`` can be reached via unicast Zenoh ``PROVIDER_RPC``."""
+        if (
+            not self._data_plane_zenoh
+            or self._provider_rpc_sender is None
+            or self._provider_rpc_receiver is None
+        ):
+            return False
+        resources = self._telemetry_view.node_resources.get(node_id)
+        if resources is None:
+            return False
+        return (
+            resources.data_transport == "zenoh"
+            and PROVIDER_RPC_ZENOH in resources.hardware_classes
+        )
+
+    async def _send_provider_rpc(
+        self,
+        target_node: NodeId,
+        verb: ProviderRpcVerb,
+        payload: dict[str, object],
+        *,
+        timeout_seconds: float,
+    ) -> _ProviderRpcExchange:
+        """Send one unicast ``PROVIDER_RPC`` request and await its correlated reply."""
+        if self._provider_rpc_sender is None or self._provider_rpc_receiver is None:
+            return _ProviderRpcExchange(response=None, timed_out=False)
+        rpc_id = str(uuid4())
+        pending = _PendingProviderRpc(
+            expected_source=target_node,
+            expected_verb=verb,
+            event=anyio.Event(),
+        )
+        self._pending_provider_rpcs[rpc_id] = pending
+        packet = ProviderRpcPacket(
+            target_node=target_node,
+            source_node=self.node_id,
+            rpc_id=rpc_id,
+            kind="request",
+            verb=verb,
+            payload=payload,
+        )
+        try:
+            with anyio.move_on_after(timeout_seconds) as scope:
+                await self._provider_rpc_sender.send(packet)
+                await pending.event.wait()
+            return _ProviderRpcExchange(
+                response=pending.response,
+                timed_out=scope.cancelled_caught and pending.response is None,
+            )
+        except (BrokenResourceError, ClosedResourceError, ValueError):
+            return _ProviderRpcExchange(response=None, timed_out=False)
+        finally:
+            self._pending_provider_rpcs.pop(rpc_id, None)
+
+    async def _apply_provider_rpc(self) -> None:
+        """Dispatch inbound unicast ``PROVIDER_RPC`` requests and correlate replies."""
+        if self._provider_rpc_receiver is None:
+            return
+        with self._provider_rpc_receiver as packets:
+            async for packet in packets:
+                if packet.target_node != self.node_id:
+                    continue
+                if packet.kind == "response":
+                    pending = self._pending_provider_rpcs.get(packet.rpc_id)
+                    if (
+                        pending is not None
+                        and packet.source_node == pending.expected_source
+                        and packet.verb == pending.expected_verb
+                    ):
+                        pending.response = packet
+                        pending.event.set()
+                    continue
+                if self._active_provider_rpcs >= _MAX_CONCURRENT_PROVIDER_RPCS:
+                    logger.warning(
+                        f"Dropping provider RPC {packet.verb} from "
+                        f"{packet.source_node}: concurrency bound "
+                        f"({_MAX_CONCURRENT_PROVIDER_RPCS}) reached"
+                    )
+                    continue
+                self._active_provider_rpcs += 1
+                try:
+                    self._tg.start_soon(self._handle_provider_rpc_request, packet)
+                except RuntimeError:
+                    self._active_provider_rpcs -= 1
+
+    async def _handle_provider_rpc_request(self, packet: ProviderRpcPacket) -> None:
+        """Serve one inbound ``PROVIDER_RPC`` request and unicast its reply."""
+        try:
+            if self._provider_rpc_sender is None:
+                return
+            response_payload: dict[str, object]
+            if packet.verb == "describe":
+                descriptors = (
+                    self._extensions.capability_descriptors
+                    if self._extensions is not None
+                    else ()
+                )
+                bundle_rev = descriptors_bundle_revision(descriptors)
+                raw_offset = packet.payload.get("offset", 0)
+                offset = (
+                    raw_offset
+                    if isinstance(raw_offset, int)
+                    and not isinstance(raw_offset, bool)
+                    and raw_offset >= 0
+                    else 0
+                )
+                if_none_match = packet.payload.get("if_none_match")
+                if (
+                    offset == 0
+                    and isinstance(if_none_match, str)
+                    and if_none_match == bundle_rev
+                ):
+                    response_payload = {
+                        "node_id": str(self.node_id),
+                        "descriptors_revision": bundle_rev,
+                        "not_modified": True,
+                    }
+                else:
+                    page_caps: list[dict[str, object]] = []
+                    page_revs: dict[str, str] = {}
+                    page_bytes = 0
+                    next_offset: int | None = None
+                    single_cap_limit = MAX_PROVIDER_RPC_BYTES - 16_384
+                    for index in range(offset, len(descriptors)):
+                        descriptor = descriptors[index]
+                        dumped = descriptor.model_dump(mode="json")
+                        entry_bytes = len(
+                            json.dumps(
+                                dumped, separators=(",", ":"), allow_nan=False
+                            ).encode("utf-8")
+                        )
+                        if entry_bytes > single_cap_limit:
+                            logger.warning(
+                                f"Skipping oversized capability descriptor "
+                                f"{descriptor.qualified_id} ({entry_bytes} bytes)"
+                            )
+                            continue
+                        if page_caps and page_bytes + entry_bytes > MAX_DESCRIBE_PAGE_BYTES:
+                            next_offset = index
+                            break
+                        page_caps.append(dumped)
+                        page_revs[descriptor.qualified_id] = descriptor_revision(
+                            descriptor
+                        )
+                        page_bytes += entry_bytes
+                    response_payload = {
+                        "node_id": str(self.node_id),
+                        "descriptors_revision": bundle_rev,
+                        "not_modified": False,
+                        "capabilities": page_caps,
+                        "revisions": page_revs,
+                        "next_offset": next_offset,
+                    }
+            elif packet.verb in ("call", "stream_open"):
+                raw_call_id = packet.payload.get("call_id")
+                fallback_id = (
+                    raw_call_id
+                    if isinstance(raw_call_id, str) and raw_call_id
+                    else packet.rpc_id
+                )
+                try:
+                    call = CapabilityCall.model_validate(packet.payload)
+                except ValidationError as exc:
+                    result = call_failure(
+                        fallback_id,
+                        "invalid_payload",
+                        f"invalid capability call envelope: {exc}",
+                    )
+                else:
+                    if call.caller_node != str(packet.source_node):
+                        result = call_failure(
+                            call.call_id,
+                            "invalid_payload",
+                            f"caller_node {call.caller_node} does not match "
+                            f"RPC source {packet.source_node}",
+                        )
+                    elif packet.verb == "call":
+                        result = await self.serve_capability_call(call)
+                    else:
+                        result = await self.serve_capability_stream(call)
+                response_payload = result.model_dump(mode="json")
+            elif packet.verb == "stream_cancel":
+                raw_call_id = packet.payload.get("call_id")
+                fallback_id = (
+                    raw_call_id
+                    if isinstance(raw_call_id, str) and raw_call_id
+                    else packet.rpc_id
+                )
+                try:
+                    cancel_req = CapabilityStreamCancel.model_validate(packet.payload)
+                except ValidationError as exc:
+                    result = call_failure(
+                        fallback_id,
+                        "invalid_payload",
+                        f"invalid stream cancel envelope: {exc}",
+                    )
+                else:
+                    if cancel_req.caller_node != str(packet.source_node):
+                        result = call_failure(
+                            cancel_req.call_id,
+                            "invalid_payload",
+                            f"caller_node {cancel_req.caller_node} does not match "
+                            f"RPC source {packet.source_node}",
+                        )
+                    else:
+                        result = await self.cancel_capability_stream(cancel_req)
+                response_payload = result.model_dump(mode="json")
+            else:
+                return
+            reply = ProviderRpcPacket(
+                target_node=packet.source_node,
+                source_node=self.node_id,
+                rpc_id=packet.rpc_id,
+                kind="response",
+                verb=packet.verb,
+                payload=response_payload,
+            )
+            with (
+                contextlib.suppress(BrokenResourceError, ClosedResourceError),
+                anyio.move_on_after(5.0),
+            ):
+                await self._provider_rpc_sender.send(reply)
+        finally:
+            self._active_provider_rpcs -= 1
 
     async def _apply_realtime_audio_transport(self) -> None:
         """Fail source commands when remote PCM transport rejects a stream."""
