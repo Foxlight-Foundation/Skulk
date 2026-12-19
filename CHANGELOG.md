@@ -7,6 +7,8 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+## [2.5.1] - 2026-12-19
+
 - Skulk uses less memory and responds faster across the board. Measured by
   the changes' authors against 2.5.0:
   - A Mac (MLX) runner for Llama-3.2-1B uses 24 to 35% less resident memory,
@@ -109,6 +111,12 @@ This project records release notes here and mirrors public-facing notes in
   automatically. A saved VPN address is kept, since a cross-site cluster may
   use one on purpose; if an earlier release picked one by mistake, set the
   store machine's home-network address under Settings, Model Store, HTTP host.
+- A Mac installed without `mactop` reported psutil's available memory, which
+  counts memory the GPU cannot wire, while its load check used the
+  GPU-wireable figure. The cluster could place a model on it that the node
+  then refused to load (seen with gpt-oss-20b on a 24 GB Mac). Such a Mac now
+  reports the GPU-wireable figure too, read from `vm_stat`, and keeps the
+  psutil figure only when that read fails.
 
 ## [2.5.0] - 2026-12-14
 
