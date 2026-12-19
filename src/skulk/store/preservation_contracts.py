@@ -950,6 +950,10 @@ class KitUploadStatus(PreservationContract):
 class PreservationPage(PreservationContract):
     """A bounded page of private host observations."""
 
+    sovereign_find: Literal["sovereign.find.v1"] | None = Field(
+        default=None, description="Managed Find controls supported by this host."
+    )
+
     default_location_id: Handle | None = Field(
         default=None,
         description="Durable private destination for new copies, retained even when disconnected.",
