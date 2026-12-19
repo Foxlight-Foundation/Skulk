@@ -7,6 +7,117 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+## [2.5.1] - 2026-12-19
+
+- Skulk uses less memory and responds faster across the board. Measured by
+  the changes' authors against 2.5.0:
+  - A Mac (MLX) runner for Llama-3.2-1B uses 24 to 35% less resident memory,
+    weights included (single node, two-node pipeline and two-node tensor), and
+    a repeated prompt on Qwen3.5-9B starts answering in about 0.6 s instead of
+    9 s.
+  - Four requests at once deliver 18 to 45% more tokens per second on Macs
+    and up to 56% more on an AMD Strix Halo, with the first token arriving up
+    to 3.7 times sooner.
+  - Models served through llama.cpp server, vLLM, audio.cpp music or ComfyUI
+    video no longer run a separate Python wrapper process, saving 130 to
+    230 MB per mounted model. Image and native MLX video engines keep their
+    own process.
+  - The main Skulk process uses up to 140 MB less on Linux GPU nodes, and the
+    model catalog's memory no longer grows with the number of cards.
+  - Cluster messages decode 5 to 47 times faster, and a two-Mac pipeline
+    becomes ready about 3.4 times sooner.
+- Mac (MLX) models with a quantized KV cache (`inference.kv_cache_bits`) now
+  serve several requests at once instead of one after another, and more kinds
+  of request start without stalling responses already streaming.
+- New settings compress the context cache of served engines:
+  `inference.llama_server_kv_cache_type` (`f16`, `q8_0` or `q4_0`) and
+  `inference.vllm_kv_cache_dtype` (`auto` or an `fp8` type). `q8_0` roughly
+  halves the cache's memory, so a model fits a longer context or more
+  requests. Both default to today's behavior; a node's environment variable
+  still overrides the cluster setting.
+- If a served engine misbehaves inside the worker, setting
+  `SKULK_INPROCESS_SERVED_RUNNERS=0` on that node restores the separate
+  wrapper process.
+- An operator who shares a public backup can review, approve and withdraw
+  OpenFace offers from the same mirror, with a compatible Sovereign capability.
+- Installed plugins keep their settings when an upgrade makes an unchanged
+  setting optional.
+- Stopping a music model no longer returns before its audio.cpp server has
+  actually exited, so the GPU memory is free when the next model loads.
+- The Mac and Windows apps and the Linux packages can report the Skulk commit
+  they were built from. They used to show "unknown", so nodes running the same
+  version from different builds could not be told apart. A packaged build now
+  records its commit in a `BUILD_COMMIT` file inside the installed package,
+  and Skulk reads it when there is no source checkout.
+- A Mac's first start no longer waits for the llama.cpp Metal engine to
+  download. That engine runs only GGUF embedding models (MLX runs chat), but
+  startup fetched it before the dashboard came up, so the Mac app showed
+  "Starting" for minutes on a slow connection. It now downloads in the
+  background after startup, and embedding models become available once it
+  is in place. Linux nodes, where llama.cpp is the main chat engine, still
+  install it before startup.
+- A machine whose settings were never configured no longer wipes the settings
+  of the machines it joins. When a freshly installed Skulk became master, every
+  configured machine that joined replaced its own settings with the new
+  machine's near-empty ones: the Steward switched off, engine and logging
+  settings were lost, and every machine pointed at the new machine's empty
+  model store. Settings nobody has saved now stay with first-start machines: a
+  configured machine keeps its settings and sends them to the cluster, so the
+  new machine adopts them. Brand-new clusters still settle on one model store.
+- The dashboard's model list refreshes when a download starts, finishes or
+  fails, even when a script, the API or another dashboard started it. The
+  download indicator at the top of the page already showed such downloads,
+  but the list only refreshed after the page's own actions.
+- Hovering over the dashboard's download indicator lists each model being
+  downloaded with its percent complete.
+- A running model's card in the dashboard shows a small spinner while its
+  engine installs, connects, warms up or stops. An engine download, such as
+  the AMD libraries an engine fetches on first use, no longer looks frozen.
+- On an open or shared network, any Skulk on the same network can join a
+  cluster that uses the default cluster name. The cluster communication guide
+  now explains how to keep other machines out with a private cluster name.
+- Voice input in the dashboard works on Macs without Homebrew's ffmpeg. A
+  browser records MP4 (Safari) or WebM (Chrome), and MLX speech-to-text models
+  decode those with ffmpeg. Skulk ships its own ffmpeg but prepared it only for
+  speech output, so transcription failed with "ffmpeg not found" on most Macs.
+  Transcription and reference-voice uploads now use the bundled one too.
+- A model downloaded straight from Hugging Face, because the model store could
+  not be reached, now loads even when its files are laid out in a way Skulk's
+  usual checks do not recognize. FLUX image models were the known case: they
+  downloaded completely but never counted as present, so they never loaded.
+  Skulk now trusts the list of files it records once such a download finishes.
+- A second Skulk install under another account on the model store's machine
+  no longer fails to start. Both installs share the machine's name, so the
+  second one took itself for the store host, tried to open a store folder its
+  account cannot read, and restarted over and over. It now logs why and runs
+  as an ordinary client of the store the first install hosts.
+- Placement previews and running model cards use the engine Skulk selected.
+  TensorFold, Strata and newly installed engines no longer appear as MLX.
+  A running instance with no reported engine is labeled accordingly.
+- On supported Macs, Skulk can reserve the memory a verified engine package
+  needs for loading and serving while reading part of the model from disk.
+  Other configurations keep the full weight estimate.
+- These memory reservations also work with management-only nodes and engines
+  that report their estimates through version 2 of the engine protocol.
+- The model store and the data connection advertise an address the other
+  machines can reach. A store machine with a second private address that is
+  not on the home network (a statically addressed Thunderbolt link or a VPN)
+  could advertise that address instead, so the other machines downloaded
+  every model directly from Hugging Face and the dashboard's store view stayed
+  empty. Skulk now ranks VPN tunnels, Thunderbolt and point-to-point links
+  after ordinary network interfaces (any private address still beats a public
+  one) and prefers the address its default route uses. A Thunderbolt or
+  point-to-point address an earlier release picked and saved is replaced
+  automatically. A saved VPN address is kept, since a cross-site cluster may
+  use one on purpose; if an earlier release picked one by mistake, set the
+  store machine's home-network address under Settings, Model Store, HTTP host.
+- A Mac installed without `mactop` reported psutil's available memory, which
+  counts memory the GPU cannot wire, while its load check used the
+  GPU-wireable figure. The cluster could place a model on it that the node
+  then refused to load (seen with gpt-oss-20b on a 24 GB Mac). Such a Mac now
+  reports the GPU-wireable figure too, read from `vm_stat`, and keeps the
+  psutil figure only when that read fails.
+
 ## [2.5.0] - 2026-12-14
 
 - The model registry's trust root moved to root version 2, whose root key is

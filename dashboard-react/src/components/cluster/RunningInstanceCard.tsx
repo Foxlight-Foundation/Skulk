@@ -2,9 +2,10 @@ import styled, { keyframes, css, useTheme } from 'styled-components';
 import { FiExternalLink, FiCheckCircle, FiXCircle, FiLoader, FiClock } from 'react-icons/fi';
 import { BsChatDotsFill } from 'react-icons/bs';
 import { InfoTooltip } from '../common/InfoTooltip';
+import { Spinner } from '../common/Spinner';
 import type { Theme } from '../../theme';
 import { useSkulkTranslation, type SkulkTranslate } from '../../i18n/tolgee';
-import type { ServingEngine } from '../../utils/servingEngine';
+import { backendLabel, type ServingEngine } from '../../utils/servingEngine';
 
 /* ── Types ────────────────────────────────────────────── */
 
@@ -94,11 +95,11 @@ function formatEngineLabel(
   t: SkulkTranslate,
 ): string {
   const on = (name: string) => (accelerator ? `${name} · ${accelerator}` : name);
-  if (engine === 'served') {
+  if (engine === 'llama_server') {
     // A pooled instance is served across the RPC pair; distinguish it from a
     // single-node served instance so the multi-node nature is legible.
     return instanceType === 'LlamaRpc'
-      ? t('placement.servedPooled', 'Served (pooled)')
+      ? on(t('placement.servedPooled', 'Served (pooled)'))
       : on(t('placement.served', 'Served (llama.cpp)'));
   }
   if (engine === 'llama_cpp') return on(t('placement.llamaCpp', 'llama.cpp'));
@@ -108,6 +109,8 @@ function formatEngineLabel(
   if (engine === 'stable_diffusion_cpp') return on(t('placement.nativeImage', 'Image engine'));
   if (engine === 'mlx_audio') return t('placement.mlxAudio', 'MLX Audio');
   if (engine === 'test_video') return t('placement.testVideo', 'Test video engine');
+  if (!engine) return t('placement.unknownEngine', 'Engine unreported');
+  if (engine !== 'mlx') return on(backendLabel(engine));
   const shard = sharding === 'Pipeline' ? t('common.pipeline', 'Pipeline') : t('common.tensor', 'Tensor');
   const transport = instanceType === 'MlxRing' ? t('placement.mlxRing', 'MLX Ring') : t('placement.mlxJaccl', 'MLX Jaccl');
   return `${shard} · ${transport}`;
@@ -287,6 +290,9 @@ const StatusLabel = styled.div<{ $color: string }>`
 `;
 
 const StatusMessage = styled.div`
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-size: ${({ theme }) => theme.fontSizes.xs};
   color: ${({ theme }) => theme.colors.metadataText};
   font-style: italic;
@@ -377,7 +383,12 @@ export function RunningInstanceCard({
     ? { ...baseCfg, defaultMessage: t('instance.status.readyForEmbedding', 'Ready for embedding') }
     : baseCfg;
   const link = hfUrl(modelId);
+  const inProgress = status === 'loading' || status === 'warming_up' || status === 'shutting_down';
   const showProgress = (status === 'loading' || status === 'warming_up') && loadProgress != null;
+  // Steps with no measured progress (installing an engine, connecting,
+  // warming up, stopping) get a small spinner so the card visibly shows work
+  // in flight; a step with a progress bar already shows it moving.
+  const showSpinner = inProgress && !showProgress;
   const canChat = (status === 'ready' || status === 'running') && !isEmbedding && supportsTextChat;
 
   return (
@@ -444,7 +455,10 @@ export function RunningInstanceCard({
       <Footer>
         <div>
           <StatusLabel $color={cfg.color}>{cfg.label.toUpperCase()}</StatusLabel>
-          <StatusMessage>{statusMessage ?? cfg.defaultMessage}</StatusMessage>
+          <StatusMessage>
+            {showSpinner && <Spinner size={10} />}
+            {statusMessage ?? cfg.defaultMessage}
+          </StatusMessage>
         </div>
         {canChat && onChat && (
           <ChatBtn onClick={onChat}>

@@ -510,6 +510,24 @@ class DownloadCoordinator:
             )
             return
         config_path = resolve_config_path()
+        from skulk.store.config import (
+            config_text_is_first_start,
+            refuses_first_start_config,
+        )
+
+        if refuses_first_start_config(config_yaml, config_path):
+            # Settings nobody configured never replace settings somebody did.
+            logger.warning(
+                "DownloadCoordinator: kept this node's settings; the synced "
+                "settings were never configured (first-start)"
+            )
+            return
+        first_start = config_text_is_first_start(config_yaml)
+        from skulk.store.config import local_config_is_first_start
+
+        adopting_configured = not first_start and local_config_is_first_start(
+            config_path
+        )
         try:
             received = _coerce_json_object(cast(object, yaml.safe_load(config_yaml)))
 
@@ -534,7 +552,9 @@ class DownloadCoordinator:
                     updated["model_trust"] = existing["model_trust"]
                 return updated
 
-            raw = update_skulk_config_atomic(config_path, preserve_local_fields)
+            raw = update_skulk_config_atomic(
+                config_path, preserve_local_fields, first_start=first_start
+            )
             local_config_yaml = yaml.safe_dump(
                 raw,
                 default_flow_style=False,
@@ -543,6 +563,13 @@ class DownloadCoordinator:
             logger.info(
                 f"DownloadCoordinator: synced {config_path.name} from cluster ({len(local_config_yaml)} bytes)"
             )
+            if adopting_configured:
+                logger.info(
+                    "Settings: this node took on the cluster's configured "
+                    "settings in place of its first-start ones; a different "
+                    "model store takes effect for this node after its next "
+                    "restart"
+                )
             # Apply inference config to env var so next runner spawn picks it up
             inference = _coerce_json_object(raw.get("inference"))
             if "kv_cache_backend" in inference:

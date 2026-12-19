@@ -1792,5 +1792,10 @@
   "topology.graphAria.completeMesh": "Cluster topology with {nodeCount} nodes and {routeCount} bidirectional routes. Node fill shows memory pressure, the outer arc shows compute utilization, and the inner ring and dot show health.",
   "topology.nodeActions.info": "Node information",
   "topology.nodeActions.label": "Node actions",
-  "topology.nodeHealth.fixPrefix": "Fix: {remediation}"
+  "topology.nodeHealth.fixPrefix": "Fix: {remediation}",
+  "header.downloads.failed": "Failed",
+  "header.downloads.label": "Model downloads in progress",
+  "header.downloads.percent": "{percentage}%",
+  "header.downloads.titleMany": "Downloading {count} models ({percentage}% overall)",
+  "header.downloads.titleOne": "Downloading 1 model ({percentage}%)"
 }

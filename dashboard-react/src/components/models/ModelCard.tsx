@@ -3,6 +3,7 @@ import type { NodeInfo } from '../../types/topology';
 import type { DownloadProgress, PlacementPreview } from '../../types/models';
 import { FiAlertTriangle } from 'react-icons/fi';
 import { formatBytes } from '../../utils/format';
+import { backendLabel, instanceBackends, parseBackendTag } from '../../utils/servingEngine';
 import { engineInstallNotice } from '../../utils/engineInstall';
 import { Button } from '../common/Button';
 import type { Theme } from '../../theme';
@@ -391,10 +392,11 @@ export function ModelCard({
   const perNode = downloadStatus?.perNode ?? [];
   const hfId = modelIdOverride ?? model.id;
   const filterId = model.id.replace(/[^a-zA-Z0-9]/g, '');
-  // GGUF models run on the llama.cpp engines (in-process or served llama-server),
-  // which are single-node and not an MLX ring. Show a llama.cpp badge instead of
-  // the MLX sharding/transport pair so the label is not misleading.
-  const isGguf = /gguf/i.test(model.id) || /gguf/i.test(model.name ?? '');
+  // Prefer the planner's tags over filename or transport guesses.
+  const backends = instanceBackends(apiPreview?.instance);
+  const instance = apiPreview?.instance;
+  const pooled = typeof instance === 'object' && instance !== null && 'LlamaRpcInstance' in instance;
+  const driverAccelerator = pooled ? parseBackendTag(backends[0]).accelerator : null;
 
   const runtimeLabel = runtime === 'MlxRing'
     ? t('modelCard.runtime.mlxRing', 'MLX Ring')
@@ -436,21 +438,22 @@ export function ModelCard({
         <MemorySize $canFit={canFit}>{t('common.sizeGbCompact', '{size}GB', { size: estimatedMemory })}</MemorySize>
       </Header>
 
-      {/* Engine badges: MLX shows its sharding + transport; a GGUF model runs on
-          the single-node llama.cpp engine, so it shows one llama.cpp badge. */}
       <BadgeRow>
         {apiPreview?.compatibility_source === 'signed_engine_support' && (
           <Badge title={t(
-            'modelCard.runtime.signedEngineSupportTooltip',
-            'This backend was admitted by an exact signed engine-build support claim.',
+            'modelCard.runtime.compatibilitySource',
+            'This engine matches the model through signed compatibility information.',
           )}>
             {t('modelCard.runtime.engineCompatibility', 'Engine compatibility')}
           </Badge>
         )}
-        {isGguf ? (
-          <Badge title={t('modelCard.runtime.llamaCppTooltip', 'Runs on the llama.cpp engine (GPU-offload GGUF), single node.')}>
-            {t('placement.llamaCpp', 'llama.cpp')}
+        {!backends.length ? null : pooled ? (
+          <Badge>
+            {t('placement.servedPooled', 'Served (pooled)')}
+            {driverAccelerator && ` · ${driverAccelerator}`}
           </Badge>
+        ) : backends.some(tag => parseBackendTag(tag).engine !== 'mlx') ? (
+          backends.map(tag => <Badge key={tag}>{backendLabel(tag)}</Badge>)
         ) : (
           <>
             <Badge title={sharding === 'Pipeline'

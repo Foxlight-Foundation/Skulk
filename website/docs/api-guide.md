@@ -4906,6 +4906,11 @@ returns `422`. Important behavior:
   carrying no token (or a blank one) never erases a receiving node's existing
   local token; every write remains atomic and owner-only (mode `0o600`), and
   `GET /config` still never returns the token
+- saving marks this node's settings as configured. A node that has never
+  been configured (its `skulk.yaml` is still the one Skulk wrote at first
+  start) shares its settings with other first-start nodes only: a node whose
+  settings someone saved keeps them when such a node is master, and sends its
+  own settings to the cluster instead
 - logging changes (enable/disable) take effect immediately on all nodes
 - inference changes affect future launches:
   - `inference.kv_cache_bits` accepts `2`, `3`, `4`, `6`, `8`, or `null` (when using `inference.kv_cache_backend: "mlx_quantized"`) and propagates across the cluster via config sync; omitting the field in a replacement update clears config-derived `SKULK_KV_CACHE_BITS`, while an operator-exported `SKULK_KV_CACHE_BITS` at node launch always takes precedence on that node

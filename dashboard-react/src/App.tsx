@@ -18,7 +18,7 @@ const HeaderAnchor = styled.div`
 import { ThemeProvider } from 'styled-components';
 import { darkTheme, lightTheme, GlobalStyle } from './theme';
 import { useClusterState, type RawInstances } from './hooks/useClusterState';
-import { HeaderNav } from './components/layout/HeaderNav';
+import { HeaderNav, type HeaderDownloadProgress } from './components/layout/HeaderNav';
 import { MobileMenuSheet } from './components/layout/MobileMenuSheet';
 import { useIsMobile, useCompactHeader, MOBILE_BREAKPOINT_PX } from './hooks/useMediaQuery';
 import { TopologyGraph } from './components/topology/TopologyGraph';
@@ -53,7 +53,7 @@ import { useAppDispatch, useAppSelector } from './store/hooks';
 import { uiActions, type ObservabilityTab } from './store/slices/uiSlice';
 import { useSkulkTranslation } from './i18n/tolgee';
 import { modelSupportsTextChat } from './types/models';
-import { parseBackendTag } from './utils/servingEngine';
+import { instanceBackends, parseBackendTag } from './utils/servingEngine';
 
 const Shell = styled.div`
   position: relative;
@@ -420,11 +420,19 @@ export function App() {
     return () => clearInterval(id);
   }, [pollStoreDownloads]);
 
-  const downloadProgress = useMemo(() => {
+  const downloadProgress = useMemo<HeaderDownloadProgress | null>(() => {
     if (storeDownloads.length === 0) return null;
     const totalPct = storeDownloads.reduce((sum, d) => sum + (d.progress * 100), 0);
     const avgPct = Math.round(totalPct / storeDownloads.length);
-    return { count: storeDownloads.length, percentage: avgPct };
+    return {
+      count: storeDownloads.length,
+      percentage: avgPct,
+      items: storeDownloads.map((d) => ({
+        modelId: d.modelId,
+        percentage: Math.round(d.progress * 100),
+        status: d.status,
+      })),
+    };
   }, [storeDownloads]);
 
   // Derive instance card data for the right panel
@@ -471,11 +479,7 @@ export function App() {
       // Derive sharding and model type from shard metadata
       const runnerToShard = sa?.runnerToShard;
       let sharding: 'Pipeline' | 'Tensor' = 'Pipeline';
-      // A pooled instance is always served by llama-server across the RPC pair,
-      // so default its engine to 'served' regardless of shard-card ordering;
-      // the backend read below only refines the in-process MLX/llama_cpp split.
-      let engine: InstanceCardData['engine'] = instanceType === 'LlamaRpc' ? 'served' : 'mlx';
-      let accelerator: string | null = null;
+      const { engine, accelerator } = parseBackendTag(instanceBackends(inst)[0]);
       let isEmbedding = false;
       let supportsTextChat = true;
       let speculation: InstanceCardData['speculation'];
@@ -493,25 +497,6 @@ export function App() {
           tasks,
           capabilities: mc?.capabilities as string[] | undefined,
         });
-
-        // Engine: every instance is wrapped as an MlxRing/Jaccl instance on the
-        // wire, so the wrapper cannot say what serves it. The master stamps the
-        // backend it resolved for the placement on each shard; older state
-        // without that stamp falls back to the card's first compatible backend.
-        const placement = mc?.placement as Record<string, unknown> | undefined;
-        const backends = (placement?.compatibleBackends ?? placement?.compatible_backends) as
-          | string[]
-          | undefined;
-        const resolvedBackend = (shardInner?.resolvedBackend ?? shardInner?.resolved_backend) as
-          | string
-          | undefined;
-        const serving = parseBackendTag(resolvedBackend ?? backends?.[0]);
-        // A pooled instance is always served by llama-server across the RPC pair.
-        engine = instanceType === 'LlamaRpc' ? 'served' : serving.engine;
-        // Only a stamped backend names the accelerator: the card's list is
-        // serialized alphabetically, not in resolution order, so its first
-        // entry can name a device the runtime never chose.
-        accelerator = resolvedBackend ? serving.accelerator : null;
 
         // Speculative-decoding status comes from the card's runtime section —
         // the card is the rank-invariant source of truth for whether drafting
@@ -695,6 +680,7 @@ export function App() {
                 downloads={downloads}
                 instances={visibleInstances}
                 runners={runners}
+                liveStoreDownloads={storeDownloads}
                 onChat={(modelId) => { dispatch(chatActions.selectModel(modelId)); setActiveRoute('chat'); }}
               />
             ) : activeRoute === 'chat' && selectedModelId === STEWARD_MODEL_ID ? (

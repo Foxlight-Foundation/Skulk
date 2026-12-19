@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import sys
 import tomllib
@@ -9,6 +10,7 @@ from pathlib import Path
 from typing import Self, cast
 
 import anyio
+import psutil
 from anyio import (
     BrokenResourceError,
     ClosedResourceError,
@@ -36,6 +38,7 @@ from skulk.shared.types.profiling import (
     NodeDataTransport,
     NodeResources,
     ThunderboltBridgeStatus,
+    gpu_wireable_memory_bytes,
     parse_vm_stat_output,
 )
 from skulk.shared.types.thunderbolt import (
@@ -119,6 +122,37 @@ def find_mactop_path(
         if is_executable(candidate):
             return candidate
     return None
+
+
+async def _psutil_memory_sample(*, override_memory: int | None) -> MemoryUsage:
+    """One psutil memory sample whose ``ram_available`` matches the load guard.
+
+    On macOS the worker's pre-spawn guard checks the GPU-wireable figure
+    (``MemoryUsage.from_local_gpu_wireable``), and the mactop telemetry path
+    gossips that same figure. Without mactop this psutil fallback used to
+    gossip psutil's ``available`` (free + inactive), which counts inactive
+    anonymous pages as free. The master then placed models the node's own
+    guard refused, and the refusal re-placed them across extra nodes (seen on
+    a fresh 24 GB Mac with no mactop: 15.6 GiB needed, 13.8 GiB wireable).
+    Gossiping the wireable figure keeps placement, context sizing and the
+    guard on one number. An explicit ``OVERRIDE_MEMORY_MB`` still wins, and a
+    failed ``vm_stat`` read keeps psutil's figure rather than dropping the
+    sample.
+
+    Args:
+        override_memory: Operator override for ``ram_available`` in bytes, or
+            ``None`` to measure.
+
+    Returns:
+        The memory sample to gossip.
+    """
+    if override_memory is None and IS_DARWIN:
+        categories = await _read_mach_memory_categories()
+        if categories is not None:
+            override_memory = gpu_wireable_memory_bytes(
+                int(psutil.virtual_memory().total), categories
+            )
+    return MemoryUsage.from_psutil(override_memory=override_memory)
 
 
 async def _read_mach_memory_categories() -> MachMemoryCategories | None:
@@ -355,7 +389,9 @@ def _get_git_commit(package_dir: Path | None = None) -> str:
     to install them, and this runs on every start. The checkout is the one that
     holds the running ``skulk`` package, not the working directory, so a node
     started from inside an unrelated repository cannot report that repository's
-    commit. A packaged install has no checkout and reports ``unknown``.
+    commit. A packaged install has no checkout; its build writes the commit to
+    a ``BUILD_COMMIT`` file inside the installed package (see
+    :data:`PACKAGED_BUILD_COMMIT_FILE`), and only without one is it ``unknown``.
 
     Args:
         package_dir: Where the ``skulk`` package lives; defaults to the running
@@ -378,7 +414,35 @@ def _get_git_commit(package_dir: Path | None = None) -> str:
         # Reporting the build must never stop a node from starting: an
         # unreadable ancestor directory or malformed metadata is "unknown".
         head = None
+    if head is None:
+        head = _read_packaged_build_commit(
+            package_dir
+            if package_dir is not None
+            else Path(skulk.__file__).resolve().parent
+        )
     return head[:8] if head is not None else "unknown"
+
+
+PACKAGED_BUILD_COMMIT_FILE = "BUILD_COMMIT"
+"""File a packaged build writes into the installed ``skulk`` package.
+
+It holds the full 40-character commit the package was built from, so the Mac
+and Windows apps and the Linux packages report their build like a checkout
+does. Same-version nodes on different builds are only told apart by commit."""
+
+_FULL_COMMIT = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _read_packaged_build_commit(package_dir: Path) -> str | None:
+    """Return the commit a packaged build recorded, or ``None`` without one."""
+    try:
+        recorded = (package_dir / PACKAGED_BUILD_COMMIT_FILE).read_text(
+            encoding="ascii"
+        )
+    except (OSError, UnicodeDecodeError):
+        return None
+    commit = recorded.strip().lower()
+    return commit if _FULL_COMMIT.fullmatch(commit) else None
 
 
 class NodeNetworkInterfaces(TaggedModel):
@@ -1085,7 +1149,7 @@ class InfoGatherer:
         while True:
             try:
                 await self.info_sender.send(
-                    MemoryUsage.from_psutil(override_memory=override_memory)
+                    await _psutil_memory_sample(override_memory=override_memory)
                 )
             except (ClosedResourceError, BrokenResourceError):
                 # Consumer gone (worker shutdown/replacement): a stop signal,
