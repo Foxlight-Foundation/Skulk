@@ -3,7 +3,7 @@
 
 import base64
 import io
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Never, cast
 
@@ -1879,8 +1879,12 @@ async def test_audio_speech_stream_finishes_cleanly_for_terminal_idle(
     cancel_sender, cancel_receiver = channel[ForwarderCommand]()
 
     async def _record_finished(
-        command: Command, *, expected_session: SystemId | None = None
+        command: Command,
+        *,
+        expected_session: SystemId | None = None,
+        authorized: Callable[[], bool] | None = None,
     ) -> None:
+        assert authorized is None
         finished_commands.append(command)
 
     api._send = _record_finished

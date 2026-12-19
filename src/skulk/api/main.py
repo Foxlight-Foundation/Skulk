@@ -5182,9 +5182,10 @@ class API:
                 ) from exc
 
         instance_id = InstanceId(str(command.command_id))
-        if expected and not await asyncio.to_thread(expected[1]):
-            raise HTTPException(status_code=403, detail="sovereign_disconnected")
-        await self._send(command)
+        if expected is not None:
+            await self._send(command, authorized=expected[1])
+        else:
+            await self._send(command)
 
         # The master places the command itself; this node's dry run is the same
         # algorithm over the same replicated state, so it is what a quick launch
@@ -16720,10 +16721,24 @@ class API:
             await anyio.sleep(prune_interval_seconds)
 
     async def _send(
-        self, command: Command, *, expected_session: SystemId | None = None
+        self,
+        command: Command,
+        *,
+        expected_session: SystemId | None = None,
+        authorized: Callable[[], bool] | None = None,
     ) -> None:
-        while self.paused:
-            await self.paused_ev.wait()
+        while True:
+            while self.paused:
+                await self.paused_ev.wait()
+            if authorized is None:
+                break
+            # The owner can disconnect during an election. The private grant
+            # read can itself span another pause or session reset.
+            session = self._system_id
+            if not await asyncio.to_thread(authorized):
+                raise HTTPException(status_code=403, detail="sovereign_disconnected")
+            if not self.paused and session == self._system_id:
+                break
         # A session reset closes the caller's result stream. Do not dispatch
         # its command into the replacement session after an election wait.
         if expected_session is not None and self._system_id != expected_session:

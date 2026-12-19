@@ -236,3 +236,57 @@ async def test_sovereign_inventory_checks_store_off_loop(tmp_path: Path) -> None
             lookup.assert_called_once_with("test/model")
     finally:
         await host.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoke", [True, False])
+async def test_sovereign_submission_rechecks_after_election(revoke: bool) -> None:
+    """An election during a grant read must not carry stale consent across it."""
+    import asyncio
+
+    import anyio
+    from fastapi import HTTPException
+
+    from skulk.shared.types.commands import ForwarderCommand, TestCommand
+    from skulk.shared.types.common import SystemId
+    from skulk.utils.channels import channel
+
+    api = object.__new__(API)
+    api.paused = False
+    api.paused_ev = anyio.Event()
+    api._system_id = SystemId()
+    api.command_sender, receiver = channel[ForwarderCommand]()
+    loop = asyncio.get_running_loop()
+    checks: list[bool] = []
+
+    async def pause() -> None:
+        api.paused = True
+
+    def authorized() -> bool:
+        if not checks:
+            asyncio.run_coroutine_threadsafe(pause(), loop).result(timeout=3)
+            checks.append(True)
+        else:
+            checks.append(not revoke)
+        return checks[-1]
+
+    command = TestCommand()
+    with api.command_sender, receiver, anyio.fail_after(5):
+        task = asyncio.create_task(api._send(command, authorized=authorized))
+        while not api.paused_ev.statistics().tasks_waiting:
+            assert not task.done()
+            await asyncio.sleep(0)
+        assert not receiver.statistics().current_buffer_used
+        api._system_id = SystemId()
+        api.unpause(1)
+        if revoke:
+            with pytest.raises(HTTPException) as refused:
+                await task
+            assert refused.value.status_code == 403
+        else:
+            await task
+            sent = receiver.receive_nowait()
+            assert sent.origin == api._system_id
+            assert sent.command == command
+        assert not receiver.statistics().current_buffer_used
+        assert checks == [True, not revoke]
