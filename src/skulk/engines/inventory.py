@@ -2,8 +2,8 @@
 
 For every engine lane under the packages root this reports the active
 generation after the installer's quick check (names, sizes and executable
-bits against the install-time inventory; no hashing, no trust document, no
-clock). A lane whose active generation is missing or damaged is reported as
+bits against the install-time inventory) and any retained revocations.
+A lane whose active generation is missing or damaged is reported as
 such instead of being dropped, so an operator can see why a backend is not
 offered.
 
@@ -117,6 +117,14 @@ def _valid_engine_id(name: str) -> bool:
     return True
 
 
+def _engine_directories(root: Path) -> list[Path]:
+    return sorted(
+        entry
+        for entry in root.iterdir()
+        if entry.is_dir() and not entry.is_symlink() and _valid_engine_id(entry.name)
+    )[:_MAX_ENGINES]
+
+
 def _build_fit_refusal(
     claims: EnginePackageClaims, *, skulk_version: str, python_version: str
 ) -> EnginePackageRefusal | None:
@@ -172,9 +180,7 @@ def read_engine_package_inventory(
 
     With engine packages turned off (the cluster setting
     ``engines.packages_enabled``, or ``SKULK_ENGINE_PACKAGES_DISABLE=1`` at
-    launch) the root is not read and the inventory is empty, whatever is installed. Every
-    reader of a node's packages goes through here, so the node then offers
-    and runs none.
+    launch) the root is not read and the inventory is empty, whatever is installed.
     """
     if engine_packages_disabled():
         return EnginePackageInventory(active={}, unusable=())
@@ -192,14 +198,7 @@ def read_engine_package_inventory(
     found: list[InstalledEngine] = []
     unusable: list[UnusableEnginePackage] = []
     if root.is_dir():
-        engine_directories = sorted(
-            entry
-            for entry in root.iterdir()
-            if entry.is_dir()
-            and not entry.is_symlink()
-            and _valid_engine_id(entry.name)
-        )[:_MAX_ENGINES]
-        for engine_directory in engine_directories:
+        for engine_directory in _engine_directories(root):
             for lane_directory in sorted(engine_directory.iterdir()):
                 if (
                     lane_directory.name not in _LANES
@@ -436,28 +435,66 @@ def installed_engine_for_backend(
     quick check as an active one. Without a stamp the active generation is
     used.
 
-    Returns ``None`` when no installed package offers the tag or the stamped
-    generation is no longer installed.
+    Returns ``None`` when no unique active lane owns the tag or the stamped
+    generation is absent. A different active generation can
+    be unusable without invalidating the one this placement retained.
 
     Raises:
-        EnginePackageRefusedError: ``installation_damaged`` when the named
-            generation is present but differs from its inventory.
+        EnginePackageRefusedError: The named generation is damaged, revoked
+            or incompatible with this host.
     """
-    offered = read_engine_package_inventory(root=root).active.get(backend_tag)
-    if offered is None:
+    if build_digest is None:
+        return read_engine_package_inventory(root=root).active.get(backend_tag)
+    if engine_packages_disabled() or _DIGEST.fullmatch(build_digest) is None:
         return None
-    if build_digest is None or build_digest == offered.digest:
-        return offered
-    if _DIGEST.fullmatch(build_digest) is None:
+    name = package_engine_of(backend_tag)
+    lane_name = backend_tag.rpartition("-")[2]
+    if (
+        name is None
+        or lane_name not in _LANES
+        or not root.is_dir()
+        or root.is_symlink()
+    ):
         return None
-    generation = offered.root.parent / build_digest
+    lane = cast(EngineLane, lane_name)
+    # The active pointer identifies a lane, even if its current build was
+    # revoked. A staged-only lane cannot authorize first use via a stamp.
+    owners = [
+        directory
+        for directory in _engine_directories(root)
+        if directory.name.split(".", 1)[1] == name
+        and (directory / lane).is_dir()
+        and not (directory / lane).is_symlink()
+        and active_engine_generation(directory.name, lane, root=root) is not None
+    ]
+    if len(owners) != 1:
+        return None
+    generation = owners[0] / lane / build_digest
     if not generation.is_dir() or generation.is_symlink():
         return None
+    from skulk.engines.compatibility_profiles import profile_runtime_ready
     from skulk.engines.on_demand import (
         check_installed_build_not_revoked,
         retained_engine_trust_or_none,
     )
+    from skulk.facts import known_node_facts
 
     installed = verify_installed_engine(generation, deep=False)
+    claims = installed.claims
+    if claims.engine_id != owners[0].name or claims.backend_tag != backend_tag:
+        raise EnginePackageRefusedError(
+            "installation_damaged", "the generation belongs to another engine lane"
+        )
     check_installed_build_not_revoked(installed, retained_engine_trust_or_none())
+    unfit = engine_build_fit_refusal(claims)
+    if unfit is not None:
+        raise EnginePackageRefusedError(unfit, "this host cannot run the stamped build")
+    facts = known_node_facts()
+    if facts is not None and not profile_runtime_ready(
+        installed.descriptor, lane, facts
+    ):
+        raise EnginePackageRefusedError(
+            "lane_unavailable",
+            "runtime requirements for the stamped build are unproven",
+        )
     return installed

@@ -26,7 +26,6 @@ from skulk.provisioning.engine_install import (
     activate_engine_generation,
     active_engine_generation,
     installed_engine_generation,
-    installed_engine_generations,
     remove_engine_generation,
     remove_engine_package,
     rollback_engine,
@@ -104,10 +103,13 @@ def change_engine_package(
     expected_active_build: str | None = None,
     require_expected_active_build: bool = False,
     pinned_build: str | None = None,
-    authorize_commit: Callable[[InstalledEngine], None] | None = None,
+    authorize_commit: Callable[[InstalledEngine | None], None] | None = None,
     trust_client: StoreTrustClient | None = None,
 ) -> str | None:
     """Activate, roll back or remove an engine package build on this node.
+
+    The optional authorization runs under the lane lock. Removal passes
+    ``None`` because a damaged lane may have no readable active generation.
 
     Returns:
         The newly committed active build digest for ``activate`` or ``rollback``,
@@ -256,13 +258,29 @@ def change_engine_package(
             already_active_target=None if check_expected else build,
         )
         return committed.digest
+
+    def authorize_removal(generations: tuple[str, ...]) -> None:
+        if any(digest in builds_in_use for digest in generations):
+            raise in_use
+        if (
+            check_expected
+            and active_engine_generation(engine_id, lane, root=root)
+            != expected_active_build
+        ):
+            raise EngineActionRefusedError(
+                "active_build_changed", "The active build changed before removal."
+            )
+        if authorize_commit:
+            authorize_commit(None)
+
     if build is not None:
         if build in builds_in_use:
             raise in_use
-        remove_engine_generation(engine_id, lane, build, root=root)
-        return None
-    held = installed_engine_generations(engine_id, lane, root=root)
-    if any(digest in builds_in_use for digest in held):
-        raise in_use
-    remove_engine_package(engine_id, lane, root=root)
+        remove_engine_generation(
+            engine_id, lane, build, root=root, before_remove=authorize_removal
+        )
+    else:
+        remove_engine_package(
+            engine_id, lane, root=root, before_remove=authorize_removal
+        )
     return None

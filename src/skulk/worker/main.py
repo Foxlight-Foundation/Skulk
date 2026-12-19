@@ -23,6 +23,7 @@ from anyio import (
     ClosedResourceError,
     WouldBlock,
     fail_after,
+    from_thread,
     to_thread,
 )
 from anyio.lowlevel import checkpoint, checkpoint_if_cancelled
@@ -2307,8 +2308,8 @@ class Worker:
 
     def _engine_commit_guard(
         self, request: EnginePackageChangeRequested | EnginePackageOperationRequested
-    ) -> Callable[[InstalledEngine], None]:
-        """Bind the ordered request to this worker and policy until the pointer flip."""
+    ) -> Callable[[InstalledEngine | None], None]:
+        """Bind the ordered request to this worker and policy until the lane mutation."""
         from skulk.engines.actions import EngineActionRefusedError
         from skulk.shared.profile_readers import enabled_version
 
@@ -2332,11 +2333,13 @@ class Worker:
         remaining = request.expires_at - time.time()
         deadline = time.monotonic() + remaining
 
-        def authorize(installed: InstalledEngine) -> None:
+        def authorize(installed: InstalledEngine | None) -> None:
             from skulk.engines.compatibility_profiles import has_profile_requirement
 
-            profiled = installed.descriptor is not None and has_profile_requirement(
-                installed.descriptor
+            profiled = (
+                installed is not None
+                and installed.descriptor is not None
+                and has_profile_requirement(installed.descriptor)
             )
             now = time.time()
             if (
@@ -2436,7 +2439,25 @@ class Worker:
         code: str | None = None
         committed_active: str | None = None
         resources: NodeResources | None = None
-        authorize_commit = self._engine_commit_guard(request)
+        guard = self._engine_commit_guard(request)
+        tag = f"{request.engine_id.split('.', 1)[1]}-{request.lane}"
+
+        def authorize_removal() -> None:
+            guard(None)
+            current = engine_package_builds_in_use(self.runners, tag)
+            if current and (request.build is None or request.build in current):
+                raise EnginePackageRefusedError(
+                    "generation_in_use", "a model is running on that engine build"
+                )
+
+        def authorize_commit(installed: InstalledEngine | None) -> None:
+            if installed is None:
+                # The disk thread holds the lane lock. Read the live runner map
+                # on its owning event loop after any wait for that lock.
+                from_thread.run_sync(authorize_removal)
+            else:
+                guard(installed)
+
         effective_pin = (
             None
             if request.pin_action != "keep"
@@ -2452,10 +2473,7 @@ class Worker:
         )
         root_override = self._worker_engine_packages_root()
         try:
-            in_use = engine_package_builds_in_use(
-                self.runners,
-                f"{request.engine_id.split('.', 1)[1]}-{request.lane}",
-            )
+            in_use = engine_package_builds_in_use(self.runners, tag)
             if (
                 root_override is None
                 and not request.require_expected_active_build

@@ -12,8 +12,14 @@ from skulk.engines.worker_observation import readiness_deadline
 from skulk.shared import profile_readers
 from skulk.shared.topology import Topology
 from skulk.shared.types.common import NodeId, SessionId
-from skulk.shared.types.profiling import NodeResources
-from skulk.shared.types.telemetry import NodeTelemetry, TelemetryView
+from skulk.shared.types.events import NodeTimedOut
+from skulk.shared.types.profiling import MemoryUsage, NodeResources
+from skulk.shared.types.telemetry import (
+    NodeTelemetry,
+    TelemetryView,
+    record_membership_from_event,
+)
+from skulk.utils.info_gatherer.info_gatherer import StaticNodeInformation
 
 _A = NodeId("api")
 _B = NodeId("worker")
@@ -132,6 +138,102 @@ def test_retirement_allows_fresh_boot_but_no_replay(
         monkeypatch, _B, _ROW, _NOW + 5, view=view, installation=uuid4()
     )
     assert reader_deadline(t, view.node_resources, _NOW + 5) is None
+
+
+@pytest.mark.parametrize("election", [False, True])
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_live_worker_rejoins_after_its_own_timeout(
+    monkeypatch: pytest.MonkeyPatch, election: bool, duplicate: bool
+) -> None:
+    """Rejoin on both views without restarting or accepting a delayed prior report."""
+    master = register_test_reader(monkeypatch, _A, _ADMIN, _NOW)
+    worker = TelemetryView()
+    session = master.profile_readers.session
+    assert session
+    worker.profile_readers.elect(session)
+    installation = uuid4()
+    worker.profile_readers.installation = installation
+    topology = _topology(_A, _B)
+    static = StaticNodeInformation(
+        node_install_id=installation,
+        model="test",
+        chip="test",
+        os_version="test",
+        os_build_version="test",
+        skulk_version="2.6.1",
+        skulk_commit="test",
+    )
+    memory = MemoryUsage.from_bytes(
+        ram_total=1 << 36, ram_available=1 << 35, swap_total=0, swap_available=0
+    )
+
+    def publish(now: int, source: NodeResources) -> NodeResources:
+        row = worker.profile_readers.advertise(_B, source)
+        assert row.hardware_classes >= _ROW.hardware_classes
+        admin = master.profile_readers.advertise(_A, _ADMIN)
+        for view in (master, worker):
+            _apply(view, _A, admin, now)
+            _apply(view, _B, row, now)
+            assert reader_deadline(topology, view.node_resources, now) is None
+            for info in (static, memory):
+                view.apply(
+                    NodeTelemetry(node_id=_B, info=info),
+                    received_at=datetime.fromtimestamp(now, timezone.utc),
+                )
+            assert reader_deadline(topology, view.node_resources, now) == now + 60
+        return row
+
+    prior = publish(_NOW, _ROW)
+    master_boot = master.profile_readers.boot
+    worker_boot = worker.profile_readers.boot
+    timeout = NodeTimedOut(node_id=_B)
+    for view in (master, worker):
+        record_membership_from_event(view, timeout)
+        if election:
+            view.profile_readers.elect(SessionId(master_node_id=_A, election_clock=2))
+        _apply(view, _B, prior, _NOW + 1)
+        assert _B not in view.node_resources
+    assert master.profile_readers.boot == master_boot
+    assert worker.profile_readers.boot != worker_boot
+    publish(_NOW + 2, prior)
+    assert worker.profile_readers.local_reader(_B)
+    for view in (master, worker):
+        current = view.node_resources[_B]
+        if duplicate:
+            # API and worker share this view, but receive separate event copies.
+            copy = NodeTimedOut.model_validate_json(timeout.model_dump_json())
+            record_membership_from_event(view, copy)
+        _apply(view, _B, prior, _NOW + 3)
+        assert view.node_resources[_B] is current
+        assert reader_deadline(topology, view.node_resources, _NOW + 3) == _NOW + 62
+        record_membership_from_event(view, NodeTimedOut(node_id=_B))
+        assert _B not in view.node_resources
+
+
+def test_new_election_accepts_live_sender_that_missed_its_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fence the old election while allowing a surviving process to register anew."""
+    master = register_test_reader(monkeypatch, _A, _ADMIN, _NOW)
+    sender = profile_readers.ReaderRoster()
+    sender.installation = uuid4()
+    original = master.profile_readers.session
+    assert original
+    sender.elect(original)
+    previous = sender.advertise(_B, _ADMIN)
+    _apply(master, _B, previous)
+    master.prune(_B)
+    _apply(master, _B, sender.advertise(_B, _ADMIN), _NOW + 1)
+    assert _B not in master.node_resources
+    successor = SessionId(master_node_id=_A, election_clock=2)
+    master.profile_readers.elect(successor)
+    sender.elect(successor)
+    _apply(master, _A, master.profile_readers.advertise(_A, _ADMIN), _NOW + 2)
+    _apply(master, _B, sender.advertise(_B, _ADMIN), _NOW + 2)
+    _apply(master, _B, previous, _NOW + 3)
+    assert (
+        reader_deadline(_topology(_A, _B), master.node_resources, _NOW + 3) == _NOW + 62
+    )
 
 
 def test_duplicate_install_and_stale_identity_stay_closed(

@@ -166,6 +166,12 @@ access:
   explicit change or pin. A lane with only staged builds can still require a
   verified first-use offer.
 
+When a runner restarts, its stamped digest identifies the exact generation
+to check in the lane. A revocation affecting only a newer generation leaves
+an intact, compatible earlier build available to its existing placement.
+Ambiguous ownership, damaged files or a revocation of the requested build
+still prevent launch.
+
 A device target the node could not detect is treated as unknown, not as a
 mismatch: the engine's own start-up is the final check. Nothing here is a list
 of tested hardware.
@@ -638,8 +644,9 @@ capacity checks still apply.
    `host:compatibility-v1` with a unique installation and current boot in
    the elected session. Workers must also report matching installation and
    version information and current memory. Evidence expires after 60 seconds.
-   After a restart wait for retirement of the old registration and fresh
-   reports. An election also requires fresh reports.
+   After a timeout, a surviving process renews its registration without
+   restarting. Duplicate delivery of the same timeout cannot withdraw the
+   new registration. An election requires fresh reports in the new session.
 2. The current verified catalog must bind the card and source revision to
    an exact file list. Bundles supply their own list. Other cards require
    matching `artifact_selection` and `artifact_facts` in the same signed

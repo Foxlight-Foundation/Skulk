@@ -65,6 +65,7 @@ class ReaderRoster:
         self.session: SessionId | None = None
         self.installation: UUID | None = None
         self.boot = uuid4().hex
+        self._advertiser: NodeId | None = None
         self.current: dict[NodeId, Registration] = {}
         self.retired: set[tuple[NodeId, str]] = set()
         self.last: dict[NodeId, int] = {}
@@ -82,12 +83,24 @@ class ReaderRoster:
             return
         self.session = session
         self.current.clear()
+        # Registration tokens already bind the election. Keep installation
+        # history for pin recovery, but re-establish boots in the new session.
+        self._bindings.clear()
+        self.conflicts.clear()
+        self.last.clear()
+        self.retired.clear()
         self.received.clear()
         self.identity.clear()
         self.memory.clear()
 
     def retire(self, node: NodeId) -> None:
         """Withdraw a node and fence delayed reports from its boot until a new registration."""
+        # A live process can receive its own timeout after a partition. Renew
+        # its registration even if the last local advertisement never echoed.
+        if node == self._advertiser or self.local_reader(node):
+            self.retired.add((node, self.boot))
+            self.boot = uuid4().hex
+            self._advertiser = None
         self.current.pop(node, None)
         self.members.discard(node)
         self.received.pop(node, None)
@@ -133,12 +146,14 @@ class ReaderRoster:
             return row
         if self.installation.version != 4:
             return row
+        self._advertiser = node
         registration = f"{_PREFIX}{_fingerprint(self.installation.hex)}:{self.boot}:{self._epoch(node, version)}:{time.monotonic_ns()}"
+        # Reusing a resource snapshot must not publish two boot tokens.
+        classes = frozenset(
+            tag for tag in row.hardware_classes if not tag.startswith(_PREFIX)
+        )
         return row.model_copy(
-            update={
-                "hardware_classes": row.hardware_classes
-                | {PROFILE_READER, registration}
-            }
+            update={"hardware_classes": classes | {PROFILE_READER, registration}}
         )
 
     def observe(
@@ -158,14 +173,14 @@ class ReaderRoster:
             if tag.startswith(_PREFIX)
         ]
         token = _TOKEN.fullmatch(tokens[0]) if len(tokens) == 1 else None
-        if token and (node, token[2]) in self.retired:
+        # A delayed report from a past election cannot replace fresh resources
+        # or withdraw a registration already accepted in this election.
+        if token and (
+            token[3] != self._epoch(node, version) or (node, token[2]) in self.retired
+        ):
             return None
         self.members.add(node)
-        if (
-            not token
-            or token[3] != self._epoch(node, version)
-            or PROFILE_READER not in row.hardware_classes
-        ):
+        if not token or PROFILE_READER not in row.hardware_classes:
             self.current.pop(node, None)
             return row
         registration = Registration(token[1], token[2], token[3])

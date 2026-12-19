@@ -3135,6 +3135,11 @@ and installs it again the first time a model placed there needs it; to keep an
 engine from being used, change the model's engine order or turn engine
 packages off in Settings.
 
+After acquiring the lane lock, the worker rechecks the request deadline,
+ownership, pin revision and current runners. It refuses a stale request or
+removal of an in-use build. Whole-lane cleanup remains possible even when
+the active record is damaged.
+
 | Body field | Meaning |
 |---|---|
 | `nodeId` | The node whose package is changed, as `GET /v1/engines` names it. |
