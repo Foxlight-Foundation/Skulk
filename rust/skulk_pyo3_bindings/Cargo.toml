@@ -51,7 +51,7 @@ extend = { workspace = true }
 delegate = { workspace = true }
 
 # async runtime
-tokio = { workspace = true, features = ["full", "tracing"] }
+tokio = { workspace = true, features = ["full"] }
 futures-lite = { workspace = true }
 
 # utility dependencies
@@ -62,5 +62,5 @@ log = { workspace = true }
 env_logger = "0.11"
 
 # Networking
-libp2p = { workspace = true, features = ["full"] }
+libp2p = { workspace = true, features = ["gossipsub", "ed25519"] }
 pin-project = "1.1.10"

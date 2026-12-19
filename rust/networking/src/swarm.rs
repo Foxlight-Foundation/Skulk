@@ -201,6 +201,56 @@ impl Swarm {
         };
         Box::pin(stream)
     }
+
+    /// Spawn a dedicated Tokio driver task that continuously polls the libp2p
+    /// swarm and forwards filtered events over a bounded channel.
+    ///
+    /// Keeping swarm polling independent of Python's `recv` / `recv_many` calls
+    /// prevents GIL/GC pauses or event-loop stalls from delaying libp2p pings,
+    /// gossipsub heartbeats, Yamux keepalives, and mDNS discovery.
+    #[must_use]
+    pub fn spawn_with_peer_count(
+        self,
+        connected_peers: Arc<AtomicUsize>,
+        channel_size: usize,
+    ) -> (mpsc::Receiver<FromSwarm>, tokio::task::JoinHandle<()>) {
+        let Self {
+            mut swarm,
+            mut from_client,
+        } = self;
+        let (to_client, rx) = mpsc::channel(channel_size.max(1));
+        let handle = tokio::spawn(async move {
+            let mut telemetry_no_peer_reporter = TelemetryNoPeerReporter::default();
+            loop {
+                tokio::select! {
+                    msg = from_client.recv() => {
+                        let Some(msg) = msg else { break };
+                        on_message(&mut swarm, msg, &mut telemetry_no_peer_reporter);
+                    }
+                    event = swarm.next() => {
+                        let Some(event) = event else { break };
+                        if matches!(
+                            &event,
+                            SwarmEvent::ConnectionEstablished { .. }
+                                | SwarmEvent::ConnectionClosed { .. }
+                                | SwarmEvent::Behaviour(BehaviourEvent::Discovery(
+                                    discovery::Event::ConnectionEstablished { .. }
+                                        | discovery::Event::ConnectionClosed { .. }
+                                ))
+                        ) {
+                            connected_peers.store(swarm.connected_peers().count(), Ordering::Release);
+                        }
+                        if let Some(item) = filter_swarm_event(event)
+                            && to_client.send(item).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        (rx, handle)
+    }
 }
 
 fn on_message(
@@ -605,6 +655,12 @@ mod behaviour {
         pub telemetry_gossipsub: gossipsub::Behaviour,
     }
 
+    const DEFAULT_MAX_TRANSMIT_SIZE: usize = 8 * 1024 * 1024;
+    // Election and telemetry carry small control/heartbeat frames; bounding
+    // their gossipsub buffers to 256 KiB avoids 8 MiB per-peer frame headroom
+    // on those isolated protocols while remaining wire-compatible.
+    const ISOLATED_CONTROL_MAX_TRANSMIT_SIZE: usize = 256 * 1024;
+
     impl Behaviour {
         pub fn new(
             keypair: &identity::Keypair,
@@ -612,15 +668,23 @@ mod behaviour {
         ) -> alias::AnyResult<Self> {
             Ok(Self {
                 discovery: discovery::Behaviour::new(keypair, bootstrap_peers)?,
-                gossipsub: gossipsub_behaviour(keypair, None),
+                gossipsub: gossipsub_behaviour(keypair, None, DEFAULT_MAX_TRANSMIT_SIZE),
                 // Election traffic negotiates a separate protocol and therefore
                 // owns a distinct connection-handler queue. Bulk control or
                 // telemetry fan-out can no longer consume its liveness capacity.
-                election_gossipsub: gossipsub_behaviour(keypair, Some(ELECTION_PROTOCOL_PREFIX)),
+                election_gossipsub: gossipsub_behaviour(
+                    keypair,
+                    Some(ELECTION_PROTOCOL_PREFIX),
+                    ISOLATED_CONTROL_MAX_TRANSMIT_SIZE,
+                ),
                 // Telemetry is lossy and independently capacity-bounded. Giving
                 // it a distinct negotiated protocol prevents its handler queues
                 // from consuming command, event, or event-log repair capacity.
-                telemetry_gossipsub: gossipsub_behaviour(keypair, Some(TELEMETRY_PROTOCOL_PREFIX)),
+                telemetry_gossipsub: gossipsub_behaviour(
+                    keypair,
+                    Some(TELEMETRY_PROTOCOL_PREFIX),
+                    ISOLATED_CONTROL_MAX_TRANSMIT_SIZE,
+                ),
             })
         }
     }
@@ -628,12 +692,13 @@ mod behaviour {
     fn gossipsub_behaviour(
         keypair: &identity::Keypair,
         protocol_prefix: Option<&'static str>,
+        max_transmit_size: usize,
     ) -> gossipsub::Behaviour {
         use gossipsub::{ConfigBuilder, MessageAuthenticity, ValidationMode};
 
         let mut config = ConfigBuilder::default();
         config
-            .max_transmit_size(8 * 1024 * 1024)
+            .max_transmit_size(max_transmit_size)
             .validation_mode(ValidationMode::Strict);
         if let Some(prefix) = protocol_prefix {
             config.protocol_id_prefix(prefix);

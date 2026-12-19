@@ -22,13 +22,14 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use tokio::sync::Mutex;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio::sync::mpsc::error::TrySendError;
 use zenoh::Session;
+pub use zenoh::bytes::ZBytes;
 use zenoh::pubsub::{Publisher, Subscriber};
 use zenoh::qos::{CongestionControl, Priority, Reliability};
 use zenoh::session::ZenohId;
@@ -50,10 +51,11 @@ const INBOUND_BUFFER_CAPACITY: usize = 4096;
 /// preventing dead peer IDs from leaking publishers across restarts.
 const MAX_CACHED_PUBLISHERS: usize = 512;
 
-/// Bounded LRU map of `topic -> value`, keyed by a monotonic access counter.
+/// Bounded LRU map of `topic -> value`, keyed by an atomic monotonic access
+/// counter so fast-path lookups can run under a shared read lock.
 struct BoundedLruMap<V> {
-    entries: HashMap<String, (V, u64)>,
-    seq: u64,
+    entries: HashMap<String, (V, AtomicU64)>,
+    seq: AtomicU64,
     capacity: usize,
 }
 
@@ -61,23 +63,21 @@ impl<V> BoundedLruMap<V> {
     fn new(capacity: usize) -> Self {
         Self {
             entries: HashMap::new(),
-            seq: 0,
+            seq: AtomicU64::new(0),
             capacity: capacity.max(1),
         }
     }
 
-    fn next_seq(&mut self) -> u64 {
-        self.seq = self.seq.wrapping_add(1);
-        self.seq
+    fn next_seq(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
     }
 
-    fn get_cloned(&mut self, key: &str) -> Option<V>
+    fn get_cloned(&self, key: &str) -> Option<V>
     where
         V: Clone,
     {
-        let seq = self.next_seq();
-        if let Some((value, last_used)) = self.entries.get_mut(key) {
-            *last_used = seq;
+        if let Some((value, last_used)) = self.entries.get(key) {
+            last_used.store(self.next_seq(), Ordering::Relaxed);
             return Some(value.clone());
         }
         None
@@ -94,7 +94,7 @@ impl<V> BoundedLruMap<V> {
             if let Some(lru_key) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, (_, last_used))| *last_used)
+                .min_by_key(|(_, (_, last_used))| last_used.load(Ordering::Relaxed))
                 .map(|(k, _)| k.clone())
             {
                 self.entries.remove(&lru_key);
@@ -103,7 +103,7 @@ impl<V> BoundedLruMap<V> {
             }
         }
         let seq = self.next_seq();
-        self.entries.insert(key, (value.clone(), seq));
+        self.entries.insert(key, (value.clone(), AtomicU64::new(seq)));
         value
     }
 }
@@ -274,6 +274,11 @@ fn session_config(
     // One link per peer. The access-control subject of a transport is fixed
     // when its first link forms, so no further link may ever join it.
     set(&mut zconfig, "transport/unicast/max_links", "1")?;
+    // Trim Zenoh's default per-core LinkTx thread pool and 1024-session
+    // preallocation; Skulk clusters are tens of nodes and one TX thread easily
+    // saturates TLS data-plane egress without spawning 4-8 idle OS threads.
+    set(&mut zconfig, "transport/link/tx/threads", "1")?;
+    set(&mut zconfig, "transport/unicast/max_sessions", "128")?;
 
     let authority = BASE64.encode(trust.authority_certificate_pem().as_bytes());
     let certificate = BASE64.encode(trust.member_certificate_pem().as_bytes());
@@ -338,10 +343,10 @@ pub struct ZenohSession {
     // concurrent publishes to different per-command keys don't serialize and a
     // `Block`-stalled put can't hold the map lock. Bounded LRU prevents churned
     // node IDs from leaking declared publishers forever.
-    publishers: Mutex<BoundedLruMap<Arc<Publisher<'static>>>>,
+    publishers: RwLock<BoundedLruMap<Arc<Publisher<'static>>>>,
     subscribers: Mutex<HashMap<String, Subscriber<()>>>,
-    inbound_tx: mpsc::Sender<(String, Vec<u8>)>,
-    inbound_rx: Mutex<mpsc::Receiver<(String, Vec<u8>)>>,
+    inbound_tx: mpsc::Sender<(String, ZBytes)>,
+    inbound_rx: Mutex<mpsc::Receiver<(String, ZBytes)>>,
     /// Certificate name of a legitimate cluster member (not secret).
     member_name: String,
     /// Multicast scouting group and port, when scouting is on (not secret).
@@ -388,7 +393,7 @@ impl ZenohSession {
         let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_BUFFER_CAPACITY);
         Ok(Self {
             session,
-            publishers: Mutex::new(BoundedLruMap::new(MAX_CACHED_PUBLISHERS)),
+            publishers: RwLock::new(BoundedLruMap::new(MAX_CACHED_PUBLISHERS)),
             subscribers: Mutex::new(HashMap::new()),
             inbound_tx,
             inbound_rx: Mutex::new(inbound_rx),
@@ -410,10 +415,11 @@ impl ZenohSession {
     /// The publisher for a topic is declared once and reused, preserving the
     /// single-publisher-per-key FIFO ordering the data plane depends on.
     pub async fn publish(&self, topic: &str, data: Vec<u8>) -> AnyResult<()> {
-        // Fast path: an existing publisher is cloned out under a short-lived
+        // Fast path: an existing publisher is cloned out under a shared read
         // lock, which is then released before the put (#309). The guard never
-        // spans the `put().await`, so a Block-stalled put can't hold the map.
-        let existing = self.publishers.lock().await.get_cloned(topic);
+        // spans the `put().await`, so concurrent publishes never serialize on
+        // the map and a Block-stalled put can't hold the map lock.
+        let existing = self.publishers.read().await.get_cloned(topic);
         let publisher = match existing {
             Some(p) => p,
             None => {
@@ -433,7 +439,7 @@ impl ZenohSession {
                             format!("declare_publisher {topic}: {e}").into()
                         })?,
                 );
-                let mut publishers = self.publishers.lock().await;
+                let mut publishers = self.publishers.write().await;
                 publishers.insert_or_get(topic.to_string(), declared)
             }
         };
@@ -458,7 +464,9 @@ impl ZenohSession {
             .declare_subscriber(topic.to_string())
             .callback(move |sample| {
                 let key = sample.key_expr().as_str().to_string();
-                let payload = sample.payload().to_bytes().to_vec();
+                // Ref-counted slice clone: avoid copying payload bytes on the
+                // Zenoh RX callback thread; PyO3 copies directly into PyBytes.
+                let payload = sample.payload().clone();
                 // The Zenoh callback runs on a Zenoh thread and must not block,
                 // so use the non-blocking try_send. On a full channel (consumer
                 // fell behind) drop the sample rather than grow memory without
@@ -482,7 +490,7 @@ impl ZenohSession {
 
     /// Await the next inbound `(topic, payload)`, or `None` once the session is
     /// closed and all senders are dropped.
-    pub async fn recv(&self) -> Option<(String, Vec<u8>)> {
+    pub async fn recv(&self) -> Option<(String, ZBytes)> {
         let mut rx = self.inbound_rx.lock().await;
         rx.recv().await
     }
@@ -490,11 +498,30 @@ impl ZenohSession {
     /// Await at least one inbound `(topic, payload)` and drain up to `limit`
     /// already-queued samples in a single lock acquisition. Returns an empty
     /// vector once the session is closed and all senders are dropped.
-    pub async fn recv_many(&self, limit: usize) -> Vec<(String, Vec<u8>)> {
+    pub async fn recv_many(&self, limit: usize) -> Vec<(String, ZBytes)> {
         let limit = limit.max(1);
         let mut rx = self.inbound_rx.lock().await;
         let mut batch = Vec::with_capacity(limit.min(64));
         let _ = rx.recv_many(&mut batch, limit).await;
+        batch
+    }
+
+    /// Synchronously drain up to `limit` already-queued samples without
+    /// suspending or hopping onto Tokio. Returns an empty vector when the
+    /// queue is currently empty or contended.
+    #[must_use]
+    pub fn try_recv_many(&self, limit: usize) -> Vec<(String, ZBytes)> {
+        let limit = limit.max(1);
+        let Ok(mut rx) = self.inbound_rx.try_lock() else {
+            return Vec::new();
+        };
+        let mut batch = Vec::new();
+        while batch.len() < limit {
+            match rx.try_recv() {
+                Ok(sample) => batch.push(sample),
+                Err(_) => break,
+            }
+        }
         batch
     }
 
@@ -620,8 +647,10 @@ mod tests {
                 .publish(key, payload.to_vec())
                 .await
                 .expect("publish");
-            if let Ok(Some(sample)) = timeout(Duration::from_millis(200), subscriber.recv()).await {
-                return Some(sample);
+            if let Ok(Some((topic, data))) =
+                timeout(Duration::from_millis(200), subscriber.recv()).await
+            {
+                return Some((topic, data.to_bytes().into_owned()));
             }
         }
         None
@@ -633,10 +662,9 @@ mod tests {
         while Instant::now() < deadline {
             if let Ok(Some((_, data))) =
                 timeout(Duration::from_millis(200), subscriber.recv()).await
+                && data.to_bytes().as_ref() == payload
             {
-                if data == payload {
-                    return true;
-                }
+                return true;
             }
         }
         false

@@ -39,7 +39,18 @@ keccak-const = { workspace = true }
 log = { workspace = true }
 
 # networking
-libp2p = { workspace = true, features = ["full"] }
+libp2p = { workspace = true, features = [
+  "tcp",
+  "pnet",
+  "noise",
+  "yamux",
+  "mdns",
+  "ping",
+  "gossipsub",
+  "tokio",
+  "macros",
+  "ed25519",
+] }
 # Declare the backport directly so source distributions carry its path dependency.
 libp2p-gossipsub = { path = "../vendor/libp2p-gossipsub" }
 # The data plane's TLS link with upstream's flush fix. Nothing here names the
