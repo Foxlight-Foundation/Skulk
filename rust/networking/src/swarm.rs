@@ -188,8 +188,12 @@ impl FromSwarm {
         matches!(self, Self::Message { topic, .. } if topic == TELEMETRY_TOPIC)
     }
 
-    fn is_connection_event(&self) -> bool {
-        matches!(self, Self::Discovered { .. } | Self::Expired { .. })
+    fn is_election(&self) -> bool {
+        matches!(self, Self::Message { topic, .. } if topic == ELECTION_TOPIC)
+    }
+
+    fn is_ordinary_message(&self) -> bool {
+        matches!(self, Self::Message { .. }) && !self.is_telemetry() && !self.is_election()
     }
 }
 
@@ -233,6 +237,7 @@ impl SwarmEventQueue {
             return false;
         }
         let item_bytes = item.payload_bytes();
+        let mut log_snapshot: Option<(usize, usize, u64)> = None;
         let mut state = self
             .state
             .lock()
@@ -244,56 +249,92 @@ impl SwarmEventQueue {
         if !self.fits(&state, item_bytes) {
             // Shed lossy telemetry first: prefer evicting older queued
             // telemetry so the latest telemetry or higher-priority control /
-            // connection events fit within the budget.
+            // election / connection events fit within the budget.
             while !self.fits(&state, item_bytes)
                 && Self::evict_first_matching(&mut state, FromSwarm::is_telemetry).is_some()
             {}
         }
 
+        let mut keep_item = true;
         if !self.fits(&state, item_bytes) {
             if item.is_telemetry() {
-                // Queue is saturated with non-telemetry work; drop incoming
-                // lossy telemetry rather than displacing control/connection events.
-                return true;
-            }
-            // For control/connection events, evict oldest queued non-connection
-            // message before ever dropping connection state.
-            while !self.fits(&state, item_bytes) {
-                let evicted =
-                    Self::evict_first_matching(&mut state, |ev| !ev.is_connection_event())
-                        .or_else(|| {
-                            let front = state.events.pop_front()?;
-                            state.queued_bytes =
-                                state.queued_bytes.saturating_sub(front.payload_bytes());
-                            Some(front)
-                        });
-                if evicted.is_none() {
-                    break;
+                // Queue is saturated with higher-priority work; drop incoming
+                // lossy telemetry rather than displacing control/election/connection events.
+                keep_item = false;
+            } else if item.is_ordinary_message() {
+                // Ordinary control traffic may evict older ordinary messages,
+                // but MUST NEVER evict election or connection events.
+                while !self.fits(&state, item_bytes)
+                    && Self::evict_first_matching(&mut state, FromSwarm::is_ordinary_message)
+                        .is_some()
+                {
+                    state.dropped_non_telemetry = state.dropped_non_telemetry.saturating_add(1);
                 }
-                state.dropped_non_telemetry = state.dropped_non_telemetry.saturating_add(1);
+                if !self.fits(&state, item_bytes) {
+                    // Only election/connection events remain; drop the incoming
+                    // ordinary message instead of starving election or topology.
+                    state.dropped_non_telemetry = state.dropped_non_telemetry.saturating_add(1);
+                    keep_item = false;
+                }
+            } else {
+                // Protected event (election or connection state): evict oldest
+                // ordinary messages first, then oldest election message, and
+                // only fall back to front eviction if saturated with connections.
+                while !self.fits(&state, item_bytes) {
+                    let evicted =
+                        Self::evict_first_matching(&mut state, FromSwarm::is_ordinary_message)
+                            .or_else(|| {
+                                Self::evict_first_matching(&mut state, FromSwarm::is_election)
+                            })
+                            .or_else(|| {
+                                let front = state.events.pop_front()?;
+                                state.queued_bytes =
+                                    state.queued_bytes.saturating_sub(front.payload_bytes());
+                                Some(front)
+                            });
+                    if evicted.is_none() {
+                        break;
+                    }
+                    state.dropped_non_telemetry = state.dropped_non_telemetry.saturating_add(1);
+                }
             }
+
             let now = Instant::now();
             let should_log = state
                 .last_drop_log
                 .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(10));
             if should_log && state.dropped_non_telemetry > 0 {
-                log::warn!(
-                    "libp2p swarm inbound queue saturated (events={}, bytes={}, max_events={}, max_bytes={}); shed {} non-telemetry event(s) to keep swarm driver responsive",
+                log_snapshot = Some((
                     state.events.len(),
                     state.queued_bytes,
-                    self.max_events,
-                    self.max_bytes,
                     state.dropped_non_telemetry,
-                );
+                ));
                 state.dropped_non_telemetry = 0;
                 state.last_drop_log = Some(now);
             }
         }
 
-        state.queued_bytes = state.queued_bytes.saturating_add(item_bytes);
-        state.events.push_back(item);
+        if keep_item {
+            state.queued_bytes = state.queued_bytes.saturating_add(item_bytes);
+            state.events.push_back(item);
+        }
+        // Always release the queue mutex BEFORE logging or notifying: the PyO3
+        // log bridge acquires the Python GIL, while `try_recv_many` acquires
+        // this mutex under the GIL.
         drop(state);
-        self.notify.notify_one();
+        if let Some((events_len, queued_bytes, dropped)) = log_snapshot {
+            log::warn!(
+                "libp2p swarm inbound queue saturated (events={}, bytes={}, max_events={}, max_bytes={}); shed {} non-telemetry event(s) to keep swarm driver responsive",
+                events_len,
+                queued_bytes,
+                self.max_events,
+                self.max_bytes,
+                dropped,
+            );
+        }
+        if keep_item {
+            self.notify.notify_one();
+        }
         true
     }
 
@@ -1250,6 +1291,47 @@ mod tests {
         assert!(matches!(drained[0], FromSwarm::Discovered { .. }));
         assert!(
             matches!(&drained[1], FromSwarm::Message { topic, data, .. } if topic == "global_events" && data.len() == 50)
+        );
+    }
+
+    #[test]
+    fn event_queue_protects_election_messages_from_ordinary_control_eviction() {
+        let queue = SwarmEventQueue::new(3, 200);
+        let peer = identity::Keypair::generate_ed25519().public().to_peer_id();
+
+        assert!(queue.push(FromSwarm::Message {
+            from: peer,
+            topic: ELECTION_TOPIC.to_string(),
+            data: vec![7_u8; 40],
+        }));
+        assert!(queue.push(FromSwarm::Message {
+            from: peer,
+            topic: "global_events".to_string(),
+            data: vec![1_u8; 40],
+        }));
+        assert!(queue.push(FromSwarm::Message {
+            from: peer,
+            topic: "global_events".to_string(),
+            data: vec![2_u8; 40],
+        }));
+        // Flood with ordinary control frames: older ordinary control frames
+        // may be shed, but the queued election vote must survive intact.
+        for i in 0..5_u8 {
+            assert!(queue.push(FromSwarm::Message {
+                from: peer,
+                topic: "commands".to_string(),
+                data: vec![i; 40],
+            }));
+        }
+
+        let mut rx = SwarmEventReceiver {
+            queue: Arc::clone(&queue),
+        };
+        let drained = rx.try_recv_many(10);
+        assert!(
+            drained
+                .iter()
+                .any(|ev| matches!(ev, FromSwarm::Message { topic, .. } if topic == ELECTION_TOPIC))
         );
     }
 
