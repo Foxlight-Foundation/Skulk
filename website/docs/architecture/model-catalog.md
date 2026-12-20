@@ -376,9 +376,13 @@ sequenceDiagram
 ```
 
 - **`POST /models/add`** builds a card from Hugging Face metadata
-  (`ModelCard.fetch_from_hf`). It detects GGUF repositories, which `mlx-lm`
-  cannot load, and gives them a llama.cpp card instead of the MLX default; an
-  optional `gguf_file` pins one exact quant. A generated card keeps the
+  (`ModelCard.fetch_from_hf`). Skulk resolves a commit and supplies a file
+  inventory and bounded reads to the shared compiler. Scout and Sovereign use
+  the same compiler for file grouping, variant names, and card validation.
+  An optional `gguf_file` pins one exact quant. The returned alias can differ
+  from the repository name. A Sovereign owner signature covers the archived
+  copy. Only independently verified registry evidence conveys publication.
+  A generated card keeps the
   curated `max_pipeline_split_layer` of the signed card for the same
   repository (the exact alias, else the strictest signed alias of that
   repository), on every reload. Generated cards are stamped with

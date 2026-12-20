@@ -30,7 +30,6 @@ from typing import (
     final,
 )
 
-import aiofiles
 import aiofiles.os as aios
 import tomlkit
 from anyio import Path, open_file, to_thread
@@ -115,7 +114,7 @@ if TYPE_CHECKING:
 # whatever that generator got wrong (the fresh-fleet audit found exactly that:
 # pre-#652-fix cards forcing serial in-process llama_cpp over the served
 # engine).
-CARD_GENERATOR_REVISION: Final[int] = 4
+CARD_GENERATOR_REVISION: Final[int] = 5
 
 # kinda ugly...
 # TODO: load search path from config.toml
@@ -4533,7 +4532,7 @@ class ModelCard(CamelCaseModel):
 
         mc = await ModelCard.fetch_from_hf(model_id)
         await mc.save_to_custom_dir()
-        _card_cache[model_id] = mc
+        _card_cache[mc.model_id] = mc
         return mc
 
     @staticmethod
@@ -4547,10 +4546,9 @@ class ModelCard(CamelCaseModel):
         This is a pure fetch — it does NOT save to disk or update the cache.
         Persistence is handled by the event-sourcing layer (worker event handler).
 
-        Detects GGUF repos (which `mlx-lm` cannot load) and builds a llama.cpp
-        card for them instead of the default MLX/safetensors card. When
-        ``gguf_file`` is supplied, the resulting card pins that exact repository
-        file instead of applying the default quant preference.
+        The shared compiler inspects the pinned listing and model headers.
+        An explicit ``gguf_file`` selects a specific artifact. A repository
+        containing several quantizations can return a variant-specific alias.
 
         Args:
             model_id: Hugging Face repository identifier.
@@ -4572,177 +4570,38 @@ class ModelCard(CamelCaseModel):
             source_revision,
         )
 
-        # GGUF detection remains a best-effort probe after immutable revision
-        # resolution. A repository whose manifest cannot prove GGUF falls
-        # through to the safetensors metadata path for that same commit.
-        try:
-            gguf_files = gguf_weight_siblings(model_id, source_revision)
-        except Exception as exc:  # noqa: BLE001  (best-effort probe, see above)
-            logger.debug(f"GGUF probe for {model_id} failed ({exc}); assuming non-GGUF")
-            gguf_files = []
-        if gguf_files:
-            return await ModelCard._fetch_gguf_from_hf(
-                model_id,
-                gguf_files,
-                gguf_file=gguf_file,
-                source_revision=source_revision,
-            )
-        if gguf_file is not None:
-            raise ValueError(
-                f"Requested GGUF file {gguf_file!r}, but {model_id} has no GGUF weights"
-            )
-
-        # TODO: failure if files do not exist
-        config_data = await fetch_config_data(model_id, source_revision)
-        num_layers = config_data.layer_count
-        mem_size_bytes = await fetch_safetensors_size(model_id, source_revision)
-
-        return ModelCard(
-            model_id=ModelId(model_id),
-            storage_size=mem_size_bytes,
-            n_layers=num_layers,
-            hidden_size=config_data.hidden_size or 0,
-            supports_tensor=config_data.supports_tensor,
-            num_key_value_heads=config_data.num_key_value_heads,
-            attention_head_dim=config_data.head_dim,
-            context_length=config_data.max_position_embeddings or 0,
-            tasks=[ModelTask.TextGeneration],
-            source_revision=source_revision,
-            trust_remote_code=True,
-            is_custom=True,
-            generator_revision=CARD_GENERATOR_REVISION,
-            vision=config_data.vision,
+        info = await to_thread.run_sync(
+            lambda: model_info(model_id, revision=source_revision, files_metadata=True)
         )
+        from skulk.shared.models.hub_compiler import compile_hub_model
 
-    @staticmethod
-    async def _fetch_gguf_from_hf(
-        model_id: ModelId,
-        gguf_files: "list[tuple[str, int]]",
-        *,
-        gguf_file: str | None = None,
-        source_revision: str | None = None,
-    ) -> "ModelCard":
-        """Build a llama.cpp model card for a GGUF repo.
+        return await compile_hub_model(model_id, source_revision, info, gguf_file)
 
-        Sizes the weights from the GGUF file the runner would actually load
-        (`select_gguf_file` picks the first sorted file + its shard group).
-        Structural fields come from the selected GGUF binary header through
-        ranged reads. Repository config remains a source of vision metadata,
-        but cannot override the artifact's layer count or cache dimensions.
-        Stamps the llama.cpp backend tags so placement routes the model only to
-        nodes with a llama.cpp engine and prefers a GPU backend.
-        """
-        selected = (
-            select_requested_gguf(gguf_file, gguf_files)
-            if gguf_file is not None
-            else select_preferred_gguf(gguf_files)
+
+def with_owner_gguf_preference(card: ModelCard) -> ModelCard:
+    """Apply Skulk's served-engine default to owner GGUF cards without a preference.
+
+    Keep explicit engine orders and the exact set allowed by the compiler.
+    This runtime projection leaves canonical bytes and publication proof alone.
+    """
+    if not card.is_custom or not card.gguf_file or card.placement.backend_preference:
+        return card
+    preference = tuple(
+        tag
+        for tag in (
+            "llama_server-vulkan",
+            "llama_server-rocm",
+            "llama_server-cuda",
+            "llama_cpp-vulkan",
+            "llama_cpp-rocm",
+            "llama_cpp-cuda",
+            "llama_server-cpu",
+            "llama_cpp-cpu",
         )
-        selected_size = gguf_shard_group_size(selected, gguf_files)
-
-        # Structural metadata comes from config.json, which most community GGUF
-        # repos (bartowski, unsloth, mlx-community) ship alongside the weights.
-        # Treat a missing config.json (FileNotFoundError) OR a present-but-unusable
-        # one (ValidationError, e.g. no num_hidden_layers, which ConfigData
-        # requires) as "no usable config" and fall back to the GGUF header. HF
-        # auth / rate-limit / transient network errors are neither and propagate
-        # unchanged instead of being mislabeled as "no config.json".
-        try:
-            config_data = (
-                await fetch_config_data(model_id, source_revision)
-                if source_revision is not None
-                else await fetch_config_data(model_id)
-            )
-        except (FileNotFoundError, ValidationError):
-            config_data = None
-
-        # A repository config can describe the base checkpoint rather than the
-        # selected GGUF (notably omitting embedded NextN layers). Read artifact
-        # dimensions even when that config exists; retain it for vision metadata.
-        from skulk.download.download_utils import range_read
-
-        async def _fetch(offset: int, length: int) -> bytes:
-            return await range_read(
-                model_id, source_revision or "main", selected, offset, length
-            )
-
-        fields = await read_gguf_structural_fields(_fetch)
-        n_layers = fields.n_layers
-        hidden_size = fields.hidden_size
-        num_key_value_heads = fields.num_key_value_heads
-        context_length = fields.context_length
-
-        # Mark the card vision-capable so the llama.cpp runner loads the mmproj
-        # projector (#128, #346). Prefer the rich config.json vision_config when
-        # the repo ships one (image_token_id, model_type). Otherwise, many popular
-        # GGUF VLM repos (e.g. bartowski) ship NO config.json at all, so fall back
-        # to the projector's presence as the vision signal and stamp a minimal
-        # vision config: the llama.cpp chat handler inserts image features itself
-        # and never needs image_token_id, and an empty model_type routes it to the
-        # general multimodal handler. The mmproj weights are fetched via the
-        # projector glob in gguf_allow_patterns, not from config.json.
-        vision = (
-            getattr(config_data, "vision", None) if config_data is not None else None
-        )
-        if vision is None and gguf_repo_has_projector(model_id, source_revision):
-            logger.info(
-                f"GGUF repo {model_id} ships an mmproj projector but no vision "
-                "config; marking vision-capable with the general handler"
-            )
-            vision = VisionCardConfig()
-
-        return ModelCard(
-            model_id=ModelId(model_id),
-            storage_size=selected_size,
-            n_layers=n_layers,
-            hidden_size=hidden_size,
-            # llama.cpp runs single-node in Skulk (no tensor parallelism).
-            supports_tensor=False,
-            num_key_value_heads=num_key_value_heads,
-            gguf_cache_geometry=fields.cache_geometry,
-            context_length=context_length,
-            tasks=[ModelTask.TextGeneration],
-            quantization=_gguf_quant_label(selected),
-            gguf_file=selected,
-            source_revision=source_revision,
-            vision=vision,
-            trust_remote_code=False,
-            is_custom=True,
-            generator_revision=CARD_GENERATOR_REVISION,
-            placement=PlacementCardConfig(
-                # Both llama.cpp engines, mirroring the curated GGUF text
-                # cards (#607): the served llama_server tags rank first so a
-                # node running llama-server gets its concurrency slots, and
-                # only the served engine can pool multiple nodes via RPC
-                # (a llama_cpp-only card is silently ineligible for every
-                # multi-node GGUF placement). Nodes without a served binary
-                # fall through to in-process llama_cpp unchanged.
-                compatible_backends=frozenset(
-                    {
-                        "llama_server-vulkan",
-                        "llama_server-rocm",
-                        "llama_server-cuda",
-                        "llama_server-cpu",
-                        "llama_cpp-vulkan",
-                        "llama_cpp-rocm",
-                        "llama_cpp-cuda",
-                        "llama_cpp-cpu",
-                    }
-                ),
-                # Served engine first, then a GPU backend over CPU; the GPU
-                # ordering is a sensible default a card author can tune per
-                # model (Vulkan vs ROCm performance is model-dependent).
-                backend_preference=(
-                    "llama_server-vulkan",
-                    "llama_server-rocm",
-                    "llama_server-cuda",
-                    "llama_cpp-vulkan",
-                    "llama_cpp-rocm",
-                    "llama_cpp-cuda",
-                    "llama_server-cpu",
-                    "llama_cpp-cpu",
-                ),
-            ),
-        )
+        if tag in card.placement.compatible_backends
+    )
+    placement = card.placement.model_copy(update={"backend_preference": preference})
+    return card.model_copy(update={"placement": placement})
 
 
 def preserve_generated_card_constraints(
@@ -4933,107 +4792,6 @@ class ConfigData(BaseModel):
         return data
 
 
-def _metadata_directory_name(model_id: ModelId, source_revision: str | None) -> str:
-    """Return an isolated metadata cache directory name for one revision."""
-
-    suffix = f"--revision-{source_revision}" if source_revision else ""
-    return f"{model_id.normalize()}{suffix}"
-
-
-async def fetch_config_data(
-    model_id: ModelId, source_revision: str | None = None
-) -> ConfigData:
-    """Download and parse ``config.json`` at an optional immutable revision."""
-    from skulk.download.download_utils import (
-        download_file_with_retry,
-        ensure_models_dir,
-    )
-
-    target_dir = (await ensure_models_dir()) / _metadata_directory_name(
-        model_id, source_revision
-    )
-    await aios.makedirs(target_dir, exist_ok=True)
-    config_path = await download_file_with_retry(
-        model_id,
-        source_revision or "main",
-        "config.json",
-        target_dir,
-        lambda curr_bytes, total_bytes, is_renamed: logger.debug(
-            f"Downloading config.json for {model_id}: {curr_bytes}/{total_bytes} ({is_renamed=})"
-        ),
-    )
-    async with aiofiles.open(config_path, "r") as f:
-        return ConfigData.model_validate_json(
-            await f.read(), context={"model_id": str(model_id)}
-        )
-
-
-async def fetch_safetensors_size(
-    model_id: ModelId, source_revision: str | None = None
-) -> Memory:
-    """Get model size at an optional immutable revision."""
-    from skulk.download.download_utils import (
-        download_file_with_retry,
-        ensure_models_dir,
-    )
-    from skulk.shared.types.worker.downloads import ModelSafetensorsIndex
-
-    target_dir = (await ensure_models_dir()) / _metadata_directory_name(
-        model_id, source_revision
-    )
-    await aios.makedirs(target_dir, exist_ok=True)
-    index_path = await download_file_with_retry(
-        model_id,
-        source_revision or "main",
-        "model.safetensors.index.json",
-        target_dir,
-        lambda curr_bytes, total_bytes, is_renamed: logger.debug(
-            f"Downloading model.safetensors.index.json for {model_id}: {curr_bytes}/{total_bytes} ({is_renamed=})"
-        ),
-    )
-    async with aiofiles.open(index_path, "r") as f:
-        index_data = ModelSafetensorsIndex.model_validate_json(await f.read())
-
-    metadata = index_data.metadata
-    if metadata is not None:
-        return Memory.from_bytes(metadata.total_size)
-
-    info = (
-        model_info(model_id, revision=source_revision)
-        if source_revision is not None
-        else model_info(model_id)
-    )
-    if info.safetensors is None:
-        raise ValueError(f"No safetensors info found for {model_id}")
-    return Memory.from_bytes(info.safetensors.total)
-
-
-def gguf_repo_has_projector(
-    model_id: ModelId, source_revision: str | None = None
-) -> bool:
-    """Whether a GGUF repo ships a multimodal projector (``*mmproj*.gguf``).
-
-    A vision GGUF (LLaVA/Qwen-VL style) carries its projector as a separate
-    ``mmproj`` file. Many popular GGUF VLM repos ship no ``config.json`` (so the
-    config-based vision detection cannot fire), but the projector's presence is
-    itself a reliable "this is a vision model" signal. Best-effort: returns
-    ``False`` if the HF probe fails, so a transient error never misclassifies.
-    """
-    try:
-        info = (
-            model_info(model_id, revision=source_revision, files_metadata=True)
-            if source_revision is not None
-            else model_info(model_id, files_metadata=True)
-        )
-    except Exception:  # noqa: BLE001 - best-effort probe, mirror gguf_weight_siblings
-        return False
-    siblings = info.siblings or []
-    return any(
-        sibling.rfilename.endswith(".gguf") and "mmproj" in sibling.rfilename.lower()
-        for sibling in siblings
-    )
-
-
 def gguf_weight_siblings(
     model_id: ModelId, source_revision: str | None = None
 ) -> "list[tuple[str, int]]":
@@ -5094,18 +4852,6 @@ def gguf_quant_rank(name: str) -> int:
     if any(token in low for token in _GGUF_UNQUANTIZED):
         return _GGUF_RANK_UNQUANTIZED
     return _GGUF_RANK_UNRECOGNIZED
-
-
-def _gguf_quant_label(name: str) -> str:
-    """Human quant label parsed from a GGUF filename (e.g. ``Q4_K_M``), or ``""``."""
-    low = name.rsplit("/", 1)[-1].lower()
-    for marker in _GGUF_QUANT_PREFERENCE:
-        if marker in low:
-            return marker.upper()
-    for token in _GGUF_UNQUANTIZED:
-        if token in low:
-            return token.upper()
-    return ""
 
 
 # Companion artifacts a GGUF repo ships ALONGSIDE the model: speculative
@@ -5221,12 +4967,18 @@ def gguf_shard_group_size(selected: str, gguf_files: "list[tuple[str, int]]") ->
     its ``<base>-NNNNN-of-NNNNN`` group. Keeps ``storage_size`` consistent with
     what actually loads, not the sum of every quant the repo hosts.
     """
+    group = gguf_shard_group(selected, gguf_files)
+    return Memory.from_bytes(sum(size for name, size in gguf_files if name in group))
+
+
+def gguf_shard_group(
+    selected: str, gguf_files: list[tuple[str, int]]
+) -> frozenset[str]:
+    """Return exactly the filenames for one selected weight or split set."""
     base = _gguf_shard_base(selected)
     if base is None:
-        return Memory.from_bytes(dict(gguf_files)[selected])
-    return Memory.from_bytes(
-        sum(size for name, size in gguf_files if _gguf_shard_base(name) == base)
-    )
+        return frozenset((selected,))
+    return frozenset(name for name, _ in gguf_files if _gguf_shard_base(name) == base)
 
 
 def _gguf_shard_base(name: str) -> str | None:

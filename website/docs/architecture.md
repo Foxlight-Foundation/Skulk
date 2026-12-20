@@ -1184,6 +1184,9 @@ Companion repos follow a single download contract: `companion_download_specs()` 
 
 ### Custom model cards
 
+Add Model, Sovereign and registry ingestion share the offline
+`foxlight-card-compiler` package. The caller supplies the pinned inventory
+and file reads. The registry retains authority over published cards.
 See [Model catalog](architecture/model-catalog.md) for custom model cards.
 
 ### Signed external model-card registry

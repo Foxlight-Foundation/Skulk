@@ -3337,7 +3337,15 @@ successful response waits for the exact add command to be ordered, persisted,
 and visible in the responding API's catalog, so an immediate download or
 placement cannot race catalog convergence. Historical executable custom cards
 that lack an immutable source revision fail closed after upgrade; re-adding the
-model resolves and persists a pinned revision. A generated GGUF card is
+model resolves and persists a pinned revision.
+
+Use the response's `id`, `artifact_file` and `source_revision` to download the
+selection. For example, a repository with multiple quantizations can return
+`org/model@q8-0` as the ID and the first shard as the entry file. The response
+identifies the newly added card even when an older copy is installed.
+Missing required files or an ambiguous selection produce HTTP 400.
+
+A generated GGUF text card with both engine families available and no explicit order is
 compatible with both llama.cpp engines and prefers
 the served `llama_server` tags, so on a node running llama-server it gets
 that engine's concurrency slots and is eligible for multi-node pooling via

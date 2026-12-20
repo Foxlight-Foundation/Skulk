@@ -12028,6 +12028,8 @@ class API:
         card: "ModelCard",
         approved_remote_code_card_ids: frozenset[str] | None = None,
         installed_record: InstalledCardRecord | None = None,
+        *,
+        resolve_installed: bool = True,
     ) -> ModelListModel:
         """Build the public model-list representation for one model card.
 
@@ -12038,12 +12040,15 @@ class API:
             installed_record: Authoritative central-store generation when one
                 exists. When omitted, the node-local installed-card cache keeps
                 air-gapped and store-unreachable operation self-describing.
+            resolve_installed: False for an Add response that must identify
+                exactly the new card even when an older copy is installed.
 
         Returns:
             The public catalog projection for ``card``.
         """
         catalog_card = card
-        card, installed_record = API._effective_model_card(card, installed_record)
+        if resolve_installed:
+            card, installed_record = API._effective_model_card(card, installed_record)
         remote_code_approval_required = remote_code_execution_requires_approval(card)
         if remote_code_approval_required and approved_remote_code_card_ids is None:
             approved_remote_code_card_ids = approved_remote_code_identities()
@@ -13270,7 +13275,9 @@ class API:
         )
         await self._wait_for_exact_custom_card_convergence(card, mutation.command_id)
 
-        return self._model_list_entry(card.model_copy(update={"is_custom": True}))
+        return self._model_list_entry(
+            card.model_copy(update={"is_custom": True}), resolve_installed=False
+        )
 
     async def add_exact_custom_model_card(
         self, payload: AddExactCustomModelCardParams, request: Request

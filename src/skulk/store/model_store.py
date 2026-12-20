@@ -477,7 +477,7 @@ def has_gguf_projector(paths: Iterable[str]) -> bool:
     (from its full file list) and to verify the projector actually landed before
     registering the model (#346).
 
-    Matches the same convention as the card resolver (``gguf_repo_has_projector``)
+    Matches the same convention as the model picker
     and the runner (``find_mmproj_file``): a case-sensitive ``.gguf`` extension
     (HF GGUF files are always lowercase-extension) with a case-insensitive
     ``mmproj`` in the **basename**. The runner identifies the projector by
