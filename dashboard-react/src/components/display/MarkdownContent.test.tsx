@@ -136,4 +136,22 @@ describe('MarkdownContent', () => {
 
     expect(container.querySelectorAll('code.hljs .hljs-keyword').length).toBeGreaterThan(0);
   });
+
+  it('defers highlighting on open streaming fences with trailing newlines or indentation', async () => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+
+    const openWithTrailingNewline = '  ```python\n  def foo():\n      return 1\n';
+    await act(async () => {
+      root?.render(
+        <ThemeProvider theme={darkTheme}>
+          <MarkdownContent content={openWithTrailingNewline} isStreaming />
+        </ThemeProvider>,
+      );
+    });
+
+    expect(container.querySelector('code.hljs')?.textContent).toContain('def foo():');
+    expect(container.querySelectorAll('code.hljs .hljs-keyword').length).toBe(0);
+  });
 });

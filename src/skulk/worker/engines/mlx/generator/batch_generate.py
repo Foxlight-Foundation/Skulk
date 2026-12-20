@@ -920,7 +920,7 @@ class SkulkBatchGenerator:
                     media_regions=media_regions,
                 )
                 return matched_index, self.kv_prefix_cache.prompts[matched_index]
-            self.kv_prefix_cache.add_kv_cache(
+            saved_index = self.kv_prefix_cache.add_kv_cache(
                 all_prompt_tokens,
                 cache,
                 cache_snapshots,
@@ -928,9 +928,8 @@ class SkulkBatchGenerator:
                 matched_index=matched_index,
                 restore_pos=prefix_hit_length,
             )
-            if self.kv_prefix_cache.prompts:
-                new_idx = len(self.kv_prefix_cache.prompts) - 1
-                return new_idx, self.kv_prefix_cache.prompts[new_idx]
+            if 0 <= saved_index < len(self.kv_prefix_cache.prompts):
+                return saved_index, self.kv_prefix_cache.prompts[saved_index]
         except Exception:
             logger.warning("Failed to save prefix cache", exc_info=True)
         return None, None

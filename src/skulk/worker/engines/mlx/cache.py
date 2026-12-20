@@ -689,8 +689,8 @@ class KVPrefixCache:
         *,
         matched_index: int | None = None,
         restore_pos: int = 0,
-    ):
-        """Add a new cache entry. Evicts LRU entries if memory is high."""
+    ) -> int:
+        """Add a new cache entry and return its retained slot index."""
         count = len(self.caches)
         self._evict_if_needed()
         # Eviction can shift the indices. Only reuse an unchanged slot.
@@ -706,7 +706,7 @@ class KVPrefixCache:
             and not self._media_regions[matched_index]
         ):
             if self._reuse_history(matched_index, prompt_tokens, cache, restore_pos):
-                return
+                return matched_index
             stored = _share_prefix(self.caches[matched_index], cache, restore_pos)
         if stored is None:
             stored = _copy_for_prefix_cache(
@@ -719,7 +719,9 @@ class KVPrefixCache:
         self._media_regions.append(media_regions or [])
         self._access_counter += 1
         self._last_used.append(self._access_counter)
+        new_index = self._evict_entry_cap(protect_index=len(self.caches) - 1)
         logger.info(f"KV cache added: {len(prompt_tokens)} tokens")
+        return new_index
 
     def _reuse_history(
         self,
@@ -987,14 +989,16 @@ class KVPrefixCache:
 
         return match_length
 
-    def _evict_if_needed(self, *, protect_index: int | None = None) -> None:
-        """Evict least recently used entries while over entry cap or memory threshold."""
-        protected = protect_index
-        min_remaining = 1 if protected is not None else 0
-        if len(self.caches) <= min_remaining:
-            return
+    def _evict_entry_cap(self, *, protect_index: int | None = None) -> int:
+        """Enforce the single-node entry cap while preserving ``protect_index``.
 
-        # Deterministic entry cap (collective-free, identical across all ranks)
+        Skipped for distributed groups so differing node-local environment
+        settings cannot diverge cache counts across ranks and hang collectives.
+        """
+        protected = protect_index
+        if self._group is not None:
+            return protected if protected is not None else len(self.caches) - 1
+        min_remaining = 1 if protected is not None else 0
         while len(self.caches) > max(min_remaining, _MAX_PREFIX_CACHE_ENTRIES):
             lru_index = min(
                 (i for i in range(len(self._last_used)) if i != protected),
@@ -1012,6 +1016,17 @@ class KVPrefixCache:
             logger.info(
                 f"KV cache evicted LRU entry ({evicted_tokens} tokens) due to entry cap ({_MAX_PREFIX_CACHE_ENTRIES})"
             )
+        return protected if protected is not None else len(self.caches) - 1
+
+    def _evict_if_needed(self, *, protect_index: int | None = None) -> None:
+        """Evict least recently used entries while over entry cap or memory threshold."""
+        protected = protect_index
+        min_remaining = 1 if protected is not None else 0
+        if len(self.caches) <= min_remaining:
+            return
+
+        if self._group is None:
+            protected = self._evict_entry_cap(protect_index=protected)
 
         # Evict LRU entries until below threshold
         while (

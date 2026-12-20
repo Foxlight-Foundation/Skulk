@@ -96,9 +96,20 @@ function cachedHighlight(text: string, lang: string | null | undefined, allowAut
   return highlighted;
 }
 
-function hasUnclosedCodeFence(content: string): boolean {
-  const matches = content.match(/(?:^|\n)[ \t]{0,3}(?:```|~~~)/g);
-  return Boolean(matches && matches.length % 2 === 1);
+function isUnclosedFencedCodeRaw(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const lines = raw.split('\n');
+  const openMatch = lines[0]?.match(/^[ \t]*(`{3,}|~{3,})/);
+  if (!openMatch) return false;
+  const fenceChar = openMatch[1][0];
+  const fenceLen = openMatch[1].length;
+  const closePattern = fenceChar === '`' ? /^`+$/ : /^~+$/;
+  for (let i = lines.length - 1; i >= 1; i--) {
+    const trimmed = lines[i].trim();
+    if (trimmed.length === 0) continue;
+    return !(closePattern.test(trimmed) && trimmed.length >= fenceLen);
+  }
+  return true;
 }
 
 function escapeHtml(value: string): string {
@@ -166,25 +177,12 @@ function processMarkdown(content: string, t: SkulkTranslate, isStreaming = false
   // --- Marked setup ---
   const preprocessed = preprocessLaTeX(content);
   const copyLabel = escapeHtml(t('markdown.copy', 'Copy'));
-  const trailingFenceOpen = isStreaming && hasUnclosedCodeFence(preprocessed);
-  // Count code blocks only when a trailing fence is actively growing so earlier
-  // closed blocks keep cached syntax highlighting while the live block stays fast.
-  let openTrailingCodeText: string | null = null;
-  if (trailingFenceOpen) {
-    const lastFenceIdx = Math.max(preprocessed.lastIndexOf('```'), preprocessed.lastIndexOf('~~~'));
-    if (lastFenceIdx !== -1) {
-      const newlineIdx = preprocessed.indexOf('\n', lastFenceIdx);
-      openTrailingCodeText = newlineIdx === -1 ? '' : preprocessed.slice(newlineIdx + 1);
-    }
-  }
 
   const marked = new Marked();
   marked.use({
     renderer: {
-      code({ text, lang }: { text: string; lang?: string | null }) {
-        const isLiveTrailingBlock = trailingFenceOpen
-          && openTrailingCodeText !== null
-          && text === openTrailingCodeText;
+      code({ text, lang, raw }: { text: string; lang?: string | null; raw?: string }) {
+        const isLiveTrailingBlock = isStreaming && isUnclosedFencedCodeRaw(raw);
         const highlighted = isLiveTrailingBlock
           ? escapeHtml(text)
           : cachedHighlight(text, lang, !isStreaming);
