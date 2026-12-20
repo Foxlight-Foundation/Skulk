@@ -404,12 +404,12 @@ def _request_context_reservation(
       (``context_pool_tokens - input_tokens``), clamped only when an operator
       explicitly configured ``SKULK_MAX_OUTPUT_TOKENS``.
     * ``reservation_tokens``: the initial KV-pool reservation for aggregate
-      admission. A growable (streamed) request without ``max_tokens`` starts
+      admission. A growable request (no tools; the runner streams every request
+      from llama-server, whatever the client asked) without ``max_tokens`` starts
       with the input plus a 4096-token step and grows while it streams (see
       ``Runner._ensure_context_headroom``), so concurrent requests share the
-      pool without truncating long replies. A request the runner cannot watch
-      while it runs (non-streamed) reserves its whole output, because only a
-      full reservation keeps it inside the pool. An over-window request
+      pool without truncating long replies. A tool request reserves its whole
+      output, because ending it early would cut a tool call in half. An over-window request
       reserves the whole pool and runs alone so llama-server returns its
       normal context error.
 
