@@ -107,4 +107,33 @@ describe('MarkdownContent', () => {
     const fallback = el.querySelector('.mc-math-error');
     expect(fallback?.textContent).toContain('<img src=x onerror="window.__skulkMathXss=1">');
   });
+
+  it('defers syntax highlighting on an open streaming fence and highlights once streaming completes', async () => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+
+    const openStreamingCode = '```python\ndef hello(name):\n    return f"hi {name}"';
+    await act(async () => {
+      root?.render(
+        <ThemeProvider theme={darkTheme}>
+          <MarkdownContent content={openStreamingCode} isStreaming />
+        </ThemeProvider>,
+      );
+    });
+
+    expect(container.querySelector('code.hljs')?.textContent).toContain('def hello(name):');
+    expect(container.querySelectorAll('code.hljs .hljs-keyword').length).toBe(0);
+
+    const closedCode = `${openStreamingCode}\n\`\`\``;
+    await act(async () => {
+      root?.render(
+        <ThemeProvider theme={darkTheme}>
+          <MarkdownContent content={closedCode} isStreaming={false} />
+        </ThemeProvider>,
+      );
+    });
+
+    expect(container.querySelectorAll('code.hljs .hljs-keyword').length).toBeGreaterThan(0);
+  });
 });

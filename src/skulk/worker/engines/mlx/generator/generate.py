@@ -72,6 +72,7 @@ from skulk.worker.engines.mlx.cache import (
     trim_cache,
 )
 from skulk.worker.engines.mlx.constants import (
+    CONFIGURED_MAX_TOKENS,
     DEFAULT_TOP_LOGPROBS,
     KV_BITS,
     KV_CACHE_BACKEND,
@@ -3060,8 +3061,9 @@ def mlx_generate(
     max_tokens = admit_max_tokens(
         prompt_tokens=len(all_prompt_tokens),
         requested_max_output_tokens=task.max_output_tokens,
-        default_max_output_tokens=MAX_TOKENS,
+        default_max_output_tokens=CONFIGURED_MAX_TOKENS,
         context_token_limit=context_token_limit,
+        fallback_max_output_tokens=MAX_TOKENS,
     )
 
     # Do not use the prefix cache if we are trying to do benchmarks.

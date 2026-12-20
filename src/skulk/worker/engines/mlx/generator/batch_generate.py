@@ -39,7 +39,11 @@ from skulk.worker.engines.mlx.cache import (
     make_kv_cache,
     snapshot_ssm_states,
 )
-from skulk.worker.engines.mlx.constants import DEFAULT_TOP_LOGPROBS, MAX_TOKENS
+from skulk.worker.engines.mlx.constants import (
+    CONFIGURED_MAX_TOKENS,
+    DEFAULT_TOP_LOGPROBS,
+    MAX_TOKENS,
+)
 from skulk.worker.engines.mlx.generator.context_admission import admit_max_tokens
 from skulk.worker.engines.mlx.generator.generate import (
     ban_token_ids,
@@ -286,8 +290,9 @@ class SkulkBatchGenerator:
         max_tokens = admit_max_tokens(
             prompt_tokens=len(all_prompt_tokens),
             requested_max_output_tokens=task_params.max_output_tokens,
-            default_max_output_tokens=MAX_TOKENS,
+            default_max_output_tokens=CONFIGURED_MAX_TOKENS,
             context_token_limit=self.context_token_limit,
+            fallback_max_output_tokens=MAX_TOKENS,
         )
 
         is_bench = task_params.bench

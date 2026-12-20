@@ -45,6 +45,7 @@ import httpx
 from skulk.api.types import GenerationStats, Usage
 from skulk.shared.backends import LLAMA_SERVER_BIN_ENV
 from skulk.shared.constants import (
+    CONFIGURED_MAX_OUTPUT_TOKENS,
     CONTEXT_LENGTH_EXCEEDED_PREFIX,
     MAX_OUTPUT_TOKENS,
 )
@@ -279,11 +280,16 @@ _LLAMA_SERVER_PARALLEL_ENV: Final = "SKULK_LLAMA_SERVER_PARALLEL"
 # advertised context window truthful without allocating N private caches; users
 # dominated by near-window prompts can still opt back to serial explicitly.
 _DEFAULT_LLAMA_SERVER_PARALLEL: Final = LLAMA_SERVER_DEFAULT_PARALLEL
-# An omitted OpenAI ``max_tokens`` value otherwise lets llama-server consume the
-# remainder of the shared KV pool. Bound it to the same normal-generation width
-# as Skulk's MLX path so aggregate admission has a finite reservation and one
-# unconstrained request cannot silently monopolize every concurrent slot.
-_LLAMA_SERVER_MAX_OUTPUT_TOKENS: Final = MAX_OUTPUT_TOKENS
+# Optional operator-configured output cap (None means use the full remaining
+# context window, matching vLLM, Ollama, LM Studio, and upstream llama-server).
+_LLAMA_SERVER_MAX_OUTPUT_TOKENS: Final[int | None] = CONFIGURED_MAX_OUTPUT_TOKENS
+# Initial per-request KV reservation added to input_tokens when max_tokens is
+# omitted on a shared unified KV pool. Decoupled from effective_max_output so
+# concurrent requests can share a 32K+ unified pool without artificially
+# truncating a long coding or reasoning response at 4096 tokens.
+_UNBOUNDED_OUTPUT_RESERVATION_TOKENS: Final = 4096
+# Retained for backwards compatibility with callers importing the fallback int.
+_LLAMA_SERVER_FALLBACK_MAX_OUTPUT_TOKENS: Final = MAX_OUTPUT_TOKENS
 
 
 def _llama_server_parallel() -> int:
@@ -367,24 +373,32 @@ def _request_context_reservation(
     input_tokens: int,
     requested_max_output_tokens: int | None,
     context_pool_tokens: int,
+    *,
+    configured_max_output_tokens: int | None = _LLAMA_SERVER_MAX_OUTPUT_TOKENS,
 ) -> tuple[int, int]:
-    """Return the bounded output limit and shared-KV reservation for a request.
+    """Return the output limit and shared-KV reservation for a request.
 
     ``llama-server``'s unified KV cache keeps each slot's per-request window
-    truthful, but all slots consume cells from one fixed pool. The runner counts
+    truthful, while all slots draw cells from one fixed pool. The runner counts
     the exact rendered input through llama-server's token-count endpoint and
-    reserves ``input + max_output`` before starting generation. This helper
-    normalizes that reservation:
+    computes both:
 
-    * an omitted output limit becomes the shipped 4096-token bound;
-    * an over-window request reserves the whole pool and then runs alone so the
-      server can return its normal context error;
-    * a valid bounded request reserves no more than the pool.
+    * ``effective_max_output_tokens``: honored exactly when the caller supplies
+      ``max_tokens``; when omitted, uses the full remaining context window
+      (``context_pool_tokens - input_tokens``), clamped only when an operator
+      explicitly configured ``SKULK_MAX_OUTPUT_TOKENS``.
+    * ``reservation_tokens``: finite upfront KV-pool reservation for aggregate
+      admission so concurrent requests without ``max_tokens`` can still share
+      the unified pool without artificially truncating generation. An
+      over-window request reserves the whole pool and runs alone so
+      llama-server returns its normal context error.
 
     Args:
         input_tokens: Exact prompt token count reported by llama-server.
         requested_max_output_tokens: Caller-supplied output bound, when present.
         context_pool_tokens: Total unified KV cells available to all slots.
+        configured_max_output_tokens: Optional operator ceiling from
+            ``SKULK_MAX_OUTPUT_TOKENS``.
 
     Returns:
         ``(effective_max_output_tokens, reservation_tokens)``.
@@ -394,14 +408,21 @@ def _request_context_reservation(
     if context_pool_tokens < 1:
         raise ValueError("context pool must contain at least one token")
     available_output = max(1, context_pool_tokens - input_tokens)
-    effective_max_output = (
-        requested_max_output_tokens
-        if requested_max_output_tokens is not None
-        else min(_LLAMA_SERVER_MAX_OUTPUT_TOKENS, available_output)
-    )
+    if requested_max_output_tokens is not None:
+        effective_max_output = requested_max_output_tokens
+        reserved_output = max(1, effective_max_output)
+    else:
+        effective_max_output = (
+            min(configured_max_output_tokens, available_output)
+            if configured_max_output_tokens is not None
+            else available_output
+        )
+        reserved_output = min(
+            effective_max_output, _UNBOUNDED_OUTPUT_RESERVATION_TOKENS
+        )
     reservation = min(
         context_pool_tokens,
-        input_tokens + max(1, effective_max_output),
+        input_tokens + max(1, reserved_output),
     )
     return effective_max_output, reservation
 
@@ -1647,7 +1668,7 @@ class Runner(ServedConcurrentDispatch):
         input_tokens = self._count_input_tokens(body)
         if input_tokens is None:
             reservation = self._serving_context_tokens
-            if "max_tokens" not in body:
+            if "max_tokens" not in body and _LLAMA_SERVER_MAX_OUTPUT_TOKENS is not None:
                 body["max_tokens"] = _LLAMA_SERVER_MAX_OUTPUT_TOKENS
         else:
             effective_max_output, reservation = _request_context_reservation(

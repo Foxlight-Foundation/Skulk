@@ -12,7 +12,7 @@ from anyio import WouldBlock
 
 from skulk.shared.types.tasks import TaskId
 from skulk.worker.runner.llama_server.runner import (
-    _LLAMA_SERVER_MAX_OUTPUT_TOKENS,
+    _UNBOUNDED_OUTPUT_RESERVATION_TOKENS,
     Runner,
     _effective_server_parallel,
     _llama_server_parallel,
@@ -122,15 +122,42 @@ def test_concurrent_slot_args_request_a_unified_kv_buffer() -> None:
 
 
 def test_context_reservation_bounds_omitted_output() -> None:
-    """An omitted output limit becomes finite before aggregate admission."""
+    """An omitted output limit uses remaining context while keeping admission reservation finite."""
     max_output, reservation = _request_context_reservation(
         input_tokens=128,
         requested_max_output_tokens=None,
-        context_pool_tokens=8192,
+        context_pool_tokens=32768,
+        configured_max_output_tokens=None,
     )
 
-    assert max_output == _LLAMA_SERVER_MAX_OUTPUT_TOKENS
-    assert reservation == 128 + _LLAMA_SERVER_MAX_OUTPUT_TOKENS
+    assert max_output == 32768 - 128
+    assert reservation == 128 + _UNBOUNDED_OUTPUT_RESERVATION_TOKENS
+
+
+def test_context_reservation_honors_explicit_operator_ceiling() -> None:
+    """Explicit SKULK_MAX_OUTPUT_TOKENS still bounds omitted max_tokens."""
+    max_output, reservation = _request_context_reservation(
+        input_tokens=128,
+        requested_max_output_tokens=None,
+        context_pool_tokens=32768,
+        configured_max_output_tokens=2048,
+    )
+
+    assert max_output == 2048
+    assert reservation == 128 + 2048
+
+
+def test_context_reservation_clamps_tight_remaining_context() -> None:
+    """When prompt leaves only a few tokens, both output and reservation clamp cleanly."""
+    max_output, reservation = _request_context_reservation(
+        input_tokens=32700,
+        requested_max_output_tokens=None,
+        context_pool_tokens=32768,
+        configured_max_output_tokens=None,
+    )
+
+    assert max_output == 68
+    assert reservation == 32768
 
 
 def test_context_reservation_allows_bounded_concurrent_requests() -> None:
