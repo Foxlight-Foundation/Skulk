@@ -138,14 +138,37 @@ async def test_managed_find_uses_one_store_owner_across_nodes(tmp_path: Path) ->
     worker = this_node(store_is_remote, upstream)
     try:
         async with worker_client(worker) as client:
-            assert (await send(client, "openface-source", enabled=True)).is_success
-            assert (await send(client, "find-page", offset=0)).json()[
-                "openface_search"
-            ] is True
+            initial = await send(client, "find-page", offset=0)
+            assert initial.json()["source_choice_pending"] is True
+            assert (
+                initial.json()["openface_tracker"]
+                is initial.json()["pirate_face_tracker"]
+                is False
+            )
+            assert (await send(client, "browse-sources", choice="all")).is_success
+            page = await send(client, "find-page", offset=0)
+            assert page.json()["source_choice_pending"] is False
+            assert page.json()["sovereign_swarm"] and page.json()["pirate_face_swarm"]
+            assert (
+                page.json()["openface_tracker"] and page.json()["pirate_face_tracker"]
+            )
+            assert (await send(client, "pirate-face-tracker", enabled=False)).is_success
+            assert (await send(client, "openface-tracker", enabled=False)).is_success
+            assert (await send(client, "openface-tracker", enabled=True)).is_success
         async with client_for(host) as local:
+            assert (await send(local, "find-page", offset=0)).json()[
+                "pirate_face_tracker"
+            ] is False
             assert (await send(local, "find-page", offset=0)).json()[
                 "openface_search"
             ] is True
+            assert (await send(local, "find-page", offset=0)).json()[
+                "openface_tracker"
+            ] is True
+            assert (await send(local, "openface-swarm", enabled=False)).is_success
+            assert (await send(local, "find-page", offset=0)).json()[
+                "openface_tracker"
+            ] is False
             assert (await send(local, "openface-source", enabled=False)).is_success
         async with worker_client(worker) as client:
             assert (await send(client, "find-page", offset=0)).json()[
