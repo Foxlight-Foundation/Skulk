@@ -19,15 +19,53 @@ on:
       - 'uv.lock'
       - '.python-version'
 
-# One build at a time, newest wins: without this, two quick dev pushes can
-# race and leave :latest pointing at the older commit if its build finishes
-# last.
-concurrency:
-  group: cuda-pod-image
-  cancel-in-progress: true
-
 jobs:
+  inputs:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.compare.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'push'
+        with:
+          fetch-depth: 2
+      - id: compare
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          # Compare the entire push, including multi-commit updates. Only the
+          # llama-cpp-python version from uv.lock enters the CUDA image.
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch || "$BEFORE" =~ ^0+$ ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$BEFORE"
+          fi
+          wheel_version() {
+            git show "$1:uv.lock" | sed -n '/^name = "llama-cpp-python"$/{n;s/^version = "\(.*\)"$/\1/p;}'
+          }
+          prior=$(wheel_version "$BEFORE")
+          current=$(wheel_version HEAD)
+          test -n "$current"
+          if git diff --quiet "$BEFORE" HEAD -- deployment/cuda/Dockerfile \
+              deployment/cuda/pod-start.sh deployment/cuda/pod-bootstrap.sh .python-version \
+              && [[ "$prior" == "$current" ]]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
   build-and-push:
+    needs: inputs
+    if: needs.inputs.outputs.changed == 'true'
+    # An unrelated dependency update must not cancel an actual image build.
+    concurrency:
+      group: cuda-pod-image
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     permissions:
       contents: read
