@@ -77,7 +77,7 @@ impl<V> BoundedLruMap<V> {
         V: Clone,
     {
         if let Some((value, last_used)) = self.entries.get(key) {
-            last_used.store(self.next_seq(), Ordering::Relaxed);
+            last_used.fetch_max(self.next_seq(), Ordering::Relaxed);
             return Some(value.clone());
         }
         None
@@ -274,11 +274,10 @@ fn session_config(
     // One link per peer. The access-control subject of a transport is fixed
     // when its first link forms, so no further link may ever join it.
     set(&mut zconfig, "transport/unicast/max_links", "1")?;
-    // Trim Zenoh's default per-core LinkTx thread pool and 1024-session
-    // preallocation; Skulk clusters are tens of nodes and one TX thread easily
-    // saturates TLS data-plane egress without spawning 4-8 idle OS threads.
+    // Trim Zenoh's default per-core LinkTx thread pool; Skulk clusters are
+    // tens of nodes and one TX thread easily saturates TLS data-plane egress
+    // without spawning 4-8 idle OS threads.
     set(&mut zconfig, "transport/link/tx/threads", "1")?;
-    set(&mut zconfig, "transport/unicast/max_sessions", "128")?;
 
     let authority = BASE64.encode(trust.authority_certificate_pem().as_bytes());
     let certificate = BASE64.encode(trust.member_certificate_pem().as_bytes());

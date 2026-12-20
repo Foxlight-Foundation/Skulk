@@ -11,7 +11,7 @@ use crate::networking::exception::{
 };
 use crate::pyclass;
 use libp2p::gossipsub::PublishError;
-use networking::swarm::{FromSwarm, ToSwarm, create_swarm};
+use networking::swarm::{FromSwarm, SwarmEventReceiver, ToSwarm, create_swarm};
 use networking::zenoh_session::{ZBytes, ZenohConfig, ZenohSession};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::{PyModule, PyModuleMethods as _};
@@ -130,12 +130,18 @@ mod exception {
     }
 }
 
+/// Dedicated bounds for inbound swarm events waiting for Python delivery:
+/// independent of the outbound command channel and capped by aggregate bytes
+/// so a stalled consumer cannot retain gigabytes of 8 MiB gossipsub frames.
+const SWARM_INBOUND_MAX_EVENTS: usize = 512;
+const SWARM_INBOUND_MAX_BYTES: usize = 64 * 1024 * 1024;
+
 #[gen_stub_pyclass]
 #[pyclass(name = "NetworkingHandle")]
 struct PyNetworkingHandle {
     // channels
     pub to_swarm: mpsc::Sender<ToSwarm>,
-    pub from_swarm: Arc<Mutex<mpsc::Receiver<FromSwarm>>>,
+    pub from_swarm: Arc<Mutex<SwarmEventReceiver>>,
     pub connected_peers: Arc<AtomicUsize>,
     pub driver: tokio::task::JoinHandle<()>,
 }
@@ -276,7 +282,11 @@ impl PyNetworkingHandle {
             listen_port,
         )
         .pyerr()?
-        .spawn_with_peer_count(Arc::clone(&connected_peers), MPSC_CHANNEL_SIZE);
+        .spawn_with_peer_count(
+            Arc::clone(&connected_peers),
+            SWARM_INBOUND_MAX_EVENTS,
+            SWARM_INBOUND_MAX_BYTES,
+        );
 
         Ok(Self {
             from_swarm: Arc::new(Mutex::new(from_swarm)),
@@ -301,14 +311,10 @@ impl PyNetworkingHandle {
         let Ok(mut rx) = self.from_swarm.try_lock() else {
             return Vec::new();
         };
-        let mut batch = Vec::new();
-        while batch.len() < limit {
-            match rx.try_recv() {
-                Ok(event) => batch.push(PyFromSwarm::from_swarm(py, event)),
-                Err(_) => break,
-            }
-        }
-        batch
+        rx.try_recv_many(limit)
+            .into_iter()
+            .map(|event| PyFromSwarm::from_swarm(py, event))
+            .collect()
     }
 
     #[gen_stub(skip)]
@@ -336,8 +342,7 @@ impl PyNetworkingHandle {
             let mut guard = from_swarm
                 .try_lock()
                 .map_err(|_| PyRuntimeError::new_err("called recv twice concurrently"))?;
-            let mut raw = Vec::with_capacity(limit.min(64));
-            let _ = guard.recv_many(&mut raw, limit).await;
+            let raw = guard.recv_many(limit).await;
             if raw.is_empty() {
                 return Err(PyErr::receiver_channel_closed());
             }

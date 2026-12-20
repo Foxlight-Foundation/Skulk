@@ -50,3 +50,21 @@ async def test_native_listener_snapshot_reports_reachable_assigned_ports(
         receiving.cancel()
         with suppress(asyncio.CancelledError):
             await receiving
+
+
+async def test_native_driver_reports_listener_and_subscribes_before_any_recv(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dedicated Swarm driver progresses listen_addresses() and subscribe() without recv()."""
+    monkeypatch.setenv("SKULK_LIBP2P_NAMESPACE", uuid4().hex)
+    identity = Keypair.generate()
+    network = NetworkingHandle(identity, [], 0)
+
+    async with asyncio.timeout(5):
+        addrs: list[str] = []
+        while not addrs:
+            addrs = await network.listen_addresses()
+            if not addrs:
+                await asyncio.sleep(0.01)
+        assert addrs
+        assert await network.gossipsub_subscribe("global_events") is True
