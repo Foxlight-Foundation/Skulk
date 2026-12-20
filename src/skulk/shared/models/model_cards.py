@@ -114,7 +114,8 @@ if TYPE_CHECKING:
 # whatever that generator got wrong (the fresh-fleet audit found exactly that:
 # pre-#652-fix cards forcing serial in-process llama_cpp over the served
 # engine).
-CARD_GENERATOR_REVISION: Final[int] = 5
+# Revision 6 corrects packed precision and backend selection with compiler 1.0.2.
+CARD_GENERATOR_REVISION: Final[int] = 6
 
 # kinda ugly...
 # TODO: load search path from config.toml
