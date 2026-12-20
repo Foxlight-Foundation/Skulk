@@ -345,6 +345,22 @@ it('releases the actions and gives the host reason when a stop or uninstall is r
   await act(async () => { await vi.waitFor(() => expect(posts).toHaveLength(2)); });
 });
 
+it('shows a refused stop even after a completed activation', async () => {
+  refuseWithdraw = true;
+  operation = { request: { operation_id: '1'.repeat(32), action: 'activate' }, state: 'complete', error_code: null };
+  runtime = { ...runtime, operation_id: '1'.repeat(32), operation_state: 'complete' };
+  await remount();
+  await act(async () => {
+    [...host.querySelectorAll('button')].find(item => item.getAttribute('aria-label') === 'Close')?.click();
+  });
+  const menu = host.querySelector('details')!;
+  await act(async () => { menu.open = true; });
+  await click('Stop plugin');
+  await contains('Nothing was changed. The host said: The installation changed since it was read.');
+  const action = [...host.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent === 'Stop plugin')!;
+  expect(action.disabled).toBe(false);
+});
+
 const strayId = 'managed.9598f7f0' + '0'.repeat(24);
 function strayInstall(): void {
   runtime = { plugin_id: strayId, release: null, selected_digest: null, selection_revision: 0, enabled: false, stale: true, error_code: null, operation_id: null, operation_state: null, service: null };
