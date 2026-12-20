@@ -5,7 +5,7 @@ description = "Skulk: distributed AI inference across heterogeneous clusters (Ap
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
-  "foxlight-card-compiler==1.0.0",
+  "foxlight-card-compiler @ https://wheels.foxlight.ai/wheels/foxlight_card_compiler-1.0.0-py3-none-any.whl#sha256=d206220b6b450fa72a9515477c9a493d383b280283683bf83f85eedad789d45f",
   # Qualified public native contracts; other artifact families refuse this profile.
   "skulk-capability-kernel==0.7.2; (sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and platform_machine == 'AMD64')",
   "aiofiles>=24.1.0",
@@ -180,7 +180,6 @@ llama-cpp = [
 members = ["bench"]
 
 [tool.uv.sources]
-foxlight-card-compiler = { path = "../foxlight-model-registry/packages/card-compiler", editable = true }
 # The bindings are a path source, not a workspace member: uv refuses an index
 # source for a workspace member, and Windows must take the published wheel.
 # Off Windows this resolves exactly as the member did (an editable build of
