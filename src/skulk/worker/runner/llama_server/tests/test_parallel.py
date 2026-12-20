@@ -510,6 +510,25 @@ def test_a_reply_that_cannot_grow_stops_before_the_pool_runs_out() -> None:
     assert runner._reserved_context_tokens == 0
 
 
+def test_growth_takes_a_partial_step_when_that_is_all_the_pool_has() -> None:
+    """A reply keeps going on whatever room is free, not only on a full step."""
+    runner = _budget_runner(16384)
+    lease = _ContextLease(1000, 5096, 16384)
+    other = _ContextLease(1000, 8904, 8904)
+    _admit(runner, "growing", lease)
+    _admit(runner, "other", other)
+    assert runner._reserved_context_tokens == 14000
+
+    assert runner._ensure_context_headroom(lease, 3900)
+    assert lease.reserved_tokens == 5096 + 2384
+    assert runner._reserved_context_tokens == 16384
+    assert not lease.awaiting_growth
+
+    runner._release_context_lease(lease)
+    runner._release_context_lease(other)
+    assert runner._reserved_context_tokens == 0
+
+
 def test_a_waiting_reply_is_served_before_new_admissions() -> None:
     """Room freed by a finished request goes to the running reply first."""
     runner = _budget_runner(16384)
