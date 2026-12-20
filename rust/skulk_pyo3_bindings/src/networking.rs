@@ -1,4 +1,3 @@
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -11,10 +10,9 @@ use crate::networking::exception::{
     PyAllQueuesFullError, PyMessageTooLargeError, PyNoPeersSubscribedToTopicError,
 };
 use crate::pyclass;
-use futures_lite::{Stream, StreamExt as _};
 use libp2p::gossipsub::PublishError;
-use networking::swarm::{FromSwarm, ToSwarm, create_swarm};
-use networking::zenoh_session::{ZenohConfig, ZenohSession};
+use networking::swarm::{FromSwarm, SwarmEventReceiver, ToSwarm, create_swarm};
+use networking::zenoh_session::{ZBytes, ZenohConfig, ZenohSession};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::{PyModule, PyModuleMethods as _};
 use pyo3::types::PyBytes;
@@ -132,13 +130,26 @@ mod exception {
     }
 }
 
+/// Dedicated bounds for inbound swarm events waiting for Python delivery:
+/// independent of the outbound command channel and capped by aggregate bytes
+/// so a stalled consumer cannot retain gigabytes of 8 MiB gossipsub frames.
+const SWARM_INBOUND_MAX_EVENTS: usize = 512;
+const SWARM_INBOUND_MAX_BYTES: usize = 64 * 1024 * 1024;
+
 #[gen_stub_pyclass]
 #[pyclass(name = "NetworkingHandle")]
 struct PyNetworkingHandle {
     // channels
     pub to_swarm: mpsc::Sender<ToSwarm>,
-    pub swarm: Arc<Mutex<Pin<Box<dyn Stream<Item = FromSwarm> + Send>>>>,
+    pub from_swarm: Arc<Mutex<SwarmEventReceiver>>,
     pub connected_peers: Arc<AtomicUsize>,
+    pub driver: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for PyNetworkingHandle {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
 }
 
 #[gen_stub_pyclass_complex_enum]
@@ -206,7 +217,7 @@ impl<'py> IntoPyObject<'py> for SwarmEvent {
 /// A data-plane sample on its way out of the runtime; see [`SwarmEvent`].
 struct ZenohSample {
     topic: String,
-    data: Vec<u8>,
+    data: ZBytes,
 }
 
 impl<'py> IntoPyObject<'py> for ZenohSample {
@@ -215,11 +226,25 @@ impl<'py> IntoPyObject<'py> for ZenohSample {
     type Error = PyErr;
 
     fn into_pyobject(self, py: Python<'py>) -> PyResult<Self::Output> {
+        let len = self.data.len();
+        let py_bytes = PyBytes::new_with(py, len, |buf| {
+            let mut offset = 0usize;
+            for slice in self.data.slices() {
+                let remaining = buf.len().saturating_sub(offset);
+                let take = slice.len().min(remaining);
+                let end = offset.saturating_add(take);
+                if let (Some(src), Some(dst)) = (slice.get(..take), buf.get_mut(offset..end)) {
+                    dst.copy_from_slice(src);
+                    offset = end;
+                }
+            }
+            Ok(())
+        })?;
         Bound::new(
             py,
             PyZenohMessage {
                 topic: self.topic,
-                data: PyBytes::new(py, &self.data).unbind(),
+                data: py_bytes.unbind(),
             },
         )
     }
@@ -250,19 +275,24 @@ impl PyNetworkingHandle {
         // create networking swarm (within tokio context!! or it crashes)
         let _guard = pyo3_async_runtimes::tokio::get_runtime().enter();
         let connected_peers = Arc::new(AtomicUsize::new(0));
-        let swarm = create_swarm(
+        let (from_swarm, driver) = create_swarm(
             identity,
             from_client,
             bootstrap_peers.unwrap_or_default(),
             listen_port,
         )
         .pyerr()?
-        .into_stream_with_peer_count(Arc::clone(&connected_peers));
+        .spawn_with_peer_count(
+            Arc::clone(&connected_peers),
+            SWARM_INBOUND_MAX_EVENTS,
+            SWARM_INBOUND_MAX_BYTES,
+        );
 
         Ok(Self {
-            swarm: Arc::new(Mutex::new(swarm)),
+            from_swarm: Arc::new(Mutex::new(from_swarm)),
             to_swarm,
             connected_peers,
+            driver,
         })
     }
 
@@ -273,14 +303,28 @@ impl PyNetworkingHandle {
         self.connected_peers.load(Ordering::Acquire) > 0
     }
 
+    /// Synchronously drain up to `limit` already-queued swarm events without
+    /// spawning a Tokio future or crossing the async bridge.
+    #[pyo3(signature = (limit=64))]
+    fn try_recv_many(&self, py: Python<'_>, limit: usize) -> Vec<PyFromSwarm> {
+        let limit = limit.max(1);
+        let Ok(mut rx) = self.from_swarm.try_lock() else {
+            return Vec::new();
+        };
+        rx.try_recv_many(limit)
+            .into_iter()
+            .map(|event| PyFromSwarm::from_swarm(py, event))
+            .collect()
+    }
+
     #[gen_stub(skip)]
     fn recv<'py>(&'py self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let swarm = Arc::clone(&self.swarm);
+        let from_swarm = Arc::clone(&self.from_swarm);
         future_into_py(py, async move {
-            swarm
+            from_swarm
                 .try_lock()
                 .map_err(|_| PyRuntimeError::new_err("called recv twice concurrently"))?
-                .next()
+                .recv()
                 .await
                 .ok_or(PyErr::receiver_channel_closed())
                 .map(SwarmEvent)
@@ -292,22 +336,17 @@ impl PyNetworkingHandle {
     #[gen_stub(skip)]
     #[pyo3(signature = (limit=64))]
     fn recv_many<'py>(&'py self, py: Python<'py>, limit: usize) -> PyResult<Bound<'py, PyAny>> {
-        let swarm = Arc::clone(&self.swarm);
+        let from_swarm = Arc::clone(&self.from_swarm);
         let limit = limit.max(1);
         future_into_py(py, async move {
-            let mut guard = swarm
+            let mut guard = from_swarm
                 .try_lock()
                 .map_err(|_| PyRuntimeError::new_err("called recv twice concurrently"))?;
-            let first = guard.next().await.ok_or(PyErr::receiver_channel_closed())?;
-            let mut batch = Vec::with_capacity(limit.min(64));
-            batch.push(SwarmEvent(first));
-            while batch.len() < limit {
-                match futures_lite::future::poll_once(guard.next()).await {
-                    Some(Some(event)) => batch.push(SwarmEvent(event)),
-                    _ => break,
-                }
+            let raw = guard.recv_many(limit).await;
+            if raw.is_empty() {
+                return Err(PyErr::receiver_channel_closed());
             }
-            Ok(batch)
+            Ok(raw.into_iter().map(SwarmEvent).collect::<Vec<_>>())
         })
     }
 
@@ -507,6 +546,21 @@ impl PyZenohHandle {
     async fn zenoh_connected_peer_count(&self) -> PyResult<usize> {
         let session = Arc::clone(&self.session);
         Ok(session.connected_peer_count().allow_threads_py().await)
+    }
+
+    /// Synchronously drain up to `limit` already-queued inbound samples without
+    /// spawning a Tokio future or crossing the async bridge.
+    #[pyo3(signature = (limit=64))]
+    fn try_recv_many<'py>(
+        &self,
+        py: Python<'py>,
+        limit: usize,
+    ) -> PyResult<Vec<Bound<'py, PyZenohMessage>>> {
+        let batch = self.session.try_recv_many(limit);
+        batch
+            .into_iter()
+            .map(|(topic, data)| ZenohSample { topic, data }.into_pyobject(py))
+            .collect()
     }
 
     /// Await the next inbound `(topic, data)` sample.
