@@ -135,8 +135,18 @@ function RuntimeControls({ runtime, installations, unavailable, nodes, details, 
     setNotice('');
     try {
       await withdraw({ action, pluginId: runtime.plugin_id, operationId: id, expectedRevision: runtime.selection_revision }).unwrap();
-    } catch {
-      setNotice(t('plugins.runtimeUncertain', 'The request did not return a confirmed result. Refresh operation status before taking another action.'));
+    } catch (error) {
+      // Only a 4xx is decided: the host refused, nothing was started, so the
+      // fence is released and the host's reason is shown. Anything else may
+      // have reached the host, so the fence stays until its status is read.
+      if (pluginRequestRefused(error) === null) {
+        setNotice(t('plugins.runtimeUncertain', 'The request did not return a confirmed result. Refresh operation status before taking another action.'));
+        return;
+      }
+      setSubmitted(null);
+      const detail = pluginRefusalDetail(error);
+      setNotice(detail ? `${t('plugins.runtime.withdrawRefused', 'Nothing was changed.')} ${t('plugins.hostSaid', 'The host said: {reason}', { reason: detail })}`
+        : t('plugins.runtime.withdrawRefusedGeneric', 'Nothing was changed. Check your access, then refresh its status.'));
     }
   };
   // Starting runs the release already selected again, with the permissions it
@@ -274,7 +284,7 @@ function RuntimeControls({ runtime, installations, unavailable, nodes, details, 
         ...(retryNeeded ? [{ id: 'retry', label: t('plugins.retryInstallMenu', 'Retry install'), disabled: unavailable, onSelect: retryInstall }] : []),
         { id: 'configure', label: t('plugins.configureSettings', 'Configure settings'), onSelect: openDetails },
         { id: 'release', label: t('plugins.runtime.chooseReleaseMenu', 'Choose another release…'), onSelect: openRelease },
-        { id: 'refresh', label: t('plugins.runtime.refreshStatus', 'Refresh status'), disabled: !operationId || operation.isFetching || busy, onSelect: () => { void operation.refetch(); } },
+        { id: 'refresh', label: t('plugins.runtime.refreshStatus', 'Refresh status'), disabled: !operationId || operation.isLoading || busy, onSelect: () => { void operation.refetch(); } },
         { id: 'disable', label: t('plugins.runtime.stop', 'Stop plugin'), separatorBefore: true, disabled: disableBlocked, onSelect: () => { setExpanded(true); void withdrawRuntime('disable'); } },
         { id: 'uninstall', label: t('plugins.uninstallMenu', 'Uninstall plugin…'), danger: true, disabled: uninstallBlocked, onSelect: () => { setExpanded(true); void withdrawRuntime('uninstall'); } },
         { id: 'purge', label: neverInstalled ? t('plugins.removeStoppedMenu', 'Remove this installation…') : t('plugins.purgeMenu', 'Remove uninstalled plugin…'), danger: true, disabled: !removable || pending || busy || unavailable, onSelect: () => { setRemovalArmed(true); setExpanded(true); } },
@@ -339,7 +349,7 @@ function RuntimeControls({ runtime, installations, unavailable, nodes, details, 
             <dt>{t('plugins.runtimeOperation', 'Local operation')}</dt>
             <dd><FactValue>
               <span role="status">{operationId ? stateLabel : t('plugins.runtime.noOperation', 'None')}</span>
-              {operationId ? <Button type="button" variant="outline" size="sm" disabled={operation.isFetching || busy} onClick={() => void operation.refetch()}>{t('plugins.runtime.refreshStatus', 'Refresh status')}</Button> : null}
+              {operationId ? <Button type="button" variant="outline" size="sm" disabled={operation.isLoading || busy} onClick={() => void operation.refetch()}>{t('plugins.runtime.refreshStatus', 'Refresh status')}</Button> : null}
             </FactValue></dd>
           </Facts>
           <Muted>{t('plugins.runtime.retainedData', 'Stop plugin and Uninstall both keep its settings, credentials, records and recovery files, so starting or reinstalling it later picks up where it left off. Uninstalling is not a data purge: to delete everything it kept, uninstall it, then choose Remove everything.')}</Muted>
