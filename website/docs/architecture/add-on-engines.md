@@ -172,6 +172,12 @@ an intact, compatible earlier build available to its existing placement.
 Ambiguous ownership, damaged files or a revocation of the requested build
 still prevent launch.
 
+For a profiled placement the worker must have observed a successful load
+for that same live instance. It checks current reader and pin evidence and
+both installed digests before reopening the retained generation. This
+local observation expires when the placement or worker is replaced.
+First loads and activations still require the current selection.
+
 A device target the node could not detect is treated as unknown, not as a
 mismatch: the engine's own start-up is the final check. Nothing here is a list
 of tested hardware.

@@ -427,6 +427,196 @@ def test_production_profile_dispatch(
         check()
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "active",
+        "revoked_winner",
+        "first_launch",
+        "failed_load",
+        "replaced",
+        "revoked_retained",
+        "missing_held",
+        "missing_ack",
+        "new_pin",
+        "changed_catalog",
+        "retired",
+        "changed_conditions",
+        "different_pointer",
+    ],
+)
+async def test_worker_recreates_only_a_successfully_loaded_profile(
+    store: _Store, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Exercise the worker's initial dispatch, local ready proof and retry after an update."""
+    from unittest.mock import AsyncMock
+
+    import skulk.worker.main as worker_main
+    from skulk.engines.load_results import EngineLoadResults
+    from skulk.provisioning.engine_install import active_engine_generation
+    from skulk.shared.types.tasks import LoadModel
+    from skulk.shared.types.worker.runners import (
+        RunnerFailed,
+        RunnerLoading,
+        RunnerReady,
+    )
+    from skulk.worker.plan import _create_runner
+    from skulk.worker.runner.runner_supervisor import RunnerSupervisor
+    from skulk.worker.tests.unittests.test_engine_package_operations import _worker
+
+    directory = tmp_path / "model"
+    directory.mkdir()
+    catalog = _target(directory)
+    (card,) = registry_model_cards(catalog)
+    trust = store.trust
+    monkeypatch.setattr(profile_authority, "current_engine_catalog", lambda: catalog)
+    monkeypatch.setattr(inventory, "get_skulk_version", lambda: _HOST.skulk_version)
+    monkeypatch.setattr(on_demand, "get_skulk_version", lambda: _HOST.skulk_version)
+    monkeypatch.setattr(on_demand, "current_platform", lambda: _HOST.platform)
+    monkeypatch.setattr(on_demand, "retained_engine_trust_or_none", lambda: trust)
+    monkeypatch.setattr(
+        facts, "known_node_facts", lambda: make_facts(platform="linux", gpus=(STRIX,))
+    )
+
+    def path(*_args: object) -> Path:
+        return directory
+
+    monkeypatch.setattr(request, "build_model_path", path)
+    monkeypatch.setattr(worker_main, "build_model_path", path)
+    monkeypatch.setattr(
+        worker_main, "_require_installed_artifact_for_load", AsyncMock()
+    )
+    old = store.build(1, _descriptor())
+    new = store.build(2, _descriptor(option_defaults={"slots": 7}))
+    planner = store.planner(old, new)
+    old.stage(store.root)
+    old.activate(store.root)
+    topology = Topology()
+    topology.add_node(_NODE)
+    report = inventory.node_engine_package_report(root=store.root)
+    initial = NodeResources(
+        backends=frozenset({_TAG}),
+        engine_packages=report.packages,
+        engine_builds=report.builds,
+        engine_memory_settings={_TAG: engine_package_memory_settings(1024**2)},
+    )
+    view = register_test_reader(monkeypatch, _NODE, initial, int(time.time()))
+    (instance,) = place_instance(
+        place_instance_command(card),
+        topology,
+        {},
+        {_NODE: planner.memory},
+        {_NODE: planner.network},
+        node_resources=view.node_resources,
+        node_vram={_NODE: Memory.from_gb(64)},
+    ).values()
+    worker, _ = _worker(tmp_path)
+    worker.node_id = _NODE
+    worker._engine_packages_root = store.root
+    worker._telemetry_view = view
+    worker._engine_load_results = EngineLoadResults()
+    key = instance.instance_id
+    worker.state = State(topology=topology, instances={key: instance})
+    monkeypatch.setattr(
+        worker, "_engine_package_stated_need", AsyncMock(return_value=None)
+    )
+
+    def fit(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(worker, "_local_shard_fit_error", fit)
+    start = AsyncMock()
+    monkeypatch.setattr(RunnerSupervisor, "start_task", start)
+
+    def create() -> RunnerSupervisor:
+        task = _create_runner(_NODE, worker.runners, worker.state.instances)
+        assert task
+        runner = object.__new__(RunnerSupervisor)
+        runner.bound_instance = task.bound_instance
+        runner.shard_metadata = task.bound_instance.bound_shard
+        runner.status = RunnerLoading()
+        assert runner.shard_metadata.resolved_engine_build == old.digest
+        worker.runners[task.bound_instance.bound_runner_id] = runner
+        return runner
+
+    if case != "first_launch":
+        first = create()
+        await worker._start_runner_task(LoadModel(instance_id=key))
+        start.assert_awaited_once()
+        first._note_load_end(
+            RunnerFailed(error_message="refused")
+            if case == "failed_load"
+            else RunnerReady()
+        )
+        worker._note_engine_package_loads()
+        worker.runners.clear()
+        start.reset_mock()
+
+    new.stage(store.root)
+    new.activate(store.root)
+    if case in ("revoked_winner", "revoked_retained"):
+        revoked = old if case == "revoked_retained" else new
+        trust = trust.model_copy(update={"revoked_artifacts": (revoked.digest,)})
+    report = inventory.node_engine_package_report(root=store.root)
+    (package,) = report.packages
+    if case == "missing_held":
+        package = package.model_copy(update={"installed_builds": (new.digest,)})
+    elif case == "missing_ack":
+        package = package.model_copy(update={"pin_revision": 1})
+    elif case == "new_pin":
+        pin = EnginePackagePin(
+            node_id=_NODE,
+            engine_id=_ENGINE,
+            lane="rocm",
+            revision=1,
+            pinned_build=new.digest,
+        )
+        worker.state = worker.state.model_copy(
+            update={"engine_package_pins": {_NODE: {pin.slot: pin}}}
+        )
+    elif case == "changed_catalog":
+        catalog = _target(directory, width=2560)
+    elif case == "replaced":
+        worker.state = worker.state.model_copy(
+            update={"instances": {key: instance.model_copy()}}
+        )
+    row = initial.model_copy(
+        update={"engine_packages": (package,), "engine_builds": report.builds}
+    )
+    if case == "changed_conditions":
+        row = row.model_copy(update={"hardware_classes": frozenset({"different"})})
+    if case == "different_pointer":
+        row = initial
+    view.apply(
+        NodeTelemetry(node_id=_NODE, info=view.profile_readers.advertise(_NODE, row))
+    )
+    if case == "retired":
+        view.prune(_NODE)
+    if case in ("active", "revoked_winner"):
+        retained = installed_engine_generation(
+            _ENGINE, "rocm", old.digest, root=store.root
+        )
+        with pytest.raises(ValueError, match="inputs_changed"):
+            check_worker_profile(
+                instance,
+                _NODE,
+                retained,
+                active=new.digest,
+                state=worker.state,
+                telemetry=view,
+                activating=True,
+                previous_load=instance,
+            )
+    retry = create()
+    await worker._start_runner_task(LoadModel(instance_id=key))
+    assert active_engine_generation(_ENGINE, "rocm", root=store.root) == new.digest
+    if case in ("active", "revoked_winner"):
+        start.assert_awaited_once()
+    else:
+        start.assert_not_awaited()
+        assert isinstance(retry.status, RunnerFailed)
+
+
 def test_profile_runtime_evidence(
     store: _Store, monkeypatch: pytest.MonkeyPatch
 ) -> None:

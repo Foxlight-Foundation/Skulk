@@ -38,6 +38,7 @@ from skulk.shared.models.model_cards import (
 from skulk.shared.profile_readers import PROFILE_READER as PROFILE_READER
 from skulk.shared.topology import Topology
 from skulk.shared.types.common import NodeId
+from skulk.shared.types.engine_packages import NodeEnginePackage
 from skulk.shared.types.engine_pins import EnginePackagePinMap, engine_pin_slot
 from skulk.shared.types.profiling import NodeResources
 from skulk.shared.types.state import State
@@ -89,6 +90,30 @@ def readers_ready(
     return reader_deadline(topology, resources, int(time.time())) is not None
 
 
+def _acknowledged_lane(
+    node: NodeId,
+    row: NodeResources,
+    tag: str,
+    digest: str,
+    pins: EnginePackagePinMap | None,
+) -> NodeEnginePackage | None:
+    packages = [p for p in row.engine_packages if p.backend_tag == tag]
+    roster = row.reader_roster
+    if not roster or len(packages) != 1:
+        return None
+    package = packages[0]
+    slot = engine_pin_slot(package.engine_id, package.lane)
+    pin = pins.get(node, {}).get(slot) if pins else None
+    if (
+        roster.needs_rebind(node, slot, pins)
+        or package.pinned_build != (pin.pinned_build if pin else None)
+        or package.pinned_build not in (None, digest)
+        or package.pin_revision != (pin.revision if pin else 0)
+    ):
+        return None
+    return package
+
+
 def acknowledged_package(
     node: NodeId,
     row: NodeResources,
@@ -97,24 +122,47 @@ def acknowledged_package(
     pins: EnginePackagePinMap | None,
 ) -> bool:
     """Require the actual worker report, including a same-digest pin or clear."""
-    packages = [p for p in row.engine_packages if p.backend_tag == tag]
-    roster = row.reader_roster
-    if not roster or len(packages) != 1:
+    package = _acknowledged_lane(node, row, tag, digest, pins)
+    if package is None:
         return False
-    package = packages[0]
-    slot = engine_pin_slot(package.engine_id, package.lane)
-    pin = pins.get(node, {}).get(slot) if pins else None
     offered = tag in row.on_demand_backends
     effective = (row.installable_engine_builds if offered else row.engine_builds).get(
         tag
     )
     return (
-        not roster.needs_rebind(node, slot, pins)
-        and package.status == ("offered" if offered else "active")
+        package.status == ("offered" if offered else "active")
         and package.build == effective == digest
-        and package.pinned_build == (pin.pinned_build if pin else None)
-        and package.pinned_build in (None, digest)
-        and package.pin_revision == (pin.revision if pin else 0)
+    )
+
+
+def _retained_load_acknowledged(
+    node: NodeId,
+    row: NodeResources,
+    installed: InstalledEngine,
+    active: str,
+    pins: EnginePackagePinMap,
+) -> bool:
+    """Check an already loaded generation without borrowing the winner's descriptor."""
+    claims = installed.claims
+    tag = claims.backend_tag
+    lane = _acknowledged_lane(node, row, tag, installed.digest, pins)
+    if (
+        lane is None
+        or (lane.engine_id, lane.lane) != (claims.engine_id, claims.lane)
+        or tag in row.on_demand_backends
+        or installed.digest not in lane.installed_builds
+        or active not in lane.installed_builds
+    ):
+        return False
+    if lane.status == "active":
+        return lane.build == row.engine_builds.get(tag) == active
+    # A revoked winner has no advertised digest. The worker independently
+    # read its pointer and verified the retained generation on disk.
+    return (
+        lane.status == "unusable"
+        and lane.problem == "artifact_revoked"
+        and lane.build is None
+        and tag not in row.engine_builds
     )
 
 
@@ -326,8 +374,13 @@ def check_worker_profile(
     state: State,
     telemetry: TelemetryView | None,
     activating: bool,
+    previous_load: Instance | None = None,
 ) -> None:
-    """Reject stale authorization immediately before pointer commit and load."""
+    """Reject stale authorization immediately before pointer commit and load.
+
+    Only a worker's own successful load of this exact live placement can
+    authorize a replacement runner to reopen a retained generation.
+    """
     from skulk.engines.compatibility import node_conditions_for_backend
     from skulk.engines.compatibility_profiles import (
         has_profile_requirement,
@@ -375,26 +428,37 @@ def check_worker_profile(
         or not readers_ready(state.topology, telemetry.node_resources)
         or node_id not in telemetry.node_resources
         or not telemetry.profile_readers.local_reader(node_id)
-        or not acknowledged_package(
-            node_id,
-            telemetry.node_resources[node_id],
-            claims.backend_tag,
-            installed.digest,
-            state.engine_package_pins,
-        )
         or host is None
         or engine_host_refusal(package_requirements(claims), host)
         or facts is None
         or not profile_runtime_ready(descriptor, claims.lane, facts)
         or stamp.pin_revision != (pin.revision if pin else 0)
         or stamp.pinned_build != pinned
-        or pinned is None
-        and active != installed.digest
-        and (not activating or active is not None)
         or stamp.conditions
         != node_conditions_for_backend(
             telemetry.node_resources[node_id], claims.backend_tag
         )
+    ):
+        raise ValueError("worker_inputs_changed")
+    row = telemetry.node_resources[node_id]
+    if (
+        not activating
+        and previous_load is instance
+        and state.instances.get(instance.instance_id) is instance
+        and pinned is None
+        and active is not None
+        and active != installed.digest
+    ):
+        if not _retained_load_acknowledged(
+            node_id, row, installed, active, state.engine_package_pins
+        ):
+            raise ValueError("worker_inputs_changed")
+    elif not acknowledged_package(
+        node_id, row, claims.backend_tag, installed.digest, state.engine_package_pins
+    ) or (
+        pinned is None
+        and active != installed.digest
+        and (not activating or active is not None)
     ):
         raise ValueError("worker_inputs_changed")
     trust = retained_engine_trust_or_none()

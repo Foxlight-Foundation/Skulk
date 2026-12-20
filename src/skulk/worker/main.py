@@ -1864,6 +1864,9 @@ class Worker:
         # Process-wide, so what this node learned about its engine package
         # builds survives the worker being replaced at an election change.
         self._engine_load_results: EngineLoadResults = PROCESS_ENGINE_LOAD_RESULTS
+        # A replicated placement exists before the first load. Only a local
+        # success can distinguish runner recreation from a delayed launch.
+        self._loaded_profiles: dict[InstanceId, Instance] = {}
         self._last_node_resources: NodeResources | None = None
         self._engine_updates: EngineUpdateService = PROCESS_ENGINE_UPDATES
         self._engine_packages_root: Path | None = None
@@ -1895,6 +1898,23 @@ class Worker:
             else getattr(self, "_last_node_resources", None)
         )
         changed = False
+        for supervisor in self.runners.values():
+            shard = supervisor.shard_metadata
+            observed = supervisor.load_observation
+            if (
+                isinstance(shard, (PipelineShardMetadata, TensorShardMetadata))
+                and shard.engine_profile is not None
+                and observed is not None
+                and observed.outcome == "loaded"
+            ):
+                bound = supervisor.bound_instance
+                instance = bound.instance
+                if (
+                    bound.bound_node_id == self.node_id
+                    and bound.bound_shard is shard
+                    and self.state.instances.get(instance.instance_id) is instance
+                ):
+                    self._loaded_profiles[instance.instance_id] = instance
         for tag, result in engine_package_load_results(
             self.runners, node_resources=effective_resources
         ):
@@ -5472,6 +5492,9 @@ class Worker:
             # let a lingering instance re-trip and re-send FailInstance), so
             # this is where dead-instance keys are reclaimed.
             self._crash_breaker.retain(self.state.instances)
+            for key, loaded in tuple(self._loaded_profiles.items()):
+                if self.state.instances.get(key) is not loaded:
+                    del self._loaded_profiles[key]
             self._refresh_in_use_markers()
             self._terminal_load_failures_handled.intersection_update(
                 self.state.instances
@@ -7026,6 +7049,8 @@ class Worker:
                             active_engine_generation,
                         )
 
+                        previous_load = self._loaded_profiles.get(task.instance_id)
+
                         def check_profile() -> None:
                             root = (
                                 self._worker_engine_packages_root()
@@ -7052,6 +7077,7 @@ class Worker:
                                     state=self.state,
                                     telemetry=self._telemetry_view,
                                     activating=False,
+                                    previous_load=previous_load,
                                 )
                             except Exception as error:
                                 raise PermissionError(
@@ -7105,8 +7131,16 @@ class Worker:
                     engine_estimate = await self._engine_package_stated_need(
                         instance, shard
                     )
+                    current = self.state.instances.get(task.instance_id)
                     if (
-                        self.state.instances.get(task.instance_id) != instance
+                        current != instance
+                        or (
+                            shard.engine_profile is not None
+                            and (
+                                current is not instance
+                                or runner.bound_instance.instance is not instance
+                            )
+                        )
                         or self.runners.get(runner_id) is not runner
                     ):
                         # The placement changed while the engine was being
