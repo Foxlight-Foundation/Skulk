@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import stat
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -76,7 +77,11 @@ class PreservationJournal:
     """One private owner, bounded job display and permanent replay reservations."""
 
     def __init__(self, root: Path) -> None:
-        # POSIX-only module, imported at use so this module loads on Windows.
+        # A Windows client can still forward to the store owner in its cluster.
+        # Only the machine opening the local journal needs POSIX file locks.
+        if sys.platform == "win32":
+            raise PreservationHostError("preservation_requires_posix_store")
+
         import fcntl
 
         secure_directory(root)

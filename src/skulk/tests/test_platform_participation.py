@@ -1,6 +1,7 @@
 """Platform participation, election candidacy, and Windows import/TUF guards."""
 
 import ast
+import sys
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ from skulk.main import (
     apply_platform_participation,
     is_master_candidate,
 )
+from skulk.store.preservation_journal import PreservationHostError, PreservationJournal
 
 _POSIX_ONLY_MODULES = frozenset({"fcntl", "grp", "pwd", "resource", "termios"})
 
@@ -121,3 +123,15 @@ def test_no_module_uses_the_tuf_client_that_needs_a_symbolic_link() -> None:
                 offenders.append(str(source.relative_to(package_root)))
 
     assert offenders == []
+
+
+def test_windows_store_refuses_local_preservation_before_writing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root = tmp_path / "preservation"
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "platform", "win32")
+        with pytest.raises(PreservationHostError) as refusal:
+            PreservationJournal(root)
+    assert refusal.value.code == "preservation_requires_posix_store"
+    assert not root.exists()
