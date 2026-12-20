@@ -86,6 +86,9 @@ function RuntimeControls({ runtime, installations, unavailable, nodes, details, 
   // A decided refusal to start is shown on its own: no operation was created,
   // so the last completed one must not hide it.
   const [startRefusal, setStartRefusal] = useState('');
+  // A refused stop or uninstall is shown on its own for the same reason: the
+  // fence is released, so the last completed operation would hide a notice.
+  const [withdrawRefusal, setWithdrawRefusal] = useState('');
   const [withdraw, withdrawing] = useWithdrawManagedRuntimeMutation();
   const [activate, activating] = useActivateRuntimeReleaseMutation();
   const [recover, recovering] = useRecoverManagedOperationMutation();
@@ -133,6 +136,8 @@ function RuntimeControls({ runtime, installations, unavailable, nodes, details, 
     const id = randomHex32();
     setSubmitted(id);
     setNotice('');
+    setStartRefusal('');
+    setWithdrawRefusal('');
     try {
       await withdraw({ action, pluginId: runtime.plugin_id, operationId: id, expectedRevision: runtime.selection_revision }).unwrap();
     } catch (error) {
@@ -145,7 +150,7 @@ function RuntimeControls({ runtime, installations, unavailable, nodes, details, 
       }
       setSubmitted(null);
       const detail = pluginRefusalDetail(error);
-      setNotice(detail ? `${t('plugins.runtime.withdrawRefused', 'Nothing was changed.')} ${t('plugins.hostSaid', 'The host said: {reason}', { reason: detail })}`
+      setWithdrawRefusal(detail ? `${t('plugins.runtime.withdrawRefused', 'Nothing was changed.')} ${t('plugins.hostSaid', 'The host said: {reason}', { reason: detail })}`
         : t('plugins.runtime.withdrawRefusedGeneric', 'Nothing was changed. Check your access, then refresh its status.'));
     }
   };
@@ -157,6 +162,7 @@ function RuntimeControls({ runtime, installations, unavailable, nodes, details, 
     setSubmitted(id);
     setNotice('');
     setStartRefusal('');
+    setWithdrawRefusal('');
     try {
       await activate({ pluginId: runtime.plugin_id, operationId: id, expectedRevision: runtime.selection_revision, runtimeDigest: runtime.selected_digest, rollback: false, acceptPermissions: false }).unwrap();
     } catch (error) {
@@ -329,6 +335,7 @@ function RuntimeControls({ runtime, installations, unavailable, nodes, details, 
         {purgeNotice ? <Notice $problem role="status">{purgeNotice}</Notice> : null}
         {notice && state !== 'complete' ? <Notice role="status">{notice}</Notice> : null}
         {startRefusal ? <Notice $problem role="status">{startRefusal}</Notice> : null}
+        {withdrawRefusal ? <Notice $problem role="status">{withdrawRefusal}</Notice> : null}
       </Section>
       <Section>
         <DetailsToggle type="button" variant="outline" size="sm" $open={detailsOpen} aria-expanded={detailsOpen} aria-controls={`${runtime.plugin_id}-details`} onClick={() => setDetailsOpen(!detailsOpen)}>
