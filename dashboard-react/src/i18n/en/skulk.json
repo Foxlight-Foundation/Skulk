@@ -1355,6 +1355,8 @@
   "plugins.runtimeStale": "Service health is stale or unavailable.",
   "plugins.runtimeStatusUnknown": "Status unavailable",
   "plugins.runtimeUncertain": "The request did not return a confirmed result. Refresh operation status before taking another action.",
+  "plugins.runtime.withdrawRefused": "Nothing was changed.",
+  "plugins.runtime.withdrawRefusedGeneric": "Nothing was changed. Check your access, then refresh its status.",
   "plugins.save": "Save settings",
   "plugins.saveBeforeTurningOff": "Save or discard your changes before turning it off.",
   "plugins.saveBeforeTurningOn": "Save or discard your changes before turning it on.",

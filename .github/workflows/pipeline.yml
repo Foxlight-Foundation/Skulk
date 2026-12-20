@@ -182,6 +182,10 @@ jobs:
         working-directory: dashboard-react
         run: npm run test
 
+      - name: Run dashboard WebKit phone tests
+        working-directory: dashboard-react
+        run: npm run test:webkit
+
   windows-management-node:
     # A Windows node installs the published bindings wheel, imports the full
     # node entry point, and runs the Windows-specific platform, GPU/DXGI,
