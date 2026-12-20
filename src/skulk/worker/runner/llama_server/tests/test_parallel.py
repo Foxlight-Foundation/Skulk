@@ -13,8 +13,8 @@ from anyio import WouldBlock
 from skulk.shared.types.tasks import TaskId
 from skulk.worker.runner.llama_server.runner import (
     _UNBOUNDED_OUTPUT_RESERVATION_TOKENS,
-    _ContextLease,
     Runner,
+    _ContextLease,
     _effective_server_parallel,
     _llama_server_parallel,
     _request_context_reservation,
