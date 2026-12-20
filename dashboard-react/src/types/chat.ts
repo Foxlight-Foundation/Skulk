@@ -73,6 +73,7 @@ export interface ChatMessage {
   generatedImages?: string[];
   ttftMs?: number;
   tps?: number;
+  finishReason?: string;
   tokens?: Array<{
     token: string;
     probability: number;

@@ -1,15 +1,15 @@
 """Hugging Face repository and GGUF filename search helpers."""
 
+from __future__ import annotations
+
 import re
+from collections.abc import Iterable
 from functools import lru_cache
 from pathlib import PurePosixPath
-from typing import cast
+from typing import TYPE_CHECKING, Any, cast
 
-from huggingface_hub import (
-    ModelInfo,
-    hf_hub_download,  # pyright: ignore[reportUnknownVariableType]
-    list_models,
-)
+if TYPE_CHECKING:
+    from huggingface_hub import ModelInfo
 
 from skulk.api.types import GgufQuantOption, HuggingFaceSearchResult
 from skulk.shared.models.model_cards import (
@@ -17,6 +17,23 @@ from skulk.shared.models.model_cards import (
     gguf_weight_siblings,
     is_companion_gguf,
 )
+
+
+def list_models(*args: Any, **kwargs: Any) -> Iterable[ModelInfo]:  # pyright: ignore[reportAny]
+    """Lazy wrapper around ``huggingface_hub.list_models``."""
+    from huggingface_hub import list_models as _hf_list_models
+
+    return _hf_list_models(*args, **kwargs)
+
+
+def hf_hub_download(repo_id: str, filename: str) -> str:
+    """Lazy wrapper around ``huggingface_hub.hf_hub_download``."""
+    from huggingface_hub import (
+        hf_hub_download as _hf_hub_download,  # pyright: ignore[reportUnknownVariableType]
+    )
+
+    return _hf_hub_download(repo_id, filename)
+
 
 _GGUF_EXTENSION = ".gguf"
 _GGUF_SHARD_SUFFIX = re.compile(r"-\d{5}-of-\d{5}$", re.IGNORECASE)
@@ -324,8 +341,8 @@ def search_hugging_face_models(
     inspected_repositories: set[str] = set()
     exact_matches: dict[str, tuple[ModelInfo, str]] = {}
     for term in _gguf_repository_search_terms(filename):
-        remaining_candidates = (
-            _MAX_FILENAME_SEARCH_CANDIDATES - len(inspected_repositories)
+        remaining_candidates = _MAX_FILENAME_SEARCH_CANDIDATES - len(
+            inspected_repositories
         )
         if remaining_candidates <= 0:
             break

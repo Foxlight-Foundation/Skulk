@@ -709,9 +709,14 @@ generation by aggregate token reservations. It asks llama-server's
 chat-completion token-count endpoint for the exact rendered prompt length,
 adds the request's maximum output, and queues the request FIFO until that
 reservation fits. FIFO ordering prevents a large reservation from starving
-behind a sustained stream of later small ones. An omitted `max_tokens` receives
-Skulk's normal 4096-token default; if token counting is unavailable, the request
-reserves the whole pool and runs alone instead of risking an underestimate.
+behind a sustained stream of later small ones. When `max_tokens` is omitted,
+generation may use the full remaining context window (unless capped by
+`SKULK_MAX_OUTPUT_TOKENS` / `SKULK_MAX_TOKENS`), while upfront unified-KV
+admission reserves exact rendered input plus up to 4096 output tokens so
+concurrent slots are not serialized by a single open-ended request; explicit
+`max_tokens` reserves exact input plus `max_tokens`, and if token counting is
+unavailable, the request reserves the whole pool and runs alone instead of
+risking an underestimate.
 Thus the shipped 16-slot ceiling supports concurrent bounded traffic without
 allowing a burst of long requests to exhaust and terminate the server.
 `SKULK_LLAMA_SERVER_PARALLEL=1` remains an explicit serial-isolation option.
@@ -742,11 +747,13 @@ take precedence: `SKULK_KV_CACHE_BACKEND=mlx_quantized` with
 `SKULK_KV_CACHE_BITS` (`2`, `3`, `4`, `6`, or `8`) runs MLX with
 `BatchableQuantizedKVCache` / `BatchQuantizedKVCache`
 (`src/skulk/worker/engines/mlx/batch_quantized_cache.py`), preserving full
-`BatchGenerator` continuous batching and `KVPrefixCache` reuse (and
-single-rank `SkulkBatchGenerator` batches/interleaves text prefill via
-`PromptProcessingBatch` across `KVCache`, `BatchableQuantizedKVCache`, and
-hybrid `ArraysCache` + KV models, including VLM-card text-only requests,
-non-zero temperature, and `repetition_penalty`);
+`BatchGenerator` continuous batching and `KVPrefixCache` reuse (bounded in
+entry count by `SKULK_PREFIX_CACHE_MAX_ENTRIES`, default `32`, alongside the
+memory-pressure eviction threshold, and keeping assistant-turn prompt prefixes
+warm for multi-turn chat; single-rank `SkulkBatchGenerator` batches/interleaves
+text prefill via `PromptProcessingBatch` across `KVCache`,
+`BatchableQuantizedKVCache`, and hybrid `ArraysCache` + KV models, including
+VLM-card text-only requests, non-zero temperature, and `repetition_penalty`);
 `SKULK_LLAMA_SERVER_KV_CACHE_TYPE`
 (`f16` default, `q8_0`, or `q4_0`) flows through `NodeResources.llama_server_settings`
 into placement/load-guard `per_token_kv_bytes` and launches `llama-server` with

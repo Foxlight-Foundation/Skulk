@@ -536,7 +536,7 @@ class SequentialGenerator(InferenceGenerator):
 
             self.agree_on_tasks()
 
-        tokens_since_cancel_check = self.check_for_cancel_every
+        tokens_since_cancel_check = 0
 
         def on_generation_token() -> None:
             nonlocal tokens_since_cancel_check
@@ -1032,7 +1032,7 @@ class BatchGenerator(InferenceGenerator):
 
             self.agree_on_tasks()
 
-        tokens_since_cancel_check = self.check_for_cancel_every
+        tokens_since_cancel_check = 0
 
         def on_generation_token() -> None:
             nonlocal tokens_since_cancel_check

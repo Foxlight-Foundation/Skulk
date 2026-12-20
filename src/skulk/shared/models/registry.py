@@ -3,11 +3,13 @@
 import hashlib
 import json
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, Self, cast
 
+import msgspec
 from filelock import FileLock
 
 # python-tuf points root.json at the trusted root with a symbolic link, which an
@@ -24,7 +26,10 @@ from pydantic import (
 )
 from tuf.ngclient.urllib3_fetcher import Urllib3Fetcher
 
-from skulk.shared.models.registry_gguf_metadata import RegistryGgufMetadata
+from skulk.shared.models.registry_gguf_metadata import (
+    RegistryGgufArtifactMetadata,
+    RegistryGgufMetadata,
+)
 
 EMBEDDED_REGISTRY_ROOT = Path(__file__).with_name("model_registry_root.json")
 """Newest public TUF trust root shipped in the package; every refresh starts here.
@@ -308,9 +313,7 @@ class RegistryCardMetadata(BaseModel):
     model_config = ConfigDict(frozen=True, strict=True, extra="ignore")
 
     provenance: Literal["foxlight", "agent", "community"]
-    license: str | None = Field(
-        default=None, pattern=r"^[a-z0-9][a-z0-9.+-]{0,63}$"
-    )
+    license: str | None = Field(default=None, pattern=r"^[a-z0-9][a-z0-9.+-]{0,63}$")
     """The licence the artifact's repository declares, as a lowercase
     SPDX-style or Hugging Face identifier (``apache-2.0``, ``llama3.2``).
     Descriptive only: Skulk never enforces it."""
@@ -350,12 +353,12 @@ class RegistryCapabilityClaim(BaseModel):
     scope: Literal["model", "artifact"] = Field(
         description="Whether the claim describes the model or selected artifact."
     )
-    status: Literal[
-        "claimed", "observed", "complete", "incomplete", "unknown"
-    ] = Field(description="Evidence state without an engine-support implication.")
-    source: Literal[
-        "upstream_structured", "artifact_manifest", "agent_analysis"
-    ] = Field(description="Evidence channel that produced the claim.")
+    status: Literal["claimed", "observed", "complete", "incomplete", "unknown"] = Field(
+        description="Evidence state without an engine-support implication."
+    )
+    source: Literal["upstream_structured", "artifact_manifest", "agent_analysis"] = (
+        Field(description="Evidence channel that produced the claim.")
+    )
     confidence: float = Field(
         ge=0, le=1, description="Source confidence from zero through one."
     )
@@ -585,9 +588,7 @@ class RegistryEngineSupport(BaseModel):
                 seen.add(cursor.claim_id)
                 next_claim = claims_by_id.get(cursor.supersedes_claim_id)
                 if next_claim is None:
-                    raise ValueError(
-                        "superseded engine-support claim does not exist"
-                    )
+                    raise ValueError("superseded engine-support claim does not exist")
                 cursor = next_claim
         active_keys = [
             self._support_key(claim)
@@ -667,6 +668,36 @@ class _TrustedTargetsMetadataVersion(BaseModel):
     model_config = ConfigDict(frozen=True, strict=True, extra="ignore")
 
     signed: _TrustedTargetsSignedVersion
+
+
+class _RegistryCatalogHeader(BaseModel):
+    """Top-level catalog fields validated before streaming cards one by one."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+
+    schema_version: Literal[2]
+    snapshot_id: str = Field(min_length=1, max_length=120)
+    generated_at: datetime
+    published_by: str = Field(min_length=1, max_length=320)
+    note: str
+
+
+@dataclass(frozen=True)
+class RegistryBundleResult:
+    """Result of one consolidated TUF refresh for catalog, advisories, and support."""
+
+    snapshot_id: str
+    advisories: RegistryAdvisories | None
+    advisories_error: Exception | None
+    engine_support: RegistryEngineSupport | None
+    engine_support_error: Exception | None
+
+
+StreamedCatalogCard = tuple[
+    RegistryCard,
+    RegistryCardMetadata,
+    RegistryGgufArtifactMetadata | None,
+]
 
 
 class TufRegistryClient:
@@ -808,6 +839,308 @@ class TufRegistryClient:
         with self._lock:
             return self._load_last_known_good_engine_support(enforce_freshness=False)
 
+    def load_bundle(
+        self,
+        stream_consumer: Callable[[str, Iterable[StreamedCatalogCard]], object],
+    ) -> RegistryBundleResult:
+        """Refresh catalog, advisories, and engine support in a single TUF pass.
+
+        Streams ``v1/catalog.json`` cards one by one through ``stream_consumer``
+        instead of holding all hydrated ``RegistryCard`` objects in memory at
+        once, and reuses one ``Updater.refresh()`` across all targets.
+        """
+        self._cache_dir.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            updater: Updater | None = None
+            snapshot_id: str
+            try:
+                updater = self._create_refreshed_updater()
+                snapshot_id = self._refresh_catalog_streaming(updater, stream_consumer)
+            except Exception as error:  # noqa: BLE001 - security fallback boundary
+                try:
+                    snapshot_id = self._load_last_known_good_streaming(stream_consumer)
+                except (OSError, ValueError):
+                    raise RegistryUnavailableError(
+                        "signed model registry is unavailable and no acceptable "
+                        "last-known-good catalog exists"
+                    ) from error
+
+            advisories: RegistryAdvisories | None = None
+            advisories_error: Exception | None = None
+            try:
+                if updater is not None:
+                    advisories = self._fetch_advisories_from_updater(updater)
+                else:
+                    advisories = self._load_last_known_good_advisories()
+            except Exception as error:  # noqa: BLE001 - warning channel fallback
+                try:
+                    advisories = self._load_last_known_good_advisories()
+                except (OSError, ValueError):
+                    advisories_error = error
+
+            engine_support: RegistryEngineSupport | None = None
+            engine_support_error: Exception | None = None
+            try:
+                if updater is not None:
+                    engine_support = self._fetch_engine_support_from_updater(updater)
+                else:
+                    engine_support = self._load_last_known_good_engine_support()
+            except Exception as error:  # noqa: BLE001 - additive compatibility fallback
+                try:
+                    engine_support = self._load_last_known_good_engine_support()
+                except (OSError, ValueError):
+                    engine_support_error = error
+
+            return RegistryBundleResult(
+                snapshot_id=snapshot_id,
+                advisories=advisories,
+                advisories_error=advisories_error,
+                engine_support=engine_support,
+                engine_support_error=engine_support_error,
+            )
+
+    def _create_refreshed_updater(self) -> Updater:
+        self._metadata_dir.mkdir(parents=True, exist_ok=True)
+        self._targets_dir.mkdir(parents=True, exist_ok=True)
+        updater = Updater(
+            metadata_dir=str(self._metadata_dir),
+            metadata_base_url=f"{self._base_url}metadata/",
+            target_dir=str(self._targets_dir),
+            target_base_url=f"{self._base_url}targets/",
+            fetcher=Urllib3Fetcher(
+                socket_timeout=self._timeout_seconds,
+                app_user_agent="Skulk model-registry client",
+            ),
+            bootstrap=self._embedded_root.read_bytes(),
+        )
+        updater.refresh()
+        return updater
+
+    @staticmethod
+    def _stream_catalog_payload(
+        payload: bytes,
+        gguf_metadata: RegistryGgufMetadata | None,
+        stream_consumer: Callable[[str, Iterable[StreamedCatalogCard]], object],
+    ) -> str:
+        """Validate catalog header and stream cards without holding all models at once."""
+        raw_obj = cast(object, msgspec.json.decode(payload))
+        if not isinstance(raw_obj, dict):
+            raise ValueError("signed catalog root must be a JSON object")
+        raw = cast(dict[str, object], raw_obj)
+        raw_cards = raw.pop("cards", None)
+        raw_metadata = raw.pop("card_metadata", None)
+        header = _RegistryCatalogHeader.model_validate(raw, strict=False)
+        if not isinstance(raw_cards, list):
+            raise ValueError("signed catalog cards must be a list")
+        if not isinstance(raw_metadata, dict):
+            raise ValueError("signed catalog card_metadata must be an object")
+        raw_cards_list = cast(list[object], raw_cards)
+        raw_metadata_map = cast(dict[str, object], raw_metadata)
+
+        if (
+            gguf_metadata is not None
+            and gguf_metadata.snapshot_id != header.snapshot_id
+        ):
+            raise ValueError("GGUF metadata catalog snapshot mismatch")
+
+        expected_gguf_ids: set[str] = (
+            set(gguf_metadata.artifacts) if gguf_metadata is not None else set()
+        )
+        seen_card_ids: set[str] = set()
+        seen_gguf_ids: set[str] = set()
+
+        def _iter_cards() -> Iterator[StreamedCatalogCard]:
+            for idx in range(len(raw_cards_list)):
+                raw_card = raw_cards_list[idx]
+                raw_cards_list[idx] = None
+                envelope = RegistryCard.model_validate(raw_card, strict=False)
+                seen_card_ids.add(envelope.card_id)
+                raw_meta = raw_metadata_map.pop(envelope.card_id, None)
+                if raw_meta is None:
+                    raise ValueError(
+                        f"registry catalog omits provenance for {envelope.card_id}"
+                    )
+                metadata = RegistryCardMetadata.model_validate(raw_meta, strict=False)
+                header_evidence: RegistryGgufArtifactMetadata | None = None
+                if gguf_metadata is not None:
+                    header_evidence = gguf_metadata.artifacts.get(envelope.card_id)
+                    if header_evidence is not None:
+                        if (
+                            envelope.artifact.format != "gguf"
+                            or header_evidence.repository
+                            != envelope.artifact.repository
+                            or header_evidence.revision != envelope.artifact.revision
+                            or header_evidence.selected_file
+                            != envelope.artifact.selected_file
+                        ):
+                            raise ValueError("GGUF metadata artifact identity mismatch")
+                        seen_gguf_ids.add(envelope.card_id)
+                yield envelope, metadata, header_evidence
+
+            if raw_metadata_map:
+                raise ValueError(
+                    "registry catalog metadata does not match its card set"
+                )
+            if seen_gguf_ids != expected_gguf_ids:
+                raise ValueError("GGUF metadata artifact identity mismatch")
+
+        stream_consumer(header.snapshot_id, _iter_cards())
+        if raw_metadata_map:
+            raise ValueError("registry catalog metadata does not match its card set")
+        if seen_gguf_ids != expected_gguf_ids:
+            raise ValueError("GGUF metadata artifact identity mismatch")
+        if len(seen_card_ids) != len(raw_cards_list):
+            raise ValueError("registry catalog metadata does not match its card set")
+        return header.snapshot_id
+
+    def _refresh_catalog_streaming(
+        self,
+        updater: Updater,
+        stream_consumer: Callable[[str, Iterable[StreamedCatalogCard]], object],
+    ) -> str:
+        target = updater.get_targetinfo("v1/catalog.json")
+        if target is None:
+            raise ValueError("signed repository has no v1/catalog.json target")
+        downloaded = Path(updater.download_target(target))
+        payload = downloaded.read_bytes()
+        gguf_target = updater.get_targetinfo("v1/gguf-metadata.json")
+        gguf_metadata: RegistryGgufMetadata | None = None
+        if gguf_target is not None:
+            gguf_metadata = RegistryGgufMetadata.model_validate_json(
+                Path(updater.download_target(gguf_target)).read_bytes()
+            )
+            trusted_targets = _TrustedTargetsMetadataVersion.model_validate_json(
+                (self._metadata_dir / "targets.json").read_bytes(), strict=False
+            )
+            if gguf_metadata.target_version != trusted_targets.signed.version:
+                raise ValueError("GGUF metadata version does not match signed targets")
+        snapshot_id = self._stream_catalog_payload(
+            payload, gguf_metadata, stream_consumer
+        )
+        self._write_verified_gguf_cache_parts(snapshot_id, gguf_metadata)
+        self._write_verified_cache_parts(payload, snapshot_id)
+        return snapshot_id
+
+    def _load_last_known_good_streaming(
+        self,
+        stream_consumer: Callable[[str, Iterable[StreamedCatalogCard]], object],
+        *,
+        enforce_freshness: bool = True,
+    ) -> str:
+        if enforce_freshness and self._max_stale_days == 0:
+            raise ValueError("last-known-good registry fallback is disabled")
+        record = _VerifiedCacheRecord.model_validate_json(
+            self._cache_record_path.read_bytes(), strict=False
+        )
+        if enforce_freshness:
+            now = datetime.now(UTC)
+            verified_at = record.verified_at.astimezone(UTC)
+            if now - verified_at > timedelta(days=self._max_stale_days):
+                raise ValueError("last-known-good registry catalog is too old")
+        payload = self._last_known_good_path.read_bytes()
+        if hashlib.sha256(payload).hexdigest() != record.sha256:
+            raise ValueError("last-known-good registry catalog hash mismatch")
+        gguf_metadata = self._load_cached_gguf_metadata(
+            record.snapshot_id, enforce_freshness=enforce_freshness
+        )
+        snapshot_id = self._stream_catalog_payload(
+            payload, gguf_metadata, stream_consumer
+        )
+        if snapshot_id != record.snapshot_id:
+            raise ValueError("last-known-good snapshot identity mismatch")
+        return snapshot_id
+
+    def _load_cached_gguf_metadata(
+        self, snapshot_id: str, *, enforce_freshness: bool = True
+    ) -> RegistryGgufMetadata | None:
+        if (
+            not self._gguf_cache_record_path.exists()
+            and not self._gguf_metadata_path.exists()
+        ):
+            return None
+        record = _VerifiedCacheRecord.model_validate_json(
+            self._gguf_cache_record_path.read_bytes(), strict=False
+        )
+        if record.snapshot_id != snapshot_id:
+            raise ValueError("cached GGUF metadata snapshot mismatch")
+        if enforce_freshness and datetime.now(UTC) - record.verified_at.astimezone(
+            UTC
+        ) > timedelta(days=self._max_stale_days):
+            raise ValueError("cached GGUF metadata is too old")
+        payload = self._gguf_metadata_path.read_bytes()
+        if hashlib.sha256(payload).hexdigest() != record.sha256:
+            raise ValueError("cached GGUF metadata hash mismatch")
+        return (
+            None
+            if payload == b"null"
+            else RegistryGgufMetadata.model_validate_json(payload)
+        )
+
+    def _fetch_engine_support_from_updater(
+        self, updater: Updater
+    ) -> RegistryEngineSupport:
+        target = updater.get_targetinfo("v1/engine-support.json")
+        if target is None:
+            raise ValueError("signed repository has no v1/engine-support.json target")
+        payload = Path(updater.download_target(target)).read_bytes()
+        support = RegistryEngineSupport.model_validate_json(payload, strict=False)
+        trusted_targets = _TrustedTargetsMetadataVersion.model_validate_json(
+            (self._metadata_dir / "targets.json").read_bytes(), strict=False
+        )
+        if support.matrix_version != trusted_targets.signed.version:
+            raise ValueError(
+                "engine-support matrix version does not match signed targets metadata"
+            )
+        self._write_verified_engine_support_cache(payload, support)
+        return support
+
+    def _fetch_advisories_from_updater(self, updater: Updater) -> RegistryAdvisories:
+        target = updater.get_targetinfo("v1/advisories.json")
+        if target is None:
+            advisories = RegistryAdvisories(
+                schema_version=1,
+                generated_at=datetime.now(UTC),
+                enforcement="warn",
+                advisories=(),
+            )
+            payload = advisories.model_dump_json().encode()
+        else:
+            downloaded = Path(updater.download_target(target))
+            payload = downloaded.read_bytes()
+            advisories = RegistryAdvisories.model_validate_json(payload, strict=False)
+        self._write_verified_advisory_cache(payload)
+        return advisories
+
+    def _write_verified_gguf_cache_parts(
+        self, snapshot_id: str, gguf_metadata: RegistryGgufMetadata | None
+    ) -> None:
+        payload = (
+            gguf_metadata.model_dump_json().encode()
+            if gguf_metadata is not None
+            else b"null"
+        )
+        record = _VerifiedCacheRecord(
+            sha256=hashlib.sha256(payload).hexdigest(),
+            verified_at=datetime.now(UTC),
+            snapshot_id=snapshot_id,
+        )
+        self._atomic_write(self._gguf_metadata_path, payload)
+        self._atomic_write(
+            self._gguf_cache_record_path, record.model_dump_json().encode()
+        )
+
+    def _write_verified_cache_parts(self, payload: bytes, snapshot_id: str) -> None:
+        record = _VerifiedCacheRecord(
+            sha256=hashlib.sha256(payload).hexdigest(),
+            verified_at=datetime.now(UTC),
+            snapshot_id=snapshot_id,
+        )
+        self._atomic_write(self._last_known_good_path, payload)
+        self._atomic_write(
+            self._cache_record_path,
+            record.model_dump_json().encode(),
+        )
+
     def _refresh_engine_support(self) -> RegistryEngineSupport:
         """Perform a TUF refresh and retain the verified support matrix."""
         self._metadata_dir.mkdir(parents=True, exist_ok=True)
@@ -868,9 +1201,7 @@ class TufRegistryClient:
         else:
             downloaded = Path(updater.download_target(target))
             payload = downloaded.read_bytes()
-            advisories = RegistryAdvisories.model_validate_json(
-                payload, strict=False
-            )
+            advisories = RegistryAdvisories.model_validate_json(payload, strict=False)
         self._write_verified_advisory_cache(payload)
         return advisories
 

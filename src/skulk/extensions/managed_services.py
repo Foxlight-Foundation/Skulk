@@ -2,7 +2,6 @@
 
 import asyncio
 import contextlib
-import json
 import os
 import re
 import shutil
@@ -1122,8 +1121,10 @@ class ManagedServices:
                 )
                 if set(result) != {"result"}:
                     raise ValueError("managed service inventory refused")
+                import msgspec
+
                 inventory = ManagedInventory.model_validate_json(
-                    json.dumps(result["result"])
+                    msgspec.json.encode(result["result"])
                 )
                 if inventory.store_trust_retry and not self.store_trust_retry_seen:
                     # Any deferral the manager saw, a terminal read's included.
@@ -1211,7 +1212,10 @@ class ManagedServices:
         while True:
             with contextlib.suppress(OSError, ValueError, TimeoutError):
                 await self.refresh()
-            await asyncio.sleep(1)
+            # Back off idle polling on nodes with no managed plugin service
+            # configured so we avoid futile 1 Hz disk reads + error cycles.
+            idle_unconfigured = not self.owners and not self.path.exists()
+            await asyncio.sleep(5.0 if idle_unconfigured else 1.0)
 
     async def _detach(self) -> None:
         await self._settle_runtime_refresh()

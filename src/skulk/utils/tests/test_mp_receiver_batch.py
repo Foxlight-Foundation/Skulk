@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import multiprocessing as mp
+from typing import cast
 
 import anyio
 import pytest
 
-from skulk.utils.channels import EndOfStream, MpSender, mp_channel
+from skulk.utils.channels import EndOfStream, MpReceiver, MpSender, mp_channel
 
 
 def _send_burst_and_close(sender: MpSender[int], count: int) -> None:
@@ -82,3 +83,25 @@ async def test_mp_receiver_delivers_pending_before_end_of_stream() -> None:
         if proc.is_alive():
             proc.kill()
             proc.join()
+
+
+@pytest.mark.asyncio
+async def test_unpickled_mp_receiver_has_pending_and_sender_send_async() -> None:
+    """Simulated spawn unpickling (via __getstate__) keeps has_pending and send_async working."""
+    sender, receiver = mp_channel[int]()
+    unpickled_receiver = cast(MpReceiver[int], object.__new__(MpReceiver))
+    unpickled_receiver.__dict__.update(receiver.__getstate__())
+    unpickled_sender = cast(MpSender[int], object.__new__(MpSender))
+    unpickled_sender.__dict__.update(sender.__getstate__())
+
+    try:
+        assert not hasattr(unpickled_receiver, "_pending")
+        assert "_send_limiter" not in unpickled_sender.__dict__
+        # Must initialize local state without raising AttributeError.
+        _ = unpickled_receiver.has_pending()
+        await unpickled_sender.send_async(42)
+        assert await unpickled_receiver.receive_async() == 42
+    finally:
+        unpickled_receiver.close()
+        unpickled_sender.close()
+        unpickled_sender.join()

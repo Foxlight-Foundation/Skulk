@@ -997,9 +997,11 @@ memory:
   the rejection is computed on the serving node, so this arrives in the body:
   as the first SSE `data:` event for streaming requests, and as the response
   body for non-streaming ones.
-- When `max_tokens` is omitted, the server default output budget is clamped to
-  the remaining window, so generation ends with `finish_reason: "length"`
-  instead of overrunning the context.
+- When `max_tokens` is omitted, generation may use the full remaining context
+  window (unless an operator configures a node ceiling via
+  `SKULK_MAX_OUTPUT_TOKENS` / `SKULK_MAX_TOKENS`), ending with
+  `finish_reason: "length"` if it reaches that ceiling instead of overrunning
+  the context.
 
 ### OpenAI Python SDK Example
 
@@ -1114,7 +1116,7 @@ completion.
 | `top_p` | number | Nucleus sampling. |
 | `top_k` | integer | Top-k sampling. |
 | `min_p` | number | Minimum-probability threshold. |
-| `max_tokens` | integer | Max generated tokens. When omitted, Skulk uses the shared default of 4096 generated tokens (`DEFAULT_MAX_OUTPUT_TOKENS`); operators can override it with `SKULK_MAX_OUTPUT_TOKENS` (or the legacy `SKULK_MAX_TOKENS`). The served llama.cpp engine uses this finite bound with its exact rendered input-token count to reserve shared KV capacity before generation; waiters enter that pool FIFO. |
+| `max_tokens` | integer | Max generated tokens. When omitted, Skulk allows generation up to the instance's full remaining context window (matching vLLM, Ollama, and upstream `llama-server`); operators can still set a node-level ceiling with `SKULK_MAX_OUTPUT_TOKENS` (or the legacy `SKULK_MAX_TOKENS`). On the served llama.cpp engine (`--kv-unified`), an explicit `max_tokens` reserves exact rendered input plus `max_tokens` against the shared KV pool, while an omitted `max_tokens` reserves rendered input plus up to 4096 output tokens up front so concurrent slots stay usable without serializing the pool; waiters enter FIFO. |
 | `stop` | string or array | Stop sequences. |
 | `seed` | integer | Reproducibility helper. |
 | `frequency_penalty` | number | Frequency penalty. |

@@ -29,7 +29,7 @@ class OrderedBuffer[T]:
 
     def ingest(self, idx: int, t: T):
         """Ingest a sequence into the buffer"""
-        logger.trace(f"Ingested event {t}")
+        logger.trace("Ingested event {}", t)
         if idx < self.next_idx_to_release:
             return
         if idx in self.skipped:
@@ -47,7 +47,9 @@ class OrderedBuffer[T]:
             for stored_idx, event in self.store.items()
             if stored_idx < idx
         }
-        self.skipped = {skipped_idx for skipped_idx in self.skipped if skipped_idx < idx}
+        self.skipped = {
+            skipped_idx for skipped_idx in self.skipped if skipped_idx < idx
+        }
         self.next_idx_to_release = min(self.next_idx_to_release, idx)
 
     def skip(self, idx: int) -> None:
@@ -71,7 +73,8 @@ class OrderedBuffer[T]:
                 event = self.store.pop(idx)
                 ret.append(event)
             self.next_idx_to_release += 1
-        logger.trace(f"Releasing event {ret}")
+        if ret:
+            logger.trace("Releasing event {}", ret)
         return ret
 
     def drain_indexed(self) -> list[tuple[int, T]]:
@@ -88,7 +91,8 @@ class OrderedBuffer[T]:
                 event = self.store.pop(idx)
                 ret.append((idx, event))
             self.next_idx_to_release += 1
-        logger.trace(f"Releasing event {ret}")
+        if ret:
+            logger.trace("Releasing event {}", ret)
         return ret
 
     @staticmethod
@@ -99,9 +103,7 @@ class OrderedBuffer[T]:
         if isinstance(existing, BaseModel) and isinstance(incoming, BaseModel):
             if type(existing) is not type(incoming):
                 return False
-            return existing.model_dump(mode="json") == incoming.model_dump(
-                mode="json"
-            )
+            return existing.model_dump(mode="json") == incoming.model_dump(mode="json")
         return False
 
 
