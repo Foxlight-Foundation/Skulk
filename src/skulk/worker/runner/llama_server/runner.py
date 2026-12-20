@@ -1699,7 +1699,8 @@ class Runner(ServedConcurrentDispatch):
         Called after every streamed piece. While the request is more than
         ``_RESERVATION_GROWTH_MARGIN_TOKENS`` below its reservation nothing
         happens. Nearer than that, it asks for the next
-        ``_RESERVATION_GROWTH_TOKENS`` step (never past its ceiling). Running
+        ``_RESERVATION_GROWTH_TOKENS`` step (never past its ceiling), or what
+        the pool has free when that is less. Running
         requests are served before new admissions, so a reply that is waiting
         for room holds the admission queue. If the room has still not come when
         only ``_RESERVATION_STOP_MARGIN_TOKENS`` are left, the request must end:
@@ -1721,20 +1722,24 @@ class Runner(ServedConcurrentDispatch):
                 return True
             if used + _RESERVATION_GROWTH_MARGIN_TOKENS < lease.reserved_tokens:
                 return True
-            grown = min(
-                lease.ceiling_tokens, lease.reserved_tokens + _RESERVATION_GROWTH_TOKENS
+            # Take a full step when the pool has it, else whatever it has
+            # free: a smaller step still keeps the reply going.
+            free = self._serving_context_tokens - self._reserved_context_tokens
+            extra = min(
+                _RESERVATION_GROWTH_TOKENS,
+                lease.ceiling_tokens - lease.reserved_tokens,
+                max(0, free),
             )
-            extra = grown - lease.reserved_tokens
-            if self._reserved_context_tokens + extra <= self._serving_context_tokens:
+            if extra > 0:
                 self._reserved_context_tokens += extra
-                lease.reserved_tokens = grown
+                lease.reserved_tokens += extra
                 if lease.awaiting_growth:
                     lease.awaiting_growth = False
                     self._context_growth_waiters = max(
                         0, self._context_growth_waiters - 1
                     )
                 self._context_budget_condition.notify_all()
-                return True
+                return used + _RESERVATION_STOP_MARGIN_TOKENS < lease.reserved_tokens
             if not lease.awaiting_growth:
                 lease.awaiting_growth = True
                 self._context_growth_waiters += 1
