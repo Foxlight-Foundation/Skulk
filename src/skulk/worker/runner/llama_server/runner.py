@@ -1791,11 +1791,22 @@ class Runner(ServedConcurrentDispatch):
             if extra > 0:
                 self._reserved_context_tokens += extra
                 lease.reserved_tokens += extra
-                if lease.awaiting_growth:
+                # A partial step can leave the reply still inside the growth
+                # margin; it keeps its priority over new admissions until the
+                # margin is restored or it is fully reserved.
+                satisfied = (
+                    lease.reserved_tokens >= lease.ceiling_tokens
+                    or used + _RESERVATION_GROWTH_MARGIN_TOKENS
+                    < lease.reserved_tokens
+                )
+                if satisfied and lease.awaiting_growth:
                     lease.awaiting_growth = False
                     self._context_growth_waiters = max(
                         0, self._context_growth_waiters - 1
                     )
+                elif not satisfied and not lease.awaiting_growth:
+                    lease.awaiting_growth = True
+                    self._context_growth_waiters += 1
                 self._context_budget_condition.notify_all()
                 if lease.reserved_tokens >= lease.ceiling_tokens:
                     # Now fully reserved: llama-server's max_tokens ends it.

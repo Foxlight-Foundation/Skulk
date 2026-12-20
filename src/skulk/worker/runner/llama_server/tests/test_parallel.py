@@ -545,6 +545,32 @@ def test_growth_takes_a_partial_step_when_that_is_all_the_pool_has() -> None:
     assert runner._reserved_context_tokens == 0
 
 
+def test_a_small_partial_step_keeps_the_reply_ahead_of_new_admissions() -> None:
+    """A reply still short of its growth margin keeps its priority."""
+    runner = _budget_runner(16384)
+    lease = _ContextLease(1000, 5096, 16384)
+    other = _ContextLease(1000, 11088, 11088)
+    _admit(runner, "growing", lease)
+    _admit(runner, "other", other)
+
+    # Only 200 cells are free: the reply takes them but is still inside the
+    # growth margin, so it keeps holding new admissions.
+    assert runner._ensure_context_headroom(lease, 2500)
+    assert lease.reserved_tokens == 5096 + 200
+    assert lease.awaiting_growth
+    assert runner._context_growth_waiters == 1
+
+    runner._release_context_lease(other)
+    # The next step restores the margin and gives up the priority.
+    assert runner._ensure_context_headroom(lease, 2500)
+    assert lease.reserved_tokens == 5296 + 4096
+    assert not lease.awaiting_growth
+    assert runner._context_growth_waiters == 0
+
+    runner._release_context_lease(lease)
+    assert runner._reserved_context_tokens == 0
+
+
 def test_a_waiting_reply_is_served_before_new_admissions() -> None:
     """Room freed by a finished request goes to the running reply first."""
     runner = _budget_runner(16384)
