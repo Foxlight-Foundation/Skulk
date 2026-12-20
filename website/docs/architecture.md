@@ -709,8 +709,14 @@ generation by aggregate token reservations. It asks llama-server's
 chat-completion token-count endpoint for the exact rendered prompt length,
 adds the request's maximum output, and queues the request FIFO until that
 reservation fits. FIFO ordering prevents a large reservation from starving
-behind a sustained stream of later small ones. An omitted `max_tokens` receives
-Skulk's normal 4096-token default; if token counting is unavailable, the request
+behind a sustained stream of later small ones. When `max_tokens` is omitted,
+generation may use the whole remaining window. A streamed request then starts
+with its input plus 4096 tokens reserved and grows in 4096-token steps as it
+generates; running replies are served before new admissions. llama-server fails
+every in-flight request at once if the pool runs out, so a reply the pool has
+no room to grow is ended by the runner with `finish_reason: "length"` first.
+Non-streamed tool requests cannot be watched while they run, so they reserve
+their whole possible output. If token counting is unavailable, the request
 reserves the whole pool and runs alone instead of risking an underestimate.
 Thus the shipped 16-slot ceiling supports concurrent bounded traffic without
 allowing a burst of long requests to exhaust and terminate the server.

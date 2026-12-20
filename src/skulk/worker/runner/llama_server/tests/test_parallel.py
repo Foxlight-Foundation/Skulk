@@ -13,6 +13,7 @@ from anyio import WouldBlock
 from skulk.shared.types.tasks import TaskId
 from skulk.worker.runner.llama_server.runner import (
     _UNBOUNDED_OUTPUT_RESERVATION_TOKENS,
+    _ContextLease,
     Runner,
     _effective_server_parallel,
     _llama_server_parallel,
@@ -192,6 +193,7 @@ def test_context_budget_tracks_only_resource_active_requests() -> None:
     runner._reserved_context_tokens = 0
     runner._context_active_requests = 0
     runner._context_waiters = deque()
+    runner._context_growth_waiters = 0
     runner.server_proc = None
     runner._init_concurrent_dispatch(16, "test")
     runner.cancel_receiver = MagicMock()
@@ -223,6 +225,7 @@ def test_context_budget_queues_until_capacity_is_released() -> None:
     runner._reserved_context_tokens = 0
     runner._context_active_requests = 0
     runner._context_waiters = deque()
+    runner._context_growth_waiters = 0
     runner.server_proc = None
     runner._init_concurrent_dispatch(16, "test")
     runner.cancel_receiver = MagicMock()
@@ -263,6 +266,7 @@ def test_context_budget_does_not_starve_an_earlier_large_request() -> None:
     runner._reserved_context_tokens = 0
     runner._context_active_requests = 0
     runner._context_waiters = deque()
+    runner._context_growth_waiters = 0
     runner.server_proc = None
     runner._init_concurrent_dispatch(16, "test")
     runner.cancel_receiver = MagicMock()
@@ -323,6 +327,7 @@ def test_cancelling_fifo_head_unblocks_the_next_reservation() -> None:
     runner._reserved_context_tokens = 0
     runner._context_active_requests = 0
     runner._context_waiters = deque()
+    runner._context_growth_waiters = 0
     runner.server_proc = None
     runner._init_concurrent_dispatch(16, "test")
     runner.cancel_receiver = MagicMock()
@@ -411,3 +416,129 @@ def test_count_input_tokens_fails_safe_on_malformed_response(
     runner.base_url = "http://127.0.0.1:12345"
 
     assert runner._count_input_tokens({"messages": []}) is None
+
+
+def _budget_runner(pool_tokens: int) -> Runner:
+    """A runner with only the shared-KV admission state, no server."""
+    runner = Runner.__new__(Runner)
+    runner._serving_context_tokens = pool_tokens
+    runner._context_budget_condition = threading.Condition()
+    runner._reserved_context_tokens = 0
+    runner._context_active_requests = 0
+    runner._context_waiters = deque()
+    runner._context_growth_waiters = 0
+    runner.server_proc = None
+    runner._init_concurrent_dispatch(16, "test")
+    runner.cancel_receiver = MagicMock()
+    runner.cancel_receiver.receive_nowait.side_effect = WouldBlock
+    runner.cancelled_tasks = set()
+    return runner
+
+
+def _admit(runner: Runner, name: str, lease: _ContextLease) -> TaskId:
+    task_id = TaskId(name)
+    with runner._admission_lock:
+        runner._admission_inflight[task_id] = 1
+    assert runner._acquire_context_budget(task_id, lease.reserved_tokens)
+    return task_id
+
+
+def test_tool_requests_reserve_their_whole_output() -> None:
+    """A non-streamed request cannot be watched, so it cannot rely on growth."""
+    max_output, reservation = _request_context_reservation(
+        input_tokens=1000,
+        requested_max_output_tokens=None,
+        context_pool_tokens=32768,
+        configured_max_output_tokens=None,
+        growable=False,
+    )
+
+    assert max_output == 32768 - 1000
+    assert reservation == 32768
+
+
+def test_streamed_reservation_grows_before_it_runs_out() -> None:
+    """A long reply asks for the next step while it still has room."""
+    runner = _budget_runner(32768)
+    lease = _ContextLease(1000, 1000 + 4096, 32768)
+    _admit(runner, "long", lease)
+
+    assert runner._ensure_context_headroom(lease, 1000)
+    assert lease.reserved_tokens == 1000 + 4096
+    # Within the growth margin of its reservation: the next step is granted.
+    assert runner._ensure_context_headroom(lease, 4096 - 1024)
+    assert lease.reserved_tokens == 1000 + 2 * 4096
+    assert runner._reserved_context_tokens == lease.reserved_tokens
+
+    runner._release_context_lease(lease)
+    assert runner._reserved_context_tokens == 0
+
+
+def test_growth_never_passes_the_ceiling() -> None:
+    """A reply never reserves more than its prompt plus its output limit."""
+    runner = _budget_runner(32768)
+    lease = _ContextLease(1000, 5096, 7000)
+    _admit(runner, "bounded", lease)
+
+    assert runner._ensure_context_headroom(lease, 4096)
+    assert lease.reserved_tokens == 7000
+    # Fully reserved: llama-server's own max_tokens ends it in time.
+    assert runner._ensure_context_headroom(lease, 5999)
+    runner._release_context_lease(lease)
+
+
+def test_a_reply_that_cannot_grow_stops_before_the_pool_runs_out() -> None:
+    """With the pool full, the reply ends cleanly instead of exhausting KV."""
+    runner = _budget_runner(16384)
+    first = _ContextLease(1000, 5096, 16384)
+    other = _ContextLease(1000, 11288, 11288)
+    _admit(runner, "first", first)
+    _admit(runner, "other", other)
+    assert runner._reserved_context_tokens == 16384
+
+    # Inside the growth margin but above the stop margin: keep going, and
+    # hold new admissions while it waits for room.
+    assert runner._ensure_context_headroom(first, 3500)
+    assert first.awaiting_growth
+    assert runner._context_growth_waiters == 1
+    # Within the stop margin: it must end now.
+    assert not runner._ensure_context_headroom(first, 3900)
+
+    runner._release_context_lease(first)
+    assert runner._context_growth_waiters == 0
+    runner._release_context_lease(other)
+    assert runner._reserved_context_tokens == 0
+
+
+def test_a_waiting_reply_is_served_before_new_admissions() -> None:
+    """Room freed by a finished request goes to the running reply first."""
+    runner = _budget_runner(16384)
+    first = _ContextLease(1000, 5096, 16384)
+    other = _ContextLease(1000, 11288, 11288)
+    _admit(runner, "first", first)
+    _admit(runner, "other", other)
+    assert runner._ensure_context_headroom(first, 3500)
+    assert first.awaiting_growth
+
+    newcomer = TaskId("newcomer")
+    with runner._admission_lock:
+        runner._admission_inflight[newcomer] = 3
+    admitted = threading.Event()
+
+    def acquire_newcomer() -> None:
+        if runner._acquire_context_budget(newcomer, 2000):
+            admitted.set()
+
+    waiter = threading.Thread(target=acquire_newcomer)
+    waiter.start()
+    runner._release_context_lease(other)
+    # The pool now has room, but the growing reply still holds the queue.
+    assert not admitted.wait(timeout=0.2)
+
+    assert runner._ensure_context_headroom(first, 3500)
+    assert not first.awaiting_growth
+    assert admitted.wait(timeout=1)
+    waiter.join(timeout=1)
+    runner._release_context_budget(2000)
+    runner._release_context_lease(first)
+    assert runner._reserved_context_tokens == 0
