@@ -226,6 +226,15 @@ uv run ruff check
 nix fmt
 ```
 
+The CUDA pod image workflow (`.github/workflows/cuda-image.yml`) checks
+`dev` pushes against the Dockerfile, both pod scripts, `.python-version`
+and the first `llama-cpp-python` version in `uv.lock`. Keep
+`deployment/cuda/image-inputs.sh` and the workflow paths in sync with the
+Dockerfile. Unrelated lock changes and superseded inputs skip the build.
+Manual dispatch can still build a chosen revision. Builds queue one at a
+time and push a commit tag. Before moving `latest` to that digest, the
+workflow fetches `dev` again and requires matching image inputs.
+
 Managed CUDA engine wheels disable `GGML_NATIVE` to avoid inheriting CI-host CPU
 instructions. The CUDA wheel installs and resolves NVIDIA CUDA, cuBLAS and NCCL
 runtime libraries from their official Python packages.
