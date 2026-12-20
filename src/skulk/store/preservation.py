@@ -46,6 +46,7 @@ from skulk.shared.models.model_cards import (
     ModelCard,
     ModelTask,
     card_requires_newer_skulk,
+    with_owner_gguf_preference,
 )
 from skulk.shared.models.registry import (
     REGISTRY_PROOF_ANCHOR,
@@ -253,6 +254,8 @@ def inspect_verified_manifest(
             evidence.proof.provenance if evidence.proof else None
         )
     card = ModelCard.model_validate(payload)
+    if evidence.publication == "owner-only":
+        card = with_owner_gguf_preference(card)
     return RecoveryInspection(
         manifest_id=manifest_id,
         model_id=str(card.model_id),

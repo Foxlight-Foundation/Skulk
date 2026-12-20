@@ -2996,6 +2996,13 @@ class Master:
             return None
         existing = self._ordered_model_card(model_id)
         if (
+            command.require_absent_or_identical
+            and existing is not None
+            and not same_authorized_model_card(existing, command.model_card)
+        ):
+            logger.warning(f"Rejected conflicting exact-copy card for {model_id}")
+            return None
+        if (
             command.requires_qualification_ownership
             and existing is not None
             and not existing.qualification_only

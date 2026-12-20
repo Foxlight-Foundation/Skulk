@@ -477,7 +477,7 @@ def has_gguf_projector(paths: Iterable[str]) -> bool:
     (from its full file list) and to verify the projector actually landed before
     registering the model (#346).
 
-    Matches the same convention as the card resolver (``gguf_repo_has_projector``)
+    Matches the same convention as the model picker
     and the runner (``find_mmproj_file``): a case-sensitive ``.gguf`` extension
     (HF GGUF files are always lowercase-extension) with a case-insensitive
     ``mmproj`` in the **basename**. The runner identifies the projector by
@@ -776,6 +776,16 @@ class ModelStore:
         if not model_path.exists():
             return None
         return model_path
+
+    def can_import_new_alias(self, model_id: str) -> bool:
+        """Refuse Library imports over missing drives, prior aliases and user deletions.
+
+        A publishing caller must hold the same transfer fence as normal downloads.
+        """
+        return (
+            model_id not in self._read_registry()
+            and model_id not in read_reconciliation_tombstones(self.store_path)
+        )
 
     def get_entry(self, model_id: str) -> StoreModelEntry | None:
         """Return one registered model entry, or ``None`` when unavailable."""
@@ -1127,11 +1137,9 @@ class ModelStore:
         # Both trees are staged on the store filesystem, so this cannot degrade
         # to a partial cross-device copy.
         home.rename(target)
-        descriptor = os.open(generations, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+        from skulk.utils.runtime_files import sync_directory
+
+        sync_directory(generations)
         for alias, entry in index.entries.items():
             relative = str(
                 (target / "model-store" / entry.store_path).relative_to(
@@ -1142,11 +1150,7 @@ class ModelStore:
         self._write_registry(registry, durable=True)
         with (self._registry_path).open("rb") as stream:
             os.fsync(stream.fileno())
-        descriptor = os.open(self._store_path, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+        sync_directory(self._store_path)
         self._reconcile_recovery_deletions()
         return target
 

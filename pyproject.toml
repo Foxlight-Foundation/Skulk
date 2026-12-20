@@ -5,6 +5,7 @@ description = "Skulk: distributed AI inference across heterogeneous clusters (Ap
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+  "foxlight-card-compiler @ https://wheels.foxlight.ai/wheels/foxlight_card_compiler-1.0.0-py3-none-any.whl#sha256=d206220b6b450fa72a9515477c9a493d383b280283683bf83f85eedad789d45f",
   # Qualified public native contracts; other artifact families refuse this profile.
   "skulk-capability-kernel==0.7.2; (sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and platform_machine == 'AMD64')",
   "aiofiles>=24.1.0",
@@ -46,7 +47,7 @@ dependencies = [
   "tomlkit>=0.14.0",
   "tuf>=7.0.1,<8",
   # Public preservation core; serving remains an explicit operator action.
-  "foxlight-model-preservation[peer] @ git+https://github.com/Foxlight-Foundation/foxlight-model-preservation.git@b087f0d9cbae2a9d13e201be0f78918fad857d89",
+  "foxlight-model-preservation[peer] @ git+https://github.com/Foxlight-Foundation/foxlight-model-preservation.git@631216aae4af511d9057609a034956bb168ac29d",
   # Native peer wheels are qualified on Python 3.13; other supported Python
   # versions retain HTTP mirrors and receive-only preservation.
   "libtorrent==2.0.14; python_version < '3.14'",

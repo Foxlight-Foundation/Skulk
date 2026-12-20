@@ -227,6 +227,7 @@ from skulk.api.server_config import (
     create_local_api_server_config,
     create_operator_relay_server_config,
 )
+from skulk.api.sovereign import LibraryPage, LibraryStart, SovereignPlacement
 from skulk.api.steward import (
     MAX_TOOL_RESULT_CHARS,
     STEWARD_NOT_READY_MESSAGES,
@@ -789,6 +790,9 @@ from skulk.store.config import (
 )
 from skulk.store.preservation_host import PreservationHost
 from skulk.store.preservation_journal import PreservationHostError
+from skulk.store.sovereign_library import placement_identity
+from skulk.store.sovereign_session import Connection as SovereignConnection
+from skulk.store.sovereign_session import Progress as SovereignProgress
 from skulk.tools.web_search import default_browser_tool_provider
 from skulk.utils.banner import print_startup_banner
 from skulk.utils.channels import Receiver, Sender, channel
@@ -2194,6 +2198,13 @@ class API:
     ) -> None:
         self.state = State()
         self._namespace_fingerprint = namespace_fingerprint
+        self._sovereign = (
+            SovereignPlacement(
+                self, Path.home() / ".sovereign-skulk-library-v1", namespace_fingerprint
+            )
+            if namespace_fingerprint
+            else None
+        )
         self._apply_custom_card_mutations_locally = apply_custom_card_mutations_locally
         self._operator_pairing_service = operator_pairing_service
         # Relay ingress is optional and follows the stored route at runtime, so
@@ -4416,6 +4427,18 @@ class API:
             description="Check whether the configured shared model store is enabled and reachable.",
         )(self.get_store_health)
         self.app.get(
+            "/store/sovereign",
+            tags=["Store"],
+            summary="Read compatible Sovereign Library copies",
+            description="Direct loopback operator only. Reads approved local metadata without staging files or running models. Installed cards are omitted.",
+        )(self.sovereign_models)
+        self.app.post(
+            "/store/sovereign/place",
+            tags=["Store"],
+            summary="Place an exact approved Sovereign Library copy",
+            description="Direct loopback operator only. Recheck the review, access, signed registry identity and file bytes before normal cluster placement.",
+        )(self.sovereign_place)
+        self.app.get(
             "/store/registry",
             tags=["Store"],
             summary="Get model-store registry",
@@ -5035,10 +5058,91 @@ class API:
             package_needs=self.state.engine_package_needs,
         )
 
+    async def sovereign_models(self, request: Request) -> LibraryPage:
+        """Return the approved local inventory only to a direct operator."""
+        self._require_loopback_mutation(request)
+        if self._sovereign is None or self._preservation_provider is None:
+            return LibraryPage(models=())
+        return await self._sovereign.inventory()
+
+    async def sovereign_place(
+        self, request: Request, review: LibraryStart
+    ) -> SovereignProgress:
+        """Start a recent reviewed copy, never an alias or a browser-supplied path."""
+        self._require_loopback_mutation(request)
+        if self._sovereign is None:
+            raise HTTPException(status_code=409, detail="sovereign_disconnected")
+        return await self._sovereign.start(review)
+
+    def sovereign_connection(self, namespace: str) -> SovereignConnection | None:
+        """Describe this installation only once stable local telemetry is available."""
+        identity = self._telemetry_view.node_identities.get(self.node_id)
+        if (
+            not identity
+            or not identity.node_install_id
+            or self._namespace_fingerprint != namespace
+        ):
+            return None
+        return SovereignConnection(
+            installation=hashlib.sha256(
+                str(identity.node_install_id).encode()
+            ).hexdigest(),
+            cluster_id=namespace,
+            label=(
+                identity.friendly_name
+                if identity.friendly_name not in ("", "Unknown")
+                else socket.gethostname()
+            )[:96],
+        )
+
     async def place_instance(
         self, payload: PlaceInstanceParams
     ) -> CreateInstanceResponse:
+        """Place an authorized model through normal cluster admission."""
+        return await API._place_checked(self, payload)
+
+    async def approve_sovereign_card(
+        self, card: ModelCard, authorized: Callable[[], bool]
+    ) -> None:
+        """Order the reviewed custom card without replacing another alias."""
+        expected = placement_identity(card)
+        clean = self._unsigned_exact_custom_card(card, qualification_only=False)
+        existing = get_card(card.model_id)
+        if (
+            not card.is_custom
+            or expected is None
+            or placement_identity(clean) != expected
+            or get_custom_card_storage_collision(card.model_id) is not None
+            or (existing is not None and placement_identity(existing) != expected)
+        ):
+            raise HTTPException(status_code=409, detail="selection_changed")
+        if existing is None:
+            mutation = AddCustomModelCard(
+                model_card=clean, require_absent_or_identical=True
+            )
+            await self._send(mutation, authorized=authorized)
+            await self._wait_for_exact_custom_card_convergence(
+                clean, mutation.command_id
+            )
+
+    async def place_sovereign_instance(
+        self,
+        payload: PlaceInstanceParams,
+        placement_id: str,
+        authorized: Callable[[], bool],
+    ) -> CreateInstanceResponse:
+        """Place a reviewed copy only while its exact card identity and local grant hold."""
+        return await self._place_checked(payload, expected=(placement_id, authorized))
+
+    async def _place_checked(
+        self,
+        payload: PlaceInstanceParams,
+        *,
+        expected: tuple[str, Callable[[], bool]] | None = None,
+    ) -> CreateInstanceResponse:
         card = await self._load_launch_model_card(payload.model_id)
+        if expected and placement_identity(card) != expected[0]:
+            raise HTTPException(status_code=409, detail="selection_changed")
         prepared = await self._prepare_music_engine_for_mount(
             card, set(payload.excluded_nodes)
         )
@@ -5143,7 +5247,10 @@ class API:
                 ) from exc
 
         instance_id = InstanceId(str(command.command_id))
-        await self._send(command)
+        if expected is not None:
+            await self._send(command, authorized=expected[1])
+        else:
+            await self._send(command)
 
         # The master places the command itself; this node's dry run is the same
         # algorithm over the same replicated state, so it is what a quick launch
@@ -12028,6 +12135,8 @@ class API:
         card: "ModelCard",
         approved_remote_code_card_ids: frozenset[str] | None = None,
         installed_record: InstalledCardRecord | None = None,
+        *,
+        resolve_installed: bool = True,
     ) -> ModelListModel:
         """Build the public model-list representation for one model card.
 
@@ -12038,12 +12147,15 @@ class API:
             installed_record: Authoritative central-store generation when one
                 exists. When omitted, the node-local installed-card cache keeps
                 air-gapped and store-unreachable operation self-describing.
+            resolve_installed: False for an Add response that must identify
+                exactly the new card even when an older copy is installed.
 
         Returns:
             The public catalog projection for ``card``.
         """
         catalog_card = card
-        card, installed_record = API._effective_model_card(card, installed_record)
+        if resolve_installed:
+            card, installed_record = API._effective_model_card(card, installed_record)
         remote_code_approval_required = remote_code_execution_requires_approval(card)
         if remote_code_approval_required and approved_remote_code_card_ids is None:
             approved_remote_code_card_ids = approved_remote_code_identities()
@@ -13270,7 +13382,9 @@ class API:
         )
         await self._wait_for_exact_custom_card_convergence(card, mutation.command_id)
 
-        return self._model_list_entry(card.model_copy(update={"is_custom": True}))
+        return self._model_list_entry(
+            card.model_copy(update={"is_custom": True}), resolve_installed=False
+        )
 
     async def add_exact_custom_model_card(
         self, payload: AddExactCustomModelCardParams, request: Request
@@ -13643,6 +13757,8 @@ class API:
                 # Opt-in field telemetry: consent-gated, fail-silent, bounded.
                 tg.start_soon(self._field_telemetry.flush_loop)
                 tg.start_soon(self._store_reconciliation_loop)
+                if self._sovereign is not None:
+                    tg.start_soon(self._sovereign.run)
                 print_startup_banner(self.port)
                 tg.start_soon(self.run_api, shutdown_ev)
                 tg.start_soon(self._prime_tailscale_self_host_name)
@@ -17106,10 +17222,24 @@ class API:
             await anyio.sleep(prune_interval_seconds)
 
     async def _send(
-        self, command: Command, *, expected_session: SystemId | None = None
+        self,
+        command: Command,
+        *,
+        expected_session: SystemId | None = None,
+        authorized: Callable[[], bool] | None = None,
     ) -> None:
-        while self.paused:
-            await self.paused_ev.wait()
+        while True:
+            while self.paused:
+                await self.paused_ev.wait()
+            if authorized is None:
+                break
+            # The owner can disconnect during an election. The private grant
+            # read can itself span another pause or session reset.
+            session = self._system_id
+            if not await asyncio.to_thread(authorized):
+                raise HTTPException(status_code=403, detail="sovereign_disconnected")
+            if not self.paused and session == self._system_id:
+                break
         # A session reset closes the caller's result stream. Do not dispatch
         # its command into the replacement session after an election wait.
         if expected_session is not None and self._system_id != expected_session:

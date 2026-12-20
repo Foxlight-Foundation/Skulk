@@ -2,7 +2,7 @@ import { useModalFocus } from '../../hooks/useModalFocus';
 import type { StoreDownloadProgress } from '../layout/StoreRegistryTable';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import styled from 'styled-components';
-import { ModelBrowser } from '../models/ModelBrowser';
+import { ModelBrowser, type AddedModel } from '../models/ModelBrowser';
 import { burstVerdict, hfWeightBytes, type BurstInfo, type FleetServingSummary } from '../models/burst';
 import { deriveFormatLabel, deriveQuantLabel } from '../models/quantBadge';
 import type { ModelInfo, HuggingFaceModel, DownloadAvailability, InstanceStatus } from '../../types/models';
@@ -307,13 +307,13 @@ export function ModelSearchModal({
     }
   }, [hfLimit, handleHfSearch]);
 
-  const handleSelect = useCallback(async (modelId: string, ggufFile?: string | null) => {
+  const handleSelect = useCallback(async (modelId: string, ggufFile?: string | null, revision?: string | null) => {
     try {
       const res = await fetch(`/store/models/${encodeURIComponent(modelId)}/download`, {
         method: 'POST',
-        ...(ggufFile ? {
+        ...(ggufFile || revision ? {
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ gguf_file: ggufFile }),
+          body: JSON.stringify({ gguf_file: ggufFile, source_revision: revision }),
         } : {}),
       });
       // The API answers HTTP 200 even when the store host rejected the
@@ -350,7 +350,7 @@ export function ModelSearchModal({
     }
   }, [onDownloadStarted, t]);
 
-  const handleAddModel = useCallback(async (modelId: string, ggufFile?: string | null): Promise<boolean> => {
+  const handleAddModel = useCallback(async (modelId: string, ggufFile?: string | null): Promise<boolean | AddedModel> => {
     try {
       const res = await fetch('/models/add', {
         method: 'POST',
@@ -358,6 +358,8 @@ export function ModelSearchModal({
         body: JSON.stringify({ model_id: modelId, gguf_file: ggufFile ?? null }),
       });
       if (res.ok) {
+        const added = await res.json() as AddedModel;
+        if (!added || typeof added.id !== 'string' || !added.id) throw new Error('Missing model ID');
         addToast({ type: 'success', message: t('modelSearch.toasts.addedModel', 'Added {modelId}', { modelId }) });
         // Refresh model list
         const listRes = await fetch('/models');
@@ -365,7 +367,7 @@ export function ModelSearchModal({
           const data = await listRes.json();
           setModels(data.data ?? []);
         }
-        return true;
+        return added;
       }
       const reason = await extractErrorDetail(res);
       addToast({

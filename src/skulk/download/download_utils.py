@@ -2027,7 +2027,15 @@ async def range_read(
         # response this is the requested range; if the CDN ever ignored the
         # Range header (returning 200), capping the read still bounds memory to
         # the header window instead of pulling the whole weights file.
-        return await r.content.read(length)
+        if start and r.status != 206:
+            raise ValueError("Model host ignored the requested byte range")
+        body = bytearray()
+        while len(body) < length:
+            chunk = await r.content.read(length - len(body))
+            if not chunk:
+                break
+            body.extend(chunk)
+        return bytes(body)
 
 
 async def download_file_with_retry(

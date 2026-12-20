@@ -1089,6 +1089,18 @@ Models live under `SKULK_MODELS_DIR`: by default that resolves to `SKULK_DATA_HO
 
 ### Model store (optional)
 
+With a preservation host, the Sovereign capability can search approved sources
+and keep verified copies in a separate, host-owned Library. The standalone
+Library stays private until its owner connects this local installation and
+cluster. Starting Skulk and granting Library access are separate choices.
+Model Store lists exact registry matches and eligible text copies signed
+by this Library. **Approve and start** adds the selected custom card to the
+cluster after verifying its files. A different card at the same alias blocks
+the request. Approval cannot grant permission to run repository code.
+Placement verifies the files, reuses or stages them locally and follows normal
+cluster admission. Revoking access blocks new requests and leaves previously
+imported models and running instances alone.
+
 For multi-node deployments, a model store hosts canonical model artifacts on one machine. Other nodes stage from the store (rsync-like) rather than each downloading from Hugging Face independently. A fresh node initially configures itself as a bootstrap store so one-node operation works immediately: `install.sh` writes that `skulk.yaml` for source installs, and a node that starts without one (every packaged install) writes the same file itself. Turning the store on in Settings fills its blank host and path with the same defaults, and with no store configured the store download endpoint downloads onto the answering node instead. When independently installed nodes form a cluster, the elected master's state-sync response carries its routable store address; followers retry through the startup window, persist that authoritative config, stop superseded local store servers, and atomically repoint their API and worker store clients. This turns several bootstrap stores into one source of truth without installer-time inventory. An explicit shared `store_host` on every node overrides which machine election starts from.
 
 Every complete canonical and staged artifact is self-describing through a
@@ -1184,6 +1196,9 @@ Companion repos follow a single download contract: `companion_download_specs()` 
 
 ### Custom model cards
 
+Add Model, Sovereign and registry ingestion share the offline
+`foxlight-card-compiler` package. The caller supplies the pinned inventory
+and file reads. The registry retains authority over published cards.
 See [Model catalog](architecture/model-catalog.md) for custom model cards.
 
 ### Signed external model-card registry

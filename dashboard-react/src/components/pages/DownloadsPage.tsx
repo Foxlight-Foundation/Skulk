@@ -14,6 +14,7 @@ import { Button } from '../common/Button';
 import { addToast } from '../../hooks/useToast';
 import { engineInstallFromPlacement, engineInstallNotice } from '../../utils/engineInstall';
 import { PlacementManager } from '../cluster/PlacementManager';
+import { formatBytes } from '../../utils/format';
 import { useSkulkTranslation } from '../../i18n/tolgee';
 
 interface ModelStorePageProps {
@@ -730,6 +731,7 @@ export function ModelStorePage({ topology, nodeResources = {}, downloads, instan
         </PurgeModal>
       )}
 
+      <SovereignLibrary refresh={() => void loadRegistry()} />
       <StoreRegistryTable
           entries={storeEntries}
           activeDownloads={storeDownloads}
@@ -796,6 +798,111 @@ export function ModelStorePage({ topology, nodeResources = {}, downloads, instan
 // CellContent / CheckIcon were unused dead code — removed during light-theme migration.
 
 /* ── Styles ───────────────────────────────────────────── */
+
+type LibraryEntry = {
+  requires_owner_approval?: boolean;
+  review_id: string;
+  model_id: string;
+  revision: string;
+  quantization: string;
+  size_bytes: number;
+};
+
+function SovereignLibrary({ refresh }: { refresh: () => void }) {
+  const { t } = useSkulkTranslation();
+  const [entries, setEntries] = useState<LibraryEntry[]>([]);
+  const [unavailable, setUnavailable] = useState(false);
+  const [pending, setPending] = useState('');
+  const [revision, reload] = useState(0);
+  useEffect(() => {
+    let current = true;
+    async function read() {
+      try {
+        const response = await fetch('/store/sovereign', { cache: 'no-store' });
+        if (!response.ok) throw new Error();
+        const page = await response.json();
+        if (current) {
+          setEntries(page.models ?? []);
+          setUnavailable(Boolean(page.unavailable));
+        }
+      } catch {
+        if (current) {
+          setEntries([]);
+          setUnavailable(false);
+        }
+      }
+    }
+    void read();
+    const onFocus = () => reload(n => n + 1);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      current = false;
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [revision]);
+
+  async function place(entry: LibraryEntry) {
+    if (pending) return;
+    setPending(entry.review_id);
+    try {
+      const response = await fetch('/store/sovereign/place', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ review_id: entry.review_id, ...(entry.requires_owner_approval ? { approve_owner_copy: true } : {}) }),
+      });
+      const result = await response.json();
+      if (!response.ok || !['ready', 'starting'].includes(result.state)) throw new Error();
+      addToast({ type: 'success', message: result.state === 'ready'
+        ? t('downloads.sovereign.ready', '{model} is ready', { model: entry.model_id })
+        : t('downloads.toasts.launchingModel', 'Launching {modelId}', { modelId: entry.model_id }) });
+    } catch {
+      addToast({ type: 'error', message: t('downloads.sovereign.failed', 'Couldn’t start this copy. Check Library access, storage and available memory, then try again.') });
+    } finally {
+      setPending('');
+      refresh();
+      reload(n => n + 1);
+    }
+  }
+
+  if (!entries.length && !unavailable) return null;
+  const title = t('downloads.sovereign.title', 'Sovereign Library');
+  return <LibrarySection aria-label={title}>
+    <strong>{title}</strong>
+    {unavailable && <ModalNote>{t('downloads.sovereign.unavailable', 'Some copies are unavailable. Check your Library drive and access in Sovereign.')}</ModalNote>}
+    {!!entries.length && <ModalNote>{t('downloads.sovereign.space', 'Skulk uses your saved files. Starting a model may need space for a local copy.')}</ModalNote>}
+    {entries.map(entry => (
+      <LibraryRow key={entry.review_id}>
+        <span>{entry.model_id}<br />
+          <small>{[entry.quantization, entry.revision.slice(0, 12), formatBytes(entry.size_bytes)].filter(Boolean).join(' · ')}</small>
+          {entry.requires_owner_approval && <><br /><small>{t('downloads.sovereign.owner', 'Your Library signed this copy. Approving adds it to this cluster as a custom model.')}</small></>}
+        </span>
+        <Button variant="outline" size="sm" disabled={Boolean(pending)} loading={pending === entry.review_id} onClick={() => void place(entry)}>
+          {entry.requires_owner_approval ? t('downloads.sovereign.approve', 'Approve and start') : t('downloads.sovereign.use', 'Use this model')}
+        </Button>
+      </LibraryRow>
+    ))}
+  </LibrarySection>;
+}
+
+const LibrarySection = styled.section`
+  flex: 0 1 auto;
+  max-height: 30%;
+  overflow-y: auto;
+  padding-bottom: 12px;
+  font-family: ${({ theme }) => theme.fonts.body};
+  font-size: ${({ theme }) => theme.fontSizes.sm};
+  color: ${({ theme }) => theme.colors.textSecondary};
+`;
+
+const LibraryRow = styled.div`
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 0;
+  overflow-wrap: anywhere;
+`;
 
 const Container = styled.div`
   padding: 32px;
