@@ -20,6 +20,8 @@ import skulk.facts as facts
 import skulk.worker.main as worker_main
 from skulk.engines.load_results import EngineLoadResults, LoadObservation
 from skulk.engines.tests.package_fixtures import install_test_package
+from skulk.engines.updates import EngineUpdateService
+from skulk.facts.testing import make_facts
 from skulk.provisioning import engine_install
 from skulk.provisioning.engine_packages import EnginePackageRefusedError
 from skulk.shared.types.common import CommandId, NodeId
@@ -28,6 +30,8 @@ from skulk.shared.types.engine_pins import EnginePackagePin, engine_pin_slot
 from skulk.shared.types.events import (
     EnginePackageChangeCompleted,
     EnginePackageChangeRequested,
+    EnginePackageOperationCompleted,
+    EnginePackageOperationRequested,
 )
 from skulk.shared.types.profiling import NodeResources
 from skulk.shared.types.worker.runners import RunnerId
@@ -234,6 +238,7 @@ async def test_a_request_past_its_deadline_changes_nothing(
     worker.event_sender.send.assert_not_awaited()
 
 
+@pytest.mark.parametrize("tracked", [False, True])
 @pytest.mark.parametrize("whole_lane", [False, True])
 @pytest.mark.parametrize(
     ("change", "expected"),
@@ -249,6 +254,7 @@ async def test_a_request_past_its_deadline_changes_nothing(
 async def test_remove_rechecks_after_waiting_for_the_lane_lock(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    tracked: bool,
     whole_lane: bool,
     change: str,
     expected: str | None,
@@ -275,7 +281,27 @@ async def test_remove_rechecks_after_waiting_for_the_lane_lock(
 
     monkeypatch.setattr(engine_install, "_lock", observed_lock)
     with lock(lane):
-        operation = asyncio.create_task(worker._change_engine_package(request))
+        if tracked:
+            worker._engine_updates = EngineUpdateService()
+            monkeypatch.setattr(
+                facts, "current_node_facts", lambda: make_facts(platform="linux")
+            )
+            removal = EnginePackageOperationRequested(
+                request_id=request.request_id,
+                operation_id="remove",
+                target_node=request.target_node,
+                owner_node=request.owner_node,
+                engine_id=request.engine_id,
+                lane=request.lane,
+                kind="remove",
+                target_build=request.build,
+                expires_at=request.expires_at,
+            )
+            operation = asyncio.create_task(
+                worker._run_engine_package_operation(removal)
+            )
+        else:
+            operation = asyncio.create_task(worker._change_engine_package(request))
         assert await asyncio.to_thread(waiting.wait, 5)
         if change == "expiry":
             clock = SimpleNamespace(
@@ -304,8 +330,15 @@ async def test_remove_rechecks_after_waiting_for_the_lane_lock(
             build = None if change == "unstamped_runner" else old.digest
             worker.runners = _runners(_runner(tag, build))
     await operation
-    answer = _answer(worker)
-    assert answer.code == expected and answer.success == (expected is None)
+    if tracked:
+        worker.event_sender.send.assert_awaited_once()
+        event = worker.event_sender.send.await_args.args[0]
+        assert isinstance(event, EnginePackageOperationCompleted)
+        assert event.operation.error_code == expected
+        assert event.operation.phase == ("completed" if expected is None else "failed")
+    else:
+        answer = _answer(worker)
+        assert answer.code == expected and answer.success == (expected is None)
     if expected:
         assert pointer.read_bytes() == prior
         assert old.root.exists() and active.root.exists()

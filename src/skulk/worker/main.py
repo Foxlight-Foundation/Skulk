@@ -2416,7 +2416,34 @@ class Worker:
                     "pin_revision_conflict", "Pin ownership or revision changed."
                 )
 
-        return authorize
+        if isinstance(request, EnginePackageChangeRequested):
+            if request.action != "remove":
+                return authorize
+            build = request.build
+        else:
+            if request.kind != "remove":
+                return authorize
+            build = request.target_build
+
+        def authorize_removal() -> None:
+            from skulk.provisioning.engine_packages import EnginePackageRefusedError
+
+            authorize(None)
+            if engine is None or lane is None:
+                raise EngineActionRefusedError("node_unavailable", "Missing lane.")
+            tag = f"{engine.split('.', 1)[1]}-{lane}"
+            current = engine_package_builds_in_use(self.runners, tag)
+            if current and (build is None or build in current):
+                raise EnginePackageRefusedError(
+                    "generation_in_use", "a model is running on that engine build"
+                )
+
+        def remove_guard(_installed: InstalledEngine | None) -> None:
+            # Both worker entry points wait on the disk thread for the lane
+            # lock. Only the owning event loop may read the live runner map.
+            from_thread.run_sync(authorize_removal)
+
+        return remove_guard
 
     async def _change_engine_package(
         self, request: EnginePackageChangeRequested
@@ -2439,24 +2466,8 @@ class Worker:
         code: str | None = None
         committed_active: str | None = None
         resources: NodeResources | None = None
-        guard = self._engine_commit_guard(request)
+        authorize_commit = self._engine_commit_guard(request)
         tag = f"{request.engine_id.split('.', 1)[1]}-{request.lane}"
-
-        def authorize_removal() -> None:
-            guard(None)
-            current = engine_package_builds_in_use(self.runners, tag)
-            if current and (request.build is None or request.build in current):
-                raise EnginePackageRefusedError(
-                    "generation_in_use", "a model is running on that engine build"
-                )
-
-        def authorize_commit(installed: InstalledEngine | None) -> None:
-            if installed is None:
-                # The disk thread holds the lane lock. Read the live runner map
-                # on its owning event loop after any wait for that lock.
-                from_thread.run_sync(authorize_removal)
-            else:
-                guard(installed)
 
         effective_pin = (
             None

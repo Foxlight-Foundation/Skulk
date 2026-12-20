@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -12,7 +13,75 @@ from skulk.engines.selection_receipt import (
     verify_selection_bytes,
     write_selection_receipt,
 )
+from skulk.store.staging_eviction import LAST_USED_MARKER_FILENAME, touch_last_used
 from skulk.utils.runtime_files import read_private
+
+
+def test_staging_marker_may_change_during_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Allow staging recency updates without exempting links or other model files."""
+    root = tmp_path / "model"
+    root.mkdir()
+    config = root / "config.json"
+    config.write_bytes(b"{}")
+    model = ModelIdentity(
+        model_id="example/text", source_revision="a" * 40, directory=str(root)
+    )
+    selection = ArtifactSelection.model_validate_json(
+        json.dumps(
+            {
+                "repository": "example/text",
+                "revision": model.source_revision,
+                "root": None,
+                "selected_file": None,
+                "index_file": None,
+                "files": [
+                    {
+                        "path": config.name,
+                        "size_bytes": 2,
+                        "object_id": "sha256:" + hashlib.sha256(b"{}").hexdigest(),
+                    }
+                ],
+            }
+        )
+    )
+    marker = root / LAST_USED_MARKER_FILENAME
+    touch_last_used(root)
+    os.utime(marker, (1, 1))
+    original = os.fstat
+
+    def touch_during_read(fd: int) -> os.stat_result:
+        touch_last_used(root)
+        return original(fd)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(os, "fstat", touch_during_read)
+        verify_selection_bytes(model, selection)
+    assert marker.stat().st_mtime > 1
+    reserved = selection.files[0].model_copy(update={"path": marker.name})
+    with pytest.raises(ValueError, match="reserved_path"):
+        verify_selection_bytes(
+            model, selection.model_copy(update={"files": (*selection.files, reserved)})
+        )
+    nested = root / "other"
+    nested.mkdir()
+    touch_last_used(nested)
+    with pytest.raises(ValueError, match="inventory_changed"):
+        verify_selection_bytes(model, selection)
+    (nested / marker.name).unlink()
+    marker.unlink()
+    marker.mkdir()
+    with pytest.raises(ValueError, match="file_invalid"):
+        verify_selection_bytes(model, selection)
+    marker.rmdir()
+    marker.hardlink_to(config)
+    with pytest.raises(ValueError, match="selection_link"):
+        verify_selection_bytes(model, selection)
+    marker.unlink()
+    marker.symlink_to(config)
+    with pytest.raises(ValueError, match="selection_link"):
+        verify_selection_bytes(model, selection)
 
 
 def test_private_receipt_complete_inventory(tmp_path: Path) -> None:

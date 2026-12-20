@@ -680,15 +680,16 @@ class EngineUpdateService:
         platform_name: str | None = None,
         now: int | None = None,
         request_owner: str | None = None,
-        authorize_commit: Callable[[InstalledEngine], None] | None = None,
+        authorize_commit: Callable[[InstalledEngine | None], None] | None = None,
         before_flip_hook: Callable[[], None] | None = None,
         after_flip_hook: Callable[[], None] | None = None,
     ) -> EnginePackageOperation:
         """Execute one engine package operation synchronously (idempotent on ``operation_id``).
 
-         Repeating the same ``operation_id`` waits if the first call is still
+        Repeating the same ``operation_id`` waits if the first call is still
         in flight and returns the single authoritative operation record without
-        re-running side effects.
+        re-running side effects. The optional commit guard receives the build
+        being activated, or ``None`` immediately before a removal.
         """
         tracked, is_new = self._register(
             operation_id=operation_id,
@@ -764,7 +765,7 @@ class EngineUpdateService:
                     expected_active_build is not None or require_expected_active_build
                 )
                 if (
-                    kind in ("activate", "rollback", "update")
+                    kind in ("activate", "rollback", "update", "remove")
                     and authorize_commit
                     and not check_expected
                 ):
@@ -799,6 +800,19 @@ class EngineUpdateService:
 
                 if kind == "remove":
                     self._transition(tracked, on_update, phase="verifying_metadata")
+
+                    def authorize_removal(_installed: InstalledEngine | None) -> None:
+                        # The worker guard can call back into the event loop.
+                        # Keep the operation map unlocked until that call returns.
+                        if authorize_commit and not tracked.stop.is_set():
+                            authorize_commit(None)
+                        with self._lock:
+                            if tracked.stop.is_set():
+                                raise EnginePackageRefusedError(
+                                    "install_cancelled", "removal cancelled"
+                                )
+                            tracked.committing_flip = True
+
                     change_engine_package(
                         engine_id,
                         lane,
@@ -806,6 +820,9 @@ class EngineUpdateService:
                         target_build,
                         builds_in_use=builds_in_use,
                         root=root,
+                        expected_active_build=expected_active_build,
+                        require_expected_active_build=check_expected,
+                        authorize_commit=authorize_removal,
                         trust_client=trust_client,
                     )
                     return self._transition(

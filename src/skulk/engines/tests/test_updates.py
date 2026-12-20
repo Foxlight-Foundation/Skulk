@@ -261,6 +261,65 @@ def strix() -> NodeFacts:
     return make_facts(platform="linux", gpus=(STRIX,))
 
 
+@pytest.mark.parametrize("whole_lane", [False, True])
+@pytest.mark.parametrize(
+    ("cause", "code"),
+    [
+        ("deny", "node_unavailable"),
+        ("stale", "active_build_changed"),
+        ("cancel", "install_cancelled"),
+        ("cancel_in_guard", "install_cancelled"),
+        ("allow", None),
+    ],
+)
+def test_remove_authorizes_before_mutation(
+    tmp_path: Path, strix: NodeFacts, whole_lane: bool, cause: str, code: str | None
+) -> None:
+    """Recheck the expected active, cancellation and authorization on either removal."""
+    root = tmp_path / "packages"
+    old = install_test_package(tmp_path, root)
+    active = install_test_package(tmp_path, root, generation=2)
+    service = EngineUpdateService()
+    authorized: list[object] = []
+
+    def guard(target: object) -> None:
+        authorized.append(target)
+        if cause == "deny":
+            raise EngineActionRefusedError("node_unavailable", "worker retired")
+        if cause == "cancel_in_guard":
+            service.cancel_operation("remove")
+
+    def update(operation: EnginePackageOperation) -> None:
+        if cause == "cancel" and operation.phase == "verifying_metadata":
+            service.cancel_operation(operation.operation_id)
+
+    result = service.run_operation(
+        operation_id="remove",
+        node_id="worker",
+        kind="remove",
+        engine_id=ENGINE_ID,
+        lane=LANE,
+        facts=strix,
+        root=root,
+        target_build=None if whole_lane else old.digest,
+        expected_active_build=old.digest if cause == "stale" else active.digest,
+        authorize_commit=guard,
+        on_update=update,
+    )
+    assert result.error_code == code
+    assert authorized == ([] if cause in {"stale", "cancel"} else [None])
+    if code is None:
+        assert result.phase == "completed"
+        assert not old.root.exists()
+        assert active.root.exists() is not whole_lane
+    else:
+        assert result.phase == (
+            "cancelled" if code == "install_cancelled" else "failed"
+        )
+        assert old.root.exists() and active.root.exists()
+        assert active_engine_generation(ENGINE_ID, LANE, root=root) == active.digest
+
+
 def test_up1_independent_update_and_pin_inventory_without_network(
     store: _UpdateStore, strix: NodeFacts
 ) -> None:

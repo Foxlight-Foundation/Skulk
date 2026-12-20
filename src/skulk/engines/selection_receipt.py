@@ -15,6 +15,7 @@ from typing import Final
 from skulk.engines.artifact_facts import ArtifactSelection
 from skulk.engines.protocol import ModelIdentity
 from skulk.provisioning.engine_packages import EngineLane
+from skulk.store.staging_eviction import LAST_USED_MARKER_FILENAME
 from skulk.utils.runtime_files import write_private
 
 RECEIPT_NAME: Final = "selection-v1.json"
@@ -41,6 +42,14 @@ def _inventory(root: Path) -> dict[str, tuple[int, ...]]:
             info = path.lstat()
             if path.is_junction() or stat.S_ISLNK(info.st_mode):
                 raise ValueError("selection_link")
+            if directory == root and path.name == LAST_USED_MARKER_FILENAME:
+                # The staging cache touches this file even while a runner loads.
+                # Only its standalone regular file is outside both inventories.
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("selection_file_invalid")
+                if info.st_nlink != 1:
+                    raise ValueError("selection_link")
+                continue
             if stat.S_ISDIR(info.st_mode):
                 pending.append(path)
             elif stat.S_ISREG(info.st_mode):
@@ -59,10 +68,13 @@ def verify_selection_bytes(model: ModelIdentity, selection: ArtifactSelection) -
     prefix = selection.root + "/" if selection.root else ""
     expected = {item.path.removeprefix(prefix): item for item in selection.files}
     marker = ".skulk-source-revision"
-    # Only these two host-owned regular files are outside the loader set.
-    # They participate in the before/after inventory, never in authorization.
+    # Unlike the recency marker, these host sidecars must remain stable.
     sidecar = ".skulk/installed-card.json"
-    if marker in expected or any(name.split("/")[0] == ".skulk" for name in expected):
+    if (
+        marker in expected
+        or LAST_USED_MARKER_FILENAME in expected
+        or any(name.split("/")[0] == ".skulk" for name in expected)
+    ):
         raise ValueError("selection_reserved_path")
     extras = initial.keys() - expected.keys() - {sidecar}
     if extras == {marker} and initial[marker][2] <= 64:

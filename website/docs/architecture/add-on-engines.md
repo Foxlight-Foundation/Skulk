@@ -662,6 +662,8 @@ capacity checks still apply.
 4. The host verifies every selected file, including companions outside
    the weight map. Links and unexpected files fail verification. Skulk's
    own revision and installed-card sidecars cannot authorize files.
+   The staging cache may touch its regular `.last_used` file at the
+   model root during verification. This marker stays outside the selection.
    Each new adapter session gets a private `SKULK_ENGINE_STATE/selection-v1.json`
    receipt of at most 4 MiB. Estimates outside an authorized session use
    conservative accounting.
