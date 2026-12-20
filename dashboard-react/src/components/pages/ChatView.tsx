@@ -1881,10 +1881,14 @@ export function ChatView({
   const handleSendRef = useRef(handleSend);
   useLayoutEffect(() => { handleSendRef.current = handleSend; }, [handleSend]);
   const handleRegenerate = useCallback(() => {
+    const originConversationId = store.getState().chat.activeConversationId;
     removeLastAssistantMessages();
     // Re-send last user message on next tick after store updates
     setTimeout(() => {
       const chatState = store.getState().chat;
+      // The send goes to whichever conversation is active, so a switch during
+      // this delay must not resend another conversation's last message.
+      if (chatState.activeConversationId !== originConversationId) return;
       const convo = chatState.activeConversationId
         ? chatState.conversations[chatState.activeConversationId]
         : undefined;
