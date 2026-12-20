@@ -1454,7 +1454,21 @@ def test_sovereign_refuses_implicit_execution(
         inspect_copy(copy, verify_files=False)
 
 
-def test_sovereign_stage_isolated_bytes(
+async def _assert_local_projector_check(path: Path) -> None:
+    """A worker asking for verified text files must not disclose the alias."""
+    from unittest.mock import patch
+
+    store = ModelStore(path)
+    entries = store.list_models()
+    assert entries
+    with patch("skulk.download.download_utils.fetch_file_list_with_cache") as probe:
+        for entry in entries:
+            assert not await store.vision_entry_missing_projector(entry.model_id)
+        probe.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_sovereign_stage_isolated_bytes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Local store reuse never changes or shares a mutable file with the archive."""
@@ -1509,6 +1523,7 @@ def test_sovereign_stage_isolated_bytes(
     assert installed is not None
     library.stage_copy(store, model, lambda: True)
     assert store.get_store_path(alias) == installed
+    await _assert_local_projector_check(path)
     assert any(
         card.installed_identity == model.placement_id
         for card in discover_installed_cards([path])
@@ -1644,6 +1659,7 @@ async def test_owner_copy_requires_exact_approval_and_live_receipt(
         ["draft.gguf", "model.gguf"] if sidecar == "local" else ["model.gguf"]
     )
     stage_copy(store, model, lambda: True)
+    await _assert_local_projector_check(path)
     if model.closure:
         helper = store.get_store_path("example/helper")
         assert helper

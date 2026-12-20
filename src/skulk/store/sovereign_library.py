@@ -513,6 +513,9 @@ def _stage_generation(
                 folder,
                 list(expected),
                 sum(size for size, _ in expected.values()),
+                # Admission excludes vision. Neither the selected text base
+                # nor its companions need a legacy Hub projector lookup.
+                repo_has_projector=False,
                 source_repository=item.member.origin_repository,
                 source_revision=item.member.origin_revision,
                 installed_card=record,
@@ -622,6 +625,9 @@ def stage_copy(
             folder,
             list(expected),
             sum(size for size, _ in expected.values()),
+            # placement_identity already refused cards that require vision.
+            # Do not probe the Hub with a local alias during worker staging.
+            repo_has_projector=False,
             source_repository=str(current.artifact_repository),
             source_revision=current.source_revision,
             installed_card=record,
