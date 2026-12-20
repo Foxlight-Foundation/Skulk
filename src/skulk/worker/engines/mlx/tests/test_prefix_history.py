@@ -183,3 +183,26 @@ def test_add_kv_cache_returns_reused_slot_index_and_enforces_exact_single_node_c
     dist_store.add_kv_cache(mx.arange(40), [_kv(38)])
     dist_store.add_kv_cache(mx.arange(200, 240), [_kv(38)])
     assert len(dist_store.caches) == 2
+
+
+def test_unprotected_eviction_clears_single_entry_and_update_returns_shifted_index(
+    store: KVPrefixCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unprotected memory eviction empties a 1-entry cache; update returns shifted index."""
+    # 1. Single-entry cache under sustained memory pressure must evict cleanly (no ValueError).
+    store.add_kv_cache(mx.arange(50), [_kv(48)])
+    monkeypatch.setattr(store, "get_memory_used_percentage", lambda: 1.0)
+    assert store._evict_if_needed() is None  # pyright: ignore[reportPrivateUsage]
+    assert len(store.caches) == 0
+
+    # 2. update_kv_cache evicting an earlier slot returns the post-eviction shifted index.
+    monkeypatch.setattr(store, "get_memory_used_percentage", lambda: 0.0)
+    store.add_kv_cache(mx.arange(50), [_kv(48)])
+    store.add_kv_cache(mx.arange(200, 260), [_kv(58)])
+    pressure = iter([1.0, 0.0])
+    monkeypatch.setattr(store, "get_memory_used_percentage", lambda: next(pressure))
+    grown = mx.arange(200, 280)
+    shifted = store.update_kv_cache(1, grown, [_kv(78)], None, restore_pos=58)
+    assert shifted == 0
+    assert len(store.prompts) == 1
+    assert store.prompts[0] is grown

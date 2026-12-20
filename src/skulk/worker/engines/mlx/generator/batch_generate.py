@@ -911,7 +911,7 @@ class SkulkBatchGenerator:
             if matched_index is not None and should_update_prefix_cache(
                 prefix_hit_length, hit_ratio, task_params, self.tokenizer
             ):
-                self.kv_prefix_cache.update_kv_cache(
+                updated_index = self.kv_prefix_cache.update_kv_cache(
                     matched_index,
                     all_prompt_tokens,
                     cache,
@@ -919,7 +919,7 @@ class SkulkBatchGenerator:
                     restore_pos=prefix_hit_length,
                     media_regions=media_regions,
                 )
-                return matched_index, self.kv_prefix_cache.prompts[matched_index]
+                return updated_index, self.kv_prefix_cache.prompts[updated_index]
             saved_index = self.kv_prefix_cache.add_kv_cache(
                 all_prompt_tokens,
                 cache,
