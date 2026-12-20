@@ -1925,7 +1925,7 @@ class Runner(ServedConcurrentDispatch):
                         if tool_call_acc
                         else []
                     )
-                    if assembled_tools:
+                    if assembled_tools and delta.raw_finish in ("tool_calls", "stop"):
                         self.event_sender.send(
                             ChunkGenerated(
                                 command_id=command_id,
@@ -1963,35 +1963,19 @@ class Runner(ServedConcurrentDispatch):
                 tail = scrub.flush()
                 if tail:
                     self._send_token(command_id, model_id, tail)
+            if tool_call_acc:
+                raise RuntimeError(
+                    "llama-server stream ended before tool call finished"
+                )
             stats = final_stats()
-            assembled_tools = (
-                tool_calls_from_message(
-                    {"tool_calls": [tool_call_acc[i] for i in sorted(tool_call_acc)]}
-                )
-                if tool_call_acc
-                else []
+            self._send_token(
+                command_id,
+                model_id,
+                "",
+                finish_reason="stop",
+                stats=stats,
+                usage=final_usage(stats),
             )
-            if assembled_tools:
-                self.event_sender.send(
-                    ChunkGenerated(
-                        command_id=command_id,
-                        chunk=ToolCallChunk(
-                            model=model_id,
-                            tool_calls=assembled_tools,
-                            usage=final_usage(stats),
-                            stats=stats,
-                        ),
-                    )
-                )
-            else:
-                self._send_token(
-                    command_id,
-                    model_id,
-                    "",
-                    finish_reason="stop",
-                    stats=stats,
-                    usage=final_usage(stats),
-                )
 
     def _generate_with_tools(
         self,

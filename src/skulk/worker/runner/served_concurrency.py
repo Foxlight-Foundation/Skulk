@@ -483,6 +483,7 @@ class ServedConcurrentDispatch:
             if self._teardown_before_pool_drain:
                 with self._cancel_lock:
                     self.cancelled_tasks.add(CANCEL_ALL_TASKS)
+                    self._has_cancelled_tasks = True
             self._drain_and_teardown(pool)
             # Generations still queued when the loop ends on a crash never run:
             # the runner says so itself rather than leaving their terminal to
@@ -645,6 +646,7 @@ class ServedConcurrentDispatch:
                         self.current_status, (RunnerShuttingDown, RunnerShutdown)
                     ):
                         self.cancelled_tasks.discard(CANCEL_ALL_TASKS)
+                        self._has_cancelled_tasks = bool(self.cancelled_tasks)
             # Release the backpressure slot this generation held.
             self._dispatch_permits.release()
             self._retire_task_id(task.task_id)
@@ -704,6 +706,7 @@ class ServedConcurrentDispatch:
         if self._inflight_count() == 0 and not self._has_dispatch_waiters():
             with self._cancel_lock:
                 self.cancelled_tasks.discard(CANCEL_ALL_TASKS)
+                self._has_cancelled_tasks = bool(self.cancelled_tasks)
 
     def _mark_ready_if_idle_after_waiter_terminal(self) -> None:
         """Return to Ready after a never-dispatched waiter emits its terminal status."""
@@ -815,6 +818,7 @@ class ServedConcurrentDispatch:
         # was still queued never ran; it is cancelled here, in order.
         with self._cancel_lock:
             self.cancelled_tasks.add(CANCEL_ALL_TASKS)
+            self._has_cancelled_tasks = True
         while self._admitted:
             queued = self._admitted.popleft()
             try:

@@ -1136,3 +1136,40 @@ def test_server_teardown_escalates_to_kill_on_interrupted_wait(
     )
     comfy_server.teardown()
     assert comfy_signals == [signal.SIGTERM, signal.SIGKILL]
+
+
+def test_shutdown_cancel_all_updates_fast_path_when_cancel_receiver_empty() -> None:
+    """Shutdown adding CANCEL_ALL_TASKS directly must flip _is_cancelled fast path."""
+    cancelled_seen = threading.Event()
+    shutdown_started = threading.Event()
+
+    class _PollingHost(_FakeHost):
+        _teardown_before_pool_drain = False
+
+        def _generate(self, task: Task) -> None:
+            self.started.release()
+            assert shutdown_started.wait(5.0)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if self._is_cancelled(task.task_id):
+                    cancelled_seen.set()
+                    return
+                time.sleep(0.01)
+
+    host = _PollingHost(max_concurrency=1)
+    _load_ready(host)
+    t = host.start()
+    try:
+        host.send(_gen())
+        assert host.started.acquire(timeout=5)
+        host.send(Shutdown(instance_id=_iid(), runner_id=host.runner_id))
+        shutdown_started.set()
+        assert cancelled_seen.wait(timeout=3.0), (
+            "_is_cancelled stayed False after _handle_shutdown set CANCEL_ALL_TASKS"
+        )
+        t.join(timeout=5)
+        assert not t.is_alive()
+    finally:
+        shutdown_started.set()
+        if t.is_alive():
+            t.join(timeout=5)

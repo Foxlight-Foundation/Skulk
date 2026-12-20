@@ -14,6 +14,7 @@ import anyio
 from anyio import (
     BrokenResourceError,
     ClosedResourceError,
+    WouldBlock,
     to_thread,
 )
 from loguru import logger
@@ -987,8 +988,14 @@ class RunnerSupervisor:
                         self._realtime_audio_sender.close()
                 with contextlib.suppress(ClosedResourceError):
                     self._event_sender.close()
-                with contextlib.suppress(ClosedResourceError):
-                    self._cancel_sender.send(CANCEL_ALL_TASKS)
+                try:
+                    self._cancel_sender.send_nowait(CANCEL_ALL_TASKS)
+                except ClosedResourceError:
+                    pass
+                except WouldBlock:
+                    logger.warning(
+                        "Runner cancel queue full during shutdown; proceeding to process termination"
+                    )
                 with contextlib.suppress(ClosedResourceError):
                     self._cancel_sender.close()
 

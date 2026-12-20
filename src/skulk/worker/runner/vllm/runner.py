@@ -1673,6 +1673,8 @@ class Runner(ServedConcurrentDispatch):
                 tail = scrub.flush()
                 if tail:
                     self._send_token(command_id, model_id, tail)
+            if tool_call_acc and raw_finish_reason is None:
+                raise RuntimeError("vLLM stream ended before tool call finished")
             assembled_tools = (
                 tool_calls_from_message(
                     {"tool_calls": [tool_call_acc[i] for i in sorted(tool_call_acc)]}
@@ -1680,7 +1682,7 @@ class Runner(ServedConcurrentDispatch):
                 if tool_call_acc
                 else []
             )
-            if assembled_tools and tool_call_finish_surfaces(raw_finish_reason):
+            if assembled_tools and raw_finish_reason in ("stop", "tool_calls"):
                 self.event_sender.send(
                     ChunkGenerated(
                         command_id=command_id,
