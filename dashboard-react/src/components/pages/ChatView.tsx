@@ -108,6 +108,7 @@ const NoModels = styled.div`
 const EMPTY_MESSAGES: ChatMessage[] = [];
 const INITIAL_STREAM_STALL_TIMEOUT_MS = 10 * 60_000;
 const ACTIVE_STREAM_STALL_TIMEOUT_MS = 60_000;
+const STREAM_UI_FLUSH_INTERVAL_MS = 50;
 const THINK_TAG_START = '<think>';
 const THINK_TAG_END = '</think>';
 const GEMMA_THINK_START = '<|channel>thought\n';
@@ -295,6 +296,14 @@ function splitHarmonyChannels(raw: string): { content: string; thinking: string 
 function splitReasoningDecoratedContent(raw: string): { content: string; thinking: string } {
   if (raw.includes(HARMONY_CHANNEL_MARK)) {
     return splitHarmonyChannels(raw);
+  }
+  if (
+    !raw.includes(THINK_TAG_START)
+    && !raw.includes(THINK_TAG_END)
+    && !raw.includes(GEMMA_THINK_START)
+    && !raw.includes(GEMMA_THINK_END)
+  ) {
+    return { content: raw, thinking: '' };
   }
   let content = '';
   let thinking = '';
@@ -1258,6 +1267,7 @@ export function ChatView({
     let finalRawContent = '';
     let fullThinking = '';
     let lastTps: number | undefined;
+    let finalFinishReason: string | null = null;
     let toolLoopLimitHit = false;
     let speechTail = '';
     let speechVisibleContent = '';
@@ -1416,7 +1426,55 @@ export function ChatView({
         if (!reader) throw new Error('No response body');
 
         let buffer = '';
+        let uiFlushTimer: number | null = null;
+        let lastUiFlushAt = 0;
+        let uiContentDirty = false;
+        let uiThinkingDirty = false;
+        let uiTpsDirty = false;
 
+        const flushStreamingUi = () => {
+          if (uiFlushTimer !== null) {
+            window.clearTimeout(uiFlushTimer);
+            uiFlushTimer = null;
+          }
+          lastUiFlushAt = performance.now();
+          if (uiContentDirty) {
+            uiContentDirty = false;
+            const separated = splitReasoningDecoratedContent(iterationRawContent);
+            if (separated.thinking) {
+              iterationThinking = mergeThinkingContent(iterationThinking, separated.thinking);
+              uiThinkingDirty = true;
+            }
+            setStreamingContent(separated.content || null);
+          }
+          if (uiThinkingDirty) {
+            uiThinkingDirty = false;
+            const combinedThinking = mergeThinkingContent(fullThinking, iterationThinking);
+            setStreamingThinking(combinedThinking || null);
+          }
+          if (uiTpsDirty) {
+            uiTpsDirty = false;
+            if (lastTps !== undefined) {
+              setTps(lastTps);
+            }
+          }
+        };
+
+        const scheduleStreamingUiFlush = (immediate = false) => {
+          const elapsedSinceFlush = performance.now() - lastUiFlushAt;
+          if (immediate || lastUiFlushAt === 0 || elapsedSinceFlush >= STREAM_UI_FLUSH_INTERVAL_MS) {
+            flushStreamingUi();
+            return;
+          }
+          if (uiFlushTimer === null) {
+            uiFlushTimer = window.setTimeout(
+              flushStreamingUi,
+              Math.max(1, STREAM_UI_FLUSH_INTERVAL_MS - elapsedSinceFlush),
+            );
+          }
+        };
+
+        try {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
@@ -1426,6 +1484,7 @@ export function ChatView({
 
           const lines = buffer.split('\n');
           buffer = lines.pop() ?? '';
+          let sawFirstTokenThisRead = false;
 
           for (const line of lines) {
             const trimmed = line.trim();
@@ -1468,49 +1527,46 @@ export function ChatView({
               if (hasToken && firstTokenTime === null) {
                 firstTokenTime = performance.now();
                 setTtftMs(firstTokenTime - startTime);
+                sawFirstTokenThisRead = true;
               }
 
               if (delta?.reasoning_content) {
                 publicSummary += delta.reasoning_content;
                 iterationThinking += delta.reasoning_content;
-                const combinedThinking = mergeThinkingContent(fullThinking, iterationThinking);
-                setStreamingThinking(combinedThinking);
+                uiThinkingDirty = true;
               }
 
               if (delta?.content) {
                 iterationRawContent += delta.content;
-                const separated = splitReasoningDecoratedContent(iterationRawContent);
-                if (separated.thinking) {
-                  iterationThinking = mergeThinkingContent(iterationThinking, separated.thinking);
-                  const combinedThinking = mergeThinkingContent(fullThinking, iterationThinking);
-                  setStreamingThinking(combinedThinking);
-                }
-                setStreamingContent(separated.content || null);
-                if (sentenceQueue && separated.content.startsWith(speechVisibleContent)) {
-                  const visibleDelta = separated.content.slice(speechVisibleContent.length);
-                  speechVisibleContent = separated.content;
-                  const split = splitCompleteSpeechSentences(speechTail + visibleDelta);
-                  speechTail = split.remainder;
-                  if (requestTools) {
-                    roundSpeechSentences.push(...split.sentences);
+                uiContentDirty = true;
+                if (sentenceQueue) {
+                  const separated = splitReasoningDecoratedContent(iterationRawContent);
+                  if (separated.content.startsWith(speechVisibleContent)) {
+                    const visibleDelta = separated.content.slice(speechVisibleContent.length);
+                    speechVisibleContent = separated.content;
+                    const split = splitCompleteSpeechSentences(speechTail + visibleDelta);
+                    speechTail = split.remainder;
+                    if (requestTools) {
+                      roundSpeechSentences.push(...split.sentences);
+                    } else {
+                      fenceProbe?.feed(visibleDelta);
+                      narrateAround(split.sentences);
+                    }
                   } else {
-                    fenceProbe?.feed(visibleDelta);
-                    narrateAround(split.sentences);
-                  }
-                } else if (sentenceQueue) {
-                  const split = resyncVisibleSpeech(
-                    speechVisibleContent,
-                    speechTail,
-                    separated.content,
-                  );
-                  speechVisibleContent = separated.content;
-                  speechTail = split.remainder;
-                  if (requestTools) {
-                    roundSpeechSentences.push(...split.sentences);
-                  } else {
-                    fenceProbe?.reset();
-                    fenceProbe?.feed(separated.content);
-                    narrateAround(split.sentences);
+                    const split = resyncVisibleSpeech(
+                      speechVisibleContent,
+                      speechTail,
+                      separated.content,
+                    );
+                    speechVisibleContent = separated.content;
+                    speechTail = split.remainder;
+                    if (requestTools) {
+                      roundSpeechSentences.push(...split.sentences);
+                    } else {
+                      fenceProbe?.reset();
+                      fenceProbe?.feed(separated.content);
+                      narrateAround(split.sentences);
+                    }
                   }
                 }
               }
@@ -1529,7 +1585,7 @@ export function ChatView({
                   const elapsed = (performance.now() - firstTokenTime) / 1000;
                   if (elapsed > 0) {
                     lastTps = tokenCount / elapsed;
-                    setTps(lastTps);
+                    uiTpsDirty = true;
                   }
                 }
               }
@@ -1537,6 +1593,13 @@ export function ChatView({
               if (!(error instanceof SyntaxError)) throw error;
             }
           }
+
+          if (uiContentDirty || uiThinkingDirty || uiTpsDirty) {
+            scheduleStreamingUiFlush(sawFirstTokenThisRead);
+          }
+        }
+        } finally {
+          flushStreamingUi();
         }
 
         let publicAssistant: ApiMessagePayload | undefined;
@@ -1581,6 +1644,7 @@ export function ChatView({
           }
           fullThinking = mergeThinkingContent(fullThinking, iterationThinking);
           finalRawContent = separatedContent.content;
+          finalFinishReason = receivedFinish;
           break;
         }
 
@@ -1708,6 +1772,7 @@ export function ChatView({
         timestamp: Date.now(),
         ttftMs: firstTokenTime ? firstTokenTime - startTime : undefined,
         tps: lastTps,
+        ...(finalFinishReason === 'length' ? { finishReason: 'length' } : {}),
         thinkingContent: fullThinking || undefined,
         ...(continuationMessages.length ? { continuationMessages } : {}),
       };
@@ -1837,6 +1902,12 @@ export function ChatView({
     setExpandedThinking(activeConversationId, next);
   }, [activeConversationId, expandedThinkingMap, setExpandedThinking]);
 
+  const handleContinue = useCallback(() => {
+    void handleSend('Continue from where you left off.', []).catch((error) => {
+      setSpeechError(error instanceof Error ? error.message : 'Conversation submission was refused.');
+    });
+  }, [handleSend]);
+
   const handleRealtimeTranscript = useCallback((text: string, final: boolean) => {
     if (!final || !autoSubmitVoice || !canSendMessages || !text.trim()) return;
     void handleSend(text.trim(), []).catch(error => setSpeechError(error instanceof Error ? error.message : 'Conversation submission was refused.'));
@@ -1871,6 +1942,7 @@ export function ChatView({
           onDelete={handleDelete}
           onEdit={handleEdit}
           onRegenerate={handleRegenerate}
+          onContinue={handleContinue}
           isSpeechPlaybackAvailable={readySpeechModels.length > 0}
           speakingMessageId={speakingMessageId}
           onSpeakMessage={(messageId, content) => { void speakText(content, messageId); }}
