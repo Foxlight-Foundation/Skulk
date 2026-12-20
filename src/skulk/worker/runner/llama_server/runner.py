@@ -1797,6 +1797,9 @@ class Runner(ServedConcurrentDispatch):
                         0, self._context_growth_waiters - 1
                     )
                 self._context_budget_condition.notify_all()
+                if lease.reserved_tokens >= lease.ceiling_tokens:
+                    # Now fully reserved: llama-server's max_tokens ends it.
+                    return True
                 return used + _RESERVATION_STOP_MARGIN_TOKENS < lease.reserved_tokens
             if not lease.awaiting_growth:
                 lease.awaiting_growth = True

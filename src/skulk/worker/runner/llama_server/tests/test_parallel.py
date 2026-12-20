@@ -490,6 +490,19 @@ def test_growth_never_passes_the_ceiling() -> None:
     runner._release_context_lease(lease)
 
 
+def test_a_late_step_that_reaches_the_ceiling_keeps_the_reply_going() -> None:
+    """Growth that completes the reservation never cuts the reply short."""
+    runner = _budget_runner(32768)
+    lease = _ContextLease(1000, 5096, 5100)
+    _admit(runner, "late", lease)
+
+    # Past the stop margin when it grows, but the step makes it fully
+    # reserved, so llama-server's own max_tokens ends it in time.
+    assert runner._ensure_context_headroom(lease, 3100)
+    assert lease.reserved_tokens == 5100
+    runner._release_context_lease(lease)
+
+
 def test_a_reply_that_cannot_grow_stops_before_the_pool_runs_out() -> None:
     """With the pool full, the reply ends cleanly instead of exhausting KV."""
     runner = _budget_runner(16384)
