@@ -201,10 +201,12 @@ class MpSender[T]:
             self._state.buffer.put(item, block=True)
 
     async def send_async(self, item: T) -> None:
-        if self._send_limiter is None:
-            self._send_limiter = CapacityLimiter(1)
+        limiter = getattr(self, "_send_limiter", None)
+        if limiter is None:
+            limiter = CapacityLimiter(1)
+            self._send_limiter = limiter
         await to_thread.run_sync(
-            self.send, item, limiter=self._send_limiter, abandon_on_cancel=True
+            self.send, item, limiter=limiter, abandon_on_cancel=True
         )
 
     def close(self) -> None:
@@ -296,6 +298,7 @@ class MpReceiver[T]:
 
     def has_pending(self) -> bool:
         """Fast check whether any item is queued locally or in the backing queue."""
+        self._ensure_local_state()
         if self._pending:
             return True
         try:
