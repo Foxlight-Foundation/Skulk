@@ -12,6 +12,7 @@ from anyio import WouldBlock
 
 from skulk.shared.types.tasks import TaskId
 from skulk.worker.runner.llama_server.runner import (
+    _RESERVATION_GROWTH_MARGIN_TOKENS,
     _UNBOUNDED_OUTPUT_RESERVATION_TOKENS,
     Runner,
     _ContextLease,
@@ -466,7 +467,9 @@ def test_streamed_reservation_grows_before_it_runs_out() -> None:
     assert runner._ensure_context_headroom(lease, 1000)
     assert lease.reserved_tokens == 1000 + 4096
     # Within the growth margin of its reservation: the next step is granted.
-    assert runner._ensure_context_headroom(lease, 4096 - 1024)
+    assert runner._ensure_context_headroom(
+        lease, 4096 - _RESERVATION_GROWTH_MARGIN_TOKENS
+    )
     assert lease.reserved_tokens == 1000 + 2 * 4096
     assert runner._reserved_context_tokens == lease.reserved_tokens
 
@@ -498,11 +501,11 @@ def test_a_reply_that_cannot_grow_stops_before_the_pool_runs_out() -> None:
 
     # Inside the growth margin but above the stop margin: keep going, and
     # hold new admissions while it waits for room.
-    assert runner._ensure_context_headroom(first, 3500)
+    assert runner._ensure_context_headroom(first, 2500)
     assert first.awaiting_growth
     assert runner._context_growth_waiters == 1
     # Within the stop margin: it must end now.
-    assert not runner._ensure_context_headroom(first, 3900)
+    assert not runner._ensure_context_headroom(first, 3100)
 
     runner._release_context_lease(first)
     assert runner._context_growth_waiters == 0
@@ -536,7 +539,7 @@ def test_a_waiting_reply_is_served_before_new_admissions() -> None:
     other = _ContextLease(1000, 11288, 11288)
     _admit(runner, "first", first)
     _admit(runner, "other", other)
-    assert runner._ensure_context_headroom(first, 3500)
+    assert runner._ensure_context_headroom(first, 2500)
     assert first.awaiting_growth
 
     newcomer = TaskId("newcomer")
@@ -554,7 +557,7 @@ def test_a_waiting_reply_is_served_before_new_admissions() -> None:
     # The pool now has room, but the growing reply still holds the queue.
     assert not admitted.wait(timeout=0.2)
 
-    assert runner._ensure_context_headroom(first, 3500)
+    assert runner._ensure_context_headroom(first, 2500)
     assert not first.awaiting_growth
     assert admitted.wait(timeout=1)
     waiter.join(timeout=1)
