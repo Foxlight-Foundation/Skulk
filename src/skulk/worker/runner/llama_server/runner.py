@@ -37,6 +37,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal, NamedTuple, cast
 
@@ -288,6 +289,18 @@ _LLAMA_SERVER_MAX_OUTPUT_TOKENS: Final[int | None] = CONFIGURED_MAX_OUTPUT_TOKEN
 # concurrent requests can share a 32K+ unified pool without artificially
 # truncating a long coding or reasoning response at 4096 tokens.
 _UNBOUNDED_OUTPUT_RESERVATION_TOKENS: Final = 4096
+# A streamed reply's reservation grows in steps as it is used. When the shared
+# pool runs out, pinned llama.cpp (b12977, server-context.cpp decode()) fails
+# EVERY in-flight request with "Context size has been exceeded." and wipes their
+# caches. The runner therefore keeps each streamed request inside its own
+# reservation: it asks for the next step GROWTH_MARGIN tokens before running out,
+# and if the pool still has no room when only STOP_MARGIN tokens remain, it ends
+# that one reply with finish_reason "length" instead. The stop margin covers the
+# tokens llama-server decodes after the connection closes, speculative drafts
+# included.
+_RESERVATION_GROWTH_TOKENS: Final = 4096
+_RESERVATION_GROWTH_MARGIN_TOKENS: Final = 1024
+_RESERVATION_STOP_MARGIN_TOKENS: Final = 256
 # Retained for backwards compatibility with callers importing the fallback int.
 _LLAMA_SERVER_FALLBACK_MAX_OUTPUT_TOKENS: Final = MAX_OUTPUT_TOKENS
 
@@ -375,6 +388,7 @@ def _request_context_reservation(
     context_pool_tokens: int,
     *,
     configured_max_output_tokens: int | None = _LLAMA_SERVER_MAX_OUTPUT_TOKENS,
+    growable: bool = True,
 ) -> tuple[int, int]:
     """Return the output limit and shared-KV reservation for a request.
 
@@ -387,11 +401,15 @@ def _request_context_reservation(
       ``max_tokens``; when omitted, uses the full remaining context window
       (``context_pool_tokens - input_tokens``), clamped only when an operator
       explicitly configured ``SKULK_MAX_OUTPUT_TOKENS``.
-    * ``reservation_tokens``: finite upfront KV-pool reservation for aggregate
-      admission so concurrent requests without ``max_tokens`` can still share
-      the unified pool without artificially truncating generation. An
-      over-window request reserves the whole pool and runs alone so
-      llama-server returns its normal context error.
+    * ``reservation_tokens``: the initial KV-pool reservation for aggregate
+      admission. A growable (streamed) request without ``max_tokens`` starts
+      with the input plus a 4096-token step and grows while it streams (see
+      ``Runner._ensure_context_headroom``), so concurrent requests share the
+      pool without truncating long replies. A request the runner cannot watch
+      while it runs (non-streamed) reserves its whole output, because only a
+      full reservation keeps it inside the pool. An over-window request
+      reserves the whole pool and runs alone so llama-server returns its
+      normal context error.
 
     Args:
         input_tokens: Exact prompt token count reported by llama-server.
@@ -399,6 +417,8 @@ def _request_context_reservation(
         context_pool_tokens: Total unified KV cells available to all slots.
         configured_max_output_tokens: Optional operator ceiling from
             ``SKULK_MAX_OUTPUT_TOKENS``.
+        growable: Whether the runner watches this request's output as it
+            streams and can grow its reservation.
 
     Returns:
         ``(effective_max_output_tokens, reservation_tokens)``.
@@ -417,8 +437,10 @@ def _request_context_reservation(
             if configured_max_output_tokens is not None
             else available_output
         )
-        reserved_output = min(
-            effective_max_output, _UNBOUNDED_OUTPUT_RESERVATION_TOKENS
+        reserved_output = (
+            min(effective_max_output, _UNBOUNDED_OUTPUT_RESERVATION_TOKENS)
+            if growable
+            else effective_max_output
         )
     reservation = min(
         context_pool_tokens,
@@ -761,6 +783,28 @@ class _ContextWaiter(NamedTuple):
     reservation_tokens: int
 
 
+@dataclass
+class _ContextLease:
+    """One admitted request's share of llama-server's KV pool.
+
+    Mutable because a streamed request's reservation grows while it runs. Every
+    field is read and written under ``Runner._context_budget_condition``.
+
+    Attributes:
+        input_tokens: Exact rendered prompt length; the KV cells it occupies.
+        reserved_tokens: Cells currently reserved for this request.
+        ceiling_tokens: Most it can ever need: input plus its output limit,
+            bounded by the pool.
+        awaiting_growth: The request asked for more and the pool had no room;
+            new admissions wait until it is served or stops.
+    """
+
+    input_tokens: int
+    reserved_tokens: int
+    ceiling_tokens: int
+    awaiting_growth: bool = False
+
+
 def _gpu_layers_for_backend(resolved_backend: str | None) -> str:
     """The ``-ngl`` (n-gpu-layers) value to pass llama-server for a backend tag.
 
@@ -939,6 +983,11 @@ class Runner(ServedConcurrentDispatch):
         self._reserved_context_tokens = 0
         self._context_active_requests = 0
         self._context_waiters: deque[_ContextWaiter] = deque()
+        # Running requests that need more of the pool than it has free. They
+        # are served before any new admission: a running reply already holds
+        # KV cells, and starving it would cut it short for a request that has
+        # not started.
+        self._context_growth_waiters = 0
         # The declared slot count is honored exactly; --kv-unified (added in
         # _spawn_server) keeps every slot's context at the full stamped window,
         # while the weighted gate below prevents their aggregate reservations
@@ -1656,6 +1705,7 @@ class Runner(ServedConcurrentDispatch):
                     )
                     if (
                         is_next
+                        and self._context_growth_waiters == 0
                         and self._reserved_context_tokens + reservation
                         <= self._serving_context_tokens
                     ):
@@ -1688,6 +1738,63 @@ class Runner(ServedConcurrentDispatch):
             )
             self._context_active_requests = max(0, self._context_active_requests - 1)
             self._context_budget_condition.notify_all()
+
+    def _release_context_lease(self, lease: _ContextLease) -> None:
+        """Release everything one admitted request holds, grown steps included."""
+        with self._context_budget_condition:
+            if lease.awaiting_growth:
+                lease.awaiting_growth = False
+                self._context_growth_waiters = max(0, self._context_growth_waiters - 1)
+        self._release_context_budget(lease.reserved_tokens)
+
+    def _ensure_context_headroom(
+        self, lease: _ContextLease, generated_tokens: int
+    ) -> bool:
+        """Grow a streamed request's reservation before it outruns it.
+
+        Called after every streamed piece. While the request is more than
+        ``_RESERVATION_GROWTH_MARGIN_TOKENS`` below its reservation nothing
+        happens. Nearer than that, it asks for the next
+        ``_RESERVATION_GROWTH_TOKENS`` step (never past its ceiling). Running
+        requests are served before new admissions, so a reply that is waiting
+        for room holds the admission queue. If the room has still not come when
+        only ``_RESERVATION_STOP_MARGIN_TOKENS`` are left, the request must end:
+        letting it run on would exhaust the shared pool, and llama-server then
+        fails every in-flight request at once.
+
+        Args:
+            lease: The request's admitted share of the pool.
+            generated_tokens: Tokens it has generated so far, thinking included.
+
+        Returns:
+            ``True`` to keep streaming, ``False`` to end this request now with
+            ``finish_reason="length"``.
+        """
+        used = lease.input_tokens + generated_tokens
+        with self._context_budget_condition:
+            if lease.reserved_tokens >= lease.ceiling_tokens:
+                # Fully reserved: llama-server's own max_tokens ends it in time.
+                return True
+            if used + _RESERVATION_GROWTH_MARGIN_TOKENS < lease.reserved_tokens:
+                return True
+            grown = min(
+                lease.ceiling_tokens, lease.reserved_tokens + _RESERVATION_GROWTH_TOKENS
+            )
+            extra = grown - lease.reserved_tokens
+            if self._reserved_context_tokens + extra <= self._serving_context_tokens:
+                self._reserved_context_tokens += extra
+                lease.reserved_tokens = grown
+                if lease.awaiting_growth:
+                    lease.awaiting_growth = False
+                    self._context_growth_waiters = max(
+                        0, self._context_growth_waiters - 1
+                    )
+                self._context_budget_condition.notify_all()
+                return True
+            if not lease.awaiting_growth:
+                lease.awaiting_growth = True
+                self._context_growth_waiters += 1
+            return used + _RESERVATION_STOP_MARGIN_TOKENS < lease.reserved_tokens
 
     def _generate(self, task: Task) -> None:
         # Runs on a pool worker thread. Runner status (Running/Ready) is owned by
@@ -1723,16 +1830,29 @@ class Runner(ServedConcurrentDispatch):
 
         input_tokens = self._count_input_tokens(body)
         if input_tokens is None:
+            # Unknown input: the whole pool is reserved, so nothing can grow.
             reservation = self._serving_context_tokens
+            lease = _ContextLease(0, reservation, reservation)
             if "max_tokens" not in body and _LLAMA_SERVER_MAX_OUTPUT_TOKENS is not None:
                 body["max_tokens"] = _LLAMA_SERVER_MAX_OUTPUT_TOKENS
         else:
+            # Tool requests reserve their whole output: ending one early for
+            # headroom would cut a tool call in half.
             effective_max_output, reservation = _request_context_reservation(
                 input_tokens,
                 task.task_params.max_output_tokens,
                 self._serving_context_tokens,
+                growable=not task.task_params.tools,
             )
             body["max_tokens"] = effective_max_output
+            lease = _ContextLease(
+                input_tokens=input_tokens,
+                reserved_tokens=min(reservation, self._serving_context_tokens),
+                ceiling_tokens=min(
+                    self._serving_context_tokens,
+                    input_tokens + max(1, effective_max_output),
+                ),
+            )
         if not self._acquire_context_budget(task.task_id, reservation):
             return
 
@@ -1765,7 +1885,9 @@ class Runner(ServedConcurrentDispatch):
                     task_id=task.task_id,
                     command_id=str(command_id),
                 )
-                self._generate_streaming(task, body, model_id, command_id)
+                self._generate_streaming(
+                    task, body, model_id, command_id, lease=lease
+                )
             except Exception as exc:  # noqa: BLE001 - surface as an ErrorChunk
                 record_runner_phase(
                     "error",
@@ -1793,7 +1915,7 @@ class Runner(ServedConcurrentDispatch):
                     command_id=str(command_id),
                 )
         finally:
-            self._release_context_budget(reservation)
+            self._release_context_lease(lease)
         # Status is NOT flipped here: the dispatch loop returns the runner to Ready
         # only when the LAST in-flight generation drains, so a peer generation still
         # streaming keeps the runner Running.
@@ -1804,6 +1926,7 @@ class Runner(ServedConcurrentDispatch):
         body: dict[str, Any],
         model_id: ModelId,
         command_id: CommandId,
+        lease: _ContextLease | None = None,
     ) -> None:
         body["stream"] = True
         # Ask llama-server to attach its native timings object to the final
@@ -1864,6 +1987,9 @@ class Runner(ServedConcurrentDispatch):
             ) as resp,
         ):
             raise_for_server_status(resp)
+            # Generated tokens so far: llama-server's own count from the
+            # per-chunk timings when present, else one per streamed piece.
+            generated_tokens = 0
             for line in resp.iter_lines():
                 if self._is_cancelled(task.task_id):
                     logger.info(f"llama-server generation cancelled: {task.task_id}")
@@ -1878,8 +2004,16 @@ class Runner(ServedConcurrentDispatch):
                 if delta.reasoning or delta.content or delta.tool_calls:
                     # One SSE delta per generated token piece.
                     clock.mark_piece()
+                    generated_tokens += 1
                 if delta.tool_calls:
                     _accumulate_streamed_tool_calls(tool_call_acc, delta.tool_calls)
+                predicted = (
+                    delta.timings.get("predicted_n")
+                    if delta.timings is not None
+                    else None
+                )
+                if isinstance(predicted, int) and predicted > generated_tokens:
+                    generated_tokens = predicted
                 if delta.reasoning:
                     thinking.add(delta.reasoning)
                     self._send_token(
@@ -1947,6 +2081,44 @@ class Runner(ServedConcurrentDispatch):
                             usage=final_usage(stats),
                         )
                     emitted_finish = True
+                if (
+                    lease is not None
+                    and not emitted_finish
+                    and not self._ensure_context_headroom(lease, generated_tokens)
+                ):
+                    # The shared pool has no room left for this reply to grow.
+                    # End it here as a length stop (closing the stream aborts
+                    # the slot) before llama-server runs out and fails every
+                    # in-flight request.
+                    logger.warning(
+                        "llama-server reply ended at its context reservation: "
+                        f"the shared {self._serving_context_tokens}-token pool "
+                        f"has no room left ({task.task_id})"
+                    )
+                    if parser is not None:
+                        for text, is_thinking in parser.flush():
+                            emit = text if is_thinking else _content_pieces(text)
+                            if is_thinking:
+                                thinking.add(text)
+                            if emit or is_thinking:
+                                self._send_token(
+                                    command_id, model_id, emit, is_thinking=is_thinking
+                                )
+                    if scrub is not None:
+                        tail = scrub.flush()
+                        if tail:
+                            self._send_token(command_id, model_id, tail)
+                    stats = final_stats()
+                    self._send_token(
+                        command_id,
+                        model_id,
+                        "",
+                        finish_reason="length",
+                        stats=stats,
+                        usage=final_usage(stats),
+                    )
+                    emitted_finish = True
+                    break
         # Guarantee a terminal chunk so the consumer's stream closes even if the
         # server ended without an explicit finish_reason; drain any held tail.
         if not emitted_finish and not self._is_cancelled(task.task_id):
