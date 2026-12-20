@@ -661,6 +661,14 @@ never advance casually. `install.sh` is the one-command fresh-box installer
 `--headless` may intentionally omit it. nvidia-ml-py is a HARD Linux
 dependency: nothing optional may be load-bearing.
 
+The compiler publishes independently on the dedicated
+`initiative/card-compiler-index` branch. Only a push updating
+`.github/card-compiler.sha256` requests publication. The compiler release
+operator supplies a temporary read link for that commit and wheel alone.
+The workflow checks its digest, attests the handoff and uses the same
+serialized index publisher as engine wheels. Never merge this distribution
+branch into an application release.
+
 ### Inference engines
 
 The `audio_cpp` music backend uses a separately installed, pinned audio.cpp

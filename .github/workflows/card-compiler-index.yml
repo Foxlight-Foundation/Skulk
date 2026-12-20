@@ -1,0 +1,97 @@
+name: Publish compiler wheel
+on:
+  push:
+    branches: [initiative/card-compiler-index]
+    paths: [".github/card-compiler.sha256"]
+
+permissions: {}
+
+jobs:
+  accept:
+    if: github.repository == 'Foxlight-Foundation/Skulk'
+    environment: wheel-index
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Retrieve the single reviewed wheel without executing package code
+        env:
+          WHEEL_URL: ${{ secrets[format('COMPILER_WHEEL_{0}', github.sha)] }}
+        run: |
+          set -euo pipefail
+          receipt=.github/card-compiler.sha256
+          [[ $(awk 'END {print NR}' "$receipt") == 1 ]]
+          grep -Ex '[0-9a-f]{64}  foxlight_card_compiler-[0-9]+\.[0-9]+\.[0-9]+-py3-none-any\.whl' "$receipt"
+          [[ "$WHEEL_URL" == https://release-assets.githubusercontent.com/* ]]
+          mkdir dist
+          wheel=$(awk '{print $2}' "$receipt")
+          curl --fail --silent --max-time 90 --max-filesize 16777216 --proto '=https' \
+            --output "dist/$wheel" "$WHEEL_URL"
+          (cd dist && sha256sum --check --strict ../.github/card-compiler.sha256)
+      - name: Attest the exact artifact accepted for index publication
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
+        with:
+          subject-path: dist/*.whl
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: compiler-wheel
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-index:
+    needs: accept
+    environment: wheel-index
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      attestations: read
+    concurrency:
+      group: foxlight-engine-wheel-index-publication
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: compiler-wheel
+          path: dist
+      - name: Verify the approved digest and this revision's attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum --check --strict ../.github/card-compiler.sha256
+          wheel=$(awk '{print $2}' ../.github/card-compiler.sha256)
+          gh attestation verify "$wheel" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/card-compiler-index.yml" \
+            --source-digest "$GITHUB_SHA" --deny-self-hosted-runners >/dev/null
+          echo "WHEEL=$wheel" >> "$GITHUB_ENV"
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e
+        with:
+          version: '0.13.5'
+          enable-cache: false
+      - name: Publish through the shared append-only index
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: uv run --no-project --with boto3 python scripts/publish_wheel_index.py "dist/$WHEEL"
+      - name: Verify anonymous download
+        run: |
+          set -euo pipefail
+          mkdir public
+          cd public
+          curl --fail --silent --retry 5 --retry-all-errors --max-time 60 \
+            "https://wheels.foxlight.ai/wheels/$WHEEL" -o "$WHEEL"
+          sha256sum --check --strict ../.github/card-compiler.sha256
