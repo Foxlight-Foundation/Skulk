@@ -46,6 +46,7 @@ def test_reply_without_room_ends_with_a_length_stop(monkeypatch: Any) -> None:
         ]
     )
     runner = _runner(events, monkeypatch, task, server)
+    runner._serving_context_tokens = 16384
     lease = _ContextLease(1000, 5096, 16384)
     seen: list[int] = []
 
