@@ -187,7 +187,8 @@ function processMarkdown(content: string, t: SkulkTranslate, isStreaming = false
       code({ text, lang }: { text: string; lang?: string | null }) {
         const isLiveTrailingBlock = trailingFenceOpen
           && openTrailingCodeText !== null
-          && text === openTrailingCodeText;
+          // Marked drops the block's trailing newline from its text.
+          && text.replace(/\n+$/, '') === openTrailingCodeText.replace(/\n+$/, '');
         const highlighted = isLiveTrailingBlock
           ? escapeHtml(text)
           : cachedHighlight(text, lang, !isStreaming);

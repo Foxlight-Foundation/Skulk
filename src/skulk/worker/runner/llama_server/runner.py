@@ -295,12 +295,14 @@ _UNBOUNDED_OUTPUT_RESERVATION_TOKENS: Final = 4096
 # caches. The runner therefore keeps each streamed request inside its own
 # reservation: it asks for the next step GROWTH_MARGIN tokens before running out,
 # and if the pool still has no room when only STOP_MARGIN tokens remain, it ends
-# that one reply with finish_reason "length" instead. The stop margin covers the
-# tokens llama-server decodes after the connection closes, speculative drafts
-# included.
+# that one reply with finish_reason "length" instead. The runner counts tokens
+# as it reads them, and llama-server keeps decoding into its own result queue
+# while delivery downstream is slow, so the stop margin also covers that lag
+# (about 10 to 20 seconds of decoding at typical rates) and the tokens decoded
+# after the connection closes, speculative drafts included.
 _RESERVATION_GROWTH_TOKENS: Final = 4096
-_RESERVATION_GROWTH_MARGIN_TOKENS: Final = 1024
-_RESERVATION_STOP_MARGIN_TOKENS: Final = 256
+_RESERVATION_GROWTH_MARGIN_TOKENS: Final = 2048
+_RESERVATION_STOP_MARGIN_TOKENS: Final = 1024
 # Retained for backwards compatibility with callers importing the fallback int.
 _LLAMA_SERVER_FALLBACK_MAX_OUTPUT_TOKENS: Final = MAX_OUTPUT_TOKENS
 

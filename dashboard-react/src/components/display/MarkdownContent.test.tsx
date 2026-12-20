@@ -154,4 +154,22 @@ describe('MarkdownContent', () => {
     expect(container.querySelector('code.hljs')?.textContent).toContain('pattern = "~~~"');
     expect(container.querySelectorAll('code.hljs .hljs-keyword').length).toBe(0);
   });
+
+  it('keeps deferring highlighting when the open block ends with a newline', async () => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+
+    const openStreamingCode = '```python\ndef hello():\n';
+    await act(async () => {
+      root?.render(
+        <ThemeProvider theme={darkTheme}>
+          <MarkdownContent content={openStreamingCode} isStreaming />
+        </ThemeProvider>,
+      );
+    });
+
+    expect(container.querySelector('code.hljs')?.textContent).toContain('def hello():');
+    expect(container.querySelectorAll('code.hljs .hljs-keyword').length).toBe(0);
+  });
 });
