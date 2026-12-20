@@ -53,7 +53,7 @@ from foxlight_model_preservation.operations import (
     failure_code,
 )
 from foxlight_model_preservation.signing import encode_record, load_key, public_record
-from foxlight_model_preservation.storage import atomic_bytes, directory
+from foxlight_model_preservation.storage import WriterBusy, atomic_bytes, directory
 from foxlight_model_preservation.transfer import (
     MirrorHTTPError,
     PinnedConnection,
@@ -402,12 +402,22 @@ class MirrorHost:
     async def _withdraw_openface(
         self, request: mirror_openface.OpenFaceRequest, binding: str | None
     ) -> mirror_openface.OpenFaceReply:
-        committed = await self.storage.run(
-            lambda: mirror_openface.revoke(self._ledger(), binding)
-        )
+        # A controller tick can hold the ledger writer lock. WriterBusy means
+        # the transaction never started. Keep the original scope and deadline
+        # and recheck the enrolled ledger on every attempt.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                committed = await self.storage.run(
+                    lambda: mirror_openface.revoke(self._ledger(), binding)
+                )
+                break
+            except WriterBusy as error:
+                if time.monotonic() >= deadline:
+                    raise PreservationHostError("mirror_stop_incomplete") from error
+                await asyncio.sleep(0.05)
         # The lock also covers a controller we cannot observe. Never announce
         # success on a timeout or rely on a sample queued before withdrawal.
-        deadline = time.monotonic() + 5
         while await self.storage.run(lambda: self._ledger().running()):
             receipt = self._live_openface()
             if receipt is not None and receipt.confirms(binding, committed):
