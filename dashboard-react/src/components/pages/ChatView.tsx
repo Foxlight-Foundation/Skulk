@@ -6,7 +6,7 @@ import { requestDashboardImages } from './chatImageRequest';
 import { ReadyModelSelect } from '../chat/ReadyModelSelect';
 import { operatorSession } from '../../auth/operatorSession';
 import { useGetStewardStatusQuery } from '../../store/endpoints/steward';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 import styled from 'styled-components';
 import { ChatMessages } from '../chat/ChatMessages';
@@ -570,10 +570,6 @@ export function ChatView({
     dispatch(chatActions.setRealtimeVoiceEnabled(enabled));
   const setAutoSubmitVoice = (enabled: boolean) =>
     dispatch(chatActions.setAutoSubmitVoice(enabled));
-  const deleteMessageAction = (id: string) => dispatch(chatActions.deleteMessage(id));
-  const editMessageAction = (messageId: string, content: string) =>
-    dispatch(chatActions.editMessage({ messageId, content }));
-  const removeLastAssistantMessages = () => dispatch(chatActions.removeLastAssistantMessages());
 
   // Local transient state
   const [streamingContent, setStreamingContent] = useState<string | null>(null);
@@ -606,6 +602,12 @@ export function ChatView({
 
   // Restore scroll position after store hydration + DOM render
   const dispatch = useAppDispatch();
+  // Stable across renders: the message list is memoized on its handlers, and
+  // a handler rebuilt on every streamed redraw would re-render all history.
+  const deleteMessageAction = useCallback((id: string) => dispatch(chatActions.deleteMessage(id)), [dispatch]);
+  const editMessageAction = useCallback((messageId: string, content: string) =>
+    dispatch(chatActions.editMessage({ messageId, content })), [dispatch]);
+  const removeLastAssistantMessages = useCallback(() => dispatch(chatActions.removeLastAssistantMessages()), [dispatch]);
   const chatScrollTop = useAppSelector((s) => s.ui.chatScrollTop);
   const setChatScrollTop = (pos: number) => dispatch(uiActions.setChatScrollTop(pos));
   const scrollRestored = useRef(false);
@@ -1874,6 +1876,10 @@ export function ChatView({
     editMessageAction(id, content);
   }, [editMessageAction]);
 
+  // Regenerate and Continue read the latest send through a ref, so they stay
+  // stable (and the memoized history with them) while sending state changes.
+  const handleSendRef = useRef(handleSend);
+  useLayoutEffect(() => { handleSendRef.current = handleSend; }, [handleSend]);
   const handleRegenerate = useCallback(() => {
     removeLastAssistantMessages();
     // Re-send last user message on next tick after store updates
@@ -1885,15 +1891,15 @@ export function ChatView({
       if (!convo) return;
       const lastUser = convo.messages.filter((m) => m.role === 'user').pop();
       if (lastUser) {
-        void handleSend(lastUser.content, []).catch(error => setSpeechError(error instanceof Error ? error.message : 'Conversation submission was refused.'));
+        void handleSendRef.current(lastUser.content, []).catch(error => setSpeechError(error instanceof Error ? error.message : 'Conversation submission was refused.'));
       }
     }, 50);
-  }, [handleSend, removeLastAssistantMessages]);
+  }, [removeLastAssistantMessages, store]);
 
   // Thinking expansion state — persisted per conversation in session store
   const expandedThinkingMap = useAppSelector((s) => s.ui.expandedThinking);
-  const setExpandedThinking = (conversationId: string, messageIds: string[]) =>
-    dispatch(uiActions.setExpandedThinking({ conversationId, messageIds }));
+  const setExpandedThinking = useCallback((conversationId: string, messageIds: string[]) =>
+    dispatch(uiActions.setExpandedThinking({ conversationId, messageIds })), [dispatch]);
   const expandedThinkingIds = useMemo(
     () => new Set(activeConversationId ? expandedThinkingMap[activeConversationId] ?? [] : []),
     [expandedThinkingMap, activeConversationId],
@@ -1908,10 +1914,10 @@ export function ChatView({
   }, [activeConversationId, expandedThinkingMap, setExpandedThinking]);
 
   const handleContinue = useCallback(() => {
-    void handleSend('Continue from where you left off.', []).catch((error) => {
+    void handleSendRef.current('Continue from where you left off.', []).catch((error) => {
       setSpeechError(error instanceof Error ? error.message : 'Conversation submission was refused.');
     });
-  }, [handleSend]);
+  }, []);
 
   const handleRealtimeTranscript = useCallback((text: string, final: boolean) => {
     if (!final || !autoSubmitVoice || !canSendMessages || !text.trim()) return;
