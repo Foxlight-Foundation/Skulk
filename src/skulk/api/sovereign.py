@@ -195,6 +195,11 @@ class SovereignPlacement:
                             size_bytes=sum(
                                 f.size_bytes for f in model.card.artifact_bundle.files
                             )
+                            + sum(
+                                f.size
+                                for c in model.closure[1:]
+                                for f in c.member.files
+                            )
                             if model.card.artifact_bundle
                             else 0,
                         )

@@ -144,6 +144,7 @@ def _capture(
     *,
     registry: bool = False,
     owner_bundle: bool = False,
+    sidecar: str = "",
     code: bool = False,
     expired: bool = False,
     invalid_proof: bool = False,
@@ -243,9 +244,36 @@ def _capture(
             "assistant_model_repo": "example/assistant",
             "assistant_model_revision": "b" * 40,
         }
+    if sidecar and sidecar not in ("local", "missing"):
+        runtime = {
+            "assistant": {
+                "assistant_model_repo": "example/helper",
+                "assistant_model_revision": "b" * 40,
+            },
+            "mtp_sidecar": {
+                "mtp_sidecar_repo": "example/helper",
+                "mtp_sidecar_revision": "b" * 40,
+                "mtp_heads": True,
+            },
+            "served_draft": {
+                "served_spec_draft_repo": "example/helper",
+                "served_spec_draft_revision": "b" * 40,
+                "served_spec_draft_file": "draft.gguf",
+            },
+        }
+        body["runtime"] = cast(JsonValue, runtime[sidecar])
+    if sidecar in ("local", "missing"):
+        body["runtime"] = {
+            "served_spec_draft_repo": "example/recovered",
+            "served_spec_draft_file": "draft.gguf",
+            "served_spec_draft_revision": "a" * 40,
+        }
     if owner_bundle:
         (source / NOTICE_PATH).write_bytes(NOTICE)
         files = ("model.gguf",)
+        if sidecar == "local":
+            (source / "draft.gguf").write_bytes(b"local-draft")
+            files += ("draft.gguf",)
     if registry or owner_bundle:
         declared = tuple(
             ArtifactFile(
@@ -291,17 +319,48 @@ def _capture(
         ),
         files=tuple(SourceFile(path=name) for name in files),
     )
+    sources = {"primary": source}
+    members = (member,)
+    if sidecar and sidecar not in ("local", "missing"):
+        helper = temporary / "helper"
+        helper.mkdir()
+        names = {
+            "assistant": ("config.json", "model.safetensors"),
+            "mtp_sidecar": ("mtp.safetensors",),
+            "served_draft": ("draft.gguf",),
+        }[sidecar]
+        for name in names:
+            (helper / name).write_bytes(
+                b'{"model_type":"llama"}'
+                if name == "config.json"
+                else b"helper-weights"
+            )
+        (helper / NOTICE_PATH).write_bytes(NOTICE)
+        sources["helper"] = helper
+        members = (
+            member.model_copy(update={"dependencies": ("helper",)}),
+            RecipeMember(
+                member_id="helper",
+                role=sidecar,
+                format="gguf" if sidecar == "served_draft" else "mlx",
+                origin_repository="example/helper",
+                origin_revision="b" * 40,
+                artifact_identity="helper",
+                intake=member.intake,
+                files=tuple(SourceFile(path=name) for name in (*names, NOTICE_PATH)),
+            ),
+        )
     recipe = Recipe(
         schema_version="foxlight.model-preservation.v1",
         name="Synthetic",
         root_member="primary",
         workloads=("text",),
         runtime_requirements=(),
-        members=(member,),
+        members=members,
     )
     key_path, store = temporary / "owner.pem", temporary / "archive"
     trust = create_key(key_path, None)
-    manifest = pack(recipe, {"primary": source}, store, (load_key(key_path, None),))
+    manifest = pack(recipe, sources, store, (load_key(key_path, None),))
     trust_path = temporary / "owner-trust.json"
     trust_path.write_text(trust.model_dump_json())
     return _Capture(store, manifest, trust, trust_path)
@@ -1463,8 +1522,11 @@ def test_sovereign_stage_isolated_bytes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sidecar", ["", "mtp_sidecar", "assistant", "served_draft", "local", "missing"]
+)
 async def test_owner_copy_requires_exact_approval_and_live_receipt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sidecar: str
 ) -> None:
     """A valid local signature and a grant are insufficient without approval."""
     from foxlight_model_preservation.archives import verify_archive
@@ -1481,7 +1543,7 @@ async def test_owner_copy_requires_exact_approval_and_live_receipt(
     from skulk.store.sovereign_session import Connection, LibrarySession, Progress
     from skulk.utils.runtime_files import private_directory, write_private
 
-    capture = _capture(tmp_path, monkeypatch, owner_bundle=True)
+    capture = _capture(tmp_path, monkeypatch, owner_bundle=True, sidecar=sidecar)
     home = tmp_path / "home"
     private_directory(home)
     archive = verify_archive(capture.store, capture.manifest_id, capture.trust)
@@ -1492,13 +1554,17 @@ async def test_owner_copy_requires_exact_approval_and_live_receipt(
         manifest_id=identity.manifest_id,
         name="Test",
         size_bytes=17,
-        member_count=1,
+        member_count=len(archive.members),
         trust=capture.trust,
     )
     write_private(home / "journal.json", encode_record(Journal(copies=(receipt,))))
     with pytest.raises(PreservationError):
         inspect_copy(copy, verify_files=False)
     write_private(home / "capture-trust.json", encode_record(capture.trust))
+    if sidecar == "missing":
+        with pytest.raises(PreservationError, match="selection_changed"):
+            inspect_copy(copy, verify_files=False)
+        return
     model = inspect_copy(copy, verify_files=False)
     assert model.owner_copy and model.placement_id.startswith("owner:")
     path = tmp_path / "store"
@@ -1554,6 +1620,18 @@ async def test_owner_copy_requires_exact_approval_and_live_receipt(
 
     assert await follow("place") == "unavailable"
     assert not sent and not store.list_models()
+    if model.closure:
+        calls = 0
+
+        def revoked() -> bool:
+            nonlocal calls
+            calls += 1
+            return calls < 4
+
+        with pytest.raises(PreservationError):
+            stage_copy(store, model, revoked)
+        assert store.list_models() == []
+        assert not list(path.glob(".sovereign-*"))
     assert await follow("approve") == "starting"
     assert await follow("approve") == "starting"
     assert sent == [request["operation_id"]]
@@ -1562,8 +1640,23 @@ async def test_owner_copy_requires_exact_approval_and_live_receipt(
     record = read_installed_card(folder)
     assert record and record.verification == "custom"
     assert record.model_card.registry_card_id is None
-    assert [f.path for f in record.files] == ["model.gguf"]
+    assert sorted(f.path for f in record.files) == (
+        ["draft.gguf", "model.gguf"] if sidecar == "local" else ["model.gguf"]
+    )
     stage_copy(store, model, lambda: True)
+    if model.closure:
+        helper = store.get_store_path("example/helper")
+        assert helper
+        helper_record = read_installed_card(helper)
+        assert helper_record and helper_record.artifact_role == sidecar
+        assert helper_record.owner_model_id == str(model.card.model_id)
+        assert len(ModelStore(path).list_models()) == 2
+        companion_file = helper / helper_record.files[0].path
+        previous = companion_file.read_bytes()
+        companion_file.write_bytes(b"x" * len(previous))
+        with pytest.raises(PreservationError):
+            stage_copy(store, model, lambda: True)
+        companion_file.write_bytes(previous)
     (folder / "model.gguf").write_bytes(b"x" * 17)
     with pytest.raises(PreservationError):
         stage_copy(store, model, lambda: True)

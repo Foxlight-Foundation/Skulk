@@ -3686,7 +3686,10 @@ rechecks the grant and exact selection. Under the transfer lease,
 `store/sovereign_library.py` requires either a current registry match or
 explicit approval of a locally signed, exact text bundle. Only the latter
 uses an ordered custom card and it cannot replace a different card.
-Both require verified files and enough space for every file that could not
+A signed owner selection can bind a pinned assistant, MTP sidecar or draft.
+The host verifies each member and publishes the complete generation through
+one store index update. Conflicting aliases or missing companions block it.
+Both paths require verified files and enough space for each file that could not
 be cloned. A Library grant never grants repository code permission.
 The normal placement path decides admission. Repeated requests observe
 the existing command, and only live runner state establishes readiness.

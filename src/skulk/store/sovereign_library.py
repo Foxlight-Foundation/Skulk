@@ -43,11 +43,13 @@ from skulk.store.installed_cards import (
     verify_installed_card,
     write_installed_card,
 )
-from skulk.store.model_store import ModelStore
+from skulk.store.model_store import ModelStore, StoreRegistryIndex
 from skulk.store.preservation import (
     inspect_registry_evidence,
     inspect_verified_manifest,
+    validate_recovery_layout,
 )
+from skulk.store.preservation_closure import RecoveryMember, map_recovery_members
 from skulk.store.preservation_pmf import read_capture, verify_capture
 from skulk.store.staging_eviction import MINIMUM_STAGING_FREE_DISK_BYTES
 from skulk.utils.directory_publication import publish_directory
@@ -74,6 +76,7 @@ class LibraryModel:
     source: Path
     owner_copy: LibraryCopy | None = None
     owner_files: tuple[tuple[str, int, str], ...] = ()
+    closure: tuple[RecoveryMember, ...] = ()
 
 
 def placement_identity(card: ModelCard) -> str | None:
@@ -119,18 +122,56 @@ def owner_current(copy: LibraryCopy) -> bool:
         return False
 
 
+def _companion_files(item: RecoveryMember) -> dict[str, tuple[int, str]]:
+    """Select only data for the reviewed text companion at its pinned revision."""
+    member = item.member
+    if (
+        member.dependencies
+        or member.retained_card is not None
+        or not member.origin_revision
+    ):
+        raise PreservationError("explicit_admission_required")
+    files = {f.path: (f.size, f.sha256) for f in member.files}
+    if NOTICE_PATH in files and files.pop(NOTICE_PATH) != (len(NOTICE), digest(NOTICE)):
+        raise PreservationError("selection_changed")
+    paths = set(files)
+    if item.role == "mtp_sidecar":
+        valid = "mtp.safetensors" in paths and paths <= {
+            "mtp.safetensors",
+            "config.json",
+        }
+    elif item.role == "served_draft":
+        valid = bool(
+            item.selection.gguf_file
+            and item.selection.gguf_file in paths
+            and all(name.endswith(".gguf") for name in paths)
+        )
+    elif item.role == "assistant":
+        valid = (
+            "config.json" in paths
+            and any(name.endswith(".safetensors") for name in paths)
+            and all(name.endswith((".json", ".safetensors")) for name in paths)
+        )
+    else:
+        valid = False
+    if not valid:
+        raise PreservationError("explicit_admission_required")
+    return files
+
+
 def _owner_model(
     copy: LibraryCopy, manifest: Manifest, card: ModelCard
 ) -> LibraryModel:
     """Admit only the exact local text bundle. Leave notices and extras behind."""
     key = placement_identity(card)
-    member = manifest.members[0]
+    closure = map_recovery_members(manifest, card)
+    member = closure[0].member
     bundle = card.artifact_bundle
     if (
         not owner_current(copy)
-        or len(manifest.members) != 1
+        or len(manifest.members) != len(closure)
+        or set(member.dependencies) != {c.member.member_id for c in closure[1:]}
         or member.format not in {"mlx", "gguf"}
-        or member.dependencies
         or card.tasks != [ModelTask.TextGeneration]
         or card.components is not None
         or not card.is_custom
@@ -142,6 +183,8 @@ def _owner_model(
         or member.origin_revision != card.source_revision
     ):
         raise PreservationError("explicit_admission_required")
+    for companion in closure[1:]:
+        _companion_files(companion)
     captured = {item.path: item for item in member.files}
     notice = captured.get(NOTICE_PATH)
     if notice is None or notice.size != len(NOTICE) or notice.sha256 != digest(NOTICE):
@@ -177,6 +220,22 @@ def _owner_model(
         files.append((source.path, source.size, source.sha256))
     if not any(path.lower().endswith(weight) for path, _, _ in files):
         raise PreservationError("selection_changed")
+    # A file in the original repository is usable only when this selection
+    # itself carries it. An unselected sibling must never trigger a new fetch.
+    runtime = card.runtime
+    if runtime:
+        paths = {path for path, _, _ in files}
+        if (
+            runtime.mtp_heads
+            and runtime.mtp_sidecar_repo == member.origin_repository
+            and "mtp.safetensors" not in paths
+        ):
+            raise PreservationError("selection_changed")
+        if (
+            runtime.served_spec_draft_repo == member.origin_repository
+            and runtime.served_spec_draft_file not in paths
+        ):
+            raise PreservationError("selection_changed")
     return LibraryModel(
         copy.identity,
         card,
@@ -185,6 +244,7 @@ def _owner_model(
         copy.store,
         copy,
         tuple(files),
+        closure if len(closure) > 1 else (),
     )
 
 
@@ -282,6 +342,33 @@ def inspect_copy(copy: LibraryCopy, *, verify_files: bool) -> LibraryModel:
     return LibraryModel(expected, card, identity, report.card_id, copy.store)
 
 
+def _companions_match(
+    store: ModelStore, model: LibraryModel, *, installed: bool, verify: bool = False
+) -> bool:
+    """Do not combine different versions or replace an unrelated stored alias."""
+    for item in model.closure[1:]:
+        if not installed:
+            if not store.can_import_new_alias(item.model_id):
+                return False
+            continue
+        folder = store.get_store_path(item.model_id)
+        record = read_installed_card(folder) if folder else None
+        if (
+            folder is None
+            or record is None
+            or record.model_card != model.card
+            or record.artifact_role != item.role
+            or record.artifact_model_id != item.model_id
+            or record.artifact_revision != item.member.origin_revision
+            or record.artifact_repository != item.member.origin_repository
+            or {f.path: (f.size_bytes, f.sha256) for f in record.files}
+            != _companion_files(item)
+            or not verify_installed_card(folder, record, verify_hashes=verify)
+        ):
+            return False
+    return True
+
+
 def eligible(store: ModelStore, model: LibraryModel) -> bool:
     """Require exact installed bytes or an unoccupied alias for the reviewed card."""
     alias = str(model.card.model_id)
@@ -309,11 +396,14 @@ def eligible(store: ModelStore, model: LibraryModel) -> bool:
         return False
     folder = store.get_store_path(alias)
     if folder is None:
-        return store.can_import_new_alias(alias)
+        return store.can_import_new_alias(alias) and _companions_match(
+            store, model, installed=False
+        )
     record = read_installed_card(folder)
     return (
         record is not None
         and _matches(record, model)
+        and _companions_match(store, model, installed=True)
         and verify_installed_card(folder, record)
     )
 
@@ -354,6 +444,77 @@ def _stage_bundle(
             os.fsync(output.fileno())
 
 
+def _stage_generation(
+    store: ModelStore, model: LibraryModel, authorized: Callable[[], bool]
+) -> None:
+    """Prepare all reviewed artifacts privately and publish one store index."""
+    assert model.owner_copy is not None
+    with tempfile.TemporaryDirectory(
+        dir=store.store_path, prefix=".sovereign-"
+    ) as temp:
+        home = Path(temp)
+        root = home / "model-store"
+        root.mkdir()
+        staged = ModelStore(root, recover_installed_cards=False)
+        for item in model.closure:
+            expected = (
+                {p: (size, sha) for p, size, sha in model.owner_files}
+                if item.role == "base"
+                else _companion_files(item)
+            )
+            folder = root / item.selection.model_id.normalize()
+            folder.mkdir()
+            with directory(model.source) as source, directory(folder) as target:
+                _stage_bundle(source, target, folder, expected, authorized)
+            validate_recovery_layout(folder, item, model.card)
+            if item.role == "base":
+                _check_git_blobs(folder, model.card)
+            write_source_revision_marker(folder, item.member.origin_revision)
+            record = build_installed_card_record(
+                folder,
+                model.card,
+                artifact_role=item.role,
+                artifact_model_id=item.model_id,
+                owner_model_id=str(model.card.model_id)
+                if item.role != "base"
+                else None,
+                artifact_repository=item.member.origin_repository,
+                artifact_revision=item.member.origin_revision,
+                artifact_format=item.member.format,
+                artifact_file=item.selection.gguf_file,
+            )
+            if {
+                f.path: (f.size_bytes, f.sha256) for f in record.files
+            } != expected or not verify_installed_card(
+                folder, record, verify_hashes=True
+            ):
+                raise PreservationError("selection_changed")
+            staged.register_model(
+                item.model_id,
+                folder,
+                list(expected),
+                sum(size for size, _ in expected.values()),
+                source_repository=item.member.origin_repository,
+                source_revision=item.member.origin_revision,
+                installed_card=record,
+            )
+        entries = {entry.model_id: entry for entry in staged.list_models()}
+        if (
+            set(entries) != {c.model_id for c in model.closure}
+            or not eligible(store, model)
+            or not owner_current(model.owner_copy)
+            or not authorized()
+        ):
+            raise PreservationError("selection_changed")
+        store.publish_recovery_generation(
+            home,
+            os.urandom(32).hex(),
+            StoreRegistryIndex(entries=entries),
+            deletions={},
+            existing_companions={},
+        )
+
+
 def stage_copy(
     store: ModelStore, model: LibraryModel, authorized: Callable[[], bool]
 ) -> None:
@@ -374,11 +535,15 @@ def stage_copy(
         if (
             prior is None
             or not _matches(prior, model)
+            or not _companions_match(store, model, installed=True, verify=True)
             or not verify_installed_card(existing, prior, verify_hashes=True)
         ):
             raise PreservationError("selection_changed")
         if model.owner_copy:
             _check_git_blobs(existing, model.card)
+        return
+    if model.closure:
+        _stage_generation(store, model, authorized)
         return
     current = (
         model.card

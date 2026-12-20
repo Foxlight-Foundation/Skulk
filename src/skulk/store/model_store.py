@@ -1137,11 +1137,9 @@ class ModelStore:
         # Both trees are staged on the store filesystem, so this cannot degrade
         # to a partial cross-device copy.
         home.rename(target)
-        descriptor = os.open(generations, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+        from skulk.utils.runtime_files import sync_directory
+
+        sync_directory(generations)
         for alias, entry in index.entries.items():
             relative = str(
                 (target / "model-store" / entry.store_path).relative_to(
@@ -1152,11 +1150,7 @@ class ModelStore:
         self._write_registry(registry, durable=True)
         with (self._registry_path).open("rb") as stream:
             os.fsync(stream.fileno())
-        descriptor = os.open(self._store_path, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+        sync_directory(self._store_path)
         self._reconcile_recovery_deletions()
         return target
 

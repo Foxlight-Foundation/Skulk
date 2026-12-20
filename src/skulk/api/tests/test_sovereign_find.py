@@ -115,6 +115,47 @@ async def test_saved_search_survives_restart(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_managed_find_uses_one_store_owner_across_nodes(tmp_path: Path) -> None:
+    """Exercise the real Find router from a second ASGI node without a second owner."""
+    from skulk.api.tests.test_preservation_forwarding import (
+        client_for as worker_client,
+    )
+    from skulk.api.tests.test_preservation_forwarding import (
+        store_is_remote,
+        this_node,
+    )
+
+    host = empty_host(tmp_path)
+
+    async def provider() -> PreservationHost:
+        return host
+
+    owner = FastAPI()
+    owner.include_router(
+        create_preservation_router(provider, API.require_preservation_operator)
+    )
+    upstream = httpx.ASGITransport(app=owner, client=("100.108.198.107", 51000))
+    worker = this_node(store_is_remote, upstream)
+    try:
+        async with worker_client(worker) as client:
+            assert (await send(client, "openface-source", enabled=True)).is_success
+            assert (await send(client, "find-page", offset=0)).json()[
+                "openface_search"
+            ] is True
+        async with client_for(host) as local:
+            assert (await send(local, "find-page", offset=0)).json()[
+                "openface_search"
+            ] is True
+            assert (await send(local, "openface-source", enabled=False)).is_success
+        async with worker_client(worker) as client:
+            assert (await send(client, "find-page", offset=0)).json()[
+                "openface_search"
+            ] is False
+    finally:
+        await host.close()
+
+
+@pytest.mark.asyncio
 async def test_library_handoff_requires_direct_local_access() -> None:
     """No shared-network, forwarded or cross-site request may inspect or start."""
 
@@ -358,6 +399,19 @@ async def test_managed_approval_stages_before_authority_and_observes_exact_runne
             assert not host.store.list_models()
             send_command.assert_not_awaited()
             approved = LibraryStart(review_id=entry.review_id, approve_owner_copy=True)
+            # A detached drive must invalidate the review without creating an
+            # empty replacement Library. Reconnecting the exact copy allows retry.
+            source = home / "copies" / receipt.copy_id
+            source.rename(capture.store)
+            missing = await service.inventory()
+            assert not missing.models and missing.unavailable == 1
+            with pytest.raises(HTTPException) as disconnected:
+                await service.start(approved)
+            assert disconnected.value.status_code == 409
+            send_command.assert_not_awaited()
+            assert not source.exists()
+            capture.store.rename(source)
+            second = (await service.inventory()).models[0]
             result = await service.start(approved)
             assert result.state == "starting"
             send_command.assert_awaited_once()
@@ -372,6 +426,11 @@ async def test_managed_approval_stages_before_authority_and_observes_exact_runne
                 },
             )
             assert (await service.start(approved)).state == "ready"
+            assert (
+                await service.start(
+                    LibraryStart(review_id=second.review_id, approve_owner_copy=True)
+                )
+            ).state == "ready"
             place.assert_awaited_once()
             changed = _instance(
                 model.card.model_copy(update={"source_revision": "b" * 40})

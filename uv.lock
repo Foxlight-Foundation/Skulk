@@ -552,9 +552,10 @@ requires-dist = [
 [[package]]
 name = "foxlight-model-preservation"
 version = "0.41.1"
-source = { git = "https://github.com/Foxlight-Foundation/foxlight-model-preservation.git?rev=b087f0d9cbae2a9d13e201be0f78918fad857d89#b087f0d9cbae2a9d13e201be0f78918fad857d89" }
+source = { git = "https://github.com/Foxlight-Foundation/foxlight-model-preservation.git?rev=631216aae4af511d9057609a034956bb168ac29d#631216aae4af511d9057609a034956bb168ac29d" }
 dependencies = [
     { name = "cryptography" },
+    { name = "foxlight-card-compiler" },
     { name = "jsonschema" },
     { name = "pydantic" },
     { name = "rfc8785" },
@@ -2629,7 +2630,7 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.116.1" },
     { name = "filelock", specifier = ">=3.18.0" },
     { name = "foxlight-card-compiler", url = "https://wheels.foxlight.ai/wheels/foxlight_card_compiler-1.0.0-py3-none-any.whl" },
-    { name = "foxlight-model-preservation", extras = ["peer"], git = "https://github.com/Foxlight-Foundation/foxlight-model-preservation.git?rev=b087f0d9cbae2a9d13e201be0f78918fad857d89" },
+    { name = "foxlight-model-preservation", extras = ["peer"], git = "https://github.com/Foxlight-Foundation/foxlight-model-preservation.git?rev=631216aae4af511d9057609a034956bb168ac29d" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "huggingface-hub", specifier = ">=1.8.0" },
     { name = "hypercorn", specifier = ">=0.18.0" },
