@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import struct
 import sys
 import tempfile
 from collections.abc import Callable
@@ -299,9 +300,27 @@ def inspect_copy(copy: LibraryCopy, *, verify_files: bool) -> LibraryModel:
         if selection(expected.copy_id, expected.manifest_id, archive) != expected:
             raise PreservationError("selection_changed")
         manifest = read_capture(root, expected.manifest_id, copy.trust)
-    report, card = inspect_verified_manifest(manifest, expected.manifest_id, "fresh")
+    admission = manifest
+    if (
+        len(manifest.members) == 1
+        and manifest.members[0].retained_card is None
+        and owner_current(copy)
+    ):
+        from skulk.store.sovereign_legacy import project_owner_capture
+
+        try:
+            admission = project_owner_capture(copy.store, manifest)
+        except (
+            TypeError,
+            LookupError,
+            OverflowError,
+            RecursionError,
+            struct.error,
+        ) as error:
+            raise PreservationError("explicit_admission_required") from error
+    report, card = inspect_verified_manifest(admission, expected.manifest_id, "fresh")
     if not report.requires_code_permission and report.publication == "owner-only":
-        model = _owner_model(copy, manifest, card)
+        model = _owner_model(copy, admission, card)
         if (
             verify_files
             and verify_capture(copy.store, expected.manifest_id, copy.trust) != manifest
