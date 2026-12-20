@@ -1,0 +1,292 @@
+# pyright: reportPrivateUsage=false
+"""Managed Find must work without the desktop and never expose desktop authority."""
+
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi import FastAPI
+
+from skulk.api.main import API
+from skulk.api.preservation import create_preservation_router
+from skulk.store.model_store import ModelStore
+from skulk.store.preservation_host import PreservationHost
+from skulk.store.tests.test_preservation_sharing import empty_host
+
+
+def client_for(
+    owner: PreservationHost, address: str = "127.0.0.1"
+) -> httpx.AsyncClient:
+    async def provider() -> PreservationHost:
+        return owner
+
+    app = FastAPI()
+    app.include_router(
+        create_preservation_router(provider, API.require_preservation_operator)
+    )
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, client=(address, 1000)),
+        base_url="http://localhost",
+    )
+
+
+async def send(
+    client: httpx.AsyncClient, action: str, **fields: object
+) -> httpx.Response:
+    return await client.post(
+        "/preservation/find",
+        json={
+            "owner_id": "1" * 64,
+            "schema_version": "sovereign.find.v1",
+            "action": action,
+            "input": fields,
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_find_authority(tmp_path: Path) -> None:
+    host = empty_host(tmp_path)
+    try:
+        async with client_for(host, "8.8.8.8") as client:
+            assert (await send(client, "find-page")).status_code == 403
+        async with client_for(host) as client:
+            page = await client.get("/preservation/library")
+            assert page.json()["sovereign_find"] == "sovereign.find.v1"
+            for action in (
+                "community-choose",
+                "hub-token-set",
+                "library-setup",
+                "adopt-review",
+                "skulk-start",
+                "sharing-review",
+            ):
+                assert (await send(client, action)).status_code == 422
+            for fields in (
+                {"kind": "publish"},
+                {"kind": "receive", "origin": "local", "path": "/private"},
+                {"kind": "restore"},
+            ):
+                assert (await send(client, "plan", **fields)).status_code == 409
+            assert (
+                await send(
+                    client,
+                    "openface-source",
+                    enabled=True,
+                    source="https://example.org",
+                )
+            ).status_code == 409
+            assert not (host.root / "sovereign-find").exists()
+            assert (
+                await send(client, "start", plan_id="a" * 64, confirmed=True)
+            ).status_code == 409
+    finally:
+        await host.close()
+
+
+@pytest.mark.asyncio
+async def test_saved_search_survives_restart(tmp_path: Path) -> None:
+    host = empty_host(tmp_path)
+    for first in (True, False):
+        if not first:
+            host = PreservationHost(
+                ModelStore(tmp_path / "models"), tmp_path / "private"
+            )
+        try:
+            async with client_for(host) as client:
+                if first:
+                    assert (await send(client, "hub-consent", enabled=False)).is_success
+                    assert (
+                        await send(client, "openface-source", enabled=True)
+                    ).is_success
+                status = await send(client, "find-page", offset=0)
+                assert status.is_success, status.text
+                assert status.json()["openface_search"] is True
+                assert status.json()["hub_search"] is False
+                assert status.json()["openface_links"] is True
+                assert "hub_token" not in status.json()
+                assert str(tmp_path) not in status.text
+                copies = await send(client, "copy-search", query="model.gguf", offset=0)
+                assert copies.json()["results"] == []
+                listing = await send(client, "search", query="model.gguf", offset=0)
+                assert listing.json()["results"] == []
+        finally:
+            await host.close()
+
+
+@pytest.mark.asyncio
+async def test_library_handoff_requires_direct_local_access() -> None:
+    """No shared-network, forwarded or cross-site request may inspect or start."""
+
+    api = object.__new__(API)
+    app = FastAPI()
+    app.get("/store/sovereign")(api.sovereign_models)
+    app.post("/store/sovereign/place")(api.sovereign_place)
+    cases: tuple[tuple[str, dict[str, str]], ...] = (
+        ("192.168.1.11", {}),
+        ("127.0.0.1", {"x-forwarded-for": "127.0.0.1"}),
+        ("127.0.0.1", {"Origin": "https://example.org"}),
+    )
+    for address, headers in cases:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=(address, 1000)),
+            base_url="http://localhost",
+            headers=headers,
+        ) as client:
+            assert (await client.get("/store/sovereign")).status_code == 403
+            response = await client.post(
+                "/store/sovereign/place", json={"review_id": "a" * 64}
+            )
+            assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_delayed_placement_retry_observes_original_command(
+    tmp_path: Path,
+) -> None:
+    """A second view cannot resubmit during startup or replay an expired operation."""
+    import time
+
+    from skulk.api.sovereign import SovereignPlacement
+    from skulk.shared.types.state import State
+    from skulk.shared.types.worker.instances import InstanceId
+
+    api = object.__new__(API)
+    api.state = State()
+    service = SovereignPlacement(api, tmp_path, "b" * 64)
+    instance = InstanceId()
+    card = "registry:fixture"
+    service._operations["first"] = (instance, card, time.monotonic() - 61)
+    first = await service._previous("first", card)
+    assert first is not None and first.state == "starting"
+    assert await service._previous("second", card) == first
+    assert await service._previous("unrelated", "other") is None
+    for key in ("first", "second"):
+        service._operations[key] = (instance, card, time.monotonic() - 301)
+    timed_out = await service._previous("first", card)
+    assert timed_out is not None and timed_out.state == "failed"
+    assert await service._previous("new-review", card) is None
+
+
+@pytest.mark.asyncio
+async def test_sovereign_observes_correlated_master_refusal(tmp_path: Path) -> None:
+    """The exact failure survives teardown without exposing the cluster's error."""
+    import time
+    from datetime import UTC, datetime
+
+    from skulk.api.sovereign import SovereignPlacement
+    from skulk.shared.models.model_cards import ModelId
+    from skulk.shared.types.state import State
+    from skulk.shared.types.worker.instances import InstanceFailure, InstanceId
+
+    api = object.__new__(API)
+    service = SovereignPlacement(api, tmp_path, "b" * 64)
+    failed = InstanceId()
+    api.state = State(
+        instance_failures=(
+            InstanceFailure(
+                instance_id=failed,
+                model_id=ModelId("test/model"),
+                error_code="placement_failed",
+                error_message="Internal reason",
+                recorded_at=datetime.now(UTC),
+            ),
+        )
+    )
+    service._operations["other"] = (InstanceId(), "card", time.monotonic())
+    service._operations["matching"] = (failed, "card", time.monotonic())
+    assert (await service._observe("other")).state == "starting"
+    reply = await service._observe("matching")
+    assert reply.state == "failed"
+    assert "Internal reason" not in reply.model_dump_json()
+
+
+@pytest.mark.asyncio
+async def test_sovereign_inventory_checks_store_off_loop(tmp_path: Path) -> None:
+    """A slow store lookup cannot block the API while filtering installed copies."""
+    import threading
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    from skulk.api.sovereign import SovereignPlacement
+    from skulk.store.sovereign_session import Connection
+
+    host = empty_host(tmp_path)
+    api = object.__new__(API)
+    service = SovereignPlacement(api, tmp_path, "b" * 64)
+    identity = Connection(installation="a" * 64, cluster_id="b" * 64, label="Test")
+    item = SimpleNamespace(
+        registry_id="card", card=SimpleNamespace(model_id="test/model")
+    )
+    main = threading.get_ident()
+
+    def installed(alias: str) -> Path:
+        assert alias == "test/model"
+        assert threading.get_ident() != main
+        return tmp_path
+
+    try:
+        with (
+            patch.object(api, "preservation_host", AsyncMock(return_value=host)),
+            patch.object(api, "sovereign_connection", return_value=identity),
+            patch("skulk.api.sovereign.browse_library", return_value=([item], 0)),
+            patch.object(host.store, "get_store_path", side_effect=installed) as lookup,
+        ):
+            assert not (await service.inventory()).models
+            lookup.assert_called_once_with("test/model")
+    finally:
+        await host.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revoke", [True, False])
+async def test_sovereign_submission_rechecks_after_election(revoke: bool) -> None:
+    """An election during a grant read must not carry stale consent across it."""
+    import asyncio
+
+    import anyio
+    from fastapi import HTTPException
+
+    from skulk.shared.types.commands import ForwarderCommand, TestCommand
+    from skulk.shared.types.common import SystemId
+    from skulk.utils.channels import channel
+
+    api = object.__new__(API)
+    api.paused = False
+    api.paused_ev = anyio.Event()
+    api._system_id = SystemId()
+    api.command_sender, receiver = channel[ForwarderCommand]()
+    loop = asyncio.get_running_loop()
+    checks: list[bool] = []
+
+    async def pause() -> None:
+        api.paused = True
+
+    def authorized() -> bool:
+        if not checks:
+            asyncio.run_coroutine_threadsafe(pause(), loop).result(timeout=3)
+            checks.append(True)
+        else:
+            checks.append(not revoke)
+        return checks[-1]
+
+    command = TestCommand()
+    with api.command_sender, receiver, anyio.fail_after(5):
+        task = asyncio.create_task(api._send(command, authorized=authorized))
+        while not api.paused_ev.statistics().tasks_waiting:
+            assert not task.done()
+            await asyncio.sleep(0)
+        assert not receiver.statistics().current_buffer_used
+        api._system_id = SystemId()
+        api.unpause(1)
+        if revoke:
+            with pytest.raises(HTTPException) as refused:
+                await task
+            assert refused.value.status_code == 403
+        else:
+            await task
+            sent = receiver.receive_nowait()
+            assert sent.origin == api._system_id
+            assert sent.command == command
+        assert not receiver.statistics().current_buffer_used
+        assert checks == [True, not revoke]

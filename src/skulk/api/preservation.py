@@ -10,6 +10,7 @@ from fastapi.responses import FileResponse
 from foxlight_model_preservation.handoffs import Handoff
 from foxlight_model_preservation.invitations import Invitation
 from foxlight_model_preservation.models import Manifest, TrustProfile
+from pydantic import JsonValue
 
 from skulk.api.discovery import install_discovery_routes
 from skulk.api.mirrors import install_mirror_routes
@@ -40,6 +41,7 @@ from skulk.store.preservation_host import PreservationHost
 from skulk.store.preservation_journal import PreservationHostError
 from skulk.store.preservation_pmf import PMFProfileUnavailableError
 from skulk.store.preservation_uploads import KIT_CHUNK_BYTES
+from skulk.store.sovereign_find import FindRequest
 
 HostProvider = Callable[[], Awaitable[PreservationHost]]
 
@@ -76,6 +78,18 @@ def create_preservation_router(
             else "invalid_or_unsafe"
         )
         return HTTPException(status_code=409, detail=code)
+
+    @router.post(
+        "/find",
+        summary="Find and save exact Sovereign copies",
+        description="Local operator only. Search permitted sources, review a private download, start that exact selection, or observe and cancel work. Start requires a fresh review from the same owner. No arbitrary host paths, credentials or share controls.",
+    )
+    async def find(request: Request, control: FindRequest) -> dict[str, JsonValue]:
+        owner = await host(request)
+        try:
+            return await owner.find.request(control)
+        except (ValueError, OSError) as error:
+            raise refusal(error) from error
 
     @router.get(
         "/library",
@@ -570,6 +584,7 @@ def create_preservation_router(
 
     # Keep explicit references to the registered handlers for strict static tooling.
     _ = (
+        find,
         library,
         setup_device,
         review_folder,

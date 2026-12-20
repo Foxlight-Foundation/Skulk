@@ -1222,3 +1222,231 @@ def test_cached_registry_proofs_anchor_at_the_first_root_and_carry_shipped_roots
     substituted["signed"]["expires"] = "2099-01-01T00:00:00Z"
     (history / f"{newest}.root.json").write_bytes(json.dumps(substituted).encode())
     assert provenance.cached_registry_card("card", cache=cache) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reopen", [False, True])
+async def test_sovereign_exact_copy_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reopen: bool
+) -> None:
+    """A real Sovereign client can review, start once, observe and lose access."""
+    import asyncio
+
+    from foxlight_model_preservation.archives import verify_archive
+    from foxlight_model_preservation.local_host.skulk_link import (
+        Selection,
+        SkulkLink,
+        selection,
+    )
+
+    from skulk.store.sovereign_library import LibraryCopy, LibraryModel
+    from skulk.store.sovereign_session import Connection, LibrarySession, Progress
+
+    capture = _capture(tmp_path, monkeypatch, registry=True)
+    archive = verify_archive(capture.store, capture.manifest_id, capture.trust)
+    identity = selection("1" * 64, capture.manifest_id, archive)
+    copy = LibraryCopy(capture.store, capture.trust, identity)
+    connection = Connection(
+        installation="2" * 64, cluster_id="3" * 64, label="Test cluster"
+    )
+    grant = [connection]
+    submitted: list[str] = []
+    verified: list[bool] = []
+    observations: list[bytes] = []
+    live = Progress(state="ready", instance_id="4" * 64)
+
+    async def place(model: LibraryModel, operation: str) -> Progress:
+        assert str(model.card.model_id) == "example/recovered"
+        assert model.identity == identity
+        submitted.append(operation)
+        return Progress(state="starting", instance_id="4" * 64)
+
+    async def observe(operation: str) -> Progress:
+        assert submitted == [operation]
+        return live
+
+    session = LibrarySession(
+        connection,
+        grant=lambda: grant[0],
+        locate=lambda _identity: copy,
+        place=place,
+        observe=observe,
+        eligible=lambda _model: True,
+    )
+    loop = asyncio.get_running_loop()
+
+    def transport(message: bytes) -> bytes:
+        if json.loads(message)["action"] == "observe":
+            observations.append(message)
+        return asyncio.run_coroutine_threadsafe(session.exchange(message), loop).result(
+            timeout=10
+        )
+
+    def lookup(identifier: str, verify: bool) -> Selection:
+        assert identifier == identity.copy_id
+        verified.append(verify)
+        return identity
+
+    link = SkulkLink(transport)
+    assert await asyncio.to_thread(link.status) == {
+        "state": "connected",
+        "cluster_id": connection.cluster_id,
+        "label": connection.label,
+    }
+
+    async def control(**body: JsonValue) -> dict[str, JsonValue]:
+        return await asyncio.to_thread(link.control, body, lookup)
+
+    review = await control(
+        action="inspect",
+        copy_id=identity.copy_id,
+        manifest_id=identity.manifest_id,
+        cluster_id=connection.cluster_id,
+    )
+    assert review["state"] == "available", review
+    assert verified == [False] and not submitted
+    op = review["operation_id"]
+    for _ in range(2):
+        assert (await control(action="place", operation_id=op))["state"] == "starting"
+    assert submitted == [op] and verified == [False, True]
+    assert (await control(action="observe", operation_id=op))["state"] == "ready"
+    live = Progress(state="failed", instance_id="4" * 64)
+    if reopen:
+        # Reopening the desktop sheet sends a fresh inspection for this copy.
+        reopened = await control(
+            action="inspect",
+            copy_id=identity.copy_id,
+            manifest_id=identity.manifest_id,
+            cluster_id=connection.cluster_id,
+        )
+        assert reopened["state"] == "unavailable"
+    else:
+        # Replay a real wire observation. The client stops polling after ready.
+        assert len(observations) == 1
+        reply = cast(
+            dict[str, JsonValue], json.loads(await session.exchange(observations[0]))
+        )
+        assert reply["state"] == "failed"
+        assert reply["instance_id"] == live.instance_id
+    assert submitted == [op]
+    grant[0] = connection.model_copy(update={"installation": "5" * 64})
+    assert await asyncio.to_thread(link.status) == {"state": "running"}
+    grant[0] = connection
+    assert await asyncio.to_thread(link.status) == {"state": "running"}
+
+
+def test_sovereign_rechecks_bytes_after_read_only_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cached inventory result cannot authorize changed files."""
+    from foxlight_model_preservation.archives import verify_archive
+    from foxlight_model_preservation.local_host.skulk_link import selection
+    from foxlight_model_preservation.storage import object_path
+
+    from skulk.store.sovereign_library import LibraryCopy, inspect_copy
+
+    capture = _capture(tmp_path, monkeypatch, registry=True)
+    archive = verify_archive(capture.store, capture.manifest_id, capture.trust)
+    identity = selection("1" * 64, capture.manifest_id, archive)
+    copy = LibraryCopy(capture.store, capture.trust, identity)
+    weight = next(
+        file for file in archive.members[0].files if file.path == "model.gguf"
+    )
+    (capture.store / object_path(weight.sha256)).write_bytes(b"changed")
+    assert inspect_copy(copy, verify_files=False).identity == identity
+    with pytest.raises(PreservationError):
+        inspect_copy(copy, verify_files=True)
+    with pytest.raises(PreservationError, match="selection_changed"):
+        inspect_copy(
+            LibraryCopy(
+                copy.store,
+                copy.trust,
+                identity.model_copy(update={"layout_id": "2" * 64}),
+            ),
+            verify_files=False,
+        )
+
+
+def test_sovereign_refuses_implicit_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Owner-only captures cannot acquire registry execution authority by matching a name."""
+    from foxlight_model_preservation.archives import verify_archive
+    from foxlight_model_preservation.local_host.skulk_link import selection
+
+    from skulk.store.sovereign_library import LibraryCopy, inspect_copy
+
+    capture = _capture(tmp_path, monkeypatch)
+    archive = verify_archive(capture.store, capture.manifest_id, capture.trust)
+    copy = LibraryCopy(
+        capture.store, capture.trust, selection("1" * 64, capture.manifest_id, archive)
+    )
+    with pytest.raises(PreservationError, match="explicit_admission_required"):
+        inspect_copy(copy, verify_files=False)
+
+
+def test_sovereign_stage_isolated_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Local store reuse never changes or shares a mutable file with the archive."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from foxlight_model_preservation import safefs
+    from foxlight_model_preservation.archives import verify_archive
+    from foxlight_model_preservation.local_host.skulk_link import selection
+
+    from skulk.shared.models.model_cards import ModelCard, ModelId
+    from skulk.store import sovereign_library as library
+    from skulk.store.installed_cards import discover_installed_cards
+    from skulk.store.staging_eviction import MINIMUM_STAGING_FREE_DISK_BYTES
+
+    capture = _capture(tmp_path, monkeypatch, registry=True)
+    archive = verify_archive(capture.store, capture.manifest_id, capture.trust)
+    copy = library.LibraryCopy(
+        capture.store, capture.trust, selection("1" * 64, capture.manifest_id, archive)
+    )
+    model = library.inspect_copy(copy, verify_files=True)
+
+    def current(_: ModelId) -> ModelCard:
+        return model.card
+
+    monkeypatch.setattr(library, "get_current_registry_card", current)
+    path = tmp_path / "store"
+    path.mkdir()
+    store = ModelStore(path)
+    alias = str(model.card.model_id)
+    assert library.eligible(store, model)
+    assert not store.list_models()
+    with pytest.raises(PreservationError):
+        library.stage_copy(store, model, lambda: False)
+    assert not store.list_models()
+    with (
+        patch.object(safefs, "clone_file_at", return_value=False),
+        patch.object(
+            shutil,
+            "disk_usage",
+            return_value=SimpleNamespace(free=MINIMUM_STAGING_FREE_DISK_BYTES),
+        ),
+        pytest.raises(PreservationError, match="insufficient_space"),
+    ):
+        library.stage_copy(store, model, lambda: True)
+    assert not store.list_models()
+    assert not list(path.glob("*sovereign-*"))
+    # Exercise actual byte-copy fallback even on clone-capable filesystems.
+    with patch.object(safefs, "clone_file_at", return_value=False):
+        library.stage_copy(store, model, lambda: True)
+    installed = store.get_store_path(alias)
+    assert installed is not None
+    library.stage_copy(store, model, lambda: True)
+    assert store.get_store_path(alias) == installed
+    assert any(
+        card.installed_identity == model.registry_id
+        for card in discover_installed_cards([path])
+    )
+    (path / "registry.json").unlink()
+    assert ModelStore(path).get_store_path(alias) == installed
+    (installed / "model.gguf").write_bytes(b"changed")
+    with pytest.raises(PreservationError):
+        library.stage_copy(store, model, lambda: True)
+    assert verify_archive(capture.store, capture.manifest_id, capture.trust) == archive

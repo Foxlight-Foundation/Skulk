@@ -536,3 +536,31 @@ describe('ModelStorePage follows downloads started elsewhere', () => {
     expect(registryRequests.count).toBe(before);
   });
 });
+
+it('displays the approved Library version and starts only the reviewed copy', async () => {
+  const starts: unknown[] = [];
+  const review_id = 'b'.repeat(64);
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, options?: RequestInit) => {
+    const path = String(input);
+    if (path === '/store/sovereign') return jsonResponse({
+      models: starts.length ? [] : [{ model_id: 'org/local', review_id, revision: 'c'.repeat(40), quantization: 'Q4', size_bytes: 1024 }],
+    });
+    if (path === '/store/sovereign/place') {
+      starts.push(JSON.parse(String(options?.body)));
+      return jsonResponse({ state: 'starting' });
+    }
+    if (path === '/models') return jsonResponse({ data: [] });
+    if (path === '/store/downloads') return jsonResponse({ downloads: [] });
+    if (path === '/store/reconciliation') return reconciliationResponse();
+    return jsonResponse({ entries: [] });
+  }));
+  await renderModelStore();
+  await flushEffects();
+  const section = container?.querySelector('[aria-label="Sovereign Library"]');
+  expect(section?.textContent).toContain('Q4 · cccccccccccc');
+  expect(starts).toEqual([]);
+  await act(async () => section?.querySelector('button')?.click());
+  await flushEffects();
+  expect(starts).toEqual([{ review_id }]);
+  expect(container?.textContent).not.toContain('org/local');
+});

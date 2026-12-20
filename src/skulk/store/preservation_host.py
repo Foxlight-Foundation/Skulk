@@ -126,6 +126,7 @@ from skulk.store.preservation_work import (
     temporary_work_pending,
 )
 from skulk.store.preservation_worker import WorkerRequest
+from skulk.store.sovereign_find import SovereignFind
 
 
 class _Location(BaseModel):
@@ -196,6 +197,7 @@ class PreservationHost:
         self._closing: asyncio.Task[None] | None = None
         self._setup_lock = asyncio.Lock()
         self._storage = PreservationIO()
+        self.find = SovereignFind(root)
         # Optional metadata on a stalled mount must not exhaust the capacity
         # that decides whether healthy storage and byte operations are usable.
         self._descriptions = PreservationIO(probe_workers=4)
@@ -937,6 +939,7 @@ class PreservationHost:
             except (ValueError, OSError):
                 continue
         return PreservationPage(
+            sovereign_find="sovereign.find.v1",
             copy_details=copy_details,
             default_location_id=default_id,
             publishing=await self.location_view("publisher")
@@ -1862,6 +1865,7 @@ class PreservationHost:
             *(withdraw(job_id) for job_id in tuple(self._tasks)),
             self.mirrors.close(),
             self.discovery.close(),
+            self.find.close(),
             self.peers.close(),
             return_exceptions=True,
         )

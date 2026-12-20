@@ -1089,6 +1089,15 @@ Models live under `SKULK_MODELS_DIR`: by default that resolves to `SKULK_DATA_HO
 
 ### Model store (optional)
 
+With a preservation host, the Sovereign capability can search approved sources
+and keep verified copies in a separate, host-owned Library. The standalone
+Library stays private until its owner connects this local installation and
+cluster. Starting Skulk and granting Library access are separate choices.
+The local Model Store lists eligible copies by exact signed registry identity.
+Placement verifies the files, reuses or stages them locally and follows normal
+cluster admission. Revoking access blocks new requests and leaves previously
+imported models and running instances alone.
+
 For multi-node deployments, a model store hosts canonical model artifacts on one machine. Other nodes stage from the store (rsync-like) rather than each downloading from Hugging Face independently. A fresh node initially configures itself as a bootstrap store so one-node operation works immediately: `install.sh` writes that `skulk.yaml` for source installs, and a node that starts without one (every packaged install) writes the same file itself. Turning the store on in Settings fills its blank host and path with the same defaults, and with no store configured the store download endpoint downloads onto the answering node instead. When independently installed nodes form a cluster, the elected master's state-sync response carries its routable store address; followers retry through the startup window, persist that authoritative config, stop superseded local store servers, and atomically repoint their API and worker store clients. This turns several bootstrap stores into one source of truth without installer-time inventory. An explicit shared `store_host` on every node overrides which machine election starts from.
 
 Every complete canonical and staged artifact is self-describing through a
