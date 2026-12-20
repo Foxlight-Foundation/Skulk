@@ -237,7 +237,6 @@ impl SwarmEventQueue {
             return false;
         }
         let item_bytes = item.payload_bytes();
-        let mut log_snapshot: Option<(usize, usize, u64)> = None;
         let mut state = self
             .state
             .lock()
@@ -298,31 +297,42 @@ impl SwarmEventQueue {
                     state.dropped_non_telemetry = state.dropped_non_telemetry.saturating_add(1);
                 }
             }
-
-            let now = Instant::now();
-            let should_log = state
-                .last_drop_log
-                .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(10));
-            if should_log && state.dropped_non_telemetry > 0 {
-                log_snapshot = Some((
-                    state.events.len(),
-                    state.queued_bytes,
-                    state.dropped_non_telemetry,
-                ));
-                state.dropped_non_telemetry = 0;
-                state.last_drop_log = Some(now);
-            }
         }
 
         if keep_item {
             state.queued_bytes = state.queued_bytes.saturating_add(item_bytes);
             state.events.push_back(item);
         }
-        // Always release the queue mutex BEFORE logging or notifying: the PyO3
-        // log bridge acquires the Python GIL, while `try_recv_many` acquires
-        // this mutex under the GIL.
         drop(state);
-        if let Some((events_len, queued_bytes, dropped)) = log_snapshot {
+        if keep_item {
+            self.notify.notify_one();
+        }
+        true
+    }
+
+    fn take_drop_log_snapshot(&self, state: &mut QueueState) -> Option<(usize, usize, u64)> {
+        if state.dropped_non_telemetry == 0 {
+            return None;
+        }
+        let now = Instant::now();
+        let should_log = state
+            .last_drop_log
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(10));
+        if !should_log {
+            return None;
+        }
+        let snapshot = (
+            state.events.len(),
+            state.queued_bytes,
+            state.dropped_non_telemetry,
+        );
+        state.dropped_non_telemetry = 0;
+        state.last_drop_log = Some(now);
+        Some(snapshot)
+    }
+
+    fn emit_drop_warning(&self, snapshot: Option<(usize, usize, u64)>) {
+        if let Some((events_len, queued_bytes, dropped)) = snapshot {
             log::warn!(
                 "libp2p swarm inbound queue saturated (events={}, bytes={}, max_events={}, max_bytes={}); shed {} non-telemetry event(s) to keep swarm driver responsive",
                 events_len,
@@ -332,10 +342,6 @@ impl SwarmEventQueue {
                 dropped,
             );
         }
-        if keep_item {
-            self.notify.notify_one();
-        }
-        true
     }
 
     fn close(&self) {
@@ -346,6 +352,16 @@ impl SwarmEventQueue {
         state.closed = true;
         drop(state);
         self.notify.notify_waiters();
+    }
+}
+
+/// Ensures the queue is closed and waiting receivers are woken even if the
+/// spawned driver task is aborted before it starts or mid-poll.
+struct QueueCloseGuard(Arc<SwarmEventQueue>);
+
+impl Drop for QueueCloseGuard {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
@@ -360,19 +376,26 @@ impl SwarmEventReceiver {
     #[must_use]
     pub fn try_recv_many(&mut self, limit: usize) -> Vec<FromSwarm> {
         let limit = limit.max(1);
-        let mut state = self
-            .queue
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let take = state.events.len().min(limit);
-        let mut batch = Vec::with_capacity(take);
-        for _ in 0..take {
-            if let Some(ev) = state.events.pop_front() {
-                state.queued_bytes = state.queued_bytes.saturating_sub(ev.payload_bytes());
-                batch.push(ev);
+        let (batch, drop_snapshot) = {
+            let mut state = self
+                .queue
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let take = state.events.len().min(limit);
+            let mut batch = Vec::with_capacity(take);
+            for _ in 0..take {
+                if let Some(ev) = state.events.pop_front() {
+                    state.queued_bytes = state.queued_bytes.saturating_sub(ev.payload_bytes());
+                    batch.push(ev);
+                }
             }
-        }
+            let snapshot = self.queue.take_drop_log_snapshot(&mut state);
+            (batch, snapshot)
+        };
+        // Emit saturation warnings on the consumer path after releasing the
+        // mutex so the Swarm driver never waits on the Python log bridge / GIL.
+        self.queue.emit_drop_warning(drop_snapshot);
         batch
     }
 
@@ -390,7 +413,7 @@ impl SwarmEventReceiver {
             // Register the notification future BEFORE checking the queue so a
             // concurrent push between lock release and `.await` cannot be lost.
             let notified = self.queue.notify.notified();
-            {
+            let ready = {
                 let mut state = self
                     .queue
                     .state
@@ -406,11 +429,18 @@ impl SwarmEventReceiver {
                             batch.push(ev);
                         }
                     }
-                    return batch;
+                    let snapshot = self.queue.take_drop_log_snapshot(&mut state);
+                    Some((batch, snapshot))
+                } else if state.closed {
+                    let snapshot = self.queue.take_drop_log_snapshot(&mut state);
+                    Some((Vec::new(), snapshot))
+                } else {
+                    None
                 }
-                if state.closed {
-                    return Vec::new();
-                }
+            };
+            if let Some((batch, drop_snapshot)) = ready {
+                self.queue.emit_drop_warning(drop_snapshot);
+                return batch;
             }
             notified.await;
         }
@@ -489,8 +519,10 @@ impl Swarm {
             mut from_client,
         } = self;
         let queue = SwarmEventQueue::new(max_events, max_bytes);
-        let driver_queue = Arc::clone(&queue);
+        let close_guard = QueueCloseGuard(Arc::clone(&queue));
         let handle = tokio::spawn(async move {
+            let close_guard = close_guard;
+            let driver_queue = &close_guard.0;
             let mut telemetry_no_peer_reporter = TelemetryNoPeerReporter::default();
             loop {
                 tokio::select! {
@@ -519,7 +551,6 @@ impl Swarm {
                     }
                 }
             }
-            driver_queue.close();
         });
         (SwarmEventReceiver { queue }, handle)
     }
@@ -1384,5 +1415,25 @@ mod tests {
         drop(to_a);
         drop(rx_a);
         let _ = tokio::time::timeout(Duration::from_secs(2), handle_a).await;
+    }
+
+    #[tokio::test]
+    async fn aborting_driver_closes_queue_and_wakes_pending_recv() {
+        let key = identity::Keypair::generate_ed25519();
+        let (_to_swarm, from_client) = mpsc::channel(8);
+        let connected = Arc::new(AtomicUsize::new(0));
+        let (mut rx, handle) = create_swarm(key, from_client, Vec::new(), 0)
+            .expect("swarm")
+            .spawn_with_peer_count(connected, 8, 1024);
+
+        let waiter = tokio::spawn(async move { rx.recv().await });
+        tokio::task::yield_now().await;
+        handle.abort();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("pending recv should wake promptly when driver is aborted")
+            .expect("waiter task ok");
+        assert!(outcome.is_none());
     }
 }
