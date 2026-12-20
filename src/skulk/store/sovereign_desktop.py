@@ -68,7 +68,7 @@ def _locate(grant: _Grant, identity: Selection) -> LibraryCopy | None:
             and copy.manifest_id == identity.manifest_id
         ):
             return LibraryCopy(
-                Library(home).find("copies/" + copy.copy_id), copy.trust, identity
+                Library(home).find("copies/" + copy.copy_id), copy.trust, identity, home
             )
     return None
 

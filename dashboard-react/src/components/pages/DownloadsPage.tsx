@@ -800,6 +800,7 @@ export function ModelStorePage({ topology, nodeResources = {}, downloads, instan
 /* ── Styles ───────────────────────────────────────────── */
 
 type LibraryEntry = {
+  requires_owner_approval?: boolean;
   review_id: string;
   model_id: string;
   revision: string;
@@ -847,7 +848,7 @@ function SovereignLibrary({ refresh }: { refresh: () => void }) {
       const response = await fetch('/store/sovereign/place', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ review_id: entry.review_id }),
+        body: JSON.stringify({ review_id: entry.review_id, ...(entry.requires_owner_approval ? { approve_owner_copy: true } : {}) }),
       });
       const result = await response.json();
       if (!response.ok || !['ready', 'starting'].includes(result.state)) throw new Error();
@@ -873,9 +874,10 @@ function SovereignLibrary({ refresh }: { refresh: () => void }) {
       <LibraryRow key={entry.review_id}>
         <span>{entry.model_id}<br />
           <small>{[entry.quantization, entry.revision.slice(0, 12), formatBytes(entry.size_bytes)].filter(Boolean).join(' · ')}</small>
+          {entry.requires_owner_approval && <><br /><small>{t('downloads.sovereign.owner', 'Your Library signed this copy. Approving adds it to this cluster as a custom model.')}</small></>}
         </span>
         <Button variant="outline" size="sm" disabled={Boolean(pending)} loading={pending === entry.review_id} onClick={() => void place(entry)}>
-          {t('downloads.sovereign.use', 'Use this model')}
+          {entry.requires_owner_approval ? t('downloads.sovereign.approve', 'Approve and start') : t('downloads.sovereign.use', 'Use this model')}
         </Button>
       </LibraryRow>
     ))}

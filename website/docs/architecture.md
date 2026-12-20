@@ -1093,7 +1093,10 @@ With a preservation host, the Sovereign capability can search approved sources
 and keep verified copies in a separate, host-owned Library. The standalone
 Library stays private until its owner connects this local installation and
 cluster. Starting Skulk and granting Library access are separate choices.
-The local Model Store lists eligible copies by exact signed registry identity.
+Model Store lists exact registry matches and eligible text copies signed
+by this Library. **Approve and start** adds the selected custom card to the
+cluster after verifying its files. A different card at the same alias blocks
+the request. Approval cannot grant permission to run repository code.
 Placement verifies the files, reuses or stages them locally and follows normal
 cluster admission. Revoking access blocks new requests and leaves previously
 imported models and running instances alone.

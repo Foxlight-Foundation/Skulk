@@ -537,13 +537,13 @@ describe('ModelStorePage follows downloads started elsewhere', () => {
   });
 });
 
-it('displays the approved Library version and starts only the reviewed copy', async () => {
+it.each([false, true])('starts only the reviewed Library copy with owner approval required = %s', async (owner) => {
   const starts: unknown[] = [];
   const review_id = 'b'.repeat(64);
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, options?: RequestInit) => {
     const path = String(input);
     if (path === '/store/sovereign') return jsonResponse({
-      models: starts.length ? [] : [{ model_id: 'org/local', review_id, revision: 'c'.repeat(40), quantization: 'Q4', size_bytes: 1024 }],
+      models: starts.length ? [] : [{ model_id: 'org/local', review_id, requires_owner_approval: owner, revision: 'c'.repeat(40), quantization: 'Q4', size_bytes: 1024 }],
     });
     if (path === '/store/sovereign/place') {
       starts.push(JSON.parse(String(options?.body)));
@@ -558,9 +558,10 @@ it('displays the approved Library version and starts only the reviewed copy', as
   await flushEffects();
   const section = container?.querySelector('[aria-label="Sovereign Library"]');
   expect(section?.textContent).toContain('Q4 · cccccccccccc');
+  expect(section?.querySelector('button')?.textContent).toContain(owner ? 'Approve and start' : 'Use this model');
   expect(starts).toEqual([]);
   await act(async () => section?.querySelector('button')?.click());
   await flushEffects();
-  expect(starts).toEqual([{ review_id }]);
+  expect(starts).toEqual([owner ? { review_id, approve_owner_copy: true } : { review_id }]);
   expect(container?.textContent).not.toContain('org/local');
 });

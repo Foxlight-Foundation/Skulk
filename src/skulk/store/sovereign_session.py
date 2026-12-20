@@ -45,7 +45,7 @@ class _Target(Record):
 
 class _Follow(Record):
     version: Literal["sovereign.skulk.v1"]
-    action: Literal["place", "observe"]
+    action: Literal["place", "approve", "observe"]
     operation_id: Digest
     target: _Target
 
@@ -67,7 +67,9 @@ class Progress(Record):
 class _Reply(Record):
     version: Literal["sovereign.skulk.v1"] = VERSION
     operation_id: Digest
-    state: Literal["unavailable", "available", "starting", "ready", "failed"]
+    state: Literal[
+        "unavailable", "available", "approval_required", "starting", "ready", "failed"
+    ]
     target: _Target | None = None
     instance_id: Digest | None = None
 
@@ -81,6 +83,7 @@ _REQUEST: TypeAdapter[_Hello | _Inspect | _Follow] = TypeAdapter(
 class _Review:
     target: _Target
     expires: float
+    owner: bool
     progress: Progress | None = None
     submitted: str | None = None
 
@@ -175,7 +178,9 @@ class LibrarySession:
                 _Reply(
                     operation_id=op,
                     target=review.target,
-                    state=progress.state if progress else "available",
+                    state=progress.state
+                    if progress
+                    else ("approval_required" if review.owner else "available"),
                     instance_id=progress.instance_id if progress else None,
                 )
             )
@@ -196,7 +201,7 @@ class LibrarySession:
             selection=request.selection,
             card_id=model.card_id,
         )
-        review = _Review(target, time.monotonic() + 600)
+        review = _Review(target, time.monotonic() + 600, model.owner_copy is not None)
         for existing in self._reviews.values():
             if existing.target == target and existing.progress is not None:
                 review = existing
@@ -209,12 +214,15 @@ class LibrarySession:
         if review is None or review.target != request.target:
             return None
         current = review.progress
-        if request.action == "place" and current is None:
+        if request.action in ("place", "approve") and current is None:
+            if (request.action == "approve") != review.owner:
+                return None
             model = await asyncio.to_thread(
                 self._resolve, request.target.selection, True
             )
             if (
                 model.card_id != review.target.card_id
+                or (model.owner_copy is not None) != review.owner
                 or not await asyncio.to_thread(self._connected)
                 or review.expires <= time.monotonic()
             ):

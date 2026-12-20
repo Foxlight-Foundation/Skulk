@@ -216,7 +216,9 @@ async def test_sovereign_inventory_checks_store_off_loop(tmp_path: Path) -> None
     service = SovereignPlacement(api, tmp_path, "b" * 64)
     identity = Connection(installation="a" * 64, cluster_id="b" * 64, label="Test")
     item = SimpleNamespace(
-        registry_id="card", card=SimpleNamespace(model_id="test/model")
+        placement_id="card",
+        owner_copy=None,
+        card=SimpleNamespace(model_id="test/model"),
     )
     main = threading.get_ident()
 
@@ -290,3 +292,93 @@ async def test_sovereign_submission_rechecks_after_election(revoke: bool) -> Non
             assert sent.command == command
         assert not receiver.statistics().current_buffer_used
         assert checks == [True, not revoke]
+
+
+@pytest.mark.asyncio
+async def test_managed_approval_stages_before_authority_and_observes_exact_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise a private managed journal through review, admission and runner feedback."""
+    from unittest.mock import AsyncMock, patch
+
+    from fastapi import HTTPException
+    from foxlight_model_preservation.local_host.owner import Copy, Journal
+    from foxlight_model_preservation.signing import encode_record
+
+    from skulk.api.sovereign import LibraryStart, SovereignPlacement
+    from skulk.master.tests.test_qualification_card_ownership import _instance
+    from skulk.shared.types.state import State
+    from skulk.shared.types.worker.runners import RunnerReady
+    from skulk.store.sovereign_library import browse_library
+    from skulk.store.sovereign_session import Connection
+    from skulk.store.tests.test_preservation import _capture
+    from skulk.utils.runtime_files import private_directory, write_private
+
+    host = empty_host(tmp_path)
+    try:
+        capture = _capture(tmp_path, monkeypatch, owner_bundle=True)
+        home = host.root / "sovereign-find"
+        private_directory(home)
+        private_directory(home / "copies")
+        receipt = Copy(
+            copy_id="1" * 64,
+            manifest_id=capture.manifest_id,
+            name="Test",
+            size_bytes=17,
+            member_count=1,
+            trust=capture.trust,
+        )
+        capture.store.rename(home / "copies" / receipt.copy_id)
+        write_private(home / "journal.json", encode_record(Journal(copies=(receipt,))))
+        write_private(home / "capture-trust.json", encode_record(capture.trust))
+        (model,), errors = browse_library(home, host.store)
+        assert errors == 0
+        instance = _instance(model.card)
+        api = object.__new__(API)
+        api.state = State()
+        service = SovereignPlacement(api, tmp_path, "b" * 64)
+        identity = Connection(installation="a" * 64, cluster_id="b" * 64, label="Test")
+        with (
+            patch.object(api, "preservation_host", AsyncMock(return_value=host)),
+            patch.object(api, "sovereign_connection", return_value=identity),
+            patch.object(api, "_send", AsyncMock()) as send_command,
+            patch.object(
+                api, "_wait_for_exact_custom_card_convergence", AsyncMock()
+            ) as converge,
+            patch.object(
+                api, "place_sovereign_instance", AsyncMock(return_value=instance)
+            ) as place,
+        ):
+            (entry,) = (await service.inventory()).models
+            assert entry.requires_owner_approval
+            review = LibraryStart(review_id=entry.review_id)
+            with pytest.raises(HTTPException) as error:
+                await service.start(review)
+            assert error.value.status_code == 403
+            assert not host.store.list_models()
+            send_command.assert_not_awaited()
+            approved = LibraryStart(review_id=entry.review_id, approve_owner_copy=True)
+            result = await service.start(approved)
+            assert result.state == "starting"
+            send_command.assert_awaited_once()
+            converge.assert_awaited_once()
+            place.assert_awaited_once()
+            assert host.store.get_store_path(entry.model_id) is not None
+            api.state = State(
+                instances={instance.instance_id: instance},
+                runners={
+                    runner: RunnerReady()
+                    for runner in instance.shard_assignments.runner_to_shard
+                },
+            )
+            assert (await service.start(approved)).state == "ready"
+            place.assert_awaited_once()
+            changed = _instance(
+                model.card.model_copy(update={"source_revision": "b" * 40})
+            )
+            api.state = State(
+                instances={instance.instance_id: changed}, runners=api.state.runners
+            )
+            assert (await service._observe(entry.review_id)).state == "failed"
+    finally:
+        await host.close()

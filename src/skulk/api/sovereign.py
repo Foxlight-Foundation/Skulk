@@ -16,6 +16,7 @@ from foxlight_model_preservation.signing import digest
 from pydantic import Field
 
 from skulk.api.types.api import PlaceInstanceParams
+from skulk.shared.models.model_cards import get_card
 from skulk.shared.types.worker.instances import InstanceId
 from skulk.shared.types.worker.runners import (
     RunnerFailed,
@@ -32,6 +33,8 @@ from skulk.store.sovereign_library import (
     LibraryModel,
     browse_library,
     eligible,
+    owner_current,
+    placement_identity,
     stage_copy,
 )
 from skulk.store.sovereign_session import Connection, Progress
@@ -48,6 +51,7 @@ class LibraryEntry(PreservationContract):
     revision: str
     quantization: str
     size_bytes: int = Field(ge=0)
+    requires_owner_approval: bool = False
 
 
 class LibraryPage(PreservationContract):
@@ -61,6 +65,7 @@ class LibraryStart(PreservationContract):
     """Use the exact Library copy displayed in this operator's recent inventory."""
 
     review_id: Digest
+    approve_owner_copy: bool = Field(default=False, strict=True)
 
 
 @dataclass(frozen=True)
@@ -166,13 +171,16 @@ class SovereignPlacement:
                     continue
                 for model in models:
                     alias = str(model.card.model_id)
-                    if (
-                        model.registry_id in seen
-                        or await asyncio.to_thread(host.store.get_store_path, alias)
+                    if model.placement_id in seen or (
+                        await asyncio.to_thread(host.store.get_store_path, alias)
                         is not None
+                        and (
+                            model.owner_copy is None
+                            or get_card(model.card.model_id) is not None
+                        )
                     ):
                         continue
-                    seen.add(model.registry_id)
+                    seen.add(model.placement_id)
                     key = secrets.token_hex(32)
                     while len(self._reviews) >= 1024:
                         del self._reviews[next(iter(self._reviews))]
@@ -181,6 +189,7 @@ class SovereignPlacement:
                         LibraryEntry(
                             review_id=key,
                             model_id=alias,
+                            requires_owner_approval=model.owner_copy is not None,
                             revision=model.card.source_revision or "",
                             quantization=model.card.quantization or "",
                             size_bytes=sum(
@@ -200,6 +209,8 @@ class SovereignPlacement:
             if review is None or review.expires <= time.monotonic():
                 raise HTTPException(status_code=409, detail="review_expired")
             model = review.model
+            if (model.owner_copy is not None) != request.approve_owner_copy:
+                raise HTTPException(status_code=403, detail="approval_mismatch")
             try:
                 if not await asyncio.to_thread(review.valid):
                     raise ValueError
@@ -227,17 +238,17 @@ class SovereignPlacement:
             return Progress(state="failed")
         return await self._submit(model, operation, self._desktop.authorized)
 
-    async def _previous(self, operation: str, registry_id: str) -> Progress | None:
+    async def _previous(self, operation: str, placement_id: str) -> Progress | None:
         """A retry observes its original placement even after startup times out."""
         prior = self._operations.get(operation)
         if prior is not None:
-            if prior[1] != registry_id:
+            if prior[1] != placement_id:
                 return Progress(state="failed")
             return await self._observe(operation)
         # Another view can review this card while the master is still placing
         # it. Only a fresh review after the startup deadline may try again.
         for pending in self._operations.values():
-            if pending[1] == registry_id and time.monotonic() - pending[2] < 300:
+            if pending[1] == placement_id and time.monotonic() - pending[2] < 300:
                 self._operations[operation] = pending
                 return await self._observe(operation)
         return None
@@ -254,18 +265,18 @@ class SovereignPlacement:
             return Progress(state="failed")
         if not await asyncio.to_thread(authorized):
             return Progress(state="failed")
-        previous = await self._previous(operation, model.registry_id)
+        previous = await self._previous(operation, model.placement_id)
         if previous is not None:
             return previous
         for instance_id, instance in self._api.state.instances.items():
             shards = instance.shard_assignments.runner_to_shard
             if shards and all(
-                s.model_card.registry_card_id == model.registry_id
+                placement_identity(s.model_card) == model.placement_id
                 for s in shards.values()
             ):
                 self._operations[operation] = (
                     instance_id,
-                    model.registry_id,
+                    model.placement_id,
                     time.monotonic(),
                 )
                 return await self._observe(operation)
@@ -291,11 +302,14 @@ class SovereignPlacement:
                     target is not None
                     and self._api.sovereign_connection(self._namespace) == target
                     and authorized()
+                    and (model.owner_copy is None or owner_current(model.owner_copy))
                 )
 
+            if model.owner_copy:
+                await self._api.approve_sovereign_card(model.card, still_authorized)
             response = await self._api.place_sovereign_instance(
                 PlaceInstanceParams(model_id=model.card.model_id),
-                model.registry_id,
+                model.placement_id,
                 still_authorized,
             )
         except (OSError, ValueError, HTTPException):
@@ -305,7 +319,7 @@ class SovereignPlacement:
         }
         self._operations[operation] = (
             response.instance_id,
-            model.registry_id,
+            model.placement_id,
             time.monotonic(),
         )
         return await self._observe(operation)
@@ -326,7 +340,7 @@ class SovereignPlacement:
             assignments = instance.shard_assignments
             shards = assignments.runner_to_shard
             if not shards or any(
-                s.model_card.registry_card_id != card_id for s in shards.values()
+                placement_identity(s.model_card) != card_id for s in shards.values()
             ):
                 return Progress(state="failed", instance_id=reference)
             statuses = [self._api.state.runners.get(key) for key in shards]

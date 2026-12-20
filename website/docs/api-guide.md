@@ -195,7 +195,7 @@ The Ollama group also serves alias paths (`/ollama/api/api/...`,
 - `GET /store/health`
 - `GET /store/registry`
 - `GET /store/sovereign` lists compatible local Library copies absent from the store. Direct loopback operators only. Reading verifies signed metadata and never stages model files. Standalone copies require a separate Library grant for this installation and cluster.
-- `POST /store/sovereign/place` accepts only a recent `review_id` from the local inventory. Revalidates access, exact registry identity and bytes. Skulk reuses the existing artifact or materializes a private runtime copy before normal placement. A starting receipt still requires runner readiness.
+- `POST /store/sovereign/place` takes a recent `review_id` from the local inventory. When `requires_owner_approval` is true, show the exact copy and request `approve_owner_copy: true` only after the operator chooses **Approve and start**. A missing or mismatched choice returns HTTP 403. Review expires after ten minutes. Skulk rechecks access, card identity and bytes. Owner approval adds a custom model to this cluster and cannot replace a different card or authorize repository code. Skulk reuses the existing artifact or materializes a private runtime copy before normal placement. A starting receipt still requires runner readiness.
 - `GET /store/downloads`
 - `POST /store/models/{model_id}/download`
 - `DELETE /store/models/{model_id}/download`

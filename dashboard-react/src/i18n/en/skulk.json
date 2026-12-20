@@ -327,6 +327,8 @@
   "downloads.purge.offlineNote": "Nodes that are currently offline will not receive this command.",
   "downloads.purge.purging": "Purging...",
   "downloads.purge.title": "Purge all node caches",
+  "downloads.sovereign.approve": "Approve and start",
+  "downloads.sovereign.owner": "Your Library signed this copy. Approving adds it to this cluster as a custom model.",
   "downloads.sovereign.failed": "Couldn’t start this copy. Check Library access, storage and available memory, then try again.",
   "downloads.sovereign.ready": "{model} is ready",
   "downloads.sovereign.space": "Skulk uses your saved files. Starting a model may need space for a local copy.",

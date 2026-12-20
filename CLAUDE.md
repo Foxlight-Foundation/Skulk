@@ -3683,8 +3683,11 @@ cluster and Library independently of permission to launch Skulk.
 Only a direct loopback operator can review `/store/sovereign` and request
 `/store/sovereign/place`. The placement service in `api/sovereign.py`
 rechecks the grant and exact selection. Under the transfer lease,
-`store/sovereign_library.py` requires a current signed registry card,
-verified files and enough space for every file that could not be cloned.
+`store/sovereign_library.py` requires either a current registry match or
+explicit approval of a locally signed, exact text bundle. Only the latter
+uses an ordered custom card and it cannot replace a different card.
+Both require verified files and enough space for every file that could not
+be cloned. A Library grant never grants repository code permission.
 The normal placement path decides admission. Repeated requests observe
 the existing command, and only live runner state establishes readiness.
 

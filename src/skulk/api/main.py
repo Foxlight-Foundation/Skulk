@@ -790,6 +790,7 @@ from skulk.store.config import (
 )
 from skulk.store.preservation_host import PreservationHost
 from skulk.store.preservation_journal import PreservationHostError
+from skulk.store.sovereign_library import placement_identity
 from skulk.store.sovereign_session import Connection as SovereignConnection
 from skulk.store.sovereign_session import Progress as SovereignProgress
 from skulk.tools.web_search import default_browser_tool_provider
@@ -5100,14 +5101,38 @@ class API:
         """Place an authorized model through normal cluster admission."""
         return await API._place_checked(self, payload)
 
+    async def approve_sovereign_card(
+        self, card: ModelCard, authorized: Callable[[], bool]
+    ) -> None:
+        """Order the reviewed custom card without replacing another alias."""
+        expected = placement_identity(card)
+        clean = self._unsigned_exact_custom_card(card, qualification_only=False)
+        existing = get_card(card.model_id)
+        if (
+            not card.is_custom
+            or expected is None
+            or placement_identity(clean) != expected
+            or get_custom_card_storage_collision(card.model_id) is not None
+            or (existing is not None and placement_identity(existing) != expected)
+        ):
+            raise HTTPException(status_code=409, detail="selection_changed")
+        if existing is None:
+            mutation = AddCustomModelCard(
+                model_card=clean, require_absent_or_identical=True
+            )
+            await self._send(mutation, authorized=authorized)
+            await self._wait_for_exact_custom_card_convergence(
+                clean, mutation.command_id
+            )
+
     async def place_sovereign_instance(
         self,
         payload: PlaceInstanceParams,
-        registry_id: str,
+        placement_id: str,
         authorized: Callable[[], bool],
     ) -> CreateInstanceResponse:
-        """Place a reviewed copy only while its registry identity and local grant hold."""
-        return await self._place_checked(payload, expected=(registry_id, authorized))
+        """Place a reviewed copy only while its exact card identity and local grant hold."""
+        return await self._place_checked(payload, expected=(placement_id, authorized))
 
     async def _place_checked(
         self,
@@ -5116,12 +5141,7 @@ class API:
         expected: tuple[str, Callable[[], bool]] | None = None,
     ) -> CreateInstanceResponse:
         card = await self._load_launch_model_card(payload.model_id)
-        if expected and (
-            card.registry_card_id != expected[0]
-            or card.is_custom
-            or card.trust_remote_code
-            or card.vision is not None
-        ):
+        if expected and placement_identity(card) != expected[0]:
             raise HTTPException(status_code=409, detail="selection_changed")
         prepared = await self._prepare_music_engine_for_mount(
             card, set(payload.excluded_nodes)
