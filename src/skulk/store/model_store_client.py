@@ -2591,8 +2591,12 @@ class ModelStoreDownloader(ShardDownloader):
     async def get_shard_download_status_for_shard(
         self, shard: ShardMetadata
     ) -> RepoDownloadProgress:
-        """Forward to the inner downloader's per-shard status query."""
-        return await self._inner.get_shard_download_status_for_shard(shard)
+        """Start with the card estimate until ensure_shard resolves the source."""
+        # The direct downloader lists Hub files even in status-only mode.
+        # A progress query must not disclose the repository or block local
+        # staging. ensure_shard checks cached generations and companions
+        # before it considers any permitted fallback.
+        return self._store_progress(shard, "in_progress", 0, None)
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -2611,13 +2615,24 @@ class ModelStoreDownloader(ShardDownloader):
         store-staged models (which don't go through the normal HF download
         pipeline that would emit these events naturally).
         """
+        progress = self._store_progress(shard, status, downloaded_bytes, total_bytes)
+        for cb in self._on_progress_callbacks:
+            await cb(shard, progress)
+
+    @staticmethod
+    def _store_progress(
+        shard: ShardMetadata,
+        status: str,
+        downloaded_bytes: int,
+        total_bytes: int | None,
+    ) -> RepoDownloadProgress:
         total_memory = (
             Memory.from_bytes(total_bytes)
             if total_bytes is not None
             else shard.model_card.storage_size
         )
         downloaded_memory = Memory.from_bytes(downloaded_bytes)
-        progress = RepoDownloadProgress(
+        return RepoDownloadProgress(
             repo_id=str(shard.model_card.model_id),
             repo_revision=shard.model_card.source_revision or "store-main",
             shard=shard,
@@ -2632,5 +2647,3 @@ class ModelStoreDownloader(ShardDownloader):
             overall_eta=timedelta(seconds=0),
             status="in_progress" if status == "in_progress" else "complete",
         )
-        for cb in self._on_progress_callbacks:
-            await cb(shard, progress)
