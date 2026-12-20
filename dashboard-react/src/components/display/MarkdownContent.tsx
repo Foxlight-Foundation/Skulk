@@ -171,7 +171,10 @@ function processMarkdown(content: string, t: SkulkTranslate, isStreaming = false
   // closed blocks keep cached syntax highlighting while the live block stays fast.
   let openTrailingCodeText: string | null = null;
   if (trailingFenceOpen) {
-    const lastFenceIdx = Math.max(preprocessed.lastIndexOf('```'), preprocessed.lastIndexOf('~~~'));
+    // The opening fence is the last fence LINE; a fence-like string inside the
+    // code (for example `pattern = "~~~"`) must not be taken for it.
+    let lastFenceIdx = -1;
+    for (const match of preprocessed.matchAll(/(?:^|\n)[ \t]{0,3}(?:```|~~~)/g)) lastFenceIdx = match.index + match[0].length - 3;
     if (lastFenceIdx !== -1) {
       const newlineIdx = preprocessed.indexOf('\n', lastFenceIdx);
       openTrailingCodeText = newlineIdx === -1 ? '' : preprocessed.slice(newlineIdx + 1);

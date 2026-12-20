@@ -136,4 +136,22 @@ describe('MarkdownContent', () => {
 
     expect(container.querySelectorAll('code.hljs .hljs-keyword').length).toBeGreaterThan(0);
   });
+
+  it('keeps deferring highlighting when the open block contains a fence-like string', async () => {
+    container = document.createElement('div');
+    document.body.append(container);
+    root = createRoot(container);
+
+    const openStreamingCode = '```python\ndef fence():\n    pattern = "~~~"\n    return pattern';
+    await act(async () => {
+      root?.render(
+        <ThemeProvider theme={darkTheme}>
+          <MarkdownContent content={openStreamingCode} isStreaming />
+        </ThemeProvider>,
+      );
+    });
+
+    expect(container.querySelector('code.hljs')?.textContent).toContain('pattern = "~~~"');
+    expect(container.querySelectorAll('code.hljs .hljs-keyword').length).toBe(0);
+  });
 });

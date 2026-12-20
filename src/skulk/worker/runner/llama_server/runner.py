@@ -1906,6 +1906,8 @@ class Runner(ServedConcurrentDispatch):
             return self.stamp_runner_stats(base, admission_in_flight)
 
         emitted_finish = False
+        # Set when the runner ends the reply because the shared pool cannot grow.
+        stopped_for_headroom = False
         # llama-server reports one completion count; the thinking part of it
         # is counted from the thinking text when the reply ends.
         thinking = ReasoningText()
@@ -2012,40 +2014,22 @@ class Runner(ServedConcurrentDispatch):
                     and not self._ensure_context_headroom(lease, generated_tokens)
                 ):
                     # The shared pool has no room left for this reply to grow.
-                    # End it here as a length stop (closing the stream aborts
-                    # the slot) before llama-server runs out and fails every
-                    # in-flight request.
-                    logger.warning(
-                        "llama-server reply ended at its context reservation: "
-                        f"the shared {self._serving_context_tokens}-token pool "
-                        f"has no room left ({task.task_id})"
-                    )
-                    if parser is not None:
-                        for text, is_thinking in parser.flush():
-                            emit = text if is_thinking else _content_pieces(text)
-                            if is_thinking:
-                                thinking.add(text)
-                            if emit or is_thinking:
-                                self._send_token(
-                                    command_id, model_id, emit, is_thinking=is_thinking
-                                )
-                    if scrub is not None:
-                        tail = scrub.flush()
-                        if tail:
-                            self._send_token(command_id, model_id, tail)
-                    stats = final_stats()
-                    self._send_token(
-                        command_id,
-                        model_id,
-                        "",
-                        finish_reason="length",
-                        stats=stats,
-                        usage=final_usage(stats),
-                    )
-                    emitted_finish = True
+                    # Leave the stream at once: closing it aborts the slot
+                    # before llama-server runs out and fails every in-flight
+                    # request. The length stop is sent after the response is
+                    # closed, because finishing up (usage counting, sending)
+                    # can take seconds while the server keeps decoding.
+                    stopped_for_headroom = True
                     break
+        if stopped_for_headroom:
+            logger.warning(
+                "llama-server reply ended at its context reservation: "
+                f"the shared {self._serving_context_tokens}-token pool "
+                f"has no room left ({task.task_id})"
+            )
         # Guarantee a terminal chunk so the consumer's stream closes even if the
-        # server ended without an explicit finish_reason; drain any held tail.
+        # server ended without an explicit finish_reason (or the runner ended
+        # it for lack of pool room); drain any held tail.
         if not emitted_finish and not self._is_cancelled(task.task_id):
             if parser is not None:
                 for text, is_thinking in parser.flush():
@@ -2065,7 +2049,7 @@ class Runner(ServedConcurrentDispatch):
                 command_id,
                 model_id,
                 "",
-                finish_reason="stop",
+                finish_reason="length" if stopped_for_headroom else "stop",
                 stats=stats,
                 usage=final_usage(stats),
             )

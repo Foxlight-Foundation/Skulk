@@ -1113,6 +1113,11 @@ export function ChatView({
     stopSpeechPlayback,
     voiceOptions,
   ]);
+  // Stable across streamed UI commits, so the memoized message history is not
+  // re-rendered every time the live reply grows.
+  const speakMessage = useCallback((messageId: string, content: string) => {
+    void speakText(content, messageId);
+  }, [speakText]);
 
   const transcribeAudio = useCallback(async (audio: Blob): Promise<string> => {
     if (!selectedTranscriptionModelId) {
@@ -1945,7 +1950,7 @@ export function ChatView({
           onContinue={handleContinue}
           isSpeechPlaybackAvailable={readySpeechModels.length > 0}
           speakingMessageId={speakingMessageId}
-          onSpeakMessage={(messageId, content) => { void speakText(content, messageId); }}
+          onSpeakMessage={speakMessage}
           onStopSpeaking={stopSpeechPlayback}
           expandedThinkingIds={expandedThinkingIds}
           onToggleThinking={handleToggleThinking}
