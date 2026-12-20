@@ -999,11 +999,13 @@ memory:
   the rejection is computed on the serving node, so this arrives in the body:
   as the first SSE `data:` event for streaming requests, and as the response
   body for non-streaming ones.
-- When `max_tokens` is omitted, generation may use the full remaining context
-  window (unless an operator configures a node ceiling via
-  `SKULK_MAX_OUTPUT_TOKENS` / `SKULK_MAX_TOKENS`), ending with
-  `finish_reason: "length"` if it reaches that ceiling instead of overrunning
-  the context.
+- When `max_tokens` is omitted, generation may use the whole remaining
+  context window (unless an operator sets a node ceiling with
+  `SKULK_MAX_OUTPUT_TOKENS` / `SKULK_MAX_TOKENS`), and ends with
+  `finish_reason: "length"` if it reaches that bound instead of overrunning the
+  context. On the served llama.cpp engine a streamed reply can also end with
+  `"length"` earlier when concurrent requests have filled the shared KV pool,
+  so one reply stops instead of every in-flight request failing.
 
 ### OpenAI Python SDK Example
 
@@ -1118,7 +1120,7 @@ completion.
 | `top_p` | number | Nucleus sampling. |
 | `top_k` | integer | Top-k sampling. |
 | `min_p` | number | Minimum-probability threshold. |
-| `max_tokens` | integer | Max generated tokens. When omitted, Skulk allows generation up to the instance's full remaining context window (matching vLLM, Ollama, and upstream `llama-server`); operators can still set a node-level ceiling with `SKULK_MAX_OUTPUT_TOKENS` (or the legacy `SKULK_MAX_TOKENS`). On the served llama.cpp engine (`--kv-unified`), an explicit `max_tokens` reserves exact rendered input plus `max_tokens` against the shared KV pool, while an omitted `max_tokens` reserves rendered input plus up to 4096 output tokens up front so concurrent slots stay usable without serializing the pool; waiters enter FIFO. |
+| `max_tokens` | integer | Max generated tokens. When omitted, generation may use the instance's whole remaining context window (matching vLLM, Ollama and upstream `llama-server`); operators can set a node-level ceiling with `SKULK_MAX_OUTPUT_TOKENS` (or the legacy `SKULK_MAX_TOKENS`). On the served llama.cpp engine an explicit `max_tokens` reserves the exact rendered input plus `max_tokens` in the shared KV pool. A request without `max_tokens` and without tools, streamed by the client or not (the runner always streams from llama-server), reserves its input plus 4096 tokens and grows that reservation in 4096-token steps as it generates; running replies are served before new requests are admitted, and a reply the pool has no room to grow ends with `finish_reason: "length"`. A request with tools and without `max_tokens` reserves its whole possible output, whether or not the client streams it, because ending it early would cut a tool call in half. Waiters enter FIFO. |
 | `stop` | string or array | Stop sequences. |
 | `seed` | integer | Reproducibility helper. |
 | `frequency_penalty` | number | Frequency penalty. |
