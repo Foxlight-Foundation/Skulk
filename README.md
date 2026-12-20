@@ -10,7 +10,7 @@
 
 [![Documentation](https://img.shields.io/badge/docs-documentation-2ea44f?style=flat-square&logo=readthedocs&logoColor=white)](https://docs.foxlight.ai/skulk/)
 [![Install Skulk](https://img.shields.io/badge/docs-install_skulk-2ea44f?style=flat-square&logo=readthedocs&logoColor=white)](https://docs.foxlight.ai/skulk/install/)
-[![Release Notes](https://img.shields.io/badge/release_notes-v2.5.0-2ea44f?style=flat-square&logo=readthedocs&logoColor=white)](https://docs.foxlight.ai/skulk/release-notes/2.5.0/)
+[![Release Notes](https://img.shields.io/badge/release_notes-v2.5.2-2ea44f?style=flat-square&logo=readthedocs&logoColor=white)](https://docs.foxlight.ai/skulk/release-notes/2.5.2/)
 [![Architecture](https://img.shields.io/badge/docs-architecture-2ea44f?style=flat-square&logo=readthedocs&logoColor=white)](https://docs.foxlight.ai/skulk/architecture/)
 
   <br>
@@ -717,7 +717,7 @@ Highlights:
 - [Thunderbolt clustering](https://docs.foxlight.ai/skulk/thunderbolt-clustering/) and [RDMA on macOS](https://docs.foxlight.ai/skulk/build-and-runtime/)
 - [Speculative decoding](https://docs.foxlight.ai/skulk/speculative-decoding/)
 - [API guide](https://docs.foxlight.ai/skulk/api-guide/) and [architecture](https://docs.foxlight.ai/skulk/architecture/)
-- [Release notes](https://docs.foxlight.ai/skulk/release-notes/2.5.0/)
+- [Release notes](https://docs.foxlight.ai/skulk/release-notes/2.5.2/)
 - [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## Contributing

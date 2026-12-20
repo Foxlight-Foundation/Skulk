@@ -7,6 +7,31 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+## [2.5.2] - 2026-12-20
+
+- Replies in the built-in chat, and API requests without `max_tokens`, are no
+  longer cut off at 4096 tokens. They may use the rest of the model's context
+  window on Mac (MLX) and llama.cpp server models. `SKULK_MAX_OUTPUT_TOKENS`
+  still sets a node-wide ceiling.
+- On llama.cpp server models, a long streamed reply reserves the shared
+  context memory in steps as it grows, and running replies are served before
+  new ones start. If the memory runs out, that one reply ends with
+  `finish_reason: "length"`, instead of llama-server failing every request in
+  progress. A tool-calling request without `max_tokens` reserves its whole
+  possible output.
+- The built-in chat stays smooth on long replies. It redraws the reply about
+  every 50 ms instead of on every token, highlights a code block once it is
+  complete and no longer re-renders earlier messages. A reply that stops at a
+  limit now says so and offers Continue.
+- The Plugins page menu works on iPhone and in Safari. Tapping an item such
+  as Configure settings, Stop or Uninstall used to close the menu without
+  doing anything.
+- The Plugins page's Refresh buttons no longer blink on every background
+  update. A refused Stop or Uninstall shows the host's reason and leaves the
+  actions usable, instead of disabling them until the page is reloaded.
+- The dashboard's tests now also run part of the suite in WebKit, Safari's
+  engine, at a phone's size.
+
 ## [2.5.1] - 2026-12-19
 
 - Skulk uses less memory and responds faster across the board. Measured by
