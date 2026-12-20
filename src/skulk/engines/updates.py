@@ -197,7 +197,12 @@ def refresh_engine_discovery(
     current = now if now is not None else int(time.time())
     trust = load_engine_trust(offline=offline, now=current, client=trust_client)
     reader = index_client if index_client is not None else EngineIndexClient()
-    return reader.load(trust, offline=offline, now=current)
+    index = reader.load(trust, offline=offline, now=current)
+    if not offline:
+        from skulk.engines.offer_store import refresh_offer_documents
+
+        refresh_offer_documents(reader, index, trust, now=now)
+    return index
 
 
 def resolve_channel_target_build(
@@ -464,7 +469,7 @@ class _TrackedOperation:
     """Mutable internal lifecycle state for one registered operation."""
 
     record: EnginePackageOperation
-    signature: tuple[str, str | None, str | None]
+    signature: tuple[object, ...]
     stop: threading.Event
     done: threading.Event
     committing_flip: bool = False
@@ -569,9 +574,19 @@ class EngineUpdateService:
         target_build: str | None,
         expected_active_build: str | None,
         require_expected_active_build: bool,
+        policy: tuple[object, ...],
     ) -> tuple[_TrackedOperation, bool]:
         """Register a new operation or return an existing one idempotently."""
-        signature = (kind, engine_id, lane)
+        signature = (
+            node_id,
+            kind,
+            engine_id,
+            lane,
+            target_build,
+            expected_active_build,
+            require_expected_active_build,
+            *policy,
+        )
         with self._lock:
             existing = self._entries.get(operation_id)
             if existing is not None:
@@ -664,14 +679,17 @@ class EngineUpdateService:
         root: Path = ENGINE_PACKAGES_DIR,
         platform_name: str | None = None,
         now: int | None = None,
+        request_owner: str | None = None,
+        authorize_commit: Callable[[InstalledEngine | None], None] | None = None,
         before_flip_hook: Callable[[], None] | None = None,
         after_flip_hook: Callable[[], None] | None = None,
     ) -> EnginePackageOperation:
         """Execute one engine package operation synchronously (idempotent on ``operation_id``).
 
-         Repeating the same ``operation_id`` waits if the first call is still
+        Repeating the same ``operation_id`` waits if the first call is still
         in flight and returns the single authoritative operation record without
-        re-running side effects.
+        re-running side effects. The optional commit guard receives the build
+        being activated, or ``None`` immediately before a removal.
         """
         tracked, is_new = self._register(
             operation_id=operation_id,
@@ -682,6 +700,14 @@ class EngineUpdateService:
             target_build=target_build,
             expected_active_build=expected_active_build,
             require_expected_active_build=require_expected_active_build,
+            policy=(
+                request_owner,
+                pin_action,
+                expected_pin_revision,
+                pinned_build,
+                bundle_path,
+                offline,
+            ),
         )
         if not is_new:
             tracked.done.wait(timeout=600.0)
@@ -738,6 +764,15 @@ class EngineUpdateService:
                 check_expected = (
                     expected_active_build is not None or require_expected_active_build
                 )
+                if (
+                    kind in ("activate", "rollback", "update", "remove")
+                    and authorize_commit
+                    and not check_expected
+                ):
+                    expected_active_build = active_engine_generation(
+                        engine_id, lane, root=root
+                    )
+                    check_expected = True
                 if kind in ("activate", "rollback", "update") and check_expected:
                     current_active = active_engine_generation(
                         engine_id, lane, root=root
@@ -765,6 +800,19 @@ class EngineUpdateService:
 
                 if kind == "remove":
                     self._transition(tracked, on_update, phase="verifying_metadata")
+
+                    def authorize_removal(_installed: InstalledEngine | None) -> None:
+                        # The worker guard can call back into the event loop.
+                        # Keep the operation map unlocked until that call returns.
+                        if authorize_commit and not tracked.stop.is_set():
+                            authorize_commit(None)
+                        with self._lock:
+                            if tracked.stop.is_set():
+                                raise EnginePackageRefusedError(
+                                    "install_cancelled", "removal cancelled"
+                                )
+                            tracked.committing_flip = True
+
                     change_engine_package(
                         engine_id,
                         lane,
@@ -772,6 +820,9 @@ class EngineUpdateService:
                         target_build,
                         builds_in_use=builds_in_use,
                         root=root,
+                        expected_active_build=expected_active_build,
+                        require_expected_active_build=check_expected,
+                        authorize_commit=authorize_removal,
                         trust_client=trust_client,
                     )
                     return self._transition(
@@ -800,6 +851,7 @@ class EngineUpdateService:
                         effective_pin=effective_pin,
                         trust_client=trust_client,
                         root=root,
+                        authorize_commit=authorize_commit,
                         before_flip_hook=before_flip_hook,
                         after_flip_hook=after_flip_hook,
                     )
@@ -816,6 +868,7 @@ class EngineUpdateService:
                         effective_pin=effective_pin,
                         trust_client=trust_client,
                         root=root,
+                        authorize_commit=authorize_commit,
                         before_flip_hook=before_flip_hook,
                         after_flip_hook=after_flip_hook,
                     )
@@ -896,6 +949,7 @@ class EngineUpdateService:
                     effective_pin=effective_pin,
                     trust_client=trust_client,
                     root=root,
+                    authorize_commit=authorize_commit,
                     before_flip_hook=before_flip_hook,
                     after_flip_hook=after_flip_hook,
                 )
@@ -956,6 +1010,7 @@ class EngineUpdateService:
         effective_pin: str | None,
         trust_client: StoreTrustClient | None,
         root: Path,
+        authorize_commit: Callable[[InstalledEngine], None] | None,
         before_flip_hook: Callable[[], None] | None,
         after_flip_hook: Callable[[], None] | None,
     ) -> EnginePackageOperation:
@@ -1005,6 +1060,8 @@ class EngineUpdateService:
                     raise EnginePackageRefusedError(
                         "install_cancelled", "installation cancelled"
                     )
+                if authorize_commit:
+                    authorize_commit(installed)
                 tracked.committing_flip = True
 
         activate_engine_generation(
@@ -1041,6 +1098,7 @@ class EngineUpdateService:
         effective_pin: str | None,
         trust_client: StoreTrustClient | None,
         root: Path,
+        authorize_commit: Callable[[InstalledEngine], None] | None,
         before_flip_hook: Callable[[], None] | None,
         after_flip_hook: Callable[[], None] | None,
     ) -> EnginePackageOperation:
@@ -1078,7 +1136,9 @@ class EngineUpdateService:
                     "active_build_changed",
                     "the active engine build changed before rollback committed",
                 )
-            if target_build is not None and new_active != target_build:
+            if new_active != earlier or (
+                target_build is not None and new_active != target_build
+            ):
                 raise EnginePackageRefusedError(
                     "generation_missing",
                     "there is no such earlier build to return to",
@@ -1093,6 +1153,8 @@ class EngineUpdateService:
                     raise EnginePackageRefusedError(
                         "install_cancelled", "installation cancelled"
                     )
+                if authorize_commit:
+                    authorize_commit(installed)
                 tracked.committing_flip = True
 
         rolled = rollback_engine(

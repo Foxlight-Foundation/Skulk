@@ -79,7 +79,7 @@ from skulk.shared.types.engine_packages import (
     MAX_NODE_ENGINE_PACKAGES,
     NodeEnginePackage,
 )
-from skulk.shared.types.engine_pins import EnginePackagePin, with_engine_pins
+from skulk.shared.types.engine_pins import EnginePackagePin
 from skulk.shared.types.node_facts import NodeFacts
 from skulk.shared.types.profiling import NodeResources
 from skulk.shared.version import get_skulk_version
@@ -230,6 +230,8 @@ def check_installed_build_not_revoked(
     pinned = {installed.digest, claims.archive.sha256, claims.adapter.sha256} | {
         requirement.sha256 for requirement in claims.external_requirements
     }
+    if claims.descriptor is not None:
+        pinned.add(claims.descriptor.sha256)
     if pinned & set(trust.revoked_artifacts):
         raise EnginePackageRefusedError(
             "artifact_revoked", "the package or one of its files has been revoked"
@@ -556,139 +558,191 @@ def with_available_engine_updates(
     return tuple(combined[:MAX_NODE_ENGINE_PACKAGES])
 
 
+def _pinned_row(
+    row: NodeEnginePackage,
+    pin: EnginePackagePin,
+    *,
+    root: Path,
+    facts: NodeFacts | None,
+) -> NodeEnginePackage | None:
+    """Resolve a pin on the target worker only. Never borrow another build's metadata."""
+    from skulk.engines.compatibility_profiles import profile_runtime_ready
+    from skulk.engines.inventory import engine_build_fit_refusal
+    from skulk.engines.verified_offers import package_requirements
+
+    digest = pin.pinned_build
+    if digest is None:
+        return row
+    if digest not in row.installed_builds:
+        return None
+    try:
+        installed = installed_engine_generation(
+            pin.engine_id, pin.lane, digest, root=root
+        )
+        check_installed_build_not_revoked(installed, retained_engine_trust_or_none())
+    except (EnginePackageRefusedError, OSError, ValueError):
+        return None
+    claims = installed.claims
+    if (
+        claims.engine_id != pin.engine_id
+        or claims.lane != pin.lane
+        or installed.digest != digest
+        or engine_build_fit_refusal(claims)
+    ):
+        return None
+    if facts is not None:
+        host = engine_host_of(facts)
+        if (
+            host is None
+            or engine_host_refusal(package_requirements(claims), host)
+            or not profile_runtime_ready(installed.descriptor, claims.lane, facts)
+        ):
+            return None
+    active_lane = row.status == "active"
+    if not active_lane and not on_demand_gates_pass():
+        return None
+    return row.model_copy(
+        update={
+            "build": digest,
+            "status": "active" if active_lane else "offered",
+            "publisher": claims.publisher,
+            "generation": claims.generation,
+            "engine_version": claims.engine_version,
+            "channel": None,
+            "descriptor": installed.descriptor.model_dump(mode="json")
+            if installed.descriptor
+            else None,
+            "overhead_bytes": claims.conservative_overhead_bytes,
+            "download_bytes": None if active_lane else 0,
+            "update_available": bool(
+                row.available_build
+                and row.available_build != digest
+                and (row.available_generation or 0) >= claims.generation
+            ),
+        }
+    )
+
+
 def constrain_resources_to_pins(
     resources: NodeResources,
     pins_for_node: Mapping[str, EnginePackagePin] | None,
     *,
-    root: Path = ENGINE_PACKAGES_DIR,
+    root: Path | None = None,
+    facts: NodeFacts | None = None,
 ) -> NodeResources:
-    """Overlay ``pins_for_node`` onto ``resources`` and constrain effective builds."""
+    """Apply policy locally or check a remote worker's already resolved report.
+
+    Without a worker root, never consult the master's disk or substitute an
+    advertised installed digest for missing worker proof. Wait for telemetry
+    from the matching pin revision, including an explicit unpin tombstone.
+    """
     if not pins_for_node:
         return resources
-    packages = list(with_engine_pins(resources.engine_packages, pins_for_node))
+    packages = list(resources.engine_packages)
     backends = set(resources.backends)
     on_demand = set(resources.on_demand_backends)
-    engine_builds = dict(resources.engine_builds)
-    installable = dict(resources.installable_engine_builds)
-    memory_settings = dict(resources.engine_memory_settings)
-    changed = packages != list(resources.engine_packages)
-    for pin in pins_for_node.values():
-        pinned = pin.pinned_build
-        if pinned is None:
-            continue
+    builds = dict(resources.engine_builds)
+    offers = dict(resources.installable_engine_builds)
+    settings = dict(resources.engine_memory_settings)
+    for slot, pin in pins_for_node.items():
         tag = pin.backend_tag
-        if package_engine_of(tag) != pin.engine_id.split(".", 1)[1]:
+        if package_engine_of(tag) != pin.engine_id.partition(".")[2]:
             continue
-        pkg_idx = next(
-            (
-                idx
-                for idx, pkg in enumerate(packages)
-                if pkg.engine_id == pin.engine_id and pkg.lane == pin.lane
-            ),
-            None,
-        )
-        package_row = None if pkg_idx is None else packages[pkg_idx]
-        on_disk = (
-            package_row is not None and pinned in package_row.installed_builds
-        )
-        if tag in backends and tag not in on_demand:
-            if engine_builds.get(tag) == pinned:
-                continue
-            if on_disk:
-                engine_builds[tag] = pinned
-                pinned_overhead = engine_package_overhead_bytes_for_build(
-                    tag, pinned, root=root
-                )
-                if pinned_overhead is not None:
-                    memory_settings[tag] = engine_package_memory_settings(
-                        pinned_overhead
-                    )
-                changed = True
-            else:
-                backends.discard(tag)
-                engine_builds.pop(tag, None)
-                changed = True
-        elif tag in on_demand or (
-            package_row is not None and package_row.status == "staged"
+        matching = [i for i, item in enumerate(packages) if item.backend_tag == tag]
+        row = packages[matching[0]] if len(matching) == 1 else None
+        if row and (
+            row.engine_id != pin.engine_id
+            or row.lane != pin.lane
+            or row.status == "unusable"
+            or slot != pin.slot
         ):
-            published = published_engine_package(pinned)
-            in_index = (
-                published is not None
-                and published.engine_id == pin.engine_id
-                and published.lane == pin.lane
-            )
-            if on_disk or in_index:
-                if installable.get(tag) != pinned or tag not in on_demand:
-                    backends.add(tag)
-                    on_demand.add(tag)
-                    installable[tag] = pinned
-                    pinned_overhead = (
-                        published.conservative_overhead_bytes
-                        if in_index and published is not None
-                        else engine_package_overhead_bytes_for_build(
-                            tag, pinned, root=root
-                        )
+            row = None
+        if row and root is None:
+            effective = offers.get(tag) if tag in on_demand else builds.get(tag)
+            if (
+                row.pin_revision == pin.revision
+                and row.pinned_build == pin.pinned_build
+                and row.build == effective
+                and (pin.pinned_build is None or effective == pin.pinned_build)
+                and row.status == ("offered" if tag in on_demand else "active")
+            ):
+                continue
+            row = None
+        if row and root is not None:
+            if pin.pinned_build is not None:
+                if pin.pinned_build in row.installed_builds:
+                    row = _pinned_row(row, pin, root=root, facts=facts)
+                elif facts is not None:
+                    from skulk.engines.offer_store import (
+                        discovery_reports,
+                        verified_engine_package_offers,
                     )
-                    if pinned_overhead is not None:
-                        memory_settings[tag] = engine_package_memory_settings(
-                            pinned_overhead
-                        )
-                    elif (
-                        package_row is not None
-                        and package_row.overhead_bytes is not None
-                    ):
-                        memory_settings[tag] = engine_package_memory_settings(
-                            package_row.overhead_bytes
-                        )
-                    changed = True
-                if (
-                    pkg_idx is not None
-                    and package_row is not None
-                    and package_row.status == "offered"
-                    and package_row.build != pinned
-                    and in_index
-                    and published is not None
-                ):
-                    packages[pkg_idx] = package_row.model_copy(
-                        update={
-                            "build": published.manifest_digest,
-                            "engine_version": published.engine_version,
-                            "generation": published.generation,
-                            "channel": published.channel,
-                            "download_bytes": published.download_bytes,
-                            "overhead_bytes": published.conservative_overhead_bytes,
-                            "update_available": (
-                                package_row.available_build is not None
-                                and package_row.available_build
-                                != published.manifest_digest
-                                and (
-                                    package_row.available_generation is None
-                                    or package_row.available_generation
-                                    >= published.generation
-                                )
+
+                    proofs = verified_engine_package_offers(
+                        facts.model_copy(update={"engine_package_builds": {}}),
+                        pinned_builds={(pin.engine_id, pin.lane): pin.pinned_build},
+                    )
+                    proof = proofs.get(tag)
+                    if proof is None or proof.entry.manifest_digest != pin.pinned_build:
+                        row = None
+                    else:
+                        row = discovery_reports(
+                            (
+                                row.model_copy(
+                                    update={"status": "staged", "publisher": None}
+                                ),
                             ),
-                        }
-                    )
-                    changed = True
-            else:
-                if (
-                    tag in backends
-                    or tag in on_demand
-                    or tag in installable
-                ):
-                    backends.discard(tag)
-                    on_demand.discard(tag)
-                    installable.pop(tag, None)
-                    changed = True
-    if not changed:
-        return resources
+                            {tag: proof},
+                            {},
+                        )[0]
+                        row = row.model_copy(
+                            update={
+                                "update_available": bool(
+                                    row.available_build
+                                    and row.available_build != row.build
+                                    and (row.available_generation or 0)
+                                    >= (row.generation or 0)
+                                )
+                            }
+                        )
+                else:
+                    row = None
+            elif row.pinned_build is not None:
+                # Do not unpin a previous overlay in place. A fresh inventory
+                # is needed to recover the actual active pointer.
+                row = None
+        if not row or row.build is None or row.overhead_bytes is None:
+            backends.discard(tag)
+            on_demand.discard(tag)
+            offers.pop(tag, None)
+            builds.pop(tag, None)
+            settings.pop(tag, None)
+            continue
+        packages[matching[0]] = row.model_copy(
+            update={
+                "pinned_build": pin.pinned_build,
+                "pin_revision": pin.revision,
+            }
+        )
+        if pin.pinned_build is None:
+            continue
+        backends.add(tag)
+        if row.status == "active":
+            builds[tag] = row.build
+            offers.pop(tag, None)
+            on_demand.discard(tag)
+        else:
+            builds.pop(tag, None)
+            offers[tag] = row.build
+            on_demand.add(tag)
+        settings[tag] = engine_package_memory_settings(row.overhead_bytes)
     return resources.model_copy(
         update={
             "backends": frozenset(backends),
             "on_demand_backends": frozenset(on_demand),
-            "engine_builds": engine_builds,
-            "installable_engine_builds": installable,
-            "engine_memory_settings": memory_settings,
+            "engine_builds": builds,
+            "installable_engine_builds": offers,
+            "engine_memory_settings": settings,
             "engine_packages": tuple(packages),
         }
     )
@@ -863,7 +917,10 @@ def refresh_engine_package_list(
     try:
         trust = load_engine_trust(offline=False, now=now, client=trust_client)
         reader = index_client if index_client is not None else EngineIndexClient()
-        reader.load(trust, offline=False, now=now)
+        index = reader.load(trust, offline=False, now=now)
+        from skulk.engines.offer_store import refresh_offer_documents
+
+        refresh_offer_documents(reader, index, trust, now=now)
     except (EnginePackageRefusedError, EngineIndexRefusedError, OSError, ValueError):
         return False
     return True
@@ -893,6 +950,7 @@ def install_engine_package_on_demand(
     facts: NodeFacts,
     *,
     stop: threading.Event,
+    before_activation: Callable[[InstalledEngine, str | None], None] | None = None,
     environ: Mapping[str, str] | None = None,
     trust_client: StoreTrustClient | None = None,
     index_client: EngineIndexClient | None = None,
@@ -946,6 +1004,54 @@ def install_engine_package_on_demand(
         )
     current = now if now is not None else int(time.time())
     retained_trust = retained_engine_trust_or_none(trust_client)
+
+    def activate(
+        build: InstalledEngine, recheck: Callable[[], None] | None = None
+    ) -> InstalledEngine:
+        from skulk.engines.compatibility_profiles import (
+            has_profile_requirement,
+            profile_runtime_ready,
+        )
+
+        if not profile_runtime_ready(build.descriptor, build.claims.lane, facts):
+            raise EnginePackageInstallError(
+                "activation", "runtime requirements unproven"
+            )
+
+        def guard(active: str | None, digest: str) -> None:
+            if stop.is_set() or digest != build.digest:
+                raise EnginePackageInstallError(
+                    "activation", "installation cancelled or changed"
+                )
+            check_installed_build_not_revoked(
+                build, retained_engine_trust_or_none(trust_client)
+            )
+            if before_activation is not None:
+                before_activation(build, active)
+            elif build.descriptor is not None and has_profile_requirement(
+                build.descriptor, "chat"
+            ):
+                raise EnginePackageInstallError(
+                    "activation", "profile authorization missing"
+                )
+            if stop.is_set() or not on_demand_gates_pass(environ):
+                raise EnginePackageInstallError(
+                    "activation", "installation no longer permitted"
+                )
+            check_installed_build_not_revoked(
+                build, retained_engine_trust_or_none(trust_client)
+            )
+            if recheck is not None:
+                recheck()
+
+        return activate_engine_generation(
+            build.claims.engine_id,
+            build.claims.lane,
+            build.digest,
+            root=root,
+            before_commit=guard,
+        )
+
     if root.is_dir() and not root.is_symlink():
         for engine_dir in sorted(root.iterdir()):
             if not engine_dir.is_dir() or engine_dir.is_symlink() or "." not in engine_dir.name:
@@ -983,12 +1089,7 @@ def install_engine_package_on_demand(
                         "the manifest check", f"{refused.code}: {refused}"
                     ) from None
                 try:
-                    return activate_engine_generation(
-                        staged.claims.engine_id,
-                        staged.claims.lane,
-                        staged.digest,
-                        root=root,
-                    )
+                    return activate(staged)
                 except EnginePackageRefusedError as refused:
                     raise EnginePackageInstallError(
                         "the package download", f"{refused.code}: {refused}"
@@ -1056,15 +1157,42 @@ def install_engine_package_on_demand(
             "the manifest check", f"{refused.code}: {refused}"
         ) from None
     try:
-        install_engine_package(
+        installed = install_engine_package(
             package,
             HttpPackageSource(directory, transport=transport),
             root=root,
             stop=stop,
         )
-        return activate_engine_generation(
-            package.claims.engine_id, package.claims.lane, package.digest, root=root
-        )
+
+        def recheck_offer() -> None:
+            # Download and model verification can outlive the original proof.
+            # Re-read locally under the pointer lock, never refresh over the network.
+            checked_at = now if now is not None else int(time.time())
+            try:
+                current_trust = (trust_client or engine_trust_client()).last_known_good(
+                    now=checked_at
+                )
+                current_index = reader.kept(current_trust, now=checked_at)
+                verified = verify_engine_manifest(
+                    document, current_trust, now=checked_at
+                )
+            except (
+                StoreTrustUnavailableError,
+                EngineIndexRefusedError,
+                EnginePackageRefusedError,
+                OSError,
+                ValueError,
+            ) as error:
+                raise EnginePackageInstallError(
+                    "activation", "offer proof unavailable"
+                ) from error
+            if (
+                entry not in current_index.claims.entries
+                or verified.digest != expected_build
+            ):
+                raise EnginePackageInstallError("activation", "offer changed")
+
+        return activate(installed, recheck_offer)
     except EnginePackageRefusedError as refused:
         step = (
             "the descriptor check"

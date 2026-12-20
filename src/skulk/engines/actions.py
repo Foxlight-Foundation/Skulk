@@ -10,7 +10,7 @@ launch that is already running keeps the build it was started from, which is
 why a build something still runs on cannot be removed.
 """
 
-from collections.abc import Container
+from collections.abc import Callable, Container
 from pathlib import Path
 from typing import Final, Literal, final
 
@@ -26,7 +26,6 @@ from skulk.provisioning.engine_install import (
     activate_engine_generation,
     active_engine_generation,
     installed_engine_generation,
-    installed_engine_generations,
     remove_engine_generation,
     remove_engine_package,
     rollback_engine,
@@ -104,9 +103,13 @@ def change_engine_package(
     expected_active_build: str | None = None,
     require_expected_active_build: bool = False,
     pinned_build: str | None = None,
+    authorize_commit: Callable[[InstalledEngine | None], None] | None = None,
     trust_client: StoreTrustClient | None = None,
 ) -> str | None:
     """Activate, roll back or remove an engine package build on this node.
+
+    The optional authorization runs under the lane lock. Removal passes
+    ``None`` because a damaged lane may have no readable active generation.
 
     Returns:
         The newly committed active build digest for ``activate`` or ``rollback``,
@@ -126,6 +129,9 @@ def change_engine_package(
     check_expected = (
         expected_active_build is not None or require_expected_active_build
     )
+    if authorize_commit and not check_expected and action == "activate":
+        expected_active_build = active_engine_generation(engine_id, lane, root=root)
+        check_expected = True
     if action == "activate":
         if build is None:
             raise missing
@@ -141,8 +147,9 @@ def change_engine_package(
                 "pin_conflict",
                 "this engine lane is pinned to another build",
             )
+        installed = installed_engine_generation(engine_id, lane, build, root=root)
         _require_runnable(
-            installed_engine_generation(engine_id, lane, build, root=root),
+            installed,
             engine_id,
             lane,
             trust_client=trust_client,
@@ -159,6 +166,9 @@ def change_engine_package(
                     "pin_conflict",
                     "this engine lane is pinned to another build",
                 )
+
+            if authorize_commit:
+                authorize_commit(installed)
 
         committed = activate_engine_generation(
             engine_id,
@@ -181,7 +191,14 @@ def change_engine_package(
                     "pin_conflict",
                     "this engine lane is pinned to another build",
                 )
+            if authorize_commit:
+                authorize_commit(
+                    installed_engine_generation(engine_id, lane, build, root=root)
+                )
             return build
+        if authorize_commit and not check_expected:
+            expected_active_build = current_active
+            check_expected = True
         earlier = rollback_engine_generation(engine_id, lane, root=root)
         if earlier is None or (build is not None and build != earlier):
             raise EnginePackageRefusedError(
@@ -192,8 +209,9 @@ def change_engine_package(
                 "pin_conflict",
                 "this engine lane is pinned to another build",
             )
+        installed = installed_engine_generation(engine_id, lane, earlier, root=root)
         _require_runnable(
-            installed_engine_generation(engine_id, lane, earlier, root=root),
+            installed,
             engine_id,
             lane,
             trust_client=trust_client,
@@ -216,6 +234,10 @@ def change_engine_package(
                     "this engine lane is pinned to another build",
                 )
             if new_active != earlier:
+                if authorize_commit:
+                    raise EngineActionRefusedError(
+                        "active_build_changed", "Rollback source changed"
+                    )
                 _require_runnable(
                     installed_engine_generation(
                         engine_id, lane, new_active, root=root
@@ -225,6 +247,9 @@ def change_engine_package(
                     trust_client=trust_client,
                 )
 
+            if authorize_commit:
+                authorize_commit(installed)
+
         committed = rollback_engine(
             engine_id,
             lane,
@@ -233,13 +258,29 @@ def change_engine_package(
             already_active_target=None if check_expected else build,
         )
         return committed.digest
+
+    def authorize_removal(generations: tuple[str, ...]) -> None:
+        if any(digest in builds_in_use for digest in generations):
+            raise in_use
+        if (
+            check_expected
+            and active_engine_generation(engine_id, lane, root=root)
+            != expected_active_build
+        ):
+            raise EngineActionRefusedError(
+                "active_build_changed", "The active build changed before removal."
+            )
+        if authorize_commit:
+            authorize_commit(None)
+
     if build is not None:
         if build in builds_in_use:
             raise in_use
-        remove_engine_generation(engine_id, lane, build, root=root)
-        return None
-    held = installed_engine_generations(engine_id, lane, root=root)
-    if any(digest in builds_in_use for digest in held):
-        raise in_use
-    remove_engine_package(engine_id, lane, root=root)
+        remove_engine_generation(
+            engine_id, lane, build, root=root, before_remove=authorize_removal
+        )
+    else:
+        remove_engine_package(
+            engine_id, lane, root=root, before_remove=authorize_removal
+        )
     return None

@@ -1096,6 +1096,11 @@ def unregister_installed_card_record(model_id: ModelId) -> None:
     _card_cache_dirty = True
 
 
+def current_engine_catalog() -> RegistryCatalog:
+    """Require hash-bound, fresh registry data on this host without network I/O."""
+    return _registry_client.load_cached_catalog(enforce_freshness=True)
+
+
 def get_current_registry_cards() -> tuple["ModelCard", ...]:
     """Return current TUF catalog cards already verified in this process."""
 

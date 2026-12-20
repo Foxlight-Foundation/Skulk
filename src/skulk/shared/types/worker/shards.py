@@ -2,18 +2,50 @@ from collections.abc import Iterable
 from enum import Enum
 from typing import TypeAlias, cast, final
 
-from pydantic import Field, JsonValue, field_validator
+from pydantic import ConfigDict, Field, JsonValue, field_validator
 
 from skulk.shared.models.engine_memory_settings import EngineMemorySettings
 from skulk.shared.models.llama_server_settings import LlamaServerSettings
 from skulk.shared.models.model_cards import ModelCard
 from skulk.shared.models.native_music_runtime import NativeMusicModelPolicy
 from skulk.shared.models.separation_runtime import DemucsModelPolicy
-from skulk.utils.pydantic_ext import TaggedModel
+from skulk.utils.pydantic_ext import CamelCaseModel, TaggedModel
 
 
 def _is_none(value: object) -> bool:
     return value is None
+
+
+@final
+class EngineProfileStamp(CamelCaseModel):
+    """Dispatch guard for profiled builds. Absent on all legacy placements."""
+
+    model_config = ConfigDict(frozen=True, strict=True)
+
+    digest: str = Field(
+        pattern=r"^[0-9a-f]{64}$",
+        description="SHA-256 binding the exact selection, facts, descriptor and admission inputs.",
+    )
+    conditions: str = Field(
+        pattern=r"^[0-9a-f]{32}$",
+        description="Fingerprint of the selected node registration and execution conditions.",
+    )
+    pin_revision: int = Field(
+        ge=0,
+        description="Worker-acknowledged pin revision, including the latest clear.",
+    )
+    pinned_build: str | None = Field(
+        pattern=r"^[0-9a-f]{64}$",
+        description="Manifest digest required by the pin or null when unpinned.",
+    )
+    overhead_bytes: int = Field(
+        ge=0, description="Verified package overhead used by memory admission."
+    )
+    node_id: str = Field(
+        min_length=1,
+        max_length=128,
+        description="Runtime node authorized to serve this placement.",
+    )
 
 
 class Sharding(str, Enum):
@@ -52,6 +84,11 @@ class BaseShardMetadata(TaggedModel):
         default=None,
         pattern=r"^[0-9a-f]{64}$",
         description="SHA-256 of canonical resolved engine_options JSON, verified against drift before estimate and load.",
+    )
+    engine_profile: EngineProfileStamp | None = Field(
+        default=None,
+        exclude_if=_is_none,
+        description="Host authorization for a profiled operation. Omitted for legacy shards.",
     )
     engine_chat_features: tuple[str, ...] | None = Field(
         default=None,

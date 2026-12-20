@@ -1,0 +1,164 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "name": "family-alone-needs-inspection",
+      "profile": {
+        "schema_version": 1,
+        "requires_inspection": true,
+        "profiles": [
+          {
+            "all": [
+              {
+                "field": "model_type",
+                "op": "eq",
+                "value": "qwen3_5"
+              }
+            ]
+          }
+        ]
+      },
+      "facts": {
+        "model_type": "qwen3_5"
+      },
+      "expected": "unknown"
+    },
+    {
+      "name": "text-is-not-root",
+      "profile": {
+        "schema_version": 1,
+        "requires_inspection": true,
+        "profiles": [
+          {
+            "all": [
+              {
+                "field": "model_type",
+                "op": "eq",
+                "value": "qwen3_5"
+              }
+            ]
+          }
+        ]
+      },
+      "facts": {
+        "architecture": "qwen3_5"
+      },
+      "expected": "unknown"
+    },
+    {
+      "name": "root-contradiction",
+      "profile": {
+        "schema_version": 1,
+        "requires_inspection": true,
+        "profiles": [
+          {
+            "all": [
+              {
+                "field": "model_type",
+                "op": "eq",
+                "value": "qwen3_5"
+              }
+            ]
+          }
+        ]
+      },
+      "facts": {
+        "model_type": "minicpm_ocr",
+        "architecture": "qwen3_5_text"
+      },
+      "expected": "incompatible"
+    }
+  ],
+  "invalid_profiles": [
+    {
+      "name": "inspection-false",
+      "profile": {
+        "schema_version": 1,
+        "requires_inspection": false,
+        "profiles": [
+          {
+            "all": [
+              {
+                "field": "model_type",
+                "op": "eq",
+                "value": "qwen3_5"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "inspection-int",
+      "profile": {
+        "schema_version": 1,
+        "requires_inspection": 1,
+        "profiles": [
+          {
+            "all": [
+              {
+                "field": "model_type",
+                "op": "eq",
+                "value": "qwen3_5"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "inspection-null",
+      "profile": {
+        "schema_version": 1,
+        "requires_inspection": null,
+        "profiles": [
+          {
+            "all": [
+              {
+                "field": "model_type",
+                "op": "eq",
+                "value": "qwen3_5"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "inspection-string",
+      "profile": {
+        "schema_version": 1,
+        "requires_inspection": "true",
+        "profiles": [
+          {
+            "all": [
+              {
+                "field": "model_type",
+                "op": "eq",
+                "value": "qwen3_5"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "model-type-repository",
+      "profile": {
+        "schema_version": 1,
+        "requires_inspection": true,
+        "profiles": [
+          {
+            "all": [
+              {
+                "field": "model_type",
+                "op": "eq",
+                "value": "org/name"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

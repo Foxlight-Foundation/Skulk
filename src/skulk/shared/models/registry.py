@@ -18,6 +18,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    JsonValue,
     PrivateAttr,
     field_validator,
     model_validator,
@@ -307,6 +308,17 @@ class RegistryCardMetadata(BaseModel):
 
     model_config = ConfigDict(frozen=True, strict=True, extra="ignore")
 
+    # Optional verified observations never alter card identity or response JSON.
+    artifact_facts: JsonValue = Field(
+        default=None,
+        exclude=True,
+        description="Optional authenticated technical observations, checked against the exact selection before use.",
+    )
+    artifact_selection: JsonValue = Field(
+        default=None,
+        exclude=True,
+        description="Optional non-bundle file inventory validated against the same catalog target and facts.",
+    )
     provenance: Literal["foxlight", "agent", "community"]
     license: str | None = Field(
         default=None, pattern=r"^[a-z0-9][a-z0-9.+-]{0,63}$"
@@ -776,8 +788,10 @@ class TufRegistryClient:
     def load_cached_catalog(
         self,
         catalog_validator: Callable[[RegistryCatalog], object] | None = None,
+        *,
+        enforce_freshness: bool = False,
     ) -> RegistryCatalog:
-        """Load the last verified catalog without network or freshness expiry.
+        """Load the last verified catalog offline, optionally enforcing freshness.
 
         For associating installed artifacts with their cards on a node that
         cannot reach the registry, however long it has been offline. The
@@ -799,7 +813,7 @@ class TufRegistryClient:
         self._cache_dir.mkdir(parents=True, exist_ok=True)
         with self._lock:
             return self._load_last_known_good(
-                catalog_validator, enforce_freshness=False
+                catalog_validator, enforce_freshness=enforce_freshness
             )
 
     def load_cached_engine_support(self) -> RegistryEngineSupport:

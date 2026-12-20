@@ -2911,6 +2911,12 @@ The route is read-only. It is assembled from what each node last advertised
 about itself, so it reads no disk, starts nothing and installs nothing. A node
 that stops reporting drops out of the list.
 
+The displayed pin reflects the master's current policy. A worker may still
+be applying that revision. For an engine with a required artifact profile,
+placement waits for a fresh report matching both the digest and revision,
+even after a clear or a pin to the same build. A first-use offer also needs
+the selected build's verified manifest and any pinned descriptor.
+
 ```bash
 curl http://localhost:52415/v1/engines
 ```
@@ -2991,6 +2997,13 @@ I/O. Updates are explicit: Skulk follows `engines.package_channel` (`stable` by
 default) and never silently replaces an active engine build or alters a model's
 engine order.
 
+When retrying a package operation, reuse its `operationId` only with the
+original request. Changing the target, owner, active-build guard, pin
+intent, bundle path or offline mode can yield `operation_id_conflict`.
+After an expired or superseded request, inspect the current lane and pin
+before issuing a new operation. A late reply cannot commit a replacement
+request's pin.
+
 **POST** `/v1/engines/refresh`
 
 Triggers a bounded discovery refresh on one named node (`nodeId`) or every live
@@ -2998,6 +3011,11 @@ node in the cluster without downloading or activating any build. Accepts an
 optional JSON body with `nodeId`, `offline` (re-verify retained caches only),
 `operationId` (single-node only) and `wait`. Returns `202` with `operations`
 and the latest `engines` snapshot.
+
+An online refresh also fills the local cache of signed manifests and pinned
+descriptors. A node upgraded with only an index may need this refresh
+before an engine can be offered for first use. An offline refresh can only
+verify documents already on disk.
 
 ```bash
 curl -X POST http://localhost:52415/v1/engines/refresh \
@@ -3067,6 +3085,14 @@ resurrect across failovers or restarts. Accepts `nodeId`, `lane` and
 `expectedRevision` as query parameters or a JSON body. Returns the tombstone
 `EnginePackagePin`, or `409 Conflict` on stale revision.
 
+If a replacement worker's previous pin cannot be reconciled, profiled
+placements for that lane wait for an explicit decision. First confirm the
+old worker has retired and the current installation has registered. Use
+`PUT` to pin the intended digest or `DELETE` to clear it on the current
+`nodeId`. Supply the revision for that node and lane, using `0` for a
+new slot. The resulting revision can advance past an earlier identity's
+revision. Wait for a fresh worker report and request a new preview.
+
 ### Change an engine package on a node
 
 Three routes change a package a node already holds. Each names the engine in
@@ -3108,6 +3134,11 @@ removed alone. After the whole package is removed the node may offer it again,
 and installs it again the first time a model placed there needs it; to keep an
 engine from being used, change the model's engine order or turn engine
 packages off in Settings.
+
+After acquiring the lane lock, the worker rechecks the request deadline,
+ownership, pin revision and current runners. It refuses a stale request or
+removal of an in-use build. Whole-lane cleanup remains possible even when
+the active record is damaged.
 
 | Body field | Meaning |
 |---|---|
@@ -3661,6 +3692,13 @@ metadata object. Preserve those settings when submitting an exact placement: a
 changed effective cache policy requires a fresh preview. Weight quantization is
 independent of cache quantization, and estimates describe this serving configuration.
 
+An engine with a required [artifact profile](architecture/add-on-engines.md#artifact-compatibility-profiles)
+can appear in `GET /instance/previews` with incomplete technical facts if
+the verified catalog identifies its exact files. `POST /place_instance`
+rechecks the current inputs. A preview does not guarantee that local
+inspection or admission will succeed. A missing file selection, stale
+reader registration or unacknowledged pin blocks the profiled route.
+
 A preview whose placement would install an engine first carries
 `engine_install`; otherwise the field is null. Video cards can install `comfy`,
 text cards can install `vllm`, and native image cards can install
@@ -3768,6 +3806,11 @@ with the selected build, context and options. The master derives this value
 again from the active package and current node capabilities. A changed
 reservation requires a new preview. The worker still checks disk and memory
 before loading.
+
+If a shard carries `engineProfile`, preserve it with the build, context,
+options and memory settings. This host-generated stamp binds the exact
+selection and the worker's conditions. A change to those inputs, including
+the effective pin revision, requires a new preview. Legacy shards omit it.
 
 For vLLM, exact placement fills a missing shard `resolvedEngineBuild` from the
 node's advertised installed or first-use runtime, just like automatic placement.

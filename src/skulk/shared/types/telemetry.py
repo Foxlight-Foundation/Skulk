@@ -22,11 +22,13 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Annotated
 
+from skulk.shared.profile_readers import ReaderRoster
 from skulk.shared.types.artifact_inventory import NodeArtifactInventory
 from skulk.shared.types.capability_nodes import CapabilityNodeSummary
 from skulk.shared.types.common import NodeId
 from skulk.shared.types.events import (
     Event,
+    EventId,
     NodeDownloadProgress,
     NodeTimedOut,
     StagedModelEvicted,
@@ -67,6 +69,7 @@ from skulk.utils.info_gatherer.info_gatherer import (
 from skulk.utils.pydantic_ext import CamelCaseModel, tagged_union_dispatch
 
 _DOWNLOAD_EVICTION_TOMBSTONE_CAPACITY = 4_096
+_RECENT_TIMEOUT_CAPACITY = 4_096
 
 NODE_LIVENESS_TIMEOUT = timedelta(seconds=30)
 """Maximum age for telemetry-only membership evidence."""
@@ -160,6 +163,8 @@ class TelemetryView:
     """
 
     def __init__(self) -> None:
+        self.profile_readers = ReaderRoster()
+        self._recent_timeouts: OrderedDict[EventId, None] = OrderedDict()
         self.node_resources: dict[NodeId, NodeResources] = {}
         self.node_memory: dict[NodeId, MemoryUsage] = {}
         self.node_memory_received_at: dict[NodeId, datetime] = {}
@@ -254,7 +259,7 @@ class TelemetryView:
             ).timestamp(),
         )
 
-    def prune(self, node_id: NodeId) -> None:
+    def prune(self, node_id: NodeId, *, event_id: EventId | None = None) -> None:
         """Drop all telemetry for a node that left the cluster.
 
         The telemetry plane is last-write-wins with no natural expiry, so a
@@ -263,7 +268,17 @@ class TelemetryView:
         skewing capacity/energy aggregates. Callers invoke this where
         ``NodeTimedOut`` is applied so the view tracks live membership; readers
         then never see a dead node regardless of whether they also filter.
+        Supply the timeout event ID to discard duplicate deliveries.
         """
+        # The master, API and worker share this view. Their event appliers
+        # can deliver the same timeout on either side of a fresh registration.
+        if event_id is not None:
+            if event_id in self._recent_timeouts:
+                return
+            self._recent_timeouts[event_id] = None
+            if len(self._recent_timeouts) > _RECENT_TIMEOUT_CAPACITY:
+                self._recent_timeouts.popitem(last=False)
+        self.profile_readers.retire(node_id)
         self.node_resources.pop(node_id, None)
         self.node_memory.pop(node_id, None)
         self.node_memory_received_at.pop(node_id, None)
@@ -311,6 +326,14 @@ class TelemetryView:
         info = message.info
         node_id = message.node_id
         receipt_time = received_at or datetime.now(tz=timezone.utc)
+        if isinstance(info, NodeResources):
+            report = self.profile_readers.observe(
+                node_id, info, int(receipt_time.timestamp())
+            )
+            if report is None:
+                return
+            self.node_resources[node_id] = report
+            self.node_resources_received_at[node_id] = receipt_time
         if isinstance(info, NodeHeartbeat):
             self.node_last_heartbeat[node_id] = receipt_time
         else:
@@ -318,17 +341,16 @@ class TelemetryView:
 
         if isinstance(info, NodeHeartbeat):
             return
-        if isinstance(info, NodeResources):
-            self.node_resources[node_id] = info
-            self.node_resources_received_at[node_id] = receipt_time
-        elif isinstance(info, MemoryUsage):
+        if isinstance(info, MemoryUsage):
             self.node_memory[node_id] = info
             self.node_memory_received_at[node_id] = receipt_time
+            self.profile_readers.memory[node_id] = int(receipt_time.timestamp())
         elif isinstance(info, (MactopMetrics, MacmonMetrics)):
             # MacmonMetrics is a decode-only rolling-upgrade shim with the same
             # normalized memory/system_profile shape as MactopMetrics.
             self.node_memory[node_id] = info.memory
             self.node_memory_received_at[node_id] = receipt_time
+            self.profile_readers.memory[node_id] = int(receipt_time.timestamp())
             self.node_system[node_id] = info.system_profile
             self.node_system_received_at[node_id] = receipt_time
         elif isinstance(info, LinuxGpuMetrics):
@@ -420,6 +442,12 @@ class TelemetryView:
                 update={"friendly_name": info.friendly_name}
             )
         elif isinstance(info, StaticNodeInformation):
+            self.profile_readers.identify(
+                node_id,
+                info.node_install_id,
+                info.skulk_version,
+                int(receipt_time.timestamp()),
+            )
             current = self.node_identities.get(node_id, NodeIdentity())
             self.node_identities[node_id] = current.model_copy(
                 update={
@@ -598,7 +626,7 @@ def record_membership_from_event(view: TelemetryView, event: Event) -> None:
     would be supporting exactly that. See the deployment docs and #293.
     """
     if isinstance(event, NodeTimedOut):
-        view.prune(event.node_id)
+        view.prune(event.node_id, event_id=event.event_id)
     elif isinstance(event, NodeDownloadProgress):
         view.record_download_event(event)
     elif isinstance(event, StagedModelEvicted):

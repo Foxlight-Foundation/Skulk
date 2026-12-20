@@ -259,3 +259,234 @@ def test_local_shard_fit_error_uses_pinned_build_overhead_instead_of_active_buil
     mismatch_error = worker._local_shard_fit_error(mismatched_shard)
     assert mismatch_error is not None
     assert "Engine/cache settings changed since placement" in mismatch_error
+
+
+@pytest.mark.parametrize("kind", ["activate", "rollback"])
+@pytest.mark.parametrize(
+    "race",
+    [
+        "expiry",
+        "pin",
+        "clear",
+        "shutdown",
+        "election",
+        "cancel",
+        "active",
+        "retirement",
+    ],
+)
+def test_commit_rechecks_worker_authority_under_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, race: str
+) -> None:
+    """Inject a race before each pointer change and preserve the last authorized state."""
+    from skulk.engines.tests.test_profile_dispatch import register_test_reader
+    from skulk.provisioning.engine_install import (
+        activate_engine_generation,
+        active_engine_generation,
+        rollback_engine_generation,
+    )
+    from skulk.shared.topology import Topology
+    from skulk.shared.types.common import SessionId
+
+    root = tmp_path / "packages"
+    first = install_test_package(tmp_path, root, generation=1)
+    second = install_test_package(
+        tmp_path, root, generation=2, activate=kind == "rollback"
+    )
+    third = install_test_package(tmp_path, root, generation=3, activate=False)
+    worker, _ = _worker(tmp_path)
+    node = worker.node_id
+    t = Topology()
+    t.add_node(node)
+    t.add_node(OWNER)
+    clock = time.time()
+    view = register_test_reader(monkeypatch, node, NodeResources(), int(clock))
+    register_test_reader(
+        monkeypatch,
+        OWNER,
+        NodeResources(participation="management"),
+        int(clock),
+        view=view,
+    )
+    worker._telemetry_view = view
+    initial = EnginePackagePin(
+        node_id=node,
+        engine_id=ENGINE_ID,
+        lane=LANE,
+        revision=1,
+        pinned_build=first.digest,
+    )
+    worker.state = State(
+        topology=t, engine_package_pins={node: {initial.slot: initial}}
+    )
+    active = active_engine_generation(ENGINE_ID, LANE, root=root)
+    prior = rollback_engine_generation(ENGINE_ID, LANE, root=root)
+    target = first.digest if kind == "rollback" else second.digest
+    request = EnginePackageOperationRequested(
+        request_id=CommandId("cmd"),
+        operation_id="race",
+        target_node=node,
+        owner_node=OWNER,
+        kind="rollback" if kind == "rollback" else "activate",
+        engine_id=ENGINE_ID,
+        lane=LANE,
+        target_build=target,
+        expected_active_build=active,
+        expected_pin_revision=1,
+        pin_action="pin_target",
+        expires_at=clock + 60,
+    )
+    guard = worker._engine_commit_guard(request)
+
+    def interfere() -> None:
+        if race == "expiry":
+            monkeypatch.setattr(time, "time", lambda: request.expires_at)
+        elif race in {"pin", "clear"}:
+            changed = initial.model_copy(
+                update={
+                    "revision": 2,
+                    "pinned_build": None if race == "clear" else first.digest,
+                }
+            )
+            worker.state = worker.state.model_copy(
+                update={"engine_package_pins": {node: {changed.slot: changed}}}
+            )
+        elif race == "shutdown":
+            worker._shutdown_requested = True
+        elif race == "election":
+            view.profile_readers.elect(
+                SessionId(master_node_id=OWNER, election_clock=2)
+            )
+        elif race == "cancel":
+            worker._engine_updates.cancel_operation("race")
+        elif race == "active":
+            activate_engine_generation(ENGINE_ID, LANE, third.digest, root=root)
+        elif race == "retirement":
+            view.prune(node)
+
+    result = worker._engine_updates.run_operation(
+        operation_id="race",
+        node_id=node,
+        kind=request.kind,
+        engine_id=ENGINE_ID,
+        lane=LANE,
+        facts=make_facts(platform="linux"),
+        root=root,
+        target_build=target,
+        expected_active_build=active,
+        pin_action="pin_target",
+        pin_state=initial,
+        expected_pin_revision=1,
+        before_flip_hook=interfere,
+        authorize_commit=guard,
+    )
+    assert result.phase == ("cancelled" if race == "cancel" else "failed")
+    if race != "cancel":
+        assert result.error_code == (
+            "active_build_changed"
+            if race == "active"
+            else "pin_revision_conflict"
+            if race in {"pin", "clear"}
+            else "node_unavailable"
+        )
+    assert active_engine_generation(ENGINE_ID, LANE, root=root) == (
+        third.digest if race == "active" else active
+    )
+    assert rollback_engine_generation(ENGINE_ID, LANE, root=root) == (
+        active if race == "active" else prior
+    )
+
+
+def test_profile_pointer_requires_live_registration_and_reconciled_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Require an enabled, registered worker and acknowledged policy to activate a profile."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from skulk.engines.actions import EngineActionRefusedError
+    from skulk.engines.tests.test_offline_placement import (
+        _ENGINE,
+        _TAG,
+        _descriptor,
+        _Store,
+    )
+    from skulk.engines.tests.test_profile_dispatch import register_test_reader
+    from skulk.provisioning.engine_install import installed_engine_generation
+    from skulk.provisioning.tests.test_engine_index import _trust
+    from skulk.shared.topology import Topology
+    from skulk.shared.types.engine_packages import NodeEnginePackage
+    from skulk.shared.types.telemetry import NodeTelemetry
+
+    key = Ed25519PrivateKey.generate()
+    store = _Store(tmp_path / "packages", key, _trust(key))
+    package = store.build(1, _descriptor())
+    package.stage(store.root)
+    staged = installed_engine_generation(_ENGINE, LANE, package.digest, root=store.root)
+    worker, _ = _worker(tmp_path)
+    node = worker.node_id
+    t = Topology()
+    t.add_node(node)
+    t.add_node(OWNER)
+    t.add_node(NodeId("legacy"))
+    worker.state = State(topology=t)
+    request = EnginePackageOperationRequested(
+        request_id=CommandId("cmd"),
+        operation_id="staged",
+        target_node=node,
+        owner_node=OWNER,
+        kind="activate",
+        engine_id=_ENGINE,
+        lane=LANE,
+        target_build=package.digest,
+        expires_at=time.time() + 60,
+    )
+    with pytest.raises(EngineActionRefusedError, match="node_unavailable"):
+        worker._engine_commit_guard(request)(staged)
+    now = int(time.time())
+    row = NodeEnginePackage(
+        engine_id=_ENGINE,
+        lane=LANE,
+        backend_tag=_TAG,
+        status="staged",
+        installed_builds=(package.digest,),
+    )
+    raw = NodeResources(engine_packages=(row,))
+    view = register_test_reader(monkeypatch, node, raw, now)
+    register_test_reader(
+        monkeypatch, OWNER, NodeResources(participation="management"), now, view=view
+    )
+    worker._telemetry_view = view
+    with pytest.raises(EngineActionRefusedError, match="node_unavailable"):
+        worker._engine_commit_guard(request)(staged)
+    t.remove_node(NodeId("legacy"))
+    worker._engine_commit_guard(request)(staged)
+    old = NodeId("prior")
+    prior = EnginePackagePin(
+        node_id=old,
+        engine_id=_ENGINE,
+        lane=LANE,
+        revision=2,
+        pinned_build=package.digest,
+    )
+    pins = {old: {prior.slot: prior}}
+    worker.state = worker.state.model_copy(update={"engine_package_pins": pins})
+    with pytest.raises(EngineActionRefusedError, match="pin_revision_conflict"):
+        worker._engine_commit_guard(request)(staged)
+    pins[node] = {
+        prior.slot: prior.model_copy(
+            update={"node_id": node, "revision": 3, "pinned_build": None}
+        )
+    }
+    with pytest.raises(EngineActionRefusedError, match="pin_revision_conflict"):
+        worker._engine_commit_guard(request)(staged)
+    updated = NodeResources(
+        engine_packages=(row.model_copy(update={"pin_revision": 3}),)
+    )
+    view.apply(
+        NodeTelemetry(node_id=node, info=view.profile_readers.advertise(node, updated))
+    )
+    guard = worker._engine_commit_guard(request)
+    guard(staged)
+    view.prune(OWNER)
+    with pytest.raises(EngineActionRefusedError, match="node_unavailable"):
+        guard(staged)

@@ -68,7 +68,8 @@ from skulk.engines.adapter import (
     AdapterSession,
 )
 from skulk.engines.compatibility import evaluate_card_descriptor_compatibility
-from skulk.engines.descriptor import EngineOptionsError, negotiate_operation
+from skulk.engines.compatibility_profiles import negotiate_profiled_operation
+from skulk.engines.descriptor import EngineOptionsError
 from skulk.engines.dialect import (
     V1_CHAT_OPERATION_FEATURES,
     DialectStreamError,
@@ -643,8 +644,11 @@ class Runner(ServedConcurrentDispatch):
         self.acknowledge_task(task)
         installed, state_directory = self._package()
         chat_op = None
+        profile = None
         if installed.descriptor is not None:
-            chat_op = negotiate_operation(installed.descriptor, "chat")
+            operation = negotiate_profiled_operation(installed.descriptor, "chat")
+            chat_op = operation.negotiated
+            profile = operation.profile
             if not chat_op.supported:
                 raise RuntimeError(
                     engine_load_refusal(
@@ -674,9 +678,33 @@ class Runner(ServedConcurrentDispatch):
                 },
             ):
                 launch = plan_adapter_launch(installed, state_directory=state_directory)
+                selection = None
+                if installed.descriptor is not None and profile is not None:
+                    from skulk.engines.profile_authority import revalidate_profile
+                    from skulk.engines.selection_receipt import write_selection_receipt
+
+                    if self.shard_metadata.resolved_engine_build != installed.digest:
+                        raise RuntimeError("Engine profile build changed")
+                    selection = revalidate_profile(
+                        self.shard_metadata,
+                        installed.descriptor,
+                        self.context_token_limit,
+                        overhead_bytes=installed.claims.conservative_overhead_bytes,
+                    )
+                    write_selection_receipt(
+                        state_directory,
+                        model=model,
+                        lane=installed.claims.lane,
+                        build_digest=installed.digest,
+                        selection=selection,
+                    )
+                elif self.shard_metadata.engine_profile is not None:
+                    raise RuntimeError("Engine profile no longer available")
                 session = self._stack.enter_context(adapter_session(launch))
                 self._session = session
                 protocol_version = session.version or 1
+                if profile is not None and protocol_version < 2:
+                    raise RuntimeError("Profiled load requires protocol 2")
                 expected_features = (
                     frozenset(self.shard_metadata.engine_chat_features)
                     if self.shard_metadata.engine_chat_features is not None
@@ -725,7 +753,10 @@ class Runner(ServedConcurrentDispatch):
                         installed.descriptor,
                         operation="chat",
                     )
-                    if static_verdict.result == "unknown":
+                    required = profile is not None and profile.requires_inspection
+                    if profile is not None and static_verdict.result == "incompatible":
+                        raise RuntimeError("Profile evidence changed before inspection")
+                    if required or static_verdict.result == "unknown":
                         try:
                             inspected = session.inspect(
                                 model=model,
@@ -751,6 +782,17 @@ class Runner(ServedConcurrentDispatch):
                                     or "model checkpoint is incompatible with this build",
                                 )
                             )
+                        # A genuine unknown from the adapter can proceed to its
+                        # independent load guard. A failed or timed-out exchange
+                        # cannot satisfy a requirement on this exact session.
+                        if required and (
+                            inspected is None
+                            or inspected.reason_code == "inspect_timeout"
+                            or not session.alive
+                        ):
+                            raise RuntimeError(
+                                "Required package inspection did not complete"
+                            )
                         if not session.alive:
                             # An inspect timeout terminates the hung adapter
                             # process group and degrades compatibility to
@@ -758,6 +800,33 @@ class Runner(ServedConcurrentDispatch):
                             # Open a fresh session to proceed with admitted load.
                             self._stack.close()
                             self._stack = contextlib.ExitStack()
+                            if selection is not None:
+                                from skulk.engines.profile_authority import (
+                                    revalidate_profile,
+                                )
+                                from skulk.engines.selection_receipt import (
+                                    write_selection_receipt,
+                                )
+
+                                # The old process could write its own state. Discard
+                                # it completely, reauthorize and start with a new receipt.
+                                shutil.rmtree(state_directory)
+                                launch = plan_adapter_launch(
+                                    installed, state_directory=state_directory
+                                )
+                                selection = revalidate_profile(
+                                    self.shard_metadata,
+                                    installed.descriptor,
+                                    self.context_token_limit,
+                                    overhead_bytes=installed.claims.conservative_overhead_bytes,
+                                )
+                                write_selection_receipt(
+                                    state_directory,
+                                    model=model,
+                                    lane=installed.claims.lane,
+                                    build_digest=installed.digest,
+                                    selection=selection,
+                                )
                             session = self._stack.enter_context(adapter_session(launch))
                             self._session = session
                 policy = self.shard_metadata.memory_settings
@@ -787,6 +856,12 @@ class Runner(ServedConcurrentDispatch):
                         raise RuntimeError(
                             "Whole-file estimate changed before load. Replan this placement."
                         )
+                if selection is not None:
+                    from skulk.engines.selection_receipt import verify_selection_bytes
+
+                    if session.version != 2:
+                        raise RuntimeError("Profiled load requires protocol 2")
+                    verify_selection_bytes(model, selection)
                 try:
                     loaded = session.load(
                         instance_id=self._instance_key, model=model, settings=settings

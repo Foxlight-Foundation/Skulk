@@ -39,9 +39,9 @@ import httpx
 from filelock import BaseFileLock, FileLock
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from skulk.engines.compatibility_profiles import delivery_descriptor
 from skulk.engines.descriptor import (
     EnginePackageDescriptor,
-    parse_engine_descriptor,
 )
 from skulk.extensions.runtime_artifacts import Digest
 from skulk.provisioning.engine_packages import (
@@ -655,7 +655,7 @@ def verify_installed_engine(generation: Path, *, deep: bool = True) -> Installed
                 "the generation's descriptor does not match its signed manifest",
             )
         try:
-            descriptor = parse_engine_descriptor(raw_descriptor)
+            descriptor = delivery_descriptor(raw_descriptor, claims.skulk_versions)
         except EnginePackageRefusedError:
             raise _refuse(
                 "installation_damaged",
@@ -757,7 +757,7 @@ def _stage(
                 "archive_corrupt",
                 f"{claims.descriptor.filename} could not be read ({error.strerror})",
             ) from None
-        _ = parse_engine_descriptor(raw_descriptor)
+        _ = delivery_descriptor(raw_descriptor, claims.skulk_versions)
     if progress is not None:
         progress("unpacking", total_bytes, total_bytes)
     archive_path = fetched[claims.archive.filename]
@@ -1094,11 +1094,13 @@ def remove_engine_generation(
     digest: str,
     *,
     root: Path = ENGINE_PACKAGES_DIR,
+    before_remove: Callable[[tuple[str, ...]], None] | None = None,
 ) -> None:
     """Delete one generation that is not the active one.
 
     Removing the rollback generation clears it from the record. Model data is
-    never under this directory and is not affected.
+    never under this directory and is not affected. The optional callback
+    receives the target digest under the lane lock and can veto the rename.
 
     Raises:
         EnginePackageRefusedError: ``generation_active`` for the active
@@ -1120,6 +1122,8 @@ def remove_engine_generation(
         doomed = lane_directory / (
             f"{_REMOVING_PREFIX}{digest[:8]}-{secrets.token_hex(3)}"
         )
+        if before_remove is not None:
+            before_remove((digest,))
         os.rename(target, doomed)
         if pointer is not None and pointer.previous == digest:
             _write_pointer(
@@ -1130,14 +1134,19 @@ def remove_engine_generation(
 
 
 def remove_engine_package(
-    engine_id: str, lane: EngineLane, *, root: Path = ENGINE_PACKAGES_DIR
+    engine_id: str,
+    lane: EngineLane,
+    *,
+    root: Path = ENGINE_PACKAGES_DIR,
+    before_remove: Callable[[tuple[str, ...]], None] | None = None,
 ) -> None:
     """Delete every generation of one engine lane and its active-generation record.
 
     The record goes first, so nothing is ever pointed at a generation that is
     being deleted. A lane whose record is unreadable can still be removed,
     which is how a damaged package is cleared. Model data is never under this
-    directory and is not affected.
+    directory and is not affected. The optional callback receives the locked
+    generation list before any removal, even for a damaged record.
 
     Raises:
         EnginePackageRefusedError: ``generation_missing`` when the lane holds
@@ -1148,11 +1157,12 @@ def remove_engine_package(
     if not lane_directory.is_dir() or lane_directory.is_symlink():
         raise absent
     with _lock(lane_directory):
-        _sweep(lane_directory)
         generations = installed_engine_generations(engine_id, lane, root=root)
         record = lane_directory / _POINTER_NAME
         if not generations and not record.exists():
             raise absent
+        if before_remove is not None:
+            before_remove(generations)
         record.unlink(missing_ok=True)
         for digest in generations:
             doomed = lane_directory / (
@@ -1160,6 +1170,7 @@ def remove_engine_package(
             )
             os.rename(lane_directory / digest, doomed)
             shutil.rmtree(doomed, ignore_errors=True)
+        _sweep(lane_directory)
 
 
 def reconcile_engine_installations(*, root: Path = ENGINE_PACKAGES_DIR) -> int:

@@ -484,6 +484,10 @@ def add_instance_to_placements(
     )
     if node_resources is not None and engine_package_pins:
         node_resources = with_engine_package_pins(node_resources, engine_package_pins)
+    if node_resources is not None:
+        node_resources = _profile_ready_resources(
+            topology, node_resources, engine_package_pins
+        )
     if not isinstance(command.instance, LlamaRpcInstance):
         resolved_shards = dict(assignments.runner_to_shard)
         for node_id, runner_id in assignments.node_to_runner.items():
@@ -658,17 +662,10 @@ def add_instance_to_placements(
                     if (
                         shard.resolved_engine_build is not None
                         and shard.resolved_engine_build != build
-                        and any(
-                            pin.backend_tag == shard.resolved_backend
-                            and pin.pinned_build == build
-                            for pin in (engine_package_pins or {})
-                            .get(node_id, {})
-                            .values()
-                        )
                     ):
                         raise PlacementError(
                             f"Engine package {shard.resolved_backend} on {node_id} "
-                            f"is pinned to build {build[:12]}"
+                            f"requires the selected build {build[:12]}"
                         )
                     if shard.resolved_engine_build is None:
                         resolved_shards[runner_id] = shard.model_copy(
@@ -837,6 +834,9 @@ def add_instance_to_placements(
         and MIN_REQUESTED_CONTEXT_TOKENS <= ceiling <= MAX_REQUESTED_CONTEXT_TOKENS
     ):
         repair_intent = ceiling
+    assignments = _authorize_profiles(
+        assignments, ceiling, topology, node_resources or {}
+    )
     instance = command.instance.model_copy(
         update={
             "context_token_limit": ceiling,
@@ -1025,6 +1025,115 @@ def _check_file_settings(shard: ShardMetadata, context: int | None) -> None:
         or shard.engine_options_digest != bounds.profile.options
     ):
         raise PlacementError("Disk-backed placement changed context or options")
+
+
+def _profile_ready_resources(
+    topology: Topology,
+    resources: Mapping[NodeId, NodeResources],
+    pins: EnginePackagePinMap | None,
+) -> Mapping[NodeId, NodeResources]:
+    """Keep built-ins and legacy packages available on mixed-reader clusters."""
+    from skulk.engines.compatibility_profiles import has_profile_requirement
+    from skulk.engines.profile_authority import readers_ready
+
+    ready = readers_ready(topology, resources)
+    filtered = dict(resources)
+    for node, row in resources.items():
+        descriptors = node_descriptors_by_build(row)
+        from skulk.engines.profile_authority import acknowledged_package
+
+        blocked = {
+            tag
+            for tag in row.backends | row.on_demand_backends
+            if (build := selected_package_build_for_tag(row, tag))
+            and (descriptor := descriptors.get(build))
+            and has_profile_requirement(descriptor, "chat")
+            and (not ready or not acknowledged_package(node, row, tag, build, pins))
+        }
+        if blocked:
+            filtered[node] = row.model_copy(
+                update={
+                    "backends": row.backends - blocked,
+                    "on_demand_backends": row.on_demand_backends - blocked,
+                    "engine_builds": {
+                        k: v for k, v in row.engine_builds.items() if k not in blocked
+                    },
+                    "installable_engine_builds": {
+                        k: v
+                        for k, v in row.installable_engine_builds.items()
+                        if k not in blocked
+                    },
+                }
+            )
+    return filtered
+
+
+def _authorize_profiles(
+    assignments: ShardAssignments,
+    context: int | None,
+    topology: Topology,
+    resources: Mapping[NodeId, NodeResources],
+) -> ShardAssignments:
+    from skulk.engines.compatibility_profiles import has_profile_requirement
+    from skulk.engines.profile_authority import profile_stamp, readers_ready
+
+    shards = dict(assignments.runner_to_shard)
+    for node, runner in assignments.node_to_runner.items():
+        shard = shards[runner]
+        tag = shard.resolved_backend or ""
+        build = shard.resolved_engine_build
+        info = resources.get(node)
+        descriptor = (
+            node_descriptors_by_build(info).get(build) if info and build else None
+        )
+        if descriptor is None or not has_profile_requirement(descriptor, "chat"):
+            if shard.engine_profile is not None:
+                raise PlacementError("Profile authority cannot apply to this build")
+            continue
+        if not info or not readers_ready(topology, resources):
+            raise PlacementError("Engine profile requires all current readers")
+        rows = [
+            row
+            for row in info.engine_packages
+            if row.backend_tag == tag and row.build == build
+        ]
+        if len(rows) != 1 or rows[0].overhead_bytes is None:
+            raise PlacementError("Missing exact engine package report")
+        row = rows[0]
+        try:
+            stamp, _ = profile_stamp(
+                shard,
+                descriptor,
+                context,
+                node_id=str(node),
+                conditions=node_conditions_for_backend(info, tag),
+                pin_revision=row.pin_revision,
+                pinned_build=row.pinned_build,
+                overhead_bytes=rows[0].overhead_bytes,
+            )
+        except (ValueError, OSError, EngineOptionsError) as error:
+            raise PlacementError("Engine profile authorization unavailable") from error
+        if shard.engine_profile is not None and shard.engine_profile != stamp:
+            raise PlacementError("Engine profile authorization changed")
+        if any(
+            refusal.artifact_identity == "profile:" + stamp.digest
+            and scoped_refusal_matches(
+                refusal,
+                model_id=str(shard.model_card.model_id),
+                build=build,
+                operation="chat",
+                options_digest=shard.engine_options_digest,
+                node_conditions=stamp.conditions,
+            )
+            for refusal in row.unsupported_models
+        ):
+            raise _RefusedProfileError(node, tag)
+        shards[runner] = shard.model_copy(update={"engine_profile": stamp})
+    return (
+        assignments.model_copy(update={"runner_to_shard": shards})
+        if shards != assignments.runner_to_shard
+        else assignments
+    )
 
 
 def _can_stamp_reservations(
@@ -1563,6 +1672,13 @@ def without_scoped_unsupporting_builds(
             if build is None:
                 continue
             descriptor = cluster_descriptors.get(build)
+            if descriptor is not None:
+                from skulk.engines.compatibility_profiles import has_profile_requirement
+
+                if has_profile_requirement(descriptor, "chat"):
+                    # The exact profile scope includes the context actually
+                    # admitted below. Legacy model-wide negatives do not apply.
+                    continue
             options_digest = _effective_options_digest_for_scope(
                 card,
                 tag,
@@ -1786,7 +1902,13 @@ def _card_platform_backends(
             verdict = evaluate_card_descriptor_compatibility(
                 card, descriptor, operation=operation
             )
-            if verdict.result in ("compatible", "unknown"):
+            # An authenticated selection can have incomplete technical facts.
+            # Without a selection the worker cannot authorize even an unknown
+            # load. Leave the other eligible lanes in the automatic order.
+            if (
+                verdict.result in ("compatible", "unknown")
+                and verdict.reason_code != "profile_selection_unavailable"
+            ):
                 compatible.add(tag)
             else:
                 descriptor_incompatible_tags.add(tag)
@@ -2024,6 +2146,13 @@ class PlacementError(ValueError):
     code: ClassVar[PlacementFailureCode] = "no_valid_placement"
 
 
+class _RefusedProfileError(PlacementError):
+    def __init__(self, node: NodeId, tag: str) -> None:
+        super().__init__(f"Engine package {tag} refused this exact load")
+        self.node = node
+        self.tag = tag
+
+
 class PlacementInfoPendingError(PlacementError):
     """Placement cannot be judged yet because cluster info is still arriving.
 
@@ -2181,6 +2310,13 @@ def place_instance(
     engine_options: Mapping[str, JsonValue] | None = None,
     engine_descriptors: Mapping[str, EnginePackageDescriptor] | None = None,
 ) -> dict[InstanceId, Instance]:
+    """Plan a launch against the supplied topology, resources and current placements.
+
+    Apply node constraints, effective engine policy and memory admission.
+    Return the target instance map, including any new shard authorizations,
+    without dispatching work. Raise PlacementInfoPendingError when observations
+    are incomplete or PlacementError when the request cannot be placed.
+    """
     # One order ranks this placement's engines everywhere below: an order given
     # for this launch, then the person's order for the model, then the card's
     # default.
@@ -2196,6 +2332,9 @@ def place_instance(
             node_resources = with_engine_package_pins(
                 node_resources, engine_package_pins
             )
+        node_resources = _profile_ready_resources(
+            topology, node_resources, engine_package_pins
+        )
         # An engine package build that refused this exact model/artifact/
         # operation/options/conditions scope as unsupported is not on offer
         # for it, so the next engine in the order is chosen (CM4).
@@ -3257,6 +3396,50 @@ def place_instance(
         served_default=served_context_default,
     )
 
+    try:
+        shard_assignments = _authorize_profiles(
+            shard_assignments, context_token_limit, topology, node_resources or {}
+        )
+    except _RefusedProfileError as refused:
+        # Retry automatic selection with just this exact node/lane removed.
+        # The admitted context is known only after resolving the full placement.
+        if (
+            node_resources is None
+            or refused.tag not in node_resources[refused.node].backends
+        ):
+            raise
+        prior = node_resources[refused.node]
+        reduced = prior.model_copy(
+            update={
+                "backends": prior.backends - {refused.tag},
+                "on_demand_backends": prior.on_demand_backends - {refused.tag},
+            }
+        )
+        return place_instance(
+            command,
+            topology,
+            current_instances,
+            node_memory,
+            node_network,
+            required_nodes=required_nodes,
+            download_status=download_status,
+            excluded_nodes=excluded_nodes,
+            node_resources={**node_resources, refused.node: reduced},
+            node_vram=node_vram,
+            unified_memory_gpu_nodes=unified_memory_gpu_nodes,
+            stamped_exclusions=stamped_exclusions,
+            approved_remote_code_identities=approved_remote_code_identities,
+            served_context_default=served_context_default,
+            node_install_ids=node_install_ids,
+            native_music_commitments=native_music_commitments,
+            model_engine_orders=model_engine_orders,
+            package_needs=package_needs,
+            shared_gpu_memory=shared_gpu_memory,
+            engine_package_pins=engine_package_pins,
+            model_engine_options=model_engine_options,
+            engine_options=engine_options,
+            engine_descriptors=engine_descriptors,
+        )
     for assigned in shard_assignments.runner_to_shard.values():
         _check_file_settings(assigned, context_token_limit)
 

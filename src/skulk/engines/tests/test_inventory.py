@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from skulk.engines import inventory as inventory_module
+from skulk.engines import on_demand
 from skulk.engines.inventory import (
     EnginePackageReport,
     installed_engine_for_backend,
@@ -12,7 +13,11 @@ from skulk.engines.inventory import (
     read_engine_package_inventory,
 )
 from skulk.engines.tests.package_fixtures import install_test_package
+from skulk.extensions.runtime_artifacts import RuntimeTrust
+from skulk.provisioning.engine_install import activate_engine_generation
+from skulk.provisioning.engine_packages import EnginePackageRefusedError
 from skulk.shared.backends import ENGINE_PACKAGES_DISABLE_ENV
+from skulk.worker.runner.bootstrap import installed_engine_package
 
 
 def test_a_node_without_packages_reports_nothing(tmp_path: Path) -> None:
@@ -29,8 +34,17 @@ def test_only_an_active_generation_is_offered(tmp_path: Path) -> None:
     waiting = install_test_package(tmp_path, packages, activate=False)
     inventory = read_engine_package_inventory(root=packages)
     assert inventory.active == {} and inventory.unusable == ()
+    assert (
+        installed_engine_for_backend(
+            waiting.claims.backend_tag, waiting.digest, root=packages
+        )
+        is None
+    )
 
-    active = install_test_package(tmp_path, packages)
+    # Rebuilding the archive could change its gzip timestamp and signed digest.
+    active = activate_engine_generation(
+        waiting.claims.engine_id, waiting.claims.lane, waiting.digest, root=packages
+    )
     assert active.digest == waiting.digest
     inventory = read_engine_package_inventory(root=packages)
     assert inventory.builds == {"tensorfold-rocm": active.digest}
@@ -65,12 +79,18 @@ def test_a_damaged_active_generation_is_reported_not_offered(tmp_path: Path) -> 
 def test_a_tag_claimed_by_two_engines_is_offered_by_neither(tmp_path: Path) -> None:
     """Two publishers' engines with one name cannot both own a backend tag."""
     packages = tmp_path / "packages"
-    install_test_package(tmp_path, packages, engine_id="foxlight.tensorfold")
+    first = install_test_package(tmp_path, packages, engine_id="foxlight.tensorfold")
     install_test_package(tmp_path, packages, engine_id="another.tensorfold")
 
     inventory = read_engine_package_inventory(root=packages)
 
     assert inventory.active == {}
+    assert (
+        installed_engine_for_backend(
+            first.claims.backend_tag, first.digest, root=packages
+        )
+        is None
+    )
     assert sorted((entry.engine_id, entry.reason) for entry in inventory.unusable) == [
         ("another.tensorfold", "backend_tag_ambiguous"),
         ("foxlight.tensorfold", "backend_tag_ambiguous"),
@@ -116,6 +136,69 @@ def test_a_stamped_placement_keeps_its_own_generation(tmp_path: Path) -> None:
 
     assert stamped is not None and stamped.digest == first.digest
     assert unstamped is not None and unstamped.digest == second.digest
+
+
+def test_stamped_bootstrap_checks_revocation_of_the_exact_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Revocation denies only the affected generation of an otherwise healthy lane."""
+    root = tmp_path / "packages"
+    old = install_test_package(tmp_path, root, generation=1)
+    new = install_test_package(tmp_path, root, generation=2)
+    tag = old.claims.backend_tag
+    trust = RuntimeTrust(
+        revision=1,
+        expires_at=2_000_000_000,
+        publishers={old.claims.publisher: "a" * 64},
+        revoked_artifacts=(new.digest,),
+    )
+    monkeypatch.setattr(on_demand, "retained_engine_trust_or_none", lambda: trust)
+    assert installed_engine_package(tag, None, packages_root=root) is None
+    retained = installed_engine_package(tag, old.digest, packages_root=root)
+    assert retained and retained.digest == old.digest
+    trust = trust.model_copy(update={"revoked_artifacts": (old.digest,)})
+    assert read_engine_package_inventory(root=root).builds[tag] == new.digest
+    with pytest.raises(RuntimeError, match="artifact_revoked"):
+        installed_engine_package(tag, old.digest, packages_root=root)
+
+
+@pytest.mark.parametrize(
+    ("protocol", "python_requires", "reason"),
+    [
+        ((3, 4), ">=3.12", "protocol_unsupported"),
+        ((1, 2), ">=99", "adapter_python_unsupported"),
+    ],
+)
+def test_stamped_bootstrap_rejects_unfit_retained_build(
+    tmp_path: Path, protocol: tuple[int, int], python_requires: str, reason: str
+) -> None:
+    """A runnable active generation cannot supply a retained build's host fit."""
+    root = tmp_path / "packages"
+    old = install_test_package(
+        tmp_path, root, protocol=protocol, python_requires=python_requires
+    )
+    new = install_test_package(tmp_path, root, generation=2)
+    tag = new.claims.backend_tag
+    assert read_engine_package_inventory(root=root).builds[tag] == new.digest
+    with pytest.raises(RuntimeError, match=reason):
+        installed_engine_package(tag, old.digest, packages_root=root)
+
+
+def test_retained_stamp_cannot_cross_publisher_or_use_damaged_files(
+    tmp_path: Path,
+) -> None:
+    """Reject a moved generation even if a different publisher uses the same tag."""
+    root = tmp_path / "packages"
+    other = install_test_package(
+        tmp_path, root, engine_id="other.tensorfold", activate=False
+    )
+    old = install_test_package(tmp_path, root)
+    new = install_test_package(tmp_path, root, generation=2)
+    other.root.rename(new.root.parent / other.digest)
+    old.adapter.unlink()
+    for digest in (other.digest, old.digest):
+        with pytest.raises(EnginePackageRefusedError, match="installation_damaged"):
+            installed_engine_for_backend(new.claims.backend_tag, digest, root=root)
 
 
 def test_an_unknown_stamp_or_tag_finds_nothing(tmp_path: Path) -> None:
@@ -200,8 +283,12 @@ def test_a_package_this_build_can_no_longer_run_is_reported_not_offered(
     install_test_package(tmp_path, packages)
     install_test_package(tmp_path, packages, lane="cuda", protocol=(3, 4))
 
-    def reasons(**running: str) -> dict[str, str]:
-        found = read_engine_package_inventory(root=packages, **running)
+    def reasons(
+        *, skulk_version: str | None = None, python_version: str | None = None
+    ) -> dict[str, str]:
+        found = read_engine_package_inventory(
+            root=packages, skulk_version=skulk_version, python_version=python_version
+        )
         return {entry.lane: entry.reason for entry in found.unusable}
 
     now = read_engine_package_inventory(root=packages)

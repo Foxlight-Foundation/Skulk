@@ -451,6 +451,31 @@ def test_placement_resolves_to_pinned_build_and_never_unpinned_newer_build(
         engine_builds={TAG: BUILD_2},
         engine_packages=(pkg_held,),
     )
+    with pytest.raises(PlacementError):
+        place_instance(
+            place_instance_command(_card()),
+            topology,
+            {},
+            memory,
+            network,
+            node_resources={NODE: held_resources},
+            engine_package_pins=pins,
+        )
+    # Only the worker holding the generation can supply complete pin metadata.
+    held_resources = held_resources.model_copy(
+        update={
+            "engine_builds": {TAG: BUILD_1},
+            "engine_packages": (
+                pkg_held.model_copy(
+                    update={
+                        "build": BUILD_1,
+                        "pinned_build": BUILD_1,
+                        "pin_revision": 1,
+                    }
+                ),
+            ),
+        }
+    )
     placed_held = place_instance(
         place_instance_command(_card()),
         topology,
@@ -483,6 +508,31 @@ def test_placement_resolves_to_pinned_build_and_never_unpinned_newer_build(
         on_demand_backends=frozenset({TAG}),
         installable_engine_builds={TAG: BUILD_2},
         engine_packages=(pkg_staged,),
+    )
+    with pytest.raises(PlacementError):
+        place_instance(
+            place_instance_command(_card()),
+            topology,
+            {},
+            memory,
+            network,
+            node_resources={NODE: ondemand_resources},
+            engine_package_pins=pins,
+        )
+    ondemand_resources = ondemand_resources.model_copy(
+        update={
+            "installable_engine_builds": {TAG: BUILD_1},
+            "engine_packages": (
+                pkg_staged.model_copy(
+                    update={
+                        "status": "offered",
+                        "build": BUILD_1,
+                        "pinned_build": BUILD_1,
+                        "pin_revision": 1,
+                    }
+                ),
+            ),
+        }
     )
     placed_ondemand = place_instance(
         place_instance_command(_card()),
@@ -533,3 +583,144 @@ def test_placement_resolves_to_pinned_build_and_never_unpinned_newer_build(
             node_resources={NODE: unavailable_resources},
             engine_package_pins=pins,
         )
+
+
+def test_late_completion_cannot_claim_expired_or_replaced_reservation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject stale ownership and apply a successful pin transaction only once."""
+    import time
+
+    master, _ = _master()
+    clock = 1_800_000_000.0
+    monkeypatch.setattr(time, "time", lambda: clock)
+
+    def request(n: str) -> EnginePackageOperationRequested:
+        ordered = master._order_engine_package_operation(  # pyright: ignore[reportPrivateUsage]
+            StartEnginePackageOperation(
+                command_id=CommandId(n),
+                operation_id=n,
+                target_node=NODE,
+                owner_node=OWNER,
+                kind="activate",
+                engine_id=ENGINE,
+                lane=LANE,
+                target_build=BUILD_2,
+                pin_action="pin_target",
+                expected_pin_revision=0,
+            )
+        )
+        assert isinstance(ordered, EnginePackageOperationRequested)
+        return ordered
+
+    def finish(n: str, owner: NodeId = OWNER) -> None:
+        master._record_engine_package_operation(  # pyright: ignore[reportPrivateUsage]
+            EnginePackageOperationCompleted(
+                request_id=CommandId(n),
+                owner_node=owner,
+                target_node=NODE,
+                operation=EnginePackageOperation(
+                    operation_id=n,
+                    node_id=str(NODE),
+                    engine_id=ENGINE,
+                    lane=LANE,
+                    kind="activate",
+                    target_build=BUILD_2,
+                    committed_active_build=BUILD_2,
+                    phase="completed",
+                ),
+                pin_action="pin_target",
+                expected_pin_revision=0,
+                resources=NodeResources(),
+            )
+        )
+
+    first = request("expired")
+    clock = first.expires_at
+    finish("expired")
+    assert not master._engine_package_pins  # pyright: ignore[reportPrivateUsage]
+    second = request("superseded")
+    clock = second.expires_at + 1
+    request("current")
+    finish("superseded")
+    finish("current", NodeId("other-api"))
+    assert not master._engine_package_pins  # pyright: ignore[reportPrivateUsage]
+    assert not master._telemetry_view.node_resources  # pyright: ignore[reportPrivateUsage]
+    finish("current")
+    finish("current")
+    assert len(master._pending_pin_events) == 1  # pyright: ignore[reportPrivateUsage]
+    pin = engine_package_pin(master._engine_package_pins, NODE, ENGINE, LANE)  # pyright: ignore[reportPrivateUsage]
+    assert pin and pin.pinned_build == BUILD_2 and pin.revision == 1
+
+
+@pytest.mark.parametrize("build", [None, BUILD_1])
+def test_restart_needs_explicit_operator_reconciliation(
+    monkeypatch: pytest.MonkeyPatch, build: str | None
+) -> None:
+    """Require a fresh pin or tombstone for a replacement installation process."""
+    from uuid import uuid4
+
+    from skulk.engines.profile_authority import acknowledged_package
+    from skulk.engines.tests.test_profile_dispatch import register_test_reader
+    from skulk.shared.types.engine_pins import put_engine_package_pin
+    from skulk.shared.types.telemetry import TelemetryView
+
+    old = NodeId("prior")
+    install = uuid4()
+    pin = EnginePackagePin(
+        node_id=old, engine_id=ENGINE, lane=LANE, revision=9, pinned_build=build
+    )
+    pins = {old: {pin.slot: pin}}
+    master, _ = _master(initial_engine_package_pins=pins)
+    view = master._telemetry_view  # pyright: ignore[reportPrivateUsage]
+    register_test_reader(
+        monkeypatch, OWNER, NodeResources(participation="management"), 10, view=view
+    )
+    package = NodeEnginePackage(
+        engine_id=ENGINE,
+        lane=LANE,
+        backend_tag=TAG,
+        status="active",
+        build=BUILD_1,
+        overhead_bytes=42,
+    )
+    row = NodeResources(
+        engine_packages=(package,),
+        engine_builds={TAG: BUILD_1},
+        backends=frozenset({TAG}),
+    )
+    register_test_reader(monkeypatch, old, row, 10, view=view, installation=install)
+    view.prune(old)
+    register_test_reader(monkeypatch, NODE, row, 11, view=view, installation=install)
+    assert view.profile_readers.needs_rebind(NODE, pin.slot, pins)
+    assert not acknowledged_package(NODE, view.node_resources[NODE], TAG, BUILD_1, pins)
+    result = master._order_engine_package_pin(  # pyright: ignore[reportPrivateUsage]
+        SetEnginePackagePin(
+            node_id=NODE,
+            engine_id=ENGINE,
+            lane=LANE,
+            pinned_build=build,
+            expected_revision=0,
+        )
+    )
+    assert isinstance(result, EnginePackagePinSet) and result.pin.revision == 10
+    rebound = put_engine_package_pin(pins, result.pin)
+    assert not acknowledged_package(
+        NODE, view.node_resources[NODE], TAG, BUILD_1, rebound
+    )
+    effective = view.node_resources[NODE].model_copy(
+        update={
+            "engine_packages": (
+                package.model_copy(update={"pin_revision": 10, "pinned_build": build}),
+            )
+        }
+    )
+    assert acknowledged_package(NODE, effective, TAG, BUILD_1, rebound)
+    unrelated = TelemetryView()
+    register_test_reader(monkeypatch, NODE, row, 10, view=unrelated)
+    assert unrelated.profile_readers.needs_rebind(NODE, pin.slot, pins)
+    register_test_reader(
+        monkeypatch, old, row, 10, view=unrelated, installation=install
+    )
+    unrelated.prune(old)
+    assert not unrelated.profile_readers.needs_rebind(NODE, pin.slot, pins)

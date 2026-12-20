@@ -261,6 +261,65 @@ def strix() -> NodeFacts:
     return make_facts(platform="linux", gpus=(STRIX,))
 
 
+@pytest.mark.parametrize("whole_lane", [False, True])
+@pytest.mark.parametrize(
+    ("cause", "code"),
+    [
+        ("deny", "node_unavailable"),
+        ("stale", "active_build_changed"),
+        ("cancel", "install_cancelled"),
+        ("cancel_in_guard", "install_cancelled"),
+        ("allow", None),
+    ],
+)
+def test_remove_authorizes_before_mutation(
+    tmp_path: Path, strix: NodeFacts, whole_lane: bool, cause: str, code: str | None
+) -> None:
+    """Recheck the expected active, cancellation and authorization on either removal."""
+    root = tmp_path / "packages"
+    old = install_test_package(tmp_path, root)
+    active = install_test_package(tmp_path, root, generation=2)
+    service = EngineUpdateService()
+    authorized: list[object] = []
+
+    def guard(target: object) -> None:
+        authorized.append(target)
+        if cause == "deny":
+            raise EngineActionRefusedError("node_unavailable", "worker retired")
+        if cause == "cancel_in_guard":
+            service.cancel_operation("remove")
+
+    def update(operation: EnginePackageOperation) -> None:
+        if cause == "cancel" and operation.phase == "verifying_metadata":
+            service.cancel_operation(operation.operation_id)
+
+    result = service.run_operation(
+        operation_id="remove",
+        node_id="worker",
+        kind="remove",
+        engine_id=ENGINE_ID,
+        lane=LANE,
+        facts=strix,
+        root=root,
+        target_build=None if whole_lane else old.digest,
+        expected_active_build=old.digest if cause == "stale" else active.digest,
+        authorize_commit=guard,
+        on_update=update,
+    )
+    assert result.error_code == code
+    assert authorized == ([] if cause in {"stale", "cancel"} else [None])
+    if code is None:
+        assert result.phase == "completed"
+        assert not old.root.exists()
+        assert active.root.exists() is not whole_lane
+    else:
+        assert result.phase == (
+            "cancelled" if code == "install_cancelled" else "failed"
+        )
+        assert old.root.exists() and active.root.exists()
+        assert active_engine_generation(ENGINE_ID, LANE, root=root) == active.digest
+
+
 def test_up1_independent_update_and_pin_inventory_without_network(
     store: _UpdateStore, strix: NodeFacts
 ) -> None:
@@ -732,6 +791,28 @@ def test_up3_idempotency_progress_eviction_and_cancellation_boundaries(
     assert repeated == done_op
     assert store.seen == []
 
+    # A stale success does not authorize a different digest, owner or pin revision.
+    for changed_build, owner, revision in (
+        (large_build, None, None),
+        (store.build_1, "new-owner", None),
+        (store.build_1, None, 1),
+    ):
+        with pytest.raises(EngineActionRefusedError) as replay:
+            service.run_operation(
+                operation_id="op-progress",
+                node_id="node-a",
+                kind="update",
+                facts=strix,
+                engine_id=ENGINE_ID,
+                lane=LANE,
+                target_build=changed_build,
+                root=store.packages,
+                request_owner=owner,
+                expected_pin_revision=revision,
+            )
+        assert replay.value.code == "operation_id_conflict"
+    assert store.seen == []
+
     # Reusing an existing operation_id for a different kind is refused cleanly.
     with pytest.raises(EngineActionRefusedError) as conflict:
         service.run_operation(
@@ -1000,7 +1081,18 @@ def test_constrain_resources_to_pins_for_offered_and_active_lanes(
         revision=1,
         pinned_build=build_1,
     )
-    constrained = constrain_resources_to_pins(resources, {pin.slot: pin})
+    # A controller cannot fill a remote pin from its own cache.
+    assert TAG not in constrain_resources_to_pins(resources, {pin.slot: pin}).backends
+    monkeypatch.setattr(
+        "skulk.engines.offer_store.EngineIndexClient", lambda: store.index
+    )
+    monkeypatch.setattr(
+        "skulk.engines.offer_store.engine_trust_client", lambda: store.trust
+    )
+    monkeypatch.setattr("skulk.engines.on_demand.current_platform", lambda: PLATFORM)
+    constrained = constrain_resources_to_pins(
+        resources, {pin.slot: pin}, root=store.packages, facts=strix
+    )
     assert constrained.installable_engine_builds[TAG] == build_1
     (pkg,) = constrained.engine_packages
     assert pkg.build == build_1

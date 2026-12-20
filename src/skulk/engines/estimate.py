@@ -378,6 +378,14 @@ def _query_adapter_estimate(
     deadline_seconds: float = ESTIMATE_DEADLINE_SECONDS,
 ) -> EstimateResponse | None:
     """Start the package's adapter in an isolated directory, send ``estimate``, and stop it."""
+    from skulk.engines.compatibility_profiles import has_profile_requirement
+
+    if installed.descriptor is not None and has_profile_requirement(
+        installed.descriptor
+    ):
+        # This isolated preflight has no authorized selection. Keep the
+        # conservative reservation rather than launching an unbound adapter.
+        return None
     state_directory = (
         engine_state_directory(installed.digest, root=state_root)
         / "estimates"

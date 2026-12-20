@@ -7,12 +7,19 @@ import tarfile
 import threading
 import time
 from pathlib import Path
+from typing import TypedDict, cast
 
 import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from pydantic import JsonValue
 
 from skulk.engines.inventory import read_engine_package_inventory
+from skulk.engines.offer_store import (
+    discovery_reports,
+    retained_offer,
+    verified_engine_package_offers,
+)
 from skulk.engines.on_demand import (
     EnginePackageInstallError,
     engine_host_of,
@@ -533,6 +540,7 @@ def test_on_demand_installs_schema_2_package_and_verifies_descriptor(
     claims = engine_claims()
     claims.update(
         schema_version=2,
+        engine_version="2.0.0",
         generation=2,
         skulk_versions=">=2.5.0,<99",
         control_protocol={"minimum": 2, "maximum": 2},
@@ -586,9 +594,48 @@ def test_on_demand_installs_schema_2_package_and_verifies_descriptor(
         }
     )
     store.publish_list()
+    # The winner has a signed index entry but is not yet a verified offer.
+    name = f"{STORE}{directory}/descriptor.json"
+    del store.served[name]
     assert store.refresh()
-    assert store.offers(strix) == {TAG: digest}
 
+    def read():
+        return verified_engine_package_offers(
+            strix,
+            trust_client=store.trust,
+            index_client=store.index,
+            platform_name=PLATFORM,
+            now=store.now,
+        )
+
+    assert not read()
+    store.served[name] = raw_descriptor[:-1] + b"!"
+    assert store.refresh()
+    assert not read()
+    store.served[name] = raw_descriptor
+    assert store.refresh()
+    store.seen.clear()
+    proofs = read()
+    assert proofs[TAG].entry.manifest_digest == digest
+    (report,) = discovery_reports((), proofs, {})
+    assert report.descriptor is not None
+    assert report.build == digest
+    assert report.overhead_bytes == 2 * 1024**3
+    assert not store.seen
+    entry = proofs[TAG].entry
+    trust = store.trust.last_known_good(now=store.now)
+    revoked = trust.model_copy(update={"revoked_artifacts": (_sha256(raw_descriptor),)})
+    assert retained_offer(store.index, entry, revoked, store.now) is None
+    assert retained_offer(store.index, entry, trust, store.now + 3600) is None
+    assert (
+        retained_offer(
+            store.index,
+            entry.model_copy(update={"conservative_overhead_bytes": 1}),
+            trust,
+            store.now,
+        )
+        is None
+    )
     store.install(strix, digest)
 
     active = read_engine_package_inventory(
@@ -598,3 +645,135 @@ def test_on_demand_installs_schema_2_package_and_verifies_descriptor(
     assert active.descriptor is not None
     assert active.descriptor.schema_version == 2
     assert active.descriptor.artifact_formats == ("safetensors",)
+    monkeypatch.setattr(
+        on_demand_module, "retained_engine_trust_or_none", lambda: revoked
+    )
+    assert not read_engine_package_inventory(
+        root=store.packages, skulk_version="2.5.0"
+    ).active
+
+
+def test_worker_observation_signed_replay_and_policy(
+    store: _Store, strix: NodeFacts, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise scoped observation signing, replay protection and policy changes."""
+    from skulk.engines import on_demand
+    from skulk.engines import worker_observation as export
+    from skulk.shared.types.common import NodeId
+    from skulk.shared.types.engine_pins import EnginePackagePin
+    from skulk.utils.runtime_files import read_private
+
+    monkeypatch.setattr(on_demand, "current_platform", lambda: PLATFORM)
+    monkeypatch.setattr(on_demand, "get_skulk_version", lambda: "2.6.0")
+    monkeypatch.setattr(export, "known_node_facts", lambda: strix)
+    node = NodeId("local")
+    scope = export.ObservationScope(
+        observer="example",
+        worker="opaque",
+        engine_id="foxlight.tensorfold",
+        lane="rocm",
+    )
+    key = Ed25519PrivateKey.generate()
+    pins: dict[NodeId, dict[str, EnginePackagePin]] = {}
+    directory = tmp_path / "export"
+
+    class Receipt(TypedDict):
+        signed: dict[str, JsonValue]
+        signature: str
+
+    def sample() -> dict[str, JsonValue]:
+        path = export.export_worker_observation(
+            directory,
+            scope,
+            key=key,
+            node_id=node,
+            pins=lambda: pins,
+            root=store.packages,
+            trust_client=store.trust,
+            index_client=store.index,
+        )
+        data = cast(Receipt, json.loads(read_private(path)))
+        key.public_key().verify(
+            bytes.fromhex(data["signature"]), export.observation_message(data["signed"])
+        )
+        return data["signed"]
+
+    assert store.refresh()
+    store.seen.clear()
+    first = sample()
+    assert first["sequence"] == 1 and first["offer_digest"] == store.digest
+    assert first["target"] == "gfx1151" and first["readers_ready"] is False
+    assert not store.seen
+    record = EnginePackagePin(
+        node_id=node,
+        engine_id=scope.engine_id,
+        lane="rocm",
+        revision=1,
+        pinned_build="f" * 64,
+    )
+    pins[node] = {record.slot: record}
+    second = sample()
+    assert second["sequence"] == 2 and second["offer_digest"] is None
+    pins[node][record.slot] = record.model_copy(
+        update={"revision": 2, "pinned_build": None}
+    )
+    store.install(strix, store.digest)
+    third = sample()
+    assert third["active_digest"] == store.digest
+    assert third["sequence"] == 3 and third["pin_revision"] == 2
+    assert third["pinned_digest"] is None and third["offer_digest"] is None
+    pins.clear()
+    with pytest.raises(ValueError, match="regression"):
+        sample()
+    assert not (directory / "observation.json").exists()
+
+
+@pytest.mark.parametrize("failure", ["cancelled", "expired", "delisted"])
+def test_permission_rechecked_before_pointer_write(
+    store: _Store, strix: NodeFacts, failure: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Require current authorization before a staged installation becomes active."""
+    from types import SimpleNamespace
+
+    from skulk.engines import on_demand
+    from skulk.provisioning.engine_install import (
+        InstalledEngine,
+        active_engine_generation,
+    )
+
+    store.install(strix, store.digest)
+    newer = store.publish_package(generation=2)
+    stop = threading.Event()
+
+    def during_verification(installed: InstalledEngine, active: str | None) -> None:
+        assert active == store.digest and installed.digest == newer
+        if failure == "cancelled":
+            stop.set()
+        elif failure == "expired":
+            monkeypatch.setattr(
+                on_demand, "time", SimpleNamespace(time=lambda: store.now + 3601)
+            )
+        else:
+            store.entries.pop()
+            store.publish_list()
+            assert store.refresh()
+
+    with pytest.raises(EnginePackageInstallError, match="activation"):
+        install_engine_package_on_demand(
+            TAG,
+            newer,
+            strix,
+            stop=stop,
+            before_activation=during_verification,
+            environ={},
+            trust_client=store.trust,
+            index_client=store.index,
+            transport=store.transport,
+            store_url=STORE,
+            root=store.packages,
+            platform_name=PLATFORM,
+        )
+    assert (
+        active_engine_generation("foxlight.tensorfold", "rocm", root=store.packages)
+        == store.digest
+    )

@@ -3,23 +3,35 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 import time
 from collections.abc import Container
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
+from filelock import BaseFileLock
 
 import skulk.engines.actions as actions
 import skulk.facts as facts
+import skulk.worker.main as worker_main
 from skulk.engines.load_results import EngineLoadResults, LoadObservation
+from skulk.engines.tests.package_fixtures import install_test_package
+from skulk.engines.updates import EngineUpdateService
+from skulk.facts.testing import make_facts
+from skulk.provisioning import engine_install
 from skulk.provisioning.engine_packages import EnginePackageRefusedError
 from skulk.shared.types.common import CommandId, NodeId
 from skulk.shared.types.engine_packages import NodeEnginePackage
+from skulk.shared.types.engine_pins import EnginePackagePin, engine_pin_slot
 from skulk.shared.types.events import (
     EnginePackageChangeCompleted,
     EnginePackageChangeRequested,
+    EnginePackageOperationCompleted,
+    EnginePackageOperationRequested,
 )
 from skulk.shared.types.profiling import NodeResources
 from skulk.shared.types.worker.runners import RunnerId
@@ -60,6 +72,7 @@ def _runners(*supervisors: object) -> dict[RunnerId, RunnerSupervisor]:
 def _worker(*supervisors: object) -> Any:
     worker: Any = object.__new__(Worker)
     worker.node_id = NodeId("worker-node")
+    worker._telemetry_view = None
     worker.runners = _runners(*supervisors)
     worker._on_demand_backends = frozenset({"stale"})
     worker._telemetry_sender = SimpleNamespace(send=AsyncMock())
@@ -130,6 +143,7 @@ def test_a_runner_with_no_stamped_build_holds_every_build_of_its_lane() -> None:
 async def test_a_change_is_made_then_facts_are_read_again_then_it_is_answered(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Verify that the worker replies only after refreshing facts for the changed lane."""
     steps = _fresh_facts(monkeypatch)
     seen: dict[str, object] = {}
 
@@ -140,6 +154,7 @@ async def test_a_change_is_made_then_facts_are_read_again_then_it_is_answered(
         build: str | None,
         *,
         builds_in_use: Container[str],
+        authorize_commit: object,
     ) -> None:
         steps.append("change")
         seen.update(asked=(engine_id, lane, action, build), in_use=builds_in_use)
@@ -221,6 +236,132 @@ async def test_a_request_past_its_deadline_changes_nothing(
 
     assert called == []
     worker.event_sender.send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("tracked", [False, True])
+@pytest.mark.parametrize("whole_lane", [False, True])
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ("expiry", "node_unavailable"),
+        ("shutdown", "node_unavailable"),
+        ("pin", "pin_revision_conflict"),
+        ("runner", "generation_in_use"),
+        ("unstamped_runner", "generation_in_use"),
+        ("unrelated_runner", None),
+    ],
+)
+async def test_remove_rechecks_after_waiting_for_the_lane_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tracked: bool,
+    whole_lane: bool,
+    change: str,
+    expected: str | None,
+) -> None:
+    """Check ownership and live use after a real lock wait, before changing any file."""
+    root = tmp_path / "packages"
+    old = install_test_package(tmp_path, root, generation=1)
+    active = install_test_package(tmp_path, root, generation=2)
+    worker = _worker()
+    worker._engine_packages_root = root
+    _fresh_facts(monkeypatch)
+    request = _request().model_copy(
+        update={"action": "remove", "build": None if whole_lane else old.digest}
+    )
+    lane = old.root.parent
+    pointer = lane / "active.json"
+    prior = pointer.read_bytes()
+    waiting = threading.Event()
+    lock = engine_install._lock
+
+    def observed_lock(path: Path) -> BaseFileLock:
+        waiting.set()
+        return lock(path)
+
+    monkeypatch.setattr(engine_install, "_lock", observed_lock)
+    with lock(lane):
+        if tracked:
+            worker._engine_updates = EngineUpdateService()
+            monkeypatch.setattr(
+                facts, "current_node_facts", lambda: make_facts(platform="linux")
+            )
+            removal = EnginePackageOperationRequested(
+                request_id=request.request_id,
+                operation_id="remove",
+                target_node=request.target_node,
+                owner_node=request.owner_node,
+                engine_id=request.engine_id,
+                lane=request.lane,
+                kind="remove",
+                target_build=request.build,
+                expires_at=request.expires_at,
+            )
+            operation = asyncio.create_task(
+                worker._run_engine_package_operation(removal)
+            )
+        else:
+            operation = asyncio.create_task(worker._change_engine_package(request))
+        assert await asyncio.to_thread(waiting.wait, 5)
+        if change == "expiry":
+            clock = SimpleNamespace(
+                time=lambda: request.expires_at, monotonic=time.monotonic
+            )
+            monkeypatch.setattr(worker_main, "time", clock)
+        elif change == "shutdown":
+            worker._shutdown_requested = True
+        elif change == "pin":
+            pin = EnginePackagePin(
+                node_id=request.target_node,
+                engine_id=request.engine_id,
+                lane=request.lane,
+                revision=1,
+                pinned_build=old.digest,
+            )
+            worker.state = SimpleNamespace(
+                engine_package_pins={
+                    pin.node_id: {engine_pin_slot(pin.engine_id, pin.lane): pin}
+                }
+            )
+        else:
+            tag = (
+                "other-rocm" if change == "unrelated_runner" else old.claims.backend_tag
+            )
+            build = None if change == "unstamped_runner" else old.digest
+            worker.runners = _runners(_runner(tag, build))
+    await operation
+    if tracked:
+        worker.event_sender.send.assert_awaited_once()
+        event = worker.event_sender.send.await_args.args[0]
+        assert isinstance(event, EnginePackageOperationCompleted)
+        assert event.operation.error_code == expected
+        assert event.operation.phase == ("completed" if expected is None else "failed")
+    else:
+        answer = _answer(worker)
+        assert answer.code == expected and answer.success == (expected is None)
+    if expected:
+        assert pointer.read_bytes() == prior
+        assert old.root.exists() and active.root.exists()
+    else:
+        assert not old.root.exists()
+        assert active.root.exists() is not whole_lane
+        assert pointer.exists() is not whole_lane
+
+
+async def test_remove_damaged_lane_needs_no_runnable_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A current worker can remove an unreadable lane after checking ownership."""
+    root = tmp_path / "packages"
+    active = install_test_package(tmp_path, root)
+    (active.root.parent / "active.json").write_bytes(b"damaged")
+    active.adapter.unlink()
+    worker = _worker()
+    worker._engine_packages_root = root
+    _fresh_facts(monkeypatch)
+    request = _request().model_copy(update={"action": "remove", "build": None})
+    await worker._change_engine_package(request)
+    assert _answer(worker).success and not active.root.exists()
 
 
 def _loaded_runner(at_unix_ms: int) -> object:
