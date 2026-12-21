@@ -1608,6 +1608,12 @@ _MAX_API_ENGINE_OPERATIONS: Final = MAX_ENGINE_OPERATIONS * 4
 # node — observed to resolve within a few seconds on a LAN cluster.
 _PLACEMENT_INFO_WAIT_SECONDS = 15.0
 
+# Sovereign can launch a stopped host. On a cold Mac the first memory sample
+# can arrive only after the system monitor's 30-second restart. Allow that
+# recovery inside the desktop request's 120-second window. Only the unsent
+# placement preview waits. Dispatch still checks the exact grant.
+_SOVEREIGN_PLACEMENT_INFO_WAIT_SECONDS: Final = 60.0
+
 # How long a launch that named its engines waits to see the master's own
 # placement before it answers from this node's plan. The master decides: it
 # holds reservations this node cannot see, so the two can differ. A placement
@@ -5187,7 +5193,12 @@ class API:
         # dry-run on the same unpause condition _send() uses.
         while self.paused:
             await self.paused_ev.wait()
-        deadline = time.monotonic() + _PLACEMENT_INFO_WAIT_SECONDS
+        wait_seconds = (
+            _SOVEREIGN_PLACEMENT_INFO_WAIT_SECONDS
+            if expected is not None
+            else _PLACEMENT_INFO_WAIT_SECONDS
+        )
+        deadline = time.monotonic() + wait_seconds
         while True:
             try:
                 dry_run_vram = usable_vram_by_node(
@@ -5226,10 +5237,14 @@ class API:
                 )
                 break
             except PlacementInfoPendingError as exc:
+                if expected is not None and not await asyncio.to_thread(expected[1]):
+                    raise HTTPException(
+                        status_code=403, detail="sovereign_disconnected"
+                    ) from exc
                 if time.monotonic() >= deadline:
                     raise HTTPException(
                         status_code=503,
-                        detail=f"{exc} (waited {_PLACEMENT_INFO_WAIT_SECONDS:.0f}s)",
+                        detail=f"{exc} (waited {wait_seconds:.0f}s)",
                         headers={"X-Skulk-Placement-Failure": exc.code},
                     ) from exc
                 await anyio.sleep(1)
