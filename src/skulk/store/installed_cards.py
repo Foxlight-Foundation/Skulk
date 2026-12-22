@@ -1051,6 +1051,34 @@ def installed_artifact_deleted(record: InstalledCardRecord, deleted: frozenset[s
     )
 
 
+def native_source_deletion_key(source_id: str) -> str:
+    """Tombstone key for an exact native source, whatever name a copy uses.
+
+    The prefix keeps it from ever matching a model alias, so it stops automatic
+    imports only: loading, restoring and downloading a model ignore it.
+    """
+    return f"native-source:{source_id}"
+
+
+def native_source_id(record: InstalledCardRecord) -> str | None:
+    """Content identity of a native music component, or ``None`` for others.
+
+    A component may be stored under this identity or under its repository name;
+    both names resolve to the same identity here.
+    """
+    if record.artifact_role != "music_component":
+        return None
+    return next(
+        (
+            str(source.model_id())
+            for source in record.model_card.native_music_artifact_sources()
+            if (source.repository, source.revision)
+            == (record.artifact_repository, record.artifact_revision)
+        ),
+        None,
+    )
+
+
 def companion_owner_matches(record: InstalledCardRecord, owner_card: ModelCard) -> bool:
     """Whether an installed companion record serves ``owner_card``.
 

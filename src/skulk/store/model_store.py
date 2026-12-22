@@ -93,6 +93,8 @@ from skulk.store.installed_cards import (
     companion_owner_matches,
     installed_artifact_deleted,
     manifest_sha256,
+    native_source_deletion_key,
+    native_source_id,
     read_installed_card,
     unlink_relative_artifact_path_without_following,
     verify_installed_card,
@@ -638,19 +640,18 @@ def _declared_companion_aliases(card: ModelCard) -> frozenset[str]:
     return frozenset(aliases)
 
 
-def _orphaned_companion_aliases(
+def _unused_companion_aliases(
     deleted: StoreModelEntry,
     remaining: Mapping[str, StoreModelEntry],
     downloads: Iterable[StoreDownloadStatus] = (),
-) -> tuple[str, ...]:
+) -> frozenset[str]:
     """Companion aliases that deleting ``deleted`` leaves unused.
 
-    A companion qualifies only when the deleted base declares it, it is stored
-    as a companion rather than a base model, and no other stored or
-    downloading model declares it too. A model whose companions cannot be
-    resolved makes the answer empty: keeping a companion costs disk, removing
-    one a model still needs breaks speculative decoding or vision until it is
-    fetched again.
+    A companion qualifies only when the deleted base declares it and no other
+    stored or downloading model declares it too, whether or not the store holds
+    it. A model whose companions cannot be resolved makes the answer empty:
+    keeping a companion costs disk, removing one a model still needs breaks
+    speculative decoding or vision until it is fetched again.
 
     Args:
         deleted: Registry entry of the base model being deleted.
@@ -658,17 +659,17 @@ def _orphaned_companion_aliases(
         downloads: Known store downloads; unfinished ones count as users.
 
     Returns:
-        Aliases to delete alongside the base model, sorted.
+        Declared aliases that no remaining model needs.
     """
     from skulk.shared.models.model_cards import ModelId, get_card
 
     installed = deleted.installed_card
     if installed is None or installed.artifact_role != "base":
-        return ()
+        return frozenset()
     try:
         candidates = _declared_companion_aliases(installed.model_card)
         if not candidates:
-            return ()
+            return frozenset()
         still_declared: set[str] = set()
         unresolved: set[str] = set()
         arriving: set[str] = set()
@@ -704,15 +705,25 @@ def _orphaned_companion_aliases(
                 f"{len(unknown_users)} stored or downloading models have no "
                 "card to check"
             )
-            return ()
+            return frozenset()
     except Exception:  # noqa: BLE001 - deletion must not fail on companion lookup
         logger.opt(exception=True).warning(
             f"ModelStore: kept companions of {deleted.model_id}; their users "
             "could not be resolved"
         )
-        return ()
+        return frozenset()
+    return candidates - still_declared - arriving
+
+
+def _orphaned_companion_aliases(
+    unused: Iterable[str], remaining: Mapping[str, StoreModelEntry]
+) -> tuple[str, ...]:
+    """The unused aliases the store holds as companions, sorted.
+
+    An alias stored as a base model, or with no record of its role, is kept.
+    """
     orphaned: list[str] = []
-    for alias in sorted(candidates - still_declared - arriving):
+    for alias in sorted(unused):
         companion = remaining.get(alias)
         if companion is None:
             continue
@@ -1046,9 +1057,10 @@ class ModelStore:
         # Deleting only the base left them behind, so deleting a model never
         # returned all of its disk. Remove the companions no remaining model
         # still declares; one shared by another model stays.
-        orphaned_companions = _orphaned_companion_aliases(
+        unused_companions = _unused_companion_aliases(
             entry, registry, self._active_downloads.values()
         )
+        orphaned_companions = _orphaned_companion_aliases(unused_companions, registry)
         removed = [(model_id, entry)]
         for companion_alias in orphaned_companions:
             companion_entry = registry.pop(companion_alias)
@@ -1059,6 +1071,14 @@ class ModelStore:
         # resurrect the model immediately after this method reports success.
         for removed_alias, _ in removed:
             self._record_reconciliation_tombstone(removed_alias)
+        # A node may cache a native music component under its other name, and its
+        # owner's deletion does not suppress it, so mark the exact source too.
+        if entry.installed_card is not None:
+            for source in entry.installed_card.model_card.native_music_artifact_sources():
+                if (source_id := str(source.model_id())) in unused_companions:
+                    self._record_reconciliation_tombstone(
+                        native_source_deletion_key(source_id)
+                    )
         # Remove files from disk
         for removed_alias, removed_entry in removed:
             model_path = _resolve_store_child_path(
@@ -2474,7 +2494,11 @@ class ModelStore:
         native_source = bool(record.model_card.native_music_artifact_sources())
         async with self._download_transfer_lock:
             tombstones = read_reconciliation_tombstones(self._store_path)
-            if installed_artifact_deleted(record, tombstones):
+            source_id = native_source_id(record)
+            if installed_artifact_deleted(record, tombstones) or (
+                source_id is not None
+                and native_source_deletion_key(source_id) in tombstones
+            ):
                 raise ValueError(
                     f"peer import is suppressed by an operator-deletion tombstone "
                     f"for {record.owner_model_id or record.artifact_model_id}"
@@ -3132,6 +3156,13 @@ class ModelStore:
             # suppression only after the replacement is complete and indexed;
             # failed transfers must leave stale peer replicas ineligible.
             self._clear_reconciliation_tombstone(model_id)
+            source_id = (
+                native_source_id(installed_card) if installed_card is not None else None
+            )
+            if source_id is not None:
+                self._clear_reconciliation_tombstone(
+                    native_source_deletion_key(source_id)
+                )
             if previous_entry is not None and previous_entry.store_path != sanitized:
                 previous_path = _resolve_store_child_path(
                     self._store_path, previous_entry.store_path

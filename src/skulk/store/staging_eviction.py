@@ -41,6 +41,7 @@ from skulk.shared.models.model_cards import (
 from skulk.store.installed_cards import (
     LIBRARY_SOURCE_MARKER,
     VerifiedDetachedInstalledCardCache,
+    native_source_id,
     read_installed_card_with_fallback,
     verify_installed_card,
 )
@@ -156,6 +157,9 @@ class StagedModelInfo(CamelCaseModel):
 
     owner_model_id: str | None = None
     """Owning base model for companion artifacts."""
+
+    native_source_id: str | None = None
+    """Content identity of a native music component, whatever name it is under."""
 
     owner_card_id: str | None = None
     """Immutable owning card identity for a companion artifact."""
@@ -288,6 +292,9 @@ def list_staged_models(
                 ),
                 owner_model_id=(
                     installed.owner_model_id if installed is not None else None
+                ),
+                native_source_id=(
+                    native_source_id(installed) if installed is not None else None
                 ),
                 owner_card_id=(
                     installed.owner_card_id if installed is not None else None
