@@ -1511,7 +1511,11 @@ async def test_sovereign_stage_isolated_bytes(
 
     from skulk.shared.models.model_cards import ModelCard, ModelId
     from skulk.store import sovereign_library as library
-    from skulk.store.installed_cards import discover_installed_cards
+    from skulk.store.installed_cards import (
+        InstalledFileManifestEntry,
+        build_file_manifest,
+        discover_installed_cards,
+    )
     from skulk.store.library_source import LibraryTransferError
     from skulk.store.staging_eviction import MINIMUM_STAGING_FREE_DISK_BYTES
 
@@ -1548,6 +1552,21 @@ async def test_sovereign_stage_isolated_bytes(
     # Cloning needs no room, so eviction is asked for only once a copy is certain.
     assert room == [0, sum(f.size for m in archive.members for f in m.files)]
     assert not destination.exists()
+    # Permission that ends while the finished copy is hashed still counts.
+    allowed = [True]
+
+    def withdrawn_while_hashing(
+        folder: Path, canceled: Callable[[], bool]
+    ) -> tuple[InstalledFileManifestEntry, ...]:
+        allowed[0] = False
+        return build_file_manifest(folder, canceled)
+
+    with (
+        patch("skulk.store.library_source.build_file_manifest", withdrawn_while_hashing),
+        pytest.raises(LibraryTransferError, match="permission"),
+    ):
+        await _stage_offer(model, root, authorized=lambda: allowed[0])
+    assert not [item for item in root.rglob("*") if item.is_file()]
     # Exercise actual byte-copy fallback even on clone-capable filesystems, with
     # weights longer than one block, as every real model is.
     with (

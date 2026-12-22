@@ -257,6 +257,7 @@ def _finish(
     folder: Path,
     publish: Path,
     canceled: threading.Event,
+    authorized: Callable[[], bool],
 ) -> None:
     """Hash what arrived, record exactly what it is, and publish it at once."""
     from skulk.download.download_utils import write_source_revision_marker
@@ -293,6 +294,11 @@ def _finish(
     # or staged again.
     if canceled.is_set():
         raise LibraryTransferError("loading from the Library was canceled")
+    # Hashing a large model takes minutes, in which the owner may have withdrawn
+    # permission. Another node's Library checked it until the last byte was sent.
+    if not authorized():
+        shutil.rmtree(folder, ignore_errors=True)
+        raise LibraryTransferError("permission to use this Library copy has ended")
     publish_staged_generation(folder, publish)
 
 
@@ -360,7 +366,9 @@ async def stage_library_artifact(
             )
             await capacity_preflight(max(0, offer.total_bytes - present))
             await _receive(transfer, folder, canceled, on_progress)
-        await _owned(canceled, _finish, offer, card, folder, destination, canceled)
+        await _owned(
+            canceled, _finish, offer, card, folder, destination, canceled, authorized
+        )
     except (OSError, ValueError) as error:
         raise LibraryTransferError(str(error) or type(error).__name__) from error
     except asyncio.CancelledError:
