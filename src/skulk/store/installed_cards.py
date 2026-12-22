@@ -1020,39 +1020,74 @@ def require_registry_installed_artifact(
 
 
 def installed_artifact_deleted(record: InstalledCardRecord, deleted: frozenset[str]) -> bool:
-    """Apply deletion intent without revoking independently shared native data.
+    """Apply deletion intent without revoking independently shared data.
 
     Args:
         record: Complete retained source/card association.
         deleted: Durable aliases explicitly removed by the operator.
 
-    Native source records retain a historical owner for provenance. Deleting
-    that model does not delete a data-only source serving other exact owners;
-    deleting the source alias itself still prevents automatic resurrection.
+    Native source and video companion records retain a historical owner for
+    provenance. Deleting that model does not delete a data-only source serving
+    other exact owners; deleting the source alias itself still prevents
+    automatic resurrection.
     """
-    shared_native = record.artifact_role == "music_component" and bool(
-        record.model_card.native_music_files_for_source(record.artifact_repository, record.artifact_revision)
+    shared = record.artifact_role == "video_companion" or (
+        record.artifact_role == "music_component"
+        and bool(
+            record.model_card.native_music_files_for_source(
+                record.artifact_repository, record.artifact_revision
+            )
+        )
     )
     return record.artifact_model_id in deleted or (
-        record.owner_model_id in deleted and not shared_native
+        record.owner_model_id in deleted and not shared
     )
 
 
-def native_source_deletion_key(source_id: str) -> str:
-    """Tombstone key for an exact native source, whatever name a copy uses.
+def automatic_import_refused(
+    record: InstalledCardRecord, deleted: frozenset[str]
+) -> bool:
+    """Whether a copy found on a node or on disk must not enter the store.
+
+    Unlike loading, this also honors the exact shared sources an operator's
+    deletion left without a user, whatever name the found copy has.
+    """
+    source_id = shared_source_id(record)
+    return installed_artifact_deleted(record, deleted) or (
+        source_id is not None and shared_source_deletion_key(source_id) in deleted
+    )
+
+
+def shared_source_deletion_key(source_id: str) -> str:
+    """Tombstone key for an exact shared source, whatever name a copy uses.
 
     The prefix keeps it from ever matching a model alias, so it stops automatic
     imports only: loading, restoring and downloading a model ignore it.
     """
-    return f"native-source:{source_id}"
+    return f"shared-source:{source_id}"
 
 
-def native_source_id(record: InstalledCardRecord) -> str | None:
-    """Content identity of a native music component, or ``None`` for others.
+def shared_source_ids(card: ModelCard) -> dict[str, frozenset[str]]:
+    """Identity of each shared source ``card`` uses, with its store aliases.
 
-    A component may be stored under this identity or under its repository name;
-    both names resolve to the same identity here.
+    Native music components and video companions are data that several models
+    can use. A music component may be stored under its content identity or under
+    its repository name.
     """
+    sources = {
+        str(source.model_id()): frozenset({str(source.model_id()), source.repository})
+        for source in card.native_music_artifact_sources()
+        if source.repository != str(card.artifact_repository)
+    }
+    for repository, revision in card.external_video_companions():
+        sources[f"{repository}@{revision}"] = frozenset({repository})
+    return sources
+
+
+def shared_source_id(record: InstalledCardRecord) -> str | None:
+    """Identity of a shared music or video source, or ``None`` for others."""
+    if record.artifact_role == "video_companion":
+        return f"{record.artifact_repository}@{record.artifact_revision}"
     if record.artifact_role != "music_component":
         return None
     return next(

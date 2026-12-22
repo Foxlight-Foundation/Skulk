@@ -93,8 +93,10 @@ from skulk.store.installed_cards import (
     companion_owner_matches,
     installed_artifact_deleted,
     manifest_sha256,
-    native_source_deletion_key,
-    native_source_id,
+    shared_source_deletion_key,
+    shared_source_id,
+    shared_source_ids,
+    automatic_import_refused,
     read_installed_card,
     unlink_relative_artifact_path_without_following,
     verify_installed_card,
@@ -1069,13 +1071,15 @@ class ModelStore:
         # resurrect the model immediately after this method reports success.
         for removed_alias, _ in removed:
             self._record_reconciliation_tombstone(removed_alias)
-        # A node may cache a native music component under its other name, and its
-        # owner's deletion does not suppress it, so mark the exact source too.
+        # Its owner's deletion does not suppress a shared source, and a node may
+        # cache one under another name, so mark the exact unused source too.
         if entry.installed_card is not None:
-            for source in entry.installed_card.model_card.native_music_artifact_sources():
-                if (source_id := str(source.model_id())) in unused_companions:
+            for source_id, aliases in shared_source_ids(
+                entry.installed_card.model_card
+            ).items():
+                if aliases <= unused_companions:
                     self._record_reconciliation_tombstone(
-                        native_source_deletion_key(source_id)
+                        shared_source_deletion_key(source_id)
                     )
         # Remove files from disk
         for removed_alias, removed_entry in removed:
@@ -1312,9 +1316,22 @@ class ModelStore:
         tombstones = self._read_reconciliation_tombstone_index()
         if not tombstones.deleted_aliases:
             return
+        registry = self._read_registry()
         acknowledged = committed_deletion_acknowledgements(
-            self._store_path, self._read_registry(), tombstones.deleted_aliases
+            self._store_path, registry, tombstones.deleted_aliases
         )
+        # A shared source restored with its model is wanted again under any name.
+        remaining = frozenset(tombstones.deleted_aliases) - acknowledged
+        restored = {
+            shared_source_deletion_key(source_id)
+            for entry in registry.values()
+            if entry.store_path.startswith(".recoveries/")
+            and (record := entry.installed_card) is not None
+            and record.preservation is not None
+            and not installed_artifact_deleted(record, remaining)
+            and (source_id := shared_source_id(record)) is not None
+        }
+        acknowledged |= restored & remaining
         if acknowledged:
             self._write_reconciliation_tombstone_index(
                 tombstones.model_copy(
@@ -1575,7 +1592,7 @@ class ModelStore:
                 continue
             if record is None:
                 continue
-            if installed_artifact_deleted(record, tombstoned_aliases):
+            if automatic_import_refused(record, tombstoned_aliases):
                 logger.info(
                     "ModelStore: suppressing sidecar recovery for "
                     f"operator-deleted alias {record.artifact_model_id}"
@@ -2492,11 +2509,7 @@ class ModelStore:
         native_source = bool(record.model_card.native_music_artifact_sources())
         async with self._download_transfer_lock:
             tombstones = read_reconciliation_tombstones(self._store_path)
-            source_id = native_source_id(record)
-            if installed_artifact_deleted(record, tombstones) or (
-                source_id is not None
-                and native_source_deletion_key(source_id) in tombstones
-            ):
+            if automatic_import_refused(record, tombstones):
                 raise ValueError(
                     f"peer import is suppressed by an operator-deletion tombstone "
                     f"for {record.owner_model_id or record.artifact_model_id}"
@@ -3155,11 +3168,11 @@ class ModelStore:
             # failed transfers must leave stale peer replicas ineligible.
             self._clear_reconciliation_tombstone(model_id)
             source_id = (
-                native_source_id(installed_card) if installed_card is not None else None
+                shared_source_id(installed_card) if installed_card is not None else None
             )
             if source_id is not None:
                 self._clear_reconciliation_tombstone(
-                    native_source_deletion_key(source_id)
+                    shared_source_deletion_key(source_id)
                 )
             if previous_entry is not None and previous_entry.store_path != sanitized:
                 previous_path = _resolve_store_child_path(

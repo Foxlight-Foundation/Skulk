@@ -8,20 +8,30 @@ deleting a model never returned all of its space.
 import asyncio
 from pathlib import Path
 
+import pytest
+
+from skulk.api.main import (
+    _artifact_inventory_is_tombstoned,  # pyright: ignore[reportPrivateUsage]
+)
 from skulk.shared.models.model_cards import ModelCard, ModelId, ModelTask
 from skulk.shared.models.tests.test_native_music_cards import (
     _body as native_music_body,  # pyright: ignore[reportPrivateUsage]
 )
 from skulk.shared.types.memory import Memory
 from skulk.store.installed_cards import (
+    PreservationEvidence,
     associate_installed_card,
     build_installed_card_record,
+    shared_source_deletion_key,
+    write_installed_card,
 )
 from skulk.store.model_store import (
     ModelStore,
     StoreDownloadStatus,
     _declared_companion_aliases,  # pyright: ignore[reportPrivateUsage]
+    read_reconciliation_tombstones,
 )
+from skulk.store.staging_eviction import list_staged_models
 
 _SIDECAR = "org/model-mtp"
 _SIDECAR_REVISION = "b" * 40
@@ -115,6 +125,143 @@ def test_delete_keeps_a_companion_another_model_declares(tmp_path: Path) -> None
     assert sidecar_directory.exists()
     assert store.is_in_store(_SIDECAR)
     assert store.is_in_store("org/model-8bit")
+
+
+_POSE_REVISION = "e" * 40
+_POSE_KEY = shared_source_deletion_key(f"org/pose@{_POSE_REVISION}")
+
+
+def _video_card(model_id: str, *, card_letter: str) -> ModelCard:
+    payload = _base_card(model_id, card_letter=card_letter, sidecar=False).model_dump(
+        mode="json"
+    )
+    payload["tasks"] = ["TextToVideo"]
+    payload["video"] = {
+        "modes": ["t2va"],
+        "companions": [
+            {
+                "kind": "preprocessor",
+                "name": "pose",
+                "role": "pose_estimator",
+                "path": "pose.safetensors",
+                "repo": "org/pose",
+                "revision": _POSE_REVISION,
+            }
+        ],
+    }
+    return ModelCard.model_validate(payload)
+
+
+def _install_pose(root: Path, owner: ModelCard) -> Path:
+    directory = root / f"org--pose--revision-{_POSE_REVISION}"
+    directory.mkdir(parents=True)
+    (directory / "pose.safetensors").write_bytes(b"pose")
+    write_installed_card(
+        directory,
+        build_installed_card_record(
+            directory,
+            owner,
+            artifact_role="video_companion",
+            artifact_model_id="org/pose",
+            owner_model_id=str(owner.model_id),
+            owner_card_id=owner.registry_card_id,
+            artifact_repository="org/pose",
+            artifact_revision=_POSE_REVISION,
+        ),
+    )
+    return directory
+
+
+@pytest.mark.parametrize("store_holds_companion", [True, False])
+def test_a_shared_video_companion_lasts_as_long_as_its_last_user(
+    tmp_path: Path, store_holds_companion: bool
+) -> None:
+    """The model that fetched it first does not take it away from the others."""
+    root = tmp_path / "store"
+    root.mkdir()
+    first = _video_card("org/video-a", card_letter="a")
+    second = _video_card("org/video-b", card_letter="c")
+    for card in (first, second):
+        write_installed_card(
+            directory := _register_base(ModelStore(root), root, card),
+            build_installed_card_record(directory, card),
+        )
+    if store_holds_companion:
+        _install_pose(root, first)
+    _install_pose(tmp_path / "node", first)
+    [on_node] = list_staged_models(tmp_path / "node")
+    item = on_node.model_dump(mode="json", by_alias=True)
+
+    assert ModelStore(root).delete_model("org/video-a")
+
+    # Reopening rebuilds the index from what is on disk.
+    store = ModelStore(root)
+    assert store.is_in_store("org/pose") is store_holds_companion
+    deleted = read_reconciliation_tombstones(root)
+    assert _POSE_KEY not in deleted
+    assert not _artifact_inventory_is_tombstoned(item, deleted)
+
+    assert store.delete_model("org/video-b")
+
+    assert not ModelStore(root).is_in_store("org/pose")
+    deleted = read_reconciliation_tombstones(root)
+    assert _POSE_KEY in deleted
+    assert _artifact_inventory_is_tombstoned(item, deleted)
+
+
+@pytest.mark.parametrize("deleted_again", [False, True])
+def test_restoring_a_kit_makes_its_shared_source_wanted_again(
+    tmp_path: Path, deleted_again: bool
+) -> None:
+    """Otherwise a node could never repair the restored component."""
+    root = tmp_path / "store"
+    root.mkdir()
+    owner = _video_card("org/video-a", card_letter="a")
+    _register_base(store := ModelStore(root), root, owner)
+    assert store.delete_model("org/video-a")
+    assert _POSE_KEY in read_reconciliation_tombstones(root)
+
+    home = root / ".recoveries" / ("1" * 64) / "model-store"
+    directory = _install_pose(home, owner)
+    record = build_installed_card_record(
+        directory,
+        owner,
+        artifact_role="video_companion",
+        artifact_model_id="org/pose",
+        owner_model_id=str(owner.model_id),
+        owner_card_id=owner.registry_card_id,
+        artifact_repository="org/pose",
+        artifact_revision=_POSE_REVISION,
+    ).model_copy(
+        update={
+            "schema_version": 3,
+            "preservation": PreservationEvidence(
+                manifest_id="1" * 64,
+                card_id=f"card_{'a' * 52}",
+                publication="owner-only",
+                file_coverage="complete-sha256",
+                repository_code_authorized=False,
+            )
+        }
+    )
+    write_installed_card(directory, record)
+    store.register_model(
+        "org/pose",
+        directory,
+        ["pose.safetensors"],
+        4,
+        source_revision=_POSE_REVISION,
+        source_repository="org/pose",
+        installed_card=record,
+    )
+    if deleted_again:
+        # An interrupted second deletion records its intent before the index.
+        store._record_reconciliation_tombstone("org/pose")  # pyright: ignore[reportPrivateUsage]
+
+    reopened = ModelStore(root)
+
+    assert reopened.is_in_store("org/pose") is not deleted_again
+    assert (_POSE_KEY in read_reconciliation_tombstones(root)) is deleted_again
 
 
 def test_delete_leaves_unrelated_models(tmp_path: Path) -> None:
