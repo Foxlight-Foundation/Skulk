@@ -74,6 +74,7 @@ import contextlib
 import hashlib
 import os
 import shutil
+import time
 from collections.abc import Awaitable
 from datetime import timedelta
 from pathlib import Path
@@ -92,6 +93,7 @@ from skulk.download.download_utils import (
     selected_gguf_group_complete,
 )
 from skulk.download.shard_downloader import ShardDownloader
+from skulk.shared import constants
 from skulk.shared.models.remote_code_approval import require_remote_code_approval
 from skulk.shared.types.memory import Memory
 from skulk.shared.types.worker.downloads import RepoDownloadProgress
@@ -99,6 +101,7 @@ from skulk.shared.types.worker.shards import ShardMetadata
 from skulk.store.config import DEFAULT_MODEL_STORE_PORT, StagingNodeConfig
 from skulk.store.installed_cards import (
     INSTALLED_CARD_RELATIVE_PATH,
+    LIBRARY_SOURCE_MARKER,
     InstalledArtifactRole,
     InstalledCardRecord,
     VerifiedDetachedInstalledCardCache,
@@ -113,7 +116,15 @@ from skulk.store.installed_cards import (
     verify_installed_file,
     write_installed_card_with_fallback,
 )
-from skulk.store.staging_eviction import touch_last_used
+from skulk.store.library_source import (
+    LibrarySource,
+    LibraryTransferError,
+    stage_library_artifact,
+)
+from skulk.store.staging_eviction import (
+    MINIMUM_STAGING_FREE_DISK_BYTES,
+    touch_last_used,
+)
 
 if TYPE_CHECKING:
     from skulk.shared.models.model_cards import ModelCard
@@ -272,7 +283,7 @@ def _staging_generation_key(
     return hashlib.sha256(material.encode()).hexdigest()[:16]
 
 
-def _publish_staged_generation(replacement: Path, destination: Path) -> None:
+def publish_staged_generation(replacement: Path, destination: Path) -> None:
     """Switch a complete replacement into place and restore the old tree on error."""
 
     if not replacement.is_dir():
@@ -1037,6 +1048,7 @@ class ModelStoreClient:
         self,
         *,
         recover_installed_cards: bool = False,
+        include_unavailable: bool = False,
         raise_on_error: bool = False,
     ) -> list[dict[str, object]]:
         """Fetch the full store registry from the store server.
@@ -1045,6 +1057,9 @@ class ModelStoreClient:
             recover_installed_cards: Ask a local authoritative store to adopt
                 complete adjacent sidecars before returning its index. Used by
                 reconciliation after it inventories pre-upgrade canonical data.
+            include_unavailable: Also return registered aliases whose files are
+                missing, for example on a disconnected drive. Those entries
+                carry only ``model_id``.
             raise_on_error: Propagate transport, HTTP, and shape failures so a
                 latency-sensitive caller can retain last-known state. The
                 default preserves the historical empty-list fallback.
@@ -1054,6 +1069,8 @@ class ModelStoreClient:
         url = _make_store_url(self._store_host, self._store_port, "/registry")
         if recover_installed_cards:
             url = f"{url}?recover_installed_cards=true"
+        elif include_unavailable:
+            url = f"{url}?include_unavailable=true"
         try:
             async with (
                 create_http_session(timeout_profile="short") as session,
@@ -1867,6 +1884,8 @@ class ModelStoreDownloader(ShardDownloader):
     overrides the download path:
 
     * **Model in store** → stage from store, return local staging path.
+    * **Model not in store, approved in a Sovereign Library** → stage from
+      that Library, wherever in the cluster it is. Model Store gains no copy.
     * **Model not in store + HF fallback enabled** → delegate to inner
       downloader (standard HuggingFace download).
     * **Model not in store + HF fallback disabled** → raise
@@ -1922,6 +1941,7 @@ class ModelStoreDownloader(ShardDownloader):
         )
         self._staging_transfer_lock = asyncio.Lock()
         self._staging_capacity_callback: StagingCapacityCallback | None = None
+        self._library_source: LibrarySource | None = None
         self._active_staging_model_ids: dict[str, int] = {}
         self._on_progress_callbacks: list[
             Callable[[ShardMetadata, RepoDownloadProgress], Awaitable[None]]
@@ -1975,6 +1995,130 @@ class ModelStoreDownloader(ShardDownloader):
     ) -> None:
         """Attach the worker's live-runner-aware staging capacity check."""
         self._staging_capacity_callback = callback
+
+    def set_library_source(self, source: LibrarySource | None) -> None:
+        """Let models load from an approved Sovereign Library in this cluster."""
+        self._library_source = source
+
+    async def _stage_from_library(
+        self,
+        shard: ShardMetadata,
+        model_id: str,
+        *,
+        owner_card: ModelCard | None,
+        artifact_role: InstalledArtifactRole,
+        companion_files: tuple[tuple[str, int | None], ...],
+    ) -> Path | None:
+        """Stage an approved Library copy, or return ``None`` when there is none.
+
+        A copy that is offered but cannot be loaded raises. Downloading the
+        model again instead would ignore the owner's choice of this copy.
+        """
+        if self._library_source is None:
+            return None
+        card = owner_card or shard.model_card
+        staging_root = self.staging_cache_path
+        managed_cache = not self.is_store_owned_path(staging_root)
+        if not managed_cache:
+            # This store host loads straight from Model Store. A copy placed
+            # there would become a Model Store entry, so use the folder for
+            # models downloaded onto this machine, which loaders also search.
+            # Like those downloads, it stays until the model is deleted.
+            staging_root = constants.SKULK_MODELS_DIR
+        outside_store = not self.is_store_owned_path(staging_root)
+        destination = _staging_dir(str(staging_root), model_id)
+        if (
+            outside_store
+            and (destination / LIBRARY_SOURCE_MARKER).is_file()
+            and _staged_directory_looks_complete(
+                destination, shard.model_card, companion_files
+            )
+            and not _staged_pinned_gguf_missing(shard, destination)
+            and _staged_generation_matches(
+                destination,
+                artifact_model_id=model_id,
+                requested_card=shard.model_card,
+                owner_card=owner_card,
+                artifact_role=artifact_role,
+                verified_detached_cache=self._verified_detached_installed_card_cache,
+            )
+        ):
+            touch_last_used(destination)
+            return destination
+        try:
+            transfer = await self._library_source(model_id, card)
+        except LibraryTransferError as error:
+            raise ModelNotInStoreError(
+                f"The Sovereign Library copy of {model_id} could not be loaded: {error}"
+            ) from error
+        if transfer is None:
+            return None
+        if not outside_store:
+            raise ModelNotInStoreError(
+                f"{model_id} is in a Sovereign Library, but this machine has "
+                "no model folder outside Model Store to load it from"
+            )
+        if transfer.offer.artifact_role != artifact_role:
+            raise ModelNotInStoreError(
+                f"The Sovereign Library offered another part of {model_id}"
+            )
+
+        async def _capacity_preflight(additional_bytes: int) -> None:
+            if additional_bytes <= 0:
+                return
+            callback = self._staging_capacity_callback
+            if callback is not None and managed_cache:
+                await callback(
+                    shard, frozenset(self._active_staging_model_ids), additional_bytes
+                )
+            # The callback makes room only in an evictable cache, so check the
+            # disk that is really written to whichever folder that is.
+            staging_root.mkdir(parents=True, exist_ok=True)
+            usage = await asyncio.to_thread(shutil.disk_usage, staging_root)
+            if usage.free < additional_bytes + MINIMUM_STAGING_FREE_DISK_BYTES:
+                raise LibraryTransferError("this machine has too little free disk space")
+
+        last_emit = 0.0
+
+        async def _progress(downloaded: int, total: int) -> None:
+            nonlocal last_emit
+            now = time.monotonic()
+            if downloaded < total and now - last_emit < 0.5:
+                return
+            last_emit = now
+            await self._emit_progress(
+                shard,
+                status="in_progress",
+                downloaded_bytes=downloaded,
+                total_bytes=total,
+            )
+
+        logger.info(
+            f"ModelStoreDownloader: staging {model_id} from the Sovereign Library "
+            f"→ {destination}"
+        )
+        try:
+            async with self._staging_transfer_lock:
+                path = await stage_library_artifact(
+                    transfer,
+                    card,
+                    staging_root=staging_root,
+                    destination=destination,
+                    capacity_preflight=_capacity_preflight,
+                    on_progress=_progress,
+                )
+        except LibraryTransferError as error:
+            raise ModelNotInStoreError(
+                f"Could not load {model_id} from the Sovereign Library: {error}"
+            ) from error
+        if not _staged_directory_looks_complete(
+            path, shard.model_card, companion_files
+        ) or _staged_pinned_gguf_missing(shard, path):
+            raise ModelNotInStoreError(
+                f"The Sovereign Library copy of {model_id} is missing model files"
+            )
+        touch_last_used(path)
+        return path
 
     async def _stage_from_store(
         self,
@@ -2041,7 +2185,7 @@ class ModelStoreDownloader(ShardDownloader):
             if not replace_existing_generation:
                 return staged_path
             await asyncio.to_thread(
-                _publish_staged_generation,
+                publish_staged_generation,
                 staged_path,
                 destination,
             )
@@ -2240,8 +2384,9 @@ class ModelStoreDownloader(ShardDownloader):
         1. If staging is disabled, delegate to inner downloader unconditionally.
         2. Check if model is available in the store.
         3. If yes: stage to ``node_cache_path`` and return the staging path.
-        4. If no and ``allow_hf_fallback``: delegate to inner downloader.
-        5. If no and not ``allow_hf_fallback``: raise :class:`ModelNotInStoreError`.
+        4. If no and an approved Sovereign Library copy exists: stage from it.
+        5. If no and ``allow_hf_fallback``: delegate to inner downloader.
+        6. If no and not ``allow_hf_fallback``: raise :class:`ModelNotInStoreError`.
 
         Args:
             shard: Metadata for the shard to ensure is available.
@@ -2356,6 +2501,15 @@ class ModelStoreDownloader(ShardDownloader):
                         f"ModelStoreDownloader: staging disabled — loading {model_id} directly from store at {direct_path}"
                     )
                     return direct_path
+            library_path = await self._stage_from_library(
+                shard,
+                model_id,
+                owner_card=installed_owner_card,
+                artifact_role=installed_artifact_role,
+                companion_files=companion_files,
+            )
+            if library_path is not None:
+                return library_path
             return await self._inner.ensure_shard(shard, config_only)
 
         # Fast path: if the model is already staged locally AND the staged
@@ -2405,14 +2559,27 @@ class ModelStoreDownloader(ShardDownloader):
             touch_last_used(dest_path)
             return dest_path
 
+        async def _without_the_store(cause: StoreUnreachableError) -> Path:
+            """Prefer an approved Library copy to downloading the model again."""
+            library_path = await self._stage_from_library(
+                shard,
+                model_id,
+                owner_card=installed_owner_card,
+                artifact_role=installed_artifact_role,
+                companion_files=companion_files,
+            )
+            if library_path is not None:
+                return library_path
+            return await self._fallback_for_unreachable_store(
+                shard, config_only, cause=cause
+            )
+
         try:
             available = await self._store_client.is_model_available(
                 model_id, shard.model_card.source_revision
             )
         except StoreUnreachableError as exc:
-            return await self._fallback_for_unreachable_store(
-                shard, config_only, cause=exc
-            )
+            return await _without_the_store(exc)
         same_repo_drafts = _same_repo_draft_files(shard.model_card)
 
         if available:
@@ -2460,11 +2627,9 @@ class ModelStoreDownloader(ShardDownloader):
                 touch_last_used(path)
                 return path
             except StoreUnreachableError as exc:
-                # The store dropped off between the probe and the transfer:
-                # the node can still serve itself from Hugging Face.
-                return await self._fallback_for_unreachable_store(
-                    shard, config_only, cause=exc
-                )
+                # The store dropped off between the probe and the transfer: the
+                # node can still serve itself from a Library or Hugging Face.
+                return await _without_the_store(exc)
             except ModelNotInStoreError:
                 # Store index was stale — the file was reported present but
                 # could not be staged.  Fall through to the HF path.
@@ -2472,6 +2637,16 @@ class ModelStoreDownloader(ShardDownloader):
                     f"ModelStoreDownloader: store reported {model_id} available "
                     "but staging failed — falling back to HuggingFace"
                 )
+
+        library_path = await self._stage_from_library(
+            shard,
+            model_id,
+            owner_card=installed_owner_card,
+            artifact_role=installed_artifact_role,
+            companion_files=companion_files,
+        )
+        if library_path is not None:
+            return library_path
 
         if self._allow_hf_fallback:
             # Ask the store host to download from HuggingFace on our behalf.

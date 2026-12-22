@@ -893,15 +893,9 @@ class ModelStore:
             return None
         return model_path
 
-    def can_import_new_alias(self, model_id: str) -> bool:
-        """Refuse Library imports over missing drives, prior aliases and user deletions.
-
-        A publishing caller must hold the same transfer fence as normal downloads.
-        """
-        return (
-            model_id not in self._read_registry()
-            and model_id not in read_reconciliation_tombstones(self.store_path)
-        )
+    def is_registered(self, model_id: str) -> bool:
+        """Whether an alias is taken, even while its files are out of reach."""
+        return model_id in self._read_registry()
 
     def get_entry(self, model_id: str) -> StoreModelEntry | None:
         """Return one registered model entry, or ``None`` when unavailable."""
@@ -1039,6 +1033,14 @@ class ModelStore:
                 and model_path.exists()
             )
         ]
+
+    def unavailable_aliases(self) -> tuple[str, ...]:
+        """Registered aliases whose files are missing, such as an unplugged drive.
+
+        They still own their names, so another model must not take one over.
+        """
+        present = {entry.model_id for entry in self.list_models()}
+        return tuple(sorted(set(self._read_registry()) - present))
 
     def delete_model(self, model_id: str) -> bool:
         """Remove *model_id* from the registry and delete its files from disk.

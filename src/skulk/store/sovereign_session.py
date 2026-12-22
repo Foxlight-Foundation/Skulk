@@ -88,6 +88,10 @@ class _Review:
     submitted: str | None = None
 
 
+_SUBMITTED_SECONDS = 24 * 3600.0
+"""How long a submitted start can still be observed."""
+
+
 @final
 class LibrarySession:
     """Serialize exact reviews and starts for one authenticated connection.
@@ -127,11 +131,11 @@ class LibrarySession:
             self.revoke()
         return not self._revoked
 
-    def _resolve(self, identity: Selection, verify: bool) -> LibraryModel:
+    def _resolve(self, identity: Selection) -> LibraryModel:
         copy = self._locate(identity)
         if copy is None or copy.identity != identity:
             raise PreservationError("selection_changed")
-        model = inspect_copy(copy, verify_files=verify)
+        model = inspect_copy(copy, verify_files=False)
         if not self._eligible(model):
             raise PreservationError("no_exact_match")
         return model
@@ -191,9 +195,9 @@ class LibrarySession:
         previous = self._reviews.get(request.operation_id)
         if previous:
             return previous if previous.target.selection == request.selection else None
-        if len(self._reviews) >= 64:
+        if len(self._reviews) >= 64 and not self._forget_view():
             return None
-        model = await asyncio.to_thread(self._resolve, request.selection, False)
+        model = await asyncio.to_thread(self._resolve, request.selection)
         if not await asyncio.to_thread(self._connected):
             return None
         target = _Target(
@@ -202,12 +206,25 @@ class LibrarySession:
             card_id=model.card_id,
         )
         review = _Review(target, time.monotonic() + 600, model.owner_copy is not None)
-        for existing in self._reviews.values():
-            if existing.target == target and existing.progress is not None:
+        for existing in tuple(self._reviews.values()):
+            if existing.target != target or existing.progress is None:
+                continue
+            live = await self._refresh(existing)
+            # A start that failed, or a model stopped since, leaves the copy
+            # free to be reviewed and started again.
+            if live is not None and live.progress and live.progress.state != "failed":
                 review = existing
                 break
         self._reviews[request.operation_id] = review
         return review
+
+    def _forget_view(self) -> bool:
+        """Drop the oldest extra view of a submitted start to make room."""
+        for operation, review in self._reviews.items():
+            if review.submitted is not None and review.submitted != operation:
+                del self._reviews[operation]
+                return True
+        return False
 
     async def _follow(self, request: _Follow) -> _Review | None:
         review = self._reviews.get(request.operation_id)
@@ -217,9 +234,10 @@ class LibrarySession:
         if request.action in ("place", "approve") and current is None:
             if (request.action == "approve") != review.owner:
                 return None
-            model = await asyncio.to_thread(
-                self._resolve, request.target.selection, True
-            )
+            # Metadata only: the node that runs the model hashes every byte it
+            # stages against this card. Hashing a large copy here as well could
+            # outlast the desktop's request on a slow Library drive.
+            model = await asyncio.to_thread(self._resolve, request.target.selection)
             if (
                 model.card_id != review.target.card_id
                 or (model.owner_copy is not None) != review.owner
@@ -232,6 +250,8 @@ class LibrarySession:
                 if other.target == review.target:
                     self._reviews[op] = review
             review.submitted = request.operation_id
+            # Loading a large model can outlast the review it came from.
+            review.expires = time.monotonic() + _SUBMITTED_SECONDS
             review.progress = Progress(state="starting")
             review.progress = await self._place(model, request.operation_id)
         elif request.action == "observe":
