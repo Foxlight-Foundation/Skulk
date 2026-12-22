@@ -121,7 +121,10 @@ from skulk.store.library_source import (
     LibraryTransferError,
     stage_library_artifact,
 )
-from skulk.store.staging_eviction import touch_last_used
+from skulk.store.staging_eviction import (
+    MINIMUM_STAGING_FREE_DISK_BYTES,
+    touch_last_used,
+)
 
 if TYPE_CHECKING:
     from skulk.shared.models.model_cards import ModelCard
@@ -2015,19 +2018,18 @@ class ModelStoreDownloader(ShardDownloader):
             return None
         card = owner_card or shard.model_card
         staging_root = self.staging_cache_path
-        if self.is_store_owned_path(staging_root):
+        managed_cache = not self.is_store_owned_path(staging_root)
+        if not managed_cache:
             # This store host loads straight from Model Store. A copy placed
             # there would become a Model Store entry, so use the folder for
             # models downloaded onto this machine, which loaders also search.
+            # Like those downloads, it stays until the model is deleted.
             staging_root = constants.SKULK_MODELS_DIR
-            if self.is_store_owned_path(staging_root):
-                raise ModelNotInStoreError(
-                    f"{model_id} is in a Sovereign Library, but this machine has "
-                    "no model folder outside Model Store to load it from"
-                )
+        outside_store = not self.is_store_owned_path(staging_root)
         destination = _staging_dir(str(staging_root), model_id)
         if (
-            (destination / LIBRARY_SOURCE_MARKER).is_file()
+            outside_store
+            and (destination / LIBRARY_SOURCE_MARKER).is_file()
             and _staged_directory_looks_complete(
                 destination, shard.model_card, companion_files
             )
@@ -2051,17 +2053,30 @@ class ModelStoreDownloader(ShardDownloader):
             ) from error
         if transfer is None:
             return None
+        if not outside_store:
+            raise ModelNotInStoreError(
+                f"{model_id} is in a Sovereign Library, but this machine has "
+                "no model folder outside Model Store to load it from"
+            )
         if transfer.offer.artifact_role != artifact_role:
             raise ModelNotInStoreError(
                 f"The Sovereign Library offered another part of {model_id}"
             )
 
         async def _capacity_preflight(additional_bytes: int) -> None:
+            if additional_bytes <= 0:
+                return
             callback = self._staging_capacity_callback
-            if callback is not None and additional_bytes > 0:
+            if callback is not None and managed_cache:
                 await callback(
                     shard, frozenset(self._active_staging_model_ids), additional_bytes
                 )
+            # The callback makes room only in an evictable cache, so check the
+            # disk that is really written to whichever folder that is.
+            staging_root.mkdir(parents=True, exist_ok=True)
+            usage = await asyncio.to_thread(shutil.disk_usage, staging_root)
+            if usage.free < additional_bytes + MINIMUM_STAGING_FREE_DISK_BYTES:
+                raise LibraryTransferError("this machine has too little free disk space")
 
         last_emit = 0.0
 

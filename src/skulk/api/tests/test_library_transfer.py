@@ -61,7 +61,10 @@ from skulk.store.sovereign_library import (
     store_registry_lookup,
 )
 from skulk.store.sovereign_session import Connection, LibrarySession, Progress
-from skulk.store.staging_eviction import list_staged_models
+from skulk.store.staging_eviction import (
+    MINIMUM_STAGING_FREE_DISK_BYTES,
+    list_staged_models,
+)
 from skulk.store.tests.test_preservation import _capture
 from skulk.utils.runtime_files import private_directory, write_private
 
@@ -522,8 +525,28 @@ async def test_a_host_that_loads_from_the_store_keeps_library_copies_out_of_it(
     assert len(transfers) == 1
     requested.assert_not_awaited()
 
+    # The folder really written to is checked, not the configured cache.
+    checked: list[Path] = []
+    full = tmp_path / "full"
+
+    def nearly_full(folder: Path) -> SimpleNamespace:
+        checked.append(folder)
+        return SimpleNamespace(free=MINIMUM_STAGING_FREE_DISK_BYTES)
+
+    monkeypatch.setattr("skulk.shared.constants.SKULK_MODELS_DIR", full)
+    with monkeypatch.context() as disk:
+        disk.setattr("skulk.store.model_store_client.shutil.disk_usage", nearly_full)
+        with pytest.raises(ModelNotInStoreError, match="too little free disk"):
+            await worker.ensure_shard(shard)
+    assert checked == [full]
+
     monkeypatch.setattr("skulk.shared.constants.SKULK_MODELS_DIR", root)
     with pytest.raises(ModelNotInStoreError, match="outside Model Store"):
+        await worker.ensure_shard(shard)
+    # That matters only for a Library copy; other models still download.
+    library.connected = False
+    ordinary = "store asked to download" if staging else "downloaded from the Hub"
+    with pytest.raises(AssertionError, match=ordinary):
         await worker.ensure_shard(shard)
 
 

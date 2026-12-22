@@ -2548,8 +2548,8 @@ bundle, and a companion's role, repository, revision and file against the card's
 own selection. Workers started without an API use `peer_library_source`. Staged
 Library copies carry `LIBRARY_SOURCE_MARKER`, and store reconciliation must skip
 them (`fromLibrary`), or it would import the copy the Library already keeps. A
-host that loads straight from its store stages them in `SKULK_MODELS_DIR`, never
-under the store root. An offered copy that fails must raise, never fall back to a
+host that loads straight from its store keeps them in `SKULK_MODELS_DIR` like any
+model downloaded there, never under the store root. An offered copy that fails must raise, never fall back to a
 download. Reading a remote store's registry must not delay desktop replies. `api/sovereign.py` must not depend on the
 local preservation host: only the managed Library lives there.
 
