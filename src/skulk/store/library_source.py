@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import shutil
+import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
 from pathlib import Path
@@ -29,6 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from skulk.shared.models.model_cards import ModelCard
 from skulk.store.installed_cards import (
+    LIBRARY_SOURCE_MARKER,
     InstalledArtifactRole,
     InstalledFileManifestEntry,
     build_file_manifest,
@@ -158,6 +160,26 @@ def _copy_local(
         )
 
 
+async def _owned[**P](
+    canceled: threading.Event,
+    write: Callable[P, None],
+    *args: P.args,
+    **kwargs: P.kwargs,
+) -> None:
+    """Run a file write in a thread and, when canceled, wait for it to stop.
+
+    Otherwise a second attempt could share the folder with the first one's
+    abandoned writer.
+    """
+    task = asyncio.ensure_future(asyncio.to_thread(write, *args, **kwargs))
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        canceled.set()
+        await asyncio.wait({task})
+        raise
+
+
 def _append(path: Path, chunk: bytes) -> None:
     """Write off the event loop: a slow disk must not stall other requests."""
     with path.open("ab") as output:
@@ -167,6 +189,7 @@ def _append(path: Path, chunk: bytes) -> None:
 async def _receive(
     transfer: LibraryTransfer,
     folder: Path,
+    canceled: threading.Event,
     on_progress: Callable[[int, int], Awaitable[None]],
 ) -> None:
     """Stream every file, resuming an interrupted one where it stopped."""
@@ -197,7 +220,7 @@ async def _receive(
                         raise LibraryTransferError(
                             f"{entry.path} is larger than offered"
                         )
-                    await asyncio.to_thread(_append, partial, chunk)
+                    await _owned(canceled, _append, partial, chunk)
                     await on_progress(done + offset + received, total)
                 if offset + received != entry.size_bytes:
                     raise OSError("the connection ended early")
@@ -219,7 +242,11 @@ async def _receive(
 
 
 def _finish(
-    offer: LibraryArtifactOffer, card: ModelCard, folder: Path, publish: Path
+    offer: LibraryArtifactOffer,
+    card: ModelCard,
+    folder: Path,
+    publish: Path,
+    canceled: threading.Event,
 ) -> None:
     """Hash what arrived, record exactly what it is, and publish it at once."""
     from skulk.download.download_utils import write_source_revision_marker
@@ -251,6 +278,11 @@ def _finish(
         file_manifest=manifest,
     )
     write_installed_card(folder, record)
+    (folder / LIBRARY_SOURCE_MARKER).touch()
+    # Hashing cannot be interrupted, so a canceled start may still get here. It
+    # must not put back a model that was since deleted or staged again.
+    if canceled.is_set():
+        raise LibraryTransferError("loading from the Library was canceled")
     publish_staged_generation(folder, publish)
 
 
@@ -292,6 +324,11 @@ async def stage_library_artifact(
         / "replacement-generations"
         / f"{destination.name}-library-{key}"
     )
+    canceled = threading.Event()
+
+    def authorized() -> bool:
+        return not canceled.is_set() and transfer.authorized()
+
     try:
         if transfer.archive is not None:
             # A local copy cannot resume part of a file, so it starts clean.
@@ -299,9 +336,7 @@ async def stage_library_artifact(
             await asyncio.to_thread(folder.mkdir, parents=True)
             await capacity_preflight(0)
             try:
-                await asyncio.to_thread(
-                    _copy_local, transfer, folder, transfer.authorized
-                )
+                await _owned(canceled, _copy_local, transfer, folder, authorized)
             except PreservationError as error:
                 if str(error) != "insufficient_space":
                     raise
@@ -309,9 +344,7 @@ async def stage_library_artifact(
                 await asyncio.to_thread(shutil.rmtree, folder, True)
                 await asyncio.to_thread(folder.mkdir, parents=True)
                 await capacity_preflight(offer.total_bytes)
-                await asyncio.to_thread(
-                    _copy_local, transfer, folder, transfer.authorized
-                )
+                await _owned(canceled, _copy_local, transfer, folder, authorized)
             await on_progress(offer.total_bytes, offer.total_bytes)
         else:
             await asyncio.to_thread(folder.mkdir, parents=True, exist_ok=True)
@@ -319,8 +352,11 @@ async def stage_library_artifact(
                 lambda: sum(p.stat().st_size for p in folder.rglob("*") if p.is_file())
             )
             await capacity_preflight(max(0, offer.total_bytes - present))
-            await _receive(transfer, folder, on_progress)
-        await asyncio.to_thread(_finish, offer, card, folder, destination)
+            await _receive(transfer, folder, canceled, on_progress)
+        await asyncio.to_thread(_finish, offer, card, folder, destination, canceled)
     except (OSError, ValueError) as error:
         raise LibraryTransferError(str(error) or type(error).__name__) from error
+    except asyncio.CancelledError:
+        canceled.set()
+        raise
     return destination

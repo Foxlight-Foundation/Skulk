@@ -20820,9 +20820,17 @@ class API:
 
         async def stream_authorized_range() -> AsyncIterator[bytes]:
             remaining = authorized.byte_count
+            permitted = authorized.grant.authorized
+            checked = time.monotonic()
             with authorized.path.open("rb") as source:
                 source.seek(authorized.start_offset)
                 while remaining:
+                    # One file can take an hour to send. Stop soon after its
+                    # owner withdraws permission, not at the next request.
+                    if permitted is not None and time.monotonic() - checked >= 5:
+                        if not await to_thread.run_sync(permitted):
+                            raise RuntimeError("artifact export permission withdrawn")
+                        checked = time.monotonic()
                     chunk = await to_thread.run_sync(
                         source.read,
                         min(1024 * 1024, remaining),
@@ -20952,6 +20960,8 @@ class API:
                             isinstance(identity, str)
                             and isinstance(digest, str)
                             and item.get("manifestComplete") is True
+                            # A Sovereign Library already keeps this copy.
+                            and item.get("fromLibrary") is not True
                         ):
                             if (
                                 not tombstone_metadata_valid

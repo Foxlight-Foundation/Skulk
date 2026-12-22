@@ -21,6 +21,7 @@ from skulk.store.library_source import (
     LibraryArtifactOffer,
     LibrarySource,
     LibraryTransfer,
+    LibraryTransferError,
 )
 from skulk.store.sovereign_library import placement_identity
 from skulk.utils.info_gatherer.net_profile import (
@@ -112,7 +113,10 @@ class PeerLibraryTransfer:
 
     async def renew(self) -> None:
         """Ask the same node again. A changed offer is refused."""
-        response = await _ask(self._base_url, self._request, self._transport)
+        try:
+            response = await _ask(self._base_url, self._request, self._transport)
+        except LibraryTransferError as error:
+            raise OSError(str(error)) from error
         if response is None or response.offer != self.offer:
             raise OSError("the Library no longer offers this copy")
         self._token = response.capability_token
@@ -123,7 +127,11 @@ async def _ask(
     request: LibraryExportRequest,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> LibraryExportResponse | None:
-    """Ask one node. Any refusal or failure means it has no usable copy."""
+    """Ask one node. No answer or a refusal means it has no such copy.
+
+    Raises:
+        LibraryTransferError: When the node has the copy but cannot read it.
+    """
     try:
         async with httpx.AsyncClient(
             timeout=_ASK_TIMEOUT, trust_env=False, transport=transport
@@ -132,6 +140,8 @@ async def _ask(
                 f"{base_url}/store/internal/library-exports",
                 json=request.model_dump(mode="json"),
             )
+        if response.status_code == 409:
+            raise LibraryTransferError("the Library copy's files cannot be read")
         if response.status_code != 200:
             return None
         return LibraryExportResponse.model_validate_json(response.content)
@@ -145,15 +155,29 @@ async def find_peer_library(
     request: LibraryExportRequest,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> PeerLibraryTransfer | None:
-    """Ask every reachable node at once and use the first that has the copy."""
+    """Ask every reachable node at once and use the first that has the copy.
+
+    Raises:
+        LibraryTransferError: When a node has the copy but cannot read it and no
+            other node offers it. The model must not be downloaded instead.
+    """
     urls = tuple(base_urls)
-    answers = await asyncio.gather(*(_ask(url, request, transport) for url in urls))
+    answers = await asyncio.gather(
+        *(_ask(url, request, transport) for url in urls), return_exceptions=True
+    )
+    failure: LibraryTransferError | None = None
     for url, answer in zip(urls, answers, strict=True):
-        if (
+        if isinstance(answer, LibraryTransferError):
+            failure = answer
+        elif isinstance(answer, BaseException):
+            raise answer
+        elif (
             answer is not None
             and answer.offer.artifact_model_id == request.artifact_model_id
         ):
             return PeerLibraryTransfer(url, request, answer, transport)
+    if failure is not None:
+        raise failure
     return None
 
 

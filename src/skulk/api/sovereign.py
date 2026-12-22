@@ -126,6 +126,8 @@ class SovereignPlacement:
         self._connection: Connection | None = None
         self._desktop: DesktopConnection | None = None
         self._operations: dict[str, tuple[InstanceId, str, float]] = {}
+        self._seen: set[InstanceId] = set()
+        """Starts the cluster has shown, so a missing one is known to have ended."""
 
     async def run(self) -> None:
         """Wait for a private local request. Missing identity never creates a grant."""
@@ -150,6 +152,7 @@ class SovereignPlacement:
         if self._connection != identity or self._desktop is None:
             self._reviews.clear()
             self._operations.clear()
+            self._seen.clear()
             self._lookup = None
             self._connection = identity
             self._desktop = DesktopConnection(
@@ -351,10 +354,14 @@ class SovereignPlacement:
             return await self._observe(operation)
         # Another view can review this card while the master is still placing
         # it. Only a fresh review after the startup deadline may try again.
-        for pending in self._operations.values():
+        for pending in tuple(self._operations.values()):
             if pending[1] == placement_id and time.monotonic() - pending[2] < 300:
                 self._operations[operation] = pending
-                return await self._observe(operation)
+                progress = await self._observe(operation)
+                if progress.state != "failed":
+                    return progress
+                # Settled: a fresh approval may start this copy again now.
+                del self._operations[operation]
         return None
 
     async def _submit(
@@ -424,12 +431,16 @@ class SovereignPlacement:
         instance_id, card_id, began = pending
         reference = digest(str(instance_id).encode())
         instance = self._api.state.instances.get(instance_id)
-        if instance is None and any(
-            failure.instance_id == instance_id
-            for failure in self._api.state.instance_failures
+        if instance is None and (
+            instance_id in self._seen
+            or any(
+                failure.instance_id == instance_id
+                for failure in self._api.state.instance_failures
+            )
         ):
             return Progress(state="failed", instance_id=reference)
         if instance is not None:
+            self._seen.add(instance_id)
             assignments = instance.shard_assignments
             shards = assignments.runner_to_shard
             if not shards or any(

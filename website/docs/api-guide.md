@@ -4609,8 +4609,11 @@ of the approved card, and the asking node. The caller's address must belong to
 exact approved copy returns `{"capability_token", "offer"}`, where `offer` lists
 the files with their sizes and SHA-256 digests. Files are then read through
 `GET /store/internal/exports/{capability_token}/{relative_path}`, which also
-rechecks the owner's permission on each read. Returns `404` when there is no such
-copy and `409` when its files cannot be read.
+rechecks the owner's permission on each read and every few seconds while a file
+is being sent. Returns `404` when there is no such
+copy and `409` when its files cannot be read; the asking node then fails the start
+instead of downloading the model. In `GET /store/storage`, such a staged copy has
+`fromLibrary: true`, and reconciliation leaves it out of Model Store.
 
 ### Internal cache export
 

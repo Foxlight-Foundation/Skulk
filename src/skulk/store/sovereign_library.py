@@ -9,6 +9,7 @@ import struct
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from foxlight_model_preservation import safefs
 from foxlight_model_preservation.archives import verify_archive_manifest
@@ -570,9 +571,22 @@ def stage_bundle(
             open_file(source, object_path(sha)) as origin,
             open_file(target, path, write=True) as output,
         ):
-            copy_exact(origin, output, size)
+            _copy_while_authorized(origin, output, size, authorized)
             output.flush()
             os.fsync(output.fileno())
+
+
+def _copy_while_authorized(
+    origin: BinaryIO, output: BinaryIO, size: int, authorized: Callable[[], bool]
+) -> None:
+    """Copy exactly ``size`` bytes, stopping soon after permission ends."""
+    remaining = size
+    while remaining:
+        if not authorized():
+            raise PreservationError("selection_changed")
+        step = min(64 * 1024 * 1024, remaining)
+        copy_exact(origin, output, step)
+        remaining -= step
 
 
 def browse_library(

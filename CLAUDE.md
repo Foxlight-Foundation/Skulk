@@ -2545,7 +2545,9 @@ Store. After a store miss and before any download, `ModelStoreDownloader` asks
 (`POST /store/internal/library-exports`), and `store/library_source.py` stages it
 as evictable cache. The receiver verifies base files against the approved card's
 bundle, and a companion's role, repository, revision and file against the card's
-own selection. Workers started without an API use `peer_library_source`. An offered copy that fails must
+own selection. Workers started without an API use `peer_library_source`. Staged
+Library copies carry `LIBRARY_SOURCE_MARKER`, and store reconciliation must skip
+them (`fromLibrary`), or it would import the copy the Library already keeps. An offered copy that fails must
 raise, never fall back to a download. `api/sovereign.py` must not depend on the
 local preservation host: only the managed Library lives there.
 

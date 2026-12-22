@@ -3,6 +3,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+import shutil
+import threading
+import time
 from collections.abc import AsyncIterator, Iterable
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,7 +16,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from foxlight_model_preservation.local_host.owner import Copy, Journal
 from foxlight_model_preservation.signing import encode_record
 from foxlight_model_preservation.storage import object_path
@@ -31,7 +36,12 @@ from skulk.shared.types.profiling import NetworkInterfaceInfo, NodeNetworkInfo
 from skulk.shared.types.state import State
 from skulk.shared.types.worker.shards import PipelineShardMetadata
 from skulk.store.config import StagingNodeConfig
-from skulk.store.installed_cards import read_installed_card
+from skulk.store.installed_cards import (
+    LIBRARY_SOURCE_MARKER,
+    InstalledFileManifestEntry,
+    build_file_manifest,
+    read_installed_card,
+)
 from skulk.store.library_source import LibraryTransfer
 from skulk.store.model_store_client import (
     ModelNotInStoreError,
@@ -41,7 +51,8 @@ from skulk.store.model_store_client import (
 )
 from skulk.store.peer_exports import ArtifactExportManager
 from skulk.store.sovereign_library import LibraryModel, browse_library
-from skulk.store.sovereign_session import Connection
+from skulk.store.sovereign_session import Connection, LibrarySession, Progress
+from skulk.store.staging_eviction import list_staged_models
 from skulk.store.tests.test_preservation import _capture
 from skulk.utils.runtime_files import private_directory, write_private
 
@@ -361,3 +372,170 @@ async def test_only_the_named_node_reads_and_only_while_approved(
     with pytest.raises(OSError, match="403"):
         _ = [c async for c in transfer.read(entry, 0)]
     assert await find_peer_library([_LIBRARY_URL], request, library.transport()) is None
+
+
+async def test_model_store_syncing_leaves_a_library_copy_alone(
+    tmp_path: Path, library: _Library
+) -> None:
+    worker, _, _ = _worker(tmp_path, library)
+    path = await worker.ensure_shard(_shard(library.model.card))
+    other = tmp_path / "worker" / "example--downloaded"
+    shutil.copytree(path, other)
+    (other / LIBRARY_SOURCE_MARKER).unlink()
+
+    staged = {
+        Path(item.directory).name: item
+        for item in list_staged_models(tmp_path / "worker")
+    }
+
+    assert staged[path.name].from_library and staged[path.name].manifest_complete
+    assert not staged[other.name].from_library
+    # Model Store's host reads this field from every node before importing.
+    assert staged[path.name].model_dump(mode="json", by_alias=True)["fromLibrary"]
+
+
+async def test_unreadable_library_files_fail_instead_of_downloading_again(
+    tmp_path: Path, library: _Library
+) -> None:
+    worker, requested, _ = _worker(tmp_path, library)
+    _, _, digest = library.model.owner_files[0]
+    (library.model.source / object_path(digest)).unlink()
+
+    with pytest.raises(ModelNotInStoreError, match="cannot be read"):
+        await worker.ensure_shard(_shard(library.model.card))
+    requested.assert_not_awaited()
+
+
+async def test_sending_stops_when_the_owner_withdraws_permission(
+    library: _Library, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    permitted = [True]
+    path = library.home / "large"
+    path.write_bytes(b"x" * (3 * 1024 * 1024))
+    entry = InstalledFileManifestEntry(
+        path="large", size_bytes=path.stat().st_size, sha256="0" * 64
+    )
+    grant = library.api._artifact_exports.issue_files(
+        {"large": (path, entry)},
+        target_node_id=str(_WORKER),
+        authorized=lambda: permitted[0],
+        lifetime_seconds=60,
+    )
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/",
+            "query_string": b"",
+            "client": (_WORKER_IP, 1),
+            "headers": [(b"x-skulk-store-node", str(_WORKER).encode())],
+        }
+    )
+    response = await library.api.read_artifact_export(grant.token, "large", request)
+    body = aiter(response.body_iterator)
+    assert len(await anext(body)) == 1024 * 1024
+
+    permitted[0] = False
+    later = time.monotonic() + 6
+    monkeypatch.setattr("skulk.api.main.time.monotonic", lambda: later)
+
+    with pytest.raises(RuntimeError, match="withdrawn"):
+        await anext(body)
+
+
+async def test_a_canceled_start_does_not_put_the_model_back(
+    tmp_path: Path, library: _Library, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker, _, _ = _worker(tmp_path, library)
+    hashing, resume = threading.Event(), threading.Event()
+    published: list[Path] = []
+
+    def slow(folder: Path) -> tuple[InstalledFileManifestEntry, ...]:
+        hashing.set()
+        assert resume.wait(10)
+        return build_file_manifest(folder)
+
+    def publish(_: Path, destination: Path) -> None:
+        published.append(destination)
+
+    monkeypatch.setattr("skulk.store.library_source.build_file_manifest", slow)
+    monkeypatch.setattr(
+        "skulk.store.model_store_client.publish_staged_generation", publish
+    )
+    start = asyncio.create_task(worker.ensure_shard(_shard(library.model.card)))
+    assert await asyncio.to_thread(hashing.wait, 10)
+    start.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start
+    resume.set()
+    marker = LIBRARY_SOURCE_MARKER
+    for _ in range(100):
+        if list((tmp_path / "worker").rglob(marker)):
+            break
+        await asyncio.sleep(0.05)
+    assert list((tmp_path / "worker").rglob(marker))
+    await asyncio.sleep(0.1)
+
+    assert not published
+
+
+async def test_a_long_start_stays_observable_and_an_ended_one_can_restart(
+    library: _Library, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = [1000.0]
+    live = Progress(state="starting", instance_id="4" * 64)
+    submitted: list[str] = []
+
+    async def place(_: LibraryModel, operation: str) -> Progress:
+        submitted.append(operation)
+        return live
+
+    async def observe(_: str) -> Progress:
+        return live
+
+    connection = Connection(installation="a" * 64, cluster_id="b" * 64, label="Test")
+    session = LibrarySession(
+        connection,
+        grant=lambda: connection,
+        locate=lambda _: library.model.owner_copy,
+        place=place,
+        observe=observe,
+        eligible=lambda _: True,
+    )
+    monkeypatch.setattr(
+        "skulk.store.sovereign_session.time",
+        SimpleNamespace(monotonic=lambda: clock[0]),
+    )
+
+    async def send(operation: str, action: str, **body: object) -> dict[str, object]:
+        message = {
+            "version": "sovereign.skulk.v1",
+            "action": action,
+            "operation_id": operation * 64,
+            **body,
+        }
+        reply = await session.exchange(json.dumps(message).encode())
+        return cast("dict[str, object]", json.loads(reply))
+
+    async def inspect(operation: str) -> dict[str, object]:
+        return await send(
+            operation,
+            "inspect",
+            cluster_id="b" * 64,
+            selection=library.model.identity.model_dump(mode="json"),
+        )
+
+    review = await inspect("1")
+    assert review["state"] == "approval_required"
+    target = review["target"]
+    assert (await send("1", "approve", target=target))["state"] == "starting"
+
+    clock[0] += 3 * 3600
+    assert (await send("1", "observe", target=target))["state"] == "starting"
+    assert (await inspect("2"))["state"] == "starting"
+
+    live = Progress(state="failed", instance_id="4" * 64)
+    assert (await inspect("3"))["state"] == "approval_required"
+    live = Progress(state="starting", instance_id="5" * 64)
+    assert (await send("3", "approve", target=target))["state"] == "starting"
+    assert submitted == ["1" * 64, "3" * 64]

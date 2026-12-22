@@ -1392,7 +1392,9 @@ async def test_sovereign_exact_copy_session(
             manifest_id=identity.manifest_id,
             cluster_id=connection.cluster_id,
         )
-        assert reopened["state"] == "unavailable"
+        # The model stopped since, so the copy can be reviewed and started again.
+        assert reopened["state"] == "available"
+        assert reopened["operation_id"] != op
     else:
         # Replay a real wire observation. The client stops polling after ready.
         assert len(observations) == 1

@@ -2006,7 +2006,12 @@ class ModelStoreDownloader(ShardDownloader):
         if self._library_source is None:
             return None
         card = owner_card or shard.model_card
-        transfer = await self._library_source(model_id, card)
+        try:
+            transfer = await self._library_source(model_id, card)
+        except LibraryTransferError as error:
+            raise ModelNotInStoreError(
+                f"The Sovereign Library copy of {model_id} could not be loaded: {error}"
+            ) from error
         if transfer is None:
             return None
         if transfer.offer.artifact_role != artifact_role:

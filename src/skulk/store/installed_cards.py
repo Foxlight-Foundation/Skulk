@@ -62,7 +62,14 @@ def installed_artifact_directory(model_id: ModelId, downloaded_path: Path) -> Pa
     return downloaded_path.parent if downloaded_path.is_file() else downloaded_path
 
 _SOURCE_REVISION_MARKER = ".skulk-source-revision"
+LIBRARY_SOURCE_MARKER = ".skulk-library-source"
+"""Marks a staged copy that came from a Sovereign Library.
+
+Store reconciliation skips these. The Library already keeps the durable copy,
+and only the owner decides whether Model Store should hold another.
+"""
 _IGNORED_MANIFEST_NAMES = {
+    LIBRARY_SOURCE_MARKER,
     ".last_used",
     ".skulk-source-revision",
     ".skulk-source-revision-staging",
