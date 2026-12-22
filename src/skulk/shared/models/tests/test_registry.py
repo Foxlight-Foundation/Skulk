@@ -2708,3 +2708,25 @@ def test_v2_facts_for_another_snapshot_fall_back_to_matching_v1(
 
     client.load_bundle(consume)
     assert streamed[0].registry_gguf_metadata is not None
+
+
+@pytest.mark.parametrize("tasks", [None, 7, "TextGeneration", {"kind": 1}])
+def test_a_malformed_tasks_value_skips_only_that_card(tasks: object) -> None:
+    """A shape a validator cannot even iterate is still confined to its card."""
+    payload = _with_second_card(
+        cast("dict[str, object]", json.loads(_catalog_payload())),
+        f"card_{'m' * 52}",
+        "org/malformed-tasks",
+        tasks=tasks,
+    )
+    payload = _with_second_card(payload, f"card_{'n' * 52}", "org/after-it")
+
+    loaded, warnings = _load_with_warnings(
+        RegistryCatalog.model_validate(payload, strict=False)
+    )
+
+    assert [str(card.model_id) for card in loaded] == [
+        "org/multi-gguf@q4-k-m",
+        "org/after-it",
+    ]
+    assert any("card_" + "m" * 52 in line and "skipped" in line for line in warnings)

@@ -479,11 +479,15 @@ def _build_registry_model_card(
             f"this build cannot validate it ({problems})",
         )
         return None
-    except ValueError as error:
+    except (ValueError, TypeError, KeyError, AttributeError) as error:
+        # A malformed field can also surface as a type or lookup error from a
+        # validator that iterates or indexes it (``tasks: null``, for
+        # example). Any of these is confined to this card's signed body.
         _warn_card_floor_once(
             "registry-invalid",
             envelope.card_id,
-            f"signed registry card {envelope.card_id} ({alias}) is skipped: {error}",
+            f"signed registry card {envelope.card_id} ({alias}) is skipped: "
+            f"{type(error).__name__}: {str(error)[:300]}",
         )
         return None
     if card is not None:
@@ -508,7 +512,7 @@ def _build_registry_model_card_with_usable_evidence(
         return _build_registry_model_card_checked(
             snapshot_id, envelope, metadata, header_evidence
         )
-    except ValueError:
+    except (ValueError, TypeError, KeyError, AttributeError):
         if header_evidence is None:
             raise
     card = _build_registry_model_card_checked(snapshot_id, envelope, metadata, None)
