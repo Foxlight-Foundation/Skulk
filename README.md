@@ -55,7 +55,7 @@ desktop control for starting the node, opening the dashboard, and viewing logs.
 
 **Apple Silicon macOS 15 or newer:**
 
-[Download the signed and notarized Skulk 2.5.1 DMG](https://releases.foxlight.ai/desktop/macos/2.5.1/5/Skulk-2.5.1-5-macOS-arm64.dmg), or install with Homebrew:
+[Download the signed and notarized Skulk 2.6.0 DMG](https://releases.foxlight.ai/desktop/macos/2.6.0/7/Skulk-2.6.0-7-macOS-arm64.dmg), or install with Homebrew:
 
 ```bash
 brew install --cask Foxlight-Foundation/skulk/skulk
