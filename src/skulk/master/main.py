@@ -3961,6 +3961,7 @@ class Master:
             command = PlaceInstance(
                 model_card=card,
                 sharding=intent.sharding,
+                require_sovereign_copy=intent.require_sovereign_copy,
                 instance_meta=intent.instance_meta,
                 min_nodes=intent.min_nodes,
                 excluded_nodes=sorted(excluded),
@@ -4179,6 +4180,7 @@ class Master:
             command = PlaceInstance(
                 model_card=card,
                 sharding=intent.sharding,
+                require_sovereign_copy=intent.require_sovereign_copy,
                 instance_meta=intent.instance_meta,
                 min_nodes=intent.min_nodes,
                 # Only the machines it ran on are searched: every other node

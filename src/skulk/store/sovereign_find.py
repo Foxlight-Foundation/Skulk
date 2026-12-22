@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -97,6 +98,9 @@ class SovereignFind:
         self._destination = destination
         self._setup_lock = setup_lock
         self._saving = asyncio.Lock()
+        # A timed-out observation can still be finishing a reattachment.
+        # Serialize the actual settings write with review and admission.
+        self._binding = threading.Lock()
         self._home = root.absolute() / "sovereign-find"
         self._owner: LocalOwner | None = None
         self._gate = asyncio.Lock()
@@ -188,11 +192,14 @@ class SovereignFind:
     async def library_home(self) -> Path:
         """Refresh a remounted current Library before inventory or placement."""
         if not self._saving.locked() and not self._closing:
-            async with self._saving:
-                await self._work.run(self._reconnect)
+            await self._work.probe("library-reconnect", self._reconnect, None)
         return self._home
 
     def _reconnect(self) -> None:
+        with self._binding:
+            self._refresh_binding()
+
+    def _refresh_binding(self) -> None:
         if not self._home.is_dir():
             return
         library = Library(self._home)
@@ -257,6 +264,12 @@ class SovereignFind:
 
     def _save(self, owner: LocalOwner, request: FindRequest) -> dict[str, JsonValue]:
         """Bind each review to its actual destination without exposing host paths."""
+        with self._binding:
+            return self._save_bound(owner, request)
+
+    def _save_bound(
+        self, owner: LocalOwner, request: FindRequest
+    ) -> dict[str, JsonValue]:
         if request.action == "start":
             key = request.owner_id, str(request.input.get("plan_id"))
             review = self._reviews.get(key)

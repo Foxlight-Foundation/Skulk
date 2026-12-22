@@ -7,6 +7,7 @@ module imports ``State``.
 
 from datetime import datetime
 from ipaddress import ip_address
+from operator import not_
 from typing import cast
 from uuid import UUID
 
@@ -97,6 +98,11 @@ class PlacementIntent(FrozenModel):
     """One ordinary placement as the operator asked for it, free of live IDs."""
 
     model_id: ModelId = Field(description="Model to place again.")
+    require_sovereign_copy: bool = Field(
+        default=False,
+        exclude_if=not_,
+        description="Require the approved Sovereign Library copy again on recovery.",
+    )
     sharding: Sharding = Field(description="Sharding strategy it was placed with.")
     instance_meta: InstanceMeta = Field(description="Serving topology it used.")
     min_nodes: int = Field(ge=1, description="Width: how many machines it spanned.")

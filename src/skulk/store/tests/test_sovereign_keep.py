@@ -1,6 +1,8 @@
 """Keep a copy uses the enrolled private Library, even on existing hosts."""
 
+import asyncio
 import os
+import threading
 from pathlib import Path
 
 import pytest
@@ -214,4 +216,34 @@ async def test_existing_enrollment_without_marker(
             await host.default_location(selected)
         assert marker.read_text() == selected
     finally:
+        await host.close()
+
+
+async def test_progress_does_not_wait_for_slow_source_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both source slots can be occupied while the owner reads download progress."""
+    host = empty_host(tmp_path)
+    waiting = threading.Barrier(3, timeout=10)
+    release = threading.Event()
+
+    def slow(
+        _owner: LocalOwner, _action: str, _body: dict[str, JsonValue]
+    ) -> dict[str, JsonValue]:
+        waiting.wait()
+        assert release.wait(timeout=10)
+        return {}
+
+    monkeypatch.setattr(LocalOwner, "control", slow)
+    tasks = [
+        asyncio.create_task(host.find.request(request("hub-search", query="Qwen")))
+        for _ in range(2)
+    ]
+    try:
+        await asyncio.to_thread(waiting.wait)
+        page = await asyncio.wait_for(host.find.request(request("find-page")), 2)
+        assert page["jobs"] == []
+    finally:
+        release.set()
+        await asyncio.gather(*tasks)
         await host.close()

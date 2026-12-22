@@ -380,7 +380,7 @@ async def test_purge_all_unregisters_only_companion_artifact_alias(
     assert not companion_directory.exists()
 
 
-async def test_sovereign_request_cannot_probe_a_direct_downloader() -> None:
+async def test_sovereign_request_cannot_probe_a_direct_downloader(tmp_path: Path) -> None:
     _command_send, command_receive = channel[ForwarderDownloadCommand]()
     event_send, _event_receive = channel[Event]()
     telemetry_send, _telemetry_receive = channel[NodeTelemetry]()
@@ -392,7 +392,21 @@ async def test_sovereign_request_cannot_probe_a_direct_downloader() -> None:
         telemetry_sender=telemetry_send,
     )
     shard = _make_shard().model_copy(update={"require_sovereign_copy": True})
+    (tmp_path / "config.json").write_text("{}")
+    coordinator.download_status[MODEL_ID] = DownloadCompleted(
+        shard_metadata=_make_shard(), node_id=NODE_ID,
+        total=Memory(), model_directory=str(tmp_path),
+    )
+    active = anyio.CancelScope()
+    coordinator.active_downloads[MODEL_ID] = active
+    await coordinator._start_download(shard)
+    assert not active.cancel_called
+    assert coordinator._pending_download_starts.pop(MODEL_ID) == shard
+    del coordinator.active_downloads[MODEL_ID]
     with patch.object(
+        coordinator, "_resolve_or_refresh_complete_artifact",
+        new=AsyncMock(side_effect=AssertionError("used generic installed files")),
+    ), patch.object(
         coordinator.shard_downloader, "get_shard_download_status_for_shard",
         new=AsyncMock(side_effect=AssertionError("contacted the Hub")),
     ):

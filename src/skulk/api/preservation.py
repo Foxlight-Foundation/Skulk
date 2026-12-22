@@ -82,7 +82,7 @@ def create_preservation_router(
     @router.post(
         "/find",
         summary="Find and save exact Sovereign copies",
-        description="Local operator only. Search permitted sources, review a private download, start that exact selection, or observe and cancel work. Start requires a fresh review from the same owner. No arbitrary host paths, credentials or share controls.",
+        description="Local operator only. Search permitted sources, review a private download, start that exact selection, or observe and cancel work. Plan returns the selected private Library location_id. Start requires a fresh review from the same owner at that location. Review again on storage_review_changed. No arbitrary host paths, credentials or share controls.",
     )
     async def find(request: Request, control: FindRequest) -> dict[str, JsonValue]:
         owner = await host(request)
