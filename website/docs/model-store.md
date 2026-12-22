@@ -139,8 +139,10 @@ complete manifest still validate.
 An operator store deletion writes a durable alias tombstone before removing
 the canonical generation. Reconciliation continues to report any node caches
 that missed the best-effort eviction, but it will not import the deleted base
-artifact or companions owned by that base card. The tombstone remains through
-restarts; a later explicit, successfully completed store download clears it.
+artifact or companions owned by that base card. A music component that no other
+stored model needs is not imported either, whichever of its two names a node
+cached it under. The tombstone remains through restarts; a later explicit,
+successfully completed store download clears it.
 
 ### GGUF repositories download only the pinned quantization
 
