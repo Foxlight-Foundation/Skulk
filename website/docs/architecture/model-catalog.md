@@ -148,17 +148,26 @@ root as a copy rather than a symbolic link so Windows accounts can use it).
   them, and every later shipped root travels in a proof's root chain, held to
   the shipped bytes (`check_root_chain_against_shipped`).
 - **The catalog target.** It downloads the complete `v1/catalog.json` target.
-  The catalog is checked as a whole (`registry_model_cards`): the metadata must
-  cover exactly the card set, aliases must be unique, and each envelope's
-  revision, selected file, quantization and bundle must agree with the card
-  body inside it. Any such disagreement refuses the whole snapshot, because it
-  means a corrupt or mis-signed publication.
-- **Per-card vocabulary skips.** A card that fails only because it carries a
-  section, field or task this build does not know is skipped with a warning,
-  and the rest of the catalog loads. Without this, the first card of a new
-  kind would take the whole catalog away from every older node. The bundle
+  TUF verifies the whole file, so a fault inside one card is a publisher bug
+  or a newer format, not tampering. Only two things refuse a snapshot: a
+  target that fails TUF verification, and a file that is not a catalog at all
+  (not an object, no card list, no metadata object, an invalid header). A
+  top-level field this build does not know is ignored.
+- **Every card stands alone.** Each card is checked on its own
+  (`parse_signed_catalog`, the streaming refresh, `registry_model_cards`): its
+  envelope must parse, it must have provenance metadata, its ID and alias must
+  not repeat an earlier card's, and its envelope's revision, selected file,
+  quantization and bundle must agree with the card body. A card that fails is
+  left out with one warning per process, and every other card loads. Leaving a
+  card out is the safe direction; refusing the snapshot would take every model
+  away from every node. A card that fails only because it carries a section,
+  field or task this build does not know is skipped the same way. The bundle
   agreement check runs on the raw card body first, so a skipped card cannot
   hide a mismatched bundle.
+- **Nothing readable keeps the old catalog.** A new snapshot whose cards this
+  build can read none of means the feed and this release no longer share a
+  format. The client refuses it (`_refuse_unreadable_snapshot`) and keeps its
+  last-known-good catalog rather than replacing it with an empty one.
 - **The version floor.** A card whose `min_skulk_version` is above the running
   release is treated as absent and logged once (`card_requires_newer_skulk`).
   A pre-release or development build counts as its release, and a build whose
@@ -196,7 +205,7 @@ The same refresh also reads three auxiliary signed targets:
 
 | Target | What it holds | If absent or unavailable |
 |---|---|---|
-| `v1/gguf-metadata.json` | Header facts read from each signed GGUF file (below) | Absent: cards load without header evidence. Listed but failing to download or verify: the whole refresh fails (see below) |
+| `v2/gguf-metadata.json`, then `v1/gguf-metadata.json` | Header facts read from each signed GGUF file (below) | Absent or unreadable: cards load without header evidence. Listed but failing TUF verification: the refresh fails (see below) |
 | `v1/engine-support.json` | The engine-support matrix: which engines implement which architecture and artifact format, plus qualification records | Its own 30-day cache; placement falls back to card-declared engines |
 | `v1/advisories.json` | Warn-only security notices | An empty list; the previous notices stay in memory |
 
@@ -204,22 +213,34 @@ Each has its own hash-bound cache. The support matrix and the GGUF metadata
 must carry the same version as the signed `targets` role that delivered them,
 so a stale file cannot be paired with newer metadata.
 
-The GGUF metadata is fetched inside the catalog refresh, so when the registry
-lists it and it then fails to download, parse or match the `targets` version,
-the refresh fails as a whole. The node keeps serving its last-known-good
-catalog; a node that has none yet has no signed catalog until a refresh
-succeeds. A listed signed file that will not verify is treated as a fault, not
-skipped.
+The GGUF metadata is fetched inside the catalog refresh. A listed target whose
+bytes fail TUF verification is a transport or signing fault and fails the
+refresh, so the node keeps its last-known-good catalog. Anything else costs
+only evidence: a verified target this build cannot interpret, or whose version
+does not match the signed `targets` role, falls back from `v2` to `v1` and then
+to no evidence, and an entry this build cannot read or that names another
+artifact is dropped alone. A card without header evidence loads with its own
+declared geometry, and memory admission treats anything still unknown
+conservatively.
 
 ### GGUF header evidence
 
 A hybrid GGUF model's base configuration can miscount its layers (it can omit
 an embedded multi-token-prediction block, for example), and placement needs
 the real attention and recurrent layer counts. The registry therefore
-publishes a separate `v1/gguf-metadata.json` target (`RegistryGgufMetadata` in
+publishes a separate header-facts target (`RegistryGgufMetadata` in
 `shared/models/registry_gguf_metadata.py`) holding a bounded set of integer
-header fields read from each signed GGUF file, with a digest of the header
-area.
+header fields read from each signed GGUF file, with a digest and the size of
+the header area.
+
+- **Two addresses.** `v2/gguf-metadata.json` carries every entry.
+  `v1/gguf-metadata.json` stays at its original address for releases that
+  predate the v2 reader. Those releases cap the recorded header size at
+  16 MiB and refuse the whole catalog over one larger entry, so the registry
+  leaves such entries out of `v1`; those releases list the card without its
+  header facts. The size is descriptive evidence Skulk never allocates from,
+  so the v2 reader has no cap: large vocabularies put real headers well past
+  16 MiB.
 
 - **Bound to one exact artifact.** Before the facts are used, the target's
   snapshot ID must equal the catalog's, and each entry's card ID, repository,
@@ -623,10 +644,10 @@ only if its event is still in the retained tail the node replays.
 - **The store's generation is the cluster's installed truth.** Every node uses
   the store's card for an alias the store holds, so nodes cannot disagree
   about a model's card and refuse each other's launches.
-- **Catalog integrity is atomic; vocabulary is per card.** A snapshot whose
-  envelopes and cards disagree is refused whole; a card that only uses
-  vocabulary this build does not know is skipped alone, so a new kind of model
-  never takes the catalog away from older nodes.
+- **Catalog integrity is per card.** TUF authenticates the snapshot; a card
+  whose envelope and body disagree, that fails validation, or that uses
+  vocabulary this build does not know is skipped alone, so one bad entry or a
+  new kind of model never takes the catalog away from any node.
 - **Everything executable is pinned.** Base artifacts and every separately
   hosted companion carry full revisions, so authorizing a card authorizes
   exact bytes, not whatever a repository serves later.

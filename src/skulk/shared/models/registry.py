@@ -3,11 +3,11 @@
 import hashlib
 import json
 import re
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sized
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal, Self, cast
+from typing import Any, Final, Literal, Self, cast
 
 import msgspec
 from filelock import FileLock
@@ -16,11 +16,13 @@ from filelock import FileLock
 # ordinary Windows account may not create. This subclass writes a copy there
 # and is python-tuf's own client everywhere else.
 from foxlight_model_preservation.tuf_client import TufUpdater as Updater
+from loguru import logger
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
     PrivateAttr,
+    ValidationError,
     field_validator,
     model_validator,
 )
@@ -29,6 +31,7 @@ from tuf.ngclient.urllib3_fetcher import Urllib3Fetcher
 from skulk.shared.models.registry_gguf_metadata import (
     RegistryGgufArtifactMetadata,
     RegistryGgufMetadata,
+    parse_registry_gguf_metadata,
 )
 
 EMBEDDED_REGISTRY_ROOT = Path(__file__).with_name("model_registry_root.json")
@@ -44,6 +47,38 @@ EMBEDDED_REGISTRY_ROOT_HISTORY: tuple[Path, ...] = (
     EMBEDDED_REGISTRY_ROOT,
 )
 """Every registry root version this release ships, oldest first and consecutive."""
+
+GGUF_METADATA_TARGETS: Final = ("v2/gguf-metadata.json", "v1/gguf-metadata.json")
+"""Signed header-facts targets, newest first.
+
+``v2`` carries every entry the registry publishes. ``v1`` stays at its
+original address for releases that predate this reader, so the registry can
+leave out of it the entries those releases cannot parse without withdrawing
+any model.
+"""
+
+_SKIP_WARNING_LIMIT: Final = 4096
+_skip_warnings: set[str] = set()
+"""Skip reasons already logged, so the periodic refresh reports each once."""
+
+
+def _warn_skip_once(message: str) -> None:
+    """Log one skipped card or entry the first time this process sees it."""
+    if message in _skip_warnings:
+        return
+    if len(_skip_warnings) >= _SKIP_WARNING_LIMIT:
+        _skip_warnings.clear()
+    _skip_warnings.add(message)
+    logger.warning(message)
+
+
+def _validation_fields(error: ValidationError) -> str:
+    """Name the fields a validation error refers to, without their values."""
+    return ", ".join(
+        ".".join(str(part) for part in item["loc"]) or "entry"
+        for item in error.errors()
+    )
+
 
 REGISTRY_PROOF_ANCHOR = EMBEDDED_REGISTRY_ROOT_HISTORY[0]
 """Root that preservation registry proofs are anchored at.
@@ -409,23 +444,51 @@ class RegistryCatalog(BaseModel):
         return self._gguf_metadata
 
     def with_gguf_metadata(self, metadata: RegistryGgufMetadata | None) -> Self:
-        """Bind auxiliary evidence without modifying canonical catalog bytes."""
+        """Bind auxiliary evidence without modifying canonical catalog bytes.
+
+        Evidence that does not belong to this catalog is ignored, never
+        fatal: a file for another snapshot binds nothing, and an entry whose
+        artifact identity disagrees with its card is dropped, so that card
+        loads without header-derived geometry like any card the registry has
+        not measured.
+        """
         if metadata is not None:
             if metadata.snapshot_id != self.snapshot_id:
-                raise ValueError("GGUF metadata catalog snapshot mismatch")
-            cards = {card.card_id: card for card in self.cards}
-            for card_id, entry in metadata.artifacts.items():
-                card = cards.get(card_id)
-                if card is None or (
-                    card.artifact.format != "gguf"
-                    or entry.repository != card.artifact.repository
-                    or entry.revision != card.artifact.revision
-                    or entry.selected_file != card.artifact.selected_file
-                ):
-                    raise ValueError("GGUF metadata artifact identity mismatch")
+                _warn_skip_once(
+                    f"signed GGUF header facts for snapshot {metadata.snapshot_id} "
+                    f"do not belong to catalog {self.snapshot_id} and are ignored"
+                )
+                metadata = None
+            else:
+                cards = {card.card_id: card for card in self.cards}
+                kept = {
+                    card_id: entry
+                    for card_id, entry in metadata.artifacts.items()
+                    if card_id in cards and _evidence_matches(cards[card_id], entry)
+                }
+                for card_id in metadata.artifacts.keys() - kept.keys():
+                    _warn_skip_once(
+                        f"signed GGUF header facts for {card_id} in "
+                        f"{self.snapshot_id} do not match a GGUF card there and "
+                        "are ignored"
+                    )
+                if len(kept) != len(metadata.artifacts):
+                    metadata = metadata.model_copy(update={"artifacts": kept})
         copied = self.model_copy()
         copied._gguf_metadata = metadata
         return copied
+
+
+def _evidence_matches(
+    card: RegistryCard, evidence: RegistryGgufArtifactMetadata
+) -> bool:
+    """Whether header facts were read from exactly this card's artifact."""
+    return (
+        card.artifact.format == "gguf"
+        and evidence.repository == card.artifact.repository
+        and evidence.revision == card.artifact.revision
+        and evidence.selected_file == card.artifact.selected_file
+    )
 
 
 class RegistryAdvisory(BaseModel):
@@ -671,9 +734,13 @@ class _TrustedTargetsMetadataVersion(BaseModel):
 
 
 class _RegistryCatalogHeader(BaseModel):
-    """Top-level catalog fields validated before streaming cards one by one."""
+    """Top-level catalog fields validated before streaming cards one by one.
 
-    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+    A top-level field this build does not know is ignored: the registry adds
+    fields over time, and one must never take the catalog from older nodes.
+    """
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="ignore")
 
     schema_version: Literal[2]
     snapshot_id: str = Field(min_length=1, max_length=120)
@@ -919,78 +986,40 @@ class TufRegistryClient:
     @staticmethod
     def _stream_catalog_payload(
         payload: bytes,
-        gguf_metadata: RegistryGgufMetadata | None,
+        gguf_metadata_for: Callable[[str], RegistryGgufMetadata | None],
         stream_consumer: Callable[[str, Iterable[StreamedCatalogCard]], object],
     ) -> str:
-        """Validate catalog header and stream cards without holding all models at once."""
-        raw_obj = cast(object, msgspec.json.decode(payload))
-        if not isinstance(raw_obj, dict):
-            raise ValueError("signed catalog root must be a JSON object")
-        raw = cast(dict[str, object], raw_obj)
-        raw_cards = raw.pop("cards", None)
-        raw_metadata = raw.pop("card_metadata", None)
-        header = _RegistryCatalogHeader.model_validate(raw, strict=False)
-        if not isinstance(raw_cards, list):
-            raise ValueError("signed catalog cards must be a list")
-        if not isinstance(raw_metadata, dict):
-            raise ValueError("signed catalog card_metadata must be an object")
-        raw_cards_list = cast(list[object], raw_cards)
-        raw_metadata_map = cast(dict[str, object], raw_metadata)
+        """Validate the catalog header and stream every card this build can read.
 
+        Only the file's structure decides whether the catalog is usable. A
+        card whose envelope, provenance or header facts cannot be read is
+        skipped with a warning, so one bad entry never empties the catalog.
+
+        Args:
+            payload: Verified catalog bytes.
+            gguf_metadata_for: Supplies header facts for the catalog's
+                snapshot, which is known only once the header is decoded.
+            stream_consumer: Receives the snapshot ID and the readable cards.
+        """
+        header, raw_cards, raw_metadata = _decode_catalog_structure(payload)
+        published = len(raw_cards)
+        gguf_metadata = gguf_metadata_for(header.snapshot_id)
         if (
             gguf_metadata is not None
             and gguf_metadata.snapshot_id != header.snapshot_id
         ):
-            raise ValueError("GGUF metadata catalog snapshot mismatch")
-
-        expected_gguf_ids: set[str] = (
-            set(gguf_metadata.artifacts) if gguf_metadata is not None else set()
+            _warn_skip_once(
+                f"signed GGUF header facts for snapshot {gguf_metadata.snapshot_id} "
+                f"do not belong to catalog {header.snapshot_id} and are ignored"
+            )
+            gguf_metadata = None
+        accepted = stream_consumer(
+            header.snapshot_id,
+            _iter_tolerant_catalog_entries(
+                header.snapshot_id, raw_cards, raw_metadata, gguf_metadata
+            ),
         )
-        seen_card_ids: set[str] = set()
-        seen_gguf_ids: set[str] = set()
-
-        def _iter_cards() -> Iterator[StreamedCatalogCard]:
-            for idx in range(len(raw_cards_list)):
-                raw_card = raw_cards_list[idx]
-                raw_cards_list[idx] = None
-                envelope = RegistryCard.model_validate(raw_card, strict=False)
-                seen_card_ids.add(envelope.card_id)
-                raw_meta = raw_metadata_map.pop(envelope.card_id, None)
-                if raw_meta is None:
-                    raise ValueError(
-                        f"registry catalog omits provenance for {envelope.card_id}"
-                    )
-                metadata = RegistryCardMetadata.model_validate(raw_meta, strict=False)
-                header_evidence: RegistryGgufArtifactMetadata | None = None
-                if gguf_metadata is not None:
-                    header_evidence = gguf_metadata.artifacts.get(envelope.card_id)
-                    if header_evidence is not None:
-                        if (
-                            envelope.artifact.format != "gguf"
-                            or header_evidence.repository
-                            != envelope.artifact.repository
-                            or header_evidence.revision != envelope.artifact.revision
-                            or header_evidence.selected_file
-                            != envelope.artifact.selected_file
-                        ):
-                            raise ValueError("GGUF metadata artifact identity mismatch")
-                        seen_gguf_ids.add(envelope.card_id)
-                yield envelope, metadata, header_evidence
-
-            if raw_metadata_map:
-                raise ValueError(
-                    "registry catalog metadata does not match its card set"
-                )
-            if seen_gguf_ids != expected_gguf_ids:
-                raise ValueError("GGUF metadata artifact identity mismatch")
-
-        stream_consumer(header.snapshot_id, _iter_cards())
-        if raw_metadata_map:
-            raise ValueError("registry catalog metadata does not match its card set")
-        if seen_gguf_ids != expected_gguf_ids:
-            raise ValueError("GGUF metadata artifact identity mismatch")
-        if len(seen_card_ids) != len(raw_cards_list):
-            raise ValueError("registry catalog metadata does not match its card set")
+        _refuse_unreadable_snapshot(header.snapshot_id, published, accepted)
         return header.snapshot_id
 
     def _refresh_catalog_streaming(
@@ -1003,21 +1032,16 @@ class TufRegistryClient:
             raise ValueError("signed repository has no v1/catalog.json target")
         downloaded = Path(updater.download_target(target))
         payload = downloaded.read_bytes()
-        gguf_target = updater.get_targetinfo("v1/gguf-metadata.json")
-        gguf_metadata: RegistryGgufMetadata | None = None
-        if gguf_target is not None:
-            gguf_metadata = RegistryGgufMetadata.model_validate_json(
-                Path(updater.download_target(gguf_target)).read_bytes()
-            )
-            trusted_targets = _TrustedTargetsMetadataVersion.model_validate_json(
-                (self._metadata_dir / "targets.json").read_bytes(), strict=False
-            )
-            if gguf_metadata.target_version != trusted_targets.signed.version:
-                raise ValueError("GGUF metadata version does not match signed targets")
+        fetched: list[RegistryGgufMetadata | None] = []
+
+        def gguf_metadata_for(catalog_snapshot_id: str) -> RegistryGgufMetadata | None:
+            fetched.append(self._fetch_gguf_metadata(updater, catalog_snapshot_id))
+            return fetched[-1]
+
         snapshot_id = self._stream_catalog_payload(
-            payload, gguf_metadata, stream_consumer
+            payload, gguf_metadata_for, stream_consumer
         )
-        self._write_verified_gguf_cache_parts(snapshot_id, gguf_metadata)
+        self._write_verified_gguf_cache_parts(snapshot_id, fetched[-1])
         self._write_verified_cache_parts(payload, snapshot_id)
         return snapshot_id
 
@@ -1044,7 +1068,7 @@ class TufRegistryClient:
             record.snapshot_id, enforce_freshness=enforce_freshness
         )
         snapshot_id = self._stream_catalog_payload(
-            payload, gguf_metadata, stream_consumer
+            payload, lambda _snapshot_id: gguf_metadata, stream_consumer
         )
         if snapshot_id != record.snapshot_id:
             raise ValueError("last-known-good snapshot identity mismatch")
@@ -1070,11 +1094,67 @@ class TufRegistryClient:
         payload = self._gguf_metadata_path.read_bytes()
         if hashlib.sha256(payload).hexdigest() != record.sha256:
             raise ValueError("cached GGUF metadata hash mismatch")
-        return (
-            None
-            if payload == b"null"
-            else RegistryGgufMetadata.model_validate_json(payload)
-        )
+        return None if payload == b"null" else parse_registry_gguf_metadata(payload)[0]
+
+    def _fetch_gguf_metadata(
+        self, updater: Updater, catalog_snapshot_id: str
+    ) -> RegistryGgufMetadata | None:
+        """Read the newest signed header-facts target this build can use.
+
+        The targets are evidence for memory sizing, not authority over the
+        catalog. A target whose bytes fail TUF verification still fails the
+        refresh, because that is a transport or signing fault; a verified
+        target this build cannot interpret, or one bound to another targets
+        version or catalog snapshot, falls back to the older address, then to
+        no evidence. Unreadable entries are dropped one by one.
+
+        Args:
+            updater: A refreshed TUF updater.
+            catalog_snapshot_id: The catalog the facts must belong to.
+
+        Returns:
+            Header facts bound to the signed targets version and this
+            catalog, or ``None``.
+        """
+        trusted_version: int | None = None
+        for name in GGUF_METADATA_TARGETS:
+            target = updater.get_targetinfo(name)
+            if target is None:
+                continue
+            payload = Path(updater.download_target(target)).read_bytes()
+            try:
+                metadata, dropped = parse_registry_gguf_metadata(payload)
+            except ValueError as error:
+                _warn_skip_once(
+                    f"signed GGUF header facts {name} cannot be read by this build "
+                    f"and are ignored ({error})"
+                )
+                continue
+            if trusted_version is None:
+                trusted_version = _TrustedTargetsMetadataVersion.model_validate_json(
+                    (self._metadata_dir / "targets.json").read_bytes(), strict=False
+                ).signed.version
+            if metadata.target_version != trusted_version:
+                _warn_skip_once(
+                    f"signed GGUF header facts {name} carry version "
+                    f"{metadata.target_version}, not the signed targets version "
+                    f"{trusted_version}, and are ignored"
+                )
+                continue
+            if metadata.snapshot_id != catalog_snapshot_id:
+                _warn_skip_once(
+                    f"signed GGUF header facts {name} belong to snapshot "
+                    f"{metadata.snapshot_id}, not catalog {catalog_snapshot_id}, "
+                    "and are ignored"
+                )
+                continue
+            for reason in dropped:
+                _warn_skip_once(
+                    f"signed GGUF header facts for {reason} cannot be read by this "
+                    "build; that card loads without header-derived geometry"
+                )
+            return metadata
+        return None
 
     def _fetch_engine_support_from_updater(
         self, updater: Updater
@@ -1232,21 +1312,23 @@ class TufRegistryClient:
             raise ValueError("signed repository has no v1/catalog.json target")
         downloaded = Path(updater.download_target(target))
         payload = downloaded.read_bytes()
-        catalog = RegistryCatalog.model_validate_json(payload, strict=False)
-        gguf_target = updater.get_targetinfo("v1/gguf-metadata.json")
-        gguf_metadata: RegistryGgufMetadata | None = None
-        if gguf_target is not None:
-            gguf_metadata = RegistryGgufMetadata.model_validate_json(
-                Path(updater.download_target(gguf_target)).read_bytes()
-            )
-            trusted_targets = _TrustedTargetsMetadataVersion.model_validate_json(
-                (self._metadata_dir / "targets.json").read_bytes(), strict=False
-            )
-            if gguf_metadata.target_version != trusted_targets.signed.version:
-                raise ValueError("GGUF metadata version does not match signed targets")
-        catalog = catalog.with_gguf_metadata(gguf_metadata)
+        catalog, published = _parse_signed_catalog_counted(payload)
+        catalog = catalog.with_gguf_metadata(
+            self._fetch_gguf_metadata(updater, catalog.snapshot_id)
+        )
+        accepted: object = len(catalog.cards)
         if catalog_validator is not None:
-            catalog_validator(catalog)
+            accepted = catalog_validator(catalog)
+        # The envelope parse may already have skipped cards the consumer
+        # never saw, so the smaller count is what this build can serve.
+        consumer_count = _accepted_count(accepted)
+        _refuse_unreadable_snapshot(
+            catalog.snapshot_id,
+            published,
+            len(catalog.cards)
+            if consumer_count is None
+            else min(consumer_count, len(catalog.cards)),
+        )
         self._write_verified_gguf_cache(catalog)
         self._write_verified_cache(payload, catalog)
         return catalog
@@ -1295,9 +1377,7 @@ class TufRegistryClient:
         if hashlib.sha256(payload).hexdigest() != record.sha256:
             raise ValueError("cached GGUF metadata hash mismatch")
         return catalog.with_gguf_metadata(
-            None
-            if payload == b"null"
-            else RegistryGgufMetadata.model_validate_json(payload)
+            None if payload == b"null" else parse_registry_gguf_metadata(payload)[0]
         )
 
     def _write_verified_cache(self, payload: bytes, catalog: RegistryCatalog) -> None:
@@ -1361,7 +1441,7 @@ class TufRegistryClient:
         payload = self._last_known_good_path.read_bytes()
         if hashlib.sha256(payload).hexdigest() != record.sha256:
             raise ValueError("last-known-good registry catalog hash mismatch")
-        catalog = RegistryCatalog.model_validate_json(payload, strict=False)
+        catalog = parse_signed_catalog(payload)
         if catalog.snapshot_id != record.snapshot_id:
             raise ValueError("last-known-good snapshot identity mismatch")
         catalog = self._attach_cached_gguf_metadata(
@@ -1417,3 +1497,187 @@ class TufRegistryClient:
         temporary = path.with_name(f".{path.name}.tmp")
         temporary.write_bytes(payload)
         temporary.replace(path)
+
+
+def _decode_catalog_structure(
+    payload: bytes,
+) -> tuple[_RegistryCatalogHeader, list[object], dict[str, object]]:
+    """Validate what the whole catalog depends on: its shape and header.
+
+    Raises:
+        ValueError: When the payload is not a catalog at all. This is the
+            only content failure that refuses a verified snapshot.
+    """
+    raw_obj = cast(object, msgspec.json.decode(payload))
+    if not isinstance(raw_obj, dict):
+        raise ValueError("signed catalog root must be a JSON object")
+    raw = cast(dict[str, object], raw_obj)
+    raw_cards = raw.pop("cards", None)
+    raw_metadata = raw.pop("card_metadata", None)
+    header = _RegistryCatalogHeader.model_validate(raw, strict=False)
+    if not isinstance(raw_cards, list):
+        raise ValueError("signed catalog cards must be a list")
+    if not isinstance(raw_metadata, dict):
+        raise ValueError("signed catalog card_metadata must be an object")
+    return header, cast(list[object], raw_cards), cast(dict[str, object], raw_metadata)
+
+
+def _raw_card_label(raw_card: object, index: int) -> str:
+    """Name a card that may not parse: its ID when it has one, else its position."""
+    if isinstance(raw_card, dict):
+        card_id = cast(dict[str, object], raw_card).get("card_id")
+        if isinstance(card_id, str) and len(card_id) <= 64:
+            return card_id
+    return f"#{index}"
+
+
+def _iter_tolerant_catalog_entries(
+    snapshot_id: str,
+    raw_cards: list[object],
+    raw_metadata: dict[str, object],
+    gguf_metadata: RegistryGgufMetadata | None,
+) -> Iterator[StreamedCatalogCard]:
+    """Yield every card this build can read, skipping the rest with a warning.
+
+    The snapshot is authenticated as a whole by TUF, so a card that fails
+    here is a publisher fault or a newer format, not tampering. Leaving it
+    out is the safe direction; refusing the snapshot would take every other
+    model away from every node reading the feed. Releases the raw list
+    entries as they go, so a large catalog is never held twice.
+    """
+    seen_card_ids: set[str] = set()
+    matched_evidence: set[str] = set()
+    for index in range(len(raw_cards)):
+        raw_card = raw_cards[index]
+        raw_cards[index] = None
+        label = _raw_card_label(raw_card, index)
+        try:
+            envelope = RegistryCard.model_validate(raw_card, strict=False)
+        except ValidationError as error:
+            _warn_skip_once(
+                f"signed registry card {label} in {snapshot_id} is skipped: its "
+                f"envelope cannot be read ({_validation_fields(error)})"
+            )
+            continue
+        if envelope.card_id in seen_card_ids:
+            _warn_skip_once(
+                f"signed registry card {envelope.card_id} appears more than once "
+                f"in {snapshot_id}; only its first entry is used"
+            )
+            continue
+        seen_card_ids.add(envelope.card_id)
+        raw_meta = raw_metadata.pop(envelope.card_id, None)
+        if raw_meta is None:
+            _warn_skip_once(
+                f"signed registry card {envelope.card_id} in {snapshot_id} is "
+                "skipped: the catalog has no provenance for it"
+            )
+            continue
+        try:
+            metadata = RegistryCardMetadata.model_validate(raw_meta, strict=False)
+        except ValidationError as error:
+            _warn_skip_once(
+                f"signed registry card {envelope.card_id} in {snapshot_id} is "
+                f"skipped: its provenance cannot be read ({_validation_fields(error)})"
+            )
+            continue
+        header_evidence: RegistryGgufArtifactMetadata | None = None
+        if gguf_metadata is not None:
+            candidate = gguf_metadata.artifacts.get(envelope.card_id)
+            if candidate is not None:
+                matched_evidence.add(envelope.card_id)
+                if _evidence_matches(envelope, candidate):
+                    header_evidence = candidate
+                else:
+                    _warn_skip_once(
+                        f"signed GGUF header facts for {envelope.card_id} in "
+                        f"{snapshot_id} do not match its artifact and are ignored"
+                    )
+        yield envelope, metadata, header_evidence
+    if raw_metadata:
+        _warn_skip_once(
+            f"{len(raw_metadata)} provenance entries in {snapshot_id} name no "
+            "card and are ignored"
+        )
+    if gguf_metadata is not None:
+        orphaned = len(gguf_metadata.artifacts.keys() - matched_evidence)
+        if orphaned:
+            _warn_skip_once(
+                f"{orphaned} signed GGUF header entries in {snapshot_id} name no "
+                "readable card and are ignored"
+            )
+
+
+def _accepted_count(accepted: object) -> int | None:
+    """Read how many cards a consumer accepted, when it says.
+
+    Production consumers return the staged count; list-building consumers
+    return the cards. Anything else reports nothing.
+    """
+    if isinstance(accepted, bool):
+        return None
+    if isinstance(accepted, int):
+        return accepted
+    if isinstance(accepted, Sized):
+        return len(accepted)
+    return None
+
+
+def _refuse_unreadable_snapshot(
+    snapshot_id: str, published: int, accepted: object
+) -> None:
+    """Keep the last good catalog when a new snapshot has nothing this build reads.
+
+    Per-card skipping protects a catalog from its bad entries. A snapshot
+    whose every card is unreadable is different: it means this build and the
+    feed no longer share a format, and replacing a working catalog with an
+    empty one would remove every signed model at once. Raising here sends the
+    caller to its last-known-good copy.
+
+    Raises:
+        ValueError: When cards were published and none was accepted.
+    """
+    count = _accepted_count(accepted)
+    if published > 0 and count == 0:
+        raise ValueError(
+            f"none of the {published} cards in signed snapshot {snapshot_id} "
+            "can be read by this build"
+        )
+
+
+def parse_signed_catalog(payload: bytes) -> RegistryCatalog:
+    """Parse a verified catalog target, keeping every card this build can read.
+
+    Args:
+        payload: TUF-verified ``v1/catalog.json`` bytes.
+
+    Returns:
+        A catalog of the readable cards and their provenance.
+
+    Raises:
+        ValueError: When the payload is not a catalog at all.
+    """
+    return _parse_signed_catalog_counted(payload)[0]
+
+
+def _parse_signed_catalog_counted(payload: bytes) -> tuple[RegistryCatalog, int]:
+    """Parse a verified catalog and report how many cards it published."""
+    header, raw_cards, raw_metadata = _decode_catalog_structure(payload)
+    published = len(raw_cards)
+    cards: list[RegistryCard] = []
+    card_metadata: dict[str, RegistryCardMetadata] = {}
+    for envelope, metadata, _ in _iter_tolerant_catalog_entries(
+        header.snapshot_id, raw_cards, raw_metadata, None
+    ):
+        cards.append(envelope)
+        card_metadata[envelope.card_id] = metadata
+    catalog = RegistryCatalog(
+        schema_version=header.schema_version,
+        snapshot_id=header.snapshot_id,
+        generated_at=header.generated_at,
+        published_by=header.published_by,
+        note=header.note,
+        cards=tuple(cards),
+        card_metadata=card_metadata,
+    )
+    return catalog, published

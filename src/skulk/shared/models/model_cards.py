@@ -363,7 +363,7 @@ reports each skipped card once instead of on every pass."""
 
 
 def _warn_card_floor_once(source: str, identity: str, message: str) -> None:
-    """Log one floor skip the first time this source reports this card."""
+    """Log one card skip (a version floor or an invalid signed card) once per source."""
     key = (source, identity)
     if key in _card_floor_warnings:
         return
@@ -432,10 +432,111 @@ def _build_registry_model_card(
     header_evidence: RegistryGgufArtifactMetadata | None,
     aliases: set[ModelId],
 ) -> "ModelCard | None":
+    """Build one runtime card from a signed entry, or skip it with a warning.
+
+    The snapshot is authenticated as a whole, so a card whose body disagrees
+    with its envelope, fails validation, or reuses an alias an earlier card
+    already holds is a publisher fault confined to that card. It is left out
+    (the safe direction) and every other card still loads; refusing the
+    snapshot would take the whole catalog away from every node.
+
+    Args:
+        snapshot_id: Signed snapshot the entry came from.
+        envelope: The card's signed envelope.
+        metadata: The card's signed provenance metadata.
+        header_evidence: Matching signed GGUF header facts, if any.
+        aliases: Aliases already taken by earlier cards; updated on success.
+
+    Returns:
+        The runtime card, or ``None`` when it is skipped.
+    """
     alias = ModelId(envelope.alias)
     if alias in aliases:
-        raise ValueError(f"signed registry contains duplicate alias {alias}")
-    aliases.add(alias)
+        _warn_card_floor_once(
+            "registry-invalid",
+            envelope.card_id,
+            f"signed registry card {envelope.card_id} is skipped: an earlier "
+            f"card in {snapshot_id} already uses the alias {alias}",
+        )
+        return None
+    try:
+        card = _build_registry_model_card_with_usable_evidence(
+            snapshot_id, envelope, metadata, header_evidence
+        )
+    except ValidationError as error:
+        # Card content is public signed data, so the validator's own words
+        # are safe to log; each is bounded so one card cannot flood the log.
+        problems = "; ".join(
+            f"{'.'.join(str(part) for part in item['loc']) or 'card'}: {item['msg']}"[
+                :200
+            ]
+            for item in error.errors()[:5]
+        )
+        _warn_card_floor_once(
+            "registry-invalid",
+            envelope.card_id,
+            f"signed registry card {envelope.card_id} ({alias}) is skipped: "
+            f"this build cannot validate it ({problems})",
+        )
+        return None
+    except (ValueError, TypeError, KeyError, AttributeError) as error:
+        # A malformed field can also surface as a type or lookup error from a
+        # validator that iterates or indexes it (``tasks: null``, for
+        # example). Any of these is confined to this card's signed body.
+        _warn_card_floor_once(
+            "registry-invalid",
+            envelope.card_id,
+            f"signed registry card {envelope.card_id} ({alias}) is skipped: "
+            f"{type(error).__name__}: {str(error)[:300]}",
+        )
+        return None
+    if card is not None:
+        aliases.add(alias)
+    return card
+
+
+def _build_registry_model_card_with_usable_evidence(
+    snapshot_id: str,
+    envelope: RegistryCard,
+    metadata: RegistryCardMetadata,
+    header_evidence: RegistryGgufArtifactMetadata | None,
+) -> "ModelCard | None":
+    """Build a card, discarding header facts it cannot use instead of the card.
+
+    Header facts are auxiliary evidence. When they make an otherwise valid
+    card fail (a layer count a geometry mapping refuses, for example), the
+    card is built again from its own signed body alone; only a card that
+    still fails is the card's own fault.
+    """
+    try:
+        return _build_registry_model_card_checked(
+            snapshot_id, envelope, metadata, header_evidence
+        )
+    except (ValueError, TypeError, KeyError, AttributeError):
+        if header_evidence is None:
+            raise
+    card = _build_registry_model_card_checked(snapshot_id, envelope, metadata, None)
+    _warn_card_floor_once(
+        "registry-header",
+        envelope.card_id,
+        f"signed GGUF header facts for {envelope.card_id} ({envelope.alias}) "
+        "cannot be applied; the card loads without header-derived geometry",
+    )
+    return card
+
+
+def _build_registry_model_card_checked(
+    snapshot_id: str,
+    envelope: RegistryCard,
+    metadata: RegistryCardMetadata,
+    header_evidence: RegistryGgufArtifactMetadata | None,
+) -> "ModelCard | None":
+    """Build one runtime card, raising on any integrity or validation fault.
+
+    Returns ``None`` only for the deliberate skips: vocabulary this build
+    does not know and a version floor above this release.
+    """
+    alias = ModelId(envelope.alias)
     payload = dict(envelope.card)
     if payload.get("source_revision") != envelope.artifact.revision:
         raise ValueError(
@@ -534,27 +635,26 @@ def _iter_streamed_registry_model_cards(
 def iter_registry_model_cards(catalog: RegistryCatalog) -> Iterator["ModelCard"]:
     """Validate and stream :class:`ModelCard` instances from a verified catalog.
 
-    Integrity is atomic: a catalog whose envelopes and cards disagree, whose
-    metadata does not cover its card set, whose aliases collide, or whose
-    card bodies are malformed (a wrong type, a companion without its
-    immutable revision) is refused whole, because that is a corrupt,
-    tampered, or mis-signed snapshot. Vocabulary is per card: a card that
-    fails only because it carries a section or a task this build's
-    ``ModelCard`` does not know (a modality a newer registry publishes for
-    builds that predate it) is skipped with a warning, and every other card
-    still loads. Without that, the first card of a new class would take the
-    whole signed catalog away from every older node reading the feed.
+    Every check is per card. TUF authenticates the snapshot as a whole, so a
+    card that fails here (its envelope and body disagree, its body is
+    malformed, a companion lacks its immutable revision, its alias is
+    already taken, it has no provenance, or it uses vocabulary this build
+    does not know) is a publisher fault or a newer format confined to that
+    card. It is skipped with a warning and every other card still loads:
+    one bad entry must never take the whole catalog away from every node.
     """
     aliases: set[ModelId] = set()
-    card_ids = {envelope.card_id for envelope in catalog.cards}
-    if set(catalog.card_metadata) != card_ids:
-        raise ValueError("registry catalog metadata does not match its card set")
     for envelope in catalog.cards:
         metadata = catalog.card_metadata.get(envelope.card_id)
         if metadata is None:
-            raise ValueError(
-                f"registry catalog omits provenance for {envelope.card_id}"
+            _warn_card_floor_once(
+                "registry-invalid",
+                envelope.card_id,
+                f"signed registry card {envelope.card_id} in "
+                f"{catalog.snapshot_id} is skipped: the catalog has no "
+                "provenance for it",
             )
+            continue
         header_evidence = (
             catalog.gguf_metadata.artifacts.get(envelope.card_id)
             if catalog.gguf_metadata is not None
