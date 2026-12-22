@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
 from pathlib import Path
 from typing import Final, final
 from urllib.parse import quote
@@ -13,8 +13,21 @@ from loguru import logger
 
 from skulk.api.sovereign import LibraryExport
 from skulk.api.types import LibraryExportRequest, LibraryExportResponse
+from skulk.shared.models.model_cards import ModelCard
+from skulk.shared.types.common import NodeId
+from skulk.shared.types.state import State
 from skulk.store.installed_cards import InstalledFileManifestEntry
-from skulk.store.library_source import LibraryArtifactOffer
+from skulk.store.library_source import (
+    LibraryArtifactOffer,
+    LibrarySource,
+    LibraryTransfer,
+)
+from skulk.store.sovereign_library import placement_identity
+from skulk.utils.info_gatherer.net_profile import (
+    SWEEP_ATTEMPTS,
+    SWEEP_TIMEOUT_SECONDS,
+    check_reachable,
+)
 
 LIBRARY_EXPORT_SECONDS: Final = 6 * 3600.0
 """Lifetime of one capability. An expired one is renewed, so this only bounds use."""
@@ -142,3 +155,41 @@ async def find_peer_library(
         ):
             return PeerLibraryTransfer(url, request, answer, transport)
     return None
+
+
+def peer_library_source(node_id: NodeId, state: Callable[[], State]) -> LibrarySource:
+    """Build the Library source for a worker that runs without an API.
+
+    Such a node hosts no Library, but it is an ordinary placement target, so it
+    must still find an approved copy on its peers.
+
+    Args:
+        node_id: This node, named as the reader of any copy it is offered.
+        state: Returns the worker's current cluster view.
+    """
+
+    async def source(artifact_model_id: str, card: ModelCard) -> LibraryTransfer | None:
+        placement_id = placement_identity(card)
+        if placement_id is None or card.artifact_bundle is None:
+            return None
+        view = state()
+        urls: dict[NodeId, str] = {}
+        async for address, peer in check_reachable(
+            view.topology,
+            node_id,
+            view.node_network,
+            attempts=SWEEP_ATTEMPTS,
+            timeout_seconds=SWEEP_TIMEOUT_SECONDS,
+        ):
+            host = f"[{address}]" if ":" in address else address
+            urls.setdefault(peer, f"http://{host}:52415")
+        return await find_peer_library(
+            urls.values(),
+            LibraryExportRequest(
+                artifact_model_id=artifact_model_id,
+                placement_id=placement_id,
+                target_node_id=str(node_id),
+            ),
+        )
+
+    return source

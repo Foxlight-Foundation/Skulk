@@ -16,7 +16,11 @@ from foxlight_model_preservation.local_host.owner import Copy, Journal
 from foxlight_model_preservation.signing import encode_record
 from foxlight_model_preservation.storage import object_path
 
-from skulk.api.library_transfer import PeerLibraryTransfer, find_peer_library
+from skulk.api.library_transfer import (
+    PeerLibraryTransfer,
+    find_peer_library,
+    peer_library_source,
+)
 from skulk.api.main import API
 from skulk.api.sovereign import SovereignPlacement
 from skulk.api.types import LibraryExportRequest
@@ -211,6 +215,70 @@ async def test_companions_come_from_the_same_library(
         assert helper is not None and helper.artifact_role == sidecar
         assert helper.owner_model_id == str(subject.model.card.model_id)
         requested.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"revision": "c" * 40},
+        {"repository": "example/other"},
+        {"artifact_role": "vision"},
+        {"artifact_file": "other.gguf"},
+    ],
+)
+async def test_a_companion_the_card_does_not_pin_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: dict[str, str]
+) -> None:
+    for subject in _library(tmp_path, monkeypatch, "served_draft"):
+        worker, _, transfers = _worker(tmp_path, subject)
+        ask = find_peer_library
+
+        async def substitute(alias: str, _: ModelCard) -> LibraryTransfer | None:
+            found = await ask(  # noqa: B023 - one iteration
+                [_LIBRARY_URL],
+                _request(subject.model, alias),  # noqa: B023
+                subject.transport(),  # noqa: B023
+            )
+            assert found is not None
+            if found.offer.artifact_role != "base":
+                found.offer = found.offer.model_copy(update=change)
+            transfers.append(found)  # noqa: B023
+            return found
+
+        worker.set_library_source(substitute)
+        # A draft helper is optional, so the approved model still loads without it.
+        path = await worker.ensure_shard(_shard(subject.model.card))
+        assert (path / "model.gguf").is_file()
+        assert [t.offer.artifact_role for t in transfers][0] == "base"
+        assert len(transfers) == 2
+        assert not (tmp_path / "worker" / "example--helper").exists()
+
+
+async def test_a_worker_without_an_api_finds_the_library(
+    tmp_path: Path, library: _Library, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker, requested, _ = _worker(tmp_path, library)
+    view = State()
+
+    async def reachable(
+        topology: object, node: NodeId, *_: object, **__: object
+    ) -> AsyncIterator[tuple[str, NodeId]]:
+        assert topology is view.topology and node == _WORKER
+        yield "library-node", library.api.node_id
+
+    async def over_asgi(
+        urls: Iterable[str], request: LibraryExportRequest
+    ) -> PeerLibraryTransfer | None:
+        return await find_peer_library(urls, request, library.transport())
+
+    monkeypatch.setattr("skulk.api.library_transfer.check_reachable", reachable)
+    monkeypatch.setattr("skulk.api.library_transfer.find_peer_library", over_asgi)
+    worker.set_library_source(peer_library_source(_WORKER, lambda: view))
+
+    path = await worker.ensure_shard(_shard(library.model.card))
+
+    assert (path / "model.gguf").read_bytes() == b"synthetic-weights"
+    requested.assert_not_awaited()
 
 
 async def test_an_interrupted_transfer_resumes_where_it_stopped(

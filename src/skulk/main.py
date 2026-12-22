@@ -29,6 +29,7 @@ from loguru import logger
 from pydantic import PositiveInt, ValidationError
 
 import skulk.routing.topics as topics
+from skulk.api.library_transfer import peer_library_source
 from skulk.api.main import API
 from skulk.connectivity.local_network import (
     check_local_network_access,
@@ -1558,6 +1559,10 @@ class Node:
                 download_coordinator.shard_downloader.set_staging_capacity_callback(
                     worker.prepare_staging_transfer
                 )
+            if api is None and library_downloader is not None:
+                library_downloader.set_library_source(
+                    peer_library_source(node_id, lambda: worker.state)
+                )
             if api is not None:
                 api.set_runner_diagnostics_provider(worker.collect_runner_diagnostics)
                 api.set_runner_cancel_provider(worker.cancel_runner_task)
@@ -2192,6 +2197,10 @@ class Node:
             )
         self._mark_artifact_inventory_dirty()
 
+    def _worker_state(self) -> State:
+        """Return the current worker's cluster view; each election replaces it."""
+        return self.worker.state if self.worker is not None else State()
+
     async def _share_configured_settings(self) -> None:
         """Send this node's configured settings to a cluster whose master has none.
 
@@ -2549,6 +2558,12 @@ class Node:
                             if self.api is not None:
                                 elect_downloader.set_library_source(
                                     self.api.library_source
+                                )
+                            else:
+                                elect_downloader.set_library_source(
+                                    peer_library_source(
+                                        self.node_id, self._worker_state
+                                    )
                                 )
                         else:
                             elect_downloader = base_dl

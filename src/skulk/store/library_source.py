@@ -4,10 +4,12 @@ The Library stays the only durable copy. The machine that runs the model takes
 an ordinary, evictable staged copy straight from it, whichever node either one
 is on, the same way it stages a model from the store.
 
-Trust comes from the approved model card, never from the node that sends the
-bytes. A base model's files must be exactly the ones its card's bundle names,
-at the sizes and digests the card pins. Companions are pinned by revision and
-travel with the digests in the owner's signed manifest.
+Trust comes from the approved model card. A base model's files must be exactly
+the ones its card's bundle names, at the sizes and digests the card pins, so the
+sending node cannot substitute them. A companion must be one the card declares,
+from the repository, revision and file it pins. A card that pins no digests for
+a companion leaves those to the sending node's signed Library record, the same
+trust in a cluster member that staging a companion from the store has.
 """
 
 from __future__ import annotations
@@ -90,20 +92,25 @@ LibrarySource = Callable[[str, ModelCard], Awaitable[LibraryTransfer | None]]
 
 
 def _check_offer(offer: LibraryArtifactOffer, card: ModelCard) -> None:
-    """Refuse any base file list other than the one the approved card names."""
+    """Refuse an artifact or file list other than the one the approved card names."""
     paths = [entry.path for entry in offer.files]
     if len(set(paths)) != len(paths):
         raise LibraryTransferError("the Library offered a file twice")
-    if offer.artifact_role != "base":
-        return
-    bundle = card.artifact_bundle
+    selected = card if offer.artifact_role == "base" else _companion(offer, card)
     if (
-        bundle is None
-        or offer.artifact_model_id != str(card.model_id)
-        or offer.repository != str(card.artifact_repository)
-        or offer.revision != card.source_revision
+        selected is None
+        or offer.artifact_model_id != str(selected.model_id)
+        or offer.repository != str(selected.artifact_repository)
+        or offer.revision != selected.source_revision
+        or offer.artifact_file != selected.gguf_file
+        or (selected.gguf_file is not None and selected.gguf_file not in paths)
     ):
         raise LibraryTransferError("the Library offered a different model")
+    bundle = selected.artifact_bundle
+    if bundle is None:
+        if offer.artifact_role == "base":
+            raise LibraryTransferError("the Library offered a different model")
+        return
     offered = {entry.path: entry for entry in offer.files}
     if set(offered) != {item.path for item in bundle.files}:
         raise LibraryTransferError("the Library offered different files")
@@ -114,6 +121,21 @@ def _check_offer(offer: LibraryArtifactOffer, card: ModelCard) -> None:
             object_id == "sha256:" + entry.sha256 or object_id.startswith("git-sha1:")
         ):
             raise LibraryTransferError("the Library offered different files")
+
+
+def _companion(offer: LibraryArtifactOffer, card: ModelCard) -> ModelCard | None:
+    """Return the card's own selection for the offered companion, if it has one."""
+    from skulk.store.preservation_closure import companion_selections
+
+    return next(
+        (
+            selection
+            for role, selection in companion_selections(card)
+            if role == offer.artifact_role
+            and str(selection.model_id) == offer.artifact_model_id
+        ),
+        None,
+    )
 
 
 def _copy_local(
@@ -259,7 +281,10 @@ async def stage_library_artifact(
             Callers must not fall back to downloading the model instead.
     """
     offer = transfer.offer
-    _check_offer(offer, card)
+    try:
+        _check_offer(offer, card)
+    except PreservationError as error:
+        raise LibraryTransferError(str(error)) from error
     key = hashlib.sha256(offer.model_dump_json().encode()).hexdigest()[:16]
     folder = (
         staging_root
