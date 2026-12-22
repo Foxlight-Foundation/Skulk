@@ -2325,6 +2325,10 @@ class ModelStoreDownloader(ShardDownloader):
                     shard.model_card,
                     str(companion_shard.model_card.artifact_repository),
                 )
+                if shard.require_sovereign_copy:
+                    companion_shard = companion_shard.model_copy(
+                        update={"require_sovereign_copy": True}
+                    )
                 companion_path = await self.ensure_shard(
                     companion_shard,
                     installed_owner_card=shard.model_card,
@@ -2408,6 +2412,23 @@ class ModelStoreDownloader(ShardDownloader):
         companion_files = _declared_companion_files(
             shard, installed_owner_card, installed_artifact_role
         )
+
+        # The drive can disappear between owner approval and the first
+        # transfer offer. For this placement, no offer is a terminal error.
+        if shard.require_sovereign_copy:
+            library_path = await self._stage_from_library(
+                shard,
+                model_id,
+                owner_card=installed_owner_card,
+                artifact_role=installed_artifact_role,
+                companion_files=companion_files,
+            )
+            if library_path is None:
+                raise ModelNotInStoreError(
+                    f"The Sovereign Library copy of {model_id} is unavailable. "
+                    "Reconnect your Library and try again."
+                )
+            return library_path
 
         if not self._staging_config.enabled:
             # When staging is disabled but the store client has a local store

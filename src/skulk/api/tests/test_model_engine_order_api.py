@@ -592,6 +592,8 @@ async def test_wait_for_first_memory_sample_before_placement(
             await api.place_sovereign_instance(payload, "selected", authorized)
             send.assert_awaited_once()
             assert send.await_args_list[0].kwargs["authorized"] is authorized
+            sent = cast(object, send.await_args_list[0].args[0])
+            assert isinstance(sent, PlaceInstance) and sent.require_sovereign_copy
         else:
             with pytest.raises(HTTPException) as error:
                 if sovereign:

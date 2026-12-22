@@ -952,6 +952,14 @@ class DownloadCoordinator:
 
         # Check initial status from downloader
         try:
+            # A direct downloader can contact the Hub even for a status check.
+            if shard.require_sovereign_copy and not isinstance(
+                self.shard_downloader, ModelStoreDownloader
+            ):
+                raise ValueError(
+                    "This node cannot reach the Sovereign Library. "
+                    "Reconnect your Library and try again."
+                )
             initial_progress = (
                 await self.shard_downloader.get_shard_download_status_for_shard(shard)
             )

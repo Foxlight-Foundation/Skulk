@@ -352,6 +352,26 @@ async def test_an_interrupted_transfer_resumes_where_it_stopped(
     assert (path / "model.gguf").read_bytes() == b"synthetic-weights"
 
 
+async def test_explicit_copy_disconnected_before_offer_never_requests_a_download(
+    tmp_path: Path, library: _Library
+) -> None:
+    worker, requested, transfers = _worker(tmp_path, library)
+    shard = _shard(library.model.card).model_copy(
+        update={"require_sovereign_copy": True}
+    )
+    copies = library.home / "copies"
+    disconnected = copies.rename(tmp_path / "disconnected")
+    with pytest.raises(ModelNotInStoreError, match="Reconnect your Library"):
+        await worker.ensure_shard(shard)
+    requested.assert_not_awaited()
+    assert not transfers
+
+    disconnected.rename(copies)
+    path = await worker.ensure_shard(shard)
+    assert (path / "model.gguf").read_bytes() == b"synthetic-weights"
+    requested.assert_not_awaited()
+
+
 async def test_a_library_that_goes_away_fails_instead_of_downloading_again(
     tmp_path: Path, library: _Library, monkeypatch: pytest.MonkeyPatch
 ) -> None:

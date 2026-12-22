@@ -1,5 +1,6 @@
 from collections.abc import Iterable
 from enum import Enum
+from operator import not_
 from typing import TypeAlias, cast, final
 
 from pydantic import Field, JsonValue, field_validator
@@ -30,6 +31,8 @@ class BaseShardMetadata(TaggedModel):
     model_card: ModelCard
     device_rank: int
     world_size: int
+    # This belongs to the placement, never to the shared model card.
+    require_sovereign_copy: bool = Field(default=False, exclude_if=not_)
 
     # The backend tag (e.g. "llama_cpp-vulkan") the master resolved for THIS
     # node at placement time, intersecting the card's compatible_backends with

@@ -380,6 +380,28 @@ async def test_purge_all_unregisters_only_companion_artifact_alias(
     assert not companion_directory.exists()
 
 
+async def test_sovereign_request_cannot_probe_a_direct_downloader() -> None:
+    _command_send, command_receive = channel[ForwarderDownloadCommand]()
+    event_send, _event_receive = channel[Event]()
+    telemetry_send, _telemetry_receive = channel[NodeTelemetry]()
+    coordinator = DownloadCoordinator(
+        node_id=NODE_ID,
+        shard_downloader=FakeShardDownloader(),
+        download_command_receiver=command_receive,
+        event_sender=event_send,
+        telemetry_sender=telemetry_send,
+    )
+    shard = _make_shard().model_copy(update={"require_sovereign_copy": True})
+    with patch.object(
+        coordinator.shard_downloader, "get_shard_download_status_for_shard",
+        new=AsyncMock(side_effect=AssertionError("contacted the Hub")),
+    ):
+        await coordinator._start_download(shard)
+    status = coordinator.download_status[MODEL_ID]
+    assert isinstance(status, DownloadFailed)
+    assert "Reconnect your Library" in status.error_message
+
+
 async def test_revision_change_restarts_failed_download_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
