@@ -43,6 +43,9 @@ This project records release notes here and mirrors public-facing notes in
 - The Mac app's bundled `mactop` is built for macOS 15, the oldest version the
   app supports. Earlier copies were built for macOS 26, so GPU, temperature and
   power readings could be missing on macOS 15.
+- A Mac whose `mactop` crashes, hangs or cannot start still reports its memory,
+  so models can still be placed on it. Only the GPU, temperature and power
+  readings are lost.
 - An idle node uses about 40 MB less memory, and the networking layer copies
   message data once instead of twice.
 
