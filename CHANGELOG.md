@@ -7,6 +7,37 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-22
+
+- A reply no longer stops at 4,096 tokens when a request leaves out
+  `max_tokens`. It can use the rest of the model's context window on MLX and
+  llama.cpp server. Set `max_tokens` or `SKULK_MAX_OUTPUT_TOKENS` to keep a
+  limit.
+- llama.cpp server models reserve context as a reply grows. A reply that runs
+  out of room ends with `finish_reason: "length"` instead of failing the other
+  replies on that model.
+- The built-in chat stays responsive during long replies with code, and says
+  when a reply reached a limit, with a **Continue** button.
+- Tool calls stream from llama.cpp server and vLLM and can be cancelled
+  mid-flight. MLX reuses its own replies when a conversation continues.
+- One registry card this release cannot read no longer empties the model
+  catalog: that card is skipped with a warning and the rest load. A new catalog
+  with no readable card keeps the last good one. The 16 MiB limit on recorded
+  GGUF header size is gone, and header facts come from the registry's
+  `v2/gguf-metadata.json` first.
+- The Plugins page's action menu works in Safari and on iPhone, Refresh no
+  longer blinks, and a refused Stop or Uninstall shows its reason.
+- Deleting a model from the store also deletes the companion files only that
+  model used.
+- Skulk supports Sovereign 1.1: finding and saving models from any node in the
+  cluster, and placing an approved copy from a Library without downloading it
+  again. Sovereign 1.1 is released separately.
+- Capabilities can serve and call each other over the cluster's encrypted
+  Zenoh connections without an open HTTP port, and calls can carry a scoped
+  caller context. Nodes can join as capability hosts only.
+- An idle node uses about 40 MB less memory, and the networking layer copies
+  message data once instead of twice.
+
 ## [2.5.1] - 2026-12-19
 
 - Skulk uses less memory and responds faster across the board. Measured by
