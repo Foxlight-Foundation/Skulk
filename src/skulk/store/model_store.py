@@ -71,7 +71,7 @@ import hashlib
 import json
 import os
 import shutil
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -620,6 +620,100 @@ class ModelStoreCapacityError(RuntimeError):
     """Raised before a canonical store transfer that would consume headroom."""
 
 
+def _declared_companion_aliases(card: ModelCard) -> frozenset[str]:
+    """Store aliases of every separately stored companion ``card`` declares."""
+    from skulk.download.download_utils import companion_download_specs
+
+    return frozenset(
+        str(shard.model_card.model_id)
+        for shard, _, _ in companion_download_specs(card)
+    )
+
+
+def _orphaned_companion_aliases(
+    deleted: StoreModelEntry,
+    remaining: Mapping[str, StoreModelEntry],
+    downloads: Iterable[StoreDownloadStatus] = (),
+) -> tuple[str, ...]:
+    """Companion aliases that deleting ``deleted`` leaves unused.
+
+    A companion qualifies only when the deleted base declares it, it is stored
+    as a companion rather than a base model, and no other stored or
+    downloading model declares it too. A model whose companions cannot be
+    resolved makes the answer empty: keeping a companion costs disk, removing
+    one a model still needs breaks speculative decoding or vision until it is
+    fetched again.
+
+    Args:
+        deleted: Registry entry of the base model being deleted.
+        remaining: Registry entries left after removing ``deleted``.
+        downloads: Known store downloads; unfinished ones count as users.
+
+    Returns:
+        Aliases to delete alongside the base model, sorted.
+    """
+    from skulk.shared.models.model_cards import ModelId, get_card
+
+    installed = deleted.installed_card
+    if installed is None or installed.artifact_role != "base":
+        return ()
+    try:
+        candidates = _declared_companion_aliases(installed.model_card)
+        if not candidates:
+            return ()
+        still_declared: set[str] = set()
+        unresolved: set[str] = set()
+        for alias, other in remaining.items():
+            other_record = other.installed_card
+            if other_record is None:
+                # Stored before card records existed: the catalog may know it.
+                card = get_card(ModelId(alias))
+                if card is None:
+                    unresolved.add(alias)
+                    continue
+            elif other_record.artifact_role != "base":
+                continue
+            else:
+                card = other_record.model_card
+            still_declared |= _declared_companion_aliases(card)
+        for download in downloads:
+            if download.status not in ("pending", "downloading"):
+                continue
+            # The model may not be registered yet, and a companion download
+            # carries its owner's card, so either way this names the user.
+            still_declared.add(download.model_id)
+            if download.model_card is None:
+                unresolved.add(download.model_id)
+            else:
+                still_declared |= _declared_companion_aliases(download.model_card)
+        # An unknown entry some known model declares is itself a companion and
+        # uses none. Any other unknown entry might need one of the candidates.
+        unknown_users = unresolved - candidates - still_declared
+        if unknown_users:
+            logger.info(
+                f"ModelStore: kept companions of {deleted.model_id}; "
+                f"{len(unknown_users)} stored or downloading models have no "
+                "card to check"
+            )
+            return ()
+    except Exception:  # noqa: BLE001 - deletion must not fail on companion lookup
+        logger.opt(exception=True).warning(
+            f"ModelStore: kept companions of {deleted.model_id}; their users "
+            "could not be resolved"
+        )
+        return ()
+    orphaned: list[str] = []
+    for alias in sorted(candidates - still_declared):
+        companion = remaining.get(alias)
+        if companion is None:
+            continue
+        record = companion.installed_card
+        if record is None or record.artifact_role == "base":
+            continue
+        orphaned.append(alias)
+    return tuple(orphaned)
+
+
 @final
 class ModelStore:
     """Manages the model registry on the store host node.
@@ -936,21 +1030,43 @@ class ModelStore:
         entry = registry.pop(model_id, None)
         if entry is None:
             return False
+        # A base model's companions (MTP sidecars, assistant drafts, split
+        # vision weights, image components) are separate registry entries.
+        # Deleting only the base left them behind, so deleting a model never
+        # returned all of its disk. Remove the companions no remaining model
+        # still declares; one shared by another model stays.
+        orphaned_companions = _orphaned_companion_aliases(
+            entry, registry, self._active_downloads.values()
+        )
+        removed = [(model_id, entry)]
+        for companion_alias in orphaned_companions:
+            companion_entry = registry.pop(companion_alias)
+            removed.append((companion_alias, companion_entry))
         # Persist deletion intent before removing either the canonical bytes or
         # the index entry. A node that missed the best-effort staged eviction may
         # otherwise advertise its retained copy and cause reconciliation to
         # resurrect the model immediately after this method reports success.
-        self._record_reconciliation_tombstone(model_id)
+        for removed_alias, _ in removed:
+            self._record_reconciliation_tombstone(removed_alias)
         # Remove files from disk
-        model_path = _resolve_store_child_path(self._store_path, entry.store_path)
-        if model_path is None:
-            logger.warning(
-                f"ModelStore: removed unsafe registry entry for {model_id} "
-                f"without deleting {entry.store_path!r}"
+        for removed_alias, removed_entry in removed:
+            model_path = _resolve_store_child_path(
+                self._store_path, removed_entry.store_path
             )
-        elif model_path.exists():
-            shutil.rmtree(model_path, ignore_errors=True)
-            logger.info(f"ModelStore: deleted {model_id} from {model_path}")
+            if model_path is None:
+                logger.warning(
+                    f"ModelStore: removed unsafe registry entry for {removed_alias} "
+                    f"without deleting {removed_entry.store_path!r}"
+                )
+            elif model_path.exists():
+                shutil.rmtree(model_path, ignore_errors=True)
+                if removed_alias == model_id:
+                    logger.info(f"ModelStore: deleted {model_id} from {model_path}")
+                else:
+                    logger.info(
+                        f"ModelStore: deleted {removed_alias}, a companion no "
+                        f"remaining model uses, with {model_id} from {model_path}"
+                    )
         # Update registry
         self._store_path.mkdir(parents=True, exist_ok=True)
         self._write_registry(registry)
@@ -963,13 +1079,14 @@ class ModelStore:
         # (it reads self._active_downloads[model_id]). request_download also
         # re-checks is_in_store as a backstop, so a surviving in-flight entry that
         # later completes against a since-deleted model is still self-correcting.
-        cached = self._active_downloads.get(model_id)
-        if cached is not None and cached.status in (
-            "complete",
-            "failed",
-            "cancelled",
-        ):
-            del self._active_downloads[model_id]
+        for removed_alias, _ in removed:
+            cached = self._active_downloads.get(removed_alias)
+            if cached is not None and cached.status in (
+                "complete",
+                "failed",
+                "cancelled",
+            ):
+                del self._active_downloads[removed_alias]
         return True
 
     async def delete_model_serialized(self, model_id: str) -> bool:

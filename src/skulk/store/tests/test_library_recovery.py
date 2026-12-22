@@ -266,10 +266,16 @@ async def test_upload_resume_limits_and_core_restart(tmp_path: Path) -> None:
         await host.close()
 
 
+@pytest.mark.parametrize("companion_left_behind", [True, False])
 @pytest.mark.asyncio
 async def test_removed_closure_consent_and_crash_reconciliation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, companion_left_behind: bool
 ) -> None:
+    """Recovery restores a deleted model whether or not its companion survived.
+
+    Releases before 2.6 deleted only the base model, so an upgraded store can
+    still hold the companion; 2.6 removes the companion with its last user.
+    """
     from foxlight_model_preservation.kits import export_kit
     from foxlight_model_preservation.signing import load_key
 
@@ -286,6 +292,16 @@ async def test_removed_closure_consent_and_crash_reconciliation(
     store_path = tmp_path / "receiver-store"
     shutil.copytree(installed.primary.parent, store_path)
     store = ModelStore(store_path)
+    deleted = ("example/base", "example/companion")
+    if companion_left_behind:
+        deleted = ("example/base",)
+
+        def older_release(*_: object) -> tuple[str, ...]:
+            return ()
+
+        monkeypatch.setattr(
+            "skulk.store.model_store._orphaned_companion_aliases", older_release
+        )
     assert await store.delete_model_serialized("example/base")
     host = PreservationHost(
         store, tmp_path / "receiver-private", custom_cards=tmp_path / "receiver-cards"
@@ -298,8 +314,10 @@ async def test_removed_closure_consent_and_crash_reconciliation(
     )
     try:
         plan = await host.plan(selection)
-        assert plan.deleted_aliases == ("example/base",)
-        assert plan.existing_companions == ("example/companion",)
+        assert plan.deleted_aliases == deleted
+        assert plan.existing_companions == (
+            ("example/companion",) if companion_left_behind else ()
+        )
         with pytest.raises(
             PreservationHostError, match="removed_models_need_confirmation"
         ):
@@ -326,7 +344,7 @@ async def test_removed_closure_consent_and_crash_reconciliation(
         await wait_job(host, job.job_id)
         assert host.journal.job(job.job_id).state == "interrupted"
         assert len(store.list_models()) == 2
-        assert read_reconciliation_tombstones(store_path) == frozenset({"example/base"})
+        assert read_reconciliation_tombstones(store_path) == frozenset(deleted)
         assert not (tmp_path / "receiver-cards/example--base.toml").exists()
     finally:
         await host.close()

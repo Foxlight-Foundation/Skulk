@@ -1597,7 +1597,7 @@ evidence is refused; restored unstamped GPU-host shards reserve conservatively.
 | `/store/internal/exports/{token}/{path}` | GET | Internal range-capable artifact export |
 | `/store/models/{model_id}/download` | POST | Request store download |
 | `/store/models/{model_id}/download` | DELETE | Cancel a pending or active store download while preserving resumable partial files |
-| `/store/models/{model_id}` | DELETE | Delete store model |
+| `/store/models/{model_id}` | DELETE | Delete store model and the companions only it used (`_orphaned_companion_aliases` in `store/model_store.py`) |
 | `/admin/restart` | POST | Request node restart. Prefer `node_install_id` for a stable host target resolved against live telemetry; legacy `node_id` remains session-scoped, and omitting both restarts the local node. |
 
 ### Bench
