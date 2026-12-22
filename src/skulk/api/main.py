@@ -168,6 +168,11 @@ from skulk.api.inference_gateway import (
     STREAMED_CONTRACT as STREAMED_CHAT_GATEWAY_CONTRACT,
 )
 from skulk.api.keepalive import with_sse_keepalive
+from skulk.api.library_transfer import (
+    LIBRARY_EXPORT_SECONDS,
+    LocalLibraryTransfer,
+    find_peer_library,
+)
 from skulk.api.model_search import (
     fetch_card_summary,
     list_gguf_quant_options,
@@ -302,6 +307,8 @@ from skulk.api.types import (
     ImageSize,
     InstanceChatCompletionRequest,
     InstanceImageGenerationRequest,
+    LibraryExportRequest,
+    LibraryExportResponse,
     LicenseSection,
     ModalitiesCapabilitySection,
     ModelEngineOrder,
@@ -828,7 +835,8 @@ from skulk.store.installed_cards import (
 from skulk.store.installed_cards import (
     store_installed_records as validate_store_installed_records,
 )
-from skulk.store.model_store import read_reconciliation_tombstones
+from skulk.store.library_source import LibraryTransfer
+from skulk.store.model_store import ModelStore, read_reconciliation_tombstones
 from skulk.store.peer_exports import ArtifactExportManager
 from skulk.store.staging_eviction import StagedModelInfo
 
@@ -2413,6 +2421,7 @@ class API:
         # hanging the caller. Bounded FIFO; consumed at stream registration.
         self._pending_stream_failures: dict[CommandId, ErrorChunk] = {}
         self._preservation_provider: HostProvider | None = None
+        self._model_store: ModelStore | None = None
         self._preservation_forward_cache: tuple[NodeId, str, float] | None = None
         self._store_client = store_client
         self._pending_override_retirements: set[ModelId] = set()
@@ -4548,6 +4557,17 @@ class API:
                 "one short-lived token to an exact local manifest and target node."
             ),
         )(self.create_artifact_export)
+        self.app.post(
+            "/store/internal/library-exports",
+            tags=["Store Internal"],
+            summary="Offer an approved Sovereign Library copy to a cluster node",
+            description=(
+                "Internal fleet endpoint. A node about to run an approved model "
+                "that Model Store does not hold asks each peer for it. The node "
+                "whose connected Library has that exact copy answers with its file "
+                "list and a token bound to the caller. Returns 404 otherwise."
+            ),
+        )(self.create_library_export)
         self.app.get(
             "/store/internal/exports/{capability_token}/{relative_path:path}",
             tags=["Store Internal"],
@@ -5067,7 +5087,7 @@ class API:
     async def sovereign_models(self, request: Request) -> LibraryPage:
         """Return the approved local inventory only to a direct operator."""
         self._require_loopback_mutation(request)
-        if self._sovereign is None or self._preservation_provider is None:
+        if self._sovereign is None:
             return LibraryPage(models=())
         return await self._sovereign.inventory()
 
@@ -9089,6 +9109,104 @@ class API:
     def set_preservation_provider(self, provider: HostProvider | None) -> None:
         """Bind preservation to the actual local owner after config convergence."""
         self._preservation_provider = provider
+
+    def set_model_store(self, store: ModelStore | None) -> None:
+        """Bind the Model Store this node hosts, or ``None`` when another does."""
+        self._model_store = store
+
+    def local_model_store(self) -> ModelStore | None:
+        """Return the Model Store this node hosts for the current configuration."""
+        store = self._model_store
+        configured = (
+            self._store_client.local_store_path
+            if self._store_client is not None
+            else None
+        )
+        if (
+            store is None
+            or configured is None
+            or configured.absolute() != store.store_path.absolute()
+        ):
+            return None
+        return store
+
+    async def model_store_entries(self) -> list[dict[str, object]] | None:
+        """Read the cluster's Model Store registry, or ``None`` without an answer."""
+        if self._store_client is None:
+            return None
+        try:
+            return await self._store_client.fetch_registry(raise_on_error=True)
+        except Exception as error:  # noqa: BLE001 - any failure means "unknown"
+            logger.debug(f"Model Store registry unavailable for Sovereign: {error}")
+            return None
+
+    async def managed_library_home(self) -> Path | None:
+        """Return the managed Library this node hosts beside Model Store, if any."""
+        if self._preservation_provider is None:
+            return None
+        try:
+            host = await self.preservation_host()
+        except (OSError, ValueError):
+            return None
+        return host.root / "sovereign-find"
+
+    async def library_source(
+        self, artifact_model_id: str, card: ModelCard
+    ) -> LibraryTransfer | None:
+        """Find an approved Sovereign Library copy on this node or a reachable peer.
+
+        Args:
+            artifact_model_id: Alias of the model, or of one of its companions.
+            card: Approved card of the model that owns the artifact.
+
+        Returns:
+            Authorized access to the copy, or ``None`` when no Library has it.
+        """
+        placement_id = placement_identity(card)
+        if placement_id is None or card.artifact_bundle is None:
+            return None
+        if self._sovereign is not None:
+            local = await self._sovereign.export(artifact_model_id, placement_id)
+            if local is not None:
+                return LocalLibraryTransfer(local)
+        peers = await self._reachable_peer_api_urls(fail_fast=True)
+        return await find_peer_library(
+            peers.values(),
+            LibraryExportRequest(
+                artifact_model_id=artifact_model_id,
+                placement_id=placement_id,
+                target_node_id=str(self.node_id),
+            ),
+        )
+
+    async def create_library_export(
+        self, payload: LibraryExportRequest, request: Request
+    ) -> LibraryExportResponse:
+        """Let one cluster node read an approved copy from this node's Library."""
+        self._require_artifact_export_target(request, payload.target_node_id)
+        export = (
+            await self._sovereign.export(
+                payload.artifact_model_id, payload.placement_id
+            )
+            if self._sovereign is not None
+            else None
+        )
+        if export is None:
+            raise HTTPException(status_code=404, detail="Library copy not found")
+        try:
+            grant = await to_thread.run_sync(
+                lambda: self._artifact_exports.issue_files(
+                    export.files(),
+                    target_node_id=payload.target_node_id,
+                    authorized=export.authorized,
+                    lifetime_seconds=LIBRARY_EXPORT_SECONDS,
+                )
+            )
+        except (OSError, ValueError) as error:
+            raise HTTPException(
+                status_code=409, detail="Library copy unavailable"
+            ) from error
+        return LibraryExportResponse(capability_token=grant.token, offer=export.offer)
 
     async def _preservation_peer_url_for(self, node_id: NodeId) -> str | None:
         """Resolve the store host on an address its operator boundary admits.
@@ -20630,6 +20748,8 @@ class API:
             )
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
+        if grant.record is None:
+            raise HTTPException(status_code=409, detail="Artifact record unavailable")
         return ArtifactExportResponse(
             capability_token=grant.token,
             expires_at_epoch_seconds=grant.expires_at,

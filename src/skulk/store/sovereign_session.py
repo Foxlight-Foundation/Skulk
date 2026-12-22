@@ -127,11 +127,11 @@ class LibrarySession:
             self.revoke()
         return not self._revoked
 
-    def _resolve(self, identity: Selection, verify: bool) -> LibraryModel:
+    def _resolve(self, identity: Selection) -> LibraryModel:
         copy = self._locate(identity)
         if copy is None or copy.identity != identity:
             raise PreservationError("selection_changed")
-        model = inspect_copy(copy, verify_files=verify)
+        model = inspect_copy(copy, verify_files=False)
         if not self._eligible(model):
             raise PreservationError("no_exact_match")
         return model
@@ -193,7 +193,7 @@ class LibrarySession:
             return previous if previous.target.selection == request.selection else None
         if len(self._reviews) >= 64:
             return None
-        model = await asyncio.to_thread(self._resolve, request.selection, False)
+        model = await asyncio.to_thread(self._resolve, request.selection)
         if not await asyncio.to_thread(self._connected):
             return None
         target = _Target(
@@ -217,9 +217,10 @@ class LibrarySession:
         if request.action in ("place", "approve") and current is None:
             if (request.action == "approve") != review.owner:
                 return None
-            model = await asyncio.to_thread(
-                self._resolve, request.target.selection, True
-            )
+            # Metadata only: the node that runs the model hashes every byte it
+            # stages against this card. Hashing a large copy here as well could
+            # outlast the desktop's request on a slow Library drive.
+            model = await asyncio.to_thread(self._resolve, request.target.selection)
             if (
                 model.card_id != review.target.card_id
                 or (model.owner_copy is not None) != review.owner

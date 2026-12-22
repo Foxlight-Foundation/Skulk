@@ -6,9 +6,7 @@ import hashlib
 import os
 import shutil
 import struct
-import sys
-import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,7 +26,6 @@ from foxlight_model_preservation.storage import (
     read_metadata,
 )
 
-from skulk.download.download_utils import write_source_revision_marker
 from skulk.shared.models.model_cards import (
     ModelCard,
     ModelTask,
@@ -38,22 +35,22 @@ from skulk.shared.models.model_cards import (
     get_custom_card_storage_collision,
 )
 from skulk.store.installed_cards import (
+    InstalledArtifactRole,
     InstalledCardRecord,
-    build_installed_card_record,
+    InstalledFileManifestEntry,
+    model_card_artifact_format,
     read_installed_card,
     verify_installed_card,
-    write_installed_card,
 )
-from skulk.store.model_store import ModelStore, StoreRegistryIndex
+from skulk.store.library_source import LibraryArtifactOffer
+from skulk.store.model_store import ModelStore
 from skulk.store.preservation import (
     inspect_registry_evidence,
     inspect_verified_manifest,
-    validate_recovery_layout,
 )
 from skulk.store.preservation_closure import RecoveryMember, map_recovery_members
 from skulk.store.preservation_pmf import read_capture, verify_capture
 from skulk.store.staging_eviction import MINIMUM_STAGING_FREE_DISK_BYTES
-from skulk.utils.directory_publication import publish_directory
 
 
 @dataclass(frozen=True)
@@ -266,7 +263,7 @@ def _matches(record: InstalledCardRecord, model: LibraryModel) -> bool:
     )
 
 
-def _check_git_blobs(folder: Path, card: ModelCard) -> None:
+def check_git_blobs(folder: Path, card: ModelCard) -> None:
     """Verify small source files against their original Hub object IDs too."""
     assert card.artifact_bundle is not None
     with directory(folder) as root:
@@ -361,73 +358,188 @@ def inspect_copy(copy: LibraryCopy, *, verify_files: bool) -> LibraryModel:
     return LibraryModel(expected, card, identity, report.card_id, copy.store)
 
 
-def _companions_match(
-    store: ModelStore, model: LibraryModel, *, installed: bool, verify: bool = False
-) -> bool:
-    """Do not combine different versions or replace an unrelated stored alias."""
-    for item in model.closure[1:]:
-        if not installed:
-            if not store.can_import_new_alias(item.model_id):
-                return False
+@dataclass(frozen=True)
+class StoredArtifact:
+    """What Model Store holds for one alias. ``folder`` is known on its host only."""
+
+    record: InstalledCardRecord | None
+    folder: Path | None = None
+
+
+StoreLookup = Callable[[str], StoredArtifact | None]
+"""Read one alias of the cluster's Model Store, or ``None`` when it is free."""
+
+
+def local_store_lookup(store: ModelStore) -> StoreLookup:
+    """Read the store this machine hosts, including entries on a missing drive."""
+
+    def lookup(alias: str) -> StoredArtifact | None:
+        folder = store.get_store_path(alias)
+        if folder is not None:
+            return StoredArtifact(read_installed_card(folder), folder)
+        return StoredArtifact(None) if store.is_registered(alias) else None
+
+    return lookup
+
+
+def store_registry_lookup(entries: Iterable[Mapping[str, object]]) -> StoreLookup:
+    """Read the store another machine hosts from its published registry."""
+    known: dict[str, StoredArtifact] = {}
+    for entry in entries:
+        alias = entry.get("model_id")
+        if not isinstance(alias, str):
             continue
-        folder = store.get_store_path(item.model_id)
-        record = read_installed_card(folder) if folder else None
+        raw = entry.get("installed_card")
+        try:
+            record = (
+                InstalledCardRecord.model_validate(raw, strict=False)
+                if isinstance(raw, dict)
+                else None
+            )
+        except ValueError:
+            record = None
+        known[alias] = StoredArtifact(record)
+    return known.get
+
+
+def _companions_match(lookup: StoreLookup, model: LibraryModel) -> bool:
+    """Never mix a stored companion of another version into this copy."""
+    for item in model.closure[1:]:
+        stored = lookup(item.model_id)
+        if stored is None:
+            continue
+        record = stored.record
         if (
-            folder is None
-            or record is None
-            or record.model_card != model.card
+            record is None
             or record.artifact_role != item.role
-            or record.artifact_model_id != item.model_id
             or record.artifact_revision != item.member.origin_revision
             or record.artifact_repository != item.member.origin_repository
             or {f.path: (f.size_bytes, f.sha256) for f in record.files}
             != _companion_files(item)
-            or not verify_installed_card(folder, record, verify_hashes=verify)
         ):
             return False
     return True
 
 
-def eligible(store: ModelStore, model: LibraryModel) -> bool:
-    """Require exact installed bytes or an unoccupied alias for the reviewed card."""
-    alias = str(model.card.model_id)
+def admitted(model: LibraryModel) -> bool:
+    """Whether this cluster's catalog lets this exact copy use its alias."""
     current = get_current_registry_card(model.card.model_id)
     if model.owner_copy:
         existing = get_card(model.card.model_id)
-        if (
-            current is not None
-            or get_custom_card_storage_collision(model.card.model_id) is not None
-            or (
-                existing is not None
-                and placement_identity(existing) != model.placement_id
-            )
-        ):
-            return False
-    elif (
-        current is None
-        or current.registry_card_id != model.placement_id
-        or current.is_custom
-        or current.trust_remote_code
-        or current.vision is not None
-        or current.artifact_bundle is None
-        or current.artifact_bundle != model.card.artifact_bundle
-    ):
-        return False
-    folder = store.get_store_path(alias)
-    if folder is None:
-        return store.can_import_new_alias(alias) and _companions_match(
-            store, model, installed=False
+        return (
+            current is None
+            and get_custom_card_storage_collision(model.card.model_id) is None
+            and (existing is None or placement_identity(existing) == model.placement_id)
         )
-    record = read_installed_card(folder)
     return (
-        record is not None
-        and _matches(record, model)
-        and _companions_match(store, model, installed=True)
-        and verify_installed_card(folder, record)
+        current is not None
+        and current.registry_card_id == model.placement_id
+        and not current.is_custom
+        and not current.trust_remote_code
+        and current.vision is None
+        and current.artifact_bundle is not None
+        and current.artifact_bundle == model.card.artifact_bundle
     )
 
 
-def _stage_bundle(
+def approved(model: LibraryModel) -> bool:
+    """Whether the cluster already carries this copy's exact approved card."""
+    if not admitted(model):
+        return False
+    if model.owner_copy is None:
+        return True
+    existing = get_card(model.card.model_id)
+    return existing is not None and placement_identity(existing) == model.placement_id
+
+
+def eligible(lookup: StoreLookup, model: LibraryModel) -> bool:
+    """Require an admitted card and no different model stored under its alias."""
+    if not admitted(model) or not _companions_match(lookup, model):
+        return False
+    stored = lookup(str(model.card.model_id))
+    if stored is None:
+        return True
+    return (
+        stored.record is not None
+        and _matches(stored.record, model)
+        and (
+            stored.folder is None or verify_installed_card(stored.folder, stored.record)
+        )
+    )
+
+
+def library_offers(model: LibraryModel) -> dict[str, LibraryArtifactOffer]:
+    """Describe the exact files a copy provides for itself and its companions.
+
+    Raises:
+        PreservationError: When a selected file has no content digest.
+    """
+    card = model.card
+    bundle = card.artifact_bundle
+    if bundle is None or card.source_revision is None:
+        raise PreservationError("explicit_admission_required")
+    files: dict[str, tuple[int, str]]
+    if model.owner_copy:
+        files = {path: (size, sha) for path, size, sha in model.owner_files}
+    else:
+        files = {}
+        for item in bundle.files:
+            if not item.object_id or not item.object_id.startswith("sha256:"):
+                raise PreservationError("selection_changed")
+            files[item.path] = (
+                item.size_bytes,
+                item.object_id.removeprefix("sha256:"),
+            )
+    alias = str(card.model_id)
+    offers = {
+        alias: _offer(
+            alias,
+            "base",
+            str(card.artifact_repository),
+            card.source_revision,
+            model_card_artifact_format(card),
+            card.gguf_file,
+            files,
+        )
+    }
+    for item in model.closure[1:]:
+        member = item.member
+        offers[item.model_id] = _offer(
+            item.model_id,
+            item.role,
+            member.origin_repository,
+            member.origin_revision,
+            member.format,
+            item.selection.gguf_file,
+            _companion_files(item),
+        )
+    return offers
+
+
+def _offer(
+    alias: str,
+    role: InstalledArtifactRole,
+    repository: str,
+    revision: str,
+    artifact_format: str,
+    artifact_file: str | None,
+    files: Mapping[str, tuple[int, str]],
+) -> LibraryArtifactOffer:
+    return LibraryArtifactOffer(
+        artifact_model_id=alias,
+        artifact_role=role,
+        repository=repository,
+        revision=revision,
+        artifact_format=artifact_format,
+        artifact_file=artifact_file,
+        files=tuple(
+            InstalledFileManifestEntry(path=path, size_bytes=size, sha256=sha)
+            for path, (size, sha) in sorted(files.items())
+        ),
+    )
+
+
+def stage_bundle(
     source: int,
     target: int,
     folder: Path,
@@ -463,183 +575,18 @@ def _stage_bundle(
             os.fsync(output.fileno())
 
 
-def _stage_generation(
-    store: ModelStore, model: LibraryModel, authorized: Callable[[], bool]
-) -> None:
-    """Prepare all reviewed artifacts privately and publish one store index."""
-    assert model.owner_copy is not None
-    with tempfile.TemporaryDirectory(
-        dir=store.store_path, prefix=".sovereign-"
-    ) as temp:
-        home = Path(temp)
-        root = home / "model-store"
-        root.mkdir()
-        staged = ModelStore(root, recover_installed_cards=False)
-        for item in model.closure:
-            expected = (
-                {p: (size, sha) for p, size, sha in model.owner_files}
-                if item.role == "base"
-                else _companion_files(item)
-            )
-            folder = root / item.selection.model_id.normalize()
-            folder.mkdir()
-            with directory(model.source) as source, directory(folder) as target:
-                _stage_bundle(source, target, folder, expected, authorized)
-            validate_recovery_layout(folder, item, model.card)
-            if item.role == "base":
-                _check_git_blobs(folder, model.card)
-            write_source_revision_marker(folder, item.member.origin_revision)
-            record = build_installed_card_record(
-                folder,
-                model.card,
-                artifact_role=item.role,
-                artifact_model_id=item.model_id,
-                owner_model_id=str(model.card.model_id)
-                if item.role != "base"
-                else None,
-                artifact_repository=item.member.origin_repository,
-                artifact_revision=item.member.origin_revision,
-                artifact_format=item.member.format,
-                artifact_file=item.selection.gguf_file,
-            )
-            if {
-                f.path: (f.size_bytes, f.sha256) for f in record.files
-            } != expected or not verify_installed_card(
-                folder, record, verify_hashes=True
-            ):
-                raise PreservationError("selection_changed")
-            staged.register_model(
-                item.model_id,
-                folder,
-                list(expected),
-                sum(size for size, _ in expected.values()),
-                # Admission excludes vision. Neither the selected text base
-                # nor its companions need a legacy Hub projector lookup.
-                repo_has_projector=False,
-                source_repository=item.member.origin_repository,
-                source_revision=item.member.origin_revision,
-                installed_card=record,
-            )
-        entries = {entry.model_id: entry for entry in staged.list_models()}
-        if (
-            set(entries) != {c.model_id for c in model.closure}
-            or not eligible(store, model)
-            or not owner_current(model.owner_copy)
-            or not authorized()
-        ):
-            raise PreservationError("selection_changed")
-        store.publish_recovery_generation(
-            home,
-            os.urandom(32).hex(),
-            StoreRegistryIndex(entries=entries),
-            deletions={},
-            existing_companions={},
-        )
+def browse_library(
+    home: Path, usable: Callable[[LibraryModel], bool]
+) -> tuple[list[LibraryModel], int]:
+    """Read at most one bounded Sovereign journal. Never restore or hash weights.
 
+    Args:
+        home: Private Library directory of this OS account or the store host.
+        usable: Keeps only the copies the caller can act on.
 
-def stage_copy(
-    store: ModelStore, model: LibraryModel, authorized: Callable[[], bool]
-) -> None:
-    """Publish an isolated verified runtime view under the store transfer lease.
-
-    A previously installed matching card is reused. Only exact, signed bundle
-    files are materialized, with copy-on-write when available. Never hard-link
-    a mutable runtime to the private archive or load an owner-supplied sidecar.
+    Returns:
+        The usable copies and how many could not be read.
     """
-    alias = str(model.card.model_id)
-    if not authorized() or not eligible(store, model):
-        raise PreservationError("selection_changed")
-    if model.owner_copy and inspect_copy(model.owner_copy, verify_files=True) != model:
-        raise PreservationError("selection_changed")
-    existing = store.get_store_path(alias)
-    if existing:
-        prior = read_installed_card(existing)
-        if (
-            prior is None
-            or not _matches(prior, model)
-            or not _companions_match(store, model, installed=True, verify=True)
-            or not verify_installed_card(existing, prior, verify_hashes=True)
-        ):
-            raise PreservationError("selection_changed")
-        if model.owner_copy:
-            _check_git_blobs(existing, model.card)
-        return
-    if model.closure:
-        _stage_generation(store, model, authorized)
-        return
-    current = (
-        model.card
-        if model.owner_copy
-        else get_current_registry_card(model.card.model_id)
-    )
-    if (
-        current is None
-        or placement_identity(current) != model.placement_id
-        or current.artifact_bundle is None
-    ):
-        raise PreservationError("selection_changed")
-    folder = Path(tempfile.mkdtemp(dir=store.store_path, prefix=".sovereign-"))
-    try:
-        expected: dict[str, tuple[int, str]] = {}
-        with directory(model.source) as source, directory(folder) as target:
-            if model.owner_copy:
-                expected = {p: (size, sha) for p, size, sha in model.owner_files}
-            else:
-                for item in current.artifact_bundle.files:
-                    if (
-                        not item.object_id
-                        or not item.object_id.startswith("sha256:")
-                        or not authorized()
-                    ):
-                        raise PreservationError("selection_changed")
-                    sha = item.object_id.removeprefix("sha256:")
-                    expected[item.path] = (item.size_bytes, sha)
-            _stage_bundle(source, target, folder, expected, authorized)
-        if model.owner_copy:
-            _check_git_blobs(folder, current)
-        write_source_revision_marker(folder, current.source_revision)
-        record = build_installed_card_record(folder, current)
-        if (
-            not _matches(record, model)
-            or {f.path: (f.size_bytes, f.sha256) for f in record.files} != expected
-            or not store.can_import_new_alias(alias)
-            or not eligible(store, model)
-            or not authorized()
-        ):
-            raise PreservationError("selection_changed")
-        # Recovery and local card discovery ignore hidden staging folders.
-        # Make the verified sidecar visible with its bytes in a single move.
-        write_installed_card(folder, record)
-        destination = folder.with_name(folder.name.removeprefix("."))
-        if not authorized():
-            raise PreservationError("selection_changed")
-        if sys.platform == "win32":
-            # Windows rename refuses an existing destination.
-            folder.rename(destination)
-        else:
-            with directory(store.store_path) as root:
-                publish_directory(folder.name, root, destination.name, root)
-        folder = destination
-        store.register_model(
-            alias,
-            folder,
-            list(expected),
-            sum(size for size, _ in expected.values()),
-            # placement_identity already refused cards that require vision.
-            # Do not probe the Hub with a local alias during worker staging.
-            repo_has_projector=False,
-            source_repository=str(current.artifact_repository),
-            source_revision=current.source_revision,
-            installed_card=record,
-        )
-    except BaseException:
-        if store.get_store_path(alias) != folder:
-            shutil.rmtree(folder, ignore_errors=True)
-        raise
-
-
-def browse_library(home: Path, store: ModelStore) -> tuple[list[LibraryModel], int]:
-    """Read at most one bounded Sovereign journal. Never restore or hash weights."""
     from foxlight_model_preservation.local_host.library import Library
     from foxlight_model_preservation.local_host.owner import Journal
 
@@ -671,7 +618,7 @@ def browse_library(home: Path, store: ModelStore) -> tuple[list[LibraryModel], i
             model = inspect_copy(
                 LibraryCopy(folder, copy.trust, identity, home), verify_files=False
             )
-            if eligible(store, model):
+            if usable(model):
                 models.append(model)
         except (ValueError, OSError):
             unavailable += 1

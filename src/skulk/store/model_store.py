@@ -777,15 +777,9 @@ class ModelStore:
             return None
         return model_path
 
-    def can_import_new_alias(self, model_id: str) -> bool:
-        """Refuse Library imports over missing drives, prior aliases and user deletions.
-
-        A publishing caller must hold the same transfer fence as normal downloads.
-        """
-        return (
-            model_id not in self._read_registry()
-            and model_id not in read_reconciliation_tombstones(self.store_path)
-        )
+    def is_registered(self, model_id: str) -> bool:
+        """Whether an alias is taken, even while its files are out of reach."""
+        return model_id in self._read_registry()
 
     def get_entry(self, model_id: str) -> StoreModelEntry | None:
         """Return one registered model entry, or ``None`` when unavailable."""

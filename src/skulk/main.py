@@ -1403,6 +1403,7 @@ class Node:
         )
 
         # Create DownloadCoordinator (unless --no-downloads)
+        library_downloader: ModelStoreDownloader | None = None
         if not args.no_downloads:
             base_downloader = skulk_shard_downloader()
             if (
@@ -1420,6 +1421,7 @@ class Node:
                     allow_hf_fallback=ms.download.allow_hf_fallback,
                     installed_card_callback=register_installed_card_record,
                 )
+                library_downloader = shard_downloader
             else:
                 shard_downloader = base_downloader
 
@@ -1501,6 +1503,9 @@ class Node:
             api.set_preservation_provider(
                 store_server.preservation_host if store_server is not None else None
             )
+            api.set_model_store(store_server.store if store_server else None)
+            if library_downloader is not None:
+                library_downloader.set_library_source(api.library_source)
 
         if download_coordinator is not None and api is not None:
             download_coordinator.config_applied_callback = (
@@ -2178,6 +2183,9 @@ class Node:
                 if self.store_server is not None
                 else None
             )
+            self.api.set_model_store(
+                self.store_server.store if self.store_server is not None else None
+            )
             self.api.set_model_store_runtime(
                 self.skulk_config,
                 self.store_client,
@@ -2538,6 +2546,10 @@ class Node:
                                     register_installed_card_record
                                 ),
                             )
+                            if self.api is not None:
+                                elect_downloader.set_library_source(
+                                    self.api.library_source
+                                )
                         else:
                             elect_downloader = base_dl
                         elect_staging_path = (

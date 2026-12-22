@@ -9,10 +9,11 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
-from typing import Literal, Self, cast
+from typing import TYPE_CHECKING, Literal, Self, cast
 
 import foxlight_model_preservation.registry_proof as proof_verifier
 import pytest
@@ -52,6 +53,9 @@ from skulk.shared.types.worker.downloads import FileListEntry
 from skulk.store.installed_cards import build_installed_card_record, read_installed_card
 from skulk.store.model_store import ModelStore
 from skulk.store.preservation_cli import main
+
+if TYPE_CHECKING:
+    from skulk.store.sovereign_library import LibraryModel
 
 
 @dataclass(frozen=True)
@@ -1308,7 +1312,7 @@ async def test_sovereign_exact_copy_session(
         selection,
     )
 
-    from skulk.store.sovereign_library import LibraryCopy, LibraryModel
+    from skulk.store.sovereign_library import LibraryCopy
     from skulk.store.sovereign_session import Connection, LibrarySession, Progress
 
     capture = _capture(tmp_path, monkeypatch, registry=True)
@@ -1454,34 +1458,58 @@ def test_sovereign_refuses_implicit_execution(
         inspect_copy(copy, verify_files=False)
 
 
-async def _assert_local_projector_check(path: Path) -> None:
-    """A worker asking for verified text files must not disclose the alias."""
-    from unittest.mock import patch
+async def _stage_offer(
+    model: "LibraryModel",
+    root: Path,
+    alias: str | None = None,
+    *,
+    authorized: Callable[[], bool] = lambda: True,
+    preflight: list[int] | None = None,
+) -> Path:
+    """Stage one artifact of a Library copy that is on this machine."""
+    from skulk.api.library_transfer import LocalLibraryTransfer
+    from skulk.api.sovereign import LibraryExport
+    from skulk.store.library_source import stage_library_artifact
+    from skulk.store.sovereign_library import library_offers
 
-    store = ModelStore(path)
-    entries = store.list_models()
-    assert entries
-    with patch("skulk.download.download_utils.fetch_file_list_with_cache") as probe:
-        for entry in entries:
-            assert not await store.vision_entry_missing_projector(entry.model_id)
-        probe.assert_not_called()
+    name = alias or str(model.card.model_id)
+
+    async def capacity(additional: int) -> None:
+        if preflight is not None:
+            preflight.append(additional)
+
+    async def progress(_done: int, _total: int) -> None:
+        return None
+
+    return await stage_library_artifact(
+        LocalLibraryTransfer(
+            LibraryExport(library_offers(model)[name], model.source, authorized)
+        ),
+        model.card,
+        staging_root=root,
+        destination=root / name.replace("/", "--"),
+        capacity_preflight=capacity,
+        on_progress=progress,
+    )
 
 
 @pytest.mark.asyncio
 async def test_sovereign_stage_isolated_bytes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Local store reuse never changes or shares a mutable file with the archive."""
+    """Staging never changes or shares a mutable file with the archive."""
     from types import SimpleNamespace
     from unittest.mock import patch
 
     from foxlight_model_preservation import safefs
     from foxlight_model_preservation.archives import verify_archive
     from foxlight_model_preservation.local_host.skulk_link import selection
+    from foxlight_model_preservation.storage import object_path
 
     from skulk.shared.models.model_cards import ModelCard, ModelId
     from skulk.store import sovereign_library as library
     from skulk.store.installed_cards import discover_installed_cards
+    from skulk.store.library_source import LibraryTransferError
     from skulk.store.staging_eviction import MINIMUM_STAGING_FREE_DISK_BYTES
 
     capture = _capture(tmp_path, monkeypatch, registry=True)
@@ -1495,15 +1523,15 @@ async def test_sovereign_stage_isolated_bytes(
         return model.card
 
     monkeypatch.setattr(library, "get_current_registry_card", current)
-    path = tmp_path / "store"
-    path.mkdir()
-    store = ModelStore(path)
-    alias = str(model.card.model_id)
-    assert library.eligible(store, model)
-    assert not store.list_models()
-    with pytest.raises(PreservationError):
-        library.stage_copy(store, model, lambda: False)
-    assert not store.list_models()
+    store = ModelStore(tmp_path / "store")
+    assert library.eligible(library.local_store_lookup(store), model)
+    root = tmp_path / "staging"
+    root.mkdir()
+    destination = root / "example--recovered"
+    with pytest.raises(LibraryTransferError):
+        await _stage_offer(model, root, authorized=lambda: False)
+    assert not destination.exists()
+    room: list[int] = []
     with (
         patch.object(safefs, "clone_file_at", return_value=False),
         patch.object(
@@ -1511,29 +1539,34 @@ async def test_sovereign_stage_isolated_bytes(
             "disk_usage",
             return_value=SimpleNamespace(free=MINIMUM_STAGING_FREE_DISK_BYTES),
         ),
-        pytest.raises(PreservationError, match="insufficient_space"),
+        pytest.raises(LibraryTransferError, match="insufficient_space"),
     ):
-        library.stage_copy(store, model, lambda: True)
-    assert not store.list_models()
-    assert not list(path.glob("*sovereign-*"))
+        await _stage_offer(model, root, preflight=room)
+    # Cloning needs no room, so eviction is asked for only once a copy is certain.
+    assert room == [0, sum(f.size for m in archive.members for f in m.files)]
+    assert not destination.exists()
     # Exercise actual byte-copy fallback even on clone-capable filesystems.
     with patch.object(safefs, "clone_file_at", return_value=False):
-        library.stage_copy(store, model, lambda: True)
-    installed = store.get_store_path(alias)
-    assert installed is not None
-    library.stage_copy(store, model, lambda: True)
-    assert store.get_store_path(alias) == installed
-    await _assert_local_projector_check(path)
+        assert await _stage_offer(model, root) == destination
+    assert not store.list_models()
     assert any(
         card.installed_identity == model.placement_id
-        for card in discover_installed_cards([path])
+        for card in discover_installed_cards([root])
     )
-    (path / "registry.json").unlink()
-    assert ModelStore(path).get_store_path(alias) == installed
-    (installed / "model.gguf").write_bytes(b"changed")
-    with pytest.raises(PreservationError):
-        library.stage_copy(store, model, lambda: True)
+    (destination / "model.gguf").write_bytes(b"changed")
     assert verify_archive(capture.store, capture.manifest_id, capture.trust) == archive
+    await _stage_offer(model, root)
+    assert (destination / "model.gguf").read_bytes() == b"synthetic-weights"
+    weights = next(
+        f for m in archive.members for f in m.files if f.path == "model.gguf"
+    )
+    stored = capture.store / object_path(weights.sha256)
+    stored.chmod(0o600)
+    stored.write_bytes(b"x" * weights.size)
+    with pytest.raises(LibraryTransferError):
+        await _stage_offer(model, root)
+    # A copy that fails its hashes never replaces the one already staged.
+    assert (destination / "model.gguf").read_bytes() == b"synthetic-weights"
 
 
 @pytest.mark.asyncio
@@ -1551,9 +1584,11 @@ async def test_owner_copy_requires_exact_approval_and_live_receipt(
 
     from skulk.store.sovereign_library import (
         LibraryCopy,
-        LibraryModel,
+        StoreLookup,
+        eligible,
         inspect_copy,
-        stage_copy,
+        local_store_lookup,
+        store_registry_lookup,
     )
     from skulk.store.sovereign_session import Connection, LibrarySession, Progress
     from skulk.utils.runtime_files import private_directory, write_private
@@ -1582,14 +1617,11 @@ async def test_owner_copy_requires_exact_approval_and_live_receipt(
         return
     model = inspect_copy(copy, verify_files=False)
     assert model.owner_copy and model.placement_id.startswith("owner:")
-    path = tmp_path / "store"
-    path.mkdir()
-    store = ModelStore(path)
+    store = ModelStore(tmp_path / "store")
     sent: list[str] = []
 
     async def place(item: LibraryModel, op: str) -> Progress:
         assert model == item
-        stage_copy(store, item, lambda: True)
         sent.append(op)
         return Progress(state="starting")
 
@@ -1634,48 +1666,46 @@ async def test_owner_copy_requires_exact_approval_and_live_receipt(
         )
 
     assert await follow("place") == "unavailable"
-    assert not sent and not store.list_models()
-    if model.closure:
-        calls = 0
-
-        def revoked() -> bool:
-            nonlocal calls
-            calls += 1
-            return calls < 4
-
-        with pytest.raises(PreservationError):
-            stage_copy(store, model, revoked)
-        assert store.list_models() == []
-        assert not list(path.glob(".sovereign-*"))
+    assert not sent
     assert await follow("approve") == "starting"
     assert await follow("approve") == "starting"
     assert sent == [request["operation_id"]]
-    folder = store.get_store_path(str(model.card.model_id))
-    assert folder is not None
+    root = tmp_path / "staging"
+    root.mkdir()
+    folder = await _stage_offer(model, root)
     record = read_installed_card(folder)
     assert record and record.verification == "custom"
     assert record.model_card.registry_card_id is None
     assert sorted(f.path for f in record.files) == (
         ["draft.gguf", "model.gguf"] if sidecar == "local" else ["model.gguf"]
     )
-    stage_copy(store, model, lambda: True)
-    await _assert_local_projector_check(path)
+    # Model Store was only read, on this node or through another one's registry.
+    assert not store.list_models()
+    assert eligible(local_store_lookup(store), model)
+    alias = str(model.card.model_id)
+
+    def published(name: str, card: object | None) -> StoreLookup:
+        return store_registry_lookup([{"model_id": name, "installed_card": card}])
+
+    same = record.model_dump(mode="json")
+    assert eligible(published(alias, same), model)
+    # A different or unidentified model under this alias blocks a start.
+    assert not eligible(published(alias, None), model)
+    assert not eligible(published(alias, {"not": "a record"}), model)
+    assert not eligible(
+        published(alias, {**same, "verification": "local_legacy"}), model
+    )
     if model.closure:
-        helper = store.get_store_path("example/helper")
-        assert helper
+        helper = await _stage_offer(model, root, "example/helper")
         helper_record = read_installed_card(helper)
         assert helper_record and helper_record.artifact_role == sidecar
-        assert helper_record.owner_model_id == str(model.card.model_id)
-        assert len(ModelStore(path).list_models()) == 2
-        companion_file = helper / helper_record.files[0].path
-        previous = companion_file.read_bytes()
-        companion_file.write_bytes(b"x" * len(previous))
-        with pytest.raises(PreservationError):
-            stage_copy(store, model, lambda: True)
-        companion_file.write_bytes(previous)
-    (folder / "model.gguf").write_bytes(b"x" * 17)
-    with pytest.raises(PreservationError):
-        stage_copy(store, model, lambda: True)
+        assert helper_record.owner_model_id == alias
+        stored = helper_record.model_dump(mode="json")
+        assert eligible(published("example/helper", stored), model)
+        assert not eligible(
+            published("example/helper", {**stored, "artifact_revision": "c" * 40}),
+            model,
+        )
     write_private(home / "journal.json", encode_record(Journal()))
     with pytest.raises(PreservationError):
         inspect_copy(copy, verify_files=False)

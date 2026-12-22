@@ -293,7 +293,10 @@ async def test_sovereign_inventory_checks_store_off_loop(tmp_path: Path) -> None
 
     try:
         with (
-            patch.object(api, "preservation_host", AsyncMock(return_value=host)),
+            patch.object(
+                api, "managed_library_home", AsyncMock(return_value=host.root)
+            ),
+            patch.object(api, "local_model_store", return_value=host.store),
             patch.object(api, "sovereign_connection", return_value=identity),
             patch("skulk.api.sovereign.browse_library", return_value=([item], 0)),
             patch.object(host.store, "get_store_path", side_effect=installed) as lookup,
@@ -359,7 +362,7 @@ async def test_sovereign_submission_rechecks_after_election(revoke: bool) -> Non
 
 
 @pytest.mark.asyncio
-async def test_managed_approval_stages_before_authority_and_observes_exact_runner(
+async def test_managed_approval_starts_without_copying_and_observes_exact_runner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Exercise a private managed journal through review, admission and runner feedback."""
@@ -395,7 +398,7 @@ async def test_managed_approval_stages_before_authority_and_observes_exact_runne
         capture.store.rename(home / "copies" / receipt.copy_id)
         write_private(home / "journal.json", encode_record(Journal(copies=(receipt,))))
         write_private(home / "capture-trust.json", encode_record(capture.trust))
-        (model,), errors = browse_library(home, host.store)
+        (model,), errors = browse_library(home, lambda _: True)
         assert errors == 0
         instance = _instance(model.card)
         api = object.__new__(API)
@@ -403,7 +406,8 @@ async def test_managed_approval_stages_before_authority_and_observes_exact_runne
         service = SovereignPlacement(api, tmp_path, "b" * 64)
         identity = Connection(installation="a" * 64, cluster_id="b" * 64, label="Test")
         with (
-            patch.object(api, "preservation_host", AsyncMock(return_value=host)),
+            patch.object(api, "managed_library_home", AsyncMock(return_value=home)),
+            patch.object(api, "local_model_store", return_value=host.store),
             patch.object(api, "sovereign_connection", return_value=identity),
             patch.object(api, "_send", AsyncMock()) as send_command,
             patch.object(
@@ -440,7 +444,8 @@ async def test_managed_approval_stages_before_authority_and_observes_exact_runne
             send_command.assert_awaited_once()
             converge.assert_awaited_once()
             place.assert_awaited_once()
-            assert host.store.get_store_path(entry.model_id) is not None
+            # Model Store gains no copy: the running node stages from the Library.
+            assert not host.store.list_models()
             api.state = State(
                 instances={instance.instance_id: instance},
                 runners={

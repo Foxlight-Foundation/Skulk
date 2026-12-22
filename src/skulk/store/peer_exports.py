@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import secrets
 import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import final
 
 from skulk.store.installed_cards import (
     InstalledCardRecord,
+    InstalledFileManifestEntry,
     read_installed_card_with_fallback,
     verify_installed_card,
 )
@@ -22,11 +24,13 @@ class ArtifactExportGrant:
     """One random, bounded and target-bound artifact export capability."""
 
     token: str
-    model_directory: Path
-    record: InstalledCardRecord
+    files: Mapping[str, tuple[Path, InstalledFileManifestEntry]]
     target_node_id: str
     byte_ceiling: int
     expires_at: float
+    record: InstalledCardRecord | None = None
+    authorized: Callable[[], bool] | None = None
+    """Rechecked before every read, so a withdrawn permission stops a transfer."""
 
 
 @dataclass(frozen=True)
@@ -71,22 +75,69 @@ class ArtifactExportManager:
             or not verify_installed_card(model_directory, record)
         ):
             raise ValueError("artifact manifest is unavailable or changed")
+        root = model_directory.resolve()
+        files: dict[str, tuple[Path, InstalledFileManifestEntry]] = {}
+        for entry in record.files:
+            candidate = (root / entry.path).resolve()
+            if not candidate.is_relative_to(root):
+                raise ValueError("artifact manifest is unavailable or changed")
+            files[entry.path] = (candidate, entry)
+        return self._grant(files, target_node_id, record=record)
+
+    def issue_files(
+        self,
+        files: Mapping[str, tuple[Path, InstalledFileManifestEntry]],
+        *,
+        target_node_id: str,
+        authorized: Callable[[], bool],
+        lifetime_seconds: float,
+    ) -> ArtifactExportGrant:
+        """Issue a capability for exact files that do not share one directory.
+
+        Args:
+            files: Artifact-relative path to the file that holds its bytes.
+            target_node_id: Node allowed to redeem the capability.
+            authorized: Rechecked before every read.
+            lifetime_seconds: How long the capability lasts.
+
+        Raises:
+            ValueError: When a file is missing or has another size.
+        """
+        for path, entry in files.values():
+            if not path.is_file() or path.stat().st_size != entry.size_bytes:
+                raise ValueError("artifact file is unavailable or changed")
+        return self._grant(
+            files,
+            target_node_id,
+            authorized=authorized,
+            lifetime_seconds=lifetime_seconds,
+        )
+
+    def _grant(
+        self,
+        files: Mapping[str, tuple[Path, InstalledFileManifestEntry]],
+        target_node_id: str,
+        *,
+        record: InstalledCardRecord | None = None,
+        authorized: Callable[[], bool] | None = None,
+        lifetime_seconds: float | None = None,
+    ) -> ArtifactExportGrant:
         now = time.time()
         self._discard_expired(now)
         token = secrets.token_urlsafe(32)
         grant = ArtifactExportGrant(
             token=token,
-            model_directory=model_directory.resolve(),
-            record=record,
+            files=files,
             target_node_id=target_node_id,
-            byte_ceiling=sum(entry.size_bytes for entry in record.files),
-            expires_at=now + self._lifetime_seconds,
+            byte_ceiling=sum(entry.size_bytes for _, entry in files.values()),
+            expires_at=now + (lifetime_seconds or self._lifetime_seconds),
+            record=record,
+            authorized=authorized,
         )
         self._grants[token] = grant
         self._remaining_bytes[token] = grant.byte_ceiling
         self._file_snapshots[token] = {
-            entry.path: _file_snapshot(model_directory / entry.path)
-            for entry in record.files
+            name: _file_snapshot(path) for name, (path, _) in files.items()
         }
         return grant
 
@@ -116,17 +167,13 @@ class ArtifactExportManager:
         grant = self._grants.get(token)
         if grant is None or grant.target_node_id != target_node_id:
             raise PermissionError("invalid artifact export capability")
-        manifest_entry = next(
-            (entry for entry in grant.record.files if entry.path == relative_path),
-            None,
-        )
-        if manifest_entry is None:
+        if grant.authorized is not None and not grant.authorized():
+            raise PermissionError("artifact export permission was withdrawn")
+        selected = grant.files.get(relative_path)
+        if selected is None:
             raise PermissionError("file is outside the granted manifest")
-        candidate = (grant.model_directory / relative_path).resolve()
-        if (
-            not candidate.is_relative_to(grant.model_directory)
-            or not candidate.is_file()
-        ):
+        candidate, manifest_entry = selected
+        if candidate.is_symlink() or not candidate.is_file():
             raise FileNotFoundError(relative_path)
         issued_snapshot = self._file_snapshots.get(token, {}).get(relative_path)
         if issued_snapshot is None or _file_snapshot(candidate) != issued_snapshot:

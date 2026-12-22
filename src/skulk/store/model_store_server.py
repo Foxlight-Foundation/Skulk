@@ -417,6 +417,11 @@ class ModelStoreServer:
             return self._preservation
 
     @property
+    def store(self) -> ModelStore:
+        """Return the running store, for read-only use on this node."""
+        return self._store
+
+    @property
     def store_path(self) -> "Path":
         """Return the actual store root for stale-configuration refusal."""
         return self._store.store_path

@@ -1,0 +1,295 @@
+# pyright: reportPrivateUsage=false
+"""An approved Library copy runs on another node without entering Model Store."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Iterable
+from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
+from unittest.mock import AsyncMock, patch
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from foxlight_model_preservation.local_host.owner import Copy, Journal
+from foxlight_model_preservation.signing import encode_record
+from foxlight_model_preservation.storage import object_path
+
+from skulk.api.library_transfer import PeerLibraryTransfer, find_peer_library
+from skulk.api.main import API
+from skulk.api.sovereign import SovereignPlacement
+from skulk.api.types import LibraryExportRequest
+from skulk.download.shard_downloader import ShardDownloader
+from skulk.shared.models.model_cards import ModelCard
+from skulk.shared.types.common import NodeId
+from skulk.shared.types.profiling import NetworkInterfaceInfo, NodeNetworkInfo
+from skulk.shared.types.state import State
+from skulk.shared.types.worker.shards import PipelineShardMetadata
+from skulk.store.config import StagingNodeConfig
+from skulk.store.installed_cards import read_installed_card
+from skulk.store.library_source import LibraryTransfer
+from skulk.store.model_store_client import (
+    ModelNotInStoreError,
+    ModelStoreClient,
+    ModelStoreDownloader,
+    StoreUnreachableError,
+)
+from skulk.store.peer_exports import ArtifactExportManager
+from skulk.store.sovereign_library import LibraryModel, browse_library
+from skulk.store.sovereign_session import Connection
+from skulk.store.tests.test_preservation import _capture
+from skulk.utils.runtime_files import private_directory, write_private
+
+_WORKER = NodeId("worker-node")
+_WORKER_IP = "192.168.7.20"
+_LIBRARY_URL = "http://library-node:52415"
+
+
+class _Library:
+    """One machine with a connected Library, and no Model Store of its own."""
+
+    def __init__(self, home: Path, model: LibraryModel) -> None:
+        self.home = home
+        self.model = model
+        self.connected = True
+        self.api = object.__new__(API)
+        self.api.node_id = NodeId("library-node")
+        self.api.state = State(
+            node_network={
+                _WORKER: NodeNetworkInfo(
+                    interfaces=[NetworkInterfaceInfo(name="en0", ip_address=_WORKER_IP)]
+                )
+            }
+        )
+        self.api._artifact_exports = ArtifactExportManager()
+        self.api._sovereign = SovereignPlacement(self.api, home, "b" * 64)
+        app = FastAPI()
+        app.post("/store/internal/library-exports")(self.api.create_library_export)
+        app.get("/store/internal/exports/{capability_token}/{relative_path:path}")(
+            self.api.read_artifact_export
+        )
+        self.app = app
+
+    def transport(self, address: str = _WORKER_IP) -> httpx.ASGITransport:
+        return httpx.ASGITransport(app=self.app, client=(address, 50000))
+
+
+@pytest.fixture
+def library(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterable[_Library]:
+    yield from _library(tmp_path, monkeypatch, "")
+
+
+def _library(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sidecar: str
+) -> Iterable[_Library]:
+    capture = _capture(tmp_path, monkeypatch, owner_bundle=True, sidecar=sidecar)
+    home = tmp_path / "library"
+    private_directory(home)
+    private_directory(home / "copies")
+    receipt = Copy(
+        copy_id="1" * 64,
+        manifest_id=capture.manifest_id,
+        name="Test",
+        size_bytes=17,
+        member_count=2 if sidecar else 1,
+        trust=capture.trust,
+    )
+    capture.store.rename(home / "copies" / receipt.copy_id)
+    write_private(home / "journal.json", encode_record(Journal(copies=(receipt,))))
+    write_private(home / "capture-trust.json", encode_record(capture.trust))
+    (model,), errors = browse_library(home, lambda _: True)
+    assert errors == 0
+    subject = _Library(home, model)
+    identity = Connection(installation="a" * 64, cluster_id="b" * 64, label="Test")
+
+    def approved_card(_: object) -> ModelCard:
+        return model.card
+
+    monkeypatch.setattr("skulk.store.sovereign_library.get_card", approved_card)
+    with (
+        patch.object(subject.api, "sovereign_connection", return_value=identity),
+        patch.object(subject.api, "local_model_store", return_value=None),
+        patch.object(subject.api, "model_store_entries", AsyncMock(return_value=[])),
+        patch.object(
+            subject.api,
+            "managed_library_home",
+            AsyncMock(side_effect=lambda: home if subject.connected else None),
+        ),
+    ):
+        yield subject
+
+
+def _request(model: LibraryModel, alias: str | None = None) -> LibraryExportRequest:
+    return LibraryExportRequest(
+        artifact_model_id=alias or str(model.card.model_id),
+        placement_id=model.placement_id,
+        target_node_id=str(_WORKER),
+    )
+
+
+def _worker(
+    tmp_path: Path, subject: _Library, *, store_down: bool = False
+) -> tuple[ModelStoreDownloader, AsyncMock, list[PeerLibraryTransfer]]:
+    """A node on another machine whose store does not hold the model."""
+    store = ModelStoreClient("store-host")
+    inner = SimpleNamespace(
+        ensure_shard=AsyncMock(side_effect=AssertionError("downloaded from the Hub"))
+    )
+    downloader = ModelStoreDownloader(
+        inner=cast("ShardDownloader", cast("object", inner)),
+        store_client=store,
+        staging_config=StagingNodeConfig(node_cache_path=str(tmp_path / "worker")),
+        allow_hf_fallback=True,
+    )
+    available = AsyncMock(
+        side_effect=StoreUnreachableError("down") if store_down else None,
+        return_value=False,
+    )
+    requested = AsyncMock(side_effect=AssertionError("store asked to download"))
+    store.is_model_available = available
+    store.request_and_wait_for_download = requested
+    transfers: list[PeerLibraryTransfer] = []
+
+    async def source(alias: str, card: ModelCard) -> LibraryTransfer | None:
+        assert card == subject.model.card
+        found = await find_peer_library(
+            ["http://unrelated:1", _LIBRARY_URL],
+            _request(subject.model, alias),
+            subject.transport(),
+        )
+        if found is not None:
+            transfers.append(found)
+        return found
+
+    downloader.set_library_source(source)
+    return downloader, requested, transfers
+
+
+def _shard(card: ModelCard) -> PipelineShardMetadata:
+    return PipelineShardMetadata(
+        model_card=card,
+        device_rank=0,
+        world_size=1,
+        start_layer=0,
+        end_layer=card.n_layers,
+        n_layers=card.n_layers,
+    )
+
+
+@pytest.mark.parametrize("store_down", [False, True])
+async def test_another_node_stages_from_the_library_and_then_reuses_it(
+    tmp_path: Path, library: _Library, store_down: bool
+) -> None:
+    worker, requested, transfers = _worker(tmp_path, library, store_down=store_down)
+    shard = _shard(library.model.card)
+
+    path = await worker.ensure_shard(shard)
+
+    assert (path / "model.gguf").read_bytes() == b"synthetic-weights"
+    record = read_installed_card(path)
+    assert record is not None and record.verification == "custom"
+    assert len(transfers) == 1
+    requested.assert_not_awaited()
+    # A second start uses the staged copy even with the Library gone.
+    library.connected = False
+    assert await worker.ensure_shard(shard) == path
+    assert len(transfers) == 1
+
+
+@pytest.mark.parametrize("sidecar", ["mtp_sidecar", "assistant", "served_draft"])
+async def test_companions_come_from_the_same_library(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sidecar: str
+) -> None:
+    for subject in _library(tmp_path, monkeypatch, sidecar):
+        worker, requested, transfers = _worker(tmp_path, subject)
+
+        await worker.ensure_shard(_shard(subject.model.card))
+
+        assert [t.offer.artifact_role for t in transfers] == ["base", sidecar]
+        helper = read_installed_card(tmp_path / "worker" / "example--helper")
+        assert helper is not None and helper.artifact_role == sidecar
+        assert helper.owner_model_id == str(subject.model.card.model_id)
+        requested.assert_not_awaited()
+
+
+async def test_an_interrupted_transfer_resumes_where_it_stopped(
+    tmp_path: Path, library: _Library, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker, _, _ = _worker(tmp_path, library)
+    original = PeerLibraryTransfer.read
+    offsets: list[int] = []
+
+    async def flaky(
+        self: PeerLibraryTransfer, entry: object, offset: int
+    ) -> AsyncIterator[bytes]:
+        offsets.append(offset)
+        async for chunk in original(self, entry, offset):  # pyright: ignore[reportArgumentType]
+            if len(offsets) == 1:
+                yield chunk[:5]
+                raise OSError("the network dropped")
+            yield chunk
+
+    monkeypatch.setattr(PeerLibraryTransfer, "read", flaky)
+    monkeypatch.setattr("skulk.store.library_source.asyncio.sleep", AsyncMock())
+
+    path = await worker.ensure_shard(_shard(library.model.card))
+
+    assert offsets == [0, 5]
+    assert (path / "model.gguf").read_bytes() == b"synthetic-weights"
+
+
+async def test_a_library_that_goes_away_fails_instead_of_downloading_again(
+    tmp_path: Path, library: _Library, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker, requested, _ = _worker(tmp_path, library)
+
+    async def gone(*_: object) -> AsyncIterator[bytes]:
+        raise OSError("no route")
+        yield b""
+
+    monkeypatch.setattr(PeerLibraryTransfer, "read", gone)
+    monkeypatch.setattr("skulk.store.library_source.asyncio.sleep", AsyncMock())
+
+    with pytest.raises(ModelNotInStoreError, match="stopped answering"):
+        await worker.ensure_shard(_shard(library.model.card))
+    requested.assert_not_awaited()
+
+
+async def test_changed_files_are_refused_by_the_node_that_receives_them(
+    tmp_path: Path, library: _Library
+) -> None:
+    worker, requested, _ = _worker(tmp_path, library)
+    _, size, digest = library.model.owner_files[0]
+    stored = library.model.source / object_path(digest)
+    stored.chmod(0o600)
+    stored.write_bytes(b"x" * size)
+
+    with pytest.raises(ModelNotInStoreError, match="do not match"):
+        await worker.ensure_shard(_shard(library.model.card))
+    assert not (tmp_path / "worker" / "example--recovered").exists()
+    requested.assert_not_awaited()
+
+
+async def test_only_the_named_node_reads_and_only_while_approved(
+    library: _Library,
+) -> None:
+    request = _request(library.model)
+    assert (
+        await find_peer_library(
+            [_LIBRARY_URL], request, library.transport("192.168.7.99")
+        )
+        is None
+    )
+    unknown = request.model_copy(update={"placement_id": "owner:" + "0" * 64})
+    assert await find_peer_library([_LIBRARY_URL], unknown, library.transport()) is None
+    transfer = await find_peer_library([_LIBRARY_URL], request, library.transport())
+    assert transfer is not None
+    (entry,) = transfer.offer.files
+    assert b"".join([c async for c in transfer.read(entry, 0)]) == b"synthetic-weights"
+
+    write_private(library.home / "journal.json", encode_record(Journal()))
+
+    with pytest.raises(OSError, match="403"):
+        _ = [c async for c in transfer.read(entry, 0)]
+    assert await find_peer_library([_LIBRARY_URL], request, library.transport()) is None

@@ -194,8 +194,8 @@ The Ollama group also serves alias paths (`/ollama/api/api/...`,
 - `PUT /config`
 - `GET /store/health`
 - `GET /store/registry`
-- `GET /store/sovereign` lists compatible local Library copies absent from the store. Direct loopback operators only. Reading verifies signed metadata and never stages model files. Standalone copies require a separate Library grant for this installation and cluster. A signed text copy can include a pinned MTP sidecar, assistant or draft. Skulk verifies and stages those files together. An incomplete set or a conflicting store entry blocks the import.
-- `POST /store/sovereign/place` takes a recent `review_id` from the local inventory. When `requires_owner_approval` is true, show the exact copy and request `approve_owner_copy: true` only after the operator chooses **Approve and start**. A missing or mismatched choice returns HTTP 403. Review expires after ten minutes. Skulk rechecks access, card identity and bytes. Owner approval adds a custom model to this cluster and cannot replace a different card or authorize repository code. Skulk reuses the existing artifact or materializes a private runtime copy before normal placement. If a host is still reporting its available resources at startup, Skulk waits up to 60 seconds for those readings before sending the placement command. It checks that access still holds while waiting and again before sending. Allow time for file staging in addition to that wait. A starting receipt still requires runner readiness.
+- `GET /store/sovereign` lists compatible Library copies on this machine that the store does not hold. It works on any node, wherever Model Store is hosted. Direct loopback operators only. Reading verifies signed metadata and never stages model files. Standalone copies require a separate Library grant for this installation and cluster. A signed text copy can include a pinned MTP sidecar, assistant or draft. An incomplete set or a conflicting store entry keeps the copy off the list.
+- `POST /store/sovereign/place` takes a recent `review_id` from the local inventory. When `requires_owner_approval` is true, show the exact copy and request `approve_owner_copy: true` only after the operator chooses **Approve and start**. A missing or mismatched choice returns HTTP 403. Review expires after ten minutes. Skulk rechecks access and card identity. Owner approval adds a custom model to this cluster and cannot replace a different card or authorize repository code. Nothing is added to Model Store: the node that runs the model stages a copy from the Library and verifies every file against the approved card. If a host is still reporting its available resources at startup, Skulk waits up to 60 seconds for those readings before sending the placement command. It checks that access still holds while waiting and again before sending. The response does not wait for files: a start reports `starting` until its runner is ready, however long the transfer takes. A starting receipt still requires runner readiness.
 - `GET /store/downloads`
 - `POST /store/models/{model_id}/download`
 - `DELETE /store/models/{model_id}/download`
@@ -4596,6 +4596,21 @@ before the next eligibility check.
 Runs one immediate retry. This mutation accepts only a loopback socket peer,
 rejects proxy forwarding headers, and requires a loopback browser origin when
 an `Origin` header is present.
+
+### Offer a Sovereign Library copy to a node (internal)
+
+**POST** `/store/internal/library-exports`
+
+Fleet-internal. A node about to run an approved model that Model Store does not
+hold asks each peer for it. The body is `{"artifact_model_id", "placement_id",
+"target_node_id"}`: the alias of the model or one of its companions, the identity
+of the approved card, and the asking node. The caller's address must belong to
+`target_node_id`, or the answer is `403`. A node whose connected Library has that
+exact approved copy returns `{"capability_token", "offer"}`, where `offer` lists
+the files with their sizes and SHA-256 digests. Files are then read through
+`GET /store/internal/exports/{capability_token}/{relative_path}`, which also
+rechecks the owner's permission on each read. Returns `404` when there is no such
+copy and `409` when its files cannot be read.
 
 ### Internal cache export
 
