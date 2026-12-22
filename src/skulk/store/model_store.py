@@ -663,6 +663,7 @@ def _orphaned_companion_aliases(
             return ()
         still_declared: set[str] = set()
         unresolved: set[str] = set()
+        arriving: set[str] = set()
         for alias, other in remaining.items():
             other_record = other.installed_card
             if other_record is None:
@@ -681,7 +682,7 @@ def _orphaned_companion_aliases(
                 continue
             # The model may not be registered yet, and a companion download
             # carries its owner's card, so either way this names the user.
-            still_declared.add(download.model_id)
+            arriving.add(download.model_id)
             if download.model_card is None:
                 unresolved.add(download.model_id)
             else:
@@ -703,7 +704,7 @@ def _orphaned_companion_aliases(
         )
         return ()
     orphaned: list[str] = []
-    for alias in sorted(candidates - still_declared):
+    for alias in sorted(candidates - still_declared - arriving):
         companion = remaining.get(alias)
         if companion is None:
             continue

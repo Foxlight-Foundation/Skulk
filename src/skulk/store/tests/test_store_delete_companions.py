@@ -178,3 +178,31 @@ def test_delete_keeps_companions_when_a_stored_model_has_no_card(tmp_path: Path)
 
     assert sidecar_directory.exists()
     assert store.is_in_store("org/legacy")
+
+
+def test_delete_keeps_companions_when_a_download_has_no_card(tmp_path: Path) -> None:
+    store = ModelStore(tmp_path)
+    owner = _base_card("org/model", card_letter="a")
+    _register_base(store, tmp_path, owner)
+    sidecar_directory = _register_sidecar(store, tmp_path, owner)
+    store._active_downloads["org/unknown"] = StoreDownloadStatus(  # pyright: ignore[reportPrivateUsage]
+        model_id="org/unknown", status="pending"
+    )
+
+    assert store.delete_model("org/model")
+
+    assert sidecar_directory.exists()
+
+
+def test_delete_keeps_a_companion_that_is_itself_downloading(tmp_path: Path) -> None:
+    store = ModelStore(tmp_path)
+    owner = _base_card("org/model", card_letter="a")
+    _register_base(store, tmp_path, owner)
+    sidecar_directory = _register_sidecar(store, tmp_path, owner)
+    store._active_downloads[_SIDECAR] = StoreDownloadStatus(  # pyright: ignore[reportPrivateUsage]
+        model_id=_SIDECAR, status="downloading"
+    )
+
+    assert store.delete_model("org/model")
+
+    assert sidecar_directory.exists()
