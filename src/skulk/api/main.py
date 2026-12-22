@@ -17607,18 +17607,22 @@ class API:
         """
 
         reachable_by_node: dict[str, str] = {}
-        async for ip_address, node_id in check_reachable(
-            self.state.topology,
-            self.node_id,
-            self.state.node_network,
-            attempts=SWEEP_ATTEMPTS if fail_fast else REACHABILITY_ATTEMPTS,
-            timeout_seconds=SWEEP_TIMEOUT_SECONDS if fail_fast else 5.0,
-        ):
-            normalized_node_id = str(node_id)
-            if normalized_node_id in reachable_by_node:
-                continue
-            host = f"[{ip_address}]" if ":" in ip_address else ip_address
-            reachable_by_node[normalized_node_id] = f"http://{host}:52415"
+        # Close the probes here if this request is canceled mid-sweep.
+        async with contextlib.aclosing(
+            check_reachable(
+                self.state.topology,
+                self.node_id,
+                self.state.node_network,
+                attempts=SWEEP_ATTEMPTS if fail_fast else REACHABILITY_ATTEMPTS,
+                timeout_seconds=SWEEP_TIMEOUT_SECONDS if fail_fast else 5.0,
+            )
+        ) as reachable:
+            async for ip_address, node_id in reachable:
+                normalized_node_id = str(node_id)
+                if normalized_node_id in reachable_by_node:
+                    continue
+                host = f"[{ip_address}]" if ":" in ip_address else ip_address
+                reachable_by_node[normalized_node_id] = f"http://{host}:52415"
         return reachable_by_node
 
     async def _reachable_peer_trace_urls(self) -> list[str]:

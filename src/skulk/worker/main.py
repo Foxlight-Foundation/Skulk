@@ -11,7 +11,7 @@ import threading
 import time
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Callable, Container, Mapping
-from contextlib import asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -7775,30 +7775,36 @@ class Worker:
                 return due
 
             conns: defaultdict[NodeId, set[str]] = defaultdict(set)
-            async for ip, nid in check_reachable(
-                self.state.topology,
-                self.node_id,
-                self.state.node_network,
-                should_probe=_should_probe,
-            ):
-                if ip in conns[nid]:
-                    continue
-                conns[nid].add(ip)
-                probe_failures.pop(ip, None)
-                edge = SocketConnection(
-                    # nonsense multiaddr
-                    sink_multiaddr=Multiaddr(address=f"/ip4/{ip}/tcp/52415")
-                    if "." in ip
-                    # nonsense multiaddr
-                    else Multiaddr(address=f"/ip6/{ip}/tcp/52415"),
+            # Leaving this loop early, by cancellation or a closed channel, must end the
+            # probes here. Left to garbage collection, their task group would close in
+            # another task and take the whole node down.
+            async with aclosing(
+                check_reachable(
+                    self.state.topology,
+                    self.node_id,
+                    self.state.node_network,
+                    should_probe=_should_probe,
                 )
-                if edge not in edges:
-                    logger.debug(f"ping discovered {edge=}")
-                    await self.event_sender.send(
-                        TopologyEdgeCreated(
-                            conn=Connection(source=self.node_id, sink=nid, edge=edge)
-                        )
+            ) as reachable:
+                async for ip, nid in reachable:
+                    if ip in conns[nid]:
+                        continue
+                    conns[nid].add(ip)
+                    probe_failures.pop(ip, None)
+                    edge = SocketConnection(
+                        # nonsense multiaddr
+                        sink_multiaddr=Multiaddr(address=f"/ip4/{ip}/tcp/52415")
+                        if "." in ip
+                        # nonsense multiaddr
+                        else Multiaddr(address=f"/ip6/{ip}/tcp/52415"),
                     )
+                    if edge not in edges:
+                        logger.debug(f"ping discovered {edge=}")
+                        await self.event_sender.send(
+                            TopologyEdgeCreated(
+                                conn=Connection(source=self.node_id, sink=nid, edge=edge)
+                            )
+                        )
 
             verified = {ip for ips in conns.values() for ip in ips}
             for ip in probed - verified:
