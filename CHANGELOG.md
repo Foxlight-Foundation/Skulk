@@ -40,6 +40,9 @@ This project records release notes here and mirrors public-facing notes in
 - Capabilities can serve and call each other over the cluster's encrypted
   Zenoh connections without an open HTTP port, and calls can carry a scoped
   caller context. Nodes can join as capability hosts only.
+- The Mac app's bundled `mactop` is built for macOS 15, the oldest version the
+  app supports. Earlier copies were built for macOS 26, so GPU, temperature and
+  power readings could be missing on macOS 15.
 - An idle node uses about 40 MB less memory, and the networking layer copies
   message data once instead of twice.
 
