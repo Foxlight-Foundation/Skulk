@@ -7,6 +7,48 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-22
+
+- A reply no longer stops at 4,096 tokens when a request leaves out
+  `max_tokens`. It can use the rest of the model's context window on MLX and
+  llama.cpp server. Set `max_tokens` or `SKULK_MAX_OUTPUT_TOKENS` to keep a
+  limit.
+- llama.cpp server models reserve context as a reply grows. A reply that runs
+  out of room ends with `finish_reason: "length"` instead of failing the other
+  replies on that model.
+- The built-in chat stays responsive during long replies with code, and says
+  when a reply reached a limit, with a **Continue** button.
+- Requests with tools stream their text and thinking from llama.cpp server and
+  vLLM and can be cancelled mid-reply; each tool call still arrives whole. MLX
+  reuses its own replies when a conversation continues.
+- One registry card this release cannot read no longer empties the model
+  catalog: that card is skipped with a warning and the rest load. A new catalog
+  with no readable card keeps the last good one. The 16 MiB limit on recorded
+  GGUF header size is gone, and header facts come from the registry's
+  `v2/gguf-metadata.json` first.
+- The Plugins page's action menu works in Safari and on iPhone, Refresh no
+  longer blinks, and a refused Stop or Uninstall shows its reason.
+- Deleting a model from the store also deletes the companion files only that
+  model used.
+- Groundwork for Sovereign 1.1: finding and saving models from any node in the
+  cluster, and placing an approved copy from a Library on any macOS, Windows or
+  Linux node. The node that runs the model stages a verified, evictable copy
+  from the Library; nothing is downloaded again or added to the model store.
+  Sovereign 1.1 is released separately.
+- A leader change during a peer connection check no longer ends the node's
+  process.
+- Capabilities can serve and call each other over the cluster's encrypted
+  Zenoh connections without an open HTTP port, and calls can carry a scoped
+  caller context. Nodes can join as capability hosts only.
+- The Mac app's bundled `mactop` is built for macOS 15, the oldest version the
+  app supports. Earlier copies were built for macOS 26, so GPU, temperature and
+  power readings could be missing on macOS 15.
+- A Mac whose `mactop` crashes, hangs or cannot start still reports its memory,
+  so models can still be placed on it. Only the GPU, temperature and power
+  readings are lost.
+- An idle node uses about 40 MB less memory, and the networking layer copies
+  message data once instead of twice.
+
 ## [2.5.1] - 2026-12-19
 
 - Skulk uses less memory and responds faster across the board. Measured by
