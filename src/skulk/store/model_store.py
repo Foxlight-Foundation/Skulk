@@ -1101,11 +1101,14 @@ class ModelStore:
 
         Side effects:
             Writes the durable reconciliation tombstone and removes canonical
-            bytes while holding the same publication lock as model transfers.
+            bytes while holding the publication lock and the download admission
+            lock, so no new download can start needing a companion between the
+            check for its users and its removal. Cancellation waits for the
+            filesystem work to finish before either lock is released.
         """
 
-        async with self._download_transfer_lock:
-            return await asyncio.to_thread(self.delete_model, model_id)
+        async with self._download_transfer_lock, self._download_lock:
+            return await _settled_store_io(lambda: self.delete_model(model_id))
 
     def register_model(
         self,

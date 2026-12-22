@@ -5,6 +5,7 @@ store entries. Deleting a base model used to leave them on disk forever, so
 deleting a model never returned all of its space.
 """
 
+import asyncio
 from pathlib import Path
 
 from skulk.shared.models.model_cards import ModelCard, ModelId, ModelTask
@@ -205,4 +206,23 @@ def test_delete_keeps_a_companion_that_is_itself_downloading(tmp_path: Path) -> 
 
     assert store.delete_model("org/model")
 
+    assert sidecar_directory.exists()
+
+
+async def test_delete_sees_a_download_admitted_while_it_waited(tmp_path: Path) -> None:
+    store = ModelStore(tmp_path)
+    owner = _base_card("org/model", card_letter="a")
+    arriving = _base_card("org/model-8bit", card_letter="c")
+    _register_base(store, tmp_path, owner)
+    sidecar_directory = _register_sidecar(store, tmp_path, owner)
+
+    async with store._download_lock:  # pyright: ignore[reportPrivateUsage]
+        deletion = asyncio.create_task(store.delete_model_serialized("org/model"))
+        await asyncio.sleep(0.05)
+        assert not deletion.done()
+        store._active_downloads["org/model-8bit"] = StoreDownloadStatus(  # pyright: ignore[reportPrivateUsage]
+            model_id="org/model-8bit", model_card=arriving, status="pending"
+        )
+
+    assert await deletion
     assert sidecar_directory.exists()
