@@ -2539,6 +2539,20 @@ The internal `/imports` mutation rejects proxy-forwarding headers as well as
 non-loopback peers. Store download callers may omit `registry_card_id` to select
 the current card; explicit IDs remain exact-generation requests.
 
+Approved Sovereign Library copies run from any node without entering Model
+Store. After a store miss and before any download, `ModelStoreDownloader` asks
+`API.library_source` for the approved card's copy, on this node or a peer
+(`POST /store/internal/library-exports`), and `store/library_source.py` stages it
+as evictable cache. The receiver verifies base files against the approved card's
+bundle, and a companion's role, repository, revision and file against the card's
+own selection. Workers started without an API use `peer_library_source`. Staged
+Library copies carry `LIBRARY_SOURCE_MARKER`, and store reconciliation must skip
+them (`fromLibrary`), or it would import the copy the Library already keeps. A
+host that loads straight from its store keeps them in `SKULK_MODELS_DIR` like any
+model downloaded there, never under the store root. An offered copy that fails must raise, never fall back to a
+download. Reading a remote store's registry must not delay desktop replies. `api/sovereign.py` must not depend on the
+local preservation host: only the managed Library lives there.
+
 Store staging is reachability-aware (#657): "model not in store" (the
 store answered) fetches via the store host, keeping the store the source
 of truth; a store that cannot be reached at the transport level

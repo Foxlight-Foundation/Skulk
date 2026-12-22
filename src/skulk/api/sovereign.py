@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import secrets
 import time
 from collections.abc import Callable
@@ -13,6 +14,8 @@ from typing import TYPE_CHECKING, final
 import anyio
 from fastapi import HTTPException
 from foxlight_model_preservation.signing import digest
+from foxlight_model_preservation.storage import object_path
+from loguru import logger
 from pydantic import Field
 
 from skulk.api.types.api import PlaceInstanceParams
@@ -25,17 +28,21 @@ from skulk.shared.types.worker.runners import (
     RunnerShutdown,
     RunnerShuttingDown,
 )
+from skulk.store.installed_cards import InstalledFileManifestEntry
+from skulk.store.library_source import LibraryArtifactOffer
 from skulk.store.preservation_contracts import Digest, PreservationContract
-from skulk.store.preservation_host import PreservationHost
-from skulk.store.preservation_io import PreservationIO
 from skulk.store.sovereign_desktop import DesktopConnection
 from skulk.store.sovereign_library import (
     LibraryModel,
+    StoreLookup,
+    approved,
     browse_library,
     eligible,
+    library_offers,
+    local_store_lookup,
     owner_current,
     placement_identity,
-    stage_copy,
+    store_registry_lookup,
 )
 from skulk.store.sovereign_session import Connection, Progress
 
@@ -76,9 +83,46 @@ class _Listing:
     expires: float
 
 
+@dataclass(frozen=True)
+class LibraryExport:
+    """One artifact of an approved copy that this machine can provide."""
+
+    offer: LibraryArtifactOffer
+    archive: Path
+    authorized: Callable[[], bool]
+
+    def files(self) -> dict[str, tuple[Path, InstalledFileManifestEntry]]:
+        """Map each offered file to the archive object that holds its bytes."""
+        return {
+            entry.path: (self.archive / object_path(entry.sha256), entry)
+            for entry in self.offer.files
+        }
+
+
+_STORE_VIEW_SECONDS = 5.0
+"""How long one reading of another machine's store registry is reused."""
+
+_STORE_VIEW_LIMIT = 30.0
+"""How long that reading still counts while a newer one is not arriving."""
+
+_DESKTOP_STORE_WAIT = 0.5
+"""Sovereign waits two seconds for its first reply, so a slow store gets less."""
+
+_DASHBOARD_STORE_WAIT = 10.0
+
+_OPERATION_SECONDS = 24 * 3600.0
+"""How long a submitted start can still be observed."""
+
+
 @final
 class SovereignPlacement:
-    """Bind one live cluster and store to one local account's approved Library."""
+    """Bind this machine's cluster to one local account's approved Library.
+
+    It works on every node. The Library is on this machine, Model Store may be
+    on another one, and the model runs wherever ordinary placement puts it. No
+    copy is added to Model Store: the running node stages one from the Library
+    (see ``skulk.store.library_source``).
+    """
 
     def __init__(self, api: API, root: Path, namespace: str) -> None:
         self._api = api
@@ -86,45 +130,55 @@ class SovereignPlacement:
         self._namespace = namespace
         self._access = asyncio.Lock()
         self._reviews: dict[str, _Listing] = {}
-        self._host: PreservationHost | None = None
+        self._lookup: StoreLookup | None = None
+        self._lookup_read = -math.inf
+        self._reading: asyncio.Task[None] | None = None
         self._connection: Connection | None = None
         self._desktop: DesktopConnection | None = None
         self._operations: dict[str, tuple[InstanceId, str, float]] = {}
+        self._seen: set[InstanceId] = set()
+        """Starts the cluster has shown, so a missing one is known to have ended."""
 
     async def run(self) -> None:
         """Wait for a private local request. Missing identity never creates a grant."""
-        while True:
-            try:
-                if (self._root / "request.json").exists():
-                    await self._poll()
-            except (OSError, ValueError, HTTPException):
-                # Missing, stale or malformed local control cannot affect the API.
-                pass
-            await anyio.sleep(0.2)
+        try:
+            while True:
+                try:
+                    if (self._root / "request.json").exists():
+                        await self._poll()
+                except (OSError, ValueError, HTTPException):
+                    # Missing, stale or malformed local control cannot affect the API.
+                    pass
+                await anyio.sleep(0.2)
+        finally:
+            if self._reading is not None:
+                self._reading.cancel()
 
     async def _poll(self) -> None:
         async with self._access:
             desktop = await self._bind()
+            await self._read_store(_DESKTOP_STORE_WAIT)
             await desktop.poll()
 
+    async def _refresh_store(self) -> None:
+        """Wait for a current store view without holding up Sovereign's requests."""
+        async with self._access:
+            await self._bind()
+        await self._read_store(_DASHBOARD_STORE_WAIT)
+
     async def _bind(self) -> DesktopConnection:
-        try:
-            host = await self._api.preservation_host()
-            identity = self._api.sovereign_connection(self._namespace)
-        except (OSError, ValueError) as error:
-            raise HTTPException(
-                status_code=503, detail="sovereign_disconnected"
-            ) from error
+        identity = self._api.sovereign_connection(self._namespace)
         if identity is None:
             raise HTTPException(status_code=503, detail="no_local_identity")
-        if (
-            self._host is not host
-            or self._connection != identity
-            or self._desktop is None
-        ):
+        if self._connection != identity or self._desktop is None:
             self._reviews.clear()
             self._operations.clear()
-            self._host = host
+            self._seen.clear()
+            self._lookup = None
+            self._lookup_read = -math.inf
+            if self._reading is not None:
+                self._reading.cancel()
+                self._reading = None
             self._connection = identity
             self._desktop = DesktopConnection(
                 self._root,
@@ -135,33 +189,65 @@ class SovereignPlacement:
             )
         return self._desktop
 
+    async def _read_store(self, wait: float) -> None:
+        """Learn what Model Store holds, wherever it is hosted.
+
+        An unreachable store leaves no view, so no copy is offered for start
+        until it answers. Connecting Sovereign does not depend on it: a reading
+        that takes longer than ``wait`` seconds carries on in the background.
+        """
+        store = self._api.local_model_store()
+        if store is not None:
+            self._lookup = local_store_lookup(store)
+            return
+        if self._reading is None:
+            if time.monotonic() - self._lookup_read < _STORE_VIEW_SECONDS:
+                return
+            self._reading = asyncio.create_task(self._fetch_store())
+        await asyncio.wait({self._reading}, timeout=wait)
+        if time.monotonic() - self._lookup_read > _STORE_VIEW_LIMIT:
+            self._lookup = None
+
+    async def _fetch_store(self) -> None:
+        try:
+            entries = await self._api.model_store_entries()
+            self._lookup = None if entries is None else store_registry_lookup(entries)
+            self._lookup_read = time.monotonic()
+        finally:
+            if self._reading is asyncio.current_task():
+                self._reading = None
+
+    async def _sources(
+        self, desktop: DesktopConnection
+    ) -> tuple[list[tuple[Path, Callable[[], bool]]], int]:
+        """List this machine's readable Libraries and how many are unavailable."""
+        sources: list[tuple[Path, Callable[[], bool]]] = []
+        managed = await self._api.managed_library_home()
+        if managed is not None:
+            sources.append((managed, lambda: True))
+        try:
+            grant = await asyncio.to_thread(desktop.library_access)
+        except (ValueError, OSError):
+            return sources, 1
+        if grant:
+            sources.append((grant[0], lambda: desktop.library_access() == grant))
+        return sources, 0
+
     async def inventory(self) -> LibraryPage:
         """Review only metadata, keeping owner credentials off the dashboard."""
+        await self._refresh_store()
         async with self._access:
             desktop = await self._bind()
-            host = self._host
-            if not host:
-                raise HTTPException(status_code=503)
+            lookup = self._lookup
             now = time.monotonic()
             self._reviews = {k: v for k, v in self._reviews.items() if v.expires > now}
-            sources: list[tuple[Path, Callable[[], bool]]] = [
-                (host.root / "sovereign-find", lambda: True)
-            ]
-            unavailable = 0
-            try:
-                grant = await asyncio.to_thread(desktop.library_access)
-                if grant:
-                    sources.append(
-                        (grant[0], lambda: desktop.library_access() == grant)
-                    )
-            except (ValueError, OSError):
-                unavailable += 1
+            sources, unavailable = await self._sources(desktop)
             seen: set[str] = set()
             entries: list[LibraryEntry] = []
             for home, valid in sources:
                 try:
                     models, skipped = await asyncio.to_thread(
-                        browse_library, home, host.store
+                        browse_library, home, self._eligible
                     )
                     if not await asyncio.to_thread(valid):
                         continue
@@ -172,8 +258,8 @@ class SovereignPlacement:
                 for model in models:
                     alias = str(model.card.model_id)
                     if model.placement_id in seen or (
-                        await asyncio.to_thread(host.store.get_store_path, alias)
-                        is not None
+                        lookup is not None
+                        and await asyncio.to_thread(lookup, alias) is not None
                         and (
                             model.owner_copy is None
                             or get_card(model.card.model_id) is not None
@@ -206,8 +292,61 @@ class SovereignPlacement:
                     )
             return LibraryPage(models=tuple(entries), unavailable=unavailable)
 
+    async def export(
+        self, artifact_model_id: str, placement_id: str
+    ) -> LibraryExport | None:
+        """Provide one artifact of a copy this cluster has approved to run.
+
+        Args:
+            artifact_model_id: Alias of the model, or of one of its companions.
+            placement_id: Identity of the approved card that owns the artifact.
+
+        Returns:
+            The exact files and their archive, or ``None`` when no connected
+            Library on this machine holds that approved copy.
+        """
+        async with self._access:
+            try:
+                desktop = await self._bind()
+            except HTTPException:
+                return None
+            sources, _ = await self._sources(desktop)
+        for home, valid in sources:
+            try:
+                models, _ = await asyncio.to_thread(
+                    browse_library,
+                    home,
+                    lambda model: model.placement_id == placement_id
+                    and approved(model),
+                )
+                for model in models:
+                    offer = library_offers(model).get(artifact_model_id)
+                    if offer is None or not await asyncio.to_thread(valid):
+                        continue
+                    return LibraryExport(
+                        offer, model.source, self._still_allowed(model, valid)
+                    )
+            except (ValueError, OSError):
+                continue
+        return None
+
+    @staticmethod
+    def _still_allowed(
+        model: LibraryModel, valid: Callable[[], bool]
+    ) -> Callable[[], bool]:
+        def allowed() -> bool:
+            try:
+                return valid() and (
+                    model.owner_copy is None or owner_current(model.owner_copy)
+                )
+            except (ValueError, OSError):
+                return False
+
+        return allowed
+
     async def start(self, request: LibraryStart) -> Progress:
         """Revalidate the exact selection and its grant before normal placement."""
+        await self._refresh_store()
         async with self._access:
             await self._bind()
             review = self._reviews.get(request.review_id)
@@ -221,11 +360,8 @@ class SovereignPlacement:
                     raise ValueError
                 # Refresh against the journal, so an orphaned directory cannot
                 # keep a removed receipt placeable.
-                if self._host is None:
-                    raise ValueError
-                home = review.home
                 current, _ = await asyncio.to_thread(
-                    browse_library, home, self._host.store
+                    browse_library, review.home, self._eligible
                 )
                 if not any(item == model for item in current):
                     raise ValueError
@@ -236,7 +372,8 @@ class SovereignPlacement:
                 ) from error
 
     def _eligible(self, model: LibraryModel) -> bool:
-        return self._host is not None and eligible(self._host.store, model)
+        lookup = self._lookup
+        return lookup is not None and eligible(lookup, model)
 
     async def _place(self, model: LibraryModel, operation: str) -> Progress:
         if self._desktop is None:
@@ -252,19 +389,20 @@ class SovereignPlacement:
             return await self._observe(operation)
         # Another view can review this card while the master is still placing
         # it. Only a fresh review after the startup deadline may try again.
-        for pending in self._operations.values():
+        for pending in tuple(self._operations.values()):
             if pending[1] == placement_id and time.monotonic() - pending[2] < 300:
                 self._operations[operation] = pending
-                return await self._observe(operation)
+                progress = await self._observe(operation)
+                if progress.state != "failed":
+                    return progress
+                # Settled: a fresh approval may start this copy again now.
+                del self._operations[operation]
         return None
 
     async def _submit(
         self, model: LibraryModel, operation: str, authorized: Callable[[], bool]
     ) -> Progress:
-        if (
-            self._host is not await self._api.preservation_host()
-            or not await asyncio.to_thread(self._eligible, model)
-        ):
+        if not await asyncio.to_thread(self._eligible, model):
             return Progress(state="failed")
         if self._connection != self._api.sovereign_connection(self._namespace):
             return Progress(state="failed")
@@ -285,22 +423,8 @@ class SovereignPlacement:
                     time.monotonic(),
                 )
                 return await self._observe(operation)
-        host, desktop = self._host, self._desktop
-        if host is None or desktop is None:
-            return Progress(state="failed")
+        target = self._connection
         try:
-            async with host.store.preservation_lease():
-                io = PreservationIO()
-                try:
-                    await io.run(lambda: stage_copy(host.store, model, authorized))
-                finally:
-                    await io.close()
-            if (
-                host is not await self._api.preservation_host()
-                or self._connection != self._api.sovereign_connection(self._namespace)
-            ):
-                return Progress(state="failed")
-            target = self._connection
 
             def still_authorized() -> bool:
                 return (
@@ -317,10 +441,16 @@ class SovereignPlacement:
                 model.placement_id,
                 still_authorized,
             )
-        except (OSError, ValueError, HTTPException):
+        except (OSError, ValueError, HTTPException) as error:
+            logger.warning(
+                f"Sovereign could not start {model.card.model_id}: "
+                f"{error.detail if isinstance(error, HTTPException) else error}"
+            )
             return Progress(state="failed")
         self._operations = {
-            k: v for k, v in self._operations.items() if time.monotonic() - v[2] < 600
+            k: v
+            for k, v in self._operations.items()
+            if time.monotonic() - v[2] < _OPERATION_SECONDS
         }
         self._operations[operation] = (
             response.instance_id,
@@ -336,12 +466,16 @@ class SovereignPlacement:
         instance_id, card_id, began = pending
         reference = digest(str(instance_id).encode())
         instance = self._api.state.instances.get(instance_id)
-        if instance is None and any(
-            failure.instance_id == instance_id
-            for failure in self._api.state.instance_failures
+        if instance is None and (
+            instance_id in self._seen
+            or any(
+                failure.instance_id == instance_id
+                for failure in self._api.state.instance_failures
+            )
         ):
             return Progress(state="failed", instance_id=reference)
         if instance is not None:
+            self._seen.add(instance_id)
             assignments = instance.shard_assignments
             shards = assignments.runner_to_shard
             if not shards or any(
@@ -358,6 +492,10 @@ class SovereignPlacement:
                 for status in statuses
             ):
                 return Progress(state="failed", instance_id=reference)
+            # The cluster accepted this start. Copying a large model from the
+            # Library can outlast any fixed limit, and a real failure is
+            # reported above.
+            return Progress(state="starting", instance_id=reference)
         return Progress(
             state="starting" if time.monotonic() - began < 300 else "failed",
             instance_id=reference,

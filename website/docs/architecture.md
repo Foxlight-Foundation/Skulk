@@ -1100,9 +1100,18 @@ Model Store lists exact registry matches and eligible text copies signed
 by this Library. **Approve and start** adds the selected custom card to the
 cluster after verifying its files. A different card at the same alias blocks
 the request. Approval cannot grant permission to run repository code.
-Placement verifies the files, reuses or stages them locally and follows normal
-cluster admission. Revoking access blocks new requests and leaves previously
-imported models and running instances alone.
+This works on every node of the cluster, Windows included, wherever Model Store
+is hosted.
+
+Model Store never gains a copy. The node that runs the model stages one from the
+Library, as it would from the store: cloned or copied when the Library is on that
+node, otherwise streamed from the node that has it. The receiving node checks
+every file against the approved card, resumes an interrupted transfer, and keeps
+the staged copy only as evictable cache. The Library must be connected when a
+node without a staged copy starts the model. If a connected Library offers the
+copy but its files cannot be loaded, the start fails instead of downloading the
+model again. Revoking access stops new starts and transfers, and leaves running
+instances alone.
 
 For multi-node deployments, a model store hosts canonical model artifacts on one machine. Other nodes stage from the store (rsync-like) rather than each downloading from Hugging Face independently. A fresh node initially configures itself as a bootstrap store so one-node operation works immediately: `install.sh` writes that `skulk.yaml` for source installs, and a node that starts without one (every packaged install) writes the same file itself. Turning the store on in Settings fills its blank host and path with the same defaults, and with no store configured the store download endpoint downloads onto the answering node instead. When independently installed nodes form a cluster, the elected master's state-sync response carries its routable store address; followers retry through the startup window, persist that authoritative config, stop superseded local store servers, and atomically repoint their API and worker store clients. This turns several bootstrap stores into one source of truth without installer-time inventory. An explicit shared `store_host` on every node overrides which machine election starts from.
 

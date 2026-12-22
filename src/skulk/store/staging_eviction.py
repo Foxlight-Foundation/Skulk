@@ -39,6 +39,7 @@ from skulk.shared.models.model_cards import (
     unregister_installed_card_record,
 )
 from skulk.store.installed_cards import (
+    LIBRARY_SOURCE_MARKER,
     VerifiedDetachedInstalledCardCache,
     read_installed_card_with_fallback,
     shared_source_id,
@@ -169,6 +170,10 @@ class StagedModelInfo(CamelCaseModel):
     location_kind: Literal["store_local", "node_cache"] = "node_cache"
     """Whether this directory is canonical-store-local or a node cache."""
 
+    from_library: bool = False
+    """True when this copy was staged from a Sovereign Library, which keeps the
+    durable one. Store reconciliation never imports it."""
+
 
 def model_id_from_staging_directory_name(directory_name: str) -> str:
     """Best-effort inverse of the ``org--name`` directory sanitization.
@@ -281,6 +286,7 @@ def list_staged_models(
                     installed.verification if installed is not None else "unresolved"
                 ),
                 manifest_complete=manifest_complete,
+                from_library=(entry / LIBRARY_SOURCE_MARKER).is_file(),
                 artifact_role=(
                     installed.artifact_role if installed is not None else None
                 ),
