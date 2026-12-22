@@ -13,7 +13,6 @@ from skulk.shared.backends import (
     package_engine_of,
 )
 from skulk.shared.models.capabilities import is_gemma4_family
-from skulk.shared.models.model_cards import same_model_artifact
 from skulk.shared.models.remote_code_approval import MODEL_TRUST_FAILURE_MARKER
 from skulk.shared.types.chunks import InputImageChunk
 from skulk.shared.types.common import CommandId, NodeId
@@ -46,6 +45,7 @@ from skulk.shared.types.worker.downloads import (
     DownloadFailed,
     DownloadOngoing,
     DownloadProgress,
+    download_matches_shard,
 )
 from skulk.shared.types.worker.instances import (
     BoundInstance,
@@ -220,17 +220,6 @@ def _create_runner(
         )
 
 
-def _matches_download(progress: DownloadProgress, expected: ShardMetadata) -> bool:
-    actual = progress.shard_metadata
-    if expected.require_sovereign_copy and not actual.require_sovereign_copy:
-        return False
-    if isinstance(progress, DownloadFailed) and (
-        expected.require_sovereign_copy != actual.require_sovereign_copy
-    ):
-        return False
-    return same_model_artifact(actual.model_card, expected.model_card)
-
-
 def _model_needs_download(
     node_id: NodeId,
     runners: Mapping[RunnerId, RunnerSupervisor],
@@ -249,7 +238,7 @@ def _model_needs_download(
             (
                 progress
                 for progress in local_downloads
-                if _matches_download(progress, expected_shard)
+                if download_matches_shard(progress, expected_shard)
             ),
             None,
         )
@@ -439,7 +428,7 @@ def _load_model(
             driver_node = runner.bound_instance.bound_node_id
             driver_download_complete = driver_node in global_download_status and any(
                 isinstance(dp, DownloadCompleted)
-                and _matches_download(dp, runner.bound_instance.bound_shard)
+                and download_matches_shard(dp, runner.bound_instance.bound_shard)
                 for dp in global_download_status[driver_node]
             )
             donors_ready = all(
@@ -459,7 +448,7 @@ def _load_model(
             nid in global_download_status
             and any(
                 isinstance(dp, DownloadCompleted)
-                and _matches_download(
+                and download_matches_shard(
                     dp,
                     shard_assignments.runner_to_shard[
                         shard_assignments.node_to_runner[nid]
