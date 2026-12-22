@@ -127,6 +127,30 @@ def test_delete_keeps_a_companion_another_model_declares(tmp_path: Path) -> None
     assert store.is_in_store("org/model-8bit")
 
 
+@pytest.mark.parametrize("index_lost", [False, True])
+def test_a_restart_keeps_a_companion_until_its_last_user_goes(
+    tmp_path: Path, index_lost: bool
+) -> None:
+    """Its record names the deleted model, but another one still loads it."""
+    store = ModelStore(tmp_path)
+    owner = _base_card("org/model", card_letter="a")
+    other = _base_card("org/model-8bit", card_letter="c")
+    _register_base(store, tmp_path, owner)
+    _register_base(store, tmp_path, other)
+    sidecar_directory = _register_sidecar(store, tmp_path, owner)
+    assert store.delete_model("org/model")
+    if index_lost:
+        (tmp_path / "registry.json").unlink()
+
+    reopened = ModelStore(tmp_path)
+
+    assert reopened.is_in_store(_SIDECAR)
+    assert not reopened.is_in_store("org/model")
+    assert reopened.delete_model("org/model-8bit")
+    assert not sidecar_directory.exists()
+    assert not ModelStore(tmp_path).is_in_store(_SIDECAR)
+
+
 _POSE_REVISION = "e" * 40
 _POSE_KEY = shared_source_deletion_key(f"org/pose@{_POSE_REVISION}")
 
