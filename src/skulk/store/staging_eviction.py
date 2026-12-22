@@ -40,8 +40,8 @@ from skulk.shared.models.model_cards import (
 )
 from skulk.store.installed_cards import (
     VerifiedDetachedInstalledCardCache,
-    shared_source_id,
     read_installed_card_with_fallback,
+    shared_source_id,
     verify_installed_card,
 )
 from skulk.utils.pydantic_ext import CamelCaseModel

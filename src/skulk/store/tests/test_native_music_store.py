@@ -30,8 +30,8 @@ from skulk.store.installed_cards import (
     build_file_manifest,
     build_installed_card_record,
     manifest_sha256,
-    shared_source_deletion_key,
     read_installed_card,
+    shared_source_deletion_key,
     verify_installed_card,
     write_installed_card,
 )
