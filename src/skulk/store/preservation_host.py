@@ -197,7 +197,7 @@ class PreservationHost:
         self._closing: asyncio.Task[None] | None = None
         self._setup_lock = asyncio.Lock()
         self._storage = PreservationIO()
-        self.find = SovereignFind(root)
+        self.find = SovereignFind(root, self._find_destination, self._setup_lock)
         # Optional metadata on a stalled mount must not exhaust the capacity
         # that decides whether healthy storage and byte operations are usable.
         self._descriptions = PreservationIO(probe_workers=4)
@@ -337,6 +337,22 @@ class PreservationHost:
         if value is None:
             raise PreservationHostError("archive_not_configured")
         return _Location.model_validate_json(safe_json(value))
+
+    def _find_destination(self) -> tuple[str, Path | None]:
+        """Use the same verified private enrollment for Preserve and Keep a copy."""
+        selected = self.journal.setting("default-private-location")
+        if selected is None or selected == "device":
+            # The original local Library needs no separate folder enrollment.
+            return "device", None
+        if not isinstance(selected, str):
+            raise PreservationHostError("archive_not_configured")
+        location = self._location(selected)
+        if location.purpose != "private" or location.location_id != selected:
+            raise PreservationHostError("private_archive_required")
+        os.close(self._open_archive(location))
+        # Keep Sovereign's managed copies and temporary files together, separate
+        # from Preserve's archive layout and its archive-trust.json.
+        return selected, location.path / "Saved models"
 
     def _open_archive(self, location: _Location) -> int:
         try:

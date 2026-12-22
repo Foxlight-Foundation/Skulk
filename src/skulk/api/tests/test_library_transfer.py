@@ -18,6 +18,7 @@ import httpx
 import pytest
 from aiohttp.test_utils import TestServer
 from fastapi import FastAPI, Request
+from foxlight_model_preservation.local_host.library import Library
 from foxlight_model_preservation.local_host.owner import Copy, Journal
 from foxlight_model_preservation.signing import encode_record
 from foxlight_model_preservation.storage import object_path
@@ -108,12 +109,20 @@ def library(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterable[_Librar
 
 
 def _library(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sidecar: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sidecar: str,
+    *,
+    external: bool = False,
 ) -> Iterable[_Library]:
     capture = _capture(tmp_path, monkeypatch, owner_bundle=True, sidecar=sidecar)
     home = tmp_path / "library"
     private_directory(home)
-    private_directory(home / "copies")
+    storage = Library(home)
+    if external:
+        enrollment = storage.review(str(tmp_path / "external"))
+        storage.setup(str(enrollment["review_id"]))
+    private_directory(storage.root() / "copies")
     receipt = Copy(
         copy_id="1" * 64,
         manifest_id=capture.manifest_id,
@@ -122,7 +131,7 @@ def _library(
         member_count=2 if sidecar else 1,
         trust=capture.trust,
     )
-    capture.store.rename(home / "copies" / receipt.copy_id)
+    capture.store.rename(storage.root() / "copies" / receipt.copy_id)
     write_private(home / "journal.json", encode_record(Journal(copies=(receipt,))))
     write_private(home / "capture-trust.json", encode_record(capture.trust))
     (model,), errors = browse_library(home, lambda _: True)
@@ -222,6 +231,19 @@ async def test_another_node_stages_from_the_library_and_then_reuses_it(
     library.connected = False
     assert await worker.ensure_shard(shard) == path
     assert len(transfers) == 1
+
+
+async def test_peer_uses_external_sovereign_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A peer stages a copy held outside the managed journal's home."""
+    for subject in _library(tmp_path, monkeypatch, "", external=True):
+        worker, requested, transfers = _worker(tmp_path, subject)
+        path = await worker.ensure_shard(_shard(subject.model.card))
+        assert (path / "model.gguf").read_bytes() == b"synthetic-weights"
+        assert len(transfers) == 1
+        requested.assert_not_awaited()
+        assert not (subject.home / "copies").exists()
 
 
 @pytest.mark.parametrize("sidecar", ["mtp_sidecar", "assistant", "served_draft"])

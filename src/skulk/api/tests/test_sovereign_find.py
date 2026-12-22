@@ -362,13 +362,15 @@ async def test_sovereign_submission_rechecks_after_election(revoke: bool) -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("external", [False, True])
 async def test_managed_approval_starts_without_copying_and_observes_exact_runner(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, external: bool
 ) -> None:
     """Exercise a private managed journal through review, admission and runner feedback."""
     from unittest.mock import AsyncMock, patch
 
     from fastapi import HTTPException
+    from foxlight_model_preservation.local_host.library import Library
     from foxlight_model_preservation.local_host.owner import Copy, Journal
     from foxlight_model_preservation.signing import encode_record
 
@@ -386,7 +388,12 @@ async def test_managed_approval_starts_without_copying_and_observes_exact_runner
         capture = _capture(tmp_path, monkeypatch, owner_bundle=True)
         home = host.root / "sovereign-find"
         private_directory(home)
-        private_directory(home / "copies")
+        storage = Library(home)
+        if external:
+            enrollment = storage.review(str(tmp_path / "external"))
+            storage.setup(str(enrollment["review_id"]))
+        data = storage.root()
+        private_directory(data / "copies")
         receipt = Copy(
             copy_id="1" * 64,
             manifest_id=capture.manifest_id,
@@ -395,7 +402,7 @@ async def test_managed_approval_starts_without_copying_and_observes_exact_runner
             member_count=1,
             trust=capture.trust,
         )
-        capture.store.rename(home / "copies" / receipt.copy_id)
+        capture.store.rename(data / "copies" / receipt.copy_id)
         write_private(home / "journal.json", encode_record(Journal(copies=(receipt,))))
         write_private(home / "capture-trust.json", encode_record(capture.trust))
         (model,), errors = browse_library(home, lambda _: True)
@@ -428,7 +435,7 @@ async def test_managed_approval_starts_without_copying_and_observes_exact_runner
             approved = LibraryStart(review_id=entry.review_id, approve_owner_copy=True)
             # A detached drive must invalidate the review without creating an
             # empty replacement Library. Reconnecting the exact copy allows retry.
-            source = home / "copies" / receipt.copy_id
+            source = data / "copies" / receipt.copy_id
             source.rename(capture.store)
             missing = await service.inventory()
             assert not missing.models and missing.unavailable == 1

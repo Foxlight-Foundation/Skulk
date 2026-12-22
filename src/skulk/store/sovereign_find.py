@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal, final
 
@@ -86,14 +87,22 @@ _PAGE = frozenset(
 class SovereignFind:
     """Single host-owned writer. Stop and observations have independent capacity."""
 
-    def __init__(self, root: Path) -> None:
-        self._home = root / "sovereign-find"
+    def __init__(
+        self,
+        root: Path,
+        destination: Callable[[], tuple[str, Path | None]],
+        setup_lock: asyncio.Lock,
+    ) -> None:
+        self._destination = destination
+        self._setup_lock = setup_lock
+        self._saving = asyncio.Lock()
+        self._home = root.absolute() / "sovereign-find"
         self._owner: LocalOwner | None = None
         self._gate = asyncio.Lock()
         self._closing = False
         self._work = PreservationIO()
         self._controls = PreservationIO()
-        self._reviews: dict[tuple[str, str], float] = {}
+        self._reviews: dict[tuple[str, str], tuple[float, str]] = {}
 
     async def close(self) -> None:
         """Drain accepted controls before releasing the owner and its job journal."""
@@ -134,12 +143,18 @@ class SovereignFind:
                         discard=lambda owner: owner.close(),
                     )
                 owner = self._owner
-            if (
-                action == "start"
-                and self._reviews.get((request.owner_id, str(body.get("plan_id"))), 0)
-                <= time.monotonic()
-            ):
-                raise PreservationHostError("plan_changed")
+            if action in ("plan", "start"):
+                # A folder switch cannot interleave with another review or start.
+                # Observation and cancellation stay independent of slow storage.
+                async with self._saving:
+                    if action == "start":
+                        # Hold the storage setting still from the final check
+                        # through job admission, never through the download.
+                        async with self._setup_lock:
+                            return await self._work.run(
+                                lambda: self._save(owner, request)
+                            )
+                    return await self._work.run(lambda: self._save(owner, request))
             pool = (
                 self._controls
                 if action
@@ -154,21 +169,81 @@ class SovereignFind:
                 else self._work
             )
             result = await pool.run(lambda: self._control(owner, request))
-            if len(json.dumps(result, ensure_ascii=False).encode()) > 512 * 1024:
-                raise PreservationHostError("host_response_too_large")
-            if action == "plan":
-                plan = result.get("plan_id")
-                if not isinstance(plan, str) or result.get("kind") != "receive":
-                    raise PreservationHostError("invalid_control")
-                while len(self._reviews) >= 128:
-                    del self._reviews[next(iter(self._reviews))]
-                self._reviews[request.owner_id, plan] = time.monotonic() + 600
-            return result
+            return self._bounded(result)
         except PreservationError as error:
             code = str(error)
             raise PreservationHostError(
                 code if re.fullmatch("[a-z_]{1,79}", code) else "invalid_control"
             ) from error
+
+    @staticmethod
+    def _bounded(result: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        if len(json.dumps(result, ensure_ascii=False).encode()) > 512 * 1024:
+            raise PreservationHostError("host_response_too_large")
+        return result
+
+    def _select_library(self, owner: LocalOwner, folder: Path | None) -> None:
+        """Bind the existing writer to enrolled storage, keeping prior copies readable."""
+        library = owner.library
+        settings = library.settings()
+        current = Path(settings.current.path) if settings.current else None
+        if folder == current:
+            return
+        if owner.read()["active_count"]:
+            raise PreservationHostError("store_busy_try_again")
+        if folder is None:
+            library.use_home()
+            return
+        previous = next(
+            (item for item in settings.previous if Path(item.path) == folder), None
+        )
+        review = library.review(str(folder))
+        if (
+            self._destination()[1] != folder
+            or review["path"] != str(folder)
+            or (
+                previous is not None
+                and (
+                    review["identity"] != list(previous.identity)
+                    or not review["reattach"]
+                )
+            )
+        ):
+            raise PreservationHostError("archive_identity_changed")
+        library.setup(str(review["review_id"]))
+
+    def _save(self, owner: LocalOwner, request: FindRequest) -> dict[str, JsonValue]:
+        """Bind each review to its actual destination without exposing host paths."""
+        if request.action == "start":
+            key = request.owner_id, str(request.input.get("plan_id"))
+            review = self._reviews.get(key)
+            if review is None or review[0] <= time.monotonic():
+                raise PreservationHostError("plan_changed")
+            identity, folder = self._destination()
+            if review[1] != identity or owner.library.root() != (folder or self._home):
+                raise PreservationHostError("storage_review_changed")
+            return self._bounded(owner.control("start", request.input))
+
+        identity, folder = self._destination()
+        self._select_library(owner, folder)
+        if owner.library.root() != (folder or self._home):
+            raise PreservationHostError("storage_review_changed")
+        result = owner.control("plan", request.input)
+        if self._destination() != (identity, folder):
+            raise PreservationHostError("storage_review_changed")
+        plan = result.get("plan_id")
+        if not isinstance(plan, str) or result.get("kind") != "receive":
+            raise PreservationHostError("invalid_control")
+        result["location_id"] = identity
+        self._bounded(result)
+        key = request.owner_id, plan
+        previous = self._reviews.get(key)
+        if previous and previous[1] != identity and previous[0] > time.monotonic():
+            raise PreservationHostError("storage_review_changed")
+        while len(self._reviews) >= 128:
+            del self._reviews[next(iter(self._reviews))]
+        self._reviews[key] = time.monotonic() + 600, identity
+        return result
 
     @staticmethod
     def _control(owner: LocalOwner, request: FindRequest) -> dict[str, JsonValue]:
