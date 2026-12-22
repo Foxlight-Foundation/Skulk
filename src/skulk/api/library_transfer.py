@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable, Iterable
+from contextlib import aclosing
 from pathlib import Path
 from typing import Final, final
 from urllib.parse import quote
@@ -198,15 +199,18 @@ def peer_library_source(node_id: NodeId, state: Callable[[], State]) -> LibraryS
             return None
         view = state()
         urls: dict[NodeId, str] = {}
-        async for address, peer in check_reachable(
-            view.topology,
-            node_id,
-            view.node_network,
-            attempts=SWEEP_ATTEMPTS,
-            timeout_seconds=SWEEP_TIMEOUT_SECONDS,
-        ):
-            host = f"[{address}]" if ":" in address else address
-            urls.setdefault(peer, f"http://{host}:52415")
+        async with aclosing(
+            check_reachable(
+                view.topology,
+                node_id,
+                view.node_network,
+                attempts=SWEEP_ATTEMPTS,
+                timeout_seconds=SWEEP_TIMEOUT_SECONDS,
+            )
+        ) as reachable:
+            async for address, peer in reachable:
+                host = f"[{address}]" if ":" in address else address
+                urls.setdefault(peer, f"http://{host}:52415")
         return await find_peer_library(
             urls.values(),
             LibraryExportRequest(
