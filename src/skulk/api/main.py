@@ -9163,7 +9163,7 @@ class API:
             host = await self.preservation_host()
         except (OSError, ValueError):
             return None
-        return host.root / "sovereign-find"
+        return await host.find.library_home()
 
     async def library_source(
         self, artifact_model_id: str, card: ModelCard

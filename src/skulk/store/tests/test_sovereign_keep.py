@@ -145,3 +145,73 @@ async def test_keep_on_configured_drive(
         assert len(roots) == 4
     finally:
         await host.close()
+
+
+async def test_reconnect_drive_before_use_and_keep(tmp_path: Path) -> None:
+    host = empty_host(tmp_path)
+    folder = tmp_path / "external"
+    try:
+        selected = await enroll(host, folder)
+        home = host.root / "sovereign-find"
+        home.mkdir(mode=0o700)
+        library = Library(home)
+        saved = folder / "Saved models"
+        library.setup(str(library.review(str(saved))["review_id"]))
+        old = saved / "copies" / "existing"
+        old.mkdir(mode=0o700, parents=True)
+        # Simulate reopening after macOS assigned a different device number.
+        setting = host.journal.setting("location:" + selected)
+        assert isinstance(setting, dict)
+        setting["device"] = 123
+        host.journal.set_setting("location:" + selected, setting)
+        settings = library.settings()
+        current = settings.current
+        assert current is not None
+        stale = current.model_copy(update={"identity": (123, current.identity[1])})
+        (home / "library-location.json").write_text(
+            settings.model_copy(update={"current": stale}).model_dump_json()
+        )
+        assert not library.available()
+        assert (await host.location_view(selected)).reachable
+        assert await host.find.library_home() == home
+        assert library.find("copies/existing") == old
+        assert library.root() == saved
+        assert await enroll(host, folder) == selected
+        assert (await host.location_view(selected)).reachable
+        marker = folder / ".sovereign-archive-id"
+        marker.write_text("other")
+        with pytest.raises(PreservationHostError, match="archive_identity_changed"):
+            await host.default_location(selected)
+        marker.unlink()
+        with pytest.raises(PreservationHostError, match="archive_identity_changed"):
+            await host.default_location(selected)
+        assert not marker.exists()
+    finally:
+        await host.close()
+
+
+@pytest.mark.parametrize("remounted", [False, True])
+async def test_existing_enrollment_without_marker(
+    tmp_path: Path, remounted: bool
+) -> None:
+    host = empty_host(tmp_path)
+    folder = tmp_path / "external"
+    try:
+        selected = await enroll(host, folder)
+        marker = folder / ".sovereign-archive-id"
+        marker.unlink()
+        host.journal.set_setting("archive-marker:" + selected, None)
+        if remounted:
+            setting = host.journal.setting("location:" + selected)
+            assert isinstance(setting, dict)
+            setting["device"] = 123
+            host.journal.set_setting("location:" + selected, setting)
+            with pytest.raises(PreservationHostError, match="archive_identity_changed"):
+                await host.default_location(selected)
+            assert not marker.exists()
+            assert await enroll(host, folder) == selected
+        else:
+            await host.default_location(selected)
+        assert marker.read_text() == selected
+    finally:
+        await host.close()

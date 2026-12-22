@@ -115,8 +115,13 @@ async def test_saved_search_survives_restart(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_managed_find_uses_one_store_owner_across_nodes(tmp_path: Path) -> None:
+async def test_managed_find_uses_one_store_owner_across_nodes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Exercise the real Find router from a second ASGI node without a second owner."""
+    from foxlight_model_preservation.local_host.owner import LocalOwner
+    from pydantic import JsonValue
+
     from skulk.api.tests.test_preservation_forwarding import (
         client_for as worker_client,
     )
@@ -124,6 +129,7 @@ async def test_managed_find_uses_one_store_owner_across_nodes(tmp_path: Path) ->
         store_is_remote,
         this_node,
     )
+    from skulk.store.tests.test_sovereign_keep import enroll
 
     host = empty_host(tmp_path)
 
@@ -174,6 +180,24 @@ async def test_managed_find_uses_one_store_owner_across_nodes(tmp_path: Path) ->
             assert (await send(client, "find-page", offset=0)).json()[
                 "openface_search"
             ] is False
+            folder = tmp_path / "external"
+            selected = await enroll(host, folder)
+
+            def plan(
+                local_owner: LocalOwner, action: str, _body: dict[str, JsonValue]
+            ) -> dict[str, JsonValue]:
+                assert action == "plan"
+                assert local_owner.library.root() == folder / "Saved models"
+                return {"kind": "receive", "plan_id": "a" * 64, "free_bytes": 12_345_678}
+
+            monkeypatch.setattr(LocalOwner, "control", plan)
+            review = await send(
+                client, "plan", kind="receive", catalog_id="b" * 64, card_id="c" * 64
+            )
+            assert review.is_success
+            assert review.json()["location_id"] == selected
+            assert review.json()["free_bytes"] == 12_345_678
+            assert str(folder) not in review.text
     finally:
         await host.close()
 

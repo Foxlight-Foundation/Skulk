@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Literal, final
 
 from foxlight_model_preservation.input_resolver import resolve_input
+from foxlight_model_preservation.local_host.library import Library
 from foxlight_model_preservation.local_host.owner import LocalOwner
 from foxlight_model_preservation.models import PreservationError
 from pydantic import Field, JsonValue
@@ -155,6 +156,8 @@ class SovereignFind:
                                 lambda: self._save(owner, request)
                             )
                     return await self._work.run(lambda: self._save(owner, request))
+            if action == "find-page":
+                await self.library_home()
             pool = (
                 self._controls
                 if action
@@ -182,29 +185,69 @@ class SovereignFind:
             raise PreservationHostError("host_response_too_large")
         return result
 
+    async def library_home(self) -> Path:
+        """Refresh a remounted current Library before inventory or placement."""
+        if not self._saving.locked() and not self._closing:
+            async with self._saving:
+                await self._work.run(self._reconnect)
+        return self._home
+
+    def _reconnect(self) -> None:
+        if not self._home.is_dir():
+            return
+        library = Library(self._home)
+        try:
+            current = library.settings().current
+            if current is None or library.available():
+                return
+            # An unavailable drive must never hide other connected copies.
+            _, folder = self._destination()
+            if folder is not None and str(folder) == current.path:
+                self._attach(library, folder)
+        except (OSError, ValueError):
+            # The next explicit save reports the precise storage problem.
+            return
+
     def _select_library(self, owner: LocalOwner, folder: Path | None) -> None:
         """Bind the existing writer to enrolled storage, keeping prior copies readable."""
         library = owner.library
         settings = library.settings()
         current = Path(settings.current.path) if settings.current else None
-        if folder == current:
+        if folder == current and (folder is None or library.available()):
             return
         if owner.read()["active_count"]:
             raise PreservationHostError("store_busy_try_again")
         if folder is None:
             library.use_home()
             return
+        self._attach(library, folder)
+
+    def _attach(self, library: Library, folder: Path) -> None:
+        settings = library.settings()
         previous = next(
-            (item for item in settings.previous if Path(item.path) == folder), None
+            (
+                item
+                for item in (settings.current, *settings.previous)
+                if item is not None and Path(item.path) == folder
+            ),
+            None,
         )
         review = library.review(str(folder))
+        identity = review["identity"]
+        parent = review["parent_identity"]
         if (
             self._destination()[1] != folder
+            or not isinstance(parent, list)
+            or (
+                identity is not None
+                and (not isinstance(identity, list) or identity[0] != parent[0])
+            )
             or review["path"] != str(folder)
             or (
                 previous is not None
                 and (
-                    review["identity"] != list(previous.identity)
+                    not isinstance(identity, list)
+                    or identity[1] != previous.identity[1]
                     or not review["reattach"]
                 )
             )

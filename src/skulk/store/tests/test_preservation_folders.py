@@ -56,6 +56,18 @@ async def test_folder_survives_original_core_and_restores_complete_closure(
                 FolderConfirmation(review_id=review.review_id, confirmed=True)
             )
         ).location_id == location.location_id
+        saved = archive / "Saved models"
+        saved.mkdir(mode=0o700)
+        (saved / "model").write_bytes(b"existing")
+        again = await host.review_folder(
+            FolderReviewRequest(path=str(archive), label="My NAS")
+        )
+        assert (
+            await host.setup_folder(
+                FolderConfirmation(review_id=again.review_id, confirmed=True)
+            )
+        ).location_id == location.location_id
+        assert (saved / "model").read_bytes() == b"existing"
         page = await host.page()
         assert page.default_location_id == location.location_id
         model = page.models[0]
