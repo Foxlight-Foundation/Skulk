@@ -1512,6 +1512,33 @@ class ModelStore:
         async with self._download_transfer_lock:
             await asyncio.to_thread(self._rebuild_registry_from_sidecars)
 
+    def _companion_aliases_in_use(self, deleted: frozenset[str]) -> frozenset[str]:
+        """Aliases of the companions that models still in this store declare.
+
+        Reads the index and the files' own records, so a lost index does not
+        make a companion look unused.
+        """
+        records = [entry.installed_card for entry in self._read_registry().values()]
+        for directory in self._store_path.iterdir():
+            if directory.is_dir() and not directory.name.startswith("."):
+                with contextlib.suppress(OSError, ValueError):
+                    records.append(read_installed_card(directory))
+        aliases: set[str] = set()
+        for record in records:
+            if (
+                record is not None
+                and record.artifact_role == "base"
+                and record.artifact_model_id not in deleted
+            ):
+                try:
+                    aliases |= _declared_companion_aliases(record.model_card)
+                except Exception:  # noqa: BLE001 - one card must not stop the store
+                    logger.opt(exception=True).warning(
+                        "ModelStore: could not resolve the companions of "
+                        f"{record.artifact_model_id}"
+                    )
+        return frozenset(aliases)
+
     def _rebuild_registry_from_sidecars(
         self,
         current_registry_ids: dict[str, str] | None = None,
@@ -1531,11 +1558,29 @@ class ModelStore:
         tombstoned_aliases = frozenset(
             self._read_reconciliation_tombstone_index().deleted_aliases
         )
+        in_use: frozenset[str] | None = None
+
+        def kept_for_another_model(record: InstalledCardRecord) -> bool:
+            """Whether only the deleted first owner of a companion is gone."""
+            nonlocal in_use
+            if (
+                record.artifact_role == "base"
+                or record.artifact_model_id in tombstoned_aliases
+                # Exact shared sources have their own rule and never need this.
+                or shared_source_id(record) is not None
+            ):
+                return False
+            if in_use is None:
+                in_use = self._companion_aliases_in_use(tombstoned_aliases)
+            return record.artifact_model_id in in_use
+
         changed = False
         for model_id, entry in tuple(registry.items()):
             retained = entry.installed_card
             if model_id in tombstoned_aliases or (
-                retained is not None and installed_artifact_deleted(retained, tombstoned_aliases)
+                retained is not None
+                and installed_artifact_deleted(retained, tombstoned_aliases)
+                and not kept_for_another_model(retained)
             ):
                 del registry[model_id]
                 changed = True
@@ -1594,7 +1639,9 @@ class ModelStore:
                 continue
             if record is None:
                 continue
-            if automatic_import_refused(record, tombstoned_aliases):
+            if automatic_import_refused(
+                record, tombstoned_aliases
+            ) and not kept_for_another_model(record):
                 logger.info(
                     "ModelStore: suppressing sidecar recovery for "
                     f"operator-deleted alias {record.artifact_model_id}"
