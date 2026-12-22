@@ -11,35 +11,51 @@ import pytest
 
 from skulk.shared.types.profiling import MemoryUsage
 from skulk.utils.channels import channel
+from skulk.utils.info_gatherer import info_gatherer as module
 from skulk.utils.info_gatherer.info_gatherer import GatheredInfo, InfoGatherer
 
 
 @pytest.mark.parametrize(
-    "script",
+    ("script", "silence_seconds"),
     [
-        pytest.param("#!/bin/sh\nexit 1\n", id="crashes"),
-        pytest.param("#!/nonexistent/interpreter\n", id="cannot-start"),
-        pytest.param("#!/bin/sh\necho not-json\nsleep 60\n", id="unreadable"),
-        pytest.param("#!/bin/sh\nsleep 60\n", id="silent"),
+        pytest.param("exit 1", 60.0, id="crashes"),
+        pytest.param(None, 60.0, id="cannot-start"),
+        # The silence limit outlasts the test, so only the reading sent for the
+        # unreadable line itself can satisfy it.
+        pytest.param("echo not-json; exec sleep 60", 60.0, id="unreadable"),
+        pytest.param("exec sleep 60", 0.2, id="silent"),
     ],
 )
 async def test_memory_is_reported_when_mactop_fails(
-    script: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    script: str | None,
+    silence_seconds: float,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Every way mactop can fail still yields a usable memory reading."""
+    """Memory keeps arriving after each way mactop can fail."""
     monkeypatch.delenv("OVERRIDE_MEMORY_MB", raising=False)
+    monkeypatch.setattr(module, "_MACTOP_SILENCE_SECONDS", silence_seconds)
+    started = tmp_path / "started"
     mactop = tmp_path / "mactop"
-    mactop.write_text(script)
+    mactop.write_text(
+        "#!/nonexistent/interpreter\n"
+        if script is None
+        else f"#!/bin/sh\ntouch '{started}'\n{script}\n"
+    )
     mactop.chmod(0o755)
     info_send, info_recv = channel[GatheredInfo]()
     gatherer = InfoGatherer(info_sender=info_send, mactop_interval=0.01)
     with anyio.fail_after(20):
         async with anyio.create_task_group() as tg:
             tg.start_soon(gatherer._monitor_mactop, str(mactop))  # pyright: ignore[reportPrivateUsage]
-            sample = await info_recv.receive()
-            assert isinstance(sample, MemoryUsage)
-            assert sample.ram_total.in_bytes > 0
-            assert sample.ram_available.in_bytes > 0
+            # The first reading precedes the start; the second can only follow
+            # the failure.
+            for _ in range(2):
+                sample = await info_recv.receive()
+                assert isinstance(sample, MemoryUsage)
+                assert sample.ram_total.in_bytes > 0
+                assert sample.ram_available.in_bytes > 0
+            assert started.exists() is (script is not None)
             tg.cancel_scope.cancel()
 
 
