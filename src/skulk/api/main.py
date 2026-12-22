@@ -823,6 +823,7 @@ from skulk.store.artifact_inventory import (
 from skulk.store.installed_cards import (
     InstalledCardRecord,
     read_installed_card,
+    shared_source_deletion_key,
     verify_installed_card,
 )
 from skulk.store.installed_cards import (
@@ -1118,9 +1119,11 @@ def _artifact_inventory_is_tombstoned(
 ) -> bool:
     """Return whether an inventory item belongs to an operator-deleted alias.
 
-    Native music sources are independent data candidates. Their historical
-    owner's deletion does not suppress them; actual import still verifies the
-    complete native record. Other companions inherit base-owner suppression.
+    Native music sources and video companions are independent data candidates.
+    Their historical owner's deletion does not suppress them, but deleting the
+    last model that uses a source suppresses it under every name; actual import
+    still verifies the complete record. Other companions inherit base-owner
+    suppression.
 
     Args:
         item: Camel-case node inventory entry.
@@ -1132,10 +1135,16 @@ def _artifact_inventory_is_tombstoned(
 
     model_id = item.get("modelId")
     owner_model_id = item.get("ownerModelId")
+    source_id = item.get("sharedSourceId")
+    if (
+        isinstance(source_id, str)
+        and shared_source_deletion_key(source_id) in tombstones
+    ):
+        return True
     return (isinstance(model_id, str) and model_id in tombstones) or (
         isinstance(owner_model_id, str)
         and owner_model_id in tombstones
-        and item.get("artifactRole") != "music_component"
+        and item.get("artifactRole") not in ("music_component", "video_companion")
     )
 
 
@@ -4500,7 +4509,11 @@ class API:
             "/store/models/{model_id:path}",
             tags=["Store"],
             summary="Delete a model from the store",
-            description="Delete a model and its shared-store artifacts from the configured model store.",
+            description=(
+                "Delete a model and its shared-store artifacts from the configured "
+                "model store, including companions no other stored or downloading "
+                "model uses."
+            ),
         )(self.delete_store_model)
         self.app.post(
             "/store/purge-staging",
