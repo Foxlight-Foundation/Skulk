@@ -4509,7 +4509,11 @@ class API:
             "/store/models/{model_id:path}",
             tags=["Store"],
             summary="Delete a model from the store",
-            description="Delete a model and its shared-store artifacts from the configured model store.",
+            description=(
+                "Delete a model and its shared-store artifacts from the configured "
+                "model store, including companions no other stored or downloading "
+                "model uses."
+            ),
         )(self.delete_store_model)
         self.app.post(
             "/store/purge-staging",

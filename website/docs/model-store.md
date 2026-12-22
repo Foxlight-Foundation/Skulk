@@ -452,6 +452,13 @@ both `cleanup_on_deactivate` and the recency budget, because once the canonical
 copy is gone the staged copies are orphans. Use it to remove a model everywhere
 and reclaim its disk fleet-wide in one call.
 
+Deleting a model also deletes the store's copy of any companion only it used:
+separate prediction heads, a draft or assistant model, split vision weights, or
+image and video components. A companion stays when another stored model, or one
+still downloading, uses it, and when the store holds a model it has no card for
+and so cannot rule out. Nodes reclaim their staged companion copies under the
+ordinary staging rules.
+
 ### Reclaiming disk manually
 
 `POST /store/purge-staging` clears staged copies on every node without touching

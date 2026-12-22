@@ -4700,6 +4700,11 @@ staging pressure. Returns `404` if the model is not registered in the store. (To
 clear staged copies without deleting the store copy, use
 `POST /store/purge-staging`.)
 
+The store also deletes companions (prediction heads, draft or assistant models,
+split vision weights, image and video components) that no other stored or
+downloading model declares. If any such model has no card to check, every
+companion is kept. Each deleted companion alias is tombstoned like the base.
+
 Before deleting bytes, the store durably tombstones the alias against automatic
 reconciliation. A stale node cache that missed eviction remains visible in
 `cached_on_nodes` but cannot recreate the base artifact or its owned companions.
