@@ -9139,7 +9139,9 @@ class API:
         if self._store_client is None:
             return None
         try:
-            return await self._store_client.fetch_registry(raise_on_error=True)
+            return await self._store_client.fetch_registry(
+                include_unavailable=True, raise_on_error=True
+            )
         except Exception as error:  # noqa: BLE001 - any failure means "unknown"
             logger.debug(f"Model Store registry unavailable for Sovereign: {error}")
             return None

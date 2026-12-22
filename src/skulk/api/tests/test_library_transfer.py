@@ -8,7 +8,7 @@ import json
 import shutil
 import threading
 import time
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
+from aiohttp.test_utils import TestServer
 from fastapi import FastAPI, Request
 from foxlight_model_preservation.local_host.owner import Copy, Journal
 from foxlight_model_preservation.signing import encode_record
@@ -43,14 +44,22 @@ from skulk.store.installed_cards import (
     read_installed_card,
 )
 from skulk.store.library_source import LibraryTransfer
+from skulk.store.model_store import ModelStore
 from skulk.store.model_store_client import (
     ModelNotInStoreError,
     ModelStoreClient,
     ModelStoreDownloader,
     StoreUnreachableError,
 )
+from skulk.store.model_store_server import ModelStoreServer
 from skulk.store.peer_exports import ArtifactExportManager
-from skulk.store.sovereign_library import LibraryModel, browse_library
+from skulk.store.sovereign_desktop import DesktopConnection
+from skulk.store.sovereign_library import (
+    LibraryModel,
+    StoredArtifact,
+    browse_library,
+    store_registry_lookup,
+)
 from skulk.store.sovereign_session import Connection, LibrarySession, Progress
 from skulk.store.staging_eviction import list_staged_models
 from skulk.store.tests.test_preservation import _capture
@@ -447,36 +456,127 @@ async def test_a_canceled_start_does_not_put_the_model_back(
     tmp_path: Path, library: _Library, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     worker, _, _ = _worker(tmp_path, library)
-    hashing, resume = threading.Event(), threading.Event()
-    published: list[Path] = []
+    hashing = threading.Event()
+    stopped: list[bool] = []
 
-    def slow(folder: Path) -> tuple[InstalledFileManifestEntry, ...]:
+    def slow(
+        folder: Path, canceled: Callable[[], bool]
+    ) -> tuple[InstalledFileManifestEntry, ...]:
         hashing.set()
-        assert resume.wait(10)
-        return build_file_manifest(folder)
-
-    def publish(_: Path, destination: Path) -> None:
-        published.append(destination)
+        deadline = time.monotonic() + 10
+        while not canceled() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        # A retry reuses this folder, so it must not begin before this returns.
+        time.sleep(0.2)
+        stopped.append(canceled())
+        return build_file_manifest(folder, canceled)
 
     monkeypatch.setattr("skulk.store.library_source.build_file_manifest", slow)
-    monkeypatch.setattr(
-        "skulk.store.model_store_client.publish_staged_generation", publish
-    )
     start = asyncio.create_task(worker.ensure_shard(_shard(library.model.card)))
     assert await asyncio.to_thread(hashing.wait, 10)
     start.cancel()
     with pytest.raises(asyncio.CancelledError):
         await start
-    resume.set()
-    marker = LIBRARY_SOURCE_MARKER
-    for _ in range(100):
-        if list((tmp_path / "worker").rglob(marker)):
-            break
-        await asyncio.sleep(0.05)
-    assert list((tmp_path / "worker").rglob(marker))
-    await asyncio.sleep(0.1)
 
-    assert not published
+    assert stopped == [True]
+    assert not worker._staging_transfer_lock.locked()
+    assert not (tmp_path / "worker" / library.model.card.model_id.normalize()).exists()
+
+
+async def test_a_store_that_drops_mid_start_leaves_the_library_first(
+    tmp_path: Path, library: _Library
+) -> None:
+    worker, _, _ = _worker(tmp_path, library)
+    client = worker._store_client
+    client.is_model_available = AsyncMock(return_value=True)
+    dropped = AsyncMock(side_effect=StoreUnreachableError("down"))
+    client.request_and_wait_for_download = dropped
+
+    path = await worker.ensure_shard(_shard(library.model.card))
+
+    dropped.assert_awaited()
+    assert (path / LIBRARY_SOURCE_MARKER).is_file()
+
+
+@pytest.mark.parametrize("staging", [False, True])
+async def test_a_host_that_loads_from_the_store_keeps_library_copies_out_of_it(
+    tmp_path: Path, library: _Library, monkeypatch: pytest.MonkeyPatch, staging: bool
+) -> None:
+    worker, requested, transfers = _worker(tmp_path, library)
+    root = tmp_path / "model-store"
+    root.mkdir()
+    downloads = tmp_path / "downloads"
+    monkeypatch.setattr("skulk.shared.constants.SKULK_MODELS_DIR", downloads)
+    worker._staging_config = StagingNodeConfig(
+        enabled=staging, node_cache_path=str(root)
+    )
+    worker._store_client._local_store_path = root
+    shard = _shard(library.model.card)
+
+    path = await worker.ensure_shard(shard)
+
+    assert path.parent == downloads
+    assert not [item for item in root.rglob("*") if item.is_file()]
+    assert len(transfers) == 1
+    assert await worker.ensure_shard(shard) == path
+    assert len(transfers) == 1
+    requested.assert_not_awaited()
+
+    monkeypatch.setattr("skulk.shared.constants.SKULK_MODELS_DIR", root)
+    with pytest.raises(ModelNotInStoreError, match="outside Model Store"):
+        await worker.ensure_shard(shard)
+
+
+async def test_a_stalled_store_does_not_hold_up_sovereign(library: _Library) -> None:
+    answer = asyncio.Event()
+
+    async def stalled() -> list[dict[str, object]]:
+        await answer.wait()
+        return []
+
+    entries = AsyncMock(side_effect=stalled)
+    placement = library.api._sovereign
+    assert placement is not None
+    with (
+        patch.object(library.api, "model_store_entries", entries),
+        patch.object(DesktopConnection, "poll", AsyncMock()) as poll,
+    ):
+        for _ in range(2):
+            began = time.monotonic()
+            await placement._poll()
+            assert time.monotonic() - began < 1.5
+        assert poll.await_count == 2
+        entries.assert_awaited_once()
+        # Nothing may start until the store has said which names are taken.
+        assert placement._lookup is None
+        answer.set()
+        await placement._poll()
+        assert placement._lookup is not None
+
+
+async def test_a_name_on_a_disconnected_store_drive_stays_taken(tmp_path: Path) -> None:
+    root = tmp_path / "store"
+    folder = root / "org--model"
+    folder.mkdir(parents=True)
+    (folder / "model.gguf").write_bytes(b"weights")
+    store = ModelStore(root, recover_installed_cards=False)
+    store.register_model("org/model", folder, ["model.gguf"], 7)
+    shutil.rmtree(folder)
+
+    async with TestServer(
+        ModelStoreServer(store, host="127.0.0.1", port=0)._app
+    ) as server:
+        port = server.make_url("/").port
+        assert port is not None
+        client = ModelStoreClient("127.0.0.1", port)
+        assert await client.fetch_registry(raise_on_error=True) == []
+        entries = await client.fetch_registry(
+            include_unavailable=True, raise_on_error=True
+        )
+
+    lookup = store_registry_lookup(entries)
+    assert lookup("org/model") == StoredArtifact(None)
+    assert lookup("org/free") is None
 
 
 async def test_a_long_start_stays_observable_and_an_ended_one_can_restart(

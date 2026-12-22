@@ -1021,6 +1021,14 @@ class ModelStore:
             )
         ]
 
+    def unavailable_aliases(self) -> tuple[str, ...]:
+        """Registered aliases whose files are missing, such as an unplugged drive.
+
+        They still own their names, so another model must not take one over.
+        """
+        present = {entry.model_id for entry in self.list_models()}
+        return tuple(sorted(set(self._read_registry()) - present))
+
     def delete_model(self, model_id: str) -> bool:
         """Remove *model_id* from the registry and delete its files from disk.
 

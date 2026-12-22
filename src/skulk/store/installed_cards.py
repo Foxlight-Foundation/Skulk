@@ -13,7 +13,7 @@ import hashlib
 import json
 import os
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
@@ -377,10 +377,12 @@ class VerifiedDetachedInstalledCardCache:
         }
 
 
-def _sha256_file(path: Path) -> str:
+def _sha256_file(path: Path, canceled: Callable[[], bool] | None = None) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
         while chunk := source.read(8 * 1024 * 1024):
+            if canceled is not None and canceled():
+                raise InterruptedError("hashing was canceled")
             digest.update(chunk)
     return digest.hexdigest()
 
@@ -430,8 +432,12 @@ def unlink_relative_artifact_path_without_following(
 
 def build_file_manifest(
     model_directory: Path,
+    canceled: Callable[[], bool] | None = None,
 ) -> tuple[InstalledFileManifestEntry, ...]:
     """Hash every stable artifact file below ``model_directory``.
+
+    ``canceled`` is checked between chunks, so a caller that must wait for this
+    work to stop does not wait for a whole model to be hashed.
 
     Runtime-owned markers and partial files are excluded.  The installed-card
     sidecar is metadata about the manifest and therefore cannot hash itself.
@@ -470,7 +476,7 @@ def build_file_manifest(
             InstalledFileManifestEntry(
                 path=relative.as_posix(),
                 size_bytes=candidate.stat().st_size,
-                sha256=_sha256_file(candidate),
+                sha256=_sha256_file(candidate, canceled),
             )
         )
     if not entries:

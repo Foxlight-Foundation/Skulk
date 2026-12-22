@@ -176,8 +176,18 @@ async def _owned[**P](
         await asyncio.shield(task)
     except asyncio.CancelledError:
         canceled.set()
-        await asyncio.wait({task})
+        while not task.done():
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait({task})
+        if not task.cancelled():
+            task.exception()
         raise
+
+
+def _start_clean(folder: Path) -> None:
+    """Empty the staging folder: a local copy cannot resume part of a file."""
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir(parents=True)
 
 
 def _append(path: Path, chunk: bytes) -> None:
@@ -253,7 +263,7 @@ def _finish(
     from skulk.store.model_store_client import publish_staged_generation
     from skulk.store.sovereign_library import check_git_blobs
 
-    manifest = build_file_manifest(folder)
+    manifest = build_file_manifest(folder, canceled.is_set)
     if {item.path: (item.size_bytes, item.sha256) for item in manifest} != {
         entry.path: (entry.size_bytes, entry.sha256) for entry in offer.files
     }:
@@ -279,8 +289,8 @@ def _finish(
     )
     write_installed_card(folder, record)
     (folder / LIBRARY_SOURCE_MARKER).touch()
-    # Hashing cannot be interrupted, so a canceled start may still get here. It
-    # must not put back a model that was since deleted or staged again.
+    # A start canceled this late must not put back a model that was since deleted
+    # or staged again.
     if canceled.is_set():
         raise LibraryTransferError("loading from the Library was canceled")
     publish_staged_generation(folder, publish)
@@ -331,9 +341,7 @@ async def stage_library_artifact(
 
     try:
         if transfer.archive is not None:
-            # A local copy cannot resume part of a file, so it starts clean.
-            await asyncio.to_thread(shutil.rmtree, folder, True)
-            await asyncio.to_thread(folder.mkdir, parents=True)
+            await _owned(canceled, _start_clean, folder)
             await capacity_preflight(0)
             try:
                 await _owned(canceled, _copy_local, transfer, folder, authorized)
@@ -341,8 +349,7 @@ async def stage_library_artifact(
                 if str(error) != "insufficient_space":
                     raise
                 # Cloning takes no space. Only evict other models for a real copy.
-                await asyncio.to_thread(shutil.rmtree, folder, True)
-                await asyncio.to_thread(folder.mkdir, parents=True)
+                await _owned(canceled, _start_clean, folder)
                 await capacity_preflight(offer.total_bytes)
                 await _owned(canceled, _copy_local, transfer, folder, authorized)
             await on_progress(offer.total_bytes, offer.total_bytes)
@@ -353,7 +360,7 @@ async def stage_library_artifact(
             )
             await capacity_preflight(max(0, offer.total_bytes - present))
             await _receive(transfer, folder, canceled, on_progress)
-        await asyncio.to_thread(_finish, offer, card, folder, destination, canceled)
+        await _owned(canceled, _finish, offer, card, folder, destination, canceled)
     except (OSError, ValueError) as error:
         raise LibraryTransferError(str(error) or type(error).__name__) from error
     except asyncio.CancelledError:

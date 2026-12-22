@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import secrets
 import time
 from collections.abc import Callable
@@ -101,6 +102,14 @@ class LibraryExport:
 _STORE_VIEW_SECONDS = 5.0
 """How long one reading of another machine's store registry is reused."""
 
+_STORE_VIEW_LIMIT = 30.0
+"""How long that reading still counts while a newer one is not arriving."""
+
+_DESKTOP_STORE_WAIT = 0.5
+"""Sovereign waits two seconds for its first reply, so a slow store gets less."""
+
+_DASHBOARD_STORE_WAIT = 10.0
+
 _OPERATION_SECONDS = 24 * 3600.0
 """How long a submitted start can still be observed."""
 
@@ -122,7 +131,8 @@ class SovereignPlacement:
         self._access = asyncio.Lock()
         self._reviews: dict[str, _Listing] = {}
         self._lookup: StoreLookup | None = None
-        self._lookup_read = 0.0
+        self._lookup_read = -math.inf
+        self._reading: asyncio.Task[None] | None = None
         self._connection: Connection | None = None
         self._desktop: DesktopConnection | None = None
         self._operations: dict[str, tuple[InstanceId, str, float]] = {}
@@ -131,19 +141,30 @@ class SovereignPlacement:
 
     async def run(self) -> None:
         """Wait for a private local request. Missing identity never creates a grant."""
-        while True:
-            try:
-                if (self._root / "request.json").exists():
-                    await self._poll()
-            except (OSError, ValueError, HTTPException):
-                # Missing, stale or malformed local control cannot affect the API.
-                pass
-            await anyio.sleep(0.2)
+        try:
+            while True:
+                try:
+                    if (self._root / "request.json").exists():
+                        await self._poll()
+                except (OSError, ValueError, HTTPException):
+                    # Missing, stale or malformed local control cannot affect the API.
+                    pass
+                await anyio.sleep(0.2)
+        finally:
+            if self._reading is not None:
+                self._reading.cancel()
 
     async def _poll(self) -> None:
         async with self._access:
             desktop = await self._bind()
+            await self._read_store(_DESKTOP_STORE_WAIT)
             await desktop.poll()
+
+    async def _refresh_store(self) -> None:
+        """Wait for a current store view without holding up Sovereign's requests."""
+        async with self._access:
+            await self._bind()
+        await self._read_store(_DASHBOARD_STORE_WAIT)
 
     async def _bind(self) -> DesktopConnection:
         identity = self._api.sovereign_connection(self._namespace)
@@ -154,6 +175,10 @@ class SovereignPlacement:
             self._operations.clear()
             self._seen.clear()
             self._lookup = None
+            self._lookup_read = -math.inf
+            if self._reading is not None:
+                self._reading.cancel()
+                self._reading = None
             self._connection = identity
             self._desktop = DesktopConnection(
                 self._root,
@@ -162,27 +187,35 @@ class SovereignPlacement:
                 observe=self._observe,
                 eligible=self._eligible,
             )
-        await self._read_store()
         return self._desktop
 
-    async def _read_store(self) -> None:
+    async def _read_store(self, wait: float) -> None:
         """Learn what Model Store holds, wherever it is hosted.
 
         An unreachable store leaves no view, so no copy is offered for start
-        until it answers. Connecting Sovereign does not depend on it.
+        until it answers. Connecting Sovereign does not depend on it: a reading
+        that takes longer than ``wait`` seconds carries on in the background.
         """
         store = self._api.local_model_store()
         if store is not None:
             self._lookup = local_store_lookup(store)
             return
-        now = time.monotonic()
-        if self._lookup is not None and now - self._lookup_read < _STORE_VIEW_SECONDS:
-            return
-        self._lookup = None
-        entries = await self._api.model_store_entries()
-        if entries is not None:
-            self._lookup = store_registry_lookup(entries)
-            self._lookup_read = now
+        if self._reading is None:
+            if time.monotonic() - self._lookup_read < _STORE_VIEW_SECONDS:
+                return
+            self._reading = asyncio.create_task(self._fetch_store())
+        await asyncio.wait({self._reading}, timeout=wait)
+        if time.monotonic() - self._lookup_read > _STORE_VIEW_LIMIT:
+            self._lookup = None
+
+    async def _fetch_store(self) -> None:
+        try:
+            entries = await self._api.model_store_entries()
+            self._lookup = None if entries is None else store_registry_lookup(entries)
+            self._lookup_read = time.monotonic()
+        finally:
+            if self._reading is asyncio.current_task():
+                self._reading = None
 
     async def _sources(
         self, desktop: DesktopConnection
@@ -202,6 +235,7 @@ class SovereignPlacement:
 
     async def inventory(self) -> LibraryPage:
         """Review only metadata, keeping owner credentials off the dashboard."""
+        await self._refresh_store()
         async with self._access:
             desktop = await self._bind()
             lookup = self._lookup
@@ -312,6 +346,7 @@ class SovereignPlacement:
 
     async def start(self, request: LibraryStart) -> Progress:
         """Revalidate the exact selection and its grant before normal placement."""
+        await self._refresh_store()
         async with self._access:
             await self._bind()
             review = self._reviews.get(request.review_id)

@@ -93,6 +93,7 @@ from skulk.download.download_utils import (
     selected_gguf_group_complete,
 )
 from skulk.download.shard_downloader import ShardDownloader
+from skulk.shared import constants
 from skulk.shared.models.remote_code_approval import require_remote_code_approval
 from skulk.shared.types.memory import Memory
 from skulk.shared.types.worker.downloads import RepoDownloadProgress
@@ -100,6 +101,7 @@ from skulk.shared.types.worker.shards import ShardMetadata
 from skulk.store.config import DEFAULT_MODEL_STORE_PORT, StagingNodeConfig
 from skulk.store.installed_cards import (
     INSTALLED_CARD_RELATIVE_PATH,
+    LIBRARY_SOURCE_MARKER,
     InstalledArtifactRole,
     InstalledCardRecord,
     VerifiedDetachedInstalledCardCache,
@@ -1043,6 +1045,7 @@ class ModelStoreClient:
         self,
         *,
         recover_installed_cards: bool = False,
+        include_unavailable: bool = False,
         raise_on_error: bool = False,
     ) -> list[dict[str, object]]:
         """Fetch the full store registry from the store server.
@@ -1051,6 +1054,9 @@ class ModelStoreClient:
             recover_installed_cards: Ask a local authoritative store to adopt
                 complete adjacent sidecars before returning its index. Used by
                 reconciliation after it inventories pre-upgrade canonical data.
+            include_unavailable: Also return registered aliases whose files are
+                missing, for example on a disconnected drive. Those entries
+                carry only ``model_id``.
             raise_on_error: Propagate transport, HTTP, and shape failures so a
                 latency-sensitive caller can retain last-known state. The
                 default preserves the historical empty-list fallback.
@@ -1060,6 +1066,8 @@ class ModelStoreClient:
         url = _make_store_url(self._store_host, self._store_port, "/registry")
         if recover_installed_cards:
             url = f"{url}?recover_installed_cards=true"
+        elif include_unavailable:
+            url = f"{url}?include_unavailable=true"
         try:
             async with (
                 create_http_session(timeout_profile="short") as session,
@@ -2006,6 +2014,35 @@ class ModelStoreDownloader(ShardDownloader):
         if self._library_source is None:
             return None
         card = owner_card or shard.model_card
+        staging_root = self.staging_cache_path
+        if self.is_store_owned_path(staging_root):
+            # This store host loads straight from Model Store. A copy placed
+            # there would become a Model Store entry, so use the folder for
+            # models downloaded onto this machine, which loaders also search.
+            staging_root = constants.SKULK_MODELS_DIR
+            if self.is_store_owned_path(staging_root):
+                raise ModelNotInStoreError(
+                    f"{model_id} is in a Sovereign Library, but this machine has "
+                    "no model folder outside Model Store to load it from"
+                )
+        destination = _staging_dir(str(staging_root), model_id)
+        if (
+            (destination / LIBRARY_SOURCE_MARKER).is_file()
+            and _staged_directory_looks_complete(
+                destination, shard.model_card, companion_files
+            )
+            and not _staged_pinned_gguf_missing(shard, destination)
+            and _staged_generation_matches(
+                destination,
+                artifact_model_id=model_id,
+                requested_card=shard.model_card,
+                owner_card=owner_card,
+                artifact_role=artifact_role,
+                verified_detached_cache=self._verified_detached_installed_card_cache,
+            )
+        ):
+            touch_last_used(destination)
+            return destination
         try:
             transfer = await self._library_source(model_id, card)
         except LibraryTransferError as error:
@@ -2018,8 +2055,6 @@ class ModelStoreDownloader(ShardDownloader):
             raise ModelNotInStoreError(
                 f"The Sovereign Library offered another part of {model_id}"
             )
-        staging_root = self.staging_cache_path
-        destination = _staging_dir(str(staging_root), model_id)
 
         async def _capacity_preflight(additional_bytes: int) -> None:
             callback = self._staging_capacity_callback
@@ -2509,11 +2544,8 @@ class ModelStoreDownloader(ShardDownloader):
             touch_last_used(dest_path)
             return dest_path
 
-        try:
-            available = await self._store_client.is_model_available(
-                model_id, shard.model_card.source_revision
-            )
-        except StoreUnreachableError as exc:
+        async def _without_the_store(cause: StoreUnreachableError) -> Path:
+            """Prefer an approved Library copy to downloading the model again."""
             library_path = await self._stage_from_library(
                 shard,
                 model_id,
@@ -2524,8 +2556,15 @@ class ModelStoreDownloader(ShardDownloader):
             if library_path is not None:
                 return library_path
             return await self._fallback_for_unreachable_store(
-                shard, config_only, cause=exc
+                shard, config_only, cause=cause
             )
+
+        try:
+            available = await self._store_client.is_model_available(
+                model_id, shard.model_card.source_revision
+            )
+        except StoreUnreachableError as exc:
+            return await _without_the_store(exc)
         same_repo_drafts = _same_repo_draft_files(shard.model_card)
 
         if available:
@@ -2573,11 +2612,9 @@ class ModelStoreDownloader(ShardDownloader):
                 touch_last_used(path)
                 return path
             except StoreUnreachableError as exc:
-                # The store dropped off between the probe and the transfer:
-                # the node can still serve itself from Hugging Face.
-                return await self._fallback_for_unreachable_store(
-                    shard, config_only, cause=exc
-                )
+                # The store dropped off between the probe and the transfer: the
+                # node can still serve itself from a Library or Hugging Face.
+                return await _without_the_store(exc)
             except ModelNotInStoreError:
                 # Store index was stale — the file was reported present but
                 # could not be staged.  Fall through to the HF path.

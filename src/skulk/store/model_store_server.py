@@ -513,8 +513,13 @@ class ModelStoreServer:
         """``GET /registry`` — full store index."""
         if _request.query.get("recover_installed_cards") == "true":
             await self._store.recover_installed_cards_serialized()
-        models = self._store.list_models()
-        return web.json_response([m.model_dump(mode="json") for m in models])
+        entries: list[dict[str, object]] = [
+            m.model_dump(mode="json") for m in self._store.list_models()
+        ]
+        if _request.query.get("include_unavailable") == "true":
+            for alias in self._store.unavailable_aliases():
+                entries.append({"model_id": alias})
+        return web.json_response(entries)
 
     async def _handle_models(self, _request: web.Request) -> web.Response:
         """``GET /models`` — list of model IDs in the store."""
