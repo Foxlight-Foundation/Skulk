@@ -1,3 +1,4 @@
+import contextlib
 import os
 import re
 import shutil
@@ -84,6 +85,12 @@ from .windows_gpu import (
 IS_DARWIN = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
 IS_WINDOWS = sys.platform == "win32"
+
+_MACTOP_SILENCE_SECONDS = 30.0
+"""Shortest silence after which a running mactop counts as stuck."""
+
+_MACTOP_RESTART_CAP_SECONDS = 10.0
+"""Longest wait before trying a failing mactop again."""
 
 _HOMEBREW_MACTOP_PATHS: tuple[str, ...] = (
     "/opt/homebrew/bin/mactop",
@@ -1277,20 +1284,29 @@ class InfoGatherer:
                 logger.warning(f"Error gathering Thunderbolt data: {e}")
             await anyio.sleep(self.system_profiler_interval)
 
-    async def _monitor_memory_usage(self):
+    async def _send_basic_memory_sample(self) -> None:
+        """Send one memory reading that needs no monitoring tool.
+
+        Honors ``OVERRIDE_MEMORY_MB``. A closed consumer channel propagates as
+        the stop signal it is; callers handle any other failure.
+        """
         override_memory_env = os.getenv("OVERRIDE_MEMORY_MB")
-        override_memory: int | None = (
-            Memory.from_mb(int(override_memory_env)).in_bytes
-            if override_memory_env
-            else None
+        await self.info_sender.send(
+            await _psutil_memory_sample(
+                override_memory=(
+                    Memory.from_mb(int(override_memory_env)).in_bytes
+                    if override_memory_env
+                    else None
+                )
+            )
         )
+
+    async def _monitor_memory_usage(self):
         if self.memory_poll_rate is None:
             return
         while True:
             try:
-                await self.info_sender.send(
-                    await _psutil_memory_sample(override_memory=override_memory)
-                )
+                await self._send_basic_memory_sample()
             except (ClosedResourceError, BrokenResourceError):
                 # Consumer gone (worker shutdown/replacement): a stop signal,
                 # not a gathering fault — must escape this per-iteration
@@ -1505,9 +1521,15 @@ class InfoGatherer:
         # — see mactop.py for the macmon crash mechanism it avoids.
         # Timeout: if mactop produces no output for this long, restart it
         # (10x the interval is generous; mactop writes every interval seconds).
-        read_timeout = max(self.mactop_interval * 10, 30)
+        read_timeout = max(self.mactop_interval * 10, _MACTOP_SILENCE_SECONDS)
+        consecutive_failures = 0
         while True:
             try:
+                # Placement ignores a node with no memory reading, and mactop is
+                # its only source here. Send a basic one before every start, so
+                # a mactop that is slow, crashes or cannot run on this macOS
+                # costs the GPU, temperature and power readings, not the node.
+                await self._send_basic_memory_sample()
                 async with await open_process(
                     [
                         mactop_path,
@@ -1524,39 +1546,48 @@ class InfoGatherer:
                         logger.critical("mactop closed stdout")
                         return
                     stream = BufferedByteReceiveStream(p.stdout)
-                    while True:
-                        # Only the read is timeout-guarded; parsing/sending are
-                        # not I/O against mactop.
-                        with fail_after(read_timeout):
-                            # 1 MiB/line: receive_until raises if the newline is
-                            # not found within max_bytes, which the outer handler
-                            # turns into a respawn — so the cap must clear the
-                            # largest plausible sample. mactop's optional arrays
-                            # (top-N processes, per-volume disk, Thunderbolt, net)
-                            # can push one JSON line well past tens of KiB; 1 MiB
-                            # is far above any real sample while still bounding a
-                            # pathological/never-terminating stream.
-                            data = await stream.receive_until(
-                                delimiter=b"\n", max_bytes=1024 * 1024
-                            )
-                        text = data.decode("utf-8", errors="replace").strip()
-                        # A blank or partial line (e.g. mactop startup/shutdown)
-                        # must not tear down the whole subprocess — skip it and
-                        # keep reading so telemetry doesn't flap.
-                        if not text:
-                            continue
-                        # A vm_stat snapshot taken alongside the mactop sample
-                        # corrects ram_available to the GPU-wireable figure —
-                        # mactop's own "available" counts reclaimable file
-                        # cache as used (see mactop.py). None on failure keeps
-                        # the raw mactop figure rather than dropping the sample.
-                        mach_categories = await _read_mach_memory_categories()
-                        try:
-                            metrics = MactopMetrics.from_raw_json(text, mach_categories)
-                        except ValidationError as e:
-                            logger.warning(f"Skipping unparseable mactop line: {e}")
-                            continue
-                        await self.info_sender.send(metrics)
+                    try:
+                        while True:
+                            # Only the read is timeout-guarded; parsing/sending are
+                            # not I/O against mactop.
+                            with fail_after(read_timeout):
+                                # 1 MiB/line: receive_until raises if the newline is
+                                # not found within max_bytes, which the outer handler
+                                # turns into a respawn — so the cap must clear the
+                                # largest plausible sample. mactop's optional arrays
+                                # (top-N processes, per-volume disk, Thunderbolt, net)
+                                # can push one JSON line well past tens of KiB; 1 MiB
+                                # is far above any real sample while still bounding a
+                                # pathological/never-terminating stream.
+                                data = await stream.receive_until(
+                                    delimiter=b"\n", max_bytes=1024 * 1024
+                                )
+                            text = data.decode("utf-8", errors="replace").strip()
+                            # A blank or partial line (e.g. mactop startup/shutdown)
+                            # must not tear down the whole subprocess — skip it and
+                            # keep reading so telemetry doesn't flap.
+                            if not text:
+                                continue
+                            # A vm_stat snapshot taken alongside the mactop sample
+                            # corrects ram_available to the GPU-wireable figure —
+                            # mactop's own "available" counts reclaimable file
+                            # cache as used (see mactop.py). None on failure keeps
+                            # the raw mactop figure rather than dropping the sample.
+                            mach_categories = await _read_mach_memory_categories()
+                            try:
+                                metrics = MactopMetrics.from_raw_json(text, mach_categories)
+                            except ValidationError as e:
+                                logger.warning(f"Skipping unparseable mactop line: {e}")
+                                await self._send_basic_memory_sample()
+                                continue
+                            await self.info_sender.send(metrics)
+                            consecutive_failures = 0
+                    finally:
+                        # Leaving the block waits for the process to exit, which
+                        # a stuck mactop never does; without this it would hang
+                        # here instead of being restarted.
+                        with contextlib.suppress(ProcessLookupError):
+                            p.kill()
             except TimeoutError:
                 logger.warning(
                     f"mactop produced no output for {read_timeout}s, restarting"
@@ -1572,4 +1603,13 @@ class InfoGatherer:
                 # CalledProcessError (no check=True semantics); mactop dying just
                 # closes stdout, surfacing here as EndOfStream. Respawn either way.
                 logger.warning(f"Error in mactop monitor: {e}")
-            await anyio.sleep(self.mactop_interval)
+            # Back off, because a mactop that can never run would otherwise be
+            # respawned (and logged) every second. Capped low so the basic
+            # memory reading above stays current.
+            await anyio.sleep(
+                min(
+                    self.mactop_interval * (1 << min(consecutive_failures, 10)),
+                    max(self.mactop_interval, _MACTOP_RESTART_CAP_SECONDS),
+                )
+            )
+            consecutive_failures += 1
