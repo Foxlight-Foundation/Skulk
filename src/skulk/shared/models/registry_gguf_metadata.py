@@ -1,9 +1,10 @@
 """Strict wire contract for independently signed GGUF header metadata."""
 
+import json
 from datetime import datetime
-from typing import Annotated, Final, Literal, final
+from typing import Annotated, Final, Literal, cast, final
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 GGUF_SCALAR_FIELDS: Final = frozenset(
     {
@@ -45,7 +46,14 @@ class RegistryGgufHeaderMetadata(BaseModel):
         description="Whether an explicit attention.recurrent_layers field exists.",
     )
     metadata_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    metadata_bytes: int = Field(ge=24, le=16 * 1024 * 1024)
+    metadata_bytes: int = Field(ge=24, le=2**63 - 1)
+    """Size of the artifact's GGUF metadata area, recorded with its digest.
+
+    Descriptive evidence only: Skulk never reads or allocates the header
+    from this number. Large vocabularies put real headers well past 16 MiB,
+    so the only bound is the integer range; a smaller cap would make whole
+    model families unlistable.
+    """
 
     @field_validator("scalars")
     @classmethod
@@ -76,7 +84,7 @@ class RegistryGgufMetadata(BaseModel):
 
     model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
 
-    schema_version: Literal[1]
+    schema_version: Literal[1, 2]
     snapshot_id: str = Field(min_length=1, max_length=120)
     target_version: int = Field(ge=1)
     generated_at: datetime
@@ -84,3 +92,80 @@ class RegistryGgufMetadata(BaseModel):
         Annotated[str, Field(pattern=r"^card_[a-z2-7]{52}$")],
         RegistryGgufArtifactMetadata,
     ]
+
+
+GGUF_METADATA_CARD_ID_PATTERN: Final = r"^card_[a-z2-7]{52}$"
+
+
+@final
+class _RegistryGgufMetadataEnvelope(BaseModel):
+    """The target's top-level binding fields, validated before any entry."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="ignore")
+
+    schema_version: Literal[1, 2]
+    snapshot_id: str = Field(min_length=1, max_length=120)
+    target_version: int = Field(ge=1)
+    generated_at: datetime
+
+
+@final
+class _RegistryGgufCardId(BaseModel):
+    model_config = ConfigDict(frozen=True, strict=True)
+
+    card_id: str = Field(pattern=GGUF_METADATA_CARD_ID_PATTERN)
+
+
+def parse_registry_gguf_metadata(
+    payload: bytes,
+) -> tuple[RegistryGgufMetadata, tuple[str, ...]]:
+    """Parse a signed header-facts target, keeping every entry this build reads.
+
+    The target is auxiliary evidence: an entry this build cannot read costs
+    only that card's header-derived geometry, never the catalog. The binding
+    fields (schema, snapshot, signed version) still decide whether the file
+    can be used at all, because without them no entry can be trusted to
+    belong to the catalog it is paired with.
+
+    Args:
+        payload: The TUF-verified target bytes.
+
+    Returns:
+        The usable metadata and one reason per dropped entry.
+
+    Raises:
+        ValueError: When the payload is not a JSON object or its binding
+            fields are invalid.
+    """
+    raw_object = cast(object, json.loads(payload))
+    if not isinstance(raw_object, dict):
+        raise ValueError("GGUF metadata target root must be a JSON object")
+    raw = cast(dict[str, object], raw_object)
+    raw_artifacts = raw.pop("artifacts", None)
+    if not isinstance(raw_artifacts, dict):
+        raise ValueError("GGUF metadata artifacts must be an object")
+    # JSON mode keeps the wire rules: an ISO string is a datetime, but a
+    # quoted number is never an integer.
+    envelope = _RegistryGgufMetadataEnvelope.model_validate_json(json.dumps(raw))
+    kept: dict[str, RegistryGgufArtifactMetadata] = {}
+    dropped: list[str] = []
+    for card_id, entry in cast(dict[object, object], raw_artifacts).items():
+        try:
+            _RegistryGgufCardId(card_id=cast(str, card_id))
+            kept[cast(str, card_id)] = RegistryGgufArtifactMetadata.model_validate(
+                entry, strict=True
+            )
+        except ValidationError as error:
+            fields = ", ".join(
+                ".".join(str(part) for part in item["loc"]) or "entry"
+                for item in error.errors()
+            )
+            dropped.append(f"{card_id}: {fields}")
+    metadata = RegistryGgufMetadata(
+        schema_version=envelope.schema_version,
+        snapshot_id=envelope.snapshot_id,
+        target_version=envelope.target_version,
+        generated_at=envelope.generated_at,
+        artifacts=kept,
+    )
+    return metadata, tuple(dropped)
