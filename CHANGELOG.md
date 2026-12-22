@@ -18,8 +18,9 @@ This project records release notes here and mirrors public-facing notes in
   replies on that model.
 - The built-in chat stays responsive during long replies with code, and says
   when a reply reached a limit, with a **Continue** button.
-- Tool calls stream from llama.cpp server and vLLM and can be cancelled
-  mid-flight. MLX reuses its own replies when a conversation continues.
+- Requests with tools stream their text and thinking from llama.cpp server and
+  vLLM and can be cancelled mid-reply; each tool call still arrives whole. MLX
+  reuses its own replies when a conversation continues.
 - One registry card this release cannot read no longer empties the model
   catalog: that card is skipped with a warning and the rest load. A new catalog
   with no readable card keeps the last good one. The 16 MiB limit on recorded
