@@ -3,6 +3,7 @@
 
 import asyncio
 import hashlib
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 
@@ -29,7 +30,7 @@ from skulk.store.installed_cards import (
     build_file_manifest,
     build_installed_card_record,
     manifest_sha256,
-    native_source_deletion_key,
+    shared_source_deletion_key,
     read_installed_card,
     verify_installed_card,
     write_installed_card,
@@ -702,7 +703,7 @@ async def test_deleted_native_component_does_not_return_under_its_other_name(
     deleted = read_reconciliation_tombstones(store.store_path)
     [listed] = [item for item in list_staged_models(tmp_path / "peer")
         if item.artifact_role == "music_component"]
-    assert listed.native_source_id == str(source.model_id())
+    assert listed.shared_source_id == str(source.model_id())
     assert _artifact_inventory_is_tombstoned(
         listed.model_dump(mode="json", by_alias=True), deleted) is not still_used
     # The repository can also be an ordinary model's name, so an unheld one stays free.
@@ -725,6 +726,11 @@ async def test_deleted_native_component_does_not_return_under_its_other_name(
         with pytest.raises(ValueError, match="operator-deletion tombstone"):
             await receive()
     assert not store.is_in_store(str(source.model_id()))
+    # Reopening the store must not adopt a leftover folder under either name.
+    leftover = primary.parent / cached.name
+    shutil.copytree(cached, leftover)
+    assert not ModelStore(primary.parent).is_in_store(str(source.model_id()))
+    shutil.rmtree(leftover)
 
     # Downloading the model again is the operator's choice to have it back.
     _network_fixture(monkeypatch, objects)
@@ -733,4 +739,4 @@ async def test_deleted_native_component_does_not_return_under_its_other_name(
     await _finished(status)
     assert status.status == "complete", status.error
     assert store.is_in_store(str(source.model_id()))
-    assert native_source_deletion_key(str(source.model_id())) not in read_reconciliation_tombstones(store.store_path)
+    assert shared_source_deletion_key(str(source.model_id())) not in read_reconciliation_tombstones(store.store_path)

@@ -829,7 +829,7 @@ from skulk.store.artifact_inventory import (
 )
 from skulk.store.installed_cards import (
     InstalledCardRecord,
-    native_source_deletion_key,
+    shared_source_deletion_key,
     read_installed_card,
     verify_installed_card,
 )
@@ -1127,10 +1127,11 @@ def _artifact_inventory_is_tombstoned(
 ) -> bool:
     """Return whether an inventory item belongs to an operator-deleted alias.
 
-    Native music sources are independent data candidates. Their historical
-    owner's deletion does not suppress them, but deleting the last model that
-    uses a source suppresses it under every name; actual import still verifies
-    the complete native record. Other companions inherit base-owner suppression.
+    Native music sources and video companions are independent data candidates.
+    Their historical owner's deletion does not suppress them, but deleting the
+    last model that uses a source suppresses it under every name; actual import
+    still verifies the complete record. Other companions inherit base-owner
+    suppression.
 
     Args:
         item: Camel-case node inventory entry.
@@ -1142,16 +1143,16 @@ def _artifact_inventory_is_tombstoned(
 
     model_id = item.get("modelId")
     owner_model_id = item.get("ownerModelId")
-    source_id = item.get("nativeSourceId")
+    source_id = item.get("sharedSourceId")
     if (
         isinstance(source_id, str)
-        and native_source_deletion_key(source_id) in tombstones
+        and shared_source_deletion_key(source_id) in tombstones
     ):
         return True
     return (isinstance(model_id, str) and model_id in tombstones) or (
         isinstance(owner_model_id, str)
         and owner_model_id in tombstones
-        and item.get("artifactRole") != "music_component"
+        and item.get("artifactRole") not in ("music_component", "video_companion")
     )
 
 
