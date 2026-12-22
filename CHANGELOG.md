@@ -32,9 +32,9 @@ This project records release notes here and mirrors public-facing notes in
   model used.
 - Groundwork for Sovereign 1.1: finding and saving models from any node in the
   cluster, and placing an approved copy from a Library on any macOS, Windows or
-  Linux node. The node that runs the model reads the copy straight from the
-  Library; nothing is downloaded again or added to the model store. Sovereign
-  1.1 is released separately.
+  Linux node. The node that runs the model stages a verified, evictable copy
+  from the Library; nothing is downloaded again or added to the model store.
+  Sovereign 1.1 is released separately.
 - A leader change during a peer connection check no longer ends the node's
   process.
 - Capabilities can serve and call each other over the cluster's encrypted
