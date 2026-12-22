@@ -624,10 +624,18 @@ def _declared_companion_aliases(card: ModelCard) -> frozenset[str]:
     """Store aliases of every separately stored companion ``card`` declares."""
     from skulk.download.download_utils import companion_download_specs
 
-    return frozenset(
+    aliases = {
         str(shard.model_card.model_id)
         for shard, _, _ in companion_download_specs(card)
+    }
+    # Native music components were once stored under their repository name, and
+    # the store still accepts those entries for a matching artifact.
+    aliases.update(
+        source.repository
+        for source in card.native_music_artifact_sources()
+        if source.repository != str(card.artifact_repository)
     )
+    return frozenset(aliases)
 
 
 def _orphaned_companion_aliases(

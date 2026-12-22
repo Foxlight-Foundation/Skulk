@@ -9,12 +9,19 @@ import asyncio
 from pathlib import Path
 
 from skulk.shared.models.model_cards import ModelCard, ModelId, ModelTask
+from skulk.shared.models.tests.test_native_music_cards import (
+    _body as native_music_body,  # pyright: ignore[reportPrivateUsage]
+)
 from skulk.shared.types.memory import Memory
 from skulk.store.installed_cards import (
     associate_installed_card,
     build_installed_card_record,
 )
-from skulk.store.model_store import ModelStore, StoreDownloadStatus
+from skulk.store.model_store import (
+    ModelStore,
+    StoreDownloadStatus,
+    _declared_companion_aliases,  # pyright: ignore[reportPrivateUsage]
+)
 
 _SIDECAR = "org/model-mtp"
 _SIDECAR_REVISION = "b" * 40
@@ -226,3 +233,18 @@ async def test_delete_sees_a_download_admitted_while_it_waited(tmp_path: Path) -
 
     assert await deletion
     assert sidecar_directory.exists()
+
+
+def test_native_music_components_match_current_and_earlier_store_names() -> None:
+    card = ModelCard.model_validate(native_music_body())
+    components = [
+        source
+        for source in card.native_music_artifact_sources()
+        if source.repository != str(card.artifact_repository)
+    ]
+
+    assert components
+    aliases = _declared_companion_aliases(card)
+    for source in components:
+        assert {str(source.model_id()), source.repository} <= aliases
+    assert str(card.artifact_repository) not in aliases
