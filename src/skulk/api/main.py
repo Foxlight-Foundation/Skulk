@@ -829,8 +829,8 @@ from skulk.store.artifact_inventory import (
 )
 from skulk.store.installed_cards import (
     InstalledCardRecord,
-    shared_source_deletion_key,
     read_installed_card,
+    shared_source_deletion_key,
     verify_installed_card,
 )
 from skulk.store.installed_cards import (
