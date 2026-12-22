@@ -540,6 +540,10 @@ def _offer(
     )
 
 
+_COPY_BLOCK_BYTES = 16 * 1024 * 1024
+"""How much is copied between two checks of the owner's permission."""
+
+
 def stage_bundle(
     source: int,
     target: int,
@@ -571,22 +575,28 @@ def stage_bundle(
             open_file(source, object_path(sha)) as origin,
             open_file(target, path, write=True) as output,
         ):
-            _copy_while_authorized(origin, output, size, authorized)
+            copy_while_authorized(origin, output, size, authorized)
             output.flush()
             os.fsync(output.fileno())
 
 
-def _copy_while_authorized(
+def copy_while_authorized(
     origin: BinaryIO, output: BinaryIO, size: int, authorized: Callable[[], bool]
 ) -> None:
     """Copy exactly ``size`` bytes, stopping soon after permission ends."""
     remaining = size
-    while remaining:
+    while remaining > _COPY_BLOCK_BYTES:
         if not authorized():
             raise PreservationError("selection_changed")
-        step = min(64 * 1024 * 1024, remaining)
-        copy_exact(origin, output, step)
-        remaining -= step
+        block = origin.read(_COPY_BLOCK_BYTES)
+        if not block:
+            raise PreservationError("source ended before the declared length")
+        output.write(block)
+        remaining -= len(block)
+    if not authorized():
+        raise PreservationError("selection_changed")
+    # Only the last block may reach the end of the file, which this checks.
+    copy_exact(origin, output, remaining)
 
 
 def browse_library(

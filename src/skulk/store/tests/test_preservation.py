@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -1547,9 +1548,14 @@ async def test_sovereign_stage_isolated_bytes(
     # Cloning needs no room, so eviction is asked for only once a copy is certain.
     assert room == [0, sum(f.size for m in archive.members for f in m.files)]
     assert not destination.exists()
-    # Exercise actual byte-copy fallback even on clone-capable filesystems.
-    with patch.object(safefs, "clone_file_at", return_value=False):
+    # Exercise actual byte-copy fallback even on clone-capable filesystems, with
+    # weights longer than one block, as every real model is.
+    with (
+        patch.object(safefs, "clone_file_at", return_value=False),
+        patch.object(library, "_COPY_BLOCK_BYTES", 4),
+    ):
         assert await _stage_offer(model, root) == destination
+    assert (destination / "model.gguf").read_bytes() == b"synthetic-weights"
     assert not store.list_models()
     assert any(
         card.installed_identity == model.placement_id
@@ -1569,6 +1575,31 @@ async def test_sovereign_stage_isolated_bytes(
         await _stage_offer(model, root)
     # A copy that fails its hashes never replaces the one already staged.
     assert (destination / "model.gguf").read_bytes() == b"synthetic-weights"
+
+
+@pytest.mark.parametrize("size", [0, 3, 4, 8, 9])
+def test_a_block_copy_is_exact_and_stops_when_permission_ends(
+    monkeypatch: pytest.MonkeyPatch, size: int
+) -> None:
+    from skulk.store import sovereign_library as library
+
+    monkeypatch.setattr(library, "_COPY_BLOCK_BYTES", 4)
+    content = b"abcdefghi"[:size]
+    copied = io.BytesIO()
+    library.copy_while_authorized(io.BytesIO(content), copied, size, lambda: True)
+    assert copied.getvalue() == content
+    for wrong in (content + b"x", content[:-1]):
+        if len(wrong) != size:
+            with pytest.raises(ValueError, match="declared length"):
+                library.copy_while_authorized(
+                    io.BytesIO(wrong), io.BytesIO(), size, lambda: True
+                )
+    answers = iter([True, False])
+    if size > 4:
+        with pytest.raises(ValueError, match="selection_changed"):
+            library.copy_while_authorized(
+                io.BytesIO(content), io.BytesIO(), size, lambda: next(answers)
+            )
 
 
 @pytest.mark.asyncio
