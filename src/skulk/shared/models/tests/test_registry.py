@@ -2658,3 +2658,53 @@ def test_bundle_refresh_keeps_last_good_catalog_when_nothing_is_readable(
     (tmp_path / "served/v1/catalog.json").write_text(json.dumps(unreadable))
 
     assert client.load_bundle(consume).snapshot_id == "snapshot_1_test"
+
+
+def test_unusable_header_facts_cost_only_geometry_not_the_card() -> None:
+    """Facts a geometry mapping refuses are dropped; the signed card still loads."""
+    metadata = RegistryGgufMetadata.model_validate_json(
+        _gguf_metadata_payload().replace(b'"block_count": 33', b'"block_count": 0')
+    )
+    catalog = RegistryCatalog.model_validate_json(
+        _catalog_payload(), strict=False
+    ).with_gguf_metadata(metadata)
+
+    loaded, warnings = _load_with_warnings(catalog)
+
+    assert [str(card.model_id) for card in loaded] == ["org/multi-gguf@q4-k-m"]
+    assert loaded[0].registry_gguf_metadata is None
+    assert any("loads without header-derived geometry" in line for line in warnings)
+
+
+def test_v2_facts_for_another_snapshot_fall_back_to_matching_v1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A v2 file bound to another catalog must not hide a matching v1 file."""
+    client = _targets_client(
+        tmp_path,
+        monkeypatch,
+        {
+            "v1/catalog.json": _catalog_payload(),
+            "v2/gguf-metadata.json": _gguf_metadata_payload().replace(
+                b'"snapshot_1_test"', b'"snapshot_0_older"'
+            ),
+            "v1/gguf-metadata.json": _gguf_metadata_payload(),
+        },
+    )
+    loaded = client.load_catalog(registry_model_cards)
+    assert loaded.gguf_metadata is not None
+    assert loaded.gguf_metadata.snapshot_id == "snapshot_1_test"
+
+    streamed: list[ModelCard] = []
+
+    def consume(snapshot_id: str, entries: object) -> int:
+        streamed.extend(
+            model_cards_module._iter_streamed_registry_model_cards(
+                snapshot_id,
+                cast("list[registry_module.StreamedCatalogCard]", entries),
+            )
+        )
+        return len(streamed)
+
+    client.load_bundle(consume)
+    assert streamed[0].registry_gguf_metadata is not None

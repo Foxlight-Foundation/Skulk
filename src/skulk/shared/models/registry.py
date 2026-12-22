@@ -986,7 +986,7 @@ class TufRegistryClient:
     @staticmethod
     def _stream_catalog_payload(
         payload: bytes,
-        gguf_metadata: RegistryGgufMetadata | None,
+        gguf_metadata_for: Callable[[str], RegistryGgufMetadata | None],
         stream_consumer: Callable[[str, Iterable[StreamedCatalogCard]], object],
     ) -> str:
         """Validate the catalog header and stream every card this build can read.
@@ -994,9 +994,16 @@ class TufRegistryClient:
         Only the file's structure decides whether the catalog is usable. A
         card whose envelope, provenance or header facts cannot be read is
         skipped with a warning, so one bad entry never empties the catalog.
+
+        Args:
+            payload: Verified catalog bytes.
+            gguf_metadata_for: Supplies header facts for the catalog's
+                snapshot, which is known only once the header is decoded.
+            stream_consumer: Receives the snapshot ID and the readable cards.
         """
         header, raw_cards, raw_metadata = _decode_catalog_structure(payload)
         published = len(raw_cards)
+        gguf_metadata = gguf_metadata_for(header.snapshot_id)
         if (
             gguf_metadata is not None
             and gguf_metadata.snapshot_id != header.snapshot_id
@@ -1025,11 +1032,16 @@ class TufRegistryClient:
             raise ValueError("signed repository has no v1/catalog.json target")
         downloaded = Path(updater.download_target(target))
         payload = downloaded.read_bytes()
-        gguf_metadata = self._fetch_gguf_metadata(updater)
+        fetched: list[RegistryGgufMetadata | None] = []
+
+        def gguf_metadata_for(catalog_snapshot_id: str) -> RegistryGgufMetadata | None:
+            fetched.append(self._fetch_gguf_metadata(updater, catalog_snapshot_id))
+            return fetched[-1]
+
         snapshot_id = self._stream_catalog_payload(
-            payload, gguf_metadata, stream_consumer
+            payload, gguf_metadata_for, stream_consumer
         )
-        self._write_verified_gguf_cache_parts(snapshot_id, gguf_metadata)
+        self._write_verified_gguf_cache_parts(snapshot_id, fetched[-1])
         self._write_verified_cache_parts(payload, snapshot_id)
         return snapshot_id
 
@@ -1056,7 +1068,7 @@ class TufRegistryClient:
             record.snapshot_id, enforce_freshness=enforce_freshness
         )
         snapshot_id = self._stream_catalog_payload(
-            payload, gguf_metadata, stream_consumer
+            payload, lambda _snapshot_id: gguf_metadata, stream_consumer
         )
         if snapshot_id != record.snapshot_id:
             raise ValueError("last-known-good snapshot identity mismatch")
@@ -1084,17 +1096,25 @@ class TufRegistryClient:
             raise ValueError("cached GGUF metadata hash mismatch")
         return None if payload == b"null" else parse_registry_gguf_metadata(payload)[0]
 
-    def _fetch_gguf_metadata(self, updater: Updater) -> RegistryGgufMetadata | None:
+    def _fetch_gguf_metadata(
+        self, updater: Updater, catalog_snapshot_id: str
+    ) -> RegistryGgufMetadata | None:
         """Read the newest signed header-facts target this build can use.
 
         The targets are evidence for memory sizing, not authority over the
         catalog. A target whose bytes fail TUF verification still fails the
         refresh, because that is a transport or signing fault; a verified
-        target this build cannot interpret falls back to the older address,
-        then to no evidence. Unreadable entries are dropped one by one.
+        target this build cannot interpret, or one bound to another targets
+        version or catalog snapshot, falls back to the older address, then to
+        no evidence. Unreadable entries are dropped one by one.
+
+        Args:
+            updater: A refreshed TUF updater.
+            catalog_snapshot_id: The catalog the facts must belong to.
 
         Returns:
-            Header facts bound to the signed targets version, or ``None``.
+            Header facts bound to the signed targets version and this
+            catalog, or ``None``.
         """
         trusted_version: int | None = None
         for name in GGUF_METADATA_TARGETS:
@@ -1119,6 +1139,13 @@ class TufRegistryClient:
                     f"signed GGUF header facts {name} carry version "
                     f"{metadata.target_version}, not the signed targets version "
                     f"{trusted_version}, and are ignored"
+                )
+                continue
+            if metadata.snapshot_id != catalog_snapshot_id:
+                _warn_skip_once(
+                    f"signed GGUF header facts {name} belong to snapshot "
+                    f"{metadata.snapshot_id}, not catalog {catalog_snapshot_id}, "
+                    "and are ignored"
                 )
                 continue
             for reason in dropped:
@@ -1286,7 +1313,9 @@ class TufRegistryClient:
         downloaded = Path(updater.download_target(target))
         payload = downloaded.read_bytes()
         catalog, published = _parse_signed_catalog_counted(payload)
-        catalog = catalog.with_gguf_metadata(self._fetch_gguf_metadata(updater))
+        catalog = catalog.with_gguf_metadata(
+            self._fetch_gguf_metadata(updater, catalog.snapshot_id)
+        )
         accepted: object = len(catalog.cards)
         if catalog_validator is not None:
             accepted = catalog_validator(catalog)

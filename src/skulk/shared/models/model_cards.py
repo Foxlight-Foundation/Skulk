@@ -460,7 +460,7 @@ def _build_registry_model_card(
         )
         return None
     try:
-        card = _build_registry_model_card_checked(
+        card = _build_registry_model_card_with_usable_evidence(
             snapshot_id, envelope, metadata, header_evidence
         )
     except ValidationError as error:
@@ -488,6 +488,36 @@ def _build_registry_model_card(
         return None
     if card is not None:
         aliases.add(alias)
+    return card
+
+
+def _build_registry_model_card_with_usable_evidence(
+    snapshot_id: str,
+    envelope: RegistryCard,
+    metadata: RegistryCardMetadata,
+    header_evidence: RegistryGgufArtifactMetadata | None,
+) -> "ModelCard | None":
+    """Build a card, discarding header facts it cannot use instead of the card.
+
+    Header facts are auxiliary evidence. When they make an otherwise valid
+    card fail (a layer count a geometry mapping refuses, for example), the
+    card is built again from its own signed body alone; only a card that
+    still fails is the card's own fault.
+    """
+    try:
+        return _build_registry_model_card_checked(
+            snapshot_id, envelope, metadata, header_evidence
+        )
+    except ValueError:
+        if header_evidence is None:
+            raise
+    card = _build_registry_model_card_checked(snapshot_id, envelope, metadata, None)
+    _warn_card_floor_once(
+        "registry-header",
+        envelope.card_id,
+        f"signed GGUF header facts for {envelope.card_id} ({envelope.alias}) "
+        "cannot be applied; the card loads without header-derived geometry",
+    )
     return card
 
 
