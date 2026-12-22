@@ -5199,6 +5199,7 @@ class API:
         )
         command = PlaceInstance(
             model_card=card,
+            require_sovereign_copy=expected is not None,
             sharding=payload.sharding,
             instance_meta=payload.instance_meta,
             min_nodes=payload.min_nodes,
@@ -9163,7 +9164,7 @@ class API:
             host = await self.preservation_host()
         except (OSError, ValueError):
             return None
-        return host.root / "sovereign-find"
+        return await host.find.library_home()
 
     async def library_source(
         self, artifact_model_id: str, card: ModelCard

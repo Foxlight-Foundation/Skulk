@@ -276,6 +276,7 @@ from skulk.shared.types.worker.downloads import (
     DownloadOngoing,
     DownloadPending,
     DownloadProgress,
+    download_matches_shard,
 )
 from skulk.shared.types.worker.instances import (
     Instance,
@@ -915,8 +916,6 @@ def instances_wedged_by_download_failure(
         )
         if all_ready:
             continue
-        shards = list(instance.shard_assignments.runner_to_shard.values())
-        model_id = shards[0].model_card.model_id
         failed_nodes: set[NodeId] = set()
         cause = ""
         for node_id, runner_id in instance.shard_assignments.node_to_runner.items():
@@ -924,12 +923,11 @@ def instances_wedged_by_download_failure(
             # for this model on a donor node (from an earlier placement) must
             # not condemn a pooled instance that only needs the DRIVER's copy.
             shard = instance.shard_assignments.runner_to_shard.get(runner_id)
-            if isinstance(shard, RpcDonorShardMetadata):
+            if shard is None or isinstance(shard, RpcDonorShardMetadata):
                 continue
             for progress in state.downloads.get(node_id, []):
-                if (
-                    isinstance(progress, DownloadFailed)
-                    and progress.shard_metadata.model_card.model_id == model_id
+                if isinstance(progress, DownloadFailed) and download_matches_shard(
+                    progress, shard
                 ):
                     failed_nodes.add(node_id)
                     cause = progress.error_message
@@ -3961,6 +3959,7 @@ class Master:
             command = PlaceInstance(
                 model_card=card,
                 sharding=intent.sharding,
+                require_sovereign_copy=intent.require_sovereign_copy,
                 instance_meta=intent.instance_meta,
                 min_nodes=intent.min_nodes,
                 excluded_nodes=sorted(excluded),
@@ -4179,6 +4178,7 @@ class Master:
             command = PlaceInstance(
                 model_card=card,
                 sharding=intent.sharding,
+                require_sovereign_copy=intent.require_sovereign_copy,
                 instance_meta=intent.instance_meta,
                 min_nodes=intent.min_nodes,
                 # Only the machines it ran on are searched: every other node

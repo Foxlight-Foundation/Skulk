@@ -197,7 +197,7 @@ class PreservationHost:
         self._closing: asyncio.Task[None] | None = None
         self._setup_lock = asyncio.Lock()
         self._storage = PreservationIO()
-        self.find = SovereignFind(root)
+        self.find = SovereignFind(root, self._find_destination, self._setup_lock)
         # Optional metadata on a stalled mount must not exhaust the capacity
         # that decides whether healthy storage and byte operations are usable.
         self._descriptions = PreservationIO(probe_workers=4)
@@ -338,7 +338,50 @@ class PreservationHost:
             raise PreservationHostError("archive_not_configured")
         return _Location.model_validate_json(safe_json(value))
 
-    def _open_archive(self, location: _Location) -> int:
+    def _find_destination(self) -> tuple[str, Path | None]:
+        """Use the same verified private enrollment for Preserve and Keep a copy."""
+        selected = self.journal.setting("default-private-location")
+        if selected is None or selected == "device":
+            # The original local Library needs no separate folder enrollment.
+            return "device", None
+        if not isinstance(selected, str):
+            raise PreservationHostError("archive_not_configured")
+        location = self._location(selected)
+        if location.purpose != "private" or location.location_id != selected:
+            raise PreservationHostError("private_archive_required")
+        os.close(self._open_archive(location, enroll=True))
+        # Keep Sovereign's managed copies and temporary files together, separate
+        # from Preserve's archive layout and its archive-trust.json.
+        return selected, location.path / "Saved models"
+
+    def _verify_location_marker(
+        self, descriptor: int, location: _Location, *, enroll: bool = False
+    ) -> None:
+        """A device number is local to a mount. Never trust a new mount by name."""
+        key = "archive-marker:" + location.location_id
+        expected = location.location_id.encode("ascii")
+        try:
+            observed = read_metadata(descriptor, ".sovereign-archive-id")
+        except FileNotFoundError:
+            # Migrate older, already verified enrollments only on their original
+            # identity. Once recorded, a missing marker is a different folder.
+            if (
+                self.journal.setting(key) is not None
+                or os.fstat(descriptor).st_dev != location.device
+            ):
+                raise PreservationHostError("archive_identity_changed") from None
+            if not enroll:
+                return
+            atomic_bytes(descriptor, ".sovereign-archive-id", expected)
+        except (OSError, ValueError) as error:
+            raise PreservationHostError("archive_identity_changed") from error
+        else:
+            if observed != expected:
+                raise PreservationHostError("archive_identity_changed")
+        if self.journal.setting(key) is None:
+            self.journal.set_setting(key, True)
+
+    def _open_archive(self, location: _Location, *, enroll: bool = False) -> int:
         try:
             descriptor = os.open(
                 location.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -347,7 +390,9 @@ class PreservationHost:
             raise PreservationHostError("archive_unavailable") from error
         try:
             info = os.fstat(descriptor)
-            if (info.st_dev, info.st_ino) != (location.device, location.inode):
+            if info.st_ino != location.inode or (
+                info.st_dev != location.device and not location.requires_trust_snapshot
+            ):
                 raise PreservationHostError("archive_identity_changed")
             if location.requires_trust_snapshot:
                 private_folder(descriptor)
@@ -357,6 +402,7 @@ class PreservationHost:
                     raise PreservationHostError("storage_setup_incomplete") from error
                 if snapshot != encode_record(location.trust):
                     raise PreservationHostError("storage_setup_incomplete")
+                self._verify_location_marker(descriptor, location, enroll=enroll)
             return descriptor
         except BaseException:
             os.close(descriptor)
@@ -438,11 +484,18 @@ class PreservationHost:
             forbidden=(self.root, self.store.store_path, self.custom_cards),
             enrolled_id=None if known is None else known.location_id,
         )
-        if known is not None and (observation.device, observation.inode) != (
-            known.device,
-            known.inode,
-        ):
-            raise PreservationHostError("archive_identity_changed")
+        if known is not None:
+            if observation.inode != known.inode:
+                raise PreservationHostError("archive_identity_changed")
+            if observation.device != known.device:
+                # A legacy enrollment can be explicitly reviewed on a new
+                # mount only with the original inode and trust snapshot. This
+                # does not change the enrollment until the user confirms.
+                os.close(
+                    self._open_archive(
+                        known.model_copy(update={"device": observation.device})
+                    )
+                )
         self.journal.set_setting("folder-review", observation.model_dump(mode="json"))
         return observation.view
 
@@ -488,7 +541,9 @@ class PreservationHost:
             enrolled = self._location(identity)
             observation = observation.model_copy(
                 update={
-                    "device": enrolled.device,
+                    "device": observation.device
+                    if observation.enrolled_id
+                    else enrolled.device,
                     "inode": enrolled.inode,
                     "enrolled_id": identity,
                 }
@@ -496,6 +551,17 @@ class PreservationHost:
         elif len(self.journal.private_location_ids()) >= 16:
             raise PreservationHostError("storage_location_limit")
         with confirmed_folder(observation) as descriptor:
+            if recorded is not None:
+                previous = self._location(identity)
+                if previous.device != os.fstat(descriptor).st_dev:
+                    if read_metadata(descriptor, "archive-trust.json") != encode_record(
+                        previous.trust
+                    ):
+                        raise PreservationHostError("storage_setup_incomplete")
+                    previous = previous.model_copy(
+                        update={"device": os.fstat(descriptor).st_dev}
+                    )
+                self._verify_location_marker(descriptor, previous)
             info = os.fstat(descriptor)
             capture = self._location("device")
             location = _Location(
@@ -514,7 +580,7 @@ class PreservationHost:
             atomic_bytes(
                 descriptor, "archive-trust.json", encode_record(location.trust)
             )
-        descriptor = self._open_archive(location)
+        descriptor = self._open_archive(location, enroll=True)
         try:
             self.journal.set_setting("default-private-location", identity)
         finally:
@@ -532,7 +598,7 @@ class PreservationHost:
         location = self._location(location_id)
         if location.purpose != "private":
             raise PreservationHostError("private_archive_required")
-        descriptor = self._open_archive(location)
+        descriptor = self._open_archive(location, enroll=True)
         try:
             self.journal.set_setting("default-private-location", location_id)
         finally:
@@ -2076,7 +2142,7 @@ class PreservationHost:
                 ),
                 archive_format=plan.archive_format,
                 archive_descriptor=descriptor,
-                archive_device=location.device,
+                archive_device=os.fstat(descriptor).st_dev,
                 archive_inode=location.inode,
                 model_directory=model_path,
                 source_root=self.store.store_path.absolute(),
