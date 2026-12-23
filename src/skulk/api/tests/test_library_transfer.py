@@ -393,7 +393,7 @@ async def test_changed_files_are_refused_by_the_node_that_receives_them(
     tmp_path: Path, library: _Library
 ) -> None:
     worker, requested, _ = _worker(tmp_path, library)
-    _, size, digest = library.model.owner_files[0]
+    _, size, digest = library.model.files[0]
     stored = library.model.source / object_path(digest)
     stored.chmod(0o600)
     stored.write_bytes(b"x" * size)
@@ -452,7 +452,7 @@ async def test_unreadable_library_files_fail_instead_of_downloading_again(
     tmp_path: Path, library: _Library
 ) -> None:
     worker, requested, _ = _worker(tmp_path, library)
-    _, _, digest = library.model.owner_files[0]
+    _, _, digest = library.model.files[0]
     (library.model.source / object_path(digest)).unlink()
 
     with pytest.raises(ModelNotInStoreError, match="cannot be read"):

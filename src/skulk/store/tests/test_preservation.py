@@ -143,6 +143,11 @@ def _registry_proof(
     )
 
 
+def _git_object_id(data: bytes) -> str:
+    header = f"blob {len(data)}\0".encode()
+    return "git-sha1:" + hashlib.sha1(header + data, usedforsecurity=False).hexdigest()
+
+
 def _capture(
     temporary: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -161,6 +166,7 @@ def _capture(
     complete_split: bool = False,
     composite: bool = False,
     reserved_metadata: bool = False,
+    git_files: tuple[str, ...] = (),
     mlx_layout: Literal[
         "none",
         "unindexed",
@@ -277,7 +283,8 @@ def _capture(
         }
     if owner_bundle:
         (source / NOTICE_PATH).write_bytes(NOTICE)
-        files = ("model.gguf",)
+        if mlx_layout == "none":
+            files = ("model.gguf",)
         if vision:
             body["gguf_file"] = None
             body["vision"] = {
@@ -312,7 +319,9 @@ def _capture(
             ArtifactFile(
                 path=name,
                 size_bytes=(source / name).stat().st_size,
-                object_id="sha256:"
+                object_id=_git_object_id((source / name).read_bytes())
+                if name in git_files
+                else "sha256:"
                 + hashlib.sha256((source / name).read_bytes()).hexdigest(),
             )
             for name in files
@@ -1540,7 +1549,7 @@ async def test_sovereign_bundled_vision_requires_data_only_pinned_selection(
         with pytest.raises(PreservationError, match="offline loader adapter"):
             companion_selections(card.model_copy(update={"is_custom": False}))
     if gguf:
-        assert {path for path, _, _ in model.owner_files} == {
+        assert {path for path, _, _ in model.files} == {
             "model.gguf",
             "mmproj.gguf",
         }
@@ -1668,6 +1677,139 @@ async def test_sovereign_registry_vision_copy_needs_the_current_signed_card(
         signed[0] = replacement
         assert not library.eligible(lookup, model)
         assert not library.approved(model)
+
+
+@pytest.mark.asyncio
+async def test_sovereign_registry_mlx_copy_checks_small_files_by_git_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A signed Mac model stages when its small files match their Git object IDs."""
+    from dataclasses import replace
+
+    from foxlight_model_preservation.archives import verify_archive
+    from foxlight_model_preservation.local_host.skulk_link import selection
+
+    from skulk.shared.models.model_cards import ModelCard, ModelId
+    from skulk.store import sovereign_library as library
+    from skulk.store.library_source import LibraryTransferError
+
+    capture = _capture(
+        tmp_path,
+        monkeypatch,
+        registry=True,
+        owner_bundle=True,
+        mlx_layout="unindexed",
+        git_files=("config.json",),
+    )
+    archive = verify_archive(capture.store, capture.manifest_id, capture.trust)
+    model = library.inspect_copy(
+        library.LibraryCopy(
+            capture.store,
+            capture.trust,
+            selection("1" * 64, capture.manifest_id, archive),
+        ),
+        verify_files=True,
+    )
+    assert model.owner_copy is None and model.card.artifact_bundle
+    current = model.card.model_copy(
+        update={"is_custom": False, "registry_card_id": model.placement_id}
+    )
+
+    def signed(_: ModelId) -> ModelCard:
+        return current
+
+    monkeypatch.setattr(library, "get_current_registry_card", signed)
+    lookup = library.local_store_lookup(ModelStore(tmp_path / "store"))
+    assert library.eligible(lookup, model) and library.approved(model)
+
+    root = tmp_path / "staging"
+    root.mkdir()
+    folder = await _stage_offer(replace(model, card=current), root)
+    assert (folder / "config.json").read_text() == '{"model_type":"llama"}'
+    assert not (folder / ".sovereign-capture-notice.txt").exists()
+
+    # The capture's own SHA-256 cannot vouch for bytes the signed card disowns.
+    bundle = model.card.artifact_bundle
+    disowned = current.model_copy(
+        update={
+            "artifact_bundle": bundle.model_copy(
+                update={
+                    "files": tuple(
+                        item.model_copy(update={"object_id": "git-sha1:" + "0" * 40})
+                        if item.path == "config.json"
+                        else item
+                        for item in bundle.files
+                    )
+                }
+            )
+        }
+    )
+    other = tmp_path / "other"
+    other.mkdir()
+    with pytest.raises(LibraryTransferError):
+        await _stage_offer(replace(model, card=disowned), other)
+    assert not any(other.glob("example--*"))
+
+
+@pytest.mark.parametrize("sidecar", ["missing", "served_draft"])
+def test_sovereign_registry_copy_needs_every_file_its_card_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sidecar: str
+) -> None:
+    """A draft that is absent or lives in another repository is never fetched."""
+    from foxlight_model_preservation.archives import verify_archive
+    from foxlight_model_preservation.local_host.skulk_link import selection
+
+    from skulk.store import sovereign_library as library
+
+    capture = _capture(
+        tmp_path,
+        monkeypatch,
+        registry=True,
+        owner_bundle=True,
+        gguf_vision=True,
+        sidecar=sidecar,
+    )
+    archive = verify_archive(capture.store, capture.manifest_id, capture.trust)
+    with pytest.raises(
+        PreservationError, match="selection_changed|explicit_admission_required"
+    ):
+        library.inspect_copy(
+            library.LibraryCopy(
+                capture.store,
+                capture.trust,
+                selection("1" * 64, capture.manifest_id, archive),
+            ),
+            verify_files=False,
+        )
+
+
+def test_sovereign_registry_copy_refuses_weights_without_sha256(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Git object ID is not enough to identify a weight file."""
+    from foxlight_model_preservation.archives import verify_archive
+    from foxlight_model_preservation.local_host.skulk_link import selection
+
+    from skulk.store import sovereign_library as library
+
+    capture = _capture(
+        tmp_path,
+        monkeypatch,
+        registry=True,
+        owner_bundle=True,
+        mlx_layout="unindexed",
+        git_files=("model.safetensors",),
+    )
+    archive = verify_archive(capture.store, capture.manifest_id, capture.trust)
+    with pytest.raises(PreservationError, match="explicit_admission_required"):
+        library.inspect_copy(
+            library.LibraryCopy(
+                capture.store,
+                capture.trust,
+                selection("1" * 64, capture.manifest_id, archive),
+            ),
+            verify_files=False,
+        )
 
 
 def test_sovereign_registry_copy_never_grants_repository_code(

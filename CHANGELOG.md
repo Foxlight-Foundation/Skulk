@@ -39,6 +39,9 @@ This project records release notes here and mirrors public-facing notes in
 - Image models in GGUF format saved from the registry can be started from the
   Library too, including copies that carry a draft model file. They were saved
   but left out of the **From Sovereign** list.
+- Text models in MLX format whose registry card lists every file can be started
+  from the Library as well. Their small files are checked against the original
+  Git object IDs before the model loads.
 - Models saved from Sovereign's Find go to the folder selected in Sovereign
   Storage. If that drive is missing, the save stops instead of using the
   internal disk. A folder chosen with an earlier version may need to be chosen

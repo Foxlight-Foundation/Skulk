@@ -80,7 +80,7 @@ class LibraryModel:
     placement_id: str
     source: Path
     owner_copy: LibraryCopy | None = None
-    owner_files: tuple[tuple[str, int, str], ...] = ()
+    files: tuple[tuple[str, int, str], ...] = ()
     closure: tuple[RecoveryMember, ...] = ()
 
 
@@ -224,6 +224,26 @@ def _companion_files(item: RecoveryMember) -> dict[str, tuple[int, str]]:
     return files
 
 
+def _require_local_companions(card: ModelCard, paths: set[str]) -> None:
+    """Refuse a card that names a file of its own repository the copy lacks.
+
+    An unselected sibling must never trigger a new fetch at launch.
+    """
+    runtime, repository = card.runtime, str(card.artifact_repository)
+    if runtime and (
+        (
+            runtime.mtp_heads
+            and runtime.mtp_sidecar_repo == repository
+            and "mtp.safetensors" not in paths
+        )
+        or (
+            runtime.served_spec_draft_repo == repository
+            and runtime.served_spec_draft_file not in paths
+        )
+    ):
+        raise PreservationError("selection_changed")
+
+
 def _owner_model(
     copy: LibraryCopy, manifest: Manifest, card: ModelCard
 ) -> LibraryModel:
@@ -293,22 +313,7 @@ def _owner_model(
         files.append((source.path, source.size, source.sha256))
     if not any(path.lower().endswith(weight) for path, _, _ in files):
         raise PreservationError("selection_changed")
-    # A file in the original repository is usable only when this selection
-    # itself carries it. An unselected sibling must never trigger a new fetch.
-    runtime = card.runtime
-    if runtime:
-        paths = {path for path, _, _ in files}
-        if (
-            runtime.mtp_heads
-            and runtime.mtp_sidecar_repo == member.origin_repository
-            and "mtp.safetensors" not in paths
-        ):
-            raise PreservationError("selection_changed")
-        if (
-            runtime.served_spec_draft_repo == member.origin_repository
-            and runtime.served_spec_draft_file not in paths
-        ):
-            raise PreservationError("selection_changed")
+    _require_local_companions(card, {path for path, _, _ in files})
     # Validate the original signed selection first. Never replace a catalog
     # card or infer registry trust from a matching repository and revision.
     # Only the local launch name changes. Preserve the original artifact source.
@@ -355,13 +360,28 @@ def _matches(record: InstalledCardRecord, model: LibraryModel) -> bool:
             record.verification == "custom"
             and placement_identity(record.model_card) == model.placement_id
             and sorted((f.path, f.size_bytes, f.sha256) for f in record.files)
-            == sorted(model.owner_files)
+            == sorted(model.files)
         )
     return (
         record.verification == "registry_verified"
         and record.installed_identity == model.placement_id
         and record.model_card.registry_card_id == model.placement_id
     )
+
+
+def _git_files(card: ModelCard) -> set[str]:
+    """Small signed files named by Git object ID, which staging checks byte for byte.
+
+    A weight file needs a SHA-256 identity, so one named any other way stays
+    unverified and the copy is refused.
+    """
+    bundle = card.artifact_bundle
+    return {
+        item.path
+        for item in (bundle.files if bundle else ())
+        if (item.object_id or "").startswith("git-sha1:")
+        and Path(item.path).suffix.lower() not in {".gguf", ".safetensors"}
+    }
 
 
 def check_git_blobs(folder: Path, card: ModelCard) -> None:
@@ -417,6 +437,9 @@ def inspect_copy(copy: LibraryCopy, *, verify_files: bool) -> LibraryModel:
         ) as error:
             raise PreservationError("explicit_admission_required") from error
     report, card = inspect_verified_manifest(admission, expected.manifest_id, "fresh")
+    root_member = next(
+        m for m in manifest.members if m.member_id == manifest.root_member
+    )
     # Generic recovery treats all vision processors as executable. Only the
     # built-in MLX processor or a pinned GGUF projector needs no repository code.
     if report.publication == "owner-only" and (
@@ -439,13 +462,10 @@ def inspect_copy(copy: LibraryCopy, *, verify_files: bool) -> LibraryModel:
         # Accept only that exact text as extra metadata. Never pass the file or
         # the owner-projected card to the loader. The runtime must independently
         # resolve and authorize the current registry card by immutable ID.
-        root_member = next(
-            m for m in manifest.members if m.member_id == manifest.root_member
-        )
         evidence = inspect_registry_evidence(root_member, mode="fresh")
         if (
             len(manifest.members) != 1
-            or evidence.unbound_paths != (NOTICE_PATH,)
+            or set(evidence.unbound_paths) != {NOTICE_PATH, *_git_files(card)}
             or not any(
                 f.path == NOTICE_PATH
                 and f.size == len(NOTICE)
@@ -456,6 +476,12 @@ def inspect_copy(copy: LibraryCopy, *, verify_files: bool) -> LibraryModel:
             raise PreservationError("explicit_admission_required")
     if card.artifact_bundle is None:
         raise PreservationError("explicit_admission_required")
+    captured = {item.path: item for item in root_member.files}
+    files = tuple(
+        (item.path, item.size_bytes, captured[item.path].sha256)
+        for item in card.artifact_bundle.files
+    )
+    _require_local_companions(card, {path for path, _, _ in files})
     if (
         verify_files
         and verify_capture(copy.store, expected.manifest_id, copy.trust) != manifest
@@ -463,7 +489,9 @@ def inspect_copy(copy: LibraryCopy, *, verify_files: bool) -> LibraryModel:
         raise PreservationError("selection_changed")
     # Registry IDs include a type prefix. The v1 handoff carries 32-byte digests.
     identity = digest(b"sovereign.skulk.card.v1\x00" + report.card_id.encode())
-    return LibraryModel(expected, card, identity, report.card_id, copy.store)
+    return LibraryModel(
+        expected, card, identity, report.card_id, copy.store, files=files
+    )
 
 
 @dataclass(frozen=True)
@@ -584,18 +612,9 @@ def library_offers(model: LibraryModel) -> dict[str, LibraryArtifactOffer]:
     bundle = card.artifact_bundle
     if bundle is None or card.source_revision is None:
         raise PreservationError("explicit_admission_required")
-    files: dict[str, tuple[int, str]]
-    if model.owner_copy:
-        files = {path: (size, sha) for path, size, sha in model.owner_files}
-    else:
-        files = {}
-        for item in bundle.files:
-            if not item.object_id or not item.object_id.startswith("sha256:"):
-                raise PreservationError("selection_changed")
-            files[item.path] = (
-                item.size_bytes,
-                item.object_id.removeprefix("sha256:"),
-            )
+    files = {path: (size, sha) for path, size, sha in model.files}
+    if set(files) != {item.path for item in bundle.files}:
+        raise PreservationError("selection_changed")
     alias = str(card.model_id)
     offers = {
         alias: _offer(
