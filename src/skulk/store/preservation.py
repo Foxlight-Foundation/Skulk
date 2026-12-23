@@ -297,6 +297,18 @@ def inspect_recovery(
 
 
 def flush_tree(root: Path) -> None:
+    """Force every file and folder below a folder onto its drive.
+
+    Folders are flushed after what they hold, so a later rename of ``root``
+    never exposes a model whose bytes or names a power loss could still drop.
+    Nothing is changed, and it blocks until the drive has finished.
+
+    Args:
+        root: Folder to flush, itself included.
+
+    Raises:
+        OSError: A file or folder could not be opened or flushed.
+    """
     for folder, _, files in os.walk(root, topdown=False):
         descriptor = safefs.open_dir(folder)
         try:
