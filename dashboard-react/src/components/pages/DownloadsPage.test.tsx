@@ -548,6 +548,7 @@ it.each([false, true])('starts only the reviewed Library copy with owner approva
     });
     if (path === '/store/sovereign/place') {
       starts.push(JSON.parse(String(options?.body)));
+      if (owner) throw new TypeError('first reply lost after acceptance');
       return jsonResponse({ state: 'starting' });
     }
     if (path === '/store/sovereign/status') {

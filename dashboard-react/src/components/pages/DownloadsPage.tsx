@@ -865,17 +865,29 @@ function useSovereignLibrary(refresh: () => void, workerBackends: string) {
     setPending(entry.review_id);
     let reconnecting = false;
     try {
-      const response = await post('/store/sovereign/place', {
-        ...selection, ...(entry.requires_owner_approval ? { approve_owner_copy: true } : {}),
-      });
-      const result = await response.json();
-      if (signal.aborted) return;
-      if (!response.ok && ['needs_vllm_gpu', 'no_compatible_worker'].includes(result.error?.message ?? result.detail)) {
-        addToast({ type: 'error', message: t('downloads.sovereign.worker', 'No connected computer supports this model format.') });
-        return;
+      // A lost acknowledgement is not a refusal. Check the original review
+      // instead of issuing another placement, even if the first reply is lost.
+      let state = 'starting';
+      try {
+        const response = await post('/store/sovereign/place', {
+          ...selection, ...(entry.requires_owner_approval ? { approve_owner_copy: true } : {}),
+        });
+        const result = await response.json();
+        if (signal.aborted) return;
+        const detail = result?.error?.message ?? result?.detail;
+        if (!response.ok && ['needs_vllm_gpu', 'no_compatible_worker'].includes(detail)) {
+          addToast({ type: 'error', message: t('downloads.sovereign.worker', 'No connected computer supports this model format.') });
+          return;
+        }
+        if (!response.ok && detail === 'model_store_host_unreachable') {
+          addToast({ type: 'error', message: t('downloads.sovereign.disconnected', 'Skulk can’t reach your Library. Check that its computer is online and connected to this cluster.') });
+          return;
+        }
+        if (!response.ok && response.status < 500 && detail !== 'start_unconfirmed') state = 'failed';
+        else if (response.ok && ['ready', 'failed'].includes(result?.state)) state = result.state;
+      } catch {
+        if (signal.aborted) return;
       }
-      if (!response.ok) throw new Error();
-      let state = result.state;
       while (state === 'starting') {
         await new Promise<void>(resolve => {
           const stop = () => { clearTimeout(timer); resolve(); };

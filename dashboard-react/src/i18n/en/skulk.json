@@ -333,6 +333,7 @@
   "downloads.sovereign.gpu": "This copy needs a computer with a supported NVIDIA or AMD GPU running vLLM.",
   "downloads.sovereign.failed": "Skulk couldn’t start this copy. Try again from the Model Store.",
   "downloads.sovereign.interrupted": "Skulk is reconnecting to check whether the model is ready.",
+  "downloads.sovereign.disconnected": "Skulk can’t reach your Library. Check that its computer is online and connected to this cluster.",
   "downloads.sovereign.ready": "{model} is ready",
   "downloads.sovereign.space": "Skulk uses your saved files. Starting a model may need space for a local copy.",
   "downloads.sovereign.alias": "Name in Skulk: {model}",
