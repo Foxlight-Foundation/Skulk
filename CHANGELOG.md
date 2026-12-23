@@ -30,11 +30,16 @@ This project records release notes here and mirrors public-facing notes in
   longer blinks, and a refused Stop or Uninstall shows its reason.
 - Deleting a model from the store also deletes the companion files only that
   model used.
-- Groundwork for Sovereign 1.1: finding and saving models from any node in the
-  cluster, and placing an approved copy from a Library on any macOS, Windows or
-  Linux node. The node that runs the model stages a verified, evictable copy
-  from the Library; nothing is downloaded again or added to the model store.
-  Sovereign 1.1 is released separately.
+- Models saved in Sovereign can be started from any computer in the cluster,
+  Windows included: from the **From Sovereign** rows in the Model Store, or from
+  **Use this model** in Sovereign. Skulk picks a compatible macOS, Windows or
+  Linux node, which stages a verified, evictable copy from the Library. Nothing
+  is downloaded again or added to the model store, and each copy you saved
+  yourself needs your approval first.
+- Models saved from Sovereign's Find go to the folder selected in Sovereign
+  Storage. If that drive is missing, the save stops instead of using the
+  internal disk. A folder chosen with an earlier version may need to be chosen
+  once more after its drive is reconnected.
 - A leader change during a peer connection check no longer ends the node's
   process.
 - Capabilities can serve and call each other over the cluster's encrypted
