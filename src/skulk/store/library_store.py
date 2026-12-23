@@ -289,6 +289,10 @@ class StoreRestore:
         self._custom_cards = custom_cards
         self._request = request
 
+    def _committing(self) -> None:
+        # Every check before this may still be cancelled.
+        self.publishing = True
+
     async def run(self, fetch: Fetch) -> None:
         """Fetch, verify and publish, leaving nothing behind on failure.
 
@@ -322,9 +326,6 @@ class StoreRestore:
                     store.store_path,
                     tuple(request.existing_companions),
                 )
-                # Hashing existing companions can take minutes and may still be
-                # cancelled. Only the commit itself must finish.
-                self.publishing = True
                 await publish_recovered_home(
                     store,
                     home,
@@ -335,6 +336,7 @@ class StoreRestore:
                     mode="historical" if request.historical else "fresh",
                     deletions=request.deletions,
                     existing_companions=request.existing_companions,
+                    committing=self._committing,
                 )
         finally:
             await run_to_end(shutil.rmtree, parent, True)

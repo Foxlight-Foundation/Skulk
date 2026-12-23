@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import uuid
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
 import anyio
@@ -55,6 +56,7 @@ async def publish_recovered_home(
     mode: ProofMode,
     deletions: dict[str, str],
     existing_companions: dict[str, str],
+    committing: Callable[[], None] | None = None,
 ) -> None:
     """Publish every member in one index update, then its new receiver admission.
 
@@ -62,6 +64,8 @@ async def publish_recovered_home(
     deletion tombstones require their exact reviewed consent. Matching owned
     companions can move to the complete generation after byte verification;
     an exact already committed closure may finish admission after an interrupted prior attempt. No existing bytes are replaced.
+    ``committing`` is called once every check has passed. Nothing is awaited
+    from there on, so cancelling the caller earlier leaves the store unchanged.
     """
     index = recovered_index(home)
     aliases = set(index.entries)
@@ -106,6 +110,8 @@ async def publish_recovered_home(
             raise PreservationError(
                 "existing local card admission differs from recovery"
             )
+    if committing is not None:
+        committing()
     published = store.publish_recovery_generation(
         home,
         generation_id,

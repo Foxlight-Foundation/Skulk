@@ -16,6 +16,7 @@ from aiohttp.test_utils import TestServer
 from foxlight_model_preservation.signing import load_key
 
 from skulk.shared.models import model_cards
+from skulk.shared.models.model_cards import ModelCard
 from skulk.store import library_browse, library_store
 from skulk.store.installed_cards import verify_installed_card
 from skulk.store.library_browse import LibraryBrowse, receive_browse
@@ -245,6 +246,35 @@ async def test_a_restore_can_be_stopped_until_it_commits(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert not store.list_models()
+
+
+@pytest.mark.asyncio
+async def test_a_restore_can_be_stopped_while_its_card_is_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request, files = await asyncio.to_thread(prepared, tmp_path)
+    (tmp_path / "store").mkdir()
+    store = ModelStore(tmp_path / "store")
+    restore = StoreRestore(store, tmp_path / "cards", request)
+    reading = asyncio.Event()
+
+    async def waiting(_path: object) -> ModelCard:
+        reading.set()
+        await asyncio.Event().wait()
+        raise AssertionError("never released")
+
+    monkeypatch.setattr(ModelCard, "load_from_path", staticmethod(waiting))
+    task = asyncio.create_task(restore.run(local_fetch(files)))
+    await asyncio.wait_for(reading.wait(), 20)
+    assert not restore.publishing
+    _ = task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not store.list_models()
+
+    monkeypatch.undo()
+    await restore.run(local_fetch(files))
+    assert restore.publishing and store.list_models()
 
 
 @pytest.mark.asyncio
