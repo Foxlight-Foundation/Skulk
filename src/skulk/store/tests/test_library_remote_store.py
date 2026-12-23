@@ -11,6 +11,7 @@ import asyncio
 import os
 import shutil
 import tempfile
+import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -222,9 +223,18 @@ async def cleaned(both: Cluster) -> bool:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("role", ["none", "assistant", "projector"])
 async def test_save_then_restore_across_two_computers(
-    tmp_path: Path, role: Role
+    tmp_path: Path, role: Role, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    real, blocking = shutil.disk_usage, list[object]()
+
+    def usage(path: Path | int) -> object:
+        # A stalled external or network drive must never stop the whole node.
+        if threading.current_thread() is threading.main_thread():
+            blocking.append(path)
+        return real(path)
+
     async with cluster(tmp_path, role) as both:
+        monkeypatch.setattr(shutil, "disk_usage", usage)
         owner = await both.owner()
         model = next(
             item
@@ -258,10 +268,18 @@ async def test_save_then_restore_across_two_computers(
             path = both.store.get_store_path(entry.model_id)
             assert path is not None and entry.installed_card is not None
             assert verify_installed_card(path, entry.installed_card, verify_hashes=True)
+        assert not [
+            path
+            for path in blocking
+            if isinstance(path, Path)
+            and any(
+                path.is_relative_to(at) for at in (both.drive, both.store.store_path)
+            )
+        ]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["altered weights", "added file"])
+@pytest.mark.parametrize("change", ["altered weights", "added file", "altered card"])
 async def test_files_that_differ_from_the_signed_copy_are_never_published(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
@@ -283,6 +301,12 @@ async def test_files_that_differ_from_the_signed_copy_are_never_published(
 
         def tamper(home: Path) -> None:
             """Change the model and make its unsigned records agree."""
+            if change == "altered card":
+                (card,) = (home / "custom_model_cards").glob("*.toml")
+                text = card.read_text()
+                card.write_text('family = "other"\n' + text)
+                validate_prepared_home(home)
+                return
             index = recovered_index(home)
             entry = index.entries["example/base"]
             record = entry.installed_card

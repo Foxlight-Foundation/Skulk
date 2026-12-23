@@ -414,6 +414,34 @@ def _write_staged_source_revision_staging(
     temporary_marker.replace(marker)
 
 
+def _staged_bytes(
+    dest_path: Path, file_list: list[str], *, partials: bool
+) -> tuple[int, list[str]]:
+    """Measure what an earlier staging attempt left behind.
+
+    Args:
+        dest_path: Staging directory of one model.
+        file_list: The model's files, relative to it.
+        partials: Whether unfinished files count towards the bytes.
+
+    Returns:
+        Bytes already there, and the files that still need a download. The
+        installed record always does, as it can change while weights do not.
+    """
+    staged = 0
+    needed: list[str] = []
+    for file_path in file_list:
+        target = dest_path / file_path
+        if Path(file_path) != INSTALLED_CARD_RELATIVE_PATH and target.exists():
+            staged += target.stat().st_size
+            continue
+        needed.append(file_path)
+        partial = dest_path / f"{file_path}.partial"
+        if partials and partial.exists():
+            staged += partial.stat().st_size
+    return staged, needed
+
+
 def _staging_dir(node_cache_path: str, model_id: str) -> Path:
     """Resolve the staging directory for *model_id* on this node."""
     staging_root = Path(node_cache_path).expanduser()
@@ -949,24 +977,28 @@ class ModelStoreClient:
                 )
             return canonical_path
 
-        dest_path = _staging_dir(str(staging_root), model_id)
-        if dest_path.exists():
-            final_revision_matches = _staged_source_revision_matches(
-                dest_path, source_revision
-            )
-            resumable_staging_matches = not (
-                dest_path / _SOURCE_REVISION_MARKER
-            ).exists() and _staged_source_revision_staging_matches(
-                dest_path, source_revision
-            )
-            if not final_revision_matches and not resumable_staging_matches:
-                await asyncio.to_thread(shutil.rmtree, dest_path)
-                from skulk.shared.models.model_cards import (
-                    ModelId,
-                    unregister_installed_card_record,
+        def inspect() -> tuple[Path, bool]:
+            """Find the folder, and whether it holds another revision."""
+            path = _staging_dir(str(staging_root), model_id)
+            return path, path.exists() and not (
+                _staged_source_revision_matches(path, source_revision)
+                or (
+                    not (path / _SOURCE_REVISION_MARKER).exists()
+                    and _staged_source_revision_staging_matches(path, source_revision)
                 )
+            )
 
-                unregister_installed_card_record(ModelId(model_id))
+        # The folder may be on a network or removable drive. File checks run on
+        # threads throughout, so a drive that stalls delays only this copy.
+        dest_path, outdated = await asyncio.to_thread(inspect)
+        if outdated:
+            await asyncio.to_thread(shutil.rmtree, dest_path)
+            from skulk.shared.models.model_cards import (
+                ModelId,
+                unregister_installed_card_record,
+            )
+
+            unregister_installed_card_record(ModelId(model_id))
         if create_root:
             await aios.makedirs(dest_path.parent, exist_ok=True)
         await asyncio.to_thread(dest_path.mkdir, exist_ok=True)
@@ -1733,21 +1765,25 @@ class ModelStoreClient:
 
         if replace_existing:
             stale_partial = dest_path / f"{file_path}.partial"
-            if stale_partial.exists():
-                await aios.remove(stale_partial)
+            await asyncio.to_thread(stale_partial.unlink, True)
+
+        target = dest_path / file_path
+        partial = dest_path / f"{file_path}.partial"
+
+        def inspect() -> tuple[int | None, int]:
+            """Return a finished file's size, or how much of it was fetched."""
+            make_folders_below(dest_path, file_path)
+            if target.exists() and not replace_existing:
+                return target.stat().st_size, 0
+            return None, partial.stat().st_size if partial.exists() else 0
 
         async def _request() -> int:
-            target = dest_path / file_path
-            make_folders_below(dest_path, file_path)
-            partial = dest_path / f"{file_path}.partial"
-
-            # Already fully downloaded — skip
-            if target.exists() and not replace_existing:
-                return target.stat().st_size
-
             # Recompute the partial length on every retry so a mid-stream
             # transport failure resumes from the bytes already written.
-            resume_from = partial.stat().st_size if partial.exists() else 0
+            finished, resume_from = await asyncio.to_thread(inspect)
+            # Already fully downloaded — skip
+            if finished is not None:
+                return finished
 
             headers: dict[str, str] = {}
             if resume_from > 0:
@@ -1827,33 +1863,17 @@ class ModelStoreClient:
             self._fetch_model_total_bytes(model_id, source_revision),
         )
         if capacity_preflight is not None:
-            already_staged_bytes = 0
-            for file_path in file_list:
-                target = dest_path / file_path
-                partial = dest_path / f"{file_path}.partial"
-                replace_existing = (
-                    Path(file_path) == INSTALLED_CARD_RELATIVE_PATH
-                )
-                if target.exists() and not replace_existing:
-                    already_staged_bytes += target.stat().st_size
-                elif partial.exists():
-                    already_staged_bytes += partial.stat().st_size
+            already_staged_bytes, _ = await asyncio.to_thread(
+                _staged_bytes, dest_path, file_list, partials=True
+            )
             await capacity_preflight(max(0, grand_total - already_staged_bytes))
 
         # Compute progress baseline from already-staged files
-        staged_offset = 0
-        for file_path in file_list:
-            target = dest_path / file_path
+        bytes_done, needed = await asyncio.to_thread(
+            _staged_bytes, dest_path, file_list, partials=False
+        )
+        for file_path in needed:
             replace_existing = Path(file_path) == INSTALLED_CARD_RELATIVE_PATH
-            if target.exists() and not replace_existing:
-                size = target.stat().st_size
-                staged_offset += size
-
-        bytes_done = staged_offset
-        for file_path in file_list:
-            replace_existing = Path(file_path) == INSTALLED_CARD_RELATIVE_PATH
-            if (dest_path / file_path).exists() and not replace_existing:
-                continue
             file_bytes = await self._download_store_file(
                 model_id,
                 file_path,

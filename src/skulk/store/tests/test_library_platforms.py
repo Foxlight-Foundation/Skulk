@@ -12,6 +12,7 @@ from collections.abc import AsyncGenerator, Iterator
 from pathlib import Path
 
 import pytest
+from aiohttp.test_utils import TestServer
 from foxlight_model_preservation.signing import load_key
 
 from skulk.shared.models import model_cards
@@ -26,9 +27,12 @@ from skulk.store.library_store import (
     local_fetch,
     prepared_files,
     remote_view,
+    staged_record_matches,
     store_snapshot,
 )
 from skulk.store.model_store import ModelStore
+from skulk.store.model_store_client import ModelStoreClient
+from skulk.store.model_store_server import ModelStoreServer
 from skulk.store.preservation import recover_home
 from skulk.store.preservation_export import preserve_installed
 from skulk.store.preservation_journal import PreservationHostError
@@ -192,6 +196,32 @@ async def test_the_model_store_publishes_a_model_prepared_elsewhere(
 
 
 @pytest.mark.asyncio
+async def test_a_model_can_be_copied_from_a_store_on_any_system(
+    tmp_path: Path,
+) -> None:
+    installed = await asyncio.to_thread(
+        make_preservation_installation, tmp_path / "computer", "assistant"
+    )
+    store = ModelStore(installed.primary.parent)
+    entry = store.get_entry("example/base")
+    assert entry is not None
+    app = ModelStoreServer(store, host="127.0.0.1", port=0)._app  # pyright: ignore[reportPrivateUsage]
+    async with TestServer(app) as server:
+        port = server.make_url("/").port
+        assert port is not None
+        client = ModelStoreClient("127.0.0.1", port)
+        names = await client._fetch_file_list(  # pyright: ignore[reportPrivateUsage]
+            entry.model_id, entry.source_revision
+        )
+        assert ".skulk/installed-card.json" in names
+        assert not any("\\" in name for name in names)
+        staged = await client.stage_shard(
+            entry.model_id, tmp_path, None, entry.source_revision, create_root=False
+        )
+    assert staged_record_matches(staged, entry)
+
+
+@pytest.mark.asyncio
 async def test_a_restore_can_be_stopped_until_it_commits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -225,6 +255,10 @@ async def test_stopping_during_a_stalled_write_keeps_the_event_loop_free(
     real = asyncio.to_thread
 
     async def stalled(work: object, *values: object) -> object:
+        if getattr(work, "__name__", "") != "write":
+            assert callable(work)
+            return await real(work, *values)
+
         def write() -> object:
             started.set()
             _ = release.wait(10)

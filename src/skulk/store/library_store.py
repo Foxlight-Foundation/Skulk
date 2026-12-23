@@ -263,10 +263,13 @@ def local_fetch(files: Mapping[str, Path]) -> Fetch:
     """Read prepared files that are already on this computer."""
 
     async def fetch(file: PreparedFile, offset: int) -> AsyncGenerator[bytes]:
-        with files[file.path].open("rb") as source:
+        source = await run_to_end(files[file.path].open, "rb")
+        try:
             _ = source.seek(offset)
-            while chunk := await asyncio.to_thread(source.read, 1024 * 1024):
+            while chunk := await run_to_end(source.read, 1024 * 1024):
                 yield chunk
+        finally:
+            await run_to_end(source.close)
 
     return fetch
 
@@ -302,11 +305,12 @@ class StoreRestore:
         parent = store.store_path / ".library-restores"
         # One restore runs at a time, so anything here is from one that crashed.
         await run_to_end(shutil.rmtree, parent, True)
-        if shutil.disk_usage(store.store_path).free < total + RESTORE_RESERVE_BYTES:
+        usage = await run_to_end(shutil.disk_usage, store.store_path)
+        if usage.free < total + RESTORE_RESERVE_BYTES:
             raise PreservationHostError("insufficient_space")
         home = parent / request.job_id
         try:
-            secure_directory(home)
+            await run_to_end(secure_directory, home)
             for file in request.files:
                 await fetch_prepared(home / file.path, file, fetch, self._received)
             await run_to_end(flush_tree, home)
@@ -353,8 +357,10 @@ async def fetch_prepared(
         fetch: Reads it from the computer that prepared it.
         received: Told how many bytes each block added.
     """
-    make_folders_below(target.parents[len(Path(file.path).parts) - 1], file.path)
-    with target.open("xb") as output:
+    root = target.parents[len(Path(file.path).parts) - 1]
+    await run_to_end(make_folders_below, root, file.path)
+    output = await run_to_end(target.open, "xb")
+    try:
         failures = 0
         while (offset := output.tell()) < file.size_bytes:
             try:
@@ -372,6 +378,8 @@ async def fetch_prepared(
                 if failures >= FETCH_ATTEMPTS:
                     raise
                 await asyncio.sleep(FETCH_RETRY_SECONDS)
+    finally:
+        await run_to_end(output.close)
 
 
 async def run_to_end[**P, T](

@@ -83,6 +83,19 @@ async def publish_recovered_home(
     if set(review.members) != aliases or projected != base.model_card:
         raise PreservationError("prepared recovery differs from its signed projection")
     require_signed_files(home, index, original, manifest_id, projected)
+    if base.model_card.is_custom:
+        # The card file is unsigned too, and is what a restart reads again.
+        prepared = (
+            home
+            / "custom_model_cards"
+            / (base.model_card.model_id.normalize() + ".toml")
+        )
+        try:
+            offered = await ModelCard.load_from_path(anyio.Path(str(prepared)))
+        except (OSError, ValueError) as error:
+            raise PreservationError("prepared recovery lacks its card") from error
+        if offered.model_copy(update={"is_custom": True}) != base.model_card:
+            raise PreservationError("prepared card differs from its signed card")
     custom_cards.mkdir(mode=0o700, parents=True, exist_ok=True)
     admission = custom_cards / (base.model_card.model_id.normalize() + ".toml")
     if admission.exists() or admission.is_symlink():

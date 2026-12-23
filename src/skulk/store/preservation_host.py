@@ -1079,11 +1079,16 @@ class PreservationHost:
         selection = plan_preservation(path, artifact_roots=(view.root,))
         # The staged files are moved into the copy's snapshot, so the drive
         # holds them once more, then the finished copy.
-        if shutil.disk_usage(work).free < 2 * selection.source_bytes + 32 * 1024 * 1024:
-            raise PreservationHostError("insufficient_space")
+        needed = 2 * selection.source_bytes + 32 * 1024 * 1024
         root = work / "source"
-        # Fails when the drive is gone, rather than making its folders again.
-        safefs.make_dir(root)
+
+        def begin() -> None:
+            if shutil.disk_usage(work).free < needed:
+                raise PreservationHostError("insufficient_space")
+            # Fails when the drive is gone, rather than making its folders again.
+            safefs.make_dir(root)
+
+        await self._storage.run(begin)
         staged: list[Path] = []
         copied = 0
         for alias in selection.artifacts:

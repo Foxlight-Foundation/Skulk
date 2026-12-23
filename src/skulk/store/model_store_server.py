@@ -549,8 +549,11 @@ class ModelStoreServer:
                     f"(will re-download): {model_id}"
                 )
             )
+        # Computers with other systems use these names as paths and in URLs.
         files = [
-            str(p.relative_to(model_path)) for p in model_path.rglob("*") if p.is_file()
+            p.relative_to(model_path).as_posix()
+            for p in model_path.rglob("*")
+            if p.is_file()
         ]
         return web.json_response(files)
 
