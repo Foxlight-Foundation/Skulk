@@ -188,7 +188,11 @@ async def test_managed_find_uses_one_store_owner_across_nodes(
             ) -> dict[str, JsonValue]:
                 assert action == "plan"
                 assert local_owner.library.root() == folder / "Saved models"
-                return {"kind": "receive", "plan_id": "a" * 64, "free_bytes": 12_345_678}
+                return {
+                    "kind": "receive",
+                    "plan_id": "a" * 64,
+                    "free_bytes": 12_345_678,
+                }
 
             monkeypatch.setattr(LocalOwner, "control", plan)
             review = await send(
@@ -210,6 +214,8 @@ async def test_library_handoff_requires_direct_local_access() -> None:
     app = FastAPI()
     app.get("/store/sovereign")(api.sovereign_models)
     app.post("/store/sovereign/place")(api.sovereign_place)
+    app.post("/store/sovereign/review")(api.sovereign_review)
+    app.post("/store/sovereign/status")(api.sovereign_status)
     cases: tuple[tuple[str, dict[str, str]], ...] = (
         ("192.168.1.11", {}),
         ("127.0.0.1", {"x-forwarded-for": "127.0.0.1"}),
@@ -222,6 +228,17 @@ async def test_library_handoff_requires_direct_local_access() -> None:
             headers=headers,
         ) as client:
             assert (await client.get("/store/sovereign")).status_code == 403
+            assert (
+                await client.post(
+                    "/store/sovereign/review",
+                    json={"copy_id": "a" * 64, "manifest_id": "b" * 64},
+                )
+            ).status_code == 403
+            assert (
+                await client.post(
+                    "/store/sovereign/status", json={"review_id": "a" * 64}
+                )
+            ).status_code == 403
             response = await client.post(
                 "/store/sovereign/place", json={"review_id": "a" * 64}
             )
@@ -398,9 +415,17 @@ async def test_managed_approval_starts_without_copying_and_observes_exact_runner
     from foxlight_model_preservation.local_host.owner import Copy, Journal
     from foxlight_model_preservation.signing import encode_record
 
-    from skulk.api.sovereign import LibraryStart, SovereignPlacement
+    from skulk.api.sovereign import (
+        LibrarySelection,
+        LibraryStart,
+        LibraryStatus,
+        SovereignPlacement,
+    )
     from skulk.master.tests.test_qualification_card_ownership import _instance
+    from skulk.shared.types.common import NodeId
+    from skulk.shared.types.profiling import NodeResources
     from skulk.shared.types.state import State
+    from skulk.shared.types.telemetry import TelemetryView
     from skulk.shared.types.worker.runners import RunnerReady
     from skulk.store.sovereign_library import browse_library
     from skulk.store.sovereign_session import Connection
@@ -409,7 +434,9 @@ async def test_managed_approval_starts_without_copying_and_observes_exact_runner
 
     host = empty_host(tmp_path)
     try:
-        capture = _capture(tmp_path, monkeypatch, owner_bundle=True)
+        capture = _capture(
+            tmp_path, monkeypatch, owner_bundle=True, gguf_vision=external
+        )
         home = host.root / "sovereign-find"
         private_directory(home)
         storage = Library(home)
@@ -431,15 +458,57 @@ async def test_managed_approval_starts_without_copying_and_observes_exact_runner
         write_private(home / "capture-trust.json", encode_record(capture.trust))
         (model,), errors = browse_library(home, lambda _: True)
         assert errors == 0
+        if external:
+            # A catalog listing owns the public alias, never the bytes of this copy.
+            from skulk.shared.models.model_cards import ModelCard
+            from skulk.shared.types.common import ModelId
+
+            original = model.card
+
+            def published(name: ModelId) -> ModelCard | None:
+                return original if name == original.model_id else None
+
+            monkeypatch.setattr(
+                "skulk.store.sovereign_library.get_current_registry_card",
+                published,
+            )
+            (model,), errors = browse_library(home, lambda _: True)
+            assert not errors
+            assert model.card.model_id.startswith("sovereign/")
+            assert model.card.artifact_repository == original.artifact_repository
+            assert model.card.artifact_bundle == original.artifact_bundle
+            assert model.card.is_custom and not model.card.registry_card_id
         instance = _instance(model.card)
         api = object.__new__(API)
         api.state = State()
+        api._telemetry_view = TelemetryView()
+        worker = NodeId("worker")
+        api._telemetry_view.node_resources[worker] = NodeResources(
+            backends=frozenset({"mlx-metal"})
+        )
+        gpu_card = model.card.model_copy(
+            update={
+                "placement": model.card.placement.model_copy(
+                    update={
+                        "compatible_backends": frozenset({"vllm-cuda", "vllm-rocm"})
+                    }
+                )
+            }
+        )
+        with pytest.raises(HTTPException, match="needs_vllm_gpu"):
+            api.check_sovereign_backend(gpu_card)
+        for lane in ("vllm-cuda", "vllm-rocm"):
+            api._telemetry_view.node_resources[worker] = NodeResources(
+                backends=frozenset({lane})
+            )
+            api.check_sovereign_backend(gpu_card)
         service = SovereignPlacement(api, tmp_path, "b" * 64)
         identity = Connection(installation="a" * 64, cluster_id="b" * 64, label="Test")
         with (
             patch.object(api, "managed_library_home", AsyncMock(return_value=home)),
             patch.object(api, "local_model_store", return_value=host.store),
             patch.object(api, "sovereign_connection", return_value=identity),
+            patch.object(api, "check_sovereign_backend") as backend,
             patch.object(api, "_send", AsyncMock()) as send_command,
             patch.object(
                 api, "_wait_for_exact_custom_card_convergence", AsyncMock()
@@ -449,6 +518,32 @@ async def test_managed_approval_starts_without_copying_and_observes_exact_runner
             ) as place,
         ):
             (entry,) = (await service.inventory()).models
+            assert entry.repository == str(model.card.artifact_repository)
+            assert model.card.artifact_bundle is not None
+            assert entry.file_count == len(model.card.artifact_bundle.files)
+            selection = LibrarySelection(
+                copy_id=receipt.copy_id, manifest_id=receipt.manifest_id
+            )
+            with pytest.raises(HTTPException):
+                await service.review_managed(
+                    selection.model_copy(update={"manifest_id": "e" * 64})
+                )
+            backend.side_effect = HTTPException(409, "no_compatible_worker")
+            with pytest.raises(HTTPException, match="no_compatible_worker"):
+                await service.review_managed(selection)
+            (blocked,) = (await service.inventory()).models
+            assert blocked.backend_issue == "no_compatible_worker"
+            with pytest.raises(HTTPException, match="no_compatible_worker"):
+                await service.start(
+                    LibraryStart(review_id=entry.review_id, approve_owner_copy=True)
+                )
+            send_command.assert_not_awaited()
+            place.assert_not_awaited()
+            backend.side_effect = None
+            exact = await service.review_managed(selection)
+            assert exact.model_id == entry.model_id
+            assert exact.requires_owner_approval and not exact.already_ready
+            entry = exact
             assert entry.requires_owner_approval
             review = LibraryStart(review_id=entry.review_id)
             with pytest.raises(HTTPException) as error:
@@ -484,6 +579,10 @@ async def test_managed_approval_starts_without_copying_and_observes_exact_runner
                     for runner in instance.shard_assignments.runner_to_shard
                 },
             )
+            assert (
+                await service.status(LibraryStatus(review_id=approved.review_id))
+            ).state == "ready"
+            assert (await service.review_managed(selection)).already_ready
             assert (await service.start(approved)).state == "ready"
             assert (
                 await service.start(
@@ -498,5 +597,6 @@ async def test_managed_approval_starts_without_copying_and_observes_exact_runner
                 instances={instance.instance_id: changed}, runners=api.state.runners
             )
             assert (await service._observe(entry.review_id)).state == "failed"
+            assert not (await service.review_managed(selection)).already_ready
     finally:
         await host.close()

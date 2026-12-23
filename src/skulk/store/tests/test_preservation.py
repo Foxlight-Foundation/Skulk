@@ -149,6 +149,8 @@ def _capture(
     *,
     registry: bool = False,
     owner_bundle: bool = False,
+    vision: bool = False,
+    gguf_vision: bool = False,
     sidecar: str = "",
     code: bool = False,
     expired: bool = False,
@@ -276,6 +278,32 @@ def _capture(
     if owner_bundle:
         (source / NOTICE_PATH).write_bytes(NOTICE)
         files = ("model.gguf",)
+        if vision:
+            body["gguf_file"] = None
+            body["vision"] = {
+                "model_type": "qwen3_5",
+                "image_token_id": 248056,
+                "processor_repo": "example/recovered",
+                "processor_revision": "a" * 40,
+            }
+            files = (
+                "config.json",
+                "model.safetensors",
+                "preprocessor_config.json",
+                "tokenizer.json",
+            )
+            for filename in files:
+                (source / filename).write_bytes(b"{}")
+        if gguf_vision:
+            (source / "mmproj.gguf").write_bytes(b"projector")
+            body["vision"] = {
+                "model_type": "qwen4exp",
+                "weights_repo": "example/recovered",
+                "projector_file": "mmproj.gguf",
+                "projector_size": 9,
+            }
+            body["placement"] = {"compatible_backends": ["llama_server-cpu"]}
+            files += ("mmproj.gguf",)
         if sidecar == "local":
             (source / "draft.gguf").write_bytes(b"local-draft")
             files += ("draft.gguf",)
@@ -1461,6 +1489,97 @@ def test_sovereign_refuses_implicit_execution(
         inspect_copy(copy, verify_files=False)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gguf", [False, True])
+async def test_sovereign_bundled_vision_requires_data_only_pinned_selection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gguf: bool
+) -> None:
+    """A local processor is not permission to fetch companions or run Python."""
+    from foxlight_model_preservation.archives import verify_archive
+    from foxlight_model_preservation.local_host.owner import Copy, Journal
+    from foxlight_model_preservation.local_host.skulk_link import selection
+    from foxlight_model_preservation.signing import encode_record
+
+    from skulk.store.sovereign_library import (
+        LibraryCopy,
+        inspect_copy,
+        placement_identity,
+    )
+    from skulk.utils.runtime_files import private_directory, write_private
+
+    capture = _capture(
+        tmp_path, monkeypatch, owner_bundle=True, vision=not gguf, gguf_vision=gguf
+    )
+    archive = verify_archive(capture.store, capture.manifest_id, capture.trust)
+    identity = selection("1" * 64, capture.manifest_id, archive)
+    home = tmp_path / "home"
+    private_directory(home)
+    copy = LibraryCopy(capture.store, capture.trust, identity, home)
+    receipt = Copy(
+        copy_id=identity.copy_id,
+        manifest_id=identity.manifest_id,
+        name="Vision",
+        size_bytes=archive.total_bytes,
+        member_count=len(archive.members),
+        trust=capture.trust,
+    )
+    write_private(home / "journal.json", encode_record(Journal(copies=(receipt,))))
+    with pytest.raises(PreservationError, match="explicit_admission_required"):
+        inspect_copy(copy, verify_files=False)
+    write_private(home / "capture-trust.json", encode_record(capture.trust))
+    model = inspect_copy(copy, verify_files=True)
+    assert model.owner_copy
+    card = model.card
+    assert placement_identity(card) == model.placement_id
+    assert card.vision and card.artifact_bundle
+    if gguf:
+        assert {path for path, _, _ in model.owner_files} == {
+            "model.gguf",
+            "mmproj.gguf",
+        }
+        root = tmp_path / "staging"
+        root.mkdir()
+        folder = await _stage_offer(model, root)
+        assert (folder / "mmproj.gguf").read_bytes() == b"projector"
+        assert (folder / "model.gguf").read_bytes() == b"synthetic-weights"
+        assert not (folder / ".sovereign-capture-notice.txt").exists()
+    for change in (
+        {"processor_repo": "example/elsewhere"},
+        {"weights_repo": "example/elsewhere"},
+        {"weights_revision": "b" * 40},
+        {"processor_revision": "b" * 40},
+        *(
+            [
+                {"projector_file": "missing.gguf"},
+                {"projector_file": "model.gguf"},
+                {"projector_size": 12},
+                {"projector_file": None, "projector_size": None},
+            ]
+            if gguf
+            else [{"model_type": "unknown"}]
+        ),
+    ):
+        altered = card.vision.model_copy(update=change)
+        assert placement_identity(card.model_copy(update={"vision": altered})) is None
+    assert (
+        placement_identity(card.model_copy(update={"trust_remote_code": True})) is None
+    )
+    bundle = card.artifact_bundle
+    incomplete = bundle.model_copy(
+        update={
+            "files": tuple(
+                f
+                for f in bundle.files
+                if f.path != ("mmproj.gguf" if gguf else "preprocessor_config.json")
+            )
+        }
+    )
+    assert (
+        placement_identity(card.model_copy(update={"artifact_bundle": incomplete}))
+        is None
+    )
+
+
 async def _stage_offer(
     model: "LibraryModel",
     root: Path,
@@ -1562,7 +1681,9 @@ async def test_sovereign_stage_isolated_bytes(
         return build_file_manifest(folder, canceled)
 
     with (
-        patch("skulk.store.library_source.build_file_manifest", withdrawn_while_hashing),
+        patch(
+            "skulk.store.library_source.build_file_manifest", withdrawn_while_hashing
+        ),
         pytest.raises(LibraryTransferError, match="permission"),
     ):
         await _stage_offer(model, root, authorized=lambda: allowed[0])

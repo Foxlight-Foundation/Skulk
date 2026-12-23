@@ -524,7 +524,7 @@ def _prefers_native_vlm(model_card: ModelCard) -> bool:
     """
     vision_config = model_card.vision
     return vision_config is not None and vision_config.weights_repo == str(
-        model_card.model_id
+        model_card.artifact_repository if model_card.is_custom else model_card.model_id
     )
 
 
@@ -752,6 +752,7 @@ def load_mlx_items(
                 if bound_instance.bound_shard.model_card.artifact_bundle is not None
                 else None
             ),
+            custom_checkpoint=bound_instance.bound_shard.model_card.is_custom,
         )
     else:
         vision_processor = None

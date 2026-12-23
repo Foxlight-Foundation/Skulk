@@ -1006,10 +1006,18 @@ class VisionEncoder:
         source_revision: str | None = None,
         source_repository: ModelId | None = None,
         artifact_root: str | None = None,
+        *,
+        custom_checkpoint: bool = False,
     ):
         self._config = config
         self._source_revision = source_revision
         self._source_repository = source_repository or model_id
+        self._bundled_qwen35 = (
+            custom_checkpoint
+            and config.has_bundled_qwen35_processor(
+                self._source_repository, source_revision
+            )
+        )
         self._main_model_path = (
             build_model_path(model_id, source_revision)
             if artifact_root is None
@@ -1150,8 +1158,7 @@ class VisionEncoder:
                 projector_cls, model_config, vision_config, text_config
             )
 
-        processor_repo = self._config.processor_repo
-        if processor_repo:
+        if self._config.processor_repo and not self._bundled_qwen35:
             self._load_weights_from_separate_repo(config)
         else:
             self._load_weights_from_model_repo(config)
@@ -1170,6 +1177,25 @@ class VisionEncoder:
         if not config:
             raise FileNotFoundError(f"config.json not found in {self._model_path}")
         vision_cfg = vision_cfg or _object_dict(config.get("vision_config", {}))
+
+        if self._bundled_qwen35:
+            # A compiler may explicitly pin the processor to the main repo.
+            # Never turn that into a Hub lookup or dynamically load model code.
+            from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import (
+                Qwen2VLImageProcessorPil,
+            )
+
+            factory = cast(
+                _ImageProcessorFactory, cast(object, Qwen2VLImageProcessorPil)
+            )
+            self._processor = cast(
+                _ImageProcessorProtocol,
+                factory.from_pretrained(
+                    str(self._main_model_path), local_files_only=True
+                ),
+            )
+            self._processor_loaded = True
+            return
 
         processor_repo = self._config.processor_repo
         repo = processor_repo or str(self._model_path)
@@ -1436,7 +1462,7 @@ class VisionEncoder:
         assert self._processor is not None
         processor_kwargs = processor_kwargs or {}
 
-        if self._config.processor_repo:
+        if self._config.processor_repo and not self._bundled_qwen35:
             processed = self._processor.preprocess(
                 [{"type": "image", "image": img} for img in pil_images],
                 return_tensors="np",
@@ -1732,6 +1758,8 @@ class VisionProcessor:
         source_revision: str | None = None,
         source_repository: ModelId | None = None,
         artifact_root: str | None = None,
+        *,
+        custom_checkpoint: bool = False,
     ):
         self.vision_config = config
         self._encoder = VisionEncoder(
@@ -1740,6 +1768,7 @@ class VisionProcessor:
             source_revision,
             source_repository,
             artifact_root,
+            custom_checkpoint=custom_checkpoint,
         )
         self._feature_cache: dict[str, tuple[mx.array, list[int]]] = {}
         self._feature_cache_max = 32
