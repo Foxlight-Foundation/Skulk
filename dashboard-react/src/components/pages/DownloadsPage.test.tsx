@@ -544,7 +544,7 @@ it.each([false, true])('starts only the reviewed Library copy with owner approva
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, options?: RequestInit) => {
     const path = String(input);
     if (path === '/store/sovereign') return jsonResponse({
-      models: observations.length === 2 && owner ? [] : [{ model_id: 'sovereign/local-123', repository: 'org/local', file_count: 12, review_id, requires_owner_approval: owner, revision: 'c'.repeat(40), quantization: 'Q4', size_bytes: 1024 }],
+      models: observations.length === 3 && owner ? [] : [{ model_id: 'sovereign/local-123', repository: 'org/local', file_count: 12, review_id, requires_owner_approval: owner, revision: 'c'.repeat(40), quantization: 'Q4', size_bytes: 1024 }],
     });
     if (path === '/store/sovereign/place') {
       starts.push(JSON.parse(String(options?.body)));
@@ -552,6 +552,10 @@ it.each([false, true])('starts only the reviewed Library copy with owner approva
     }
     if (path === '/store/sovereign/status') {
       observations.push(JSON.parse(String(options?.body)));
+      if (observations.length === 2) {
+        if (owner) throw new TypeError('offline');
+        return new Response(null, { status: 503 });
+      }
       return jsonResponse({ state: observations.length === 1 ? 'starting' : owner ? 'ready' : 'failed' });
     }
     if (path === '/models') return jsonResponse({ data: [] });
@@ -595,6 +599,12 @@ it.each([false, true])('starts only the reviewed Library copy with owner approva
   expect(addToast).not.toHaveBeenCalled();
   await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
   expect(observations).toEqual([{ review_id }, { review_id }]);
+  expect(addToast).toHaveBeenCalledWith(expect.objectContaining({ type: 'info' }));
+  expect(play?.disabled).toBe(true);
+  expect(section?.textContent).toContain('Starting…');
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(observations).toEqual([{ review_id }, { review_id }, { review_id }]);
+  expect(starts).toHaveLength(1);
   expect(addToast).toHaveBeenCalledWith(expect.objectContaining({ type: owner ? 'success' : 'error' }));
   if (owner) expect(container?.textContent).not.toContain('org/local');
   else expect(container?.querySelector<HTMLButtonElement>('[aria-label="Use org/local from Sovereign"]')?.disabled).toBe(false);

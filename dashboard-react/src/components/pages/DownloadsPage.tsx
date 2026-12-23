@@ -863,7 +863,7 @@ function useSovereignLibrary(refresh: () => void, workerBackends: string) {
       signal,
     });
     setPending(entry.review_id);
-    let observing = false;
+    let reconnecting = false;
     try {
       const response = await post('/store/sovereign/place', {
         ...selection, ...(entry.requires_owner_approval ? { approve_owner_copy: true } : {}),
@@ -877,25 +877,32 @@ function useSovereignLibrary(refresh: () => void, workerBackends: string) {
       if (!response.ok) throw new Error();
       let state = result.state;
       while (state === 'starting') {
-        observing = true;
         await new Promise<void>(resolve => {
           const stop = () => { clearTimeout(timer); resolve(); };
-          const timer = setTimeout(() => { signal.removeEventListener('abort', stop); resolve(); }, 2000);
+          const timer = setTimeout(() => { signal.removeEventListener('abort', stop); resolve(); }, reconnecting ? 5000 : 2000);
           signal.addEventListener('abort', stop, { once: true });
         });
         if (signal.aborted) return;
-        const status = await post('/store/sovereign/status', selection);
-        if (!status.ok) throw new Error();
-        state = (await status.json()).state;
-        if (signal.aborted) return;
+        try {
+          const status = await post('/store/sovereign/status', selection);
+          if (!status.ok) throw new Error();
+          const next = (await status.json()).state;
+          if (signal.aborted) return;
+          if (!['ready', 'failed', 'starting'].includes(next)) throw new Error();
+          state = next;
+          reconnecting = false;
+        } catch {
+          // Losing contact does not cancel an accepted start. Retry only the
+          // status read with the original ID, never the placement itself.
+          if (signal.aborted) return;
+          if (!reconnecting) addToast({ type: 'info', message: t('downloads.sovereign.interrupted', 'Skulk is reconnecting to check whether the model is ready.') });
+          reconnecting = true;
+        }
       }
-      if (state === 'failed') observing = false;
       if (state !== 'ready') throw new Error();
       addToast({ type: 'success', message: t('downloads.sovereign.ready', '{model} is ready', { model: entry.model_id }) });
     } catch {
-      if (!signal.aborted) addToast({ type: 'error', message: observing
-        ? t('downloads.sovereign.interrupted', 'Skulk lost track of this start. Check the dashboard before trying again.')
-        : t('downloads.sovereign.failed', 'Skulk couldn’t start this copy. Try again from the Model Store.') });
+      if (!signal.aborted) addToast({ type: 'error', message: t('downloads.sovereign.failed', 'Skulk couldn’t start this copy. Try again from the Model Store.') });
     } finally {
       activeStart.current = null;
       if (!signal.aborted) {
