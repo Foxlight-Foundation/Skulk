@@ -11,7 +11,8 @@ import asyncio
 import os
 import shutil
 import tempfile
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from socket import socket
@@ -28,7 +29,15 @@ from skulk.shared.types.common import NodeId
 from skulk.store.installed_cards import verify_installed_card
 from skulk.store.library_choice import LibraryChoice, LibraryResolution
 from skulk.store.library_host import LibraryHost
-from skulk.store.model_store import ModelStore
+from skulk.store.library_store import (
+    PreparedFile,
+    Progress,
+    StoreSnapshot,
+    StoreView,
+    fetch_prepared,
+    remote_view,
+)
+from skulk.store.model_store import ModelStore, StoreModelEntry
 from skulk.store.model_store_client import ModelStoreClient
 from skulk.store.model_store_server import ModelStoreServer
 from skulk.store.peer_exports import ArtifactExportManager
@@ -315,3 +324,82 @@ async def test_a_store_that_fills_up_refuses_and_keeps_nothing(
         assert ended.state == "interrupted", ended
         assert ended.error_code == "insufficient_space"
         assert not both.store.list_models() and await cleaned(both)
+
+
+@pytest.mark.asyncio
+async def test_a_drive_that_disappears_never_leaves_a_model_underneath(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with cluster(tmp_path) as both:
+        owner = await both.owner()
+        page = await owner.page()
+        drive = owner._location(page.default_location_id or "").path  # pyright: ignore[reportPrivateUsage]
+        moved = drive.with_name("unplugged")
+        remote = cast(PeerModelStore, both.library.remote_store)
+        real = remote.stage
+
+        async def unplug(
+            entry: StoreModelEntry, root: Path, progress: Progress
+        ) -> Path:
+            # What is under a mount point shows once its drive is gone.
+            _ = drive.rename(moved)
+            drive.mkdir(mode=0o700)
+            await asyncio.sleep(3)
+            return await real(entry, root, progress)
+
+        monkeypatch.setattr(remote, "stage", unplug)
+        model = page.models[0]
+        saved = await both.run(
+            "preserve",
+            "save",
+            model_id=model.model_id,
+            generation_id=model.generation_id,
+        )
+        assert saved.state == "failed", saved
+        assert saved.error_code == "archive_unavailable"
+        assert not any(drive.iterdir())
+        assert not (moved / ".incoming").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_missing_folder_is_never_recreated_for_a_download(
+    tmp_path: Path,
+) -> None:
+    async def fetch(_file: PreparedFile, _offset: int) -> AsyncGenerator[bytes]:
+        yield b"block"
+
+    file = PreparedFile(path="weights/model.bin", size_bytes=5)
+    with pytest.raises(FileNotFoundError):
+        await fetch_prepared(tmp_path / "gone" / file.path, file, fetch)
+    assert not (tmp_path / "gone").exists()
+
+
+def test_index_copies_appear_complete_and_outlive_their_readers(
+    tmp_path: Path,
+) -> None:
+    def view(free: int, digest: str) -> StoreView:
+        entry = StoreModelEntry(
+            model_id=f"example/{digest}",
+            store_path=f"example--{digest}",
+            files=[],
+            downloaded_at="2026-12-23T00:00:00Z",
+            total_bytes=1,
+        )
+        return remote_view(
+            tmp_path / "views",
+            StoreSnapshot(entries=(entry,), deletions={}, free_bytes=free),
+        )
+
+    def again(free: int) -> StoreView:
+        return view(free, "a")
+
+    with ThreadPoolExecutor(8) as threads:
+        same = list(threads.map(again, range(16)))
+    assert len({item.root for item in same}) == 1
+    first = same[0].root
+    others = [view(0, name).root for name in ("b", "c", "d")]
+    # Work that began with the first index can still read it.
+    assert all((root / "registry.json").is_file() for root in (first, *others))
+    os.utime(first, (0, 0))
+    _ = view(0, "d")
+    assert not first.exists() and others[0].is_dir()

@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import final
+from typing import Final, final
 
 from skulk.store.installed_cards import (
     InstalledCardRecord,
@@ -16,6 +16,9 @@ from skulk.store.installed_cards import (
 )
 
 type FileSnapshot = tuple[int, int, int, int]
+
+RETRANSMISSION_BYTES: Final = 64 * 1024 * 1024
+"""Lost bytes a small transfer may send again, on top of its own size."""
 
 
 @dataclass(frozen=True)
@@ -93,6 +96,9 @@ class ArtifactExportManager:
     ) -> ArtifactExportGrant:
         """Issue a capability for exact files that do not share one directory.
 
+        The capability may be used to send each byte about twice, so a transfer
+        can continue after dropped connections.
+
         Args:
             files: Artifact-relative path to the file that holds its bytes and
                 the exact size to serve.
@@ -111,6 +117,10 @@ class ArtifactExportManager:
             target_node_id,
             authorized=authorized,
             lifetime_seconds=lifetime_seconds,
+            # Bytes are charged when sent, and a dropped connection loses some
+            # that then have to be sent again.
+            byte_ceiling=2 * sum(size for _, size in files.values())
+            + RETRANSMISSION_BYTES,
         )
 
     def _grant(
@@ -121,6 +131,7 @@ class ArtifactExportManager:
         record: InstalledCardRecord | None = None,
         authorized: Callable[[], bool] | None = None,
         lifetime_seconds: float | None = None,
+        byte_ceiling: int | None = None,
     ) -> ArtifactExportGrant:
         now = time.time()
         self._discard_expired(now)
@@ -129,7 +140,9 @@ class ArtifactExportManager:
             token=token,
             files=files,
             target_node_id=target_node_id,
-            byte_ceiling=sum(size for _, size in files.values()),
+            byte_ceiling=sum(size for _, size in files.values())
+            if byte_ceiling is None
+            else byte_ceiling,
             expires_at=now + (lifetime_seconds or self._lifetime_seconds),
             record=record,
             authorized=authorized,

@@ -16,6 +16,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppres
 from pathlib import Path
 from typing import Literal, cast, final
 
+from foxlight_model_preservation import safefs
 from foxlight_model_preservation.archives import verify_archive_manifest
 from foxlight_model_preservation.handoffs import (
     Handoff,
@@ -209,6 +210,8 @@ class PreservationHost:
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._processes: dict[str, asyncio.subprocess.Process] = {}
         self._closed = False
+        self._work_drive: Callable[[], bool] | None = None
+        """Whether the drive holding the running job's temporary files is there."""
         self._closing: asyncio.Task[None] | None = None
         self._setup_lock = asyncio.Lock()
         self._storage = PreservationIO()
@@ -973,27 +976,58 @@ class PreservationHost:
             if not isinstance(selected, str):
                 raise PreservationHostError("private_archive_required")
             location = self._location(selected)
-        # An unplugged drive's folder must not be recreated on the system drive.
-        async with self._archive(location):
-            parent = location.path / ".incoming"
-            # Only one of these jobs runs at a time, so leftovers are stale.
-            await asyncio.to_thread(shutil.rmtree, parent, True)
-            secure_directory(parent)
-            work = parent / job.job_id
-        try:
-            yield work
-        finally:
-            await asyncio.shield(asyncio.to_thread(shutil.rmtree, parent, True))
+        # Everything here goes through the opened drive, which stays open for the
+        # whole job: an unplugged drive's folder must not be recreated, or
+        # emptied, on the drive underneath it.
+        async with self._archive(location) as descriptor:
+
+            def clear() -> None:
+                safefs.remove_tree_at(descriptor, ".incoming", ignore_errors=True)
+
+            def begin() -> None:
+                # Only one of these jobs runs at a time, so leftovers are stale.
+                clear()
+                safefs.mkdir_at(descriptor, ".incoming")
+                incoming = safefs.open_dir_at(descriptor, ".incoming")
+                try:
+                    safefs.mkdir_at(incoming, job.job_id)
+                finally:
+                    os.close(incoming)
+
+            def connected() -> bool:
+                try:
+                    current = location.path.stat()
+                except OSError:
+                    return False
+                return safefs.identity(current) == safefs.identity(os.fstat(descriptor))
+
+            await self._storage.run(begin)
+            self._work_drive = connected
+            try:
+                yield location.path / ".incoming" / job.job_id
+            finally:
+                self._work_drive = None
+                await self._storage.run(clear, _cleanup=True)
 
     async def _unless_cancelled[T](
         self, job_id: str, work: Coroutine[object, object, T]
     ) -> T:
-        """Await work in this process, stopping it when the job is cancelled."""
+        """Await work in this process, stopping it when the job is cancelled.
+
+        It also stops when the Library's drive goes away. The next file would
+        otherwise be written to whatever is underneath its folder.
+        """
         task = asyncio.create_task(work)
         try:
             while not (await asyncio.wait({task}, timeout=0.5))[0]:
                 if self._closed or self.journal.job(job_id).state == "cancelling":
                     raise PreservationHostError("cancelled")
+                connected = self._work_drive
+                # A slow drive is not a missing one.
+                if connected is not None and not await self._storage.probe(
+                    "work:" + job_id, connected, True
+                ):
+                    raise PreservationHostError("archive_unavailable")
             return task.result()
         finally:
             if not task.done():
@@ -1039,10 +1073,7 @@ class PreservationHost:
         selection = plan_preservation(path, artifact_roots=(view.root,))
         # The staged files are moved into the copy's snapshot, so the drive
         # holds them once more, then the finished copy.
-        if (
-            shutil.disk_usage(work).free
-            < 2 * selection.source_bytes + 32 * 1024 * 1024
-        ):
+        if shutil.disk_usage(work).free < 2 * selection.source_bytes + 32 * 1024 * 1024:
             raise PreservationHostError("insufficient_space")
         root = work / "source"
         secure_directory(root)

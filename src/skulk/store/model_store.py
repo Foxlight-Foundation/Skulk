@@ -1303,7 +1303,8 @@ class ModelStore:
             )
             registry[alias] = entry.model_copy(update={"store_path": relative})
         self._write_registry(registry, durable=True)
-        with (self._registry_path).open("rb") as stream:
+        # Windows flushes a file only through a handle that may write to it.
+        with (self._registry_path).open("r+b") as stream:
             os.fsync(stream.fileno())
         sync_directory(self._store_path)
         self._reconcile_recovery_deletions()

@@ -12,11 +12,14 @@ import asyncio
 import hashlib
 import os
 import shutil
+import threading
+import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Annotated, BinaryIO, Final, Protocol, final
+from pathlib import Path, PurePosixPath
+from typing import Annotated, Final, Protocol, final
+from uuid import uuid4
 
 import anyio
 from foxlight_model_preservation.models import TrustProfile, canonical_path
@@ -41,6 +44,9 @@ RESTORE_RESERVE_BYTES: Final = 32 * 1024 * 1024
 FETCH_ATTEMPTS: Final = 5
 FETCH_RETRY_SECONDS: Final = 2.0
 MAX_RESTORE_FILES: Final = 20_000
+VIEW_SECONDS: Final = 600
+"""How long an index copy stays after its last use."""
+_VIEWS = threading.Lock()
 
 Progress = Callable[[int, int], Awaitable[None]]
 """Receives completed and total bytes."""
@@ -204,7 +210,8 @@ def remote_view(parent: Path, snapshot: StoreSnapshot) -> StoreView:
     """Write a remote store's index and records where local planning can read them.
 
     Each distinct index gets its own folder, so work that is still reading an
-    earlier one is never changed under it. The last two are kept.
+    earlier one is never changed under it. A folder appears complete or not at
+    all, and stays until nothing has asked for it for ten minutes.
 
     Args:
         parent: Private folder for these index copies.
@@ -214,23 +221,27 @@ def remote_view(parent: Path, snapshot: StoreSnapshot) -> StoreView:
         entries={entry.model_id: entry for entry in snapshot.entries}
     ).model_dump_json()
     root = parent / hashlib.sha256(index.encode()).hexdigest()
-    if not (root / "registry.json").is_file():
-        shutil.rmtree(root, ignore_errors=True)
-        secure_directory(root)
-        for entry in snapshot.entries:
-            if entry.installed_card is not None:
-                write_installed_card(
-                    root / canonical_path(entry.store_path), entry.installed_card
-                )
-        # Written last: its presence means the folder is complete.
-        (root / "registry.json").write_text(index)
-    os.utime(root)
-    older = sorted(
-        (item for item in parent.iterdir() if item != root),
-        key=lambda item: item.stat().st_mtime,
-    )
-    for item in older[:-1]:
-        shutil.rmtree(item, ignore_errors=True)
+    with _VIEWS:
+        if not (root / "registry.json").is_file():
+            shutil.rmtree(root, ignore_errors=True)
+            building = parent / f".building-{uuid4().hex}"
+            try:
+                secure_directory(building)
+                for entry in snapshot.entries:
+                    if entry.installed_card is not None:
+                        write_installed_card(
+                            building / canonical_path(entry.store_path),
+                            entry.installed_card,
+                        )
+                (building / "registry.json").write_text(index)
+                building.rename(root)
+            finally:
+                shutil.rmtree(building, ignore_errors=True)
+        os.utime(root)
+        unused = time.time() - VIEW_SECONDS
+        for item in parent.iterdir():
+            if item != root and item.stat().st_mtime < unused:
+                shutil.rmtree(item, ignore_errors=True)
     return StoreView(root, snapshot.entries, snapshot.deletions, snapshot.free_bytes)
 
 
@@ -289,7 +300,7 @@ class StoreRestore:
         total = sum(file.size_bytes for file in request.files)
         parent = store.store_path / ".library-restores"
         # One restore runs at a time, so anything here is from one that crashed.
-        await asyncio.to_thread(shutil.rmtree, parent, True)
+        await _finished(shutil.rmtree, parent, True)
         if shutil.disk_usage(store.store_path).free < total + RESTORE_RESERVE_BYTES:
             raise PreservationHostError("insufficient_space")
         home = parent / request.job_id
@@ -297,10 +308,10 @@ class StoreRestore:
             secure_directory(home)
             for file in request.files:
                 await fetch_prepared(home / file.path, file, fetch, self._received)
-            await asyncio.to_thread(flush_tree, home)
-            await asyncio.to_thread(validate_prepared_home, home)
+            await _finished(flush_tree, home)
+            await _finished(validate_prepared_home, home)
             async with store.preservation_lease():
-                await asyncio.to_thread(
+                await _finished(
                     validate_existing_recovery,
                     home,
                     store.store_path,
@@ -321,7 +332,7 @@ class StoreRestore:
                     existing_companions=request.existing_companions,
                 )
         finally:
-            await asyncio.shield(asyncio.to_thread(shutil.rmtree, parent, True))
+            await _finished(shutil.rmtree, parent, True)
 
     def _received(self, count: int) -> None:
         self.received_bytes += count
@@ -341,7 +352,7 @@ async def fetch_prepared(
         fetch: Reads it from the computer that prepared it.
         received: Told how many bytes each block added.
     """
-    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _make_folders(target, file.path)
     with target.open("xb") as output:
         failures = 0
         while (offset := output.tell()) < file.size_bytes:
@@ -350,7 +361,7 @@ async def fetch_prepared(
                     async for chunk in chunks:
                         if output.tell() + len(chunk) > file.size_bytes:
                             raise ValueError("a prepared file grew while copying")
-                        await _write(output, chunk)
+                        _ = await _finished(output.write, chunk)
                         if received is not None:
                             received(len(chunk))
                 if output.tell() < file.size_bytes:
@@ -362,18 +373,34 @@ async def fetch_prepared(
                 await asyncio.sleep(FETCH_RETRY_SECONDS)
 
 
-async def _write(output: BinaryIO, chunk: bytes) -> None:
-    """Write one block, waiting for the thread even when cancelled.
+def _make_folders(target: Path, relative: str) -> None:
+    """Create the folders ``relative`` names, but never the one that holds them.
 
-    A write to a stalled drive cannot be stopped. Closing the file under it
-    would block the whole event loop until the drive answers.
+    The holding folder is missing only when its drive went away. Creating it
+    again would put the model on the computer's own drive.
     """
-    task = asyncio.create_task(asyncio.to_thread(output.write, chunk))
+    parents = target.parents[: len(PurePosixPath(relative).parts) - 1]
+    for folder in reversed(parents):
+        folder.mkdir(mode=0o700, exist_ok=True)
+
+
+async def _finished[**P, T](
+    work: Callable[P, T], *args: P.args, **kwargs: P.kwargs
+) -> T:
+    """Run file work on a thread and wait for its end, even when cancelled.
+
+    A thread cannot be stopped. Closing its file, deleting its folder or letting
+    the next restore begin while it still works would corrupt either one, and
+    closing a file under a stalled drive would block the event loop.
+    """
+    task = asyncio.create_task(asyncio.to_thread(work, *args, **kwargs))
     try:
-        _ = await asyncio.shield(task)
+        return await asyncio.shield(task)
     except asyncio.CancelledError:
         with anyio.CancelScope(shield=True):
             _ = await asyncio.wait({task})
+        if not task.cancelled():
+            _ = task.exception()
         raise
 
 

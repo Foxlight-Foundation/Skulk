@@ -182,7 +182,7 @@ class PeerModelStore:
                     if update.done:
                         self._snapshot = None
                         return
-                    await progress(update.received_bytes, grant.byte_ceiling)
+                    await progress(update.received_bytes, sum(sizes.values()))
             raise PreservationHostError("model_store_unreachable")
         except (httpx.HTTPError, ValidationError) as error:
             raise PreservationHostError("model_store_unreachable") from error
