@@ -2860,14 +2860,12 @@ class PreservationHost:
                 if peer is not None:
                     await peer.close()
                 self._processes.pop(job_id, None)
-                if (
+                # Remote work is removed through its opened drive, never by path:
+                # another drive may be mounted there by now.
+                if remote_work is None and (
                     plan.kind != "receive"
                     or self.journal.job(job_id).state == "succeeded"
                 ):
-
-                    def remove_work() -> None:
-                        request_path.unlink(missing_ok=True)
-                        if plan.kind != "peer_share":
-                            shutil.rmtree(work)
-
-                    await at_work(remove_work)
+                    request_path.unlink(missing_ok=True)
+                    if plan.kind != "peer_share":
+                        shutil.rmtree(work)

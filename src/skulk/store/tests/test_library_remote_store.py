@@ -18,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from socket import socket
-from typing import cast
+from typing import cast, Literal
 
 import pytest
 import uvicorn
@@ -30,7 +30,7 @@ from foxlight_model_preservation.signing import load_key
 from skulk.api.library_store import PeerModelStore, create_library_store_router
 from skulk.api.main import API
 from skulk.shared.types.common import NodeId
-from skulk.store import preservation_export
+from skulk.store import preservation_export, preservation_host
 from skulk.store.installed_cards import (
     build_file_manifest,
     manifest_sha256,
@@ -498,6 +498,51 @@ async def test_a_drive_that_disappears_never_leaves_a_model_underneath(
         assert saved.state == "failed", saved
         assert saved.error_code == "archive_unavailable"
         assert not any(drive.iterdir())
+        assert not (moved / ".incoming").exists()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_never_deletes_from_a_drive_mounted_since(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with cluster(tmp_path) as both:
+        owner = await both.owner()
+        page = await owner.page()
+        drive = owner._location(page.default_location_id or "").path  # pyright: ignore[reportPrivateUsage]
+        moved = drive.with_name("unplugged")
+        real = PreservationHost._finish  # pyright: ignore[reportPrivateUsage]
+        theirs: list[Path] = []
+
+        def replace(
+            host: PreservationHost,
+            job_id: str,
+            state: Literal["failed", "cancelled", "interrupted"],
+            code: str,
+        ) -> None:
+            if not moved.exists():
+                _ = drive.rename(moved)
+                theirs.append(drive / ".incoming" / job_id / "theirs")
+                theirs[0].parent.mkdir(parents=True)
+                _ = theirs[0].write_text("not ours")
+            real(host, job_id, state, code)
+
+        def fails(_request: Path) -> tuple[str, ...]:
+            return (sys.executable, "-c", "raise SystemExit(1)")
+
+        monkeypatch.setattr(PreservationHost, "_finish", replace)
+        monkeypatch.setattr(preservation_host, "preservation_worker_command", fails)
+        model = page.models[0]
+        _ = await both.run(
+            "preserve",
+            "save",
+            model_id=model.model_id,
+            generation_id=model.generation_id,
+        )
+        for _ in range(100):
+            if not (moved / ".incoming").exists():
+                break
+            await asyncio.sleep(0.05)
+        assert theirs[0].read_text() == "not ours"
         assert not (moved / ".incoming").exists()
 
 

@@ -376,7 +376,7 @@ async def test_an_index_that_differs_from_the_signed_copy_is_refused(
             )
         }
     )
-    with pytest.raises(PreservationError, match="canonical|signed files"):
+    with pytest.raises(PreservationError, match="canonical|portable|signed files"):
         await StoreRestore(store, tmp_path / "cards", request).run(local_fetch(files))
     assert not store.list_models()
     assert not (store.store_path / ".library-restores").exists()
