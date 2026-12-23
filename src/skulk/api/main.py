@@ -5125,13 +5125,11 @@ class API:
 
     def check_sovereign_backend(self, card: ModelCard) -> None:
         """Explain missing worker support before requesting owner approval."""
-        from skulk.shared.backends import resolve_node_backend
-
-        backends = card.placement.compatible_backends
         if not any(
-            resolve_node_backend(backends, (), node.backends | node.on_demand_backends)
+            model_platform_backends(card, node)
             for node in self._telemetry_view.node_resources.values()
         ):
+            backends = card.placement.compatible_backends
             gpu = bool(backends) and backends <= {"vllm-cuda", "vllm-rocm"}
             raise HTTPException(
                 status_code=409,

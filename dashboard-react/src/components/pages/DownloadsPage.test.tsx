@@ -536,16 +536,23 @@ describe('ModelStorePage follows downloads started elsewhere', () => {
 });
 
 it.each([false, true])('starts only the reviewed Library copy with owner approval required = %s', async (owner) => {
+  vi.useFakeTimers();
+  const { addToast } = await import('../../hooks/useToast');
   const starts: unknown[] = [];
+  const observations: unknown[] = [];
   const review_id = 'b'.repeat(64);
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, options?: RequestInit) => {
     const path = String(input);
     if (path === '/store/sovereign') return jsonResponse({
-      models: starts.length ? [] : [{ model_id: 'sovereign/local-123', repository: 'org/local', file_count: 12, review_id, requires_owner_approval: owner, revision: 'c'.repeat(40), quantization: 'Q4', size_bytes: 1024 }],
+      models: observations.length === 2 && owner ? [] : [{ model_id: 'sovereign/local-123', repository: 'org/local', file_count: 12, review_id, requires_owner_approval: owner, revision: 'c'.repeat(40), quantization: 'Q4', size_bytes: 1024 }],
     });
     if (path === '/store/sovereign/place') {
       starts.push(JSON.parse(String(options?.body)));
       return jsonResponse({ state: 'starting' });
+    }
+    if (path === '/store/sovereign/status') {
+      observations.push(JSON.parse(String(options?.body)));
+      return jsonResponse({ state: observations.length === 1 ? 'starting' : owner ? 'ready' : 'failed' });
     }
     if (path === '/models') return jsonResponse({ data: [] });
     if (path === '/store/downloads') return jsonResponse({ downloads: [] });
@@ -577,5 +584,18 @@ it.each([false, true])('starts only the reviewed Library copy with owner approva
   }
   await flushEffects();
   expect(starts).toEqual([owner ? { review_id, approve_owner_copy: true } : { review_id }]);
-  expect(container?.textContent).not.toContain('org/local');
+  expect(section?.textContent).toContain('Starting…');
+  expect(play?.disabled).toBe(true);
+  await act(async () => {
+    window.dispatchEvent(new Event('focus'));
+    await vi.advanceTimersByTimeAsync(2000);
+  });
+  expect(observations).toEqual([{ review_id }]);
+  expect(play?.disabled).toBe(true);
+  expect(addToast).not.toHaveBeenCalled();
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+  expect(observations).toEqual([{ review_id }, { review_id }]);
+  expect(addToast).toHaveBeenCalledWith(expect.objectContaining({ type: owner ? 'success' : 'error' }));
+  if (owner) expect(container?.textContent).not.toContain('org/local');
+  else expect(container?.querySelector<HTMLButtonElement>('[aria-label="Use org/local from Sovereign"]')?.disabled).toBe(false);
 });

@@ -29,7 +29,8 @@ def bundled_mlx_vision(card: ModelCard) -> bool:
     """Require a complete data-only selection for the built-in Qwen processor."""
     bundle = card.artifact_bundle
     if (
-        card.trust_remote_code
+        not card.is_custom
+        or card.trust_remote_code
         or card.vision is None
         or not card.vision.has_bundled_qwen35_processor(
             card.artifact_repository, card.source_revision

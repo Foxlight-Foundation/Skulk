@@ -818,7 +818,12 @@ function useSovereignLibrary(refresh: () => void, workerBackends: string) {
   const [unavailable, setUnavailable] = useState(false);
   const [pending, setPending] = useState('');
   const [revision, reload] = useState(0);
+  const activeStart = useRef<AbortController | null>(null);
+  useEffect(() => () => activeStart.current?.abort(), []);
   useEffect(() => {
+    // Refreshing inventory issues new review IDs. Keep the submitted row
+    // stable until the runner is ready or the start has failed.
+    if (pending) return;
     let current = true;
     async function read() {
       try {
@@ -843,32 +848,60 @@ function useSovereignLibrary(refresh: () => void, workerBackends: string) {
       current = false;
       window.removeEventListener('focus', onFocus);
     };
-  }, [revision, workerBackends]);
+  }, [revision, workerBackends, pending]);
 
   async function place(entry: LibraryEntry) {
-    if (pending) return;
+    if (activeStart.current) return;
+    const controller = new AbortController();
+    activeStart.current = controller;
+    const { signal } = controller;
+    const selection = { review_id: entry.review_id };
+    const post = (path: string, body: object) => fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    });
     setPending(entry.review_id);
+    let observing = false;
     try {
-      const response = await fetch('/store/sovereign/place', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ review_id: entry.review_id, ...(entry.requires_owner_approval ? { approve_owner_copy: true } : {}) }),
+      const response = await post('/store/sovereign/place', {
+        ...selection, ...(entry.requires_owner_approval ? { approve_owner_copy: true } : {}),
       });
       const result = await response.json();
+      if (signal.aborted) return;
       if (!response.ok && ['needs_vllm_gpu', 'no_compatible_worker'].includes(result.error?.message ?? result.detail)) {
         addToast({ type: 'error', message: t('downloads.sovereign.worker', 'No connected computer supports this model format.') });
         return;
       }
-      if (!response.ok || !['ready', 'starting'].includes(result.state)) throw new Error();
-      addToast({ type: 'success', message: result.state === 'ready'
-        ? t('downloads.sovereign.ready', '{model} is ready', { model: entry.model_id })
-        : t('downloads.toasts.launchingModel', 'Launching {modelId}', { modelId: entry.model_id }) });
+      if (!response.ok) throw new Error();
+      let state = result.state;
+      while (state === 'starting') {
+        observing = true;
+        await new Promise<void>(resolve => {
+          const stop = () => { clearTimeout(timer); resolve(); };
+          const timer = setTimeout(() => { signal.removeEventListener('abort', stop); resolve(); }, 2000);
+          signal.addEventListener('abort', stop, { once: true });
+        });
+        if (signal.aborted) return;
+        const status = await post('/store/sovereign/status', selection);
+        if (!status.ok) throw new Error();
+        state = (await status.json()).state;
+        if (signal.aborted) return;
+      }
+      if (state === 'failed') observing = false;
+      if (state !== 'ready') throw new Error();
+      addToast({ type: 'success', message: t('downloads.sovereign.ready', '{model} is ready', { model: entry.model_id }) });
     } catch {
-      addToast({ type: 'error', message: t('downloads.sovereign.failed', 'Skulk couldn’t start this copy. Try again from the Model Store.') });
+      if (!signal.aborted) addToast({ type: 'error', message: observing
+        ? t('downloads.sovereign.interrupted', 'Skulk lost track of this start. Check the dashboard before trying again.')
+        : t('downloads.sovereign.failed', 'Skulk couldn’t start this copy. Try again from the Model Store.') });
     } finally {
-      setPending('');
-      refresh();
-      reload(n => n + 1);
+      activeStart.current = null;
+      if (!signal.aborted) {
+        setPending('');
+        refresh();
+      }
     }
   }
 

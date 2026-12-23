@@ -1532,6 +1532,13 @@ async def test_sovereign_bundled_vision_requires_data_only_pinned_selection(
     card = model.card
     assert placement_identity(card) == model.placement_id
     assert card.vision and card.artifact_bundle
+    if not gguf:
+        from skulk.store.preservation_closure import companion_selections
+
+        assert card.vision.processor_repo
+        assert companion_selections(card) == ()
+        with pytest.raises(PreservationError, match="offline loader adapter"):
+            companion_selections(card.model_copy(update={"is_custom": False}))
     if gguf:
         assert {path for path, _, _ in model.owner_files} == {
             "model.gguf",

@@ -486,8 +486,11 @@ async def test_managed_approval_starts_without_copying_and_observes_exact_runner
         api._telemetry_view.node_resources[worker] = NodeResources(
             backends=frozenset({"mlx-metal"})
         )
+        # The GPU compatibility probe is for a text artifact. A GGUF
+        # projector requires its own vision runner, even on a GPU worker.
         gpu_card = model.card.model_copy(
             update={
+                "vision": None,
                 "placement": model.card.placement.model_copy(
                     update={
                         "compatible_backends": frozenset({"vllm-cuda", "vllm-rocm"})
@@ -497,6 +500,15 @@ async def test_managed_approval_starts_without_copying_and_observes_exact_runner
         )
         with pytest.raises(HTTPException, match="needs_vllm_gpu"):
             api.check_sovereign_backend(gpu_card)
+        # A verified engine can support an artifact beyond its raw backend tags.
+        with patch(
+            "skulk.api.main.model_platform_backends",
+            return_value=frozenset({"mlx-metal"}),
+        ) as compatible:
+            api.check_sovereign_backend(gpu_card)
+            compatible.assert_called_once_with(
+                gpu_card, api._telemetry_view.node_resources[worker]
+            )
         for lane in ("vllm-cuda", "vllm-rocm"):
             api._telemetry_view.node_resources[worker] = NodeResources(
                 backends=frozenset({lane})
