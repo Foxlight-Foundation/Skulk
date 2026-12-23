@@ -110,7 +110,7 @@ def test_legacy_owner_requires_current_receipt_and_unchanged_bytes(
     with pytest.raises(PreservationError):
         inspect_copy(copy, verify_files=False)
     write_private(journal, receipt)
-    _, _, digest = next(f for f in model.owner_files if f[0] == "model.safetensors")
+    _, _, digest = next(f for f in model.files if f[0] == "model.safetensors")
     file = copy.store / object_path(digest)
     with file.open("r+b") as stream:
         stream.seek(-1, 2)
