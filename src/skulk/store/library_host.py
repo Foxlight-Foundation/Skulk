@@ -297,14 +297,20 @@ class LibraryHost:
         resolution = await asyncio.to_thread(self.choice.remember, adverts)
         if resolution.record is not None:
             await self.browse.discard()
-        elsewhere = (
+        if self._owner is not None and self._lost(resolution):
+            async with self._lock:
+                # This computer may have been chosen again while this waited.
+                resolution = self.choice.resolve(adverts)
+                if self._lost(resolution):
+                    await self._close()
+        return resolution
+
+    def _lost(self, resolution: LibraryResolution) -> bool:
+        """Whether this node may no longer control a Library it has open."""
+        return resolution.state == "conflict" or (
             resolution.record is not None
             and resolution.record.install_id != self.choice.install_id
         )
-        if self._owner is not None and (elsewhere or resolution.state == "conflict"):
-            async with self._lock:
-                await self._close()
-        return resolution
 
     async def resume(self) -> None:
         """Resume sharing the operator approved earlier, only on the holder.

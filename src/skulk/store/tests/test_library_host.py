@@ -12,6 +12,7 @@ from skulk.store.library_drives import DriveList, LibraryDrive, LocatedDrive
 from skulk.store.library_host import LibraryHost, library_was_used
 from skulk.store.model_store import ModelStore
 from skulk.store.preservation_contracts import FolderConfirmation, FolderReviewRequest
+from skulk.store.preservation_host import PreservationHost
 from skulk.store.preservation_journal import PreservationHostError
 
 EMPTY = LibraryResolution(state="unconfigured")
@@ -167,6 +168,35 @@ async def test_work_stops_when_this_computer_loses_control_of_the_library(
     reopened = await host.owner()
     assert reopened is not owner
     assert host.choice.memory.owned == mine
+    await host.stop()
+
+
+@pytest.mark.asyncio
+async def test_choosing_this_computer_again_is_not_undone_by_older_news(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = service(tmp_path)
+    review = await host.review("My Mac", drive_id=DRIVE)
+    _ = await host.create(review.review_id, "My Mac", EMPTY)
+    other = LibraryRecord(
+        library_id="e" * 32, install_id="other", name="Other", revision=2
+    )
+    adverts = {"other": NodeLibrary(owned=other, known=other, can_hold=True)}
+    opened: list[PreservationHost] = []
+
+    async def chosen_again() -> None:
+        # The operator moves the Library back while this news is being handled.
+        again = await host.review("My Mac", drive_id=DRIVE)
+        moved = await host.create(
+            again.review_id, "My Mac", host.choice.resolve(adverts)
+        )
+        assert moved.revision == 3
+        opened.append(await host.owner())
+
+    monkeypatch.setattr(host.browse, "discard", chosen_again)
+    followed = await host.follow(adverts)
+    assert followed.held_by("me") and followed.revision == 3
+    assert await host.owner() is opened[0]
     await host.stop()
 
 
