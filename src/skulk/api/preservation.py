@@ -14,6 +14,7 @@ from pydantic import JsonValue
 
 from skulk.api.discovery import install_discovery_routes
 from skulk.api.mirrors import install_mirror_routes
+from skulk.store.library_browse import LibraryBrowse
 from skulk.store.preservation import RecoveryCompatibilityError
 from skulk.store.preservation_contracts import (
     DefaultLocationRequest,
@@ -58,14 +59,17 @@ def library_status_code(code: str, default: int) -> int:
 
 
 def create_preservation_router(
-    provider: HostProvider, authorize: Callable[[Request], None]
+    provider: HostProvider,
+    authorize: Callable[[Request], None],
+    browsing: Callable[[], LibraryBrowse | None] = lambda: None,
 ) -> APIRouter:
     """Mount bounded controls; private reads use the same operator gate as writes.
 
     Only explicit folder setup accepts a host path; copy controls accept opaque
     enrolled handles, never key paths or arbitrary commands. The provider binds
     the actual owner on the Library's computer; absence is an actionable
-    refusal, never a fake empty library. No admin route is added to the unauthenticated store listener.
+    refusal, never a fake empty library. While the cluster has no Library,
+    ``browsing`` returns this node's search-only Find. No admin route is added to the unauthenticated store listener.
     """
     router = APIRouter(prefix="/preservation", tags=["Model Preservation"])
 
@@ -77,6 +81,10 @@ def create_preservation_router(
             raise HTTPException(
                 status_code=library_status_code(error.code, 503), detail=error.code
             ) from error
+
+    def searching(request: Request) -> LibraryBrowse | None:
+        authorize(request)
+        return browsing()
 
     def refusal(error: Exception) -> HTTPException:
         code = (
@@ -95,12 +103,14 @@ def create_preservation_router(
     @router.post(
         "/find",
         summary="Find and save exact Sovereign copies",
-        description="Local operator only. Search permitted sources, review a private download, start that exact selection, or observe and cancel work. Plan returns the selected private Library location_id. Start requires a fresh review from the same owner at that location. Review again on storage_review_changed. No arbitrary host paths, credentials or share controls.",
+        description="Local operator only. Search permitted sources, review a private download, start that exact selection, or observe and cancel work. Plan returns the selected private Library location_id. Start requires a fresh review from the same owner at that location. Review again on storage_review_changed. Before a Library exists, searching and source choices work and plan answers library_not_configured. No arbitrary host paths, credentials or share controls.",
     )
     async def find(request: Request, control: FindRequest) -> dict[str, JsonValue]:
-        owner = await host(request)
+        browse = searching(request)
         try:
-            return await owner.find.request(control)
+            if browse is not None:
+                return await browse.request(control)
+            return await (await host(request)).find.request(control)
         except (ValueError, OSError) as error:
             raise refusal(error) from error
 
@@ -111,6 +121,10 @@ def create_preservation_router(
         description="Trusted operators receive a bounded page of installed selections, enrolled storage, retained copies and durable jobs. Optional installed-card details and exact-copy keyed copy_details expose bounded descriptive claims only; unavailable excerpts do not block recovery or change signed cards, receipts, registry trust or runtime permission. Reading never queues, replays or starts sharing. Use next_offset for another page; paths and key material are withheld.",
     )
     async def library(request: Request, offset: int = 0) -> PreservationPage:
+        if searching(request) is not None:
+            return PreservationPage(
+                sovereign_find="sovereign.find.v1", library_state="unconfigured"
+            )
         owner = await host(request)
         try:
             return await owner.page(offset)

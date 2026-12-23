@@ -20,9 +20,10 @@ from loguru import logger
 from pydantic import Field
 
 from skulk.shared.types.library_host import LibraryRecord, NodeLibrary
+from skulk.store.library_browse import LibraryBrowse, receive_browse
 from skulk.store.library_choice import LibraryChoice, LibraryResolution
 from skulk.store.library_drives import LIBRARY_FOLDER, DriveList, LibraryDrive
-from skulk.store.library_store import RemoteModelStore
+from skulk.store.library_store import Fetch, PreparedFile, RemoteModelStore
 from skulk.store.model_store import ModelStore
 from skulk.store.preservation_contracts import (
     FolderConfirmation,
@@ -83,6 +84,8 @@ class LibraryHost:
         self.can_hold = sys.platform != "win32" if can_hold is None else can_hold
         self.remote_store: RemoteModelStore | None = None
         """Reaches a Model Store on another computer. Set before first use."""
+        self.browse = LibraryBrowse(root.with_name("library-browse"))
+        """Find on this node while the cluster has no Library."""
         self._store = store
         self._drives = drives or DriveList()
         self._lock = asyncio.Lock()
@@ -222,7 +225,11 @@ class LibraryHost:
         return owner.enrolled_location(path)
 
     async def create(
-        self, review_id: str, name: str, resolution: LibraryResolution
+        self,
+        review_id: str,
+        name: str,
+        resolution: LibraryResolution,
+        browsed: tuple[tuple[PreparedFile, ...], Fetch] | None = None,
     ) -> LibraryRecord:
         """Create the reviewed folder, then record this node's claim.
 
@@ -233,6 +240,9 @@ class LibraryHost:
             review_id: Review issued by this node.
             name: This computer's display name.
             resolution: The cluster's state the operator acted on.
+            browsed: Source choices and search caches from the computer the
+                operator browsed on. Losing them only means choosing sources
+                again, so a failed copy never stops the Library.
 
         Returns:
             The claim now in force. Adding a drive to the Library this node
@@ -256,11 +266,18 @@ class LibraryHost:
                 and resolution.record is not None
             ):
                 return resolution.record
+            if browsed is not None:
+                try:
+                    _ = await receive_browse(self.root, *browsed)
+                except (OSError, ValueError) as error:
+                    logger.warning(f"Could not keep the earlier Find choices: {error}")
             return await asyncio.to_thread(self.choice.claim, name, resolution.revision)
 
     async def follow(self, adverts: Mapping[str, NodeLibrary]) -> LibraryResolution:
         """Learn a newer choice, and stop work here when another computer has it."""
         resolution = await asyncio.to_thread(self.choice.remember, adverts)
+        if resolution.record is not None:
+            await self.browse.discard()
         if (
             self._owner is not None
             and resolution.record is not None
@@ -297,8 +314,11 @@ class LibraryHost:
     async def stop(self) -> None:
         """Drain this node's Library work. A failed close can be retried."""
         self._stopped = True
-        async with self._lock:
-            await self._close()
+        try:
+            await self.browse.close()
+        finally:
+            async with self._lock:
+                await self._close()
 
     async def _close(self) -> None:
         # Kept until its close succeeds, so a failed close can be retried.

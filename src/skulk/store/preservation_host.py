@@ -260,7 +260,7 @@ class PreservationHost:
         if store is not None:
             return local_view(store)
         if self._remote_store is None:
-            raise PreservationHostError("model_store_unreachable")
+            raise PreservationHostError("model_store_not_configured")
         snapshot = await self._remote_store.snapshot(fresh=fresh)
         return await asyncio.to_thread(remote_view, self.root / "store-view", snapshot)
 
@@ -1080,6 +1080,13 @@ class PreservationHost:
             # in the exact selected recovery/export operation, including v1.
             return {"metadata_status": "unavailable"}
 
+    def _built_in_storage_used(self) -> bool:
+        """Whether earlier copies are on this computer's own private storage."""
+        found = self.root / "sovereign-find" / "copies"
+        return self.journal.location_has_copies("device") or (
+            found.is_dir() and next(found.iterdir(), None) is not None
+        )
+
     async def page(self, offset: int = 0) -> PreservationPage:
         """Read one bounded installed/library/activity page; never submit byte work."""
         if not 0 <= offset <= 2**31:
@@ -1098,12 +1105,23 @@ class PreservationHost:
             if any(location.location_id == "device" for location in locations)
             else None
         )
+        if default_id != "device" and not self._built_in_storage_used():
+            # Capture keys live here too, but nobody chose it as a drive.
+            locations = tuple(
+                location for location in locations if location.location_id != "device"
+            )
         models: list[PreservationModel] = []
+        store_state: Literal["connected", "unreachable", "not_configured"] = "connected"
         try:
             view = await self._store_view(fresh=False)
-        except PreservationHostError:
+        except PreservationHostError as error:
             # Saved copies stay usable while the Model Store's computer is off.
             view = None
+            store_state = (
+                "not_configured"
+                if error.code == "model_store_not_configured"
+                else "unreachable"
+            )
         entries = view.entries[offset : offset + 5] if view is not None else ()
         for entry in entries[:4]:
             path = view.path(entry.model_id) if view is not None else None
@@ -1176,6 +1194,7 @@ class PreservationHost:
                 continue
         return PreservationPage(
             sovereign_find="sovereign.find.v1",
+            model_store=store_state,
             copy_details=copy_details,
             default_location_id=default_id,
             publishing=await self.location_view("publisher")

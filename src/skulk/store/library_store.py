@@ -12,7 +12,7 @@ import asyncio
 import hashlib
 import os
 import shutil
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass
 from pathlib import Path
@@ -179,8 +179,16 @@ def local_view(store: ModelStore) -> StoreView:
         ).deleted_aliases
         if tombstones.exists()
         else {},
-        shutil.disk_usage(store.store_path).free,
+        _free_bytes(store.store_path),
     )
+
+
+def _free_bytes(path: Path) -> int:
+    """Return free space, or nothing for a store folder that is not there."""
+    try:
+        return shutil.disk_usage(path).free
+    except FileNotFoundError:
+        return 0
 
 
 def store_snapshot(store: ModelStore) -> StoreSnapshot:
@@ -238,6 +246,18 @@ Fetch = Callable[[PreparedFile, int], AsyncGenerator[bytes]]
 """Streams one prepared file from a byte offset."""
 
 
+def local_fetch(files: Mapping[str, Path]) -> Fetch:
+    """Read prepared files that are already on this computer."""
+
+    async def fetch(file: PreparedFile, offset: int) -> AsyncGenerator[bytes]:
+        with files[file.path].open("rb") as source:
+            _ = source.seek(offset)
+            while chunk := await asyncio.to_thread(source.read, 1024 * 1024):
+                yield chunk
+
+    return fetch
+
+
 @final
 class StoreRestore:
     """Fetch one prepared model to this computer's Model Store and publish it."""
@@ -275,7 +295,7 @@ class StoreRestore:
         try:
             secure_directory(home)
             for file in request.files:
-                await self._fetch(home / file.path, file, fetch)
+                await fetch_prepared(home / file.path, file, fetch, self._received)
             await asyncio.to_thread(flush_tree, home)
             await asyncio.to_thread(validate_prepared_home, home)
             async with store.preservation_lease():
@@ -300,25 +320,43 @@ class StoreRestore:
         finally:
             await asyncio.shield(asyncio.to_thread(shutil.rmtree, parent, True))
 
-    async def _fetch(self, target: Path, file: PreparedFile, fetch: Fetch) -> None:
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with target.open("xb") as output:
-            failures = 0
-            while (offset := output.tell()) < file.size_bytes:
-                try:
-                    async with aclosing(fetch(file, offset)) as chunks:
-                        async for chunk in chunks:
-                            if output.tell() + len(chunk) > file.size_bytes:
-                                raise ValueError("a prepared file grew while copying")
-                            await asyncio.to_thread(output.write, chunk)
-                            self.received_bytes += len(chunk)
-                    if output.tell() < file.size_bytes:
-                        raise OSError("a prepared file ended early")
-                except OSError:
-                    failures = 1 if output.tell() > offset else failures + 1
-                    if failures >= FETCH_ATTEMPTS:
-                        raise
-                    await asyncio.sleep(FETCH_RETRY_SECONDS)
+    def _received(self, count: int) -> None:
+        self.received_bytes += count
+
+
+async def fetch_prepared(
+    target: Path,
+    file: PreparedFile,
+    fetch: Fetch,
+    received: Callable[[int], None] | None = None,
+) -> None:
+    """Copy one prepared file, continuing after a dropped connection.
+
+    Args:
+        target: New file to write.
+        file: Its reviewed name and size.
+        fetch: Reads it from the computer that prepared it.
+        received: Told how many bytes each block added.
+    """
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with target.open("xb") as output:
+        failures = 0
+        while (offset := output.tell()) < file.size_bytes:
+            try:
+                async with aclosing(fetch(file, offset)) as chunks:
+                    async for chunk in chunks:
+                        if output.tell() + len(chunk) > file.size_bytes:
+                            raise ValueError("a prepared file grew while copying")
+                        await asyncio.to_thread(output.write, chunk)
+                        if received is not None:
+                            received(len(chunk))
+                if output.tell() < file.size_bytes:
+                    raise OSError("a prepared file ended early")
+            except OSError:
+                failures = 1 if output.tell() > offset else failures + 1
+                if failures >= FETCH_ATTEMPTS:
+                    raise
+                await asyncio.sleep(FETCH_RETRY_SECONDS)
 
 
 def staged_record_matches(path: Path, entry: StoreModelEntry) -> bool:

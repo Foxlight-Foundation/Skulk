@@ -607,6 +607,9 @@ async def test_managed_approval_starts_without_copying_and_observes_exact_runner
                 async def owner(self) -> PreservationHost:
                     return host
 
+                def browsing(self) -> None:
+                    return None
+
                 async def forward_url(self) -> None:
                     return None
 

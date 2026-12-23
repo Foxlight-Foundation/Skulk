@@ -12,6 +12,7 @@ import asyncio
 import platform
 import time
 from collections.abc import Awaitable, Callable, Iterable
+from pathlib import Path
 from typing import Annotated, Final, Literal, Protocol, final
 
 import anyio
@@ -19,6 +20,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from loguru import logger
 from pydantic import Field
 
+from skulk.api.library_store import library_fetch
 from skulk.api.preservation import library_status_code
 from skulk.api.preservation_forwarding import HOP_HEADER, LibraryUnreachableError
 from skulk.api.sovereign import direct_library_request, library_control
@@ -30,9 +32,12 @@ from skulk.shared.types.library_host import (
     NodeLibrary,
 )
 from skulk.shared.types.telemetry import TelemetryView
+from skulk.store.library_browse import BrowseHandoff, LibraryBrowse
 from skulk.store.library_choice import LibraryResolution
 from skulk.store.library_drives import LibraryDrive
 from skulk.store.library_host import LibraryHost, LibraryReview
+from skulk.store.library_store import Fetch, PreparedFile, local_fetch
+from skulk.store.peer_exports import ArtifactExportManager
 from skulk.store.preservation_contracts import PreservationContract
 from skulk.store.preservation_host import PreservationHost
 from skulk.store.preservation_journal import PreservationHostError
@@ -41,6 +46,8 @@ ADDRESS_SECONDS: Final = 30.0
 """How long a found address is reused, so page polling does not probe the fabric."""
 SETTLE_SECONDS: Final = 5.0
 """How long Create waits to hear the new choice back before answering anyway."""
+HANDOFF_SECONDS: Final = 300.0
+"""Lifetime of access to Find choices. It ends with the create request anyway."""
 
 InstallId = Annotated[str, Field(min_length=1, max_length=64)]
 
@@ -120,6 +127,10 @@ class LibraryCreateRequest(PreservationContract):
         default=False,
         description="Required to leave a Library on another computer. The new one starts empty and the old files stay where they are.",
     )
+    browse: BrowseHandoff | None = Field(
+        default=None,
+        description="Added by Skulk when it forwards the request, so source choices made in Find carry over. Ignored from a browser.",
+    )
 
 
 class LibraryAccess(Protocol):
@@ -132,6 +143,10 @@ class LibraryAccess(Protocol):
 
     async def owner(self) -> PreservationHost:
         """Open the Library here, or refuse with the reason it is not here."""
+        ...
+
+    def browsing(self) -> LibraryBrowse | None:
+        """Return this node's Find while the cluster has no Library."""
         ...
 
     async def forward_url(self) -> str | None:
@@ -152,6 +167,7 @@ class LibraryCluster:
         members: Callable[[], Iterable[NodeId]],
         peer_url: Callable[[NodeId], Awaitable[str | None]],
         publish: Callable[[NodeLibrary], Awaitable[None]],
+        exports: ArtifactExportManager,
     ) -> None:
         """Create the binding.
 
@@ -163,6 +179,7 @@ class LibraryCluster:
                 that already left must not count as a live claim.
             peer_url: Finds an admitted API address for a node.
             publish: Sends this node's reading to the cluster.
+            exports: Issues access to Find choices for a new Library's node.
         """
         self.host = host
         self._node_id = node_id
@@ -170,6 +187,7 @@ class LibraryCluster:
         self._members = members
         self._peer_url = peer_url
         self._publish = publish
+        self._exports = exports
         self._addresses: dict[NodeId, tuple[str | None, float]] = {}
 
     @property
@@ -216,6 +234,10 @@ class LibraryCluster:
                 "conflict": "library_host_conflict",
             }.get(resolution.state, "library_host_unreachable")
         )
+
+    def browsing(self) -> LibraryBrowse | None:
+        """Return this node's Find while the cluster has no Library."""
+        return self.host.browse if self.resolution().state == "unconfigured" else None
 
     async def _address(self, node_id: NodeId) -> str | None:
         cached = self._addresses.get(node_id)
@@ -391,17 +413,81 @@ class LibraryCluster:
             raise PreservationHostError("library_already_configured")
         target = await self._target(request.install_id, forwarded)
         if target is not None:
-            created = await library_control(
-                target, "/host/create", LibraryHostView, request
-            )
+            created = await self._create_there(target, request)
             with anyio.move_on_after(SETTLE_SECONDS):
                 while self.resolution().revision < created.revision:
                     await anyio.sleep(0.1)
             await self.host.follow(self._adverts())
             return await self.view()
-        await self.host.create(request.review_id, self._name(self._node_id), resolution)
+        name = self._name(self._node_id)
+        if forwarded:
+            browsed = await self._offered(request.browse)
+            await self.host.create(request.review_id, name, resolution, browsed)
+        else:
+            async with self.host.browse.shared_files() as found:
+                await self.host.create(
+                    request.review_id,
+                    name,
+                    resolution,
+                    (_described(found), local_fetch(found)),
+                )
         await self._publish(self.host.advert())
         return await self.view()
+
+    async def _create_there(
+        self, target: str, request: LibraryCreateRequest
+    ) -> LibraryHostView:
+        """Create on the picked computer, offering what was chosen in Find here."""
+        node_id = self._peers()[request.install_id]
+        async with self.host.browse.shared_files() as found:
+            files = _described(found)
+            active = True
+            try:
+                grant = await asyncio.to_thread(
+                    lambda: self._exports.issue_files(
+                        {
+                            file.path: (found[file.path], file.size_bytes)
+                            for file in files
+                        },
+                        target_node_id=str(node_id),
+                        authorized=lambda: active,
+                        lifetime_seconds=HANDOFF_SECONDS,
+                    )
+                )
+                return await library_control(
+                    target,
+                    "/host/create",
+                    LibraryHostView,
+                    request.model_copy(
+                        update={
+                            "browse": BrowseHandoff(
+                                source_node_id=str(self._node_id),
+                                capability_token=grant.token,
+                                files=files,
+                            )
+                            if files
+                            else None
+                        }
+                    ),
+                )
+            finally:
+                active = False
+
+    async def _offered(
+        self, offer: BrowseHandoff | None
+    ) -> tuple[tuple[PreparedFile, ...], Fetch] | None:
+        """Read an offer only from a node that is in this cluster now."""
+        if offer is None:
+            return None
+        source = NodeId(offer.source_node_id)
+        address = (
+            await self._address(source) if source in self._peers().values() else None
+        )
+        if address is None:
+            return None
+        return offer.files, library_fetch(
+            address, self._node_id, offer.capability_token
+        )
 
     async def run(self) -> None:
         """Announce this node's Library and follow the cluster's choice."""
@@ -420,6 +506,13 @@ class LibraryCluster:
             except (OSError, ValueError) as error:
                 logger.warning(f"Sovereign Library update failed; retrying: {error}")
             await anyio.sleep(LIBRARY_ADVERT_SECONDS)
+
+
+def _described(files: dict[str, Path]) -> tuple[PreparedFile, ...]:
+    return tuple(
+        PreparedFile(path=name, size_bytes=path.stat().st_size)
+        for name, path in files.items()
+    )
 
 
 def create_library_host_router(

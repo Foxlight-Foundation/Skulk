@@ -640,9 +640,10 @@ host.
 
 ## Limits
 
-- **Store host only.** The owner exists only where the model store is; other
-  nodes forward to it and answer `model_store_host_unreachable` when they
-  cannot reach it.
+- **One holder.** The owner runs only on the computer the operator chose for
+  the Library, which need not host the Model Store. Other nodes forward to it and
+  answer `library_host_unreachable` when they cannot reach it. Moving saved
+  copies to another computer is not automated.
 - **POSIX only.** The journal's owner lock uses `fcntl.flock`, and the worker
   relies on descriptor-relative directories.
 - **No public PMF transport.** Public copies are `preservation-v1`; the

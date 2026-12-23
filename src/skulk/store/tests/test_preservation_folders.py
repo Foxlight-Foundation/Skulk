@@ -103,9 +103,8 @@ async def test_folder_survives_original_core_and_restores_complete_closure(
         assert not next(
             item for item in page.locations if item.location_id == location.location_id
         ).reachable
-        assert next(
-            item for item in page.locations if item.location_id == "device"
-        ).reachable
+        # Unused built-in storage is not offered in place of the missing drive.
+        assert len(page.locations) == 1
         with pytest.raises(PreservationHostError, match="archive_unavailable"):
             await reopened.default_location(location.location_id)
         assert not archive.exists()

@@ -86,7 +86,11 @@ class PeerModelStore:
     async def _address(self) -> tuple[NodeId, str]:
         found = await self._host()
         if found is None:
-            raise PreservationHostError("model_store_unreachable")
+            raise PreservationHostError(
+                "model_store_not_configured"
+                if self._client() is None
+                else "model_store_unreachable"
+            )
         return found
 
     async def snapshot(self, *, fresh: bool = True) -> StoreSnapshot:

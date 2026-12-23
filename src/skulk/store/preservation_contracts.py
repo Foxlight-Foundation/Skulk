@@ -954,6 +954,15 @@ class PreservationPage(PreservationContract):
         default=None, description="Managed Find controls supported by this host."
     )
 
+    library_state: Literal["unconfigured", "ready"] = Field(
+        default="ready",
+        description="Unconfigured until the operator chooses where the Library lives. Find can search then, but saving is refused.",
+    )
+    model_store: Literal["connected", "unreachable", "not_configured"] | None = Field(
+        default=None,
+        description="Whether the Model Store answered. Only connected makes an empty models list mean that nothing is installed. Absent before a Library exists.",
+    )
+
     default_location_id: Handle | None = Field(
         default=None,
         description="Durable private destination for new copies, retained even when disconnected.",

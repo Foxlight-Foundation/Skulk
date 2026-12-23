@@ -2595,7 +2595,9 @@ class API:
         self._setup_routes()
         self.app.include_router(
             create_preservation_router(
-                self.preservation_host, self.require_preservation_operator
+                self.preservation_host,
+                self.require_preservation_operator,
+                lambda: None if self._library is None else self._library.browsing(),
             )
         )
         self.app.include_router(
@@ -9280,6 +9282,7 @@ class API:
             members=lambda: self.state.topology.list_nodes(),
             peer_url=self._preservation_peer_url_for,
             publish=self._publish_library,
+            exports=self._artifact_exports,
         )
         self.set_library(self._library_cluster)
 

@@ -832,6 +832,18 @@ class PreservationJournal:
             )
         return tuple(PreservationCopy.model_validate_json(row[0]) for row in rows)
 
+    def location_has_copies(self, location_id: str) -> bool:
+        """Return whether any copy was recorded at an enrolled location."""
+        with self._connection() as db:
+            row = cast(
+                "tuple[int] | None",
+                db.execute(
+                    "SELECT 1 FROM copies WHERE json_extract(value,'$.location_id')=? LIMIT 1",
+                    (location_id,),
+                ).fetchone(),
+            )
+        return row is not None
+
     def reserve_discovery(self, request: DiscoveryRequest) -> tuple[DiscoveryJob, bool]:
         """Atomically retain a bounded metadata request; replay never queues work."""
         encoded = request.model_dump_json()
