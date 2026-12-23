@@ -9367,7 +9367,8 @@ class API:
         other node reports owning the canonical store (the local route then
         answers ``configure_model_store_on_this_host`` as before). The store
         host is the node whose own artifact-inventory telemetry says it owns
-        the canonical store, never a guess from configured names. A resolved
+        the canonical store, never a guess from configured names. Among several
+        claims only current cluster members count. A resolved
         address is reused for 30 seconds so page polling does not probe the
         fabric on every request.
         """
@@ -9383,6 +9384,12 @@ class API:
             ),
             key=str,
         )
+        if len(hosts) > 1:
+            # A store host that stopped before the master admitted it was never
+            # a member, so nothing times it out and its reading stays here. Its
+            # next start has a new node id, which leaves two claims.
+            members = set(self.state.topology.list_nodes())
+            hosts = [node_id for node_id in hosts if node_id in members]
         if len(hosts) != 1:
             return None
         store_host = hosts[0]

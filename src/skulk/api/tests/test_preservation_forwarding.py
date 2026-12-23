@@ -23,8 +23,10 @@ from skulk.api.preservation_forwarding import (
     StoreHostUnreachableError,
 )
 from skulk.shared.models.remote_code_approval import trusted_fabric_mutation_allowed
+from skulk.shared.topology import Topology
 from skulk.shared.types.artifact_inventory import NodeArtifactInventory
 from skulk.shared.types.common import NodeId
+from skulk.shared.types.state import State
 from skulk.store.preservation_host import PreservationHost
 from skulk.store.preservation_journal import PreservationHostError
 
@@ -272,11 +274,16 @@ class FakeApi:
         url: str | None = STORE_URL,
         *,
         local_owner: bool = False,
+        members: tuple[str, ...] = (),
     ) -> None:
         self.node_id = NodeId("this-node")
         self._preservation_provider = no_owner if local_owner else None
         self._telemetry_view = SimpleNamespace(node_artifact_inventories=readings)
         self._preservation_forward_cache: tuple[NodeId, str, float] | None = None
+        topology = Topology()
+        for node_id in members:
+            topology.add_node(NodeId(node_id))
+        self.state = State(topology=topology)
         self.url = url
         self.probes = 0
 
@@ -313,8 +320,22 @@ async def test_a_node_with_its_own_owner_never_forwards() -> None:
 @pytest.mark.asyncio
 async def test_no_or_ambiguous_store_host_stays_local() -> None:
     assert await forward_url(FakeApi({NodeId("w"): inventory(False)})) is None
-    two = FakeApi({NodeId("a"): inventory(True), NodeId("b"): inventory(True)})
-    assert await forward_url(two) is None
+    claims = {NodeId("a"): inventory(True), NodeId("b"): inventory(True)}
+    assert await forward_url(FakeApi(claims)) is None
+    assert await forward_url(FakeApi(claims, members=("a", "b"))) is None
+
+
+@pytest.mark.asyncio
+async def test_a_store_host_that_left_before_joining_does_not_hide_the_real_one() -> (
+    None
+):
+    api = FakeApi(
+        {NodeId("stopped-early"): inventory(True), NodeId("store"): inventory(True)},
+        members=("store", "this-node"),
+    )
+    assert await forward_url(api) == STORE_URL
+    assert api._preservation_forward_cache is not None  # pyright: ignore[reportPrivateUsage]
+    assert api._preservation_forward_cache[0] == NodeId("store")  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.asyncio
