@@ -14,7 +14,9 @@ import plistlib
 import shutil
 import subprocess
 import sys
+import threading
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Final, Literal, NamedTuple, cast
 
@@ -28,7 +30,7 @@ PROBE_SECONDS: Final = 4.0
 """A stalled network drive must not hold up the list of healthy ones."""
 
 DriveKind = Literal["internal", "external", "network"]
-DriveReason = Literal["read_only", "no_permission", "unsupported_format"]
+DriveReason = Literal["read_only", "no_permission", "not_private", "unsupported_format"]
 
 NETWORK_FILESYSTEMS: Final = frozenset(
     {"smbfs", "cifs", "smb3", "nfs", "nfs4", "afpfs", "webdav", "fuse.sshfs"}
@@ -39,6 +41,8 @@ LINUX_FILESYSTEMS: Final = frozenset(
 )
 UNSUPPORTED_FILESYSTEMS: Final = frozenset({"msdos", "vfat", "webdav"})
 """FAT32 cannot hold files of 4 GB, which most models have."""
+MOUNT_MODE_FILESYSTEMS: Final = frozenset({"exfat", "ntfs", "ntfs3", "fuseblk"})
+"""These give every folder the mount's own owner and mode."""
 
 
 class Mount(NamedTuple):
@@ -168,6 +172,23 @@ def select_mounts(
     return tuple(chosen)
 
 
+def _keeps_folders_private(mount: Mount) -> bool:
+    """Return whether a folder made on this drive can be closed to others.
+
+    A Library requires that. Where every folder looks like the mount itself, a
+    drive open to others would be offered and then refuse the new Library.
+    """
+    shared = mount.filesystem in MOUNT_MODE_FILESYSTEMS or (
+        mount.filesystem in {"cifs", "smb3"}
+        and "nounix" in mount.options
+        and not mount.options & {"cifsacl", "modefromsid"}
+    )
+    if not shared:
+        return True
+    info = os.stat(mount.path)
+    return info.st_uid == os.getuid() and not info.st_mode & 0o077
+
+
 def _reason(
     mount: Mount, folder: Path, writable: Callable[[Path], bool]
 ) -> DriveReason | None:
@@ -177,6 +198,8 @@ def _reason(
         return "unsupported_format"
     if not writable(folder if folder.is_dir() else folder.parent):
         return "no_permission"
+    if not _keeps_folders_private(mount):
+        return "not_private"
     return None
 
 
@@ -205,14 +228,14 @@ def _locate(mount: Mount, home: Path, own: bool) -> LocatedDrive | None:
         kind = "external"
     try:
         usage = shutil.disk_usage(base)
+        reason = _reason(
+            # The sealed macOS system volume is read-only; the home folder is not.
+            mount._replace(options=options - {"ro", "read-only"} if own else options),
+            folder,
+            lambda path: os.access(path, os.W_OK | os.X_OK),
+        )
     except OSError:
         return None
-    reason = _reason(
-        # The sealed macOS system volume is read-only; the home folder is not.
-        mount._replace(options=options - {"ro", "read-only"} if own else options),
-        folder,
-        lambda path: os.access(path, os.W_OK | os.X_OK),
-    )
     return LocatedDrive(
         LibraryDrive(
             drive_id=hashlib.sha256(
@@ -229,6 +252,37 @@ def _locate(mount: Mount, home: Path, own: bool) -> LocatedDrive | None:
     )
 
 
+def _probe(mount: Mount, home: Path, own: bool) -> asyncio.Future[LocatedDrive | None]:
+    """Check one drive on a thread of its own.
+
+    A dead network mount can block its thread forever. Python waits for shared
+    worker threads when it quits, so Skulk could then never stop.
+    """
+    loop = asyncio.get_running_loop()
+    answer: asyncio.Future[LocatedDrive | None] = loop.create_future()
+
+    def deliver(located: LocatedDrive | None, error: Exception | None) -> None:
+        if answer.done():
+            return
+        if error is not None:
+            answer.set_exception(error)
+        else:
+            answer.set_result(located)
+
+    def check() -> None:
+        located, failure = None, None
+        try:
+            located = _locate(mount, home, own)
+        except Exception as error:  # Reported to whoever reads the list.
+            failure = error
+        # The loop may be closed when a drive answers only after Skulk stopped.
+        with suppress(RuntimeError):
+            loop.call_soon_threadsafe(deliver, located, failure)
+
+    threading.Thread(target=check, name="library-drive", daemon=True).start()
+    return answer
+
+
 class DriveList:
     """Read this computer's drives without letting one bad mount block the rest."""
 
@@ -239,7 +293,7 @@ class DriveList:
             home: Account home folder, replaceable for tests.
         """
         self._home = home or Path.home()
-        self._pending: dict[Mount, asyncio.Task[LocatedDrive | None]] = {}
+        self._pending: dict[Mount, asyncio.Future[LocatedDrive | None]] = {}
 
     async def read(self) -> tuple[LocatedDrive, ...]:
         """Return drives that answered in time, the home drive first."""
@@ -265,9 +319,7 @@ class DriveList:
             # A probe still stuck on a dead mount is reused, so repeated reads
             # cannot use up threads.
             if mount not in self._pending:
-                self._pending[mount] = asyncio.create_task(
-                    asyncio.to_thread(_locate, mount, self._home, mount == own)
-                )
+                self._pending[mount] = _probe(mount, self._home, mount == own)
         tasks = {mount: self._pending[mount] for mount in mounts}
         if tasks:
             await asyncio.wait(tasks.values(), timeout=PROBE_SECONDS)

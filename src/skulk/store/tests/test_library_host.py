@@ -1,12 +1,14 @@
 """Create a Library on the chosen drive, with or without a Model Store here."""
 
 import asyncio
+import os
 import sqlite3
 from pathlib import Path
 
 import pytest
 
 from skulk.shared.types.library_host import LibraryRecord, NodeLibrary
+from skulk.store import preservation_folders
 from skulk.store.library_choice import LibraryChoice, LibraryResolution
 from skulk.store.library_drives import DriveList, LibraryDrive, LocatedDrive
 from skulk.store.library_host import LibraryHost, library_was_used
@@ -250,3 +252,22 @@ def test_leftovers_on_another_computer_are_not_adopted(tmp_path: Path) -> None:
     used(host.root)
     assert library_was_used(host.root)
     assert host.adopt_existing("Kite") is None
+
+
+@pytest.mark.asyncio
+async def test_a_refused_drive_is_left_without_an_empty_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = service(tmp_path)
+    review = await host.review("My Mac", drive_id=DRIVE)
+    assert review.creates_folder
+
+    def refuse(descriptor: int) -> os.stat_result:
+        raise PreservationHostError("storage_private_folder_required")
+
+    monkeypatch.setattr(preservation_folders, "private_folder", refuse)
+    with pytest.raises(PreservationHostError, match="storage_private_folder"):
+        _ = await host.create(review.review_id, "My Mac", EMPTY)
+    assert list((tmp_path / "drive").iterdir()) == []
+    assert host.choice.memory.owned is None
+    await host.stop()

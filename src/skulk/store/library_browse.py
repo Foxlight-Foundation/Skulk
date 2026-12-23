@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 from typing import Final, final
 from uuid import uuid4
 
+from loguru import logger
 from pydantic import Field, JsonValue
 
 from skulk.store.library_store import (
@@ -99,7 +100,13 @@ class LibraryBrowse:
         """Yield stable copies of the choices and caches for a new Library."""
         copy = self._root / f"handoff-{uuid4().hex}"
         try:
-            yield await run_to_end(self._copy, copy)
+            try:
+                files = await run_to_end(self._copy, copy)
+            except (OSError, ValueError) as error:
+                # Losing them only means choosing sources again.
+                logger.warning(f"Could not copy the earlier Find choices: {error}")
+                files = {}
+            yield files
         finally:
             await run_to_end(shutil.rmtree, copy, True)
 

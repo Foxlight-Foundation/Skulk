@@ -1,6 +1,8 @@
 """The drive list shows what a person would recognize, and never a path."""
 
 import asyncio
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -133,3 +135,56 @@ async def test_a_drive_never_stands_in_for_an_unlisted_home(
     (only,) = await DriveList(home).read()
     assert only.drive.kind == "network"
     assert only.folder == share / "Sovereign Library"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "options", "mode", "reason"),
+    [
+        ("exfat", "rw", 0o755, "not_private"),
+        ("fuseblk", "rw", 0o777, "not_private"),
+        ("cifs", "rw,nounix,dir_mode=0755", 0o755, "not_private"),
+        ("exfat", "rw,dmask=0077", 0o700, None),
+        ("cifs", "rw,nounix,dir_mode=0700", 0o700, None),
+        ("cifs", "rw,posix", 0o755, None),
+        ("ext4", "rw", 0o755, None),
+        ("nfs4", "rw", 0o755, None),
+    ],
+)
+async def test_a_drive_that_cannot_keep_a_folder_private_is_not_offered(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    options: str,
+    mode: int,
+    reason: str | None,
+) -> None:
+    home, other = tmp_path / "home", tmp_path / "other"
+    home.mkdir()
+    other.mkdir()
+    other.chmod(mode)
+    drives(
+        monkeypatch,
+        mount("/dev/a", str(home), "ext4"),
+        mount("/dev/b", str(other), kind, options),
+    )
+    found = (await DriveList(home).read())[1].drive
+    assert (found.can_hold, found.reason) == (reason is None, reason)
+
+
+def test_quitting_does_not_wait_for_a_dead_network_drive(tmp_path: Path) -> None:
+    script = """
+import asyncio, sys, time
+from pathlib import Path
+from skulk.store import library_drives
+from skulk.store.library_drives import DriveList, Mount
+library_drives.PROBE_SECONDS = 0.1
+library_drives._mounts = lambda: (Mount("nas:/x", "/", "nfs4", frozenset({"rw"})),)
+library_drives.select_mounts = lambda mounts, home, platform: mounts
+library_drives._locate = lambda *_: time.sleep(60)
+assert asyncio.run(DriveList(Path(sys.argv[1])).read()) == ()
+"""
+    done = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)], timeout=30, check=False
+    )
+    assert done.returncode == 0

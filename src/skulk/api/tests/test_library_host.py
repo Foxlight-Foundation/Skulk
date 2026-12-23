@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
@@ -29,6 +30,7 @@ from skulk.shared.types.common import NodeId
 from skulk.shared.types.library_host import LibraryRecord, NodeLibrary
 from skulk.shared.types.profiling import NodeIdentity
 from skulk.shared.types.telemetry import TelemetryView
+from skulk.store.library_browse import LibraryBrowse
 from skulk.store.library_choice import LibraryChoice
 from skulk.store.library_drives import LibraryDrive, LocatedDrive
 from skulk.store.library_host import LibraryHost
@@ -263,6 +265,44 @@ async def test_choices_made_in_find_carry_to_the_computer_picked_later(
             '{"signed":{"version":1}}'
         )
         assert not (received / "secret.pem").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["mac", "linux"])
+async def test_a_failed_copy_of_find_choices_never_stops_the_library(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    async with fleet(tmp_path) as (cluster, client):
+        mac, linux, _ = cluster.nodes
+        assert (await find(client, linux, "find-page")).is_success
+
+        def full(self: LibraryBrowse, target: Path) -> dict[str, Path]:
+            raise OSError("no space left on this computer")
+
+        monkeypatch.setattr(LibraryBrowse, "_copy", full)
+        made = await create(client, linux, mac if target == "mac" else linux)
+        assert made.status_code == 200, made.text
+        assert made.json()["state"] == "ready"
+
+
+@pytest.mark.asyncio
+async def test_a_computer_leaving_during_create_is_named_as_unreachable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with fleet(tmp_path) as (cluster, client):
+        mac, linux, _ = cluster.nodes
+        find_target = linux.cluster._target  # pyright: ignore[reportPrivateUsage]
+
+        async def leaves(install_id: str, forwarded: bool) -> str | None:
+            address = await find_target(install_id, forwarded)
+            if sys._getframe(1).f_code.co_name == "create":  # pyright: ignore[reportPrivateUsage]
+                monkeypatch.setattr(linux.cluster, "_peers", dict)
+            return address
+
+        monkeypatch.setattr(linux.cluster, "_target", leaves)
+        refused = await create(client, linux, mac)
+        assert refused.json()["detail"] == "library_host_unreachable"
+        assert not mac.host.root.exists()
 
 
 @pytest.mark.asyncio

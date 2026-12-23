@@ -438,7 +438,9 @@ class LibraryCluster:
         self, target: str, request: LibraryCreateRequest
     ) -> LibraryHostView:
         """Create on the picked computer, offering what was chosen in Find here."""
-        node_id = self._peers()[request.install_id]
+        node_id = self._peers().get(request.install_id)
+        if node_id is None:
+            raise PreservationHostError("library_host_unreachable")
         async with self.host.browse.shared_files() as found:
             files = _described(found)
             active = True
