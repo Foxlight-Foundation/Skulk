@@ -17,7 +17,7 @@ import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Annotated, Final, Protocol, final
 from uuid import uuid4
 
@@ -39,6 +39,7 @@ from skulk.store.preservation_live import (
     validate_existing_recovery,
     validate_prepared_home,
 )
+from skulk.utils.fs import make_folders_below
 
 RESTORE_RESERVE_BYTES: Final = 32 * 1024 * 1024
 FETCH_ATTEMPTS: Final = 5
@@ -352,7 +353,7 @@ async def fetch_prepared(
         fetch: Reads it from the computer that prepared it.
         received: Told how many bytes each block added.
     """
-    _make_folders(target, file.path)
+    make_folders_below(target.parents[len(Path(file.path).parts) - 1], file.path)
     with target.open("xb") as output:
         failures = 0
         while (offset := output.tell()) < file.size_bytes:
@@ -371,17 +372,6 @@ async def fetch_prepared(
                 if failures >= FETCH_ATTEMPTS:
                     raise
                 await asyncio.sleep(FETCH_RETRY_SECONDS)
-
-
-def _make_folders(target: Path, relative: str) -> None:
-    """Create the folders ``relative`` names, but never the one that holds them.
-
-    The holding folder is missing only when its drive went away. Creating it
-    again would put the model on the computer's own drive.
-    """
-    parents = target.parents[: len(PurePosixPath(relative).parts) - 1]
-    for folder in reversed(parents):
-        folder.mkdir(mode=0o700, exist_ok=True)
 
 
 async def _finished[**P, T](

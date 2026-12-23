@@ -1028,7 +1028,13 @@ class PreservationHost:
                     "work:" + job_id, connected, True
                 ):
                     raise PreservationHostError("archive_unavailable")
-            return task.result()
+            try:
+                return task.result()
+            except OSError as error:
+                connected = self._work_drive
+                if connected is not None and not await self._storage.run(connected):
+                    raise PreservationHostError("archive_unavailable") from error
+                raise
         finally:
             if not task.done():
                 task.cancel()
@@ -1076,7 +1082,8 @@ class PreservationHost:
         if shutil.disk_usage(work).free < 2 * selection.source_bytes + 32 * 1024 * 1024:
             raise PreservationHostError("insufficient_space")
         root = work / "source"
-        secure_directory(root)
+        # Fails when the drive is gone, rather than making its folders again.
+        safefs.make_dir(root)
         staged: list[Path] = []
         copied = 0
         for alias in selection.artifacts:
@@ -2314,7 +2321,8 @@ class PreservationHost:
             not work_exists or self.journal.setting("temporary-work:" + job_id) is None
         ):
             raise PreservationHostError("receive_work_unavailable")
-        secure_directory(work)
+        if remote_work is None:
+            secure_directory(work)
         register_temporary_work(self.root, self.journal, self.journal.job(job_id))
         if plan.kind == "mirror_import":
             self._public_copy_parent()

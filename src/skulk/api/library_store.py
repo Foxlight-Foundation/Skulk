@@ -125,7 +125,11 @@ class PeerModelStore:
             raise PreservationHostError("model_store_unreachable")
         try:
             return await client.stage_shard(
-                entry.model_id, root, progress, entry.source_revision
+                entry.model_id,
+                root,
+                progress,
+                entry.source_revision,
+                create_root=False,
             )
         except (ValueError, OSError):
             raise

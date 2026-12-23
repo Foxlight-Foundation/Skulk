@@ -327,8 +327,9 @@ async def test_a_store_that_fills_up_refuses_and_keeps_nothing(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("when", ["at once", "between files", "noticed"])
 async def test_a_drive_that_disappears_never_leaves_a_model_underneath(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
 ) -> None:
     async with cluster(tmp_path) as both:
         owner = await both.owner()
@@ -341,10 +342,21 @@ async def test_a_drive_that_disappears_never_leaves_a_model_underneath(
         async def unplug(
             entry: StoreModelEntry, root: Path, progress: Progress
         ) -> Path:
-            # What is under a mount point shows once its drive is gone.
-            _ = drive.rename(moved)
-            drive.mkdir(mode=0o700)
-            await asyncio.sleep(3)
+            def gone() -> None:
+                # What is under a mount point shows once its drive is gone.
+                if not moved.exists():
+                    _ = drive.rename(moved)
+                    drive.mkdir(mode=0o700)
+
+            async def after(done: int, total: int) -> None:
+                gone()
+                await progress(done, total)
+
+            if when == "between files":
+                return await real(entry, root, after)
+            gone()
+            if when == "noticed":
+                await asyncio.sleep(3)
             return await real(entry, root, progress)
 
         monkeypatch.setattr(remote, "stage", unplug)

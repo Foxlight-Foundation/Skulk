@@ -125,6 +125,7 @@ from skulk.store.staging_eviction import (
     MINIMUM_STAGING_FREE_DISK_BYTES,
     touch_last_used,
 )
+from skulk.utils.fs import make_folders_below
 
 if TYPE_CHECKING:
     from skulk.shared.models.model_cards import ModelCard
@@ -901,6 +902,8 @@ class ModelStoreClient:
         on_progress: Callable[[int, int], Awaitable[None]] | None = None,
         source_revision: str | None = None,
         capacity_preflight: StagingCapacityPreflight | None = None,
+        *,
+        create_root: bool = True,
     ) -> Path:
         """Copy all model files for *model_id* into its staging directory.
 
@@ -919,6 +922,9 @@ class ModelStoreClient:
             capacity_preflight: Optional async safety check invoked after the
                 exact artifact set and resumable bytes are known but before
                 any new model bytes are written.
+            create_root: Whether a missing ``staging_root`` may be created. A
+                caller staging on a removable or network drive says no: the
+                folder is missing only when that drive went away.
 
         Returns:
             The local directory containing the requested model revision. On a
@@ -961,7 +967,9 @@ class ModelStoreClient:
                 )
 
                 unregister_installed_card_record(ModelId(model_id))
-        await aios.makedirs(dest_path, exist_ok=True)
+        if create_root:
+            await aios.makedirs(dest_path.parent, exist_ok=True)
+        await asyncio.to_thread(dest_path.mkdir, exist_ok=True)
         if source_revision is not None:
             await asyncio.to_thread(
                 _write_staged_source_revision_staging,
@@ -1730,7 +1738,7 @@ class ModelStoreClient:
 
         async def _request() -> int:
             target = dest_path / file_path
-            target.parent.mkdir(parents=True, exist_ok=True)
+            make_folders_below(dest_path, file_path)
             partial = dest_path / f"{file_path}.partial"
 
             # Already fully downloaded — skip
