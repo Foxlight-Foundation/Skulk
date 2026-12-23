@@ -168,6 +168,12 @@ from skulk.api.inference_gateway import (
     STREAMED_CONTRACT as STREAMED_CHAT_GATEWAY_CONTRACT,
 )
 from skulk.api.keepalive import with_sse_keepalive
+from skulk.api.library_host import (
+    LibraryAccess,
+    LibraryCluster,
+    create_library_host_router,
+)
+from skulk.api.library_store import PeerModelStore, create_library_store_router
 from skulk.api.library_transfer import (
     LIBRARY_EXPORT_SECONDS,
     LocalLibraryTransfer,
@@ -215,11 +221,11 @@ from skulk.api.performance_envelope import (
     PerformanceEnvelopeReport,
 )
 from skulk.api.plugins import create_plugins_router
-from skulk.api.preservation import HostProvider, create_preservation_router
+from skulk.api.preservation import create_preservation_router
 from skulk.api.preservation_forwarding import (
     HOP_HEADER,
+    LibraryUnreachableError,
     PreservationForwarding,
-    StoreHostUnreachableError,
 )
 from skulk.api.provider_diagnostics import ProviderObserver
 from skulk.api.realtime import (
@@ -506,6 +512,7 @@ from skulk.shared.backends import (
 from skulk.shared.constants import (
     DASHBOARD_DIR,
     SKULK_CACHE_HOME,
+    SKULK_CUSTOM_MODEL_CARDS_DIR,
     SKULK_DATA_HOME,
     SKULK_EVENT_LOG_DIR,
     SKULK_IMAGE_CACHE_DIR,
@@ -730,6 +737,7 @@ from skulk.shared.types.events import (
     TaskStatusUpdated,
     TraceEventData,
 )
+from skulk.shared.types.library_host import NodeLibrary
 from skulk.shared.types.memory import Memory
 from skulk.shared.types.music import MusicGenerationTaskParams
 from skulk.shared.types.profiling import (
@@ -805,6 +813,7 @@ from skulk.store.config import (
     served_context_default,
     update_skulk_config_atomic,
 )
+from skulk.store.library_host import LibraryHost
 from skulk.store.preservation_host import PreservationHost
 from skulk.store.preservation_journal import PreservationHostError
 from skulk.store.sovereign_library import placement_identity
@@ -2439,9 +2448,9 @@ class API:
         # registration and _terminate_command_stream would silently no-op,
         # hanging the caller. Bounded FIFO; consumed at stream registration.
         self._pending_stream_failures: dict[CommandId, ErrorChunk] = {}
-        self._preservation_provider: HostProvider | None = None
+        self._library: LibraryAccess | None = None
+        self._library_cluster: LibraryCluster | None = None
         self._model_store: ModelStore | None = None
-        self._preservation_forward_cache: tuple[NodeId, str, float] | None = None
         self._store_client = store_client
         self._pending_override_retirements: set[ModelId] = set()
         self._model_list_store_records_cache: dict[ModelId, InstalledCardRecord] = {}
@@ -2587,6 +2596,23 @@ class API:
         self.app.include_router(
             create_preservation_router(
                 self.preservation_host, self.require_preservation_operator
+            )
+        )
+        self.app.include_router(
+            create_library_host_router(
+                lambda: self._library_cluster,
+                self.require_preservation_operator,
+                self._require_loopback_mutation,
+            )
+        )
+        self.app.include_router(
+            create_library_store_router(
+                self.node_id,
+                self.local_model_store,
+                Path(str(SKULK_CUSTOM_MODEL_CARDS_DIR)),
+                authorize_read=self._require_cluster_peer_read,
+                authorize_source=self._require_artifact_export_target,
+                library_url=self._library_holder_url,
             )
         )
         self.app.include_router(
@@ -5124,8 +5150,8 @@ class API:
         direct_library_request(request)
         self._require_operator_mutation(request)
         if HOP_HEADER in request.headers:
-            if self._preservation_provider is None:
-                raise HTTPException(503, "model_store_host_unreachable")
+            if not self.holds_library():
+                raise HTTPException(503, "library_host_unreachable")
             return False
         try:
             self._require_loopback_mutation(request)
@@ -5139,13 +5165,13 @@ class API:
             return None
         try:
             return await self._preservation_forward_url()
-        except StoreHostUnreachableError as error:
-            raise HTTPException(503, "model_store_host_unreachable") from error
+        except LibraryUnreachableError as error:
+            raise HTTPException(503, "library_host_unreachable") from error
 
     async def sovereign_models(self, request: Request) -> LibraryPage:
         """List the cluster Library and retain this machine's approved desktop copies."""
         local = self._library_operator(request)
-        if self._preservation_provider is not None:
+        if self.holds_library():
             if self._sovereign is None:
                 return LibraryPage(models=())
             return await self._sovereign.inventory(managed_only=not local)
@@ -5187,8 +5213,8 @@ class API:
         target = await self._library_target(request)
         if target is not None:
             return await library_control(target, "/review", LibraryEntry, selection)
-        if self._preservation_provider is None or self._sovereign is None:
-            raise HTTPException(503, "model_store_host_unreachable")
+        if not self.holds_library() or self._sovereign is None:
+            raise HTTPException(503, "library_host_unreachable")
         return await self._sovereign.review_managed(selection)
 
     async def _library_start_target(
@@ -5198,8 +5224,8 @@ class API:
         if local and self._sovereign is not None and self._sovereign.owns_review(key):
             return None
         target = await self._library_target(request)
-        if target is None and self._preservation_provider is None:
-            raise HTTPException(503, "model_store_host_unreachable")
+        if target is None and not self.holds_library():
+            raise HTTPException(503, "library_host_unreachable")
         return target
 
     async def sovereign_status(
@@ -9235,9 +9261,59 @@ class API:
         """Apply the existing operator boundary to private preservation controls."""
         cls._require_operator_mutation(request)
 
-    def set_preservation_provider(self, provider: HostProvider | None) -> None:
-        """Bind preservation to the actual local owner after config convergence."""
-        self._preservation_provider = provider
+    def set_library(self, library: LibraryAccess | None) -> None:
+        """Bind the Library as this node sees it, or ``None`` without one."""
+        self._library = library
+
+    def bind_library_host(self, host: LibraryHost) -> None:
+        """Join this node's Library service to the cluster's shared choice."""
+        host.remote_store = PeerModelStore(
+            self.node_id,
+            self._artifact_exports,
+            client=lambda: self._store_client,
+            host=self._remote_model_store,
+        )
+        self._library_cluster = LibraryCluster(
+            host,
+            self.node_id,
+            self._telemetry_view,
+            members=lambda: self.state.topology.list_nodes(),
+            peer_url=self._preservation_peer_url_for,
+            publish=self._publish_library,
+        )
+        self.set_library(self._library_cluster)
+
+    async def _library_holder_url(self, node_id: NodeId) -> str | None:
+        """Return a peer's address when it is the Library's computer."""
+        if self._library_cluster is None:
+            return None
+        return await self._library_cluster.holder_url(node_id)
+
+    async def _remote_model_store(self) -> tuple[NodeId, str] | None:
+        """Find the connected node that hosts the cluster's Model Store."""
+        members = set(self.state.topology.list_nodes())
+        hosts = [
+            node_id
+            for node_id, reading in (
+                self._telemetry_view.node_artifact_inventories.items()
+            )
+            if reading.store_host and node_id != self.node_id and node_id in members
+        ]
+        if len(hosts) != 1:
+            return None
+        url = await self._preservation_peer_url_for(hosts[0])
+        return None if url is None else (hosts[0], url)
+
+    async def _publish_library(self, reading: NodeLibrary) -> None:
+        """Announce which Library this node holds and remembers."""
+        if self._telemetry_sender is not None:
+            await self._telemetry_sender.send(
+                NodeTelemetry(node_id=self.node_id, info=reading)
+            )
+
+    def holds_library(self) -> bool:
+        """Return whether this node is the Library's current computer."""
+        return self._library is not None and self._library.holds_library
 
     def set_model_store(self, store: ModelStore | None) -> None:
         """Bind the Model Store this node hosts, or ``None`` when another does."""
@@ -9272,8 +9348,8 @@ class API:
             return None
 
     async def managed_library_home(self) -> Path | None:
-        """Return the managed Library this node hosts beside Model Store, if any."""
-        if self._preservation_provider is None:
+        """Return the managed Library this node holds, if any."""
+        if not self.holds_library():
             return None
         try:
             host = await self.preservation_host()
@@ -9340,9 +9416,9 @@ class API:
         return LibraryExportResponse(capability_token=grant.token, offer=export.offer)
 
     async def _preservation_peer_url_for(self, node_id: NodeId) -> str | None:
-        """Resolve the store host on an address its operator boundary admits.
+        """Resolve a node on an address its operator boundary admits.
 
-        The store host checks a forwarded request like any operator mutation:
+        That node checks a forwarded request like any operator mutation:
         a direct peer on a private LAN or CGNAT address. A Thunderbolt
         link-local or private IPv6 route would be refused there, so only
         addresses of the admitted classes are probed; the request then
@@ -9361,65 +9437,14 @@ class API:
         return f"http://{host}:52415"
 
     async def _preservation_forward_url(self) -> str | None:
-        """Return the store host's API URL when preservation runs elsewhere.
-
-        ``None`` keeps a request local: this node has its own owner, or no
-        other node reports owning the canonical store (the local route then
-        answers ``configure_model_store_on_this_host`` as before). The store
-        host is the node whose own artifact-inventory telemetry says it owns
-        the canonical store, never a guess from configured names. Among several
-        claims only current cluster members count. A resolved
-        address is reused for 30 seconds so page polling does not probe the
-        fabric on every request.
-        """
-        if self._preservation_provider is not None:
-            return None
-        hosts = sorted(
-            (
-                node_id
-                for node_id, reading in (
-                    self._telemetry_view.node_artifact_inventories.items()
-                )
-                if reading.store_host and node_id != self.node_id
-            ),
-            key=str,
-        )
-        if len(hosts) > 1:
-            # A store host that stopped before the master admitted it was never
-            # a member, so nothing times it out and its reading stays here. Its
-            # next start has a new node id, which leaves two claims.
-            members = set(self.state.topology.list_nodes())
-            hosts = [node_id for node_id in hosts if node_id in members]
-        if len(hosts) != 1:
-            return None
-        store_host = hosts[0]
-        cached = self._preservation_forward_cache
-        now = time.monotonic()
-        if cached is not None and cached[0] == store_host and cached[2] > now:
-            return cached[1]
-        base_url = await self._preservation_peer_url_for(store_host)
-        if base_url is None:
-            self._preservation_forward_cache = None
-            raise StoreHostUnreachableError(str(store_host))
-        self._preservation_forward_cache = (store_host, base_url, now + 30.0)
-        return base_url
+        """Return the Library computer's API URL, or ``None`` to answer here."""
+        return None if self._library is None else await self._library.forward_url()
 
     async def preservation_host(self) -> PreservationHost:
-        """Refuse absent or stale owners before accepting private controls/effects."""
-        if self._preservation_provider is None:
-            raise PreservationHostError("configure_model_store_on_this_host")
-        owner = await self._preservation_provider()
-        configured = (
-            self._store_client.local_store_path
-            if self._store_client is not None
-            else None
-        )
-        if (
-            configured is None
-            or configured.absolute() != owner.store.store_path.absolute()
-        ):
-            raise PreservationHostError("store_configuration_changed_restart_required")
-        return owner
+        """Open the Library here, or refuse with the reason it is not here."""
+        if self._library is None:
+            raise PreservationHostError("library_host_unreachable")
+        return await self._library.owner()
 
     def set_model_store_runtime(
         self,
@@ -14030,6 +14055,8 @@ class API:
                 tg.start_soon(self._store_reconciliation_loop)
                 if self._sovereign is not None:
                     tg.start_soon(self._sovereign.run)
+                if self._library_cluster is not None:
+                    tg.start_soon(self._library_cluster.run)
                 print_startup_banner(self.port)
                 tg.start_soon(self.run_api, shutdown_ev)
                 tg.start_soon(self._prime_tailscale_self_host_name)

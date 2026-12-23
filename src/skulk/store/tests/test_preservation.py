@@ -585,7 +585,7 @@ def test_registry_expiry_during_copy_blocks_publication(
         copied = True
 
     if boundary == "flush":
-        monkeypatch.setattr(preservation, "_flush_tree", delayed_flush)
+        monkeypatch.setattr(preservation, "flush_tree", delayed_flush)
     monkeypatch.setattr(proof_verifier, "datetime", Clock)
     monkeypatch.setattr(preservation, "restore", delayed_restore)
     with pytest.raises(PreservationError):
@@ -606,7 +606,7 @@ def test_concurrent_destination_is_never_replaced(
         home.mkdir()
         (home / "keep").write_text("existing operator data")
 
-    monkeypatch.setattr(preservation, "_flush_tree", competing_creator)
+    monkeypatch.setattr(preservation, "flush_tree", competing_creator)
     with pytest.raises(FileExistsError):
         preservation.recover_home(
             capture.store,
@@ -678,7 +678,7 @@ def test_failure_keeps_destination_unpublished_and_retryable(
         raise KeyboardInterrupt
 
     with monkeypatch.context() as patch:
-        patch.setattr(preservation, "_flush_tree", interrupted)
+        patch.setattr(preservation, "flush_tree", interrupted)
         with pytest.raises(KeyboardInterrupt):
             preservation.recover_home(
                 capture.store,

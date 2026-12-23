@@ -466,11 +466,8 @@ async def test_sending_stops_when_the_owner_withdraws_permission(
     permitted = [True]
     path = library.home / "large"
     path.write_bytes(b"x" * (3 * 1024 * 1024))
-    entry = InstalledFileManifestEntry(
-        path="large", size_bytes=path.stat().st_size, sha256="0" * 64
-    )
     grant = library.api._artifact_exports.issue_files(
-        {"large": (path, entry)},
+        {"large": (path, path.stat().st_size)},
         target_node_id=str(_WORKER),
         authorized=lambda: permitted[0],
         lifetime_seconds=60,

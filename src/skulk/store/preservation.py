@@ -295,7 +295,7 @@ def inspect_recovery(
     return inspect_verified_manifest(manifest, manifest_id, mode)[0]
 
 
-def _flush_tree(root: Path) -> None:
+def flush_tree(root: Path) -> None:
     for folder, _, files in os.walk(root, topdown=False):
         for name in files:
             with (Path(folder) / name).open("rb") as stream:
@@ -648,7 +648,7 @@ def _recover_home(
         (pending / "preservation" / "owner-trust.json").write_text(
             trust.model_dump_json(indent=2)
         )
-        _flush_tree(pending)
+        flush_tree(pending)
         # Flushing a large closure can outlive the previously checked proof.
         # Fresh publication must still be valid at the final commit boundary.
         inspect_verified_manifest(manifest, manifest_id, mode)

@@ -254,6 +254,7 @@ def preserve_installed(
     snapshot_parent: Path | None = None,
     before_publish: Callable[[str], None] | None = None,
     portable: bool = False,
+    consume_source: bool = False,
 ) -> str:
     """Snapshot and sign a complete private installed closure into an existing archive.
 
@@ -267,6 +268,9 @@ def preserve_installed(
     that must return successfully before archive publication begins.
     ``portable=True`` writes draft PMF with the exact original signed capture
     and full retained card/proof documents, using the same owner custody.
+    ``consume_source=True`` moves the files into the snapshot instead of copying
+    them. It is only for a private staged copy on the same drive that the caller
+    deletes afterwards, and it saves that drive one whole copy of the model.
     """
     sources = _sources(model_directory, artifact_roots)
     registry_source: RetainedCard | None = None
@@ -311,7 +315,12 @@ def preserve_installed(
         reserve = 16 * 1024 * 1024
         snapshot_free = shutil.disk_usage(snapshot_location).free
         archive_free = shutil.disk_usage(archive_descriptor).free
-        if snapshot_device == identity.st_dev:
+        if consume_source:
+            if archive_free < source_bytes + reserve:
+                raise PreservationCapacityError(
+                    "not enough space on preservation archive storage"
+                )
+        elif snapshot_device == identity.st_dev:
             if min(snapshot_free, archive_free) < 2 * source_bytes + reserve:
                 raise PreservationCapacityError(
                     "not enough space for a private snapshot and preservation copy"
@@ -342,14 +351,18 @@ def preserve_installed(
                     source_identity = os.fstat(origin)
                     for file in source.record.files:
                         path = canonical_path(file.path)
-                        with (
-                            open_file(origin, path) as incoming,
-                            open_file(output, path, write=True) as outgoing,
-                        ):
-                            copy_exact(
-                                incoming, outgoing, file.size_bytes, control=active
-                            )
-                            outgoing.flush()
+                        if consume_source:
+                            (target / path).parent.mkdir(parents=True, exist_ok=True)
+                            (source.path / path).rename(target / path)
+                        else:
+                            with (
+                                open_file(origin, path) as incoming,
+                                open_file(output, path, write=True) as outgoing,
+                            ):
+                                copy_exact(
+                                    incoming, outgoing, file.size_bytes, control=active
+                                )
+                                outgoing.flush()
                         hasher = hashlib.sha256()
                         with open_file(output, path) as copied:
                             while chunk := copied.read(1024 * 1024):

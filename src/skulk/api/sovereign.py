@@ -30,7 +30,6 @@ from skulk.shared.types.worker.runners import (
     RunnerShutdown,
     RunnerShuttingDown,
 )
-from skulk.store.installed_cards import InstalledFileManifestEntry
 from skulk.store.library_source import LibraryArtifactOffer
 from skulk.store.preservation_contracts import Digest, PreservationContract
 from skulk.store.sovereign_desktop import DesktopConnection
@@ -120,9 +119,13 @@ class _HostRefusal(BaseModel):
 
 async def library_control[T: BaseModel](
     target: str,
-    action: Literal["", "/review", "/place", "/status"],
+    action: Literal[
+        "", "/review", "/place", "/status", "/host/drives", "/host/review", "/host/create"
+    ],
     result: type[T],
-    payload: LibrarySelection | LibraryStart | LibraryStatus | None = None,
+    payload: BaseModel | None = None,
+    *,
+    params: dict[str, str] | None = None,
 ) -> T:
     """Relay one typed operator control to the same host as Find, without credentials."""
     try:
@@ -135,6 +138,7 @@ async def library_control[T: BaseModel](
             client.stream(
                 "GET" if payload is None else "POST",
                 target.rstrip("/") + "/store/sovereign" + action,
+                params=params,
                 headers={HOP_HEADER: "1", "content-type": "application/json"},
                 content=payload.model_dump_json().encode()
                 if payload is not None
@@ -157,14 +161,14 @@ async def library_control[T: BaseModel](
                     detail if detail and detail.isidentifier() else "placement_refused",
                 )
     except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
-        raise HTTPException(503, "model_store_host_unreachable") from exc
+        raise HTTPException(503, "library_host_unreachable") from exc
     except (httpx.HTTPError, ValueError) as exc:
         if action == "/place":
             raise HTTPException(503, "start_unconfirmed") from exc
-        raise HTTPException(503, "model_store_host_unreachable") from exc
+        raise HTTPException(503, "library_host_unreachable") from exc
     if action == "/place":
         raise HTTPException(503, "start_unconfirmed")
-    raise HTTPException(503, "model_store_host_unreachable")
+    raise HTTPException(503, "library_host_unreachable")
 
 
 @dataclass(frozen=True)
@@ -184,10 +188,10 @@ class LibraryExport:
     archive: Path
     authorized: Callable[[], bool]
 
-    def files(self) -> dict[str, tuple[Path, InstalledFileManifestEntry]]:
-        """Map each offered file to the archive object that holds its bytes."""
+    def files(self) -> dict[str, tuple[Path, int]]:
+        """Map each offered file to the archive object and size of its bytes."""
         return {
-            entry.path: (self.archive / object_path(entry.sha256), entry)
+            entry.path: (self.archive / object_path(entry.sha256), entry.size_bytes)
             for entry in self.offer.files
         }
 

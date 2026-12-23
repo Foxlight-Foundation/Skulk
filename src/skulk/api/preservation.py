@@ -46,6 +46,17 @@ from skulk.store.sovereign_find import FindRequest
 HostProvider = Callable[[], Awaitable[PreservationHost]]
 
 
+def library_status_code(code: str, default: int) -> int:
+    """Return the HTTP status for a refusal about where the Library lives.
+
+    An operator can settle an unset or conflicting Library, so those are
+    refusals. A holder that does not answer is unavailable.
+    """
+    if code in {"library_not_configured", "library_host_conflict"}:
+        return 409
+    return 503 if code == "library_host_unreachable" else default
+
+
 def create_preservation_router(
     provider: HostProvider, authorize: Callable[[Request], None]
 ) -> APIRouter:
@@ -53,8 +64,8 @@ def create_preservation_router(
 
     Only explicit folder setup accepts a host path; copy controls accept opaque
     enrolled handles, never key paths or arbitrary commands. The provider binds
-    the actual configured store owner; absence is actionable 503, never a fake
-    empty library. No admin route is added to the unauthenticated store listener.
+    the actual owner on the Library's computer; absence is an actionable
+    refusal, never a fake empty library. No admin route is added to the unauthenticated store listener.
     """
     router = APIRouter(prefix="/preservation", tags=["Model Preservation"])
 
@@ -63,7 +74,9 @@ def create_preservation_router(
         try:
             return await provider()
         except PreservationHostError as error:
-            raise HTTPException(status_code=503, detail=error.code) from error
+            raise HTTPException(
+                status_code=library_status_code(error.code, 503), detail=error.code
+            ) from error
 
     def refusal(error: Exception) -> HTTPException:
         code = (

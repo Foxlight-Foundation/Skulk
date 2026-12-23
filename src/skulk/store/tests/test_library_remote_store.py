@@ -1,0 +1,312 @@
+"""Save from and restore to a Model Store on another computer, end to end.
+
+Two nodes run over real HTTP: one holds the Library, the other the Model Store.
+Neither has the other's folder.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import shutil
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from socket import socket
+from typing import cast
+
+import pytest
+import uvicorn
+from aiohttp.test_utils import TestServer
+from fastapi import FastAPI, Request
+
+from skulk.api.library_store import PeerModelStore, create_library_store_router
+from skulk.api.main import API
+from skulk.shared.types.common import NodeId
+from skulk.store.installed_cards import verify_installed_card
+from skulk.store.library_choice import LibraryChoice, LibraryResolution
+from skulk.store.library_host import LibraryHost
+from skulk.store.model_store import ModelStore
+from skulk.store.model_store_client import ModelStoreClient
+from skulk.store.model_store_server import ModelStoreServer
+from skulk.store.peer_exports import ArtifactExportManager
+from skulk.store.preservation_contracts import (
+    PreservationJob,
+    PreservationPlanRequest,
+    PreservationStart,
+)
+from skulk.store.preservation_host import PreservationHost
+from skulk.store.preservation_journal import PreservationHostError
+from skulk.store.tests.test_library_recovery import wait_job
+from skulk.store.tests.test_preservation_export import (
+    Role,
+    make_preservation_installation,
+)
+
+LIBRARY, STORE = NodeId("library-node"), NodeId("store-node")
+
+
+@asynccontextmanager
+async def serve(app: FastAPI) -> AsyncIterator[str]:
+    """Run one node's API on a loopback port."""
+    listener = socket()
+    listener.bind(("127.0.0.1", 0))
+    port = cast(int, listener.getsockname()[1])
+    server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
+    task = asyncio.create_task(server.serve([listener]))
+    try:
+        while not server.started:
+            await asyncio.sleep(0.01)
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.should_exit = True
+        await task
+
+
+@pytest.fixture(autouse=True)
+def isolated_catalog(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Keep cards registered by a restore out of other tests."""
+    from skulk.shared.models import model_cards
+
+    for name in (
+        "_card_cache",
+        "_installed_card_cache",
+        "_installed_card_mutation_versions",
+        "_installed_current_registry_ids",
+    ):
+        monkeypatch.setattr(model_cards, name, {})
+    monkeypatch.setattr(model_cards, "_installed_card_cache_version", 0)
+    yield
+
+
+class Cluster:
+    """The two computers and the connection between them."""
+
+    def __init__(self, root: Path, store: ModelStore) -> None:
+        self.root = root
+        self.store = store
+        self.online = True
+        self.drive = root / "drive" / "Sovereign Library"
+        self.store_url = ""
+        self.library_url = ""
+        self.store_port = 0
+        self.exports = ArtifactExportManager()
+        self.library = LibraryHost(
+            root / "library-data" / "preservation",
+            LibraryChoice(root / "library-data" / "library-host.json", "library"),
+            lambda: None,
+        )
+        self.library.remote_store = PeerModelStore(
+            LIBRARY,
+            self.exports,
+            client=lambda: ModelStoreClient("127.0.0.1", self.store_port),
+            host=self.find_store,
+        )
+
+    async def find_store(self) -> tuple[NodeId, str] | None:
+        return (STORE, self.store_url) if self.online else None
+
+    async def owner(self) -> PreservationHost:
+        return await self.library.owner()
+
+    async def run(self, kind: str, operation: str, **selection: str) -> PreservationJob:
+        """Plan and finish one job through the ordinary controls."""
+        owner = await self.owner()
+        location = (await owner.page()).default_location_id
+        assert location is not None
+        plan = await owner.plan(
+            PreservationPlanRequest.model_validate(
+                {"kind": kind, "location_id": location, **selection}
+            )
+        )
+        job = owner.start(
+            PreservationStart(
+                plan_id=plan.plan_id,
+                operation_id=operation,
+                accept_owner_capture=plan.requires_owner_acceptance,
+                allow_repository_code=plan.requires_code_permission,
+                restore_deleted=bool(plan.deleted_aliases),
+            )
+        )
+        await wait_job(owner, job.job_id)
+        return owner.journal.job(job.job_id)
+
+
+@asynccontextmanager
+async def cluster(root: Path, role: Role = "assistant") -> AsyncIterator[Cluster]:
+    """Start both computers with one installed model and an empty Library."""
+    installed = make_preservation_installation(root / "store-computer", role)
+    store = ModelStore(installed.primary.parent)
+    both = Cluster(root, store)
+
+    async def library_url(node_id: NodeId) -> str | None:
+        return both.library_url if node_id == LIBRARY else None
+
+    def admit(_request: Request) -> None:
+        return None
+
+    def admit_source(_request: Request, node_id: str) -> None:
+        assert node_id == str(LIBRARY)
+
+    store_app = FastAPI()
+    store_app.include_router(
+        create_library_store_router(
+            STORE,
+            lambda: store,
+            root / "store-cards",
+            authorize_read=admit,
+            authorize_source=admit_source,
+            library_url=library_url,
+        )
+    )
+    # The real export route, with only its caller-address check replaced.
+    api = object.__new__(API)
+    api._artifact_exports = both.exports  # pyright: ignore[reportPrivateUsage]
+    api._require_artifact_export_target = admit_source_node  # type: ignore[method-assign]
+    library_app = FastAPI()
+    library_app.get("/store/internal/exports/{capability_token}/{relative_path:path}")(
+        api.read_artifact_export
+    )
+    files = TestServer(ModelStoreServer(store, host="127.0.0.1", port=0)._app)  # pyright: ignore[reportPrivateUsage]
+    async with serve(store_app) as store_url, serve(library_app) as url, files:
+        both.store_url, both.library_url = store_url, url
+        port = files.make_url("/").port
+        assert port is not None
+        both.store_port = port
+        both.drive.parent.mkdir()
+        review = await both.library.review("Library Mac", path=str(both.drive))
+        _ = await both.library.create(
+            review.review_id, "Library Mac", LibraryResolution(state="unconfigured")
+        )
+        try:
+            yield both
+        finally:
+            await both.library.stop()
+
+
+def admit_source_node(_request: Request, node_id: str) -> None:
+    """Only the store's node may read a prepared model."""
+    assert node_id == str(STORE)
+
+
+async def cleaned(both: Cluster) -> bool:
+    """Whether both computers delete their temporary files once a job ended."""
+    folders = (both.drive / ".incoming", both.store.store_path / ".library-restores")
+    for _ in range(200):
+        if not any(folder.exists() for folder in folders):
+            return True
+        await asyncio.sleep(0.025)
+    return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["none", "assistant", "projector"])
+async def test_save_then_restore_across_two_computers(
+    tmp_path: Path, role: Role
+) -> None:
+    async with cluster(tmp_path, role) as both:
+        owner = await both.owner()
+        model = next(
+            item
+            for item in (await owner.page()).models
+            if item.model_id == "example/base"
+        )
+        saved = await both.run(
+            "preserve",
+            "save",
+            model_id=model.model_id,
+            generation_id=model.generation_id,
+        )
+        assert saved.state == "succeeded" and saved.copy_id is not None, saved
+        assert await cleaned(both)
+        # No model bytes were left on the Library computer's system drive.
+        private = both.library.root
+        assert not any(private.rglob("*.gguf")) and not any(
+            private.rglob("*.safetensors")
+        )
+        names = {entry.model_id for entry in both.store.list_models()}
+        for name in names:
+            # Deleting a model also deletes the companions it owns.
+            _ = await asyncio.to_thread(both.store.delete_model, name)
+        assert not both.store.list_models()
+        restored = await both.run("recover", "restore", copy_id=saved.copy_id)
+        assert restored.state == "succeeded", restored
+        assert await cleaned(both)
+        entries = both.store.list_models()
+        assert {entry.model_id for entry in entries} == names
+        for entry in entries:
+            path = both.store.get_store_path(entry.model_id)
+            assert path is not None and entry.installed_card is not None
+            assert verify_installed_card(path, entry.installed_card, verify_hashes=True)
+
+
+@pytest.mark.asyncio
+async def test_saved_copies_stay_listed_while_the_store_is_offline(
+    tmp_path: Path,
+) -> None:
+    async with cluster(tmp_path) as both:
+        owner = await both.owner()
+        model = (await owner.page()).models[0]
+        saved = await both.run(
+            "preserve",
+            "save",
+            model_id=model.model_id,
+            generation_id=model.generation_id,
+        )
+        both.online = False
+        cast(PeerModelStore, both.library.remote_store)._snapshot = None  # pyright: ignore[reportPrivateUsage]
+        page = await owner.page()
+        assert page.models == () and len(page.copies) == 1
+        with pytest.raises(PreservationHostError, match="model_store_unreachable"):
+            _ = await both.run("recover", "restore", copy_id=saved.copy_id or "")
+        checked = await both.run("check", "check", copy_id=saved.copy_id or "")
+        assert checked.state == "succeeded", checked
+
+
+@pytest.mark.asyncio
+async def test_a_store_that_fills_up_refuses_and_keeps_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with cluster(tmp_path) as both:
+        owner = await both.owner()
+        model = (await owner.page()).models[0]
+        saved = await both.run(
+            "preserve",
+            "save",
+            model_id=model.model_id,
+            generation_id=model.generation_id,
+        )
+        for entry in both.store.list_models():
+            _ = await asyncio.to_thread(both.store.delete_model, entry.model_id)
+        real = shutil.disk_usage
+
+        class Full:
+            free = 0
+
+        def usage(path: Path | int) -> object:
+            # Only the store's own check at fetch time sees the full drive.
+            full = path == both.store.store_path and reviewed
+            return Full if full else real(path)
+
+        reviewed = False
+        monkeypatch.setattr("skulk.store.library_store.shutil.disk_usage", usage)
+        plan = await owner.plan(
+            PreservationPlanRequest(
+                kind="recover",
+                location_id=(await owner.page()).default_location_id or "",
+                copy_id=saved.copy_id,
+            )
+        )
+        reviewed = True
+        job = owner.start(
+            PreservationStart(
+                plan_id=plan.plan_id,
+                operation_id="restore",
+                accept_owner_capture=plan.requires_owner_acceptance,
+                restore_deleted=True,
+            )
+        )
+        await wait_job(owner, job.job_id)
+        ended = owner.journal.job(job.job_id)
+        assert ended.state == "interrupted", ended
+        assert ended.error_code == "insufficient_space"
+        assert not both.store.list_models() and await cleaned(both)

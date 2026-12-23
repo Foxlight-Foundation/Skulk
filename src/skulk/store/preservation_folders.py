@@ -29,6 +29,10 @@ class FolderObservation(BaseModel):
     inode: int | None
     enrolled_id: str | None = None
 
+    def same_place(self, other: FolderObservation) -> bool:
+        """Return whether another review saw this same folder and parent."""
+        return self.model_dump(exclude={"view"}) == other.model_dump(exclude={"view"})
+
 
 def private_folder(descriptor: int) -> os.stat_result:
     """Require a dedicated owner-only directory; never chmod shared storage."""

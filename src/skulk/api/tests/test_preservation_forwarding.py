@@ -1,11 +1,9 @@
-"""Model Preservation opened on any node reaches the store host's owner."""
+"""Model Preservation opened on any node reaches the Library's computer."""
 
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
-from types import SimpleNamespace
-from typing import cast
 
 import anyio
 import httpx
@@ -19,14 +17,10 @@ from skulk.api.preservation import create_preservation_router
 from skulk.api.preservation_forwarding import (
     HOP_HEADER,
     MAX_FORWARDED_BODY,
+    LibraryUnreachableError,
     PreservationForwarding,
-    StoreHostUnreachableError,
 )
 from skulk.shared.models.remote_code_approval import trusted_fabric_mutation_allowed
-from skulk.shared.topology import Topology
-from skulk.shared.types.artifact_inventory import NodeArtifactInventory
-from skulk.shared.types.common import NodeId
-from skulk.shared.types.state import State
 from skulk.store.preservation_host import PreservationHost
 from skulk.store.preservation_journal import PreservationHostError
 
@@ -78,7 +72,7 @@ def store_host_app(seen: list[dict[str, object]], kit: Path | None = None) -> Fa
 
 
 async def no_owner() -> PreservationHost:
-    raise PreservationHostError("configure_model_store_on_this_host")
+    raise PreservationHostError("library_not_configured")
 
 
 def this_node(
@@ -191,8 +185,8 @@ async def test_a_forwarded_request_is_never_forwarded_again() -> None:
     app = this_node(store_is_remote, upstream_from(seen))
     async with client_for(app) as client:
         reply = await client.get("/preservation/library", headers={HOP_HEADER: "1"})
-    assert reply.status_code == 503
-    assert reply.json() == {"detail": "configure_model_store_on_this_host"}
+    assert reply.status_code == 409
+    assert reply.json() == {"detail": "library_not_configured"}
     assert seen == []
 
 
@@ -206,8 +200,8 @@ async def test_without_a_remote_store_host_requests_stay_local() -> None:
     async with client_for(app) as client:
         reply = await client.get("/preservation/library")
         other = await client.get("/state")
-    assert reply.status_code == 503
-    assert reply.json() == {"detail": "configure_model_store_on_this_host"}
+    assert reply.status_code == 409
+    assert reply.json() == {"detail": "library_not_configured"}
     assert other.json() == {"ok": "yes"}
     assert seen == []
 
@@ -215,14 +209,14 @@ async def test_without_a_remote_store_host_requests_stay_local() -> None:
 @pytest.mark.asyncio
 async def test_an_unreachable_store_host_is_named_as_such() -> None:
     async def unreachable() -> str | None:
-        raise StoreHostUnreachableError("store")
+        raise LibraryUnreachableError("store")
 
     seen: list[dict[str, object]] = []
     app = this_node(unreachable, upstream_from(seen))
     async with client_for(app) as client:
         reply = await client.get("/preservation/library")
     assert reply.status_code == 503
-    assert reply.json() == {"detail": "model_store_host_unreachable"}
+    assert reply.json() == {"detail": "library_host_unreachable"}
 
 
 @pytest.mark.asyncio
@@ -234,7 +228,7 @@ async def test_a_failed_connection_is_named_as_unreachable() -> None:
     async with client_for(app) as client:
         reply = await client.post("/preservation/jobs", json={})
     assert reply.status_code == 503
-    assert reply.json() == {"detail": "model_store_host_unreachable"}
+    assert reply.json() == {"detail": "library_host_unreachable"}
 
 
 @pytest.mark.asyncio
@@ -259,90 +253,6 @@ async def test_lookalike_paths_are_not_forwarded() -> None:
         reply = await client.get("/preservationx")
     assert reply.status_code == 404
     assert seen == []
-
-
-def inventory(store_host: bool) -> NodeArtifactInventory:
-    return NodeArtifactInventory(artifacts=[], store_host=store_host, truncated=False)
-
-
-class FakeApi:
-    """Only what the store-host lookup reads from the API."""
-
-    def __init__(
-        self,
-        readings: dict[NodeId, NodeArtifactInventory],
-        url: str | None = STORE_URL,
-        *,
-        local_owner: bool = False,
-        members: tuple[str, ...] = (),
-    ) -> None:
-        self.node_id = NodeId("this-node")
-        self._preservation_provider = no_owner if local_owner else None
-        self._telemetry_view = SimpleNamespace(node_artifact_inventories=readings)
-        self._preservation_forward_cache: tuple[NodeId, str, float] | None = None
-        topology = Topology()
-        for node_id in members:
-            topology.add_node(NodeId(node_id))
-        self.state = State(topology=topology)
-        self.url = url
-        self.probes = 0
-
-    async def _preservation_peer_url_for(self, node_id: NodeId) -> str | None:
-        self.probes += 1
-        return self.url
-
-
-async def forward_url(api: FakeApi) -> str | None:
-    return await API._preservation_forward_url(cast(API, cast(object, api)))  # pyright: ignore[reportPrivateUsage]
-
-
-@pytest.mark.asyncio
-async def test_the_store_host_is_the_node_that_reports_owning_the_store() -> None:
-    api = FakeApi(
-        {
-            NodeId("worker"): inventory(False),
-            NodeId("store"): inventory(True),
-            NodeId("this-node"): inventory(False),
-        }
-    )
-    assert await forward_url(api) == STORE_URL
-    assert await forward_url(api) == STORE_URL
-    assert api.probes == 1
-
-
-@pytest.mark.asyncio
-async def test_a_node_with_its_own_owner_never_forwards() -> None:
-    api = FakeApi({NodeId("store"): inventory(True)}, local_owner=True)
-    assert await forward_url(api) is None
-    assert api.probes == 0
-
-
-@pytest.mark.asyncio
-async def test_no_or_ambiguous_store_host_stays_local() -> None:
-    assert await forward_url(FakeApi({NodeId("w"): inventory(False)})) is None
-    claims = {NodeId("a"): inventory(True), NodeId("b"): inventory(True)}
-    assert await forward_url(FakeApi(claims)) is None
-    assert await forward_url(FakeApi(claims, members=("a", "b"))) is None
-
-
-@pytest.mark.asyncio
-async def test_a_store_host_that_left_before_joining_does_not_hide_the_real_one() -> (
-    None
-):
-    api = FakeApi(
-        {NodeId("stopped-early"): inventory(True), NodeId("store"): inventory(True)},
-        members=("store", "this-node"),
-    )
-    assert await forward_url(api) == STORE_URL
-    assert api._preservation_forward_cache is not None  # pyright: ignore[reportPrivateUsage]
-    assert api._preservation_forward_cache[0] == NodeId("store")  # pyright: ignore[reportPrivateUsage]
-
-
-@pytest.mark.asyncio
-async def test_a_store_host_without_an_answering_address_is_unreachable() -> None:
-    api = FakeApi({NodeId("store"): inventory(True)}, url=None)
-    with pytest.raises(StoreHostUnreachableError):
-        await forward_url(api)
 
 
 @pytest.mark.parametrize(
@@ -370,7 +280,7 @@ async def test_a_refused_caller_causes_no_store_host_lookup() -> None:
     async def unreachable() -> str | None:
         nonlocal lookups
         lookups += 1
-        raise StoreHostUnreachableError("store")
+        raise LibraryUnreachableError("store")
 
     app = this_node(unreachable, upstream_from([]))
     async with client_for(app, address="8.8.8.8") as client:

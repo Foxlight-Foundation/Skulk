@@ -595,17 +595,25 @@ async def test_managed_approval_starts_without_copying_and_observes_exact_runner
             from dataclasses import replace
             from functools import partial
 
-            from skulk.api.preservation_forwarding import StoreHostUnreachableError
+            from skulk.api.preservation_forwarding import LibraryUnreachableError
             from skulk.api.sovereign import LibraryEntry, LibraryPage
             from skulk.store.sovereign_session import Progress
 
-            async def provider() -> PreservationHost:
-                return host
+            class Held:
+                """This node holds the Library."""
 
-            api.set_preservation_provider(provider)
+                holds_library = True
+
+                async def owner(self) -> PreservationHost:
+                    return host
+
+                async def forward_url(self) -> None:
+                    return None
+
+            api.set_library(Held())
             api._sovereign = service
             worker = object.__new__(API)
-            worker.set_preservation_provider(None)
+            worker.set_library(None)
             worker._sovereign = None
             origin = "http://100.88.129.93:52415"
             relay = httpx.ASGITransport(
@@ -676,11 +684,11 @@ async def test_managed_approval_starts_without_copying_and_observes_exact_runner
                     assert (
                         await browser.post(root + "/status", json=operation)
                     ).status_code == 409
-                    destination.side_effect = StoreHostUnreachableError("offline")
+                    destination.side_effect = LibraryUnreachableError("offline")
                     lost = await browser.post(root + "/place", json=start)
                     assert (
                         lost.status_code == 503
-                        and "model_store_host_unreachable" in lost.text
+                        and "library_host_unreachable" in lost.text
                     )
                     send_command.assert_not_awaited()
                     place.assert_not_awaited()

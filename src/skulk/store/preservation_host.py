@@ -11,8 +11,8 @@ import shutil
 import stat
 import sys
 import time
-from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import Literal, cast, final
 
@@ -57,6 +57,14 @@ from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 from skulk.shared.constants import SKULK_CUSTOM_MODEL_CARDS_DIR
 from skulk.store.discovery_host import DiscoveryHost
 from skulk.store.installed_cards import read_installed_card
+from skulk.store.library_store import (
+    RemoteModelStore,
+    RestoreHandoff,
+    StoreView,
+    local_view,
+    remote_view,
+    staged_record_matches,
+)
 from skulk.store.mirror_host import MirrorHost
 from skulk.store.mirror_worker import MirrorRetainSource
 from skulk.store.model_store import ModelStore
@@ -177,15 +185,22 @@ def preservation_worker_command(request: Path) -> tuple[str, ...]:
 class PreservationHost:
     """One journal and queue, independent of browser and capability generations.
 
-    Construct only around the authoritative running ModelStore. Copy work runs
-    in owned subprocesses; the same store publication fence excludes eviction,
-    downloads and peer imports for a Preserve source lease.
+    The Library may be on a different computer from the Model Store. When this
+    node also hosts the store, construct around that one running ModelStore: its
+    publication fence excludes eviction, downloads and peer imports for a
+    Preserve source lease. Copy work runs in owned subprocesses.
     """
 
     def __init__(
-        self, store: ModelStore, root: Path, *, custom_cards: Path | None = None
+        self,
+        store: ModelStore | Callable[[], ModelStore | None],
+        root: Path,
+        *,
+        custom_cards: Path | None = None,
+        remote_store: RemoteModelStore | None = None,
     ) -> None:
-        self.store = store
+        self._store = store
+        self._remote_store = remote_store
         self.root = root
         self.journal = PreservationJournal(root)
         self.journal.interrupt_active()
@@ -225,6 +240,46 @@ class PreservationHost:
             self.peers,
         )
         self.custom_cards = custom_cards or Path(str(SKULK_CUSTOM_MODEL_CARDS_DIR))
+
+    @property
+    def local_store(self) -> ModelStore | None:
+        """Return the Model Store this node hosts now, if it hosts one."""
+        return self._store if isinstance(self._store, ModelStore) else self._store()
+
+    @property
+    def store(self) -> ModelStore:
+        """Return the local Model Store for work that writes or leases its files."""
+        store = self.local_store
+        if store is None:
+            raise PreservationHostError("model_store_on_another_computer")
+        return store
+
+    async def _store_view(self, *, fresh: bool = True) -> StoreView:
+        """Read the cluster's Model Store index, here or on another computer."""
+        store = self.local_store
+        if store is not None:
+            return local_view(store)
+        if self._remote_store is None:
+            raise PreservationHostError("model_store_unreachable")
+        snapshot = await self._remote_store.snapshot(fresh=fresh)
+        return await asyncio.to_thread(remote_view, self.root / "store-view", snapshot)
+
+    def enrolled_location(self, path: Path) -> str | None:
+        """Return the private location already enrolled at this exact path."""
+        return next(
+            (
+                identity
+                for identity in self.journal.private_location_ids()
+                if self._location(identity).path == path
+            ),
+            None,
+        )
+
+    def reviewed_folder(self) -> FolderObservation:
+        """Return the latest folder review, for comparison with an earlier one."""
+        return FolderObservation.model_validate_json(
+            safe_json(self.journal.setting("folder-review"))
+        )
 
     def kit_path(self, job_id: str) -> Path:
         """Resolve only a completed owned kit artifact, never arbitrary host files."""
@@ -481,7 +536,9 @@ class PreservationHost:
         known = next((location for location in enrolled if location.path == path), None)
         observation = observe_folder(
             request,
-            forbidden=(self.root, self.store.store_path, self.custom_cards),
+            forbidden=(self.root, self.custom_cards)
+            if self.local_store is None
+            else (self.root, self.local_store.store_path, self.custom_cards),
             enrolled_id=None if known is None else known.location_id,
         )
         if known is not None:
@@ -894,11 +951,121 @@ class PreservationHost:
             self._location_result(location, False, None),
         )
 
-    def _selected(self, model_id: str) -> Path:
-        path = self.store.get_store_path(model_id)
+    @staticmethod
+    def _selected(view: StoreView, model_id: str) -> Path:
+        path = view.path(model_id)
         if path is None:
             raise PreservationHostError("installed_model_unavailable")
-        return path.absolute()
+        return path
+
+    @asynccontextmanager
+    async def _remote_work(self, job: PreservationJob) -> AsyncIterator[Path]:
+        """Hold one job's temporary files on the Library's own drive.
+
+        With the Model Store on another computer, whole models pass through
+        here. They belong on the drive the operator chose, never on this
+        computer's system drive. Whatever happens they are deleted after.
+        """
+        _, payload = self.journal.plan(job.plan_id)
+        location = _Location.model_validate_json(safe_json(payload["location"]))
+        if location.location_id == "kit":
+            selected = self.journal.setting("default-private-location")
+            if not isinstance(selected, str):
+                raise PreservationHostError("private_archive_required")
+            location = self._location(selected)
+        # An unplugged drive's folder must not be recreated on the system drive.
+        async with self._archive(location):
+            parent = location.path / ".incoming"
+            # Only one of these jobs runs at a time, so leftovers are stale.
+            await asyncio.to_thread(shutil.rmtree, parent, True)
+            secure_directory(parent)
+            work = parent / job.job_id
+        try:
+            yield work
+        finally:
+            await asyncio.shield(asyncio.to_thread(shutil.rmtree, parent, True))
+
+    async def _unless_cancelled[T](
+        self, job_id: str, work: Coroutine[object, object, T]
+    ) -> T:
+        """Await work in this process, stopping it when the job is cancelled."""
+        task = asyncio.create_task(work)
+        try:
+            while not (await asyncio.wait({task}, timeout=0.5))[0]:
+                if self._closed or self.journal.job(job_id).state == "cancelling":
+                    raise PreservationHostError("cancelled")
+            return task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+                _ = await asyncio.wait({task})
+
+    def _transfer_progress(
+        self, job_id: str, stage: str, offset: int = 0
+    ) -> Callable[[int, int], Awaitable[None]]:
+        """Record transfer progress about once a second."""
+        recorded = 0.0
+
+        async def progress(done: int, _total: int) -> None:
+            nonlocal recorded
+            if time.monotonic() - recorded < 1:
+                return
+            recorded = time.monotonic()
+            current = self.journal.job(job_id)
+            if current.state == "running":
+                self.journal.update_job(
+                    current.model_copy(
+                        update={
+                            "stage": stage,
+                            "bytes_copied": max(current.bytes_copied, offset + done),
+                            "updated_at": int(time.time()),
+                        }
+                    )
+                )
+
+        return progress
+
+    async def _stage_source(
+        self, job_id: str, model_id: str, generation: object, work: Path
+    ) -> Path:
+        """Copy one exact installed model from the other computer's store."""
+        remote = self._remote_store
+        if remote is None:
+            raise PreservationHostError("model_store_unreachable")
+        view = await self._store_view()
+        path = self._selected(view, model_id)
+        if preservation_generation(path, artifact_roots=(view.root,)) != generation:
+            raise PreservationHostError("installed_selection_changed")
+        selection = plan_preservation(path, artifact_roots=(view.root,))
+        # The staged files are moved into the copy's snapshot, so the drive
+        # holds them once more, then the finished copy.
+        if (
+            shutil.disk_usage(work).free
+            < 2 * selection.source_bytes + 32 * 1024 * 1024
+        ):
+            raise PreservationHostError("insufficient_space")
+        root = work / "source"
+        secure_directory(root)
+        staged: list[Path] = []
+        copied = 0
+        for alias in selection.artifacts:
+            entry = view.entry(alias)
+            if entry is None:
+                raise PreservationHostError("installed_selection_changed")
+            staged.append(
+                await self._unless_cancelled(
+                    job_id,
+                    remote.stage(
+                        entry,
+                        root,
+                        self._transfer_progress(job_id, "copying", copied),
+                    ),
+                )
+            )
+            copied += entry.total_bytes
+            if not await asyncio.to_thread(staged_record_matches, staged[-1], entry):
+                raise PreservationHostError("installed_selection_changed")
+        return staged[0]
 
     def _copy_details(self, copy: PreservationCopy) -> dict[str, JsonValue]:
         try:
@@ -932,18 +1099,21 @@ class PreservationHost:
             else None
         )
         models: list[PreservationModel] = []
-        entries = self.store.list_models()[offset : offset + 5]
+        try:
+            view = await self._store_view(fresh=False)
+        except PreservationHostError:
+            # Saved copies stay usable while the Model Store's computer is off.
+            view = None
+        entries = view.entries[offset : offset + 5] if view is not None else ()
         for entry in entries[:4]:
-            path = self.store.get_store_path(entry.model_id)
+            path = view.path(entry.model_id) if view is not None else None
             record = read_installed_card(path) if path is not None else None
             if record is None or record.artifact_role != "base":
                 continue
             try:
                 generation = (
-                    preservation_generation(
-                        path, artifact_roots=(self.store.store_path,)
-                    )
-                    if path is not None
+                    preservation_generation(path, artifact_roots=(view.root,))
+                    if path is not None and view is not None
                     else ""
                 )
             except (ValueError, OSError):
@@ -1077,16 +1247,16 @@ class PreservationHost:
         if request.kind == "preserve":
             if request.model_id is None or request.generation_id is None:
                 raise PreservationHostError("exact_installed_selection_required")
-            async with self.store.preservation_lease():
-                path = self._selected(request.model_id)
-                generation = preservation_generation(
-                    path, artifact_roots=(self.store.store_path,)
-                )
+            store = self.local_store
+            # A store elsewhere cannot be held still from here. The job stages
+            # and rechecks the exact selection instead.
+            async with nullcontext() if store is None else store.preservation_lease():
+                view = await self._store_view()
+                path = self._selected(view, request.model_id)
+                generation = preservation_generation(path, artifact_roots=(view.root,))
                 if generation != request.generation_id:
                     raise PreservationHostError("installed_selection_changed")
-                selection = plan_preservation(
-                    path, artifact_roots=(self.store.store_path,)
-                )
+                selection = plan_preservation(path, artifact_roots=(view.root,))
                 payload.update(
                     {"model_directory": str(path), "generation_id": generation}
                 )
@@ -1177,9 +1347,8 @@ class PreservationHost:
                 max(size, inspection.total_bytes),
                 inspection.members,
             )
-            conflicts = set(members) & {
-                entry.model_id for entry in self.store.list_models()
-            }
+            view = await self._store_view()
+            conflicts = set(members) & {entry.model_id for entry in view.entries}
             from skulk.store.preservation_closure import map_recovery_members
             from skulk.store.preservation_compatibility import compatible_file_tables
             from skulk.store.preservation_export import public_card_body
@@ -1190,7 +1359,7 @@ class PreservationHost:
             }
             matching: dict[str, JsonValue] = {}
             for alias in conflicts:
-                entry = self.store.get_entry(alias)
+                entry = view.entry(alias)
                 existing = entry.installed_card if entry is not None else None
                 if (
                     existing is not None
@@ -1231,24 +1400,17 @@ class PreservationHost:
                     entry.model_dump_json().encode()
                 ).hexdigest()
             payload["existing_companions"] = matching
-            from skulk.store.model_store import StoreReconciliationTombstones
-
-            tombstone_path = (
-                self.store.store_path / ".skulk" / "reconciliation-tombstones.json"
-            )
-            tombstones = (
-                StoreReconciliationTombstones.model_validate_json(
-                    tombstone_path.read_bytes()
-                ).deleted_aliases
-                if tombstone_path.exists()
-                else {}
-            )
             payload["deletions"] = {
-                alias: stamp for alias, stamp in tombstones.items() if alias in members
+                alias: stamp
+                for alias, stamp in view.deletions.items()
+                if alias in members
             }
+            # A kit is unpacked first. That happens on the computer that
+            # prepares the model, which is this one when the store is elsewhere.
+            local = self.local_store is not None
             if (
-                shutil.disk_usage(self.store.store_path).free
-                < size * (2 if kit is not None else 1) + 32 * 1024 * 1024
+                view.free_bytes
+                < size * (2 if kit is not None and local else 1) + 32 * 1024 * 1024
             ):
                 raise PreservationHostError("insufficient_space")
             payload["historical"] = request.historical
@@ -1844,6 +2006,14 @@ class PreservationHost:
             ):
                 raise PreservationHostError("recovery_manifest_changed")
             location = _Location.model_validate_json(safe_json(payload["location"]))
+            if self.local_store is None:
+                # Neither computer keeps files from a restore that stopped.
+                return RecoveryCleanup(
+                    job_id=job_id,
+                    generation_removed=False,
+                    temporary_removed=False,
+                    indexed_generation_retained=False,
+                )
             async with self.store.preservation_lease():
                 maintenance = asyncio.create_task(
                     asyncio.to_thread(
@@ -1973,8 +2143,15 @@ class PreservationHost:
                     if receiving is None:
                         raise PreservationHostError("receive_policy_missing")
                     attempt_seconds = receiving.deadline_seconds
-                if job.kind in {"preserve", "recover"}:
-                    async with self.store.preservation_lease(
+                store = self.local_store
+                if job.kind in {"preserve", "recover"} and store is None:
+                    async with (
+                        self._remote_work(job) as remote_work,
+                        asyncio.timeout(86400),
+                    ):
+                        await self._run(job_id, remote_work)
+                elif job.kind in {"preserve", "recover"} and store is not None:
+                    async with store.preservation_lease(
                         cancelled=lambda: self.journal.job(job_id).state == "cancelling"
                     ):
                         async with asyncio.timeout(86400):
@@ -2001,10 +2178,36 @@ class PreservationHost:
                     if job.state == "cancelling"
                     else "deadline_exceeded"
                     if isinstance(error, TimeoutError)
+                    else error.code
+                    if isinstance(error, PreservationHostError)
                     else "worker_unavailable",
                 )
         finally:
             self._tasks.pop(job_id, None)
+
+    async def _publish_recovery(self, handoff: RestoreHandoff, *, remote: bool) -> None:
+        """Put one prepared model in the Model Store, through its only writer."""
+        if remote:
+            if self._remote_store is None:
+                raise PreservationHostError("model_store_unreachable")
+            await self._unless_cancelled(
+                handoff.job_id,
+                self._remote_store.restore(
+                    handoff, self._transfer_progress(handoff.job_id, "publishing")
+                ),
+            )
+            return
+        await publish_recovered_home(
+            self.store,
+            handoff.home,
+            handoff.job_id,
+            self.custom_cards,
+            manifest_id=handoff.manifest_id,
+            trust=handoff.trust,
+            mode="historical" if handoff.historical else "fresh",
+            deletions=handoff.deletions,
+            existing_companions=handoff.existing_companions,
+        )
 
     def _finish(
         self,
@@ -2031,18 +2234,28 @@ class PreservationHost:
             )
         )
 
-    async def _run(self, job_id: str) -> None:
+    async def _run(self, job_id: str, remote_work: Path | None = None) -> None:
+        """Run one job in its worker.
+
+        Args:
+            job_id: Accepted job to run.
+            remote_work: Temporary folder on the Library's drive, given when a
+                save or restore uses a Model Store on another computer.
+        """
         job = self.journal.job(job_id)
         if job.state == "cancelling":
             self._finish(job_id, "cancelled", "cancelled")
             return
         plan, payload = self.journal.plan(job.plan_id)
         location = _Location.model_validate_json(safe_json(payload["location"]))
-        work = (
-            self.store.store_path / ".recovery-work"
-            if plan.kind == "recover"
-            else self.root / "work"
-        ) / job_id
+        work = remote_work or (
+            (
+                self.store.store_path / ".recovery-work"
+                if plan.kind == "recover"
+                else self.root / "work"
+            )
+            / job_id
+        )
         resuming_receive = plan.kind == "receive" and job.attempts > 1
         work_exists = work.exists() or work.is_symlink()
         if plan.kind in WORK_KINDS and work_exists and not resuming_receive:
@@ -2079,13 +2292,23 @@ class PreservationHost:
             AsyncExitStack() as peer_lifetime,
         ):
             peer: PeerLease | None = None
-            model_path = (
-                self._selected(plan.model_id) if plan.kind == "preserve" else None
-            )
-            if model_path is not None and preservation_generation(
-                model_path, artifact_roots=(self.store.store_path,)
-            ) != payload.get("generation_id"):
-                raise PreservationHostError("installed_selection_changed")
+            # Other kinds read nothing from the store, wherever it is.
+            source_root = self.root / "no-source"
+            model_path: Path | None = None
+            if remote_work is not None:
+                if plan.kind == "preserve":
+                    model_path = await self._stage_source(
+                        job_id, plan.model_id, payload.get("generation_id"), work
+                    )
+                    source_root = model_path.parent
+            elif plan.kind in {"preserve", "recover"}:
+                source_root = self.store.store_path.absolute()
+                if plan.kind == "preserve":
+                    model_path = self._selected(local_view(self.store), plan.model_id)
+                    if preservation_generation(
+                        model_path, artifact_roots=(source_root,)
+                    ) != payload.get("generation_id"):
+                        raise PreservationHostError("installed_selection_changed")
             submitted_value = self.journal.setting("request:" + job_id)
             submitted = PreservationStart.model_validate_json(
                 safe_json(submitted_value)
@@ -2145,7 +2368,8 @@ class PreservationHost:
                 archive_device=os.fstat(descriptor).st_dev,
                 archive_inode=location.inode,
                 model_directory=model_path,
-                source_root=self.store.store_path.absolute(),
+                source_root=source_root.absolute(),
+                consume_source=remote_work is not None and plan.kind == "preserve",
                 generation_id=cast(str | None, payload.get("generation_id")),
                 snapshot_parent=work.absolute(),
                 key_path=location.key_path,
@@ -2461,23 +2685,25 @@ class PreservationHost:
                             )
                             return
                         if plan.kind == "recover":
-                            await publish_recovered_home(
-                                self.store,
-                                work / "recovered",
-                                job_id,
-                                self.custom_cards,
-                                manifest_id=result.manifest_id,
-                                trust=location.trust,
-                                mode="historical" if plan.historical else "fresh",
-                                deletions=TypeAdapter(dict[str, str]).validate_python(
-                                    payload.get("deletions", {})
+                            await self._publish_recovery(
+                                RestoreHandoff(
+                                    job_id=job_id,
+                                    home=work / "recovered",
+                                    manifest_id=result.manifest_id,
+                                    trust=location.trust,
+                                    historical=plan.historical,
+                                    deletions=TypeAdapter(
+                                        dict[str, str]
+                                    ).validate_python(payload.get("deletions", {})),
+                                    existing_companions=TypeAdapter(
+                                        dict[str, str]
+                                    ).validate_python(
+                                        payload.get("existing_companions", {})
+                                    ),
                                 ),
-                                existing_companions=TypeAdapter(
-                                    dict[str, str]
-                                ).validate_python(
-                                    payload.get("existing_companions", {})
-                                ),
+                                remote=remote_work is not None,
                             )
+                            current = self.journal.job(job_id)
                         now = int(time.time())
                         self.journal.update_job(
                             current.model_copy(

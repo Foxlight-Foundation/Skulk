@@ -11,7 +11,6 @@ from typing import final
 
 from skulk.store.installed_cards import (
     InstalledCardRecord,
-    InstalledFileManifestEntry,
     read_installed_card_with_fallback,
     verify_installed_card,
 )
@@ -24,7 +23,7 @@ class ArtifactExportGrant:
     """One random, bounded and target-bound artifact export capability."""
 
     token: str
-    files: Mapping[str, tuple[Path, InstalledFileManifestEntry]]
+    files: Mapping[str, tuple[Path, int]]
     target_node_id: str
     byte_ceiling: int
     expires_at: float
@@ -76,17 +75,17 @@ class ArtifactExportManager:
         ):
             raise ValueError("artifact manifest is unavailable or changed")
         root = model_directory.resolve()
-        files: dict[str, tuple[Path, InstalledFileManifestEntry]] = {}
+        files: dict[str, tuple[Path, int]] = {}
         for entry in record.files:
             candidate = (root / entry.path).resolve()
             if not candidate.is_relative_to(root):
                 raise ValueError("artifact manifest is unavailable or changed")
-            files[entry.path] = (candidate, entry)
+            files[entry.path] = (candidate, entry.size_bytes)
         return self._grant(files, target_node_id, record=record)
 
     def issue_files(
         self,
-        files: Mapping[str, tuple[Path, InstalledFileManifestEntry]],
+        files: Mapping[str, tuple[Path, int]],
         *,
         target_node_id: str,
         authorized: Callable[[], bool],
@@ -95,7 +94,8 @@ class ArtifactExportManager:
         """Issue a capability for exact files that do not share one directory.
 
         Args:
-            files: Artifact-relative path to the file that holds its bytes.
+            files: Artifact-relative path to the file that holds its bytes and
+                the exact size to serve.
             target_node_id: Node allowed to redeem the capability.
             authorized: Rechecked before every read.
             lifetime_seconds: How long the capability lasts.
@@ -103,8 +103,8 @@ class ArtifactExportManager:
         Raises:
             ValueError: When a file is missing or has another size.
         """
-        for path, entry in files.values():
-            if not path.is_file() or path.stat().st_size != entry.size_bytes:
+        for path, size in files.values():
+            if not path.is_file() or path.stat().st_size != size:
                 raise ValueError("artifact file is unavailable or changed")
         return self._grant(
             files,
@@ -115,7 +115,7 @@ class ArtifactExportManager:
 
     def _grant(
         self,
-        files: Mapping[str, tuple[Path, InstalledFileManifestEntry]],
+        files: Mapping[str, tuple[Path, int]],
         target_node_id: str,
         *,
         record: InstalledCardRecord | None = None,
@@ -129,7 +129,7 @@ class ArtifactExportManager:
             token=token,
             files=files,
             target_node_id=target_node_id,
-            byte_ceiling=sum(entry.size_bytes for _, entry in files.values()),
+            byte_ceiling=sum(size for _, size in files.values()),
             expires_at=now + (lifetime_seconds or self._lifetime_seconds),
             record=record,
             authorized=authorized,
@@ -172,14 +172,14 @@ class ArtifactExportManager:
         selected = grant.files.get(relative_path)
         if selected is None:
             raise PermissionError("file is outside the granted manifest")
-        candidate, manifest_entry = selected
+        candidate, size = selected
         if candidate.is_symlink() or not candidate.is_file():
             raise FileNotFoundError(relative_path)
         issued_snapshot = self._file_snapshots.get(token, {}).get(relative_path)
         if issued_snapshot is None or _file_snapshot(candidate) != issued_snapshot:
             raise PermissionError("granted artifact file changed")
         start_offset, end_offset = _range_bounds(
-            manifest_entry.size_bytes,
+            size,
             range_header,
         )
         remaining = self._remaining_bytes.get(token, 0)

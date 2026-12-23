@@ -25,7 +25,7 @@ from skulk.store.sovereign_session import Progress
 async def test_management_node_routes_only_exact_library_controls(peer: str) -> None:
     """Forward a direct review and start once, retaining neither headers nor model files."""
     node = object.__new__(API)
-    node.set_preservation_provider(None)
+    node.set_library(None)
     node._sovereign = None
     app = FastAPI()
     root = "/store/sovereign"
