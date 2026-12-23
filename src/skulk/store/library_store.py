@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Annotated, Final, Protocol, final
 from uuid import uuid4
 
+from foxlight_model_preservation import safefs
 from foxlight_model_preservation.models import TrustProfile, canonical_path
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -31,7 +32,7 @@ from skulk.store.model_store import (
     StoreReconciliationTombstones,
     StoreRegistryIndex,
 )
-from skulk.store.preservation import flush_tree
+from skulk.store.preservation import flush_tree, read_recovery_metadata
 from skulk.store.preservation_journal import PreservationHostError, secure_directory
 from skulk.store.preservation_live import (
     publish_recovered_home,
@@ -44,6 +45,14 @@ RESTORE_RESERVE_BYTES: Final = 32 * 1024 * 1024
 FETCH_ATTEMPTS: Final = 5
 FETCH_RETRY_SECONDS: Final = 2.0
 MAX_RESTORE_FILES: Final = 20_000
+RESTORES: Final = ".library-restores"
+EVIDENCE_FILES: Final = (
+    "envelope.json",
+    "owner-trust.json",
+    "documents/preservation-envelope",
+    "source-evidence/source-evidence/registry-source-card.json",
+)
+"""What ``preservation_provenance`` reads. It verifies all of it again."""
 VIEW_SECONDS: Final = 600
 """How long an index copy stays after its last use."""
 _VIEWS = threading.Lock()
@@ -68,6 +77,14 @@ class StoreSnapshot(_Wire):
         description="Names an operator deleted, which a restore must confirm."
     )
     free_bytes: int = Field(ge=0, description="Space available in the Model Store.")
+
+
+class StoreEvidence(_Wire):
+    """The original signed evidence kept beside one restored model."""
+
+    files: dict[str, str] = Field(
+        description="Text of each evidence file by its relative path. Empty for a model that was never restored from a saved copy."
+    )
 
 
 class PreparedFile(_Wire):
@@ -144,6 +161,10 @@ class RemoteModelStore(Protocol):
         """Copy one installed model into a private folder and return its path."""
         ...
 
+    async def evidence(self, model_id: str) -> StoreEvidence:
+        """Return the original evidence kept beside one installed model."""
+        ...
+
     async def restore(self, handoff: RestoreHandoff, progress: Progress) -> None:
         """Publish a prepared model there and wait for the outcome."""
         ...
@@ -204,6 +225,47 @@ def store_snapshot(store: ModelStore) -> StoreSnapshot:
     return StoreSnapshot(
         entries=view.entries, deletions=view.deletions, free_bytes=view.free_bytes
     )
+
+
+def remove_stopped_restores(store: ModelStore) -> None:
+    """Delete what a restore left when this computer crashed or lost power.
+
+    The caller makes sure that no restore is running.
+    """
+    shutil.rmtree(store.store_path / RESTORES, ignore_errors=True)
+
+
+def store_evidence(store: ModelStore, model_id: str) -> StoreEvidence:
+    """Read the original evidence kept beside one installed model."""
+    path = store.get_store_path(model_id)
+    record = None if path is None else read_installed_card(path)
+    if path is None or record is None or record.preservation is None:
+        return StoreEvidence(files={})
+    folder = path.parent.parent / "preservation"
+    if not folder.resolve().is_relative_to(store.store_path.resolve()):
+        return StoreEvidence(files={})
+    return StoreEvidence(
+        files={
+            name: read_recovery_metadata(folder / name).decode()
+            for name in EVIDENCE_FILES
+            if (folder / name).is_file()
+        }
+    )
+
+
+def keep_evidence(work: Path, evidence: StoreEvidence) -> None:
+    """Put a model's evidence where saving looks for it, beside its folder."""
+    if not evidence.files:
+        return
+    root = work / "preservation"
+    # Fails when the drive is gone, rather than making its folders again.
+    safefs.make_dir(root)
+    for name in EVIDENCE_FILES:
+        text = evidence.files.get(name)
+        if text is not None:
+            make_folders_below(root, name)
+            with (root / name).open("xb") as output:
+                _ = output.write(text.encode())
 
 
 def remote_view(parent: Path, snapshot: StoreSnapshot) -> StoreView:
@@ -305,9 +367,9 @@ class StoreRestore:
         """
         request, store = self._request, self._store
         total = sum(file.size_bytes for file in request.files)
-        parent = store.store_path / ".library-restores"
+        parent = store.store_path / RESTORES
         # One restore runs at a time, so anything here is from one that crashed.
-        await run_to_end(shutil.rmtree, parent, True)
+        await run_to_end(remove_stopped_restores, store)
         usage = await run_to_end(shutil.disk_usage, store.store_path)
         if usage.free < total + RESTORE_RESERVE_BYTES:
             raise PreservationHostError("insufficient_space")

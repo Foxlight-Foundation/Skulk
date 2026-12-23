@@ -1603,6 +1603,7 @@ evidence is refused; restored unstamped GPU-host shards reserve conservatively.
 | `/store/internal/exports` | POST | Internal target-bound artifact export grant |
 | `/store/internal/library-exports` | POST | Internal offer of an approved Sovereign Library copy to one node |
 | `/store/internal/library-store` | GET | Internal index of the Model Store for a Library on another computer |
+| `/store/internal/library-evidence` | GET | Internal original signed evidence of one restored model |
 | `/store/internal/library-restores` | POST | Internal fetch, verify and publish of a model the Library prepared (NDJSON progress) |
 | `/store/sovereign/host` | GET | Library computer, state and candidate computers |
 | `/store/sovereign/host/drives` | GET | One computer's drives, without paths |

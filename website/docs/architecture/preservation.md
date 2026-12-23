@@ -101,11 +101,14 @@ from `GET /store/internal/library-store` and plans against that.
 - *Save:* the exact files are staged to `.incoming/<job>` on the Library's own
   drive through the ordinary store client, checked against the reviewed record,
   and moved into the copy. This needs room for the model twice while it runs.
+  A restored model's original signed evidence comes along
+  (`GET /store/internal/library-evidence`), so saving it again keeps its proof.
 - *Restore:* the holder prepares and verifies the recovered home, then asks the
   store's computer to fetch it (`POST /store/internal/library-restores`). That
   computer verifies the files again and publishes them itself under its own
   lease. Losing either computer before publication ends the restore and removes
-  its files; once publication starts it finishes.
+  its files; once publication starts it finishes. What a crash left is removed
+  before the store's computer next reports its free space.
 
 The host owns three sub-owners that share its journal and storage pool:
 `PeerHost` (the optional IPFS runtime), `MirrorHost` (the persistent public

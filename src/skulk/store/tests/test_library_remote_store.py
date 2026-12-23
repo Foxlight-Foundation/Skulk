@@ -20,17 +20,19 @@ from pathlib import Path
 from socket import socket
 from typing import Literal, cast
 
+import httpx
 import pytest
 import uvicorn
 from aiohttp.test_utils import TestServer
 from fastapi import FastAPI, Request
 from foxlight_model_preservation import storage
+from foxlight_model_preservation.assurance import RetainedCard
 from foxlight_model_preservation.signing import load_key
 
 from skulk.api.library_store import PeerModelStore, create_library_store_router
 from skulk.api.main import API
 from skulk.shared.types.common import NodeId
-from skulk.store import preservation_export, preservation_host
+from skulk.store import library_store, preservation_export, preservation_host
 from skulk.store.installed_cards import (
     build_file_manifest,
     manifest_sha256,
@@ -43,9 +45,11 @@ from skulk.store.library_store import (
     PreparedFile,
     Progress,
     RestoreHandoff,
+    StoreEvidence,
     StoreSnapshot,
     StoreView,
     fetch_prepared,
+    keep_evidence,
     remote_view,
 )
 from skulk.store.model_store import ModelStore, StoreModelEntry
@@ -61,6 +65,7 @@ from skulk.store.preservation_export import preserve_installed
 from skulk.store.preservation_host import PreservationHost
 from skulk.store.preservation_journal import PreservationHostError
 from skulk.store.preservation_live import recovered_index, validate_prepared_home
+from skulk.store.preservation_provenance import retained_recovery_card
 from skulk.store.tests.test_library_recovery import wait_job
 from skulk.store.tests.test_preservation_export import (
     Role,
@@ -351,6 +356,98 @@ async def test_files_that_differ_from_the_signed_copy_are_never_published(
         restored = await both.run("recover", "restore", copy_id=saved.copy_id or "")
         assert restored.state != "succeeded" and restored.error_code, restored
         assert not both.store.list_models() and await cleaned(both)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intact", [True, False])
+async def test_a_restored_model_keeps_its_original_proof_when_saved_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, intact: bool
+) -> None:
+    async with cluster(tmp_path) as both:
+        owner = await both.owner()
+
+        async def save(operation: str) -> PreservationJob:
+            model = (await owner.page()).models[0]
+            return await both.run(
+                "preserve",
+                operation,
+                model_id=model.model_id,
+                generation_id=model.generation_id,
+            )
+
+        saved = await save("save")
+        for entry in both.store.list_models():
+            _ = await asyncio.to_thread(both.store.delete_model, entry.model_id)
+        restored = await both.run("recover", "restore", copy_id=saved.copy_id or "")
+        assert restored.state == "succeeded", restored
+        base = next(
+            entry
+            for entry in both.store.list_models()
+            if entry.model_id == "example/base"
+        )
+        path = both.store.get_store_path(base.model_id)
+        assert path is not None and base.installed_card is not None
+        original = retained_recovery_card(path, base.installed_card)
+        assert original is not None
+        if not intact:
+            # Saving must read this evidence, so altering it has to be noticed.
+            envelope = path.parent.parent / "preservation" / "envelope.json"
+            _ = envelope.write_text("{}")
+        found: list[RetainedCard | None] = []
+        real = keep_evidence
+
+        def keep(work: Path, evidence: StoreEvidence) -> None:
+            real(work, evidence)
+            assert base.installed_card is not None
+            if intact:
+                found.append(
+                    retained_recovery_card(
+                        work / "source" / path.name, base.installed_card
+                    )
+                )
+
+        monkeypatch.setattr(preservation_host, "keep_evidence", keep)
+        again = await save("save-again")
+        assert (again.state == "succeeded") is intact, again
+        assert found == ([original] if intact else [])
+        assert await cleaned(both)
+
+
+@pytest.mark.asyncio
+async def test_a_crashed_restore_never_keeps_the_store_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with cluster(tmp_path) as both:
+        remote = cast(PeerModelStore, both.library.remote_store)
+        left = both.store.store_path / ".library-restores" / "crashed" / "weights"
+        left.parent.mkdir(parents=True)
+        _ = left.write_bytes(b"half a model")
+        _ = await remote.snapshot()
+        assert not left.parent.parent.exists()
+
+        # Reading the store again must not touch a restore that is running.
+        owner = await both.owner()
+        model = (await owner.page()).models[0]
+        saved = await both.run(
+            "preserve",
+            "save",
+            model_id=model.model_id,
+            generation_id=model.generation_id,
+        )
+        for entry in both.store.list_models():
+            _ = await asyncio.to_thread(both.store.delete_model, entry.model_id)
+        real = library_store.flush_tree
+        asked: list[int] = []
+
+        def flush(home: Path) -> None:
+            url = both.store_url + "/store/internal/library-store"
+            asked.append(httpx.get(url, trust_env=False).status_code)
+            assert home.is_dir()
+            real(home)
+
+        monkeypatch.setattr(library_store, "flush_tree", flush)
+        restored = await both.run("recover", "restore", copy_id=saved.copy_id or "")
+        assert restored.state == "succeeded" and asked == [200], restored
 
 
 @pytest.mark.asyncio

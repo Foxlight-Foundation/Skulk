@@ -30,11 +30,14 @@ from skulk.store.library_store import (
     PreparedFile,
     Progress,
     RestoreHandoff,
+    StoreEvidence,
     StoreRestore,
     StoreRestoreProgress,
     StoreRestoreRequest,
     StoreSnapshot,
     prepared_files,
+    remove_stopped_restores,
+    store_evidence,
     store_snapshot,
 )
 from skulk.store.model_store import ModelStore, StoreModelEntry
@@ -137,6 +140,23 @@ class PeerModelStore:
         except Exception as error:
             # The store client raises its own transport and missing-model types.
             logger.warning(f"Could not copy a model for the Library: {error}")
+            raise PreservationHostError("model_store_unreachable") from error
+
+    async def evidence(self, model_id: str) -> StoreEvidence:
+        """Return the original evidence kept beside one installed model."""
+        _, url = await self._address()
+        try:
+            async with httpx.AsyncClient(
+                timeout=_ASK_TIMEOUT, trust_env=False, transport=self._transport
+            ) as client:
+                response = await client.get(
+                    url + "/store/internal/library-evidence",
+                    params={"model_id": model_id},
+                )
+            _ = response.raise_for_status()
+            return StoreEvidence.model_validate_json(response.content)
+        except (httpx.HTTPError, ValidationError) as error:
+            logger.warning(f"The Model Store did not send a model's proof: {error}")
             raise PreservationHostError("model_store_unreachable") from error
 
     async def restore(self, handoff: RestoreHandoff, progress: Progress) -> None:
@@ -277,7 +297,22 @@ def create_library_store_router(
     )
     async def library_store(request: Request) -> StoreSnapshot:
         authorize_read(request)
-        return await asyncio.to_thread(store_snapshot, hosted())
+        found = hosted()
+        if not one_at_a_time.locked():
+            # A crashed restore's files would count as used space, and could
+            # refuse every new one before it starts.
+            async with one_at_a_time:
+                await run_to_end(remove_stopped_restores, found)
+        return await asyncio.to_thread(store_snapshot, found)
+
+    @router.get(
+        "/library-evidence",
+        summary="Read a restored model's original evidence",
+        description="Internal fleet endpoint. Returns the signed evidence kept beside a model that was restored from a saved copy, so that saving it again keeps its original card and proof. Empty for any other model. Only the Model Store's computer answers.",
+    )
+    async def library_evidence(request: Request, model_id: str) -> StoreEvidence:
+        authorize_read(request)
+        return await asyncio.to_thread(store_evidence, hosted(), model_id)
 
     @router.post(
         "/library-restores",

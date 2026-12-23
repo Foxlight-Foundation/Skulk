@@ -26,7 +26,7 @@ from skulk.store import (
     model_store_client,
     preservation_live,
 )
-from skulk.store.installed_cards import verify_installed_card
+from skulk.store.installed_cards import verify_installed_card, write_installed_card
 from skulk.store.library_browse import LibraryBrowse, receive_browse
 from skulk.store.library_store import (
     PreparedFile,
@@ -171,6 +171,11 @@ def prepared(tmp_path: Path) -> tuple[StoreRestoreRequest, dict[str, Path]]:
         deletions={},
         existing_companions={},
     ), files
+
+
+def received_from(files: dict[str, Path], store_path: str) -> Path:
+    """Find one prepared model's folder on the Library's computer."""
+    return files["model-store/registry.json"].parent / store_path
 
 
 @pytest.mark.asyncio
@@ -332,7 +337,17 @@ async def test_a_restore_can_be_stopped_while_its_card_is_checked(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "change",
-    ["absolute path", "outside path", "other folder", "size", "files", "projector"],
+    [
+        "absolute path",
+        "outside path",
+        "other folder",
+        "size",
+        "files",
+        "projector",
+        "record digest",
+        "record quantization",
+        "record file",
+    ],
 )
 async def test_an_index_that_differs_from_the_signed_copy_is_refused(
     tmp_path: Path, change: str
@@ -356,7 +371,17 @@ async def test_an_index_that_differs_from_the_signed_copy_is_refused(
         "size": {"total_bytes": entry.total_bytes + 1},
         "files": {"files": [*entry.files, "extra.bin"]},
         "projector": {"repo_has_projector": True},
+        "record digest": {"manifest_sha256": "0" * 64},
+        "record quantization": {"quantization": "other"},
+        "record file": {"artifact_file": "other.gguf"},
     }[change]
+    if change.startswith("record "):
+        # Its own record agrees, so that only the signed copy can tell.
+        record = entry.installed_card
+        assert record is not None
+        record = record.model_copy(update=update)
+        write_installed_card(received_from(files, entry.store_path), record)
+        update = {"installed_card": record}
     changed = {**index.entries, alias: entry.model_copy(update=update)}
     path.write_text(index.model_copy(update={"entries": changed}).model_dump_json())
     if change == "other folder":

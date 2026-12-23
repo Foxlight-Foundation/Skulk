@@ -62,6 +62,7 @@ from skulk.store.library_store import (
     RemoteModelStore,
     RestoreHandoff,
     StoreView,
+    keep_evidence,
     local_view,
     remote_view,
     staged_record_matches,
@@ -1090,6 +1091,10 @@ class PreservationHost:
             safefs.make_dir(root)
 
         await self._storage.run(begin)
+        # Without this, a restored model saved again would silently lose its
+        # original signed card and proof.
+        evidence = await self._unless_cancelled(job_id, remote.evidence(model_id))
+        await self._storage.run(lambda: keep_evidence(work, evidence))
         staged: list[Path] = []
         copied = 0
         for alias in selection.artifacts:
@@ -2070,7 +2075,8 @@ class PreservationHost:
                 raise PreservationHostError("recovery_manifest_changed")
             location = _Location.model_validate_json(safe_json(payload["location"]))
             if self.local_store is None:
-                # Neither computer keeps files from a restore that stopped.
+                # Each computer removes what a stopped restore left: the store
+                # before it next reports its space, this one before its next job.
                 return RecoveryCleanup(
                     job_id=job_id,
                     generation_removed=False,
