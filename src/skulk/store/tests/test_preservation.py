@@ -285,6 +285,9 @@ def _capture(
         (source / NOTICE_PATH).write_bytes(NOTICE)
         if mlx_layout == "none":
             files = ("model.gguf",)
+        for extra in set(git_files) - set(files):
+            (source / extra).write_bytes(b"synthetic-extra")
+            files += (extra,)
         if vision:
             body["gguf_file"] = None
             body["vision"] = {
@@ -1783,8 +1786,9 @@ def test_sovereign_registry_copy_needs_every_file_its_card_names(
         )
 
 
+@pytest.mark.parametrize("name", ["model.safetensors", "extra.npz", "extra.bin"])
 def test_sovereign_registry_copy_refuses_weights_without_sha256(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
     """A Git object ID is not enough to identify a weight file."""
     from foxlight_model_preservation.archives import verify_archive
@@ -1798,7 +1802,7 @@ def test_sovereign_registry_copy_refuses_weights_without_sha256(
         registry=True,
         owner_bundle=True,
         mlx_layout="unindexed",
-        git_files=("model.safetensors",),
+        git_files=(name,),
     )
     archive = verify_archive(capture.store, capture.manifest_id, capture.trust)
     with pytest.raises(PreservationError, match="explicit_admission_required"):

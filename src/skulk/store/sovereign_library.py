@@ -15,7 +15,12 @@ from foxlight_model_preservation import safefs
 from foxlight_model_preservation.archives import verify_archive_manifest
 from foxlight_model_preservation.local_host.selection import NOTICE, NOTICE_PATH
 from foxlight_model_preservation.local_host.skulk_link import Selection, selection
-from foxlight_model_preservation.models import Manifest, PreservationError, TrustProfile
+from foxlight_model_preservation.models import (
+    Manifest,
+    ManifestMember,
+    PreservationError,
+    TrustProfile,
+)
 from foxlight_model_preservation.signing import digest
 from foxlight_model_preservation.storage import (
     copy_exact,
@@ -58,6 +63,10 @@ from skulk.store.preservation_closure import (
 )
 from skulk.store.preservation_pmf import read_capture, verify_capture
 from skulk.store.staging_eviction import MINIMUM_STAGING_FREE_DISK_BYTES
+
+_SMALL_FILE_SUFFIXES = frozenset(
+    {".json", ".model", ".txt", ".tiktoken", ".jinja", ".jinja2", ".vocab", ".bpe"}
+)
 
 
 @dataclass(frozen=True)
@@ -293,17 +302,7 @@ def _owner_model(
             or source.size != item.size_bytes
             or item.path == NOTICE_PATH
             or suffix
-            not in {
-                weight,
-                ".json",
-                ".model",
-                ".txt",
-                ".tiktoken",
-                ".jinja",
-                ".jinja2",
-                ".vocab",
-                ".bpe",
-            }
+            not in {weight, *_SMALL_FILE_SUFFIXES}
             or (
                 oid != "sha256:" + source.sha256
                 and (suffix == weight or not oid.startswith("git-sha1:"))
@@ -369,18 +368,20 @@ def _matches(record: InstalledCardRecord, model: LibraryModel) -> bool:
     )
 
 
-def _git_files(card: ModelCard) -> set[str]:
+def _git_files(member: ManifestMember, card: ModelCard) -> set[str]:
     """Small signed files named by Git object ID, which staging checks byte for byte.
 
-    A weight file needs a SHA-256 identity, so one named any other way stays
-    unverified and the copy is refused.
+    Only known configuration and tokenizer files of an MLX or GGUF model qualify.
+    Every weight format needs a SHA-256 identity.
     """
     bundle = card.artifact_bundle
+    if bundle is None or member.format not in {"mlx", "gguf"}:
+        return set()
     return {
         item.path
-        for item in (bundle.files if bundle else ())
+        for item in bundle.files
         if (item.object_id or "").startswith("git-sha1:")
-        and Path(item.path).suffix.lower() not in {".gguf", ".safetensors"}
+        and Path(item.path).suffix.lower() in _SMALL_FILE_SUFFIXES
     }
 
 
@@ -465,7 +466,7 @@ def inspect_copy(copy: LibraryCopy, *, verify_files: bool) -> LibraryModel:
         evidence = inspect_registry_evidence(root_member, mode="fresh")
         if (
             len(manifest.members) != 1
-            or set(evidence.unbound_paths) != {NOTICE_PATH, *_git_files(card)}
+            or set(evidence.unbound_paths) != {NOTICE_PATH, *_git_files(root_member, card)}
             or not any(
                 f.path == NOTICE_PATH
                 and f.size == len(NOTICE)
