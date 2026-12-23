@@ -18,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from socket import socket
-from typing import cast, Literal
+from typing import Literal, cast
 
 import pytest
 import uvicorn
