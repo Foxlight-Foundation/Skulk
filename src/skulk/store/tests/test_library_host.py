@@ -1,5 +1,6 @@
 """Create a Library on the chosen drive, with or without a Model Store here."""
 
+import asyncio
 import sqlite3
 from pathlib import Path
 
@@ -77,7 +78,7 @@ async def test_review_writes_nothing_and_create_uses_the_chosen_drive(
     assert chosen.label == "My SSD" and chosen.reachable
     assert page.models == ()
     with pytest.raises(PreservationHostError, match="storage_review_expired"):
-        await host.create(review.review_id, "My Mac", EMPTY)
+        await host.create(review.review_id, "My Mac", host.choice.resolve({}))
     await host.stop()
     with pytest.raises(PreservationHostError, match="preservation_host_stopped"):
         await host.owner()
@@ -140,7 +141,7 @@ async def test_picking_a_folder_already_in_use_does_not_nest_another(
     )
     again = await host.review("My Mac", path=str(older))
     assert again.folder == "Old Library" and not again.creates_folder
-    await host.create(again.review_id, "My Mac", EMPTY)
+    await host.create(again.review_id, "My Mac", host.choice.resolve({}))
     assert not (older / "Sovereign Library").exists()
     assert len((await owner.page()).locations) == 2
     await host.stop()
@@ -166,6 +167,25 @@ async def test_work_stops_when_this_computer_loses_control_of_the_library(
     reopened = await host.owner()
     assert reopened is not owner
     assert host.choice.memory.owned == mine
+    await host.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_choice_made_while_another_waited_is_refused(tmp_path: Path) -> None:
+    host = service(tmp_path)
+    first = await host.review("My Mac", drive_id=DRIVE)
+    picked = tmp_path / "Second"
+    picked.mkdir()
+    second = await host.review("My Mac", path=str(picked))
+    done = await asyncio.gather(
+        host.create(first.review_id, "My Mac", EMPTY),
+        host.create(second.review_id, "My Mac", EMPTY),
+        return_exceptions=True,
+    )
+    assert isinstance(done[0], LibraryRecord)
+    assert isinstance(done[1], PreservationHostError)
+    assert done[1].code == "library_host_changed"
+    assert not (picked / "Sovereign Library").exists()
     await host.stop()
 
 

@@ -1,13 +1,16 @@
 """Save from and restore to a Model Store on another computer, end to end.
 
 Two nodes run over real HTTP: one holds the Library, the other the Model Store.
-Neither has the other's folder.
+Neither has the other's folder. Set ``SKULK_TEST_LIBRARY_DRIVE`` to a folder on
+a mounted external or network drive to keep the Library there instead.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
+import tempfile
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -85,7 +88,10 @@ class Cluster:
         self.root = root
         self.store = store
         self.online = True
-        self.drive = root / "drive" / "Sovereign Library"
+        mounted = os.environ.get("SKULK_TEST_LIBRARY_DRIVE")
+        base = Path(tempfile.mkdtemp(dir=mounted)) if mounted else root / "drive"
+        base.mkdir(exist_ok=True)
+        self.drive = base / "Sovereign Library"
         self.store_url = ""
         self.library_url = ""
         self.store_port = 0
@@ -172,7 +178,6 @@ async def cluster(root: Path, role: Role = "assistant") -> AsyncIterator[Cluster
         port = files.make_url("/").port
         assert port is not None
         both.store_port = port
-        both.drive.parent.mkdir()
         review = await both.library.review("Library Mac", path=str(both.drive))
         _ = await both.library.create(
             review.review_id, "Library Mac", LibraryResolution(state="unconfigured")

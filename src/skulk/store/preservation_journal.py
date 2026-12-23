@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import cast, final
 
+from foxlight_model_preservation import safefs
 from foxlight_model_preservation.signing import encode_record
 from pydantic import JsonValue, TypeAdapter
 
@@ -45,12 +46,13 @@ class PreservationHostError(ValueError):
 
 def secure_directory(path: Path) -> None:
     """Create or validate an owner-only local journal/custody directory."""
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = path.lstat()
+    # Windows keeps privacy in access lists, which mode bits do not show.
+    safefs.make_dir(path, parents=True, exist_ok=True)
     if (
-        not stat.S_ISDIR(info.st_mode)
-        or info.st_uid != os.getuid()
-        or info.st_mode & 0o077
+        not stat.S_ISDIR(path.lstat().st_mode)
+        or path.is_junction()
+        or not safefs.path_owned(path, follow=False)
+        or not safefs.path_private(path)
     ):
         raise PreservationHostError("unsafe_private_directory")
 

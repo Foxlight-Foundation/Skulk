@@ -16,8 +16,9 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Final, Protocol, final
+from typing import Annotated, BinaryIO, Final, Protocol, final
 
+import anyio
 from foxlight_model_preservation.models import TrustProfile, canonical_path
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -299,13 +300,15 @@ class StoreRestore:
             await asyncio.to_thread(flush_tree, home)
             await asyncio.to_thread(validate_prepared_home, home)
             async with store.preservation_lease():
-                self.publishing = True
                 await asyncio.to_thread(
                     validate_existing_recovery,
                     home,
                     store.store_path,
                     tuple(request.existing_companions),
                 )
+                # Hashing existing companions can take minutes and may still be
+                # cancelled. Only the commit itself must finish.
+                self.publishing = True
                 await publish_recovered_home(
                     store,
                     home,
@@ -347,7 +350,7 @@ async def fetch_prepared(
                     async for chunk in chunks:
                         if output.tell() + len(chunk) > file.size_bytes:
                             raise ValueError("a prepared file grew while copying")
-                        await asyncio.to_thread(output.write, chunk)
+                        await _write(output, chunk)
                         if received is not None:
                             received(len(chunk))
                 if output.tell() < file.size_bytes:
@@ -357,6 +360,21 @@ async def fetch_prepared(
                 if failures >= FETCH_ATTEMPTS:
                     raise
                 await asyncio.sleep(FETCH_RETRY_SECONDS)
+
+
+async def _write(output: BinaryIO, chunk: bytes) -> None:
+    """Write one block, waiting for the thread even when cancelled.
+
+    A write to a stalled drive cannot be stopped. Closing the file under it
+    would block the whole event loop until the drive answers.
+    """
+    task = asyncio.create_task(asyncio.to_thread(output.write, chunk))
+    try:
+        _ = await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with anyio.CancelScope(shield=True):
+            _ = await asyncio.wait({task})
+        raise
 
 
 def staged_record_matches(path: Path, entry: StoreModelEntry) -> bool:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
@@ -25,7 +26,7 @@ from skulk.api.preservation_forwarding import (
     PreservationForwarding,
 )
 from skulk.shared.types.common import NodeId
-from skulk.shared.types.library_host import NodeLibrary
+from skulk.shared.types.library_host import LibraryRecord, NodeLibrary
 from skulk.shared.types.profiling import NodeIdentity
 from skulk.shared.types.telemetry import TelemetryView
 from skulk.store.library_choice import LibraryChoice
@@ -312,6 +313,45 @@ async def test_a_second_choice_is_deliberate_and_an_offline_library_is_named(
             assert [item.name for item in view.other_libraries] == ["mac"]
         with pytest.raises(PreservationHostError, match="library_host_unreachable"):
             _ = await mac.cluster.owner()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("contested", [False, True])
+async def test_sharing_resumes_at_start_only_when_it_can_be_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contested: bool
+) -> None:
+    async with fleet(tmp_path) as (cluster, client):
+        mac, linux, _ = cluster.nodes
+        assert (await create(client, mac, mac)).status_code == 200
+        if contested:
+            other = LibraryRecord(
+                library_id="e" * 32,
+                install_id=str(linux.install_id),
+                name="linux",
+                revision=1,
+            )
+            mac.view.node_libraries[linux.node_id] = NodeLibrary(
+                owned=other, known=other, can_hold=True
+            )
+        resumed = asyncio.Event()
+        published = asyncio.Event()
+
+        async def resume() -> None:
+            resumed.set()
+
+        async def publish(_reading: NodeLibrary) -> None:
+            published.set()
+
+        monkeypatch.setattr(mac.host, "resume", resume)
+        monkeypatch.setattr(mac.cluster, "_publish", publish)
+        running = asyncio.create_task(mac.cluster.run())
+        try:
+            await asyncio.wait_for(published.wait(), 10)
+            await asyncio.sleep(0.05)
+            assert resumed.is_set() is not contested
+        finally:
+            _ = running.cancel()
+            _ = await asyncio.gather(running, return_exceptions=True)
 
 
 @pytest.mark.asyncio

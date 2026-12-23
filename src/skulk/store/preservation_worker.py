@@ -403,6 +403,8 @@ def run_worker(request: WorkerRequest) -> int:
                     mode="historical" if request.historical else "fresh",
                     accept_owner_capture=request.accept_owner_capture,
                     allow_repository_code=request.allow_repository_code,
+                    # The host made this job's work folder and refuses a used one.
+                    private_parent=True,
                 )
                 validate_prepared_home(request.output_path)
                 validate_existing_recovery(

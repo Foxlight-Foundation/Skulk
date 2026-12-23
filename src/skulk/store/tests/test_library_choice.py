@@ -6,6 +6,7 @@ import pytest
 
 from skulk.shared.types.library_host import LibraryRecord, NodeLibrary
 from skulk.store.library_choice import LibraryChoice, LibraryMemory, resolve_library
+from skulk.store.preservation_journal import PreservationHostError
 
 
 def record(library: str, computer: str, revision: int) -> LibraryRecord:
@@ -90,6 +91,29 @@ def test_the_choice_survives_a_restart_and_a_copied_folder_cannot_claim_it(
     # Choosing this computer again is the same Library, with a newer choice.
     again = choice.claim("My Mac", 9)
     assert again.library_id == claimed.library_id and again.revision == 10
+
+
+def test_an_older_reading_of_the_same_library_never_replaces_a_newer_one(
+    tmp_path: Path,
+) -> None:
+    choice = LibraryChoice(tmp_path / "library-host.json", "me")
+    newer = FIRST.model_copy(update={"revision": 3})
+    _ = choice.remember({"two": NodeLibrary(known=newer)})
+    found = choice.remember({"one": holder(FIRST)})
+    assert found.state == "ready" and found.record == newer
+    assert choice.memory.known == newer
+    # A Library replaced at revision 2 still cannot take over.
+    replaced = record("c", "three", 2)
+    later = choice.remember({"three": holder(replaced)})
+    assert later.record == newer
+
+
+def test_a_claim_on_an_outdated_choice_is_refused(tmp_path: Path) -> None:
+    choice = LibraryChoice(tmp_path / "library-host.json", "me")
+    first = choice.claim("My Mac", 0)
+    with pytest.raises(PreservationHostError, match="library_host_changed"):
+        _ = choice.claim("My Mac", 0)
+    assert choice.memory.owned == first
 
 
 def test_a_conflict_is_never_remembered(tmp_path: Path) -> None:

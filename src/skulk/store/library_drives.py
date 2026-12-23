@@ -246,12 +246,27 @@ class DriveList:
         mounts = select_mounts(
             await asyncio.to_thread(_mounts), self._home, sys.platform
         )
-        for index, mount in enumerate(mounts):
+        # The home drive is listed first, unless its filesystem is not one a
+        # Library can use. Another drive must never stand in for it: that would
+        # put the Library in the home folder under the other drive's name.
+        own = next(
+            (
+                mount
+                for mount in mounts[:1]
+                if (
+                    mount.path == "/"
+                    if sys.platform == "darwin"
+                    else self._home.is_relative_to(mount.path)
+                )
+            ),
+            None,
+        )
+        for mount in mounts:
             # A probe still stuck on a dead mount is reused, so repeated reads
             # cannot use up threads.
             if mount not in self._pending:
                 self._pending[mount] = asyncio.create_task(
-                    asyncio.to_thread(_locate, mount, self._home, index == 0)
+                    asyncio.to_thread(_locate, mount, self._home, mount == own)
                 )
         tasks = {mount: self._pending[mount] for mount in mounts}
         if tasks:

@@ -24,6 +24,7 @@ from skulk.shared.types.library_host import (
     LibraryRecord,
     NodeLibrary,
 )
+from skulk.store.preservation_journal import PreservationHostError
 from skulk.utils.pydantic_ext import FrozenModel
 
 LibraryState = Literal["unconfigured", "ready", "unreachable", "conflict"]
@@ -106,7 +107,9 @@ def resolve_library(
     live = held.get(library_id)
     return LibraryResolution(
         state="ready" if live is not None else "unreachable",
-        record=live or record,
+        # A holder's reading can be older than what this node remembers of the
+        # same Library. Keeping the older one would let a replaced Library win.
+        record=record,
         revision=revision,
         unused=_ordered(item for key, item in held.items() if key != library_id),
     )
@@ -179,35 +182,40 @@ class LibraryChoice:
                 self._write(self.memory.model_copy(update={"known": resolution.record}))
             return resolution
 
+    def newest(self) -> int:
+        """Return the newest revision this node holds or remembers."""
+        return max(
+            (
+                record.revision
+                for record in (self.memory.owned, self.memory.known)
+                if record is not None
+            ),
+            default=0,
+        )
+
     def claim(self, name: str, revision: int) -> LibraryRecord:
         """Record that this node now holds the cluster's Library.
 
         Args:
             name: This computer's display name.
-            revision: Newest revision seen anywhere; the claim follows it.
+            revision: Revision the operator acted on; the claim follows it.
 
         Returns:
             The durable record. Reclaiming keeps this node's Library identity.
+
+        Raises:
+            PreservationHostError: A newer choice was made since.
         """
         with self._mutex:
-            newest = max(
-                revision,
-                *(
-                    record.revision
-                    for record in (self.memory.owned, self.memory.known)
-                    if record is not None
-                ),
-                0,
-            )
-            if newest >= MAX_LIBRARY_REVISION:
-                raise ValueError("library_host_changed")
+            if self.newest() > revision or revision >= MAX_LIBRARY_REVISION:
+                raise PreservationHostError("library_host_changed")
             record = LibraryRecord(
                 library_id=self.memory.owned.library_id
                 if self.memory.owned is not None
                 else secrets.token_hex(16),
                 install_id=self.install_id,
                 name=name[:255],
-                revision=newest + 1,
+                revision=revision + 1,
             )
             self._write(LibraryMemory(owned=record, known=record))
             return record

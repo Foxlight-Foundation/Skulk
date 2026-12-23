@@ -7,6 +7,7 @@ import uuid
 from pathlib import Path
 
 import anyio
+from foxlight_model_preservation import safefs
 from foxlight_model_preservation.models import PreservationError, TrustProfile
 from foxlight_model_preservation.registry_proof import ProofMode
 from pydantic import TypeAdapter
@@ -24,6 +25,7 @@ from skulk.store.model_store import (
 )
 from skulk.store.preservation import inspect_verified_manifest, read_recovery_metadata
 from skulk.store.preservation_pmf import read_recovered_capture
+from skulk.utils.runtime_files import sync_directory
 
 
 def recovered_index(home: Path) -> StoreRegistryIndex:
@@ -95,19 +97,15 @@ async def publish_recovered_home(
         if not admission.exists():
             pending = custom_cards / (".recovery-admission-" + uuid.uuid4().hex)
             try:
-                descriptor = os.open(
-                    pending, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600
+                descriptor = safefs.open_path(
+                    pending, os.O_CREAT | os.O_EXCL | os.O_WRONLY
                 )
                 with os.fdopen(descriptor, "wb") as output:
                     _ = output.write(candidate.read_bytes())
                     output.flush()
                     os.fsync(output.fileno())
-                os.link(pending, admission, follow_symlinks=False)
-                parent_descriptor = os.open(custom_cards, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(parent_descriptor)
-                finally:
-                    os.close(parent_descriptor)
+                safefs.link_path(pending, admission)
+                sync_directory(custom_cards)
             finally:
                 pending.unlink(missing_ok=True)
         add_to_card_cache(base.model_card)

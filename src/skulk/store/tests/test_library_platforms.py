@@ -1,0 +1,192 @@
+"""What every platform does with a Library, Windows included.
+
+A Windows computer cannot hold the Library. It can search before one exists, and
+its Model Store can receive a model that another computer prepared.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from collections.abc import AsyncGenerator, Iterator
+from pathlib import Path
+
+import pytest
+from foxlight_model_preservation.signing import load_key
+
+from skulk.shared.models import model_cards
+from skulk.store import library_store
+from skulk.store.installed_cards import verify_installed_card
+from skulk.store.library_browse import LibraryBrowse
+from skulk.store.library_store import (
+    PreparedFile,
+    StoreRestore,
+    StoreRestoreRequest,
+    fetch_prepared,
+    local_fetch,
+    prepared_files,
+)
+from skulk.store.model_store import ModelStore
+from skulk.store.preservation import recover_home
+from skulk.store.preservation_export import preserve_installed
+from skulk.store.preservation_journal import PreservationHostError
+from skulk.store.sovereign_find import FindRequest
+from skulk.store.tests.test_preservation_export import make_preservation_installation
+
+
+@pytest.fixture(autouse=True)
+def isolated_catalog(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Keep the restored card out of other tests."""
+    for name in (
+        "_card_cache",
+        "_installed_card_cache",
+        "_installed_card_mutation_versions",
+        "_installed_current_registry_ids",
+    ):
+        monkeypatch.setattr(model_cards, name, {})
+    monkeypatch.setattr(model_cards, "_installed_card_cache_version", 0)
+    yield
+
+
+def control(action: str, **values: str) -> FindRequest:
+    return FindRequest.model_validate(
+        {
+            "schema_version": "sovereign.find.v1",
+            "owner_id": "a" * 64,
+            "action": action,
+            "input": values,
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_find_works_before_a_library_exists(tmp_path: Path) -> None:
+    root = tmp_path / "data" / "library-browse"
+    browse = LibraryBrowse(root)
+    page = await browse.request(control("find-page"))
+    assert page["source_choice_pending"] is True
+    _ = await browse.request(control("browse-sources", choice="all"))
+    with pytest.raises(PreservationHostError, match="library_not_configured"):
+        _ = await browse.request(control("plan", kind="receive"))
+    await browse.close()
+    # The choice survives a restart, and is what a new Library receives.
+    again = LibraryBrowse(root)
+    assert (await again.request(control("find-page")))["source_choice_pending"] is False
+    async with again.shared_files() as files:
+        assert files and all(path.is_file() for path in files.values())
+    await again.discard()
+    assert not root.exists()
+
+
+def prepared(tmp_path: Path) -> tuple[StoreRestoreRequest, dict[str, Path]]:
+    """Prepare one saved model as the Library's computer would."""
+    installed = make_preservation_installation(tmp_path / "library", "assistant")
+    manifest_id = preserve_installed(
+        installed.primary, installed.archive, (load_key(installed.key, None),)
+    )
+    home = tmp_path / "library" / "work" / "home"
+    home.parent.mkdir()
+    _ = recover_home(
+        installed.archive,
+        manifest_id,
+        installed.trust,
+        home,
+        accept_owner_capture=True,
+        private_parent=True,
+    )
+    files = prepared_files(home)
+    return StoreRestoreRequest(
+        job_id="b" * 64,
+        source_node_id="library-node",
+        capability_token="unused",
+        files=tuple(
+            PreparedFile(path=name, size_bytes=path.stat().st_size)
+            for name, path in files.items()
+        ),
+        manifest_id=manifest_id,
+        trust=installed.trust,
+        historical=False,
+        deletions={},
+        existing_companions={},
+    ), files
+
+
+@pytest.mark.asyncio
+async def test_the_model_store_publishes_a_model_prepared_elsewhere(
+    tmp_path: Path,
+) -> None:
+    request, files = await asyncio.to_thread(prepared, tmp_path)
+    (tmp_path / "store").mkdir()
+    store = ModelStore(tmp_path / "store")
+    restore = StoreRestore(store, tmp_path / "cards", request)
+    await restore.run(local_fetch(files))
+    entries = store.list_models()
+    assert {entry.model_id for entry in entries} == {
+        "example/base",
+        "example/companion",
+    }
+    for entry in entries:
+        path = store.get_store_path(entry.model_id)
+        assert path is not None and entry.installed_card is not None
+        assert verify_installed_card(path, entry.installed_card, verify_hashes=True)
+    assert len(list((tmp_path / "cards").glob("*.toml"))) == 1
+    assert not (store.store_path / ".library-restores").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_restore_can_be_stopped_until_it_commits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request, files = await asyncio.to_thread(prepared, tmp_path)
+    (tmp_path / "store").mkdir()
+    store = ModelStore(tmp_path / "store")
+    restore = StoreRestore(store, tmp_path / "cards", request)
+    started, release = threading.Event(), threading.Event()
+
+    def slow(*_values: object) -> None:
+        started.set()
+        _ = release.wait(10)
+
+    # Checking companions that are already installed hashes every byte.
+    monkeypatch.setattr(library_store, "validate_existing_recovery", slow)
+    task = asyncio.create_task(restore.run(local_fetch(files)))
+    assert await asyncio.to_thread(started.wait, 20)
+    assert not restore.publishing
+    _ = task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not store.list_models()
+
+
+@pytest.mark.asyncio
+async def test_stopping_during_a_stalled_write_keeps_the_event_loop_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started, release = threading.Event(), threading.Event()
+    real = asyncio.to_thread
+
+    async def stalled(work: object, *values: object) -> object:
+        def write() -> object:
+            started.set()
+            _ = release.wait(10)
+            assert callable(work)
+            return work(*values)
+
+        return await real(write)
+
+    async def fetch(_file: PreparedFile, _offset: int) -> AsyncGenerator[bytes]:
+        yield b"block"
+
+    monkeypatch.setattr(library_store.asyncio, "to_thread", stalled)
+    file = PreparedFile(path="model.bin", size_bytes=5)
+    task = asyncio.create_task(fetch_prepared(tmp_path / "model.bin", file, fetch))
+    assert await real(started.wait, 10)
+    _ = task.cancel()
+    await asyncio.sleep(0.05)
+    # Still waiting for the drive, while this loop keeps running.
+    assert not task.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert (tmp_path / "model.bin").read_bytes() == b"block"

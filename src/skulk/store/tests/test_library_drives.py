@@ -115,3 +115,21 @@ async def test_a_stalled_network_drive_does_not_hide_the_others(
     # The stuck check is still the first one, not a new thread per refresh.
     assert calls.count("/mnt/stalled") == 1
     await asyncio.sleep(0.5)
+
+
+@pytest.mark.asyncio
+async def test_a_drive_never_stands_in_for_an_unlisted_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, share = tmp_path / "home", tmp_path / "share"
+    home.mkdir()
+    share.mkdir()
+    # The home folder is on a container layer, which is not offered.
+    drives(
+        monkeypatch,
+        mount("overlay", "/", "overlay"),
+        mount("nas:/models", str(share), "nfs4"),
+    )
+    (only,) = await DriveList(home).read()
+    assert only.drive.kind == "network"
+    assert only.folder == share / "Sovereign Library"

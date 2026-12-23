@@ -254,6 +254,10 @@ class LibraryHost:
             already holds keeps the existing claim.
         """
         async with self._lock:
+            # Another choice may have finished while this one waited. The claim
+            # below checks again, for one learned during the folder setup.
+            if self.choice.newest() > resolution.revision:
+                raise PreservationHostError("library_host_changed")
             reviewed = self._reviews.pop(review_id, None)
             if reviewed is None or reviewed.observation.view.expires_at <= int(
                 time.time()
@@ -307,7 +311,8 @@ class LibraryHost:
         marker = self.root / "managed-mirror" / "mirror.json"
         if (
             memory.owned is None
-            or memory.owned != memory.known
+            or memory.known is None
+            or memory.owned.library_id != memory.known.library_id
             or not await asyncio.to_thread(marker.is_file)
         ):
             return

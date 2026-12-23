@@ -498,11 +498,14 @@ class LibraryCluster:
                     await asyncio.to_thread(
                         self.host.adopt_existing, self._name(self._node_id)
                     )
-                await self.host.follow(self._adverts())
+                resolution = await self.host.follow(self._adverts())
                 await self._publish(self.host.advert())
                 if not started:
                     started = True
-                    await self.host.resume()
+                    # Sharing that nobody could stop must not start: during a
+                    # conflict every control refuses, on both computers.
+                    if resolution.held_by(self.install_id):
+                        await self.host.resume()
             except (OSError, ValueError) as error:
                 logger.warning(f"Sovereign Library update failed; retrying: {error}")
             await anyio.sleep(LIBRARY_ADVERT_SECONDS)
