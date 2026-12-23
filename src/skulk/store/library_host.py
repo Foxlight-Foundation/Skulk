@@ -167,7 +167,12 @@ class LibraryHost:
             raise PreservationHostError("invalid_storage_selection")
         if path is not None:
             selected = Path(path)
-            if selected.name != LIBRARY_FOLDER:
+            # Picking a folder that already holds copies means that folder, even
+            # when an earlier version gave it another name.
+            if (
+                selected.name != LIBRARY_FOLDER
+                and await self._enrolled(selected) is None
+            ):
                 selected = selected / LIBRARY_FOLDER
             label = (selected.parent.name or "Drive")[:80]
         else:

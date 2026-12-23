@@ -9,6 +9,7 @@ from skulk.store.library_choice import LibraryChoice, LibraryResolution
 from skulk.store.library_drives import DriveList, LibraryDrive, LocatedDrive
 from skulk.store.library_host import LibraryHost, library_was_used
 from skulk.store.model_store import ModelStore
+from skulk.store.preservation_contracts import FolderConfirmation, FolderReviewRequest
 from skulk.store.preservation_journal import PreservationHostError
 
 EMPTY = LibraryResolution(state="unconfigured")
@@ -115,6 +116,32 @@ async def test_a_picked_folder_gets_its_own_library_folder(tmp_path: Path) -> No
     assert (review.drive, review.folder) == ("Pictures", "Sovereign Library")
     await host.create(review.review_id, "My Mac", EMPTY)
     assert (picked / "Sovereign Library").is_dir()
+    await host.stop()
+
+
+@pytest.mark.asyncio
+async def test_picking_a_folder_already_in_use_does_not_nest_another(
+    tmp_path: Path,
+) -> None:
+    host = service(tmp_path)
+    picked = tmp_path / "Models"
+    picked.mkdir()
+    review = await host.review("My Mac", path=str(picked))
+    await host.create(review.review_id, "My Mac", EMPTY)
+    # An earlier version enrolled whatever name the operator had typed.
+    older = tmp_path / "Old Library"
+    owner = await host.owner()
+    folder = await owner.review_folder(
+        FolderReviewRequest(path=str(older), label="Old drive")
+    )
+    _ = await owner.setup_folder(
+        FolderConfirmation(review_id=folder.review_id, confirmed=True)
+    )
+    again = await host.review("My Mac", path=str(older))
+    assert again.folder == "Old Library" and not again.creates_folder
+    await host.create(again.review_id, "My Mac", EMPTY)
+    assert not (older / "Sovereign Library").exists()
+    assert len((await owner.page()).locations) == 2
     await host.stop()
 
 
