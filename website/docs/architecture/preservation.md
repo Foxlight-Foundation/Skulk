@@ -36,38 +36,76 @@ A few terms used throughout:
 
 ## How it works
 
-### One owner, on the store host
+### One owner, on the Library's computer
 
 ```mermaid
 flowchart TB
-  subgraph StoreHost["Store host node"]
-    Server["ModelStoreServer"]
-    Store["ModelStore<br/><sub>the one writer</sub>"]
+  subgraph Holder["The Library's computer"]
+    Library["LibraryHost<br/><sub>drives, claim, lifetime</sub>"]
     Host["PreservationHost<br/><sub>journal, byte queue,<br/>two serving slots</sub>"]
     Peers["PeerHost<br/><sub>IPFS runtime and setup</sub>"]
     Mirror["MirrorHost<br/><sub>persistent public mirror</sub>"]
     Discovery["DiscoveryHost<br/><sub>followed sources</sub>"]
-    Server --> Store
-    Server --> Host
+    Library --> Host
     Host --> Peers
     Host --> Mirror
     Host --> Discovery
-    Host -. "preservation lease" .-> Store
+  end
+  subgraph StoreHost["The Model Store's computer, often another one"]
+    Store["ModelStore<br/><sub>the one writer</sub>"]
   end
   Host --> Worker["Known worker processes<br/><sub>_preservation-worker</sub>"]
   Mirror --> Worker
   Discovery --> Worker
   Peers --> Worker
-  Other["Any other node's API"] -- "/preservation, forwarded" --> StoreHost
+  Host <-- "save and restore" --> Store
+  Other["Any other node's API"] -- "/preservation, forwarded" --> Holder
 ```
 
-`ModelStoreServer` (`store/model_store_server.py`) builds one
-`PreservationHost` around its existing `ModelStore` the first time anything
-asks for it, rooted at `SKULK_DATA_HOME/preservation`. There is never a second
-store writer: when preservation must read installed model bytes without them
-changing underneath it, it takes the store's own transfer lock through
-`ModelStore.preservation_lease()`, the same lock that orders downloads,
-imports and eviction.
+The operator chooses which computer holds the Library and which drive it uses.
+`LibraryHost` (`store/library_host.py`) exists on every node with an API, so any
+of them can list its drives and become the holder, but it opens a
+`PreservationHost` rooted at `SKULK_DATA_HOME/preservation` only on the current
+holder.
+
+**The holder owns the choice.** It keeps a `LibraryRecord` (library ID, stable
+installation ID, name and revision) in `SKULK_DATA_HOME/library-host.json` and
+announces it as `NodeLibrary` on the telemetry plane. Every node remembers the
+newest record it has seen, so a Library whose computer is off reads as
+unreachable, never as unset. A new choice takes the next revision and wins. Two
+different Libraries at the same revision are a conflict that the operator
+settles; no node guesses. The choice is deliberately not part of the shared
+cluster settings, where a node returning with old settings could move it. Changing
+the Model Store never moves the Library, and the reverse.
+
+**Updating keeps an existing Library.** Earlier versions kept it on the Model
+Store's computer without recording that. On first start only that computer
+claims it, and only if it was used.
+
+**Browsing needs no Library.** Until one exists, `store/library_browse.py`
+answers Find on the node being used and keeps source choices and public search
+caches in `SKULK_DATA_HOME/library-browse`. It cannot save. Create copies those
+files to the chosen computer, and every node deletes its own folder once the
+cluster has a Library. Keys, jobs and accounts are never copied.
+
+**Model Store on the same computer.** There is never a second store writer: when
+preservation must read installed model bytes without them changing underneath
+it, it takes the store's own transfer lock through
+`ModelStore.preservation_lease()`, the same lock that orders downloads, imports
+and eviction.
+
+**Model Store on another computer** (`store/library_store.py`,
+`api/library_store.py`). The holder reads the store's index and installed records
+from `GET /store/internal/library-store` and plans against that.
+
+- *Save:* the exact files are staged to `.incoming/<job>` on the Library's own
+  drive through the ordinary store client, checked against the reviewed record,
+  and moved into the copy. This needs room for the model twice while it runs.
+- *Restore:* the holder prepares and verifies the recovered home, then asks the
+  store's computer to fetch it (`POST /store/internal/library-restores`). That
+  computer verifies the files again and publishes them itself under its own
+  lease. Losing either computer before publication ends the restore and removes
+  its files; once publication starts it finishes.
 
 The host owns three sub-owners that share its journal and storage pool:
 `PeerHost` (the optional IPFS runtime), `MirrorHost` (the persistent public
@@ -75,17 +113,15 @@ mirror) and `DiscoveryHost` (followed model sources). Every one of them does
 its real work in a child process started from one known entry point (see
 [The worker](#the-worker)).
 
-Only the store host has an owner. On any other node, the ASGI middleware in
-`api/preservation_forwarding.py` sends every `/preservation` request to the
-store host's API, so the Library page works from whichever node you opened it
-on. It checks the caller against the local operator boundary first, finds the
-store host from the `store_host` flag in artifact-inventory telemetry (cached
-for 30 seconds), and sends a direct, Origin-less request over the fabric to an
-address the store host's own boundary admits (a private LAN or CGNAT address).
-No cookie, credential or browser Origin is passed on. The forwarded request
-carries `x-skulk-preservation-hop`, and a request that has it is always handled
-locally, so two nodes cannot bounce it between them. Bodies are capped at one
-kit chunk plus 64 KiB; responses, including multi-gigabyte kit downloads,
+On any other node, the ASGI middleware in `api/preservation_forwarding.py` sends
+every `/preservation` request to the holder's API, so the Library page works
+from whichever node you opened it on. It checks the caller against the local
+operator boundary first, then sends a direct, Origin-less request over the
+fabric to an address the holder's own boundary admits (a private LAN or CGNAT
+address). No cookie, credential or browser Origin is passed on. The forwarded
+request carries `x-skulk-preservation-hop`, and a request that has it is always
+handled locally, so two nodes cannot bounce it between them. Bodies are capped at
+one kit chunk plus 64 KiB; responses, including multi-gigabyte kit downloads,
 stream through with range headers intact.
 
 ### Plans and jobs
@@ -480,7 +516,7 @@ original authority and every object, and keeps pins, blocks and accounting.
 It never fetches, re-admits a removed copy, starts sharing or deletes partial
 bytes.
 
-**Restart.** Only `ModelStoreServer.start()` resumes a mirror, and only when a
+**Restart.** Only `LibraryHost.resume()` at node start resumes a mirror, and only when a
 previous run intent, the exact policy and an unexpired standing grant all
 match (`resume_at_startup`). It waits up to 20 seconds for a worker left over
 from a dead parent to finish draining, and refuses to run beside it.
@@ -542,9 +578,11 @@ Paths are under `src/skulk/`.
 | `store/peer_install_host.py`, `peer_install_worker.py`, `peer_install_contracts.py` | Consented acquisition of the IPFS runtime. |
 | `store/mirror_host.py`, `mirror_worker.py`, `mirror_process.py`, `mirror_contracts.py` | The persistent public mirror and its worker supervision. |
 | `store/mirror_kits.py` | Prepared mirror kit seals and explicit removal. |
-| `store/model_store_server.py` | Builds the host, resumes the mirror at startup, closes it on stop. |
+| `store/library_host.py`, `library_choice.py`, `library_drives.py`, `library_browse.py` | Which computer holds the Library, its drives, the host's lifetime, and Find before a Library exists. |
+| `store/library_store.py`, `api/library_store.py` | Saving from and restoring to a Model Store on another computer. |
+| `api/library_host.py` | `/store/sovereign/host` routes and the cluster's shared view of the choice. |
 | `api/preservation.py` | `/preservation` routes; mounts discovery and mirror routes on the same router. |
-| `api/preservation_forwarding.py` | Forwarding `/preservation` from other nodes to the store host. |
+| `api/preservation_forwarding.py` | Forwarding `/preservation` from other nodes to the Library's computer. |
 | `api/discovery.py`, `api/mirrors.py`, `api/mirror_kits.py` | Discovery, mirror and mirror-kit routes. |
 
 `store/peer_exports.py` belongs to the [model store](./model-store.md) (node
@@ -552,12 +590,16 @@ cache exports), not to preservation's peers.
 
 ## What it stores
 
-Everything lives under `SKULK_DATA_HOME/preservation` on the store host,
-owned by `PreservationHost` unless noted. None of it enters `State`, the
-event log or telemetry.
+Everything lives under `SKULK_DATA_HOME/preservation` on the Library's
+computer, owned by `PreservationHost` unless noted. Only the record of which
+computer holds the Library is announced on telemetry; nothing enters `State` or
+the event log.
 
 | Item | Where | Owner and purpose |
 |---|---|---|
+| The choice | `SKULK_DATA_HOME/library-host.json` | This node's own claim, if any, and the newest one it has seen. On every node. |
+| Find before a Library | `SKULK_DATA_HOME/library-browse/` | Source choices and search caches, deleted once a Library exists. |
+| Remote store index | `store-view/` | Installed records of a Model Store on another computer. No model bytes. |
 | Owner lock | `owner.lock` | An exclusive `flock` taken by the journal; a second owner refuses to start. |
 | Journal | `journal.sqlite3` | Settings (enrolled locations, defaults, mirror intent), plans, jobs, permanent request reservations, copies, discovery jobs, mirror jobs. Finished job history is trimmed past 256 entries; request reservations are never trimmed. |
 | Signing keys | `custody/capture.pem`, `custody/publisher.pem` | Private capture and publishing identities. Never leave Core. |
@@ -578,9 +620,9 @@ state.
 
 ## How it connects
 
-- **[Model store](./model-store.md).** Preservation is built by
-  `ModelStoreServer`, shares the store's transfer lock for preserve and
-  recover, and commits restores through the store's own index. It adds no
+- **[Model store](./model-store.md).** Preservation
+  shares the store's transfer lock when both are on one computer, and always
+  commits restores through the store's own index and writer. It adds no
   route to the store's unauthenticated file listener.
 - **[Model catalog](./model-catalog.md).** Restore writes installed-card
   records and custom-card admission; the catalog then reads them as usual.
@@ -590,9 +632,8 @@ state.
   mirror), every route behind the operator mutation boundary
   (`require_preservation_operator`), reads included. The full list is in the
   [API guide](../api-guide.md#model-preservation-jobs).
-- **[Cluster](./cluster.md) and telemetry.** Other nodes find the store host
-  through the `store_host` flag in artifact-inventory telemetry, and forward
-  to it over the [fabric](./networking.md).
+- **[Cluster](./cluster.md) and telemetry.** Other nodes find the Library's
+  computer through its `NodeLibrary` telemetry reading, and forward to it over the [fabric](./networking.md).
 - **[Extensions](./extensions.md).** Library is a separately installed
   capability that calls these routes; closing it owns and stops nothing.
 - **[Operator identity](./operator-identity.md).** The operator boundary that

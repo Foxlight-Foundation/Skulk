@@ -1103,6 +1103,14 @@ the request. Approval cannot grant permission to run repository code.
 This works on every node of the cluster, Windows included, wherever Model Store
 is hosted.
 
+The Library lives on one computer and drive that the operator chooses, from any
+node. That computer need not host Model Store, and changing one never moves the
+other. The Library's computer keeps the record of the choice and announces it;
+every other node remembers it, so a Library that is switched off is reported as
+unreachable instead of being replaced. Saving from, and restoring to, a Model
+Store on another computer copies the model over the cluster connection. See
+[Model preservation](./architecture/preservation.md).
+
 Model Store never gains a copy. The node that runs the model stages one from the
 Library, as it would from the store: cloned or copied when the Library is on that
 node, otherwise streamed from the node that has it. The receiving node checks
