@@ -23,7 +23,12 @@ from skulk.shared.types.library_host import LibraryRecord, NodeLibrary
 from skulk.store.library_browse import LibraryBrowse, receive_browse
 from skulk.store.library_choice import LibraryChoice, LibraryResolution
 from skulk.store.library_drives import LIBRARY_FOLDER, DriveList, LibraryDrive
-from skulk.store.library_store import Fetch, PreparedFile, RemoteModelStore
+from skulk.store.library_store import (
+    Fetch,
+    PreparedFile,
+    RemoteModelStore,
+    run_to_end,
+)
 from skulk.store.model_store import ModelStore
 from skulk.store.preservation_contracts import (
     FolderConfirmation,
@@ -280,7 +285,7 @@ class LibraryHost:
                     _ = await receive_browse(self.root, *browsed)
                 except (OSError, ValueError) as error:
                     logger.warning(f"Could not keep the earlier Find choices: {error}")
-            return await asyncio.to_thread(self.choice.claim, name, resolution.revision)
+            return await run_to_end(self.choice.claim, name, resolution.revision)
 
     async def follow(self, adverts: Mapping[str, NodeLibrary]) -> LibraryResolution:
         """Learn a newer choice, and stop work this node can no longer control.

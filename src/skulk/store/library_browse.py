@@ -24,6 +24,7 @@ from skulk.store.library_store import (
     PreparedFile,
     fetch_prepared,
     prepared_files,
+    run_to_end,
 )
 from skulk.store.preservation_contracts import PreservationContract
 from skulk.store.preservation_journal import PreservationHostError, secure_directory
@@ -88,7 +89,7 @@ class LibraryBrowse:
             raise PreservationHostError("library_not_configured")
         async with self._lock:
             if self._find is None:
-                await asyncio.to_thread(secure_directory, self._root)
+                await run_to_end(secure_directory, self._root)
                 self._find = SovereignFind(self._root, _nowhere, asyncio.Lock())
             find = self._find
         return await find.request(control)
@@ -98,9 +99,9 @@ class LibraryBrowse:
         """Yield stable copies of the choices and caches for a new Library."""
         copy = self._root / f"handoff-{uuid4().hex}"
         try:
-            yield await asyncio.to_thread(self._copy, copy)
+            yield await run_to_end(self._copy, copy)
         finally:
-            await asyncio.shield(asyncio.to_thread(shutil.rmtree, copy, True))
+            await run_to_end(shutil.rmtree, copy, True)
 
     def _copy(self, target: Path) -> dict[str, Path]:
         home = self._root / "sovereign-find"
@@ -130,7 +131,7 @@ class LibraryBrowse:
         async with self._lock:
             await self._close()
             if self._root.is_dir():
-                await asyncio.to_thread(shutil.rmtree, self._root, True)
+                await run_to_end(shutil.rmtree, self._root, True)
 
     async def close(self) -> None:
         """Drain searches, keeping the folder for the next start."""
@@ -175,13 +176,13 @@ async def receive_browse(
         raise ValueError("unexpected files in a search handoff")
     staged = root / f".sovereign-find-{uuid4().hex}"
     try:
-        await asyncio.to_thread(secure_directory, staged)
+        await run_to_end(secure_directory, staged)
         for file in files:
             await fetch_prepared(staged / file.path, file, fetch)
-        await asyncio.to_thread(_restore_links, staged)
-        await asyncio.to_thread(staged.rename, home)
+        await run_to_end(_restore_links, staged)
+        await run_to_end(staged.rename, home)
     finally:
-        await asyncio.shield(asyncio.to_thread(shutil.rmtree, staged, True))
+        await run_to_end(shutil.rmtree, staged, True)
     return True
 
 

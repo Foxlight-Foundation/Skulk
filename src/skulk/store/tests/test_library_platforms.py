@@ -15,9 +15,9 @@ import pytest
 from foxlight_model_preservation.signing import load_key
 
 from skulk.shared.models import model_cards
-from skulk.store import library_store
+from skulk.store import library_browse, library_store
 from skulk.store.installed_cards import verify_installed_card
-from skulk.store.library_browse import LibraryBrowse
+from skulk.store.library_browse import LibraryBrowse, receive_browse
 from skulk.store.library_store import (
     PreparedFile,
     StoreRestore,
@@ -25,6 +25,8 @@ from skulk.store.library_store import (
     fetch_prepared,
     local_fetch,
     prepared_files,
+    remote_view,
+    store_snapshot,
 )
 from skulk.store.model_store import ModelStore
 from skulk.store.preservation import recover_home
@@ -76,6 +78,53 @@ async def test_find_works_before_a_library_exists(tmp_path: Path) -> None:
         assert files and all(path.is_file() for path in files.values())
     await again.discard()
     assert not root.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", ["offer", "receive"])
+async def test_stopping_a_search_handoff_leaves_no_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str
+) -> None:
+    started, release = threading.Event(), threading.Event()
+
+    def slow(folder: Path) -> dict[str, Path]:
+        """Keep writing after the caller was cancelled."""
+        started.set()
+        _ = release.wait(10)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "late.json").write_text("{}")
+        return {}
+
+    root = tmp_path / "data"
+    root.mkdir()
+    browse = LibraryBrowse(root)
+    if side == "offer":
+        monkeypatch.setattr(browse, "_copy", slow)
+    else:
+        monkeypatch.setattr(library_browse, "_restore_links", slow)
+        monkeypatch.setattr(library_browse, "shareable", bool)
+    source = tmp_path / "choices.json"
+    source.write_text("{}")
+    offered = (PreparedFile(path="choices.json", size_bytes=2),)
+
+    async def hand_over() -> None:
+        if side == "offer":
+            async with browse.shared_files():
+                pass
+        else:
+            _ = await receive_browse(
+                root, offered, local_fetch({"choices.json": source})
+            )
+
+    task = asyncio.create_task(hand_over())
+    assert await asyncio.to_thread(started.wait, 10)
+    _ = task.cancel()
+    await asyncio.sleep(0.05)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.1)
+    assert not list(root.iterdir())
 
 
 def prepared(tmp_path: Path) -> tuple[StoreRestoreRequest, dict[str, Path]]:
@@ -130,6 +179,15 @@ async def test_the_model_store_publishes_a_model_prepared_elsewhere(
         assert path is not None and entry.installed_card is not None
         assert verify_installed_card(path, entry.installed_card, verify_hashes=True)
     assert len(list((tmp_path / "cards").glob("*.toml"))) == 1
+    # The Library's computer can read this store's index, whatever system wrote
+    # it, and so can this store after a restart.
+    again = ModelStore(store.store_path)
+    view = remote_view(tmp_path / "view", store_snapshot(again))
+    assert len(view.entries) == 2
+    for entry in view.entries:
+        assert entry.store_path.startswith(".recoveries/")
+        assert "\\" not in "".join((entry.store_path, *entry.files))
+        assert view.path(entry.model_id) is not None
     assert not (store.store_path / ".library-restores").exists()
 
 

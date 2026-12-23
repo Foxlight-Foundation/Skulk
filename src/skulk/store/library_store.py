@@ -301,7 +301,7 @@ class StoreRestore:
         total = sum(file.size_bytes for file in request.files)
         parent = store.store_path / ".library-restores"
         # One restore runs at a time, so anything here is from one that crashed.
-        await _finished(shutil.rmtree, parent, True)
+        await run_to_end(shutil.rmtree, parent, True)
         if shutil.disk_usage(store.store_path).free < total + RESTORE_RESERVE_BYTES:
             raise PreservationHostError("insufficient_space")
         home = parent / request.job_id
@@ -309,10 +309,10 @@ class StoreRestore:
             secure_directory(home)
             for file in request.files:
                 await fetch_prepared(home / file.path, file, fetch, self._received)
-            await _finished(flush_tree, home)
-            await _finished(validate_prepared_home, home)
+            await run_to_end(flush_tree, home)
+            await run_to_end(validate_prepared_home, home)
             async with store.preservation_lease():
-                await _finished(
+                await run_to_end(
                     validate_existing_recovery,
                     home,
                     store.store_path,
@@ -333,7 +333,7 @@ class StoreRestore:
                     existing_companions=request.existing_companions,
                 )
         finally:
-            await _finished(shutil.rmtree, parent, True)
+            await run_to_end(shutil.rmtree, parent, True)
 
     def _received(self, count: int) -> None:
         self.received_bytes += count
@@ -362,7 +362,7 @@ async def fetch_prepared(
                     async for chunk in chunks:
                         if output.tell() + len(chunk) > file.size_bytes:
                             raise ValueError("a prepared file grew while copying")
-                        _ = await _finished(output.write, chunk)
+                        _ = await run_to_end(output.write, chunk)
                         if received is not None:
                             received(len(chunk))
                 if output.tell() < file.size_bytes:
@@ -374,7 +374,7 @@ async def fetch_prepared(
                 await asyncio.sleep(FETCH_RETRY_SECONDS)
 
 
-async def _finished[**P, T](
+async def run_to_end[**P, T](
     work: Callable[P, T], *args: P.args, **kwargs: P.kwargs
 ) -> T:
     """Run file work on a thread and wait for its end, even when cancelled.
@@ -382,6 +382,14 @@ async def _finished[**P, T](
     A thread cannot be stopped. Closing its file, deleting its folder or letting
     the next restore begin while it still works would corrupt either one, and
     closing a file under a stalled drive would block the event loop.
+
+    Args:
+        work: Blocking file work.
+        args: Its positional arguments.
+        kwargs: Its keyword arguments.
+
+    Returns:
+        What ``work`` returned.
     """
     task = asyncio.create_task(asyncio.to_thread(work, *args, **kwargs))
     try:
