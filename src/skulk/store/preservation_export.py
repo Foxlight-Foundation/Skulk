@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Literal, cast, final
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from foxlight_model_preservation import safefs
 from foxlight_model_preservation.assurance import (
     RetainedCard,
     retain_card,
@@ -314,7 +315,7 @@ def preserve_installed(
         snapshot_device = snapshot_location.stat().st_dev
         reserve = 16 * 1024 * 1024
         snapshot_free = shutil.disk_usage(snapshot_location).free
-        archive_free = shutil.disk_usage(archive_descriptor).free
+        archive_free = safefs.free_bytes(archive_descriptor)
         if consume_source:
             if archive_free < source_bytes + reserve:
                 raise PreservationCapacityError(

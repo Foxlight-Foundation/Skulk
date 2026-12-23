@@ -1,5 +1,6 @@
 """One computer holds the Library, and every other one remembers which."""
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -82,7 +83,9 @@ def test_the_choice_survives_a_restart_and_a_copied_folder_cannot_claim_it(
     path = tmp_path / "library-host.json"
     choice = LibraryChoice(path, "me")
     claimed = choice.claim("My Mac", 4)
-    assert claimed.revision == 5 and path.stat().st_mode & 0o077 == 0
+    assert claimed.revision == 5
+    # Windows reports no such bits; its access lists come from the data folder.
+    assert sys.platform == "win32" or path.stat().st_mode & 0o077 == 0
     assert LibraryChoice(path, "me").memory == LibraryMemory(
         owned=claimed, known=claimed
     )
