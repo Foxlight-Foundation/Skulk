@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import AsyncGenerator, Iterator, Mapping
 from pathlib import Path
 
 import pytest
@@ -39,7 +39,7 @@ from skulk.store.library_store import (
     staged_record_matches,
     store_snapshot,
 )
-from skulk.store.model_store import ModelStore
+from skulk.store.model_store import ModelStore, StoreRegistryIndex
 from skulk.store.model_store_client import ModelStoreClient
 from skulk.store.model_store_server import ModelStoreServer
 from skulk.store.preservation import recover_home
@@ -327,6 +327,59 @@ async def test_a_restore_can_be_stopped_while_its_card_is_checked(
     monkeypatch.undo()
     await restore.run(local_fetch(files))
     assert restore.publishing and store.list_models()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    ["absolute path", "outside path", "other folder", "size", "files", "projector"],
+)
+async def test_an_index_that_differs_from_the_signed_copy_is_refused(
+    tmp_path: Path, change: str
+) -> None:
+    request, files = await asyncio.to_thread(prepared, tmp_path)
+    (tmp_path / "store").mkdir()
+    store = ModelStore(tmp_path / "store")
+    path = files["model-store/registry.json"]
+    index = StoreRegistryIndex.model_validate_json(path.read_text())
+    alias, entry = next(
+        (alias, entry)
+        for alias, entry in index.entries.items()
+        if entry.installed_card is not None
+        and entry.installed_card.artifact_role == "base"
+    )
+    received = store.store_path / ".library-restores" / request.job_id / "model-store"
+    update: Mapping[str, object] = {
+        "absolute path": {"store_path": str(received / entry.store_path)},
+        "outside path": {"store_path": f"../model-store/{entry.store_path}"},
+        "other folder": {"store_path": "elsewhere"},
+        "size": {"total_bytes": entry.total_bytes + 1},
+        "files": {"files": [*entry.files, "extra.bin"]},
+        "projector": {"repo_has_projector": True},
+    }[change]
+    changed = {**index.entries, alias: entry.model_copy(update=update)}
+    path.write_text(index.model_copy(update={"entries": changed}).model_dump_json())
+    if change == "other folder":
+        # Move the files too, so that only the signed copy can tell.
+        moved = {
+            name.replace(
+                f"model-store/{entry.store_path}/", "model-store/elsewhere/"
+            ): source
+            for name, source in files.items()
+        }
+        files = moved
+    request = request.model_copy(
+        update={
+            "files": tuple(
+                PreparedFile(path=name, size_bytes=source.stat().st_size)
+                for name, source in files.items()
+            )
+        }
+    )
+    with pytest.raises(PreservationError, match="canonical|signed files"):
+        await StoreRestore(store, tmp_path / "cards", request).run(local_fetch(files))
+    assert not store.list_models()
+    assert not (store.store_path / ".library-restores").exists()
 
 
 @pytest.mark.asyncio

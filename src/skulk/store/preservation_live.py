@@ -13,6 +13,7 @@ from foxlight_model_preservation.models import (
     Manifest,
     PreservationError,
     TrustProfile,
+    canonical_path,
 )
 from foxlight_model_preservation.registry_proof import ProofMode
 from pydantic import TypeAdapter
@@ -23,6 +24,7 @@ from skulk.shared.models.model_cards import (
     register_installed_card_record,
 )
 from skulk.store.installed_cards import (
+    INSTALLED_CARD_RELATIVE_PATH,
     is_artifact_file,
     read_installed_card,
     verify_installed_card,
@@ -39,10 +41,17 @@ from skulk.utils.runtime_files import sync_directory
 
 
 def recovered_index(home: Path) -> StoreRegistryIndex:
-    """Read only the known worker's bounded isolated generation index."""
-    return StoreRegistryIndex.model_validate_json(
+    """Read one prepared model's bounded index, which must stay inside it.
+
+    Another computer may have written it. Publishing renames ``home``, so an
+    absolute path that verified there would point at nothing afterwards.
+    """
+    index = StoreRegistryIndex.model_validate_json(
         read_recovery_metadata(home / "model-store" / "registry.json")
     )
+    for entry in index.entries.values():
+        _ = canonical_path(entry.store_path)
+    return index
 
 
 async def publish_recovered_home(
@@ -174,6 +183,26 @@ def require_signed_files(
     for item in map_recovery_members(manifest, card):
         entry = index.entries[item.model_id]
         record = entry.installed_card
+        if record is None:
+            raise PreservationError("prepared recovery lacks an installed record")
+        base = item.role == "base"
+        # Compared whole, so that no unsigned field is taken on trust.
+        expected = entry.model_copy(
+            update={
+                "model_id": item.model_id,
+                "store_path": item.selection.model_id.normalize(),
+                "files": [
+                    *(file.path for file in record.files),
+                    INSTALLED_CARD_RELATIVE_PATH.as_posix(),
+                ],
+                "total_bytes": sum(file.size_bytes for file in record.files),
+                "repo_has_projector": base
+                and card.vision is not None
+                and card.gguf_file is not None,
+                "source_revision": item.member.origin_revision,
+                "source_repository": item.member.origin_repository,
+            }
+        )
         signed = {
             file.path: (file.size, file.sha256)
             for file in item.member.files
@@ -187,7 +216,9 @@ def require_signed_files(
             and is_artifact_file(PurePosixPath(path.relative_to(folder).as_posix()))
         }
         if (
-            record is None
+            entry != expected
+            or record.owner_model_id != (None if base else str(card.model_id))
+            or record.owner_card_id != (None if base else card.registry_card_id)
             or record.preservation is None
             or record.preservation.manifest_id != manifest_id
             or record.model_card != card
