@@ -57,7 +57,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
 from skulk.shared.constants import SKULK_CUSTOM_MODEL_CARDS_DIR
 from skulk.store.discovery_host import DiscoveryHost
-from skulk.store.installed_cards import read_installed_card
+from skulk.store.installed_cards import InstalledCardRecord, read_installed_card
 from skulk.store.library_store import (
     RemoteModelStore,
     RestoreHandoff,
@@ -99,6 +99,7 @@ from skulk.store.preservation_contracts import (
 )
 from skulk.store.preservation_delivery import invitation_preview, publication_members
 from skulk.store.preservation_export import (
+    PreservePlan,
     plan_preservation,
     preservation_generation,
     public_card_body,
@@ -263,11 +264,26 @@ class PreservationHost:
         """Read the cluster's Model Store index, here or on another computer."""
         store = self.local_store
         if store is not None:
-            return local_view(store)
+            # The store may be on an external or network drive that stalls.
+            return await asyncio.to_thread(local_view, store)
         if self._remote_store is None:
             raise PreservationHostError("model_store_not_configured")
         snapshot = await self._remote_store.snapshot(fresh=fresh)
         return await asyncio.to_thread(remote_view, self.root / "store-view", snapshot)
+
+    @staticmethod
+    def _installed(
+        view: StoreView, model_id: str
+    ) -> tuple[InstalledCardRecord, str] | None:
+        """Read one model's record and exact generation, if it can be saved."""
+        path = view.path(model_id)
+        record = read_installed_card(path) if path is not None else None
+        if path is None or record is None or record.artifact_role != "base":
+            return None
+        try:
+            return record, preservation_generation(path, artifact_roots=(view.root,))
+        except (ValueError, OSError):
+            return None
 
     def enrolled_location(self, path: Path) -> str | None:
         """Return the private location already enrolled at this exact path."""
@@ -963,6 +979,15 @@ class PreservationHost:
             raise PreservationHostError("installed_model_unavailable")
         return path
 
+    def _exact_selection(
+        self, view: StoreView, model_id: str, generation: object
+    ) -> tuple[Path, PreservePlan]:
+        """Select the reviewed installed model, or refuse one changed since."""
+        path = self._selected(view, model_id)
+        if preservation_generation(path, artifact_roots=(view.root,)) != generation:
+            raise PreservationHostError("installed_selection_changed")
+        return path, plan_preservation(path, artifact_roots=(view.root,))
+
     @asynccontextmanager
     async def _remote_work(self, job: PreservationJob) -> AsyncIterator[Path]:
         """Hold one job's temporary files on the Library's own drive.
@@ -1075,10 +1100,9 @@ class PreservationHost:
         if remote is None:
             raise PreservationHostError("model_store_unreachable")
         view = await self._store_view()
-        path = self._selected(view, model_id)
-        if preservation_generation(path, artifact_roots=(view.root,)) != generation:
-            raise PreservationHostError("installed_selection_changed")
-        selection = plan_preservation(path, artifact_roots=(view.root,))
+        _, selection = await run_to_end(
+            self._exact_selection, view, model_id, generation
+        )
         # The staged files are moved into the copy's snapshot, so the drive
         # holds them once more, then the finished copy.
         needed = 2 * selection.source_bytes + 32 * 1024 * 1024
@@ -1173,18 +1197,12 @@ class PreservationHost:
             )
         entries = view.entries[offset : offset + 5] if view is not None else ()
         for entry in entries[:4]:
-            path = view.path(entry.model_id) if view is not None else None
-            record = read_installed_card(path) if path is not None else None
-            if record is None or record.artifact_role != "base":
+            if view is None:
+                break
+            installed = await asyncio.to_thread(self._installed, view, entry.model_id)
+            if installed is None:
                 continue
-            try:
-                generation = (
-                    preservation_generation(path, artifact_roots=(view.root,))
-                    if path is not None and view is not None
-                    else ""
-                )
-            except (ValueError, OSError):
-                continue
+            record, generation = installed
             models.append(
                 PreservationModel(
                     model_id=entry.model_id,
@@ -1320,13 +1338,14 @@ class PreservationHost:
             # and rechecks the exact selection instead.
             async with nullcontext() if store is None else store.preservation_lease():
                 view = await self._store_view()
-                path = self._selected(view, request.model_id)
-                generation = preservation_generation(path, artifact_roots=(view.root,))
-                if generation != request.generation_id:
-                    raise PreservationHostError("installed_selection_changed")
-                selection = plan_preservation(path, artifact_roots=(view.root,))
+                path, selection = await run_to_end(
+                    self._exact_selection, view, request.model_id, request.generation_id
+                )
                 payload.update(
-                    {"model_directory": str(path), "generation_id": generation}
+                    {
+                        "model_directory": str(path),
+                        "generation_id": request.generation_id,
+                    }
                 )
                 model_id, size, members = (
                     request.model_id,
@@ -2379,11 +2398,12 @@ class PreservationHost:
             elif plan.kind in {"preserve", "recover"}:
                 source_root = self.store.store_path.absolute()
                 if plan.kind == "preserve":
-                    model_path = self._selected(local_view(self.store), plan.model_id)
-                    if preservation_generation(
-                        model_path, artifact_roots=(source_root,)
-                    ) != payload.get("generation_id"):
-                        raise PreservationHostError("installed_selection_changed")
+                    model_path, _ = await run_to_end(
+                        self._exact_selection,
+                        await self._store_view(),
+                        plan.model_id,
+                        payload.get("generation_id"),
+                    )
             submitted_value = self.journal.setting("request:" + job_id)
             submitted = PreservationStart.model_validate_json(
                 safe_json(submitted_value)
