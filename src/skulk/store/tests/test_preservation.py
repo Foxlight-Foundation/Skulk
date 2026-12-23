@@ -1587,6 +1587,118 @@ async def test_sovereign_bundled_vision_requires_data_only_pinned_selection(
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draft", [False, True])
+async def test_sovereign_registry_vision_copy_needs_the_current_signed_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, draft: bool
+) -> None:
+    """A saved catalog image model starts, but only as the catalog signs it today."""
+    from foxlight_model_preservation.archives import verify_archive
+    from foxlight_model_preservation.local_host.skulk_link import selection
+
+    from skulk.shared.models.model_cards import ModelCard, ModelId
+    from skulk.store import sovereign_library as library
+
+    capture = _capture(
+        tmp_path,
+        monkeypatch,
+        registry=True,
+        owner_bundle=True,
+        gguf_vision=True,
+        sidecar="local" if draft else "",
+    )
+    archive = verify_archive(capture.store, capture.manifest_id, capture.trust)
+    model = library.inspect_copy(
+        library.LibraryCopy(
+            capture.store,
+            capture.trust,
+            selection("1" * 64, capture.manifest_id, archive),
+        ),
+        verify_files=True,
+    )
+    # The copy carries a local projection. Only the catalog's own card may run it.
+    card = model.card.model_copy(
+        update={"is_custom": False, "registry_card_id": model.placement_id}
+    )
+    assert model.owner_copy is None and card.vision and card.artifact_bundle
+    assert library.placement_identity(card) == model.placement_id
+    signed: list[ModelCard | None] = [card]
+
+    def current(_: ModelId) -> ModelCard | None:
+        return signed[0]
+
+    monkeypatch.setattr(library, "get_current_registry_card", current)
+    lookup = library.local_store_lookup(ModelStore(tmp_path / "store"))
+    assert library.eligible(lookup, model) and library.approved(model)
+    root = tmp_path / "staging"
+    root.mkdir()
+    folder = await _stage_offer(model, root)
+    assert {item.name for item in folder.rglob("*.gguf")} == {
+        "model.gguf",
+        "mmproj.gguf",
+        *(["draft.gguf"] if draft else []),
+    }
+    assert not (folder / ".sovereign-capture-notice.txt").exists()
+
+    # Withdrawn, replaced, or no longer servable from this one signed bundle.
+    for replacement in (
+        None,
+        card.model_copy(update={"registry_card_id": "card_" + "b" * 52}),
+        card.model_copy(update={"is_custom": True}),
+        card.model_copy(update={"qualification_only": True}),
+        card.model_copy(update={"trust_remote_code": True}),
+        card.model_copy(
+            update={
+                "artifact_bundle": card.artifact_bundle.model_copy(
+                    update={"files": card.artifact_bundle.files[:1]}
+                )
+            }
+        ),
+        *(
+            card.model_copy(update={"vision": card.vision.model_copy(update=change)})
+            for change in (
+                {"processor_repo": "example/elsewhere"},
+                {"weights_repo": "example/elsewhere"},
+                {"weights_revision": "b" * 40},
+                {"projector_file": "missing.gguf"},
+                {"projector_size": 12},
+            )
+        ),
+    ):
+        signed[0] = replacement
+        assert not library.eligible(lookup, model)
+        assert not library.approved(model)
+
+
+def test_sovereign_registry_copy_never_grants_repository_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A signed image model that asks for repository code stays refused."""
+    from foxlight_model_preservation.archives import verify_archive
+    from foxlight_model_preservation.local_host.skulk_link import selection
+
+    from skulk.store import sovereign_library as library
+
+    capture = _capture(
+        tmp_path,
+        monkeypatch,
+        registry=True,
+        owner_bundle=True,
+        gguf_vision=True,
+        code=True,
+    )
+    archive = verify_archive(capture.store, capture.manifest_id, capture.trust)
+    with pytest.raises(PreservationError, match="explicit_admission_required"):
+        library.inspect_copy(
+            library.LibraryCopy(
+                capture.store,
+                capture.trust,
+                selection("1" * 64, capture.manifest_id, archive),
+            ),
+            verify_files=False,
+        )
+
+
 async def _stage_offer(
     model: "LibraryModel",
     root: Path,

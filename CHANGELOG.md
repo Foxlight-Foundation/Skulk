@@ -36,6 +36,9 @@ This project records release notes here and mirrors public-facing notes in
   Linux node, which stages a verified, evictable copy from the Library. Nothing
   is downloaded again or added to the model store, and each copy you saved
   yourself needs your approval first.
+- Image models in GGUF format saved from the registry can be started from the
+  Library too, including copies that carry a draft model file. They were saved
+  but left out of the **From Sovereign** list.
 - Models saved from Sovereign's Find go to the folder selected in Sovereign
   Storage. If that drive is missing, the save stops instead of using the
   internal disk. A folder chosen with an earlier version may need to be chosen

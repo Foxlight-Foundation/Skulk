@@ -113,6 +113,16 @@ def _bundled_vision(card: ModelCard) -> bool:
         return False
     ggufs = {f.path: f for f in bundle.files if f.path.lower().endswith(".gguf")}
     projector = ggufs.get(vision.projector_file)
+    # A draft model published beside the weights is one more verified data file.
+    runtime = card.runtime
+    draft = (
+        {runtime.served_spec_draft_file}
+        if runtime is not None
+        and runtime.served_spec_draft_file
+        and runtime.served_spec_draft_repo in (None, card.artifact_repository)
+        and runtime.served_spec_draft_revision in (None, card.source_revision)
+        else set[str]()
+    )
     # Both loaders must resolve the same selection. _owner_model additionally
     # matches each digest and size with the signed capture before offering it.
     return (
@@ -122,6 +132,7 @@ def _bundled_vision(card: ModelCard) -> bool:
         and frozenset(ggufs)
         == gguf_shard_group(weights, [(f.path, f.size_bytes) for f in ggufs.values()])
         | {vision.projector_file}
+        | draft
         and all(
             f.size_bytes > 0 and (f.object_id or "").startswith("sha256:")
             for f in ggufs.values()
@@ -133,7 +144,9 @@ def placement_identity(card: ModelCard) -> str | None:
     """Keep operator authority separate from published registry identities."""
     if card.qualification_only or card.trust_remote_code:
         return None
-    if card.vision is not None and not (card.is_custom and _bundled_vision(card)):
+    # A pinned GGUF projector is data read by the engine itself, so a signed card
+    # needs no more permission for it than for its weights.
+    if card.vision is not None and not _bundled_vision(card):
         return None
     if card.is_custom:
         if (
@@ -416,7 +429,10 @@ def inspect_copy(copy: LibraryCopy, *, verify_files: bool) -> LibraryModel:
         ):
             raise PreservationError("selection_changed")
         return model
-    if report.requires_code_permission or report.publication != "registry-fresh":
+    if report.publication != "registry-fresh" or (
+        report.requires_code_permission
+        and (card.gguf_file is None or not _bundled_vision(card))
+    ):
         raise PreservationError("explicit_admission_required")
     if report.requires_owner_acceptance:
         # Sovereign adds its own capture notice alongside registry payloads.
@@ -525,10 +541,8 @@ def admitted(model: LibraryModel) -> bool:
         )
     return (
         current is not None
-        and current.registry_card_id == model.placement_id
         and not current.is_custom
-        and not current.trust_remote_code
-        and current.vision is None
+        and placement_identity(current) == model.placement_id
         and current.artifact_bundle is not None
         and current.artifact_bundle == model.card.artifact_bundle
     )
