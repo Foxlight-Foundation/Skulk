@@ -279,15 +279,20 @@ class LibraryHost:
             return await asyncio.to_thread(self.choice.claim, name, resolution.revision)
 
     async def follow(self, adverts: Mapping[str, NodeLibrary]) -> LibraryResolution:
-        """Learn a newer choice, and stop work here when another computer has it."""
+        """Learn a newer choice, and stop work this node can no longer control.
+
+        Another computer may hold the Library now, or two may claim it. Either
+        way every control refuses, Cancel included, so no job or sharing may
+        keep running here.
+        """
         resolution = await asyncio.to_thread(self.choice.remember, adverts)
         if resolution.record is not None:
             await self.browse.discard()
-        if (
-            self._owner is not None
-            and resolution.record is not None
+        elsewhere = (
+            resolution.record is not None
             and resolution.record.install_id != self.choice.install_id
-        ):
+        )
+        if self._owner is not None and (elsewhere or resolution.state == "conflict"):
             async with self._lock:
                 await self._close()
         return resolution

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from skulk.shared.types.library_host import LibraryRecord, NodeLibrary
 from skulk.store.library_choice import LibraryChoice, LibraryResolution
 from skulk.store.library_drives import DriveList, LibraryDrive, LocatedDrive
 from skulk.store.library_host import LibraryHost, library_was_used
@@ -142,6 +143,29 @@ async def test_picking_a_folder_already_in_use_does_not_nest_another(
     await host.create(again.review_id, "My Mac", EMPTY)
     assert not (older / "Sovereign Library").exists()
     assert len((await owner.page()).locations) == 2
+    await host.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("revision", "state"), [(1, "conflict"), (2, "ready")])
+async def test_work_stops_when_this_computer_loses_control_of_the_library(
+    tmp_path: Path, revision: int, state: str
+) -> None:
+    host = service(tmp_path)
+    review = await host.review("My Mac", drive_id=DRIVE)
+    mine = await host.create(review.review_id, "My Mac", EMPTY)
+    owner = await host.owner()
+    assert (await host.follow({})).state == "ready"
+    assert await host.owner() is owner
+    other = LibraryRecord(
+        library_id="e" * 32, install_id="other", name="Other", revision=revision
+    )
+    reading = NodeLibrary(owned=other, known=other, can_hold=True)
+    assert (await host.follow({"other": reading})).state == state
+    # Closing drained its jobs and released the journal for a later owner.
+    reopened = await host.owner()
+    assert reopened is not owner
+    assert host.choice.memory.owned == mine
     await host.stop()
 
 
