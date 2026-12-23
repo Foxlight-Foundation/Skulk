@@ -24,11 +24,11 @@ from skulk.store.library_store import (
     PreparedFile,
     fetch_prepared,
     prepared_files,
-    run_to_end,
 )
 from skulk.store.preservation_contracts import PreservationContract
 from skulk.store.preservation_journal import PreservationHostError, secure_directory
 from skulk.store.sovereign_find import FindRequest, SovereignFind
+from skulk.utils.fs import run_to_end
 
 MAX_BROWSE_BYTES: Final = 256 * 1024 * 1024
 MAX_BROWSE_FILES: Final = 8192

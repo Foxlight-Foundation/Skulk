@@ -21,7 +21,6 @@ from pathlib import Path
 from typing import Annotated, Final, Protocol, final
 from uuid import uuid4
 
-import anyio
 from foxlight_model_preservation.models import TrustProfile, canonical_path
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -39,7 +38,7 @@ from skulk.store.preservation_live import (
     validate_existing_recovery,
     validate_prepared_home,
 )
-from skulk.utils.fs import make_folders_below
+from skulk.utils.fs import make_folders_below, run_to_end
 
 RESTORE_RESERVE_BYTES: Final = 32 * 1024 * 1024
 FETCH_ATTEMPTS: Final = 5
@@ -382,34 +381,6 @@ async def fetch_prepared(
                 await asyncio.sleep(FETCH_RETRY_SECONDS)
     finally:
         await run_to_end(output.close)
-
-
-async def run_to_end[**P, T](
-    work: Callable[P, T], *args: P.args, **kwargs: P.kwargs
-) -> T:
-    """Run file work on a thread and wait for its end, even when cancelled.
-
-    A thread cannot be stopped. Closing its file, deleting its folder or letting
-    the next restore begin while it still works would corrupt either one, and
-    closing a file under a stalled drive would block the event loop.
-
-    Args:
-        work: Blocking file work.
-        args: Its positional arguments.
-        kwargs: Its keyword arguments.
-
-    Returns:
-        What ``work`` returned.
-    """
-    task = asyncio.create_task(asyncio.to_thread(work, *args, **kwargs))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        with anyio.CancelScope(shield=True):
-            _ = await asyncio.wait({task})
-        if not task.cancelled():
-            _ = task.exception()
-        raise
 
 
 def staged_record_matches(path: Path, entry: StoreModelEntry) -> bool:

@@ -41,6 +41,7 @@ from skulk.store.model_store import ModelStore, StoreModelEntry
 from skulk.store.model_store_client import ModelStoreClient
 from skulk.store.peer_exports import ArtifactExportManager
 from skulk.store.preservation_journal import PreservationHostError
+from skulk.utils.fs import run_to_end
 
 SNAPSHOT_SECONDS: Final = 5.0
 """How long one index reading is reused, so page polling does not refetch it."""
@@ -141,10 +142,13 @@ class PeerModelStore:
     async def restore(self, handoff: RestoreHandoff, progress: Progress) -> None:
         """Ask the store's computer to publish a prepared model, and wait."""
         node_id, url = await self._address()
-        found = await asyncio.to_thread(prepared_files, handoff.home)
-        sizes = {name: path.stat().st_size for name, path in found.items()}
+        # The prepared folder is deleted once this returns or is cancelled.
+        found = await run_to_end(prepared_files, handoff.home)
+        sizes = await run_to_end(
+            lambda: {name: path.stat().st_size for name, path in found.items()}
+        )
         active = True
-        grant = await asyncio.to_thread(
+        grant = await run_to_end(
             lambda: self._exports.issue_files(
                 {name: (path, sizes[name]) for name, path in found.items()},
                 target_node_id=str(node_id),

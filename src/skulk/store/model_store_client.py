@@ -81,8 +81,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, AsyncIterator, Callable, TypeVar, cast, final
 from urllib.parse import quote, urlencode
 
-import aiofiles
-import aiofiles.os as aios
 import aiohttp
 from loguru import logger
 
@@ -125,7 +123,7 @@ from skulk.store.staging_eviction import (
     MINIMUM_STAGING_FREE_DISK_BYTES,
     touch_last_used,
 )
-from skulk.utils.fs import make_folders_below
+from skulk.utils.fs import make_folders_below, run_to_end
 
 if TYPE_CHECKING:
     from skulk.shared.models.model_cards import ModelCard
@@ -990,9 +988,10 @@ class ModelStoreClient:
 
         # The folder may be on a network or removable drive. File checks run on
         # threads throughout, so a drive that stalls delays only this copy.
-        dest_path, outdated = await asyncio.to_thread(inspect)
+        # They are waited for when cancelled, as the caller may then delete the folder.
+        dest_path, outdated = await run_to_end(inspect)
         if outdated:
-            await asyncio.to_thread(shutil.rmtree, dest_path)
+            await run_to_end(shutil.rmtree, dest_path)
             from skulk.shared.models.model_cards import (
                 ModelId,
                 unregister_installed_card_record,
@@ -1000,10 +999,10 @@ class ModelStoreClient:
 
             unregister_installed_card_record(ModelId(model_id))
         if create_root:
-            await aios.makedirs(dest_path.parent, exist_ok=True)
-        await asyncio.to_thread(dest_path.mkdir, exist_ok=True)
+            await run_to_end(dest_path.parent.mkdir, parents=True, exist_ok=True)
+        await run_to_end(dest_path.mkdir, exist_ok=True)
         if source_revision is not None:
-            await asyncio.to_thread(
+            await run_to_end(
                 _write_staged_source_revision_staging,
                 dest_path,
                 source_revision,
@@ -1025,7 +1024,7 @@ class ModelStoreClient:
                 source_revision,
                 capacity_preflight,
             )
-        await asyncio.to_thread(
+        await run_to_end(
             _write_staged_source_revision, staged_path, source_revision
         )
         return staged_path
@@ -1765,7 +1764,7 @@ class ModelStoreClient:
 
         if replace_existing:
             stale_partial = dest_path / f"{file_path}.partial"
-            await asyncio.to_thread(stale_partial.unlink, True)
+            await run_to_end(stale_partial.unlink, True)
 
         target = dest_path / file_path
         partial = dest_path / f"{file_path}.partial"
@@ -1780,7 +1779,7 @@ class ModelStoreClient:
         async def _request() -> int:
             # Recompute the partial length on every retry so a mid-stream
             # transport failure resumes from the bytes already written.
-            finished, resume_from = await asyncio.to_thread(inspect)
+            finished, resume_from = await run_to_end(inspect)
             # Already fully downloaded — skip
             if finished is not None:
                 return finished
@@ -1817,7 +1816,7 @@ class ModelStoreClient:
                 # contains all bytes (process died after writing but before
                 # the atomic rename).  Just promote it to final.
                 if resp.status == 416 and resume_from > 0:
-                    await aios.rename(partial, target)
+                    await run_to_end(partial.replace, target)
                     return resume_from
                 if resp.status not in (200, 206):
                     raise RuntimeError(
@@ -1831,17 +1830,20 @@ class ModelStoreClient:
                     resume_from = 0
 
                 n_read = resume_from
-                async with aiofiles.open(
-                    partial, "ab" if resume_from > 0 else "wb"
-                ) as f:
+                output = await run_to_end(
+                    partial.open, "ab" if resume_from > 0 else "wb"
+                )
+                try:
                     async for chunk in resp.content.iter_chunked(_CHUNK_SIZE):
-                        await f.write(chunk)
+                        await run_to_end(output.write, chunk)
                         n_read += len(chunk)
                         if on_progress is not None:
                             await on_progress(total_bytes_offset + n_read, grand_total)
+                finally:
+                    await run_to_end(output.close)
 
             # Atomic rename: partial → final
-            await aios.rename(partial, target)
+            await run_to_end(partial.replace, target)
             return n_read
 
         return await _retry_store_http(
@@ -1863,13 +1865,13 @@ class ModelStoreClient:
             self._fetch_model_total_bytes(model_id, source_revision),
         )
         if capacity_preflight is not None:
-            already_staged_bytes, _ = await asyncio.to_thread(
+            already_staged_bytes, _ = await run_to_end(
                 _staged_bytes, dest_path, file_list, partials=True
             )
             await capacity_preflight(max(0, grand_total - already_staged_bytes))
 
         # Compute progress baseline from already-staged files
-        bytes_done, needed = await asyncio.to_thread(
+        bytes_done, needed = await run_to_end(
             _staged_bytes, dest_path, file_list, partials=False
         )
         for file_path in needed:

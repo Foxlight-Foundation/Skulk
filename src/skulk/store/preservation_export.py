@@ -31,7 +31,13 @@ from foxlight_model_preservation.models import (
 )
 from foxlight_model_preservation.operations import OperationControl
 from foxlight_model_preservation.signing import digest, encode_record
-from foxlight_model_preservation.storage import copy_exact, directory, open_file, pack
+from foxlight_model_preservation.storage import (
+    copy_exact,
+    directory,
+    open_file,
+    pack,
+    parent_directory,
+)
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 
 from skulk.shared.models.model_cards import ModelCard
@@ -168,7 +174,11 @@ def _sources(
     roots = tuple(dict.fromkeys((model_directory.parent, *artifact_roots)))
     for index, (role, selection) in enumerate(companion_selections(record.model_card)):
         matches: dict[Path, _Source] = {}
-        aliases = (str(selection.model_id), str(selection.artifact_repository)) if role == "music_component" else (str(selection.model_id),)
+        aliases = (
+            (str(selection.model_id), str(selection.artifact_repository))
+            if role == "music_component"
+            else (str(selection.model_id),)
+        )
         for alias in dict.fromkeys(aliases):
             for root in roots:
                 for candidate in _artifact_directories(root, alias):
@@ -178,7 +188,8 @@ def _sources(
                     if child is not None and (
                         child.artifact_role == role
                         and child.artifact_model_id == alias
-                        and child.artifact_repository == str(selection.artifact_repository)
+                        and child.artifact_repository
+                        == str(selection.artifact_repository)
                         and child.artifact_revision == selection.source_revision
                         and companion_owner_matches(child, record.model_card)
                     ):
@@ -353,8 +364,13 @@ def preserve_installed(
                     for file in source.record.files:
                         path = canonical_path(file.path)
                         if consume_source:
-                            (target / path).parent.mkdir(parents=True, exist_ok=True)
-                            (source.path / path).rename(target / path)
+                            # Through the opened folders: on a drive that went
+                            # away, a path would lead to the disk underneath.
+                            with (
+                                parent_directory(origin, path) as (old, name),
+                                parent_directory(output, path, create=True) as (new, _),
+                            ):
+                                safefs.rename_at(old, name, new, name)
                         else:
                             with (
                                 open_file(origin, path) as incoming,

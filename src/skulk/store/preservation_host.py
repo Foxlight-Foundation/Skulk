@@ -136,6 +136,7 @@ from skulk.store.preservation_work import (
 )
 from skulk.store.preservation_worker import WorkerRequest
 from skulk.store.sovereign_find import SovereignFind
+from skulk.utils.fs import run_to_end
 
 
 class _Location(BaseModel):
@@ -1106,7 +1107,7 @@ class PreservationHost:
                 )
             )
             copied += entry.total_bytes
-            if not await asyncio.to_thread(staged_record_matches, staged[-1], entry):
+            if not await run_to_end(staged_record_matches, staged[-1], entry):
                 raise PreservationHostError("installed_selection_changed")
         return staged[0]
 

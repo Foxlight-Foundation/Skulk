@@ -17,7 +17,7 @@ from foxlight_model_preservation.signing import load_key
 
 from skulk.shared.models import model_cards
 from skulk.shared.models.model_cards import ModelCard
-from skulk.store import library_browse, library_store
+from skulk.store import library_browse, library_store, model_store_client
 from skulk.store.installed_cards import verify_installed_card
 from skulk.store.library_browse import LibraryBrowse, receive_browse
 from skulk.store.library_store import (
@@ -220,6 +220,48 @@ async def test_a_model_can_be_copied_from_a_store_on_any_system(
             entry.model_id, tmp_path, None, entry.source_revision, create_root=False
         )
     assert staged_record_matches(staged, entry)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "step", ["_write_staged_source_revision_staging", "_staged_bytes"]
+)
+async def test_stopping_a_copy_waits_for_its_file_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    installed = await asyncio.to_thread(
+        make_preservation_installation, tmp_path / "computer", "assistant"
+    )
+    store = ModelStore(installed.primary.parent)
+    entry = store.get_entry("example/base")
+    assert entry is not None
+    started, release, ended = threading.Event(), threading.Event(), threading.Event()
+
+    def stalled(*_values: object, **_options: object) -> None:
+        started.set()
+        _ = release.wait(10)
+        ended.set()
+
+    monkeypatch.setattr(model_store_client, step, stalled)
+    app = ModelStoreServer(store, host="127.0.0.1", port=0)._app  # pyright: ignore[reportPrivateUsage]
+    async with TestServer(app) as server:
+        port = server.make_url("/").port
+        assert port is not None
+        client = ModelStoreClient("127.0.0.1", port)
+        task = asyncio.create_task(
+            client.stage_shard(
+                entry.model_id, tmp_path, None, entry.source_revision, create_root=False
+            )
+        )
+        assert await asyncio.to_thread(started.wait, 20)
+        _ = task.cancel()
+        await asyncio.sleep(0.05)
+        # The caller deletes this folder next, so nothing may still be using it.
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert ended.is_set()
 
 
 @pytest.mark.asyncio

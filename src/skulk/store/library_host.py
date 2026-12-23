@@ -27,7 +27,6 @@ from skulk.store.library_store import (
     Fetch,
     PreparedFile,
     RemoteModelStore,
-    run_to_end,
 )
 from skulk.store.model_store import ModelStore
 from skulk.store.preservation_contracts import (
@@ -38,6 +37,7 @@ from skulk.store.preservation_contracts import (
 from skulk.store.preservation_folders import FolderObservation, observe_folder
 from skulk.store.preservation_host import PreservationHost
 from skulk.store.preservation_journal import PreservationHostError
+from skulk.utils.fs import run_to_end
 
 REVIEW_LIMIT = 16
 

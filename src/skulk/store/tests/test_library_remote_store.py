@@ -23,10 +23,13 @@ import pytest
 import uvicorn
 from aiohttp.test_utils import TestServer
 from fastapi import FastAPI, Request
+from foxlight_model_preservation import storage
+from foxlight_model_preservation.signing import load_key
 
 from skulk.api.library_store import PeerModelStore, create_library_store_router
 from skulk.api.main import API
 from skulk.shared.types.common import NodeId
+from skulk.store import preservation_export
 from skulk.store.installed_cards import (
     build_file_manifest,
     manifest_sha256,
@@ -53,6 +56,7 @@ from skulk.store.preservation_contracts import (
     PreservationPlanRequest,
     PreservationStart,
 )
+from skulk.store.preservation_export import preserve_installed
 from skulk.store.preservation_host import PreservationHost
 from skulk.store.preservation_journal import PreservationHostError
 from skulk.store.preservation_live import recovered_index, validate_prepared_home
@@ -416,6 +420,34 @@ async def test_a_store_that_fills_up_refuses_and_keeps_nothing(
         assert ended.state == "interrupted", ended
         assert ended.error_code == "insufficient_space"
         assert not both.store.list_models() and await cleaned(both)
+
+
+def test_a_drive_that_disappears_during_the_snapshot_leaves_nothing_underneath(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    installed = make_preservation_installation(tmp_path / "drive", "assistant")
+    drive, moved = tmp_path / "drive", tmp_path / "unplugged"
+    work = drive / "work"
+    work.mkdir()
+    real = storage.open_file
+
+    def unplugging(root: int, path: str, *, write: bool = False) -> object:
+        # The first file has just been moved into the snapshot.
+        if not moved.exists():
+            _ = drive.rename(moved)
+            drive.mkdir()
+        return real(root, path, write=write)
+
+    monkeypatch.setattr(preservation_export, "open_file", unplugging)
+    with pytest.raises((OSError, ValueError)):
+        _ = preserve_installed(
+            installed.primary,
+            installed.archive,
+            (load_key(installed.key, None),),
+            snapshot_parent=work,
+            consume_source=True,
+        )
+    assert moved.exists() and not list(drive.iterdir())
 
 
 @pytest.mark.asyncio
