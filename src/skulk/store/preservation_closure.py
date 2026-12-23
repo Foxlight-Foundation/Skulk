@@ -25,6 +25,30 @@ class RecoveryMember:
     selection: ModelCard
 
 
+def bundled_mlx_vision(card: ModelCard) -> bool:
+    """Require a complete data-only selection for the built-in Qwen processor."""
+    bundle = card.artifact_bundle
+    if (
+        not card.is_custom
+        or card.trust_remote_code
+        or card.vision is None
+        or not card.vision.has_bundled_qwen35_processor(
+            card.artifact_repository, card.source_revision
+        )
+        or card.placement.compatible_backends != frozenset({"mlx"})
+        or card.gguf_file is not None
+        or bundle is None
+        or bundle.root
+    ):
+        return False
+    paths = {item.path for item in bundle.files}
+    return {
+        "config.json",
+        "preprocessor_config.json",
+        "tokenizer.json",
+    } <= paths and any(path.endswith(".safetensors") for path in paths)
+
+
 def companion_selections(
     card: ModelCard,
 ) -> tuple[tuple[InstalledArtifactRole, ModelCard], ...]:
@@ -35,7 +59,11 @@ def companion_selections(
     reduction of the selected preservation workload.
     """
     card.require_immutable_external_companions(context="preservation companions")
-    if card.vision is not None and card.vision.processor_repo:
+    if (
+        card.vision is not None
+        and card.vision.processor_repo
+        and not bundled_mlx_vision(card)
+    ):
         # The current vision processor loader still addresses the Hub directly;
         # placing a folder in the model store would not make that path offline.
         raise PreservationError(

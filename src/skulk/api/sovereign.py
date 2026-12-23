@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, final
+from typing import TYPE_CHECKING, Literal, final
 
 import anyio
 from fastapi import HTTPException
@@ -55,10 +55,14 @@ class LibraryEntry(PreservationContract):
 
     review_id: Digest
     model_id: str
+    repository: str
+    file_count: int | None = Field(default=None, ge=0)
     revision: str
     quantization: str
     size_bytes: int = Field(ge=0)
     requires_owner_approval: bool = False
+    already_ready: bool = False
+    backend_issue: Literal["no_compatible_worker", "needs_vllm_gpu"] | None = None
 
 
 class LibraryPage(PreservationContract):
@@ -66,6 +70,19 @@ class LibraryPage(PreservationContract):
 
     models: tuple[LibraryEntry, ...]
     unavailable: int = 0
+
+
+class LibrarySelection(PreservationContract):
+    """Identify one saved copy in the managed Library, never a path or alias."""
+
+    copy_id: Digest
+    manifest_id: Digest
+
+
+class LibraryStatus(PreservationContract):
+    """Observe a prior start without submitting another placement."""
+
+    review_id: Digest
 
 
 class LibraryStart(PreservationContract):
@@ -81,6 +98,7 @@ class _Listing:
     model: LibraryModel
     valid: Callable[[], bool]
     expires: float
+    managed: bool = False
 
 
 @dataclass(frozen=True)
@@ -267,30 +285,97 @@ class SovereignPlacement:
                     ):
                         continue
                     seen.add(model.placement_id)
-                    key = secrets.token_hex(32)
-                    while len(self._reviews) >= 1024:
-                        del self._reviews[next(iter(self._reviews))]
-                    self._reviews[key] = _Listing(home, model, valid, now + 600)
-                    entries.append(
-                        LibraryEntry(
-                            review_id=key,
-                            model_id=alias,
-                            requires_owner_approval=model.owner_copy is not None,
-                            revision=model.card.source_revision or "",
-                            quantization=model.card.quantization or "",
-                            size_bytes=sum(
-                                f.size_bytes for f in model.card.artifact_bundle.files
-                            )
-                            + sum(
-                                f.size
-                                for c in model.closure[1:]
-                                for f in c.member.files
-                            )
-                            if model.card.artifact_bundle
-                            else 0,
-                        )
-                    )
+                    entries.append(self._review(home, model, valid))
             return LibraryPage(models=tuple(entries), unavailable=unavailable)
+
+    def _review(
+        self,
+        home: Path,
+        model: LibraryModel,
+        valid: Callable[[], bool],
+        *,
+        managed: bool = False,
+    ) -> LibraryEntry:
+        issue: Literal["no_compatible_worker", "needs_vllm_gpu"] | None = None
+        try:
+            self._api.check_sovereign_backend(model.card)
+        except HTTPException as error:
+            if (
+                managed
+                or error.status_code != 409
+                or error.detail not in ("no_compatible_worker", "needs_vllm_gpu")
+            ):
+                raise
+            issue = error.detail
+        key = secrets.token_hex(32)
+        while len(self._reviews) >= 1024:
+            del self._reviews[next(iter(self._reviews))]
+        self._reviews[key] = _Listing(
+            home, model, valid, time.monotonic() + 600, managed
+        )
+        return LibraryEntry(
+            review_id=key,
+            backend_issue=issue,
+            model_id=str(model.card.model_id),
+            repository=str(model.card.artifact_repository),
+            file_count=len(model.card.artifact_bundle.files)
+            + sum(len(c.member.files) for c in model.closure[1:])
+            if model.card.artifact_bundle
+            else None,
+            requires_owner_approval=model.owner_copy is not None,
+            already_ready=managed and self._ready(model.placement_id),
+            revision=model.card.source_revision or "",
+            quantization=model.card.quantization or "",
+            size_bytes=sum(f.size_bytes for f in model.card.artifact_bundle.files)
+            + sum(f.size for c in model.closure[1:] for f in c.member.files)
+            if model.card.artifact_bundle
+            else 0,
+        )
+
+    def _ready(self, placement_id: str) -> bool:
+        """Only a complete set of live runners for this exact card is ready."""
+        state = self._api.state
+        for instance in state.instances.values():
+            shards = instance.shard_assignments.runner_to_shard
+            if shards and all(
+                placement_identity(shard.model_card) == placement_id
+                and isinstance(state.runners.get(runner), (RunnerReady, RunnerRunning))
+                for runner, shard in shards.items()
+            ):
+                return True
+        return False
+
+    async def review_managed(self, selection: LibrarySelection) -> LibraryEntry:
+        """Bind the operator's exact receipt, including a previously staged copy."""
+        await self._refresh_store()
+        async with self._access:
+            await self._bind()
+            home = await self._api.managed_library_home()
+            if home is None:
+                raise HTTPException(status_code=409, detail="library_not_local")
+            try:
+                models, skipped = await asyncio.to_thread(
+                    browse_library,
+                    home,
+                    lambda _: True,
+                    exact=(selection.copy_id, selection.manifest_id),
+                )
+            except (OSError, ValueError) as error:
+                raise HTTPException(
+                    status_code=409, detail="library_unavailable"
+                ) from error
+            if len(models) != 1 or skipped:
+                raise HTTPException(status_code=409, detail="copy_unavailable")
+            model = models[0]
+            if not await asyncio.to_thread(self._eligible, model):
+                raise HTTPException(status_code=409, detail="placement_conflict")
+            return self._review(home, model, lambda: True, managed=True)
+
+    async def status(self, request: LibraryStatus) -> Progress:
+        """Only observe operations from this connection, even after review expiry."""
+        async with self._access:
+            await self._bind()
+            return await self._observe(request.review_id)
 
     async def export(
         self, artifact_model_id: str, placement_id: str
@@ -352,6 +437,8 @@ class SovereignPlacement:
             review = self._reviews.get(request.review_id)
             if review is None or review.expires <= time.monotonic():
                 raise HTTPException(status_code=409, detail="review_expired")
+            if review.managed and await self._api.managed_library_home() != review.home:
+                raise HTTPException(status_code=409, detail="library_unavailable")
             model = review.model
             if (model.owner_copy is not None) != request.approve_owner_copy:
                 raise HTTPException(status_code=403, detail="approval_mismatch")
@@ -361,10 +448,14 @@ class SovereignPlacement:
                 # Refresh against the journal, so an orphaned directory cannot
                 # keep a removed receipt placeable.
                 current, _ = await asyncio.to_thread(
-                    browse_library, review.home, self._eligible
+                    browse_library,
+                    review.home,
+                    self._eligible,
+                    exact=(model.identity.copy_id, model.identity.manifest_id),
                 )
                 if not any(item == model for item in current):
                     raise ValueError
+                self._api.check_sovereign_backend(model.card)
                 return await self._submit(model, request.review_id, review.valid)
             except (OSError, ValueError) as error:
                 raise HTTPException(

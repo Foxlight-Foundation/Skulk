@@ -165,6 +165,10 @@ def recovery_card(manifest: Manifest) -> ModelCard:
         raise PreservationError(
             "non-text or composite recovery requires an exact artifact bundle"
         )
+    if card.vision is not None and card.vision.processor_repo:
+        # Loader selection must match admission even during the first closure
+        # check. A retained card cannot assert its own custom-loader status.
+        card = card.model_copy(update={"is_custom": retained.registry_proof is None})
     map_recovery_members(manifest, card)
     # These names belong to the receiving store. Captured sidecars must never
     # be confused with a freshly issued receiver authorization record.

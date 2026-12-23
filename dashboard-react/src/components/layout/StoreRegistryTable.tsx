@@ -117,7 +117,27 @@ export interface CompanionInfo {
   parent: string;
 }
 
+export type LibraryEntry = {
+  backend_issue?: 'no_compatible_worker' | 'needs_vllm_gpu' | null;
+  requires_owner_approval?: boolean;
+  review_id: string;
+  model_id: string;
+  repository?: string;
+  file_count?: number | null;
+  revision: string;
+  quantization: string;
+  size_bytes: number;
+};
+
+interface SovereignRows {
+  entries: LibraryEntry[];
+  unavailable: boolean;
+  pending: string;
+  onUse: (entry: LibraryEntry) => void;
+}
+
 export interface StoreRegistryTableProps {
+  sovereign?: SovereignRows;
   entries: StoreRegistryEntry[];
   activeDownloads?: StoreDownloadProgress[];
   loading?: boolean;
@@ -514,7 +534,10 @@ const PlayBtn = styled.button`
   background: ${({ theme }) => theme.colors.goldBg};
   transition: background 0.15s, transform 0.1s;
 
-  &:hover {
+  &:disabled { opacity: 0.5; cursor: wait; }
+  &:disabled[aria-describedby] { cursor: not-allowed; }
+  &:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+  &:hover:not(:disabled) {
     background: ${({ theme }) => theme.colors.goldDim};
     transform: scale(1.1);
   }
@@ -755,8 +778,113 @@ function ModelInfoContent({ entry, card }: { entry: StoreRegistryEntry; card?: M
   );
 }
 
+const SectionHeading = styled.h3`
+  margin: 0;
+  padding: 14px 16px 8px;
+  font-family: ${({ theme }) => theme.fonts.body};
+  font-size: ${({ theme }) => theme.fontSizes.label};
+  font-weight: 600;
+  color: ${({ theme }) => theme.colors.textSecondary};
+  border-top: 1px solid ${({ theme }) => theme.colors.borderLight};
+`;
+
+const BackendNote = styled.span`
+  flex-basis: 100%;
+  font-size: ${({ theme }) => theme.fontSizes.sm};
+  color: ${({ theme }) => theme.colors.textSecondary};
+`;
+
+const SectionNote = styled.p`
+  margin: 0;
+  padding: 0 16px 12px;
+  font: inherit;
+  font-size: ${({ theme }) => theme.fontSizes.sm};
+  color: ${({ theme }) => theme.colors.textSecondary};
+`;
+
+// Keep Library reviews separate from installed artifacts. They never inherit
+// Store downloads, placement overrides, updates, optimization or deletion.
+function SovereignSection({ entries, unavailable, pending, onUse }: SovereignRows) {
+  const { t } = useSkulkTranslation();
+  const theme = useTheme() as Theme;
+  const title = t('downloads.sovereign.title', 'From Sovereign');
+  return (
+    <section aria-label={title}>
+      <SectionHeading>{title}</SectionHeading>
+      {unavailable && <SectionNote>{t('downloads.sovereign.unavailable', 'Some saved copies can’t be listed here. Open Sovereign to see all your copies.')}</SectionNote>}
+      {entries.map(entry => {
+        const name = entry.repository || entry.model_id;
+        const starting = pending === entry.review_id;
+        const reason = entry.backend_issue === 'needs_vllm_gpu'
+          ? t('downloads.sovereign.gpu', 'This copy needs a computer with a supported NVIDIA or AMD GPU running vLLM.')
+          : entry.backend_issue === 'no_compatible_worker'
+            ? t('downloads.sovereign.worker', 'No connected computer supports this model format.')
+            : '';
+        const noteId = reason ? `sovereign-reason-${entry.review_id}` : undefined;
+        const action = t('downloads.sovereign.play', 'Use {model} from Sovereign', { model: name });
+        return (
+          <TRow key={entry.review_id}>
+            <PlayCell $area="play">
+              <PlayBtn
+                disabled={!!pending || !!reason}
+                aria-describedby={noteId}
+                aria-label={action}
+                aria-haspopup={entry.requires_owner_approval ? 'dialog' : undefined}
+                title={reason || t('downloads.sovereign.use', 'Use this model')}
+                onClick={() => onUse(entry)}
+              >
+                <MdPlayArrow size={20} />
+              </PlayBtn>
+            </PlayCell>
+            <Cell $area="place" />
+            <ModelCell $area="model">
+              <ModelId title={name}>{name}</ModelId>
+              {entry.quantization && (
+                <TagBadge $color={theme.colors.textSecondary} $bg={theme.colors.surfaceSunken} $border={theme.colors.border}>
+                  {entry.quantization}
+                </TagBadge>
+              )}
+              {reason && <BackendNote id={noteId}>{reason}</BackendNote>}
+            </ModelCell>
+            <Cell $align="right" $area="size">
+              <MobileLabel>{t('common.size', 'Size')}</MobileLabel>
+              {entry.size_bytes ? formatBytes(entry.size_bytes) : '—'}
+            </Cell>
+            <Cell $align="right" $area="files">
+              <MobileLabel>{t('common.files', 'Files')}</MobileLabel>
+              {entry.file_count ?? '—'}
+            </Cell>
+            <Cell $align="right" $area="status">
+              <MobileLabel>{t('common.status', 'Status')}</MobileLabel>
+              {starting ? t('downloads.sovereign.starting', 'Starting…') : t('downloads.sovereign.saved', 'Saved')}
+            </Cell>
+            <ActionsCell $area="actions">
+              <InfoTooltip
+                triggerLabel={t('downloads.sovereign.details', 'Details for {model}', { model: name })}
+                placement="left"
+                filled
+                delay={100}
+                content={
+                  <ModelInfo>
+                    <ModelInfoTitle><span>{entry.model_id}</span></ModelInfoTitle>
+                    <ModelInfoGrid>
+                      <span>{t('downloads.sovereign.revision', 'Revision')}</span><span>{entry.revision}</span>
+                    </ModelInfoGrid>
+                    {t('downloads.sovereign.space', 'Skulk uses your saved files. Starting a model may need space for a local copy.')}
+                  </ModelInfo>
+                }
+              />
+            </ActionsCell>
+          </TRow>
+        );
+      })}
+    </section>
+  );
+}
+
 export function StoreRegistryTable({
   entries,
+  sovereign,
   activeDownloads = [],
   loading = false,
   activeModelIds = [],
@@ -798,6 +926,9 @@ export function StoreRegistryTable({
     return m;
   }, [activeDownloads]);
 
+  const libraryCount = sovereign?.entries.length ?? 0;
+  const showLibrary = libraryCount > 0 || sovereign?.unavailable;
+  const showStoreCount = entries.length > 0 || !libraryCount;
   const isActive = (id: string) => activeModelIds.includes(id);
   // Failed entries stay in the listing so their reason can be shown; only
   // live transfers count toward the "downloading" header.
@@ -807,10 +938,11 @@ export function StoreRegistryTable({
     <Container>
       <HeaderRow>
         <HeaderText>
-          {t('storeRegistry.modelCount', '{count} model{plural} in store', {
+          {showStoreCount && t('storeRegistry.modelCount', '{count} model{plural} in store', {
             count: entries.length,
             plural: entries.length !== 1 ? 's' : '',
           })}
+          {libraryCount > 0 && <>{showStoreCount && ' · '}{t('downloads.sovereign.count', '{count} from Sovereign', { count: libraryCount })}</>}
           {downloadingCount > 0 && t('storeRegistry.downloadingCount', ', {count} downloading', { count: downloadingCount })}
           {reconciliation && reconciliation.state !== 'idle' && (
             <> · {reconciliation.state === 'importing'
@@ -830,7 +962,7 @@ export function StoreRegistryTable({
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           {[1, 2, 3, 4].map((i) => <ShimmerRow key={i} />)}
         </div>
-      ) : entries.length === 0 && pendingDownloads.length === 0 ? (
+      ) : entries.length === 0 && pendingDownloads.length === 0 && !showLibrary ? (
         <EmptyBox>{t('storeRegistry.empty', 'No models in store.')}</EmptyBox>
       ) : (
         <Table>
@@ -845,6 +977,9 @@ export function StoreRegistryTable({
           </THead>
 
           <TBody>
+          {showLibrary && (entries.length > 0 || pendingDownloads.length > 0) && (
+            <SectionHeading>{t('storeRegistry.inStore', 'In Model Store')}</SectionHeading>
+          )}
           {/* Pending downloads (not yet registered) */}
           {pendingDownloads.map((dl) => (
             <TRow key={dl.modelId} $highlight>
@@ -1102,6 +1237,7 @@ export function StoreRegistryTable({
               </TRow>
             );
           })}
+          {showLibrary && sovereign && <SovereignSection {...sovereign} />}
           </TBody>
         </Table>
       )}

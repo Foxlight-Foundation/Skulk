@@ -20,22 +20,20 @@ vi.mock('../../hooks/useToast', () => ({
   addToast: vi.fn(),
 }));
 
-vi.mock('../layout/StoreRegistryTable', () => ({
-  StoreRegistryTable: ({
-    entries,
-    onLaunch,
-  }: {
-    entries: Array<{ model_id: string }>;
-    onLaunch?: (modelId: string) => void;
-  }) => (
-    <div>
-      <div data-testid="store-registry">
-        {entries.map((entry) => entry.model_id).join(',')}
+vi.mock('../layout/StoreRegistryTable', async (importOriginal) => {
+  const { StoreRegistryTable } = await importOriginal<typeof import('../layout/StoreRegistryTable')>();
+  return {
+    StoreRegistryTable: (props: React.ComponentProps<typeof StoreRegistryTable>) => (
+      <div>
+        <div data-testid="store-registry">
+          {props.entries.map((entry) => entry.model_id).join(',')}
+        </div>
+        <button data-testid="mock-quick-launch" onClick={() => props.onLaunch?.('org/video-model')} />
+        {props.sovereign?.entries.length ? <StoreRegistryTable {...props} /> : null}
       </div>
-      <button data-testid="mock-quick-launch" onClick={() => onLaunch?.('org/video-model')} />
-    </div>
-  ),
-}));
+    ),
+  };
+});
 
 vi.mock('./ModelSearchModal', () => ({
   ModelSearchModal: ({ onDownloadStarted }: { onDownloadStarted?: (modelId: string) => void }) => (
@@ -538,16 +536,27 @@ describe('ModelStorePage follows downloads started elsewhere', () => {
 });
 
 it.each([false, true])('starts only the reviewed Library copy with owner approval required = %s', async (owner) => {
+  vi.useFakeTimers();
+  const { addToast } = await import('../../hooks/useToast');
   const starts: unknown[] = [];
+  const observations: unknown[] = [];
   const review_id = 'b'.repeat(64);
   vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, options?: RequestInit) => {
     const path = String(input);
     if (path === '/store/sovereign') return jsonResponse({
-      models: starts.length ? [] : [{ model_id: 'org/local', review_id, requires_owner_approval: owner, revision: 'c'.repeat(40), quantization: 'Q4', size_bytes: 1024 }],
+      models: observations.length === 3 && owner ? [] : [{ model_id: 'sovereign/local-123', repository: 'org/local', file_count: 12, review_id, requires_owner_approval: owner, revision: 'c'.repeat(40), quantization: 'Q4', size_bytes: 1024 }],
     });
     if (path === '/store/sovereign/place') {
       starts.push(JSON.parse(String(options?.body)));
       return jsonResponse({ state: 'starting' });
+    }
+    if (path === '/store/sovereign/status') {
+      observations.push(JSON.parse(String(options?.body)));
+      if (observations.length === 2) {
+        if (owner) throw new TypeError('offline');
+        return new Response(null, { status: 503 });
+      }
+      return jsonResponse({ state: observations.length === 1 ? 'starting' : owner ? 'ready' : 'failed' });
     }
     if (path === '/models') return jsonResponse({ data: [] });
     if (path === '/store/downloads') return jsonResponse({ downloads: [] });
@@ -556,12 +565,47 @@ it.each([false, true])('starts only the reviewed Library copy with owner approva
   }));
   await renderModelStore();
   await flushEffects();
-  const section = container?.querySelector('[aria-label="Sovereign Library"]');
-  expect(section?.textContent).toContain('Q4 · cccccccccccc');
-  expect(section?.querySelector('button')?.textContent).toContain(owner ? 'Approve and start' : 'Use this model');
+  const section = container?.querySelector('[aria-label="From Sovereign"]');
+  expect(section?.textContent).toContain('org/local');
+  expect(section?.textContent).toContain('Q4');
+  expect(section?.textContent).toContain('12');
+  expect(container?.textContent).not.toContain('No models in store.');
+  expect(container?.textContent).not.toContain('0 models in store');
+  expect(container?.textContent).toContain('1 from Sovereign');
+  const play = section?.querySelector<HTMLButtonElement>('[aria-label="Use org/local from Sovereign"]');
   expect(starts).toEqual([]);
-  await act(async () => section?.querySelector('button')?.click());
+  await act(async () => play?.click());
+  if (owner) {
+    expect(starts).toEqual([]);
+    const dialog = container?.querySelector('dialog[open]');
+    expect(dialog?.textContent).toContain('cccccccccccc');
+    expect(dialog?.textContent).toContain('sovereign/local-123');
+    await act(async () => dialog?.querySelector('button')?.click());
+    expect(starts).toEqual([]);
+    await act(async () => play?.click());
+    const approve = [...container!.querySelectorAll('dialog[open] button')].find(b => b.textContent === 'Approve and start');
+    await act(async () => (approve as HTMLButtonElement).click());
+  }
   await flushEffects();
   expect(starts).toEqual([owner ? { review_id, approve_owner_copy: true } : { review_id }]);
-  expect(container?.textContent).not.toContain('org/local');
+  expect(section?.textContent).toContain('Starting…');
+  expect(play?.disabled).toBe(true);
+  await act(async () => {
+    window.dispatchEvent(new Event('focus'));
+    await vi.advanceTimersByTimeAsync(2000);
+  });
+  expect(observations).toEqual([{ review_id }]);
+  expect(play?.disabled).toBe(true);
+  expect(addToast).not.toHaveBeenCalled();
+  await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+  expect(observations).toEqual([{ review_id }, { review_id }]);
+  expect(addToast).toHaveBeenCalledWith(expect.objectContaining({ type: 'info' }));
+  expect(play?.disabled).toBe(true);
+  expect(section?.textContent).toContain('Starting…');
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(observations).toEqual([{ review_id }, { review_id }, { review_id }]);
+  expect(starts).toHaveLength(1);
+  expect(addToast).toHaveBeenCalledWith(expect.objectContaining({ type: owner ? 'success' : 'error' }));
+  if (owner) expect(container?.textContent).not.toContain('org/local');
+  else expect(container?.querySelector<HTMLButtonElement>('[aria-label="Use org/local from Sovereign"]')?.disabled).toBe(false);
 });

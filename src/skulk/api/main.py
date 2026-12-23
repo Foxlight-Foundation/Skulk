@@ -232,7 +232,14 @@ from skulk.api.server_config import (
     create_local_api_server_config,
     create_operator_relay_server_config,
 )
-from skulk.api.sovereign import LibraryPage, LibraryStart, SovereignPlacement
+from skulk.api.sovereign import (
+    LibraryEntry,
+    LibraryPage,
+    LibrarySelection,
+    LibraryStart,
+    LibraryStatus,
+    SovereignPlacement,
+)
 from skulk.api.steward import (
     MAX_TOOL_RESULT_CHARS,
     STEWARD_NOT_READY_MESSAGES,
@@ -4453,9 +4460,21 @@ class API:
         self.app.get(
             "/store/sovereign",
             tags=["Store"],
-            summary="Read compatible Sovereign Library copies",
+            summary="List Sovereign Library copies and worker support",
             description="Direct loopback operator only. Reads approved local metadata without staging files or running models. Installed cards are omitted.",
         )(self.sovereign_models)
+        self.app.post(
+            "/store/sovereign/review",
+            tags=["Store"],
+            summary="Review one saved copy in the managed Sovereign Library",
+            description="Check a local copy and manifest against connected workers before requesting operator approval. No model is started.",
+        )(self.sovereign_review)
+        self.app.post(
+            "/store/sovereign/status",
+            tags=["Store"],
+            summary="Observe a Sovereign placement without starting another",
+            description="Read runner progress for a local operator’s previously submitted review on this connection.",
+        )(self.sovereign_status)
         self.app.post(
             "/store/sovereign/place",
             tags=["Store"],
@@ -5103,6 +5122,37 @@ class API:
         if self._sovereign is None:
             return LibraryPage(models=())
         return await self._sovereign.inventory()
+
+    def check_sovereign_backend(self, card: ModelCard) -> None:
+        """Explain missing worker support before requesting owner approval."""
+        if not any(
+            model_platform_backends(card, node)
+            for node in self._telemetry_view.node_resources.values()
+        ):
+            backends = card.placement.compatible_backends
+            gpu = bool(backends) and backends <= {"vllm-cuda", "vllm-rocm"}
+            raise HTTPException(
+                status_code=409,
+                detail="needs_vllm_gpu" if gpu else "no_compatible_worker",
+            )
+
+    async def sovereign_review(
+        self, request: Request, selection: LibrarySelection
+    ) -> LibraryEntry:
+        """Check the receipt on this machine without granting permission to run."""
+        self._require_loopback_mutation(request)
+        if self._sovereign is None:
+            raise HTTPException(status_code=409, detail="sovereign_disconnected")
+        return await self._sovereign.review_managed(selection)
+
+    async def sovereign_status(
+        self, request: Request, operation: LibraryStatus
+    ) -> SovereignProgress:
+        """Observe the actual runner for this local operator's placement."""
+        self._require_loopback_mutation(request)
+        if self._sovereign is None:
+            raise HTTPException(status_code=409, detail="sovereign_disconnected")
+        return await self._sovereign.status(operation)
 
     async def sovereign_place(
         self, request: Request, review: LibraryStart
