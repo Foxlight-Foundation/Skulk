@@ -860,10 +860,10 @@ function useSovereignLibrary(refresh: () => void, workerBackends: string) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-      signal,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(90000)]),
     });
     setPending(entry.review_id);
-    let reconnecting = false;
+    let missedChecks = 0;
     try {
       // A lost acknowledgement is not a refusal. Check the original review
       // instead of issuing another placement, even if the first reply is lost.
@@ -891,7 +891,7 @@ function useSovereignLibrary(refresh: () => void, workerBackends: string) {
       while (state === 'starting') {
         await new Promise<void>(resolve => {
           const stop = () => { clearTimeout(timer); resolve(); };
-          const timer = setTimeout(() => { signal.removeEventListener('abort', stop); resolve(); }, reconnecting ? 5000 : 2000);
+          const timer = setTimeout(() => { signal.removeEventListener('abort', stop); resolve(); }, missedChecks ? 5000 : 2000);
           signal.addEventListener('abort', stop, { once: true });
         });
         if (signal.aborted) return;
@@ -902,13 +902,19 @@ function useSovereignLibrary(refresh: () => void, workerBackends: string) {
           if (signal.aborted) return;
           if (!['ready', 'failed', 'starting'].includes(next)) throw new Error();
           state = next;
-          reconnecting = false;
+          missedChecks = 0;
         } catch {
           // Losing contact does not cancel an accepted start. Retry only the
           // status read with the original ID, never the placement itself.
           if (signal.aborted) return;
-          if (!reconnecting) addToast({ type: 'info', message: t('downloads.sovereign.interrupted', 'Skulk is reconnecting to check whether the model is ready.') });
-          reconnecting = true;
+          // An undelivered request can never acquire a status. Release the
+          // controls without claiming failure or repeating the placement.
+          missedChecks += 1;
+          if (missedChecks >= 4) {
+            addToast({ type: 'info', message: t('downloads.sovereign.unconfirmed', 'Skulk couldn’t confirm whether {model} started. Check the Dashboard before trying again.', { model: entry.model_id }) });
+            return;
+          }
+          if (missedChecks === 1) addToast({ type: 'info', message: t('downloads.sovereign.interrupted', 'Skulk is reconnecting to check whether the model is ready.') });
         }
       }
       if (state !== 'ready') throw new Error();

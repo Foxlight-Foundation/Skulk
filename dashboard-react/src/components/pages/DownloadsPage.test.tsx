@@ -610,3 +610,42 @@ it.each([false, true])('starts only the reviewed Library copy with owner approva
   if (owner) expect(container?.textContent).not.toContain('org/local');
   else expect(container?.querySelector<HTMLButtonElement>('[aria-label="Use org/local from Sovereign"]')?.disabled).toBe(false);
 });
+
+it('releases Library controls when a start never arrived and refreshes without retrying placement', async () => {
+  vi.useFakeTimers();
+  const { addToast } = await import('../../hooks/useToast');
+  let starts = 0, checks = 0, reads = 0;
+  const review_id = 'b'.repeat(64);
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, options?: RequestInit) => {
+    const path = String(input);
+    if (path === '/store/sovereign') {
+      reads++;
+      return jsonResponse({ models: [{ model_id: 'org/local', repository: 'org/local', review_id, revision: 'c'.repeat(40), quantization: 'Q4', size_bytes: 1024 }] });
+    }
+    if (path === '/store/sovereign/place') {
+      starts++;
+      throw new TypeError('offline before delivery');
+    }
+    if (path === '/store/sovereign/status') {
+      if (JSON.parse(String(options?.body)).review_id === review_id) checks++;
+      return new Response(JSON.stringify({ detail: 'start_unconfirmed' }), { status: 409 });
+    }
+    if (path === '/models') return jsonResponse({ data: [] });
+    if (path === '/store/downloads') return jsonResponse({ downloads: [] });
+    if (path === '/store/reconciliation') return reconciliationResponse();
+    return jsonResponse({ entries: [] });
+  }));
+  await renderModelStore();
+  await flushEffects();
+  const play = () => container?.querySelector<HTMLButtonElement>('[aria-label="Use org/local from Sovereign"]');
+  const before = reads;
+  await act(async () => play()?.click());
+  expect(play()?.disabled).toBe(true);
+  await act(async () => { await vi.advanceTimersByTimeAsync(30000); });
+  await flushEffects();
+  expect(checks).toBe(4);
+  expect(starts).toBe(1);
+  expect(reads).toBeGreaterThan(before);
+  expect(play()?.disabled).toBe(false);
+  expect(addToast).toHaveBeenCalledWith(expect.objectContaining({ type: 'info', message: expect.stringContaining('couldn’t confirm whether org/local started') }));
+});
