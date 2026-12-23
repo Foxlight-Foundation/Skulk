@@ -13,11 +13,19 @@ from pathlib import Path
 
 import pytest
 from aiohttp.test_utils import TestServer
+from anyio import Path as AsyncPath
+from foxlight_model_preservation.models import Manifest, PreservationError
+from foxlight_model_preservation.registry_proof import ProofMode
 from foxlight_model_preservation.signing import load_key
 
 from skulk.shared.models import model_cards
 from skulk.shared.models.model_cards import ModelCard
-from skulk.store import library_browse, library_store, model_store_client
+from skulk.store import (
+    library_browse,
+    library_store,
+    model_store_client,
+    preservation_live,
+)
 from skulk.store.installed_cards import verify_installed_card
 from skulk.store.library_browse import LibraryBrowse, receive_browse
 from skulk.store.library_store import (
@@ -319,6 +327,35 @@ async def test_a_restore_can_be_stopped_while_its_card_is_checked(
     monkeypatch.undo()
     await restore.run(local_fetch(files))
     assert restore.publishing and store.list_models()
+
+
+@pytest.mark.asyncio
+async def test_a_proof_that_expires_during_the_card_reads_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request, files = await asyncio.to_thread(prepared, tmp_path)
+    (tmp_path / "store").mkdir()
+    store = ModelStore(tmp_path / "store")
+    real = ModelCard.load_from_path
+    inspect = preservation_live.inspect_verified_manifest
+    expired = False
+
+    async def slow(path: AsyncPath) -> ModelCard:
+        nonlocal expired
+        expired = True
+        return await real(path)
+
+    def checked(manifest: Manifest, manifest_id: str, mode: ProofMode) -> object:
+        if expired:
+            raise PreservationError("the registry proof expired")
+        return inspect(manifest, manifest_id, mode)
+
+    monkeypatch.setattr(ModelCard, "load_from_path", staticmethod(slow))
+    monkeypatch.setattr(preservation_live, "inspect_verified_manifest", checked)
+    restore = StoreRestore(store, tmp_path / "cards", request)
+    with pytest.raises(PreservationError, match="expired"):
+        await restore.run(local_fetch(files))
+    assert not restore.publishing and not store.list_models()
 
 
 @pytest.mark.asyncio

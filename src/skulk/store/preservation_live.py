@@ -80,13 +80,6 @@ async def publish_recovered_home(
     )
     if base is None or any(record is None for record in cards):
         raise PreservationError("prepared recovery lacks complete installed records")
-    original = read_recovered_capture(home / "preservation", manifest_id, trust)
-    # The worker's isolated-home publication is preparation. Freshness and
-    # projection must still hold at the actual canonical store commit boundary.
-    review, projected = inspect_verified_manifest(original, manifest_id, mode)
-    if set(review.members) != aliases or projected != base.model_card:
-        raise PreservationError("prepared recovery differs from its signed projection")
-    require_signed_files(home, index, original, manifest_id, projected)
     if base.model_card.is_custom:
         # The card file is unsigned too, and is what a restart reads again.
         prepared = (
@@ -110,6 +103,14 @@ async def publish_recovered_home(
             raise PreservationError(
                 "existing local card admission differs from recovery"
             )
+    original = read_recovered_capture(home / "preservation", manifest_id, trust)
+    # The worker's isolated-home publication is preparation. Freshness and
+    # projection must still hold at the actual canonical store commit boundary,
+    # so nothing is awaited from here on: a slow read could outlast the proof.
+    review, projected = inspect_verified_manifest(original, manifest_id, mode)
+    if set(review.members) != aliases or projected != base.model_card:
+        raise PreservationError("prepared recovery differs from its signed projection")
+    require_signed_files(home, index, original, manifest_id, projected)
     if committing is not None:
         committing()
     published = store.publish_recovery_generation(
