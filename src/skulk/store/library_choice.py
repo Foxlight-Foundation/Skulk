@@ -26,6 +26,7 @@ from skulk.shared.types.library_host import (
 )
 from skulk.store.preservation_journal import PreservationHostError
 from skulk.utils.pydantic_ext import FrozenModel
+from skulk.utils.runtime_files import sync_directory
 
 LibraryState = Literal["unconfigured", "ready", "unreachable", "conflict"]
 
@@ -161,6 +162,8 @@ class LibraryChoice:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(partial, self._path)
+            # Without this a power cut could bring the previous choice back.
+            sync_directory(self._path.parent)
         except BaseException:
             partial.unlink(missing_ok=True)
             raise

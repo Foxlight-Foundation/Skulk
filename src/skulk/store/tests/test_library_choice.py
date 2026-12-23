@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from skulk.shared.types.library_host import LibraryRecord, NodeLibrary
+from skulk.store import library_choice
 from skulk.store.library_choice import LibraryChoice, LibraryMemory, resolve_library
 from skulk.store.preservation_journal import PreservationHostError
 
@@ -94,6 +95,26 @@ def test_the_choice_survives_a_restart_and_a_copied_folder_cannot_claim_it(
     # Choosing this computer again is the same Library, with a newer choice.
     again = choice.claim("My Mac", 9)
     assert again.library_id == claimed.library_id and again.revision == 10
+
+
+def test_a_choice_counts_only_once_a_power_cut_cannot_undo_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "library-host.json"
+    choice = LibraryChoice(path, "one")
+
+    def failing(folder: Path) -> None:
+        assert folder == tmp_path and path.exists()
+        raise OSError("the drive refused")
+
+    monkeypatch.setattr(library_choice, "sync_directory", failing)
+    with pytest.raises(OSError, match="refused"):
+        choice.claim("One", 0)
+    assert choice.memory == LibraryMemory()
+
+    monkeypatch.undo()
+    claimed = choice.claim("One", 0)
+    assert LibraryChoice(path, "one").memory.owned == claimed
 
 
 def test_an_older_reading_of_the_same_library_never_replaces_a_newer_one(
