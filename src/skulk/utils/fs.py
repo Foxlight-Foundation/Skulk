@@ -75,8 +75,11 @@ async def run_to_end[**P, T](
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
-        with anyio.CancelScope(shield=True):
-            _ = await asyncio.wait({task})
+        # Quitting right after a stop cancels again, which must not cut this short.
+        while not task.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                with anyio.CancelScope(shield=True):
+                    _ = await asyncio.wait({task})
         if not task.cancelled():
             _ = task.exception()
         raise

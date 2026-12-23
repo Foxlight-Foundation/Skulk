@@ -254,10 +254,12 @@ async def test_stopping_a_copy_waits_for_its_file_work(
             )
         )
         assert await asyncio.to_thread(started.wait, 20)
-        _ = task.cancel()
-        await asyncio.sleep(0.05)
-        # The caller deletes this folder next, so nothing may still be using it.
-        assert not task.done()
+        # Pressing Stop and then quitting Skulk cancels more than once.
+        for _ in range(3):
+            _ = task.cancel()
+            await asyncio.sleep(0.05)
+            # The caller deletes this folder next, so nothing may still use it.
+            assert not task.done()
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await task

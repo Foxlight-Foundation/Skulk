@@ -823,6 +823,7 @@ from skulk.tools.web_search import default_browser_tool_provider
 from skulk.utils.banner import print_startup_banner
 from skulk.utils.channels import Receiver, Sender, channel
 from skulk.utils.disk_event_log import DiskEventLog
+from skulk.utils.fs import run_to_end
 from skulk.utils.info_gatherer.net_profile import (
     REACHABILITY_ATTEMPTS,
     SWEEP_ATTEMPTS,
@@ -857,7 +858,7 @@ from skulk.store.installed_cards import (
 )
 from skulk.store.library_source import LibraryTransfer
 from skulk.store.model_store import ModelStore, read_reconciliation_tombstones
-from skulk.store.peer_exports import ArtifactExportManager
+from skulk.store.peer_exports import ArtifactExportManager, AuthorizedArtifactRead
 from skulk.store.staging_eviction import StagedModelInfo
 
 JsonObject = dict[str, object]
@@ -20979,13 +20980,19 @@ class API:
             raise HTTPException(status_code=403, detail="Missing target node binding")
         self._require_artifact_export_target(request, target_node_id)
         range_header = request.headers.get("range")
-        try:
-            authorized = self._artifact_exports.resolve(
+
+        def resolve() -> tuple[AuthorizedArtifactRead, int]:
+            found = self._artifact_exports.resolve(
                 capability_token,
                 target_node_id=target_node_id,
                 relative_path=relative_path,
                 range_header=range_header,
             )
+            return found, found.path.stat().st_size
+
+        try:
+            # A saved model can be on a network drive that has stopped answering.
+            authorized, file_size = await run_to_end(resolve)
         except PermissionError as error:
             raise HTTPException(status_code=403, detail=str(error)) from error
         except FileNotFoundError as error:
@@ -20995,7 +21002,8 @@ class API:
             remaining = authorized.byte_count
             permitted = authorized.grant.authorized
             checked = time.monotonic()
-            with authorized.path.open("rb") as source:
+            source = await run_to_end(authorized.path.open, "rb")
+            try:
                 source.seek(authorized.start_offset)
                 while remaining:
                     # One file can take an hour to send. Stop soon after its
@@ -21016,6 +21024,8 @@ class API:
                     # preceding ASGI send completes. Charging here preserves
                     # the unused ceiling when a connection drops mid-transfer.
                     self._artifact_exports.consume(capability_token, len(chunk))
+            finally:
+                await run_to_end(source.close)
 
         headers = {
             "Accept-Ranges": "bytes",
@@ -21026,7 +21036,7 @@ class API:
             status_code = 206
             headers["Content-Range"] = (
                 f"bytes {authorized.start_offset}-{authorized.end_offset}/"
-                f"{authorized.path.stat().st_size}"
+                f"{file_size}"
             )
         return StreamingResponse(
             stream_authorized_range(),

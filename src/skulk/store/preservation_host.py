@@ -2320,7 +2320,12 @@ class PreservationHost:
             / job_id
         )
         resuming_receive = plan.kind == "receive" and job.attempts > 1
-        work_exists = work.exists() or work.is_symlink()
+
+        async def at_work[T](operation: Callable[[], T]) -> T:
+            # Remote work is on the Library's own drive, which may stall.
+            return operation() if remote_work is None else await run_to_end(operation)
+
+        work_exists = await at_work(lambda: work.exists() or work.is_symlink())
         if plan.kind in WORK_KINDS and work_exists and not resuming_receive:
             raise PreservationHostError("unknown_temporary_work")
         if resuming_receive and (
@@ -2492,21 +2497,24 @@ class PreservationHost:
                 else None,
             )
             request_path = work / "request.json"
-            if resuming_receive:
-                with directory(work) as target:
-                    atomic_bytes(
-                        target, "request.json", request.model_dump_json().encode()
-                    )
-            else:
+            written = request.model_dump_json()
+
+            def write_request() -> None:
+                if resuming_receive:
+                    with directory(work) as target:
+                        atomic_bytes(target, "request.json", written.encode())
+                    return
                 fd = os.open(
                     request_path,
                     os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
                     0o600,
                 )
                 with os.fdopen(fd, "w") as stream:
-                    _ = stream.write(request.model_dump_json())
+                    _ = stream.write(written)
                     stream.flush()
                     os.fsync(stream.fileno())
+
+            await at_work(write_request)
             process = await asyncio.create_subprocess_exec(
                 *preservation_worker_command(request_path),
                 pass_fds=(descriptor,),
@@ -2856,6 +2864,10 @@ class PreservationHost:
                     plan.kind != "receive"
                     or self.journal.job(job_id).state == "succeeded"
                 ):
-                    request_path.unlink(missing_ok=True)
-                    if plan.kind != "peer_share":
-                        shutil.rmtree(work)
+
+                    def remove_work() -> None:
+                        request_path.unlink(missing_ok=True)
+                        if plan.kind != "peer_share":
+                            shutil.rmtree(work)
+
+                    await at_work(remove_work)

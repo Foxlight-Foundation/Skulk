@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import sys
 import tempfile
 import threading
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator
@@ -67,6 +68,23 @@ from skulk.store.tests.test_preservation_export import (
 )
 
 LIBRARY, STORE = NodeId("library-node"), NodeId("store-node")
+_WATCHED: dict[str, list[str]] = {}
+
+
+def _audit(event: str, arguments: tuple[object, ...]) -> None:
+    if not _WATCHED or threading.current_thread() is not threading.main_thread():
+        return
+    if (event == "open" or event.startswith(("os.", "shutil."))) and arguments:
+        for folder, seen in tuple(_WATCHED.items()):
+            if str(arguments[0]).startswith(folder):
+                seen.append(f"{event} {arguments[0]}")
+
+
+def watch_main_thread(folder: Path) -> list[str]:
+    """Collect file work below ``folder`` that would block the whole node."""
+    if not _WATCHED:
+        sys.addaudithook(_audit)
+    return _WATCHED.setdefault(str(folder), [])
 
 
 @asynccontextmanager
@@ -227,18 +245,11 @@ async def cleaned(both: Cluster) -> bool:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("role", ["none", "assistant", "projector"])
 async def test_save_then_restore_across_two_computers(
-    tmp_path: Path, role: Role, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, role: Role
 ) -> None:
-    real, blocking = shutil.disk_usage, list[object]()
-
-    def usage(path: Path | int) -> object:
-        # A stalled external or network drive must never stop the whole node.
-        if threading.current_thread() is threading.main_thread():
-            blocking.append(path)
-        return real(path)
-
     async with cluster(tmp_path, role) as both:
-        monkeypatch.setattr(shutil, "disk_usage", usage)
+        # A stalled external or network drive must never stop the whole node.
+        touched = watch_main_thread(both.drive)
         owner = await both.owner()
         model = next(
             item
@@ -272,14 +283,7 @@ async def test_save_then_restore_across_two_computers(
             path = both.store.get_store_path(entry.model_id)
             assert path is not None and entry.installed_card is not None
             assert verify_installed_card(path, entry.installed_card, verify_hashes=True)
-        assert not [
-            path
-            for path in blocking
-            if isinstance(path, Path)
-            and any(
-                path.is_relative_to(at) for at in (both.drive, both.store.store_path)
-            )
-        ]
+        assert not touched
 
 
 @pytest.mark.asyncio

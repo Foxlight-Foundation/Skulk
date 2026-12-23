@@ -223,7 +223,8 @@ class ArtifactExportManager:
     def _discard_expired(self, now: float) -> None:
         for token, grant in tuple(self._grants.items()):
             if grant.expires_at <= now:
-                del self._grants[token]
+                # Grants are issued and resolved on threads, which may both do this.
+                self._grants.pop(token, None)
                 self._remaining_bytes.pop(token, None)
                 self._file_snapshots.pop(token, None)
 
