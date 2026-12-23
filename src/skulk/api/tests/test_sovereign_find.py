@@ -207,8 +207,8 @@ async def test_managed_find_uses_one_store_owner_across_nodes(
 
 
 @pytest.mark.asyncio
-async def test_library_handoff_requires_direct_local_access() -> None:
-    """No shared-network, forwarded or cross-site request may inspect or start."""
+async def test_library_handoff_requires_direct_trusted_access() -> None:
+    """No public, proxy or cross-origin caller may inspect or start."""
 
     api = object.__new__(API)
     app = FastAPI()
@@ -217,7 +217,11 @@ async def test_library_handoff_requires_direct_local_access() -> None:
     app.post("/store/sovereign/review")(api.sovereign_review)
     app.post("/store/sovereign/status")(api.sovereign_status)
     cases: tuple[tuple[str, dict[str, str]], ...] = (
-        ("192.168.1.11", {}),
+        ("203.0.113.7", {}),
+        ("192.168.1.11", {"Origin": "http://192.168.1.12"}),
+        ("100.88.129.94", {"Origin": "https://other.invalid"}),
+        ("100.88.129.94", {"Forwarded": "for=127.0.0.1"}),
+        ("192.168.1.11", {"x-real-ip": "127.0.0.1"}),
         ("127.0.0.1", {"x-forwarded-for": "127.0.0.1"}),
         ("127.0.0.1", {"Origin": "https://example.org"}),
     )
@@ -402,6 +406,15 @@ async def test_sovereign_submission_rechecks_after_election(revoke: bool) -> Non
         assert checks == [True, not revoke]
 
 
+def _operator_app(api: API) -> FastAPI:
+    app = FastAPI()
+    app.get("/store/sovereign")(api.sovereign_models)
+    app.post("/store/sovereign/review")(api.sovereign_review)
+    app.post("/store/sovereign/place")(api.sovereign_place)
+    app.post("/store/sovereign/status")(api.sovereign_status)
+    return app
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("external", [False, True])
 async def test_managed_approval_starts_without_copying_and_observes_exact_runner(
@@ -495,7 +508,7 @@ async def test_managed_approval_starts_without_copying_and_observes_exact_runner
                     update={
                         "compatible_backends": frozenset({"vllm-cuda", "vllm-rocm"})
                     }
-                )
+                ),
             }
         )
         with pytest.raises(HTTPException, match="needs_vllm_gpu"):
@@ -577,8 +590,117 @@ async def test_managed_approval_starts_without_copying_and_observes_exact_runner
             assert not source.exists()
             capture.store.rename(source)
             second = (await service.inventory()).models[0]
-            result = await service.start(approved)
-            assert result.state == "starting"
+            # A management node and a browser on a third machine
+            # exercise the actual HTTP endpoints on both sides of the hop.
+            from dataclasses import replace
+            from functools import partial
+
+            from skulk.api.preservation_forwarding import StoreHostUnreachableError
+            from skulk.api.sovereign import LibraryEntry, LibraryPage
+            from skulk.store.sovereign_session import Progress
+
+            async def provider() -> PreservationHost:
+                return host
+
+            api.set_preservation_provider(provider)
+            api._sovereign = service
+            worker = object.__new__(API)
+            worker.set_preservation_provider(None)
+            worker._sovereign = None
+            origin = "http://100.88.129.93:52415"
+            relay = httpx.ASGITransport(
+                app=_operator_app(api), client=("100.88.129.93", 4000)
+            )
+            destination = AsyncMock(return_value="http://100.88.129.94:52415")
+            browser = httpx.AsyncClient(
+                transport=httpx.ASGITransport(
+                    app=_operator_app(worker),
+                    client=("100.88.129.92" if external else "127.0.0.1", 4321),
+                ),
+                base_url=origin,
+                headers={"Origin": origin, "Cookie": "local-only=1"},
+            )
+            with (
+                patch.object(worker, "_preservation_forward_url", destination),
+                patch.object(
+                    httpx, "AsyncClient", partial(httpx.AsyncClient, transport=relay)
+                ),
+            ):
+                async with browser:
+                    root = "/store/sovereign"
+                    listed = LibraryPage.model_validate_json(
+                        (await browser.get(root)).content
+                    )
+                    assert len(listed.models) == 1
+                    assert listed.models[0].model_id == second.model_id
+                    reviewed = LibraryEntry.model_validate_json(
+                        (
+                            await browser.post(
+                                root + "/review", json=selection.model_dump()
+                            )
+                        ).content
+                    )
+                    assert reviewed.requires_owner_approval
+                    # Even a valid local-only desktop token grants no remote start.
+                    private = service._review(home, model, lambda: True)
+                    denied = await browser.post(
+                        root + "/place",
+                        json={
+                            "review_id": private.review_id,
+                            "approve_owner_copy": True,
+                        },
+                    )
+                    assert denied.status_code == 403
+                    # Expiry belongs to the host, not the forwarding node.
+                    stale = (await service.review_managed(selection)).review_id
+                    service._reviews[stale] = replace(
+                        service._reviews[stale], expires=0
+                    )
+                    expired = await browser.post(
+                        root + "/place",
+                        json={"review_id": stale, "approve_owner_copy": True},
+                    )
+                    assert (
+                        expired.status_code == 409 and "review_expired" in expired.text
+                    )
+                    bad = selection.model_copy(update={"manifest_id": "e" * 64})
+                    assert (
+                        await browser.post(root + "/review", json=bad.model_dump())
+                    ).status_code == 409
+                    key = listed.models[0].review_id if external else reviewed.review_id
+                    operation = {"review_id": key}
+                    start = {**operation, "approve_owner_copy": True}
+                    assert (
+                        await browser.post(root + "/place", json=operation)
+                    ).status_code == 403
+                    assert (
+                        await browser.post(root + "/status", json=operation)
+                    ).status_code == 409
+                    destination.side_effect = StoreHostUnreachableError("offline")
+                    lost = await browser.post(root + "/place", json=start)
+                    assert (
+                        lost.status_code == 503
+                        and "model_store_host_unreachable" in lost.text
+                    )
+                    send_command.assert_not_awaited()
+                    place.assert_not_awaited()
+                    destination.side_effect = None
+                    result = await browser.post(root + "/place", json=start)
+                    assert (
+                        Progress.model_validate_json(result.content).state == "starting"
+                    )
+                    assert not host.store.list_models()
+                    api.state = State(
+                        instances={instance.instance_id: instance},
+                        runners={
+                            runner: RunnerReady()
+                            for runner in instance.shard_assignments.runner_to_shard
+                        },
+                    )
+                    status = await browser.post(root + "/status", json=operation)
+                    assert Progress.model_validate_json(status.content).state == "ready"
+            # Repeated approval from the first review observes the existing instance.
+            assert (await service.start(approved)).state == "ready"
             send_command.assert_awaited_once()
             converge.assert_awaited_once()
             place.assert_awaited_once()

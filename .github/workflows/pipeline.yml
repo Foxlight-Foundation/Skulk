@@ -236,6 +236,7 @@ jobs:
           --basetemp="$RUNNER_TEMP/t"
           src/skulk/tests/test_platform_participation.py
           src/skulk/tests/test_windows_bindings_wheel.py
+          src/skulk/api/tests/test_sovereign_remote.py
           src/skulk/facts/tests/test_probe.py
           src/skulk/facts/tests/test_derive.py
           src/skulk/provisioning/tests/test_llama_server.py

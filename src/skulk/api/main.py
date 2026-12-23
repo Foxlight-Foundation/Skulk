@@ -217,6 +217,7 @@ from skulk.api.performance_envelope import (
 from skulk.api.plugins import create_plugins_router
 from skulk.api.preservation import HostProvider, create_preservation_router
 from skulk.api.preservation_forwarding import (
+    HOP_HEADER,
     PreservationForwarding,
     StoreHostUnreachableError,
 )
@@ -239,6 +240,8 @@ from skulk.api.sovereign import (
     LibraryStart,
     LibraryStatus,
     SovereignPlacement,
+    direct_library_request,
+    library_control,
 )
 from skulk.api.steward import (
     MAX_TOOL_RESULT_CHARS,
@@ -4461,25 +4464,25 @@ class API:
             "/store/sovereign",
             tags=["Store"],
             summary="List Sovereign Library copies and worker support",
-            description="Direct loopback operator only. Reads approved local metadata without staging files or running models. Installed cards are omitted.",
+            description="Direct operators can read managed Library metadata from any cluster node. Reads approved metadata without staging files or running models. Installed cards are omitted.",
         )(self.sovereign_models)
         self.app.post(
             "/store/sovereign/review",
             tags=["Store"],
             summary="Review one saved copy in the managed Sovereign Library",
-            description="Check a local copy and manifest against connected workers before requesting operator approval. No model is started.",
+            description="Check an exact managed copy and manifest on the Library host against connected workers before requesting operator approval. No model is started.",
         )(self.sovereign_review)
         self.app.post(
             "/store/sovereign/status",
             tags=["Store"],
             summary="Observe a Sovereign placement without starting another",
-            description="Read runner progress for a local operator’s previously submitted review on this connection.",
+            description="Read runner progress on the Library host for a previously submitted review.",
         )(self.sovereign_status)
         self.app.post(
             "/store/sovereign/place",
             tags=["Store"],
             summary="Place an exact approved Sovereign Library copy",
-            description="Direct loopback operator only. Recheck the review, access, signed registry identity and file bytes before normal cluster placement.",
+            description="Send an operator-approved start to the Library host. Recheck the review, access, signed registry identity and file bytes before normal cluster placement.",
         )(self.sovereign_place)
         self.app.get(
             "/store/registry",
@@ -5116,12 +5119,52 @@ class API:
             package_needs=self.state.engine_package_needs,
         )
 
+    def _library_operator(self, request: Request) -> bool:
+        """Check caller authority here and at the owner. Only local users see desktop grants."""
+        direct_library_request(request)
+        self._require_operator_mutation(request)
+        if HOP_HEADER in request.headers:
+            if self._preservation_provider is None:
+                raise HTTPException(503, "model_store_host_unreachable")
+            return False
+        try:
+            self._require_loopback_mutation(request)
+        except HTTPException:
+            return False
+        return True
+
+    async def _library_target(self, request: Request) -> str | None:
+        """Use Find's cluster-selected owner, keeping forwarded controls single-hop."""
+        if HOP_HEADER in request.headers:
+            return None
+        try:
+            return await self._preservation_forward_url()
+        except StoreHostUnreachableError as error:
+            raise HTTPException(503, "model_store_host_unreachable") from error
+
     async def sovereign_models(self, request: Request) -> LibraryPage:
-        """Return the approved local inventory only to a direct operator."""
-        self._require_loopback_mutation(request)
-        if self._sovereign is None:
-            return LibraryPage(models=())
-        return await self._sovereign.inventory()
+        """List the cluster Library and retain this machine's approved desktop copies."""
+        local = self._library_operator(request)
+        if self._preservation_provider is not None:
+            if self._sovereign is None:
+                return LibraryPage(models=())
+            return await self._sovereign.inventory(managed_only=not local)
+        page = LibraryPage(models=())
+        if local and self._sovereign is not None:
+            page = await self._sovereign.inventory()
+        try:
+            target = await self._library_target(request)
+            if target is None:
+                return page
+            managed = await library_control(target, "", LibraryPage)
+        except HTTPException as error:
+            if error.status_code != 503:
+                raise
+            return LibraryPage(models=page.models, unavailable=page.unavailable + 1)
+        return LibraryPage(
+            models=managed.models + page.models,
+            unavailable=managed.unavailable + page.unavailable,
+        )
 
     def check_sovereign_backend(self, card: ModelCard) -> None:
         """Explain missing worker support before requesting owner approval."""
@@ -5139,29 +5182,51 @@ class API:
     async def sovereign_review(
         self, request: Request, selection: LibrarySelection
     ) -> LibraryEntry:
-        """Check the receipt on this machine without granting permission to run."""
-        self._require_loopback_mutation(request)
-        if self._sovereign is None:
-            raise HTTPException(status_code=409, detail="sovereign_disconnected")
+        """Validate the exact receipt on the Library host without starting it."""
+        self._library_operator(request)
+        target = await self._library_target(request)
+        if target is not None:
+            return await library_control(target, "/review", LibraryEntry, selection)
+        if self._preservation_provider is None or self._sovereign is None:
+            raise HTTPException(503, "model_store_host_unreachable")
         return await self._sovereign.review_managed(selection)
+
+    async def _library_start_target(
+        self, request: Request, key: str, local: bool
+    ) -> str | None:
+        """Never send a local desktop review or operation to a different installation."""
+        if local and self._sovereign is not None and self._sovereign.owns_review(key):
+            return None
+        target = await self._library_target(request)
+        if target is None and self._preservation_provider is None:
+            raise HTTPException(503, "model_store_host_unreachable")
+        return target
 
     async def sovereign_status(
         self, request: Request, operation: LibraryStatus
     ) -> SovereignProgress:
-        """Observe the actual runner for this local operator's placement."""
-        self._require_loopback_mutation(request)
+        """Observe the actual runner for this exact placement without starting again."""
+        local = self._library_operator(request)
+        target = await self._library_start_target(request, operation.review_id, local)
+        if target is not None:
+            return await library_control(
+                target, "/status", SovereignProgress, operation
+            )
         if self._sovereign is None:
             raise HTTPException(status_code=409, detail="sovereign_disconnected")
-        return await self._sovereign.status(operation)
+        return await self._sovereign.status(operation, managed_only=not local)
 
     async def sovereign_place(
         self, request: Request, review: LibraryStart
     ) -> SovereignProgress:
         """Start a recent reviewed copy, never an alias or a browser-supplied path."""
-        self._require_loopback_mutation(request)
+        local = self._library_operator(request)
+        target = await self._library_start_target(request, review.review_id, local)
+        if target is not None:
+            return await library_control(target, "/place", SovereignProgress, review)
         if self._sovereign is None:
             raise HTTPException(status_code=409, detail="sovereign_disconnected")
-        return await self._sovereign.start(review)
+        return await self._sovereign.start(review, managed_only=not local)
 
     def sovereign_connection(self, namespace: str) -> SovereignConnection | None:
         """Describe this installation only once stable local telemetry is available."""
@@ -14556,9 +14621,7 @@ class API:
             rpc_payload = exchange.response.payload
             returned_rev = rpc_payload.get("descriptors_revision")
             rev_str = (
-                returned_rev
-                if isinstance(returned_rev, str) and returned_rev
-                else None
+                returned_rev if isinstance(returned_rev, str) and returned_rev else None
             )
             if offset == 0 and rpc_payload.get("not_modified") is True:
                 if cached is not None and (rev_str is None or rev_str == cached[0]):
@@ -14754,7 +14817,10 @@ class API:
                                 f"{descriptor.qualified_id} ({entry_bytes} bytes)"
                             )
                             continue
-                        if page_caps and page_bytes + entry_bytes > MAX_DESCRIBE_PAGE_BYTES:
+                        if (
+                            page_caps
+                            and page_bytes + entry_bytes > MAX_DESCRIBE_PAGE_BYTES
+                        ):
                             next_offset = index
                             break
                         page_caps.append(dumped)

@@ -860,26 +860,38 @@ function useSovereignLibrary(refresh: () => void, workerBackends: string) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
-      signal,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(90000)]),
     });
     setPending(entry.review_id);
-    let reconnecting = false;
+    let missedChecks = 0;
     try {
-      const response = await post('/store/sovereign/place', {
-        ...selection, ...(entry.requires_owner_approval ? { approve_owner_copy: true } : {}),
-      });
-      const result = await response.json();
-      if (signal.aborted) return;
-      if (!response.ok && ['needs_vllm_gpu', 'no_compatible_worker'].includes(result.error?.message ?? result.detail)) {
-        addToast({ type: 'error', message: t('downloads.sovereign.worker', 'No connected computer supports this model format.') });
-        return;
+      // A lost acknowledgement is not a refusal. Check the original review
+      // instead of issuing another placement, even if the first reply is lost.
+      let state = 'starting';
+      try {
+        const response = await post('/store/sovereign/place', {
+          ...selection, ...(entry.requires_owner_approval ? { approve_owner_copy: true } : {}),
+        });
+        const result = await response.json();
+        if (signal.aborted) return;
+        const detail = result?.error?.message ?? result?.detail;
+        if (!response.ok && ['needs_vllm_gpu', 'no_compatible_worker'].includes(detail)) {
+          addToast({ type: 'error', message: t('downloads.sovereign.worker', 'No connected computer supports this model format.') });
+          return;
+        }
+        if (!response.ok && detail === 'model_store_host_unreachable') {
+          addToast({ type: 'error', message: t('downloads.sovereign.disconnected', 'Skulk can’t reach your Library. Check that its computer is online and connected to this cluster.') });
+          return;
+        }
+        if (!response.ok && response.status < 500 && detail !== 'start_unconfirmed') state = 'failed';
+        else if (response.ok && ['ready', 'failed'].includes(result?.state)) state = result.state;
+      } catch {
+        if (signal.aborted) return;
       }
-      if (!response.ok) throw new Error();
-      let state = result.state;
       while (state === 'starting') {
         await new Promise<void>(resolve => {
           const stop = () => { clearTimeout(timer); resolve(); };
-          const timer = setTimeout(() => { signal.removeEventListener('abort', stop); resolve(); }, reconnecting ? 5000 : 2000);
+          const timer = setTimeout(() => { signal.removeEventListener('abort', stop); resolve(); }, missedChecks ? 5000 : 2000);
           signal.addEventListener('abort', stop, { once: true });
         });
         if (signal.aborted) return;
@@ -890,13 +902,19 @@ function useSovereignLibrary(refresh: () => void, workerBackends: string) {
           if (signal.aborted) return;
           if (!['ready', 'failed', 'starting'].includes(next)) throw new Error();
           state = next;
-          reconnecting = false;
+          missedChecks = 0;
         } catch {
           // Losing contact does not cancel an accepted start. Retry only the
           // status read with the original ID, never the placement itself.
           if (signal.aborted) return;
-          if (!reconnecting) addToast({ type: 'info', message: t('downloads.sovereign.interrupted', 'Skulk is reconnecting to check whether the model is ready.') });
-          reconnecting = true;
+          // An undelivered request can never acquire a status. Release the
+          // controls without claiming failure or repeating the placement.
+          missedChecks += 1;
+          if (missedChecks >= 4) {
+            addToast({ type: 'info', message: t('downloads.sovereign.unconfirmed', 'Skulk couldn’t confirm whether {model} started. Check the Dashboard before trying again.', { model: entry.model_id }) });
+            return;
+          }
+          if (missedChecks === 1) addToast({ type: 'info', message: t('downloads.sovereign.interrupted', 'Skulk is reconnecting to check whether the model is ready.') });
         }
       }
       if (state !== 'ready') throw new Error();
