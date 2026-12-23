@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import os
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import anyio
 from foxlight_model_preservation import safefs
-from foxlight_model_preservation.models import PreservationError, TrustProfile
+from foxlight_model_preservation.models import (
+    Manifest,
+    PreservationError,
+    TrustProfile,
+)
 from foxlight_model_preservation.registry_proof import ProofMode
 from pydantic import TypeAdapter
 
@@ -17,13 +21,18 @@ from skulk.shared.models.model_cards import (
     add_to_card_cache,
     register_installed_card_record,
 )
-from skulk.store.installed_cards import read_installed_card, verify_installed_card
+from skulk.store.installed_cards import (
+    is_artifact_file,
+    read_installed_card,
+    verify_installed_card,
+)
 from skulk.store.model_store import (
     ModelStore,
     StoreModelEntry,
     StoreRegistryIndex,
 )
 from skulk.store.preservation import inspect_verified_manifest, read_recovery_metadata
+from skulk.store.preservation_closure import map_recovery_members
 from skulk.store.preservation_pmf import read_recovered_capture
 from skulk.utils.runtime_files import sync_directory
 
@@ -73,6 +82,7 @@ async def publish_recovered_home(
     review, projected = inspect_verified_manifest(original, manifest_id, mode)
     if set(review.members) != aliases or projected != base.model_card:
         raise PreservationError("prepared recovery differs from its signed projection")
+    require_signed_files(home, index, original, manifest_id, projected)
     custom_cards.mkdir(mode=0o700, parents=True, exist_ok=True)
     admission = custom_cards / (base.model_card.model_id.normalize() + ".toml")
     if admission.exists() or admission.is_symlink():
@@ -115,6 +125,61 @@ async def publish_recovered_home(
         if record is None:
             raise PreservationError("missing recovered record")
         register_installed_card_record(record)
+
+
+def require_signed_files(
+    home: Path,
+    index: StoreRegistryIndex,
+    manifest: Manifest,
+    manifest_id: str,
+    card: ModelCard,
+) -> None:
+    """Bind every prepared file to the signed copy, not only to its own record.
+
+    The installed records are unsigned, and a model prepared on another computer
+    brings its own. Hashing files against such a record alone would accept
+    altered weights that came with an equally altered record.
+
+    Args:
+        home: Prepared home whose files were already hashed against ``index``.
+        index: The home's own index.
+        manifest: The authenticated signed copy.
+        manifest_id: That copy's identity.
+        card: Model card projected from the signed copy.
+
+    Raises:
+        PreservationError: A file is missing, added or different, or a record
+            names another source, card or copy.
+    """
+    for item in map_recovery_members(manifest, card):
+        entry = index.entries[item.model_id]
+        record = entry.installed_card
+        signed = {
+            file.path: (file.size, file.sha256)
+            for file in item.member.files
+            if is_artifact_file(PurePosixPath(file.path))
+        }
+        folder = home / "model-store" / entry.store_path
+        present = {
+            path.relative_to(folder).as_posix()
+            for path in folder.rglob("*")
+            if not path.is_dir()
+            and is_artifact_file(PurePosixPath(path.relative_to(folder).as_posix()))
+        }
+        if (
+            record is None
+            or record.preservation is None
+            or record.preservation.manifest_id != manifest_id
+            or record.model_card != card
+            or record.artifact_role != item.role
+            or record.artifact_model_id != item.model_id
+            or record.artifact_repository != item.member.origin_repository
+            or record.artifact_revision != item.member.origin_revision
+            or {file.path: (file.size_bytes, file.sha256) for file in record.files}
+            != signed
+            or present != signed.keys()
+        ):
+            raise PreservationError("prepared recovery differs from its signed files")
 
 
 def validate_prepared_home(home: Path) -> None:

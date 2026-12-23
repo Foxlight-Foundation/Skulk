@@ -26,12 +26,18 @@ from fastapi import FastAPI, Request
 from skulk.api.library_store import PeerModelStore, create_library_store_router
 from skulk.api.main import API
 from skulk.shared.types.common import NodeId
-from skulk.store.installed_cards import verify_installed_card
+from skulk.store.installed_cards import (
+    build_file_manifest,
+    manifest_sha256,
+    verify_installed_card,
+    write_installed_card,
+)
 from skulk.store.library_choice import LibraryChoice, LibraryResolution
 from skulk.store.library_host import LibraryHost
 from skulk.store.library_store import (
     PreparedFile,
     Progress,
+    RestoreHandoff,
     StoreSnapshot,
     StoreView,
     fetch_prepared,
@@ -48,6 +54,7 @@ from skulk.store.preservation_contracts import (
 )
 from skulk.store.preservation_host import PreservationHost
 from skulk.store.preservation_journal import PreservationHostError
+from skulk.store.preservation_live import recovered_index, validate_prepared_home
 from skulk.store.tests.test_library_recovery import wait_job
 from skulk.store.tests.test_preservation_export import (
     Role,
@@ -251,6 +258,67 @@ async def test_save_then_restore_across_two_computers(
             path = both.store.get_store_path(entry.model_id)
             assert path is not None and entry.installed_card is not None
             assert verify_installed_card(path, entry.installed_card, verify_hashes=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["altered weights", "added file"])
+async def test_files_that_differ_from_the_signed_copy_are_never_published(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    async with cluster(tmp_path) as both:
+        model = next(
+            item
+            for item in (await (await both.owner()).page()).models
+            if item.model_id == "example/base"
+        )
+        saved = await both.run(
+            "preserve",
+            "save",
+            model_id=model.model_id,
+            generation_id=model.generation_id,
+        )
+        for entry in both.store.list_models():
+            _ = await asyncio.to_thread(both.store.delete_model, entry.model_id)
+        real = PeerModelStore.restore
+
+        def tamper(home: Path) -> None:
+            """Change the model and make its unsigned records agree."""
+            index = recovered_index(home)
+            entry = index.entries["example/base"]
+            record = entry.installed_card
+            assert record is not None
+            folder = home / "model-store" / entry.store_path
+            if change == "added file":
+                (folder / "modeling_extra.py").write_text("raise SystemExit")
+            else:
+                weights = max(record.files, key=lambda file: file.size_bytes)
+                data = bytearray((folder / weights.path).read_bytes())
+                data[-1] ^= 1
+                _ = (folder / weights.path).write_bytes(data)
+            files = build_file_manifest(folder)
+            record = record.model_copy(
+                update={"files": files, "manifest_sha256": manifest_sha256(files)}
+            )
+            write_installed_card(folder, record)
+            entries = {
+                **index.entries,
+                entry.model_id: entry.model_copy(update={"installed_card": record}),
+            }
+            _ = (home / "model-store" / "registry.json").write_text(
+                index.model_copy(update={"entries": entries}).model_dump_json()
+            )
+            validate_prepared_home(home)
+
+        async def altered(
+            peer: PeerModelStore, handoff: RestoreHandoff, progress: Progress
+        ) -> None:
+            tamper(handoff.home)
+            await real(peer, handoff, progress)
+
+        monkeypatch.setattr(PeerModelStore, "restore", altered)
+        restored = await both.run("recover", "restore", copy_id=saved.copy_id or "")
+        assert restored.state != "succeeded" and restored.error_code, restored
+        assert not both.store.list_models() and await cleaned(both)
 
 
 @pytest.mark.asyncio
