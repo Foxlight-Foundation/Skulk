@@ -421,12 +421,19 @@ def inspect_copy(copy: LibraryCopy, *, verify_files: bool) -> LibraryModel:
             raise PreservationError("selection_changed")
         manifest = read_capture(root, expected.manifest_id, copy.trust)
     admission = manifest
-    if len(manifest.members) == 1 and owner_current(copy):
-        from skulk.store.sovereign_legacy import (
-            project_missing_engines,
-            project_owner_capture,
-        )
+    from skulk.store.sovereign_legacy import (
+        lacks_engines,
+        project_missing_engines,
+        project_owner_capture,
+    )
 
+    # Ask the copy first: checking the owner's receipt reads the whole journal.
+    only = manifest.members[0] if len(manifest.members) == 1 else None
+    if (
+        only is not None
+        and (only.retained_card is None or lacks_engines(only))
+        and owner_current(copy)
+    ):
         unreadable = (
             TypeError,
             LookupError,
@@ -434,7 +441,7 @@ def inspect_copy(copy: LibraryCopy, *, verify_files: bool) -> LibraryModel:
             RecursionError,
             struct.error,
         )
-        if manifest.members[0].retained_card is None:
+        if only.retained_card is None:
             try:
                 admission = project_owner_capture(copy.store, manifest)
             except unreadable as error:

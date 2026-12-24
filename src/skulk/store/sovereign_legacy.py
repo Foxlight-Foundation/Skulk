@@ -89,6 +89,39 @@ def project_owner_capture(store: Path, manifest: Manifest) -> Manifest:
     return manifest.model_copy(update={"members": (projected,)})
 
 
+def lacks_engines(member: ManifestMember) -> bool:
+    """Say whether :func:`project_missing_engines` could help this member.
+
+    Reads only the card the copy carries, so a caller can skip dearer checks
+    for the ordinary copies that already name an engine.
+    """
+    return _card_without_engines(member) is not None
+
+
+def _card_without_engines(member: ManifestMember) -> ModelCardEnvelope | None:
+    """Return the owner's own signed card when it names no engine at all."""
+    if (
+        member.retained_card is None
+        or member.role != "base"
+        or member.dependencies
+        or member.intake.audience != "private"
+    ):
+        return None
+    try:
+        retained = load_retained_card(identity_json(member.retained_card))
+    except (ValueError, TypeError, LookupError, RecursionError):
+        return None
+    card = retained.envelope
+    if (
+        retained.registry_proof is not None
+        or card.artifact.bundle is None
+        or _engines(card)
+        or member.artifact_identity != card.artifact.bundle.bundle_id
+    ):
+        return None
+    return card
+
+
 def project_missing_engines(store: Path, manifest: Manifest) -> Manifest | None:
     """Fill in the engines of a copy that was saved before its model was known.
 
@@ -104,23 +137,8 @@ def project_missing_engines(store: Path, manifest: Manifest) -> Manifest | None:
     Its card differs from the signed one, so the owner approves it separately.
     """
     member = manifest.members[0]
-    if (
-        len(manifest.members) != 1
-        or member.retained_card is None
-        or member.role != "base"
-        or member.dependencies
-        or member.intake.audience != "private"
-    ):
-        return None
-    retained = load_retained_card(identity_json(member.retained_card))
-    signed = retained.envelope
-    bundle = signed.artifact.bundle
-    if (
-        retained.registry_proof is not None
-        or bundle is None
-        or _engines(signed)
-        or member.artifact_identity != bundle.bundle_id
-    ):
+    signed = _card_without_engines(member) if len(manifest.members) == 1 else None
+    if signed is None or (bundle := signed.artifact.bundle) is None:
         return None
     files = {item.path: item for item in member.files if item.path != NOTICE_PATH}
     # The signed card may name a small file by its Hub Git ID. The bundle's own

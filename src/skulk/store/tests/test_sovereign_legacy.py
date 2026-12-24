@@ -37,7 +37,7 @@ from foxlight_model_preservation.storage import (
 )
 from pydantic import JsonValue
 
-from skulk.store import sovereign_legacy
+from skulk.store import sovereign_legacy, sovereign_library
 from skulk.store.preservation_pmf import read_capture
 from skulk.store.sovereign_legacy import project_missing_engines, project_owner_capture
 from skulk.store.sovereign_library import LibraryCopy, inspect_copy
@@ -252,6 +252,24 @@ def test_a_copy_that_still_has_no_engine_is_listed_as_before(
     monkeypatch.setattr(sovereign_legacy, "project_missing_engines", unreadable)
     model = inspect_copy(copy, verify_files=False)
     assert not model.card.placement.compatible_backends
+
+
+def test_a_copy_that_names_an_engine_reads_the_owners_records_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Looking for missing engines adds no journal read to an ordinary copy."""
+    copy = _saved(tmp_path, change={"placement": {"compatible_backends": ["vllm-cuda"]}})
+    reads: list[LibraryCopy] = []
+
+    def owner_current(checked: LibraryCopy) -> bool:
+        reads.append(checked)
+        return True
+
+    monkeypatch.setattr(sovereign_library, "owner_current", owner_current)
+    model = inspect_copy(copy, verify_files=False)
+
+    assert model.card.placement.compatible_backends == {"vllm-cuda"}
+    assert len(reads) == 1
 
 
 async def test_the_engines_are_found_inside_an_event_loop_too(tmp_path: Path) -> None:
