@@ -11,6 +11,9 @@ This project records release notes here and mirrors public-facing notes in
 
 - Qwen FP8 models run with vLLM on NVIDIA GB10 machines such as the DGX Spark.
   They could not start there before.
+- A model that keeps failing to load is given up after three failed loads in a
+  row, with a reason. A large model that took minutes to fail was reloaded
+  forever and only ever showed as loading.
 - A reply no longer stops at 4,096 tokens when a request leaves out
   `max_tokens`. It can use the rest of the model's context window on MLX and
   llama.cpp server. Set `max_tokens` or `SKULK_MAX_OUTPUT_TOKENS` to keep a
@@ -41,6 +44,10 @@ This project records release notes here and mirrors public-facing notes in
   Linux node, which stages a verified, evictable copy from the Library. Nothing
   is downloaded again or added to the model store, and each copy you saved
   yourself needs your approval first.
+- A model saved before Skulk knew how to run it, such as GLM-4.7-Flash, can be
+  started once Skulk does, without saving it again. The saved copy is not
+  changed. Skulk asks you to approve it once. New saves of the 4-bit MLX
+  version of GLM-4.7-Flash are recognized from the start.
 - Image models in GGUF format saved from the registry can be started from the
   Library too, including copies that carry a draft model file. They were saved
   but left out of the **From Sovereign** list.
