@@ -16,6 +16,9 @@ This project records release notes here and mirrors public-facing notes in
 - llama.cpp server models reserve context as a reply grows. A reply that runs
   out of room ends with `finish_reason: "length"` instead of failing the other
   replies on that model.
+- A machine no longer drops out of its cluster without warning when several
+  elections happen within a few seconds. It kept looking healthy but ignored
+  every model start, stop and download until Skulk was restarted there.
 - The built-in chat stays responsive during long replies with code, and says
   when a reply reached a limit, with a **Continue** button.
 - Requests with tools stream their text and thinking from llama.cpp server and
