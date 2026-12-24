@@ -91,7 +91,7 @@ from skulk.shared.types.events import (
     TaskStatusUpdated,
 )
 from skulk.shared.types.memory import Memory
-from skulk.shared.types.profiling import MemoryUsage
+from skulk.shared.types.profiling import AcceleratorMetrics, MemoryUsage
 from skulk.shared.types.tasks import (
     LoadModel,
     Task,
@@ -155,6 +155,9 @@ _PORT_COLLISION_ATTEMPTS: Final = 3
 
 _ADDRESS_IN_USE_MARKER: Final = "Address already in use"
 """Marker identifying a lost port race in a failed server's log tail."""
+
+_DISABLED_KERNELS_ENV: Final = "VLLM_DISABLED_KERNELS"
+_GB10_BROKEN_KERNEL: Final = "CutlassFp8BlockScaledMMKernel"
 
 # --gpu-memory-utilization is the fraction of the GPU's memory vLLM may use for
 # weights, activations and KV cache. By default the runner sizes it to the
@@ -498,6 +501,62 @@ def _cuda_device_total() -> int | None:
     return total.value if total.value > 0 else None
 
 
+def _nvidia_accelerator() -> AcceleratorMetrics | None:
+    """NVML's view of the NVIDIA GPU, or ``None`` when there is none to read."""
+    from skulk.utils.info_gatherer.nvidia_gpu import (
+        has_nvidia_gpu,
+        load_nvml,
+        read_accelerator_metrics,
+    )
+
+    nvml = load_nvml()
+    if nvml is None or not has_nvidia_gpu(nvml):
+        return None
+    # No CUDA fallback: it would hold a CUDA context in this process for the
+    # instance's whole lifetime.
+    return read_accelerator_metrics(nvml, cuda_memory_info=lambda: None)
+
+
+def vllm_server_env(
+    base: Mapping[str, str], binary: str, resolved_backend: str | None
+) -> dict[str, str]:
+    """The environment ``vllm serve`` starts with.
+
+    The vllm CLI lives in its own venv; putting that venv's bin dir at the
+    front of ``PATH`` lets tools installed alongside it resolve (vLLM >= 0.24
+    shells out to ``ninja`` for FlashInfer JIT sampling kernels and dies at
+    engine init when it is absent).
+
+    On an NVIDIA GB10, vLLM's CUTLASS block-scaled FP8 kernel is switched off.
+    vLLM's CUDA 12.9 build selects it there, because it accepts the GPU, and it
+    then fails on its first call with ``cutlass_gemm_caller ... Error
+    Internal``, so no Qwen FP8 model could load (#939). vLLM falls back to its
+    Marlin FP8 kernel. A ``VLLM_DISABLED_KERNELS`` the operator set, even to
+    nothing, is left alone.
+
+    Args:
+        base: The environment to extend.
+        binary: The ``vllm`` executable being launched.
+        resolved_backend: The engine tag placement stamped on the shard.
+
+    Returns:
+        A new environment mapping; ``base`` is not changed.
+    """
+    environment = dict(base)
+    environment["PATH"] = (
+        f"{Path(binary).parent}{os.pathsep}{environment.get('PATH', '')}"
+    )
+    if (
+        _DISABLED_KERNELS_ENV not in environment
+        and sys.platform == "linux"
+        and not (resolved_backend or "").endswith("-rocm")
+    ):
+        nvidia = _nvidia_accelerator()
+        if nvidia is not None and is_gb10_accelerator(nvidia):
+            environment[_DISABLED_KERNELS_ENV] = _GB10_BROKEN_KERNEL
+    return environment
+
+
 def _device_memory_total(resolved_backend: str | None) -> int | None:
     """Total memory of the GPU this server runs on, or ``None`` when unreadable.
 
@@ -534,20 +593,9 @@ def _device_memory_total(resolved_backend: str | None) -> int | None:
     cuda_total = _cuda_device_total()
     if cuda_total is not None:
         return cuda_total
-    from skulk.utils.info_gatherer.nvidia_gpu import (
-        has_nvidia_gpu,
-        load_nvml,
-    )
-    from skulk.utils.info_gatherer.nvidia_gpu import (
-        read_accelerator_metrics as read_nvidia_accelerator_metrics,
-    )
-
-    nvml = load_nvml()
-    if nvml is None or not has_nvidia_gpu(nvml):
+    nvidia = _nvidia_accelerator()
+    if nvidia is None:
         return None
-    # No CUDA fallback: it would hold a CUDA context in this process for the
-    # instance's whole lifetime.
-    nvidia = read_nvidia_accelerator_metrics(nvml, cuda_memory_info=lambda: None)
     if nvidia.vram_total_bytes is not None and nvidia.vram_total_bytes > 0:
         return nvidia.vram_total_bytes
     if is_gb10_accelerator(nvidia):
@@ -1159,13 +1207,8 @@ class Runner(ServedConcurrentDispatch):
         logger.info(
             f"spawning vllm serve: {' '.join(args)} (log={self.server_log_path})"
         )
-        # The vllm CLI lives in its own venv; putting that venv's bin dir at
-        # the front of the child's PATH lets tools installed alongside it
-        # resolve (vLLM >= 0.24 shells out to `ninja` for FlashInfer JIT
-        # sampling kernels and dies at engine init when it is absent).
-        server_env = dict(os.environ)
-        server_env["PATH"] = (
-            f"{Path(binary).parent}{os.pathsep}{server_env.get('PATH', '')}"
+        server_env = vllm_server_env(
+            os.environ, binary, self.shard_metadata.resolved_backend
         )
         # start_new_session puts vllm serve at the head of its own process
         # group, so teardown can signal the WHOLE group: vLLM spawns its

@@ -506,7 +506,12 @@ or installable managed GPU runtime (`vllm-cuda` / `vllm-rocm`), and a
 card opts in through `compatible_backends`. Because the right engine now depends on
 the GPU *generation* (FP4 support and all), each node also reports its GPU compute
 capability in telemetry, so placement can eventually route a model to the metal
-that serves it best. Unlike the in-process MLX batch loop, the vLLM runner creates
+that serves it best. One launch setting already depends on the GPU: on an NVIDIA
+GB10 (DGX Spark class) the runner starts vLLM with `VLLM_DISABLED_KERNELS` set to
+`CutlassFp8BlockScaledMMKernel`, because vLLM's CUDA 12.9 build picks that FP8
+routine there and it fails on its first call; vLLM then uses another one. Other
+GPUs keep every routine, and a value you set on the node yourself is used as is.
+Unlike the in-process MLX batch loop, the vLLM runner creates
 concurrency by keeping several proxied generations in flight at once (one streaming
 HTTP request per worker thread, bounded by `SKULK_VLLM_MAX_CONCURRENT_REQUESTS`) so
 the server actually *sees* concurrent requests and its continuous batching engages;

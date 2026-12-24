@@ -9,6 +9,8 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [2.6.0] - 2026-12-22
 
+- Qwen FP8 models run with vLLM on NVIDIA GB10 machines such as the DGX Spark.
+  They could not start there before.
 - A model that keeps failing to load is given up after three failed loads in a
   row, with a reason. A large model that took minutes to fail was reloaded
   forever and only ever showed as loading.
