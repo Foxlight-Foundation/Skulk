@@ -9,6 +9,9 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [2.6.0] - 2026-12-22
 
+- A model that keeps failing to load is given up after three failed loads in a
+  row, with a reason. A large model that took minutes to fail was reloaded
+  forever and only ever showed as loading.
 - A reply no longer stops at 4,096 tokens when a request leaves out
   `max_tokens`. It can use the rest of the model's context window on MLX and
   llama.cpp server. Set `max_tokens` or `SKULK_MAX_OUTPUT_TOKENS` to keep a
