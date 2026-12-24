@@ -9,6 +9,8 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [2.6.0] - 2026-12-22
 
+- Qwen FP8 models run with vLLM on NVIDIA GB10 machines such as the DGX Spark.
+  They could not start there before.
 - A reply no longer stops at 4,096 tokens when a request leaves out
   `max_tokens`. It can use the rest of the model's context window on MLX and
   llama.cpp server. Set `max_tokens` or `SKULK_MAX_OUTPUT_TOKENS` to keep a

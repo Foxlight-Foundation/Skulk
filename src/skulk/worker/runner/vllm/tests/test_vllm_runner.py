@@ -43,6 +43,7 @@ from skulk.worker.runner.vllm.runner import (
     resolve_gpu_memory_utilization,
     vllm_generation_kwargs,
     vllm_reasoning_overrides,
+    vllm_server_env,
 )
 from skulk.worker.runner.vllm.runner import (
     Runner as VllmRunner,
@@ -651,6 +652,60 @@ def test_device_total_uses_host_memory_on_a_gb10(
         lambda: SimpleNamespace(total=_GB10_TOTAL),
     )
     assert _device_memory_total("vllm-cuda") == _GB10_TOTAL
+
+
+_GB10 = AcceleratorMetrics(
+    vendor="nvidia", name="NVIDIA GB10", compute_capability="12.1"
+)
+
+
+def test_a_gb10_starts_vllm_without_the_kernel_that_fails_there(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """vLLM picks its CUTLASS FP8 kernel on a GB10 and dies on the first call."""
+    _patch_nvidia(monkeypatch, _GB10)
+    base = {"PATH": "/usr/bin"}
+
+    environment = vllm_server_env(base, "/venv/bin/vllm", "vllm-cuda")
+
+    assert environment["VLLM_DISABLED_KERNELS"] == "CutlassFp8BlockScaledMMKernel"
+    assert environment["PATH"].split(":") == ["/venv/bin", "/usr/bin"]
+    assert base == {"PATH": "/usr/bin"}
+
+
+@pytest.mark.parametrize("chosen", ["", "MarlinFP8ScaledMMLinearKernel"])
+def test_an_operators_kernel_choice_is_kept_on_a_gb10(
+    monkeypatch: pytest.MonkeyPatch, chosen: str
+) -> None:
+    _patch_nvidia(monkeypatch, _GB10)
+
+    environment = vllm_server_env(
+        {"VLLM_DISABLED_KERNELS": chosen}, "/venv/bin/vllm", "vllm-cuda"
+    )
+
+    assert environment["VLLM_DISABLED_KERNELS"] == chosen
+
+
+@pytest.mark.parametrize(
+    ("name", "capability", "backend"),
+    [
+        ("NVIDIA GeForce RTX 5090", "12.0", "vllm-cuda"),
+        ("NVIDIA A100-SXM4-80GB", "8.0", "vllm-cuda"),
+        ("NVIDIA GB10", "12.1", "vllm-rocm"),
+    ],
+)
+def test_other_gpus_keep_every_kernel(
+    monkeypatch: pytest.MonkeyPatch, name: str, capability: str, backend: str
+) -> None:
+    """The kernel works, and is faster, on the GPUs it was built for."""
+    _patch_nvidia(
+        monkeypatch,
+        AcceleratorMetrics(
+            vendor="nvidia", name=name, compute_capability=capability
+        ),
+    )
+
+    assert "VLLM_DISABLED_KERNELS" not in vllm_server_env({}, "/v/vllm", backend)
 
 
 def test_device_total_is_unknown_without_a_memory_figure(
