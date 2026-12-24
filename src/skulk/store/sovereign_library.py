@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import shutil
@@ -420,23 +421,29 @@ def inspect_copy(copy: LibraryCopy, *, verify_files: bool) -> LibraryModel:
             raise PreservationError("selection_changed")
         manifest = read_capture(root, expected.manifest_id, copy.trust)
     admission = manifest
-    if (
-        len(manifest.members) == 1
-        and manifest.members[0].retained_card is None
-        and owner_current(copy)
-    ):
-        from skulk.store.sovereign_legacy import project_owner_capture
+    if len(manifest.members) == 1 and owner_current(copy):
+        from skulk.store.sovereign_legacy import (
+            project_missing_engines,
+            project_owner_capture,
+        )
 
-        try:
-            admission = project_owner_capture(copy.store, manifest)
-        except (
+        unreadable = (
             TypeError,
             LookupError,
             OverflowError,
             RecursionError,
             struct.error,
-        ) as error:
-            raise PreservationError("explicit_admission_required") from error
+        )
+        if manifest.members[0].retained_card is None:
+            try:
+                admission = project_owner_capture(copy.store, manifest)
+            except unreadable as error:
+                raise PreservationError("explicit_admission_required") from error
+        else:
+            # A copy that still cannot be placed keeps its signed card, and with
+            # it the ordinary explanation that no machine can run it.
+            with contextlib.suppress(ValueError, *unreadable):
+                admission = project_missing_engines(copy.store, manifest) or manifest
     report, card = inspect_verified_manifest(admission, expected.manifest_id, "fresh")
     root_member = next(
         m for m in manifest.members if m.member_id == manifest.root_member
