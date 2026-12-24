@@ -386,3 +386,12 @@ application logic in the plugin and use Skulk APIs for compute and model jobs,
 as Video Studio does. Distribution of an individual plugin does not imply that
 its source or all authoring tools are public; obtain the applicable SDK and
 release tooling through the publisher's supported developer channel.
+
+For standalone non-inference Capability Nodes and client-server App Nodes that
+join a Skulk cluster directly over unicast mutual-TLS Zenoh (`PROVIDER_RPC` and
+`PROVIDER_DATA`, `participation="capability"`, `api_available=false`) in Rust,
+Node.js/TypeScript, or Python without bundling an inference runtime, see the
+[Node & App SDK documentation](https://developers.foxlight.ai/build/node-sdk/)
+and the [`skulk-node-sdk` repository](https://github.com/Foxlight-Foundation/skulk-node-sdk).
+For managed child plugins installed and supervised inside Skulk, see the
+[Capability SDK documentation](https://developers.foxlight.ai/build/sdk/).
