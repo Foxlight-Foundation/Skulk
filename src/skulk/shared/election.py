@@ -157,13 +157,20 @@ class Election:
             logger.info("Election shutdown")
 
     async def elect(self, em: ElectionMessage) -> None:
-        """Publish the selected session and retain its vote for late-round repair."""
+        """Publish the selected session and retain its vote for late-round repair.
+
+        Adopting the session and announcing it are one step. A campaign runs in
+        a cancel scope, and an ordinary ``send`` can be cancelled before it
+        delivers. The change of master would then be recorded but never
+        announced, every later round would report the same master, and the node
+        would follow its old session until it restarted.
+        """
         logger.debug(f"Electing: {em}")
         is_new_master = em.proposed_session != self.current_session
         self.current_session = em.proposed_session
         self._completed_election = em
         logger.debug(f"Current session: {self.current_session}")
-        await self._er_sender.send(
+        self._er_sender.send_nowait(
             ElectionResult(
                 won_clock=em.clock,
                 session_id=em.proposed_session,
@@ -369,6 +376,14 @@ class Election:
         if self._campaign_done:
             logger.info("Waiting for other campaign to finish")
             await self._campaign_done.wait()
+
+        if candidates is not self._candidates:
+            # A newer round started before this one registered its cancel scope,
+            # so nothing could cancel it. It must not go on to elect: it may
+            # hold only this node's own vote, and would make the node its own
+            # master beside the real one.
+            logger.debug(f"Election {clock} superseded before it started")
+            return
 
         done = Event()
         self._campaign_done = done
