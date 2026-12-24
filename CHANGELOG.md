@@ -48,6 +48,9 @@ This project records release notes here and mirrors public-facing notes in
   started once Skulk does, without saving it again. The saved copy is not
   changed. Skulk asks you to approve it once. New saves of the 4-bit MLX
   version of GLM-4.7-Flash are recognized from the start.
+- Saved models whose publisher ships the weights twice, such as Mistral Small,
+  can be started: Skulk loads the numbered parts and leaves the second set in
+  the Library. Saved models in ordinary safetensors format can run with vLLM.
 - Image models in GGUF format saved from the registry can be started from the
   Library too, including copies that carry a draft model file. They were saved
   but left out of the **From Sovereign** list.
