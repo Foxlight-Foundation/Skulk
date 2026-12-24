@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -74,12 +75,50 @@ def _with_older_card(
     )
 
 
+def _tensors(tensors: dict[str, list[int]], fmt: str = "pt") -> bytes:
+    """Build a small file of BF16 tensors with these names and shapes."""
+    header: dict[str, object] = {"__metadata__": {"format": fmt}}
+    offset = 0
+    for name, shape in tensors.items():
+        end = offset + 2 * math.prod(shape)
+        header[name] = {"dtype": "BF16", "shape": shape, "data_offsets": [offset, end]}
+        offset = end
+    encoded = json.dumps(header).encode()
+    return len(encoded).to_bytes(8, "little") + encoded + bytes(offset)
+
+
+_Q, _K = (
+    "model.layers.0.self_attn.q_proj.weight",
+    "model.layers.0.self_attn.k_proj.weight",
+)
+_PARTS = ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors")
+_WHOLE = "consolidated.safetensors"
+
+
+def _published_twice() -> dict[str, bytes]:
+    """Return the weights as Mistral publishes them: in parts and as one file."""
+    return {
+        _PARTS[0]: _tensors({_Q: [8, 16]}),
+        _PARTS[1]: _tensors({_K: [4, 16]}),
+        "model.safetensors.index.json": json.dumps(
+            {"metadata": {}, "weight_map": {_Q: _PARTS[0], _K: _PARTS[1]}}
+        ).encode(),
+        _WHOLE: _tensors(
+            {
+                "layers.0.attention.wk.weight": [4, 16],
+                "layers.0.attention.wq.weight": [8, 16],
+            }
+        ),
+    }
+
+
 def _saved(
     tmp_path: Path,
     *,
     fmt: str = "mlx",
     code: bool = False,
     change: dict[str, JsonValue] | None = None,
+    weights: dict[str, bytes] | None = None,
 ) -> LibraryCopy:
     home = tmp_path / "home"
     private_directory(home)
@@ -98,6 +137,8 @@ def _saved(
         "torch_dtype": "float16",
         "quantization_config": {"quant_method": "mlx", "bits": 4, "group_size": 64},
     }
+    if weights is not None:
+        del config["quantization_config"]
     if code:
         config["auto_map"] = {"AutoModelForCausalLM": "model.Custom"}
     header = json.dumps(
@@ -110,10 +151,11 @@ def _saved(
             },
         }
     ).encode()
-    bodies = {
-        "config.json": json.dumps(config).encode(),
-        "model.safetensors": len(header).to_bytes(8, "little") + header + bytes(1024),
-    }
+    bodies = {"config.json": json.dumps(config).encode()} | (
+        {"model.safetensors": len(header).to_bytes(8, "little") + header + bytes(1024)}
+        if weights is None
+        else weights
+    )
     for path, body in bodies.items():
         (source / path).write_bytes(body)
     (source / NOTICE_PATH).write_bytes(NOTICE)
@@ -203,6 +245,52 @@ def test_legacy_requires_an_exact_hub_selection_and_original_notice(
             )
 
 
+def test_weights_published_twice_run_from_the_parts(tmp_path: Path) -> None:
+    copy = _saved(tmp_path, weights=_published_twice())
+    before = {p: p.read_bytes() for p in copy.store.rglob("*") if p.is_file()}
+
+    model = inspect_copy(copy, verify_files=True)
+
+    paths = {path for path, _, _ in model.files}
+    assert set(_PARTS) <= paths and _WHOLE not in paths
+    assert "vllm-cuda" in model.card.placement.compatible_backends
+    assert "mlx" not in model.card.placement.compatible_backends
+    assert model.card.is_custom and not model.card.trust_remote_code
+    # The copy keeps both sets, exactly as they were signed.
+    assert {p: p.read_bytes() for p in copy.store.rglob("*") if p.is_file()} == before
+
+
+def test_ordinary_weights_run_without_an_mlx_declaration(tmp_path: Path) -> None:
+    weights = {"model.safetensors": _tensors({_Q: [8, 16], _K: [4, 16]})}
+    model = inspect_copy(_saved(tmp_path, weights=weights), verify_files=True)
+    assert "vllm-cuda" in model.card.placement.compatible_backends
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        # The single file holds something the parts do not.
+        {_WHOLE: _tensors({"wq": [8, 16], "wk": [4, 16], "vision": [2, 2]})},
+        {_WHOLE: _tensors({"wq": [8, 16], "wk": [2, 16]})},
+        # The index does not account for every tensor or every other file.
+        {
+            "model.safetensors.index.json": json.dumps(
+                {"metadata": {}, "weight_map": {_Q: _PARTS[0]}}
+            ).encode()
+        },
+        {"extra.safetensors": _tensors({"extra": [2, 2]})},
+        # Some parts say MLX and some do not.
+        {_PARTS[0]: _tensors({_Q: [8, 16]}, "mlx")},
+    ],
+)
+def test_two_sets_of_weights_that_differ_stay_refused(
+    tmp_path: Path, change: dict[str, bytes]
+) -> None:
+    copy = _saved(tmp_path, weights=_published_twice() | change)
+    with pytest.raises(ValueError):
+        inspect_copy(copy, verify_files=False)
+
+
 _NO_ENGINES: dict[str, JsonValue] = {"placement": {"compatible_backends": []}}
 
 
@@ -258,7 +346,9 @@ def test_a_copy_that_names_an_engine_reads_the_owners_records_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Looking for missing engines adds no journal read to an ordinary copy."""
-    copy = _saved(tmp_path, change={"placement": {"compatible_backends": ["vllm-cuda"]}})
+    copy = _saved(
+        tmp_path, change={"placement": {"compatible_backends": ["vllm-cuda"]}}
+    )
     reads: list[LibraryCopy] = []
 
     def owner_current(checked: LibraryCopy) -> bool:

@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
 from foxlight_card_compiler.canonical import canonical_card_bytes
-from foxlight_card_compiler.domain import ArtifactBundleFile
+from foxlight_card_compiler.domain import ArtifactBundleFile, DiscoveryObservation
 from foxlight_card_compiler.snapshot import (
     Snapshot,
     compile_selection,
@@ -67,16 +68,22 @@ def project_owner_capture(store: Path, manifest: Manifest) -> Manifest:
     )
     if member.artifact_identity != recipe.members[0].artifact_identity:
         raise PreservationError("selection_changed")
-    card, declared_mlx = _compile(store, manifest, member, files, {})
-    # Older copies lack Hub library tags. Require an explicit, consistent
-    # MLX declaration in every shard. Never infer it from a repository name.
-    tensors = {name for name in files if name.lower().endswith(".safetensors")}
-    if tensors and (
-        not declared_mlx or any(p.lower().endswith(".gguf") for p in files)
-    ):
-        raise PreservationError("explicit_admission_required")
+    card, mlx = _compile(store, manifest, member, files, {})
     bundle = card.artifact.bundle
-    if bundle is None or card.artifact.format not in {"mlx", "gguf"}:
+    tensors = {
+        item.path
+        for item in (bundle.files if bundle else ())
+        if item.path.lower().endswith(".safetensors")
+    }
+    # Older copies lack Hub library tags. Call a copy MLX only when every shard
+    # says so. Never infer it from a repository name. Ordinary tensors are fine
+    # as they are, once the compiler knows an engine that reads them.
+    allowed = {
+        "mlx": bool(tensors) and tensors <= mlx,
+        "gguf": not any(p.lower().endswith(".safetensors") for p in files),
+        "safetensors": tensors.isdisjoint(mlx) and bool(_engines(card)),
+    }.get(card.artifact.format, False)
+    if bundle is None or not allowed:
         raise PreservationError("explicit_admission_required")
     projected = member.model_copy(
         update={
@@ -202,16 +209,66 @@ def _engines(card: ModelCardEnvelope) -> JsonValue:
     return placement.get("compatible_backends") if isinstance(placement, dict) else None
 
 
+type _Headers = Mapping[str, Mapping[str, Mapping[str, JsonValue]]]
+"""Per tensor file: tensor name to its type and shape."""
+
+
+def _layouts(headers: _Headers, names: set[str]) -> list[str]:
+    """Return the type and shape of every tensor in these files, in one order."""
+    return sorted(
+        f"{tensor['dtype']} {tensor['shape']}"
+        for name in names
+        for tensor in headers[name].values()
+    )
+
+
+def _second_copy(observation: DiscoveryObservation) -> set[str]:
+    """Name the file that repeats weights an index already lists in parts.
+
+    Mistral publishes the same weights twice: in numbered parts with an index,
+    which every engine here loads, and as ``consolidated.safetensors`` for its
+    own tools. The second file is left out only when the index accounts for
+    every other tensor file, those files hold exactly the tensors it names, and
+    both sets agree on the type and shape of every tensor. Anything else stays
+    an ambiguous selection, which the compiler refuses.
+    """
+    second = "consolidated.safetensors"
+    read = cast(
+        "Mapping[str, Mapping[str, object]]", observation.metadata["artifact_headers"]
+    )
+    headers = {
+        name: cast("Mapping[str, Mapping[str, JsonValue]]", header["tensors"])
+        for name, header in read.items()
+        if header.get("kind") == "safetensors"
+    }
+    parts = set(headers) - {second}
+    documents = cast(
+        "Mapping[str, Mapping[str, JsonValue]]",
+        observation.metadata["bundle_documents"],
+    )
+    weights = documents.get("model.safetensors.index.json", {}).get("weight_map")
+    if (
+        second not in headers
+        or not parts
+        or not isinstance(weights, dict)
+        or {(tensor, name) for name in parts for tensor in headers[name]}
+        != set(weights.items())
+        or _layouts(headers, parts) != _layouts(headers, {second})
+    ):
+        return set()
+    return {second}
+
+
 def _compile(
     store: Path,
     manifest: Manifest,
     member: ManifestMember,
     files: dict[str, FileIdentity],
     object_ids: dict[str, str],
-) -> tuple[ModelCardEnvelope, bool]:
+) -> tuple[ModelCardEnvelope, set[str]]:
     """Compile a card from a copy's own files.
 
-    Also say whether every tensor file declares itself to be in MLX format.
+    Also name the tensor files that declare themselves to be in MLX format.
     """
     snapshot = Snapshot(
         member.origin_repository,
@@ -250,8 +307,15 @@ def _compile(
             return data
 
         observation = _finish(observe_selection(snapshot, selected, read))
-    declared_mlx = bool(tensors) and mlx == tensors
-    if declared_mlx:
+        if repeated := _second_copy(observation):
+            selected -= repeated
+            tensors -= repeated
+            snapshot = replace(
+                snapshot,
+                files=tuple(f for f in snapshot.files if f.path not in repeated),
+            )
+            observation = _finish(observe_selection(snapshot, selected, read))
+    if tensors and tensors <= mlx:
         observation.metadata["library_name"] = "mlx"
     card = load_card(canonical_card_bytes(compile_selection(observation, selected)))
-    return card, declared_mlx
+    return card, mlx
