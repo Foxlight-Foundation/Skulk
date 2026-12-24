@@ -252,3 +252,8 @@ def test_a_copy_that_still_has_no_engine_is_listed_as_before(
     monkeypatch.setattr(sovereign_legacy, "project_missing_engines", unreadable)
     model = inspect_copy(copy, verify_files=False)
     assert not model.card.placement.compatible_backends
+
+
+async def test_the_engines_are_found_inside_an_event_loop_too(tmp_path: Path) -> None:
+    copy = _saved(tmp_path, change=_NO_ENGINES)
+    assert inspect_copy(copy, verify_files=False).card.placement.compatible_backends

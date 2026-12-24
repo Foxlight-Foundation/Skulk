@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
+from collections.abc import Coroutine
 from pathlib import Path
+from typing import cast
 
 from foxlight_card_compiler.canonical import canonical_card_bytes
 from foxlight_card_compiler.domain import ArtifactBundleFile
@@ -161,6 +162,22 @@ def project_missing_engines(store: Path, manifest: Manifest) -> Manifest | None:
     return manifest.model_copy(update={"members": (projected,)})
 
 
+def _finish[Result](work: Coroutine[object, object, Result]) -> Result:
+    """Run a coroutine whose reads never wait, with or without an event loop.
+
+    The compiler only awaits the reader it is given, and a saved copy is read
+    directly, so the work completes in one step. Callers may already be inside
+    an event loop, where ``asyncio.run`` is refused.
+    """
+    try:
+        work.send(None)
+    except StopIteration as done:
+        return cast("Result", done.value)
+    finally:
+        work.close()
+    raise RuntimeError("the card compiler waited for something else")
+
+
 def _engines(card: ModelCardEnvelope) -> JsonValue:
     """Return the engine list a card carries, empty or absent alike as falsy."""
     placement = card.card.get("placement")
@@ -214,7 +231,7 @@ def _compile(
                     mlx.add(path)
             return data
 
-        observation = asyncio.run(observe_selection(snapshot, selected, read))
+        observation = _finish(observe_selection(snapshot, selected, read))
     declared_mlx = bool(tensors) and mlx == tensors
     if declared_mlx:
         observation.metadata["library_name"] = "mlx"

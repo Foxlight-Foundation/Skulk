@@ -442,7 +442,7 @@ def inspect_copy(copy: LibraryCopy, *, verify_files: bool) -> LibraryModel:
         else:
             # A copy that still cannot be placed keeps its signed card, and with
             # it the ordinary explanation that no machine can run it.
-            with contextlib.suppress(ValueError, *unreadable):
+            with contextlib.suppress(ValueError, OSError, *unreadable):
                 admission = project_missing_engines(copy.store, manifest) or manifest
     report, card = inspect_verified_manifest(admission, expected.manifest_id, "fresh")
     root_member = next(
