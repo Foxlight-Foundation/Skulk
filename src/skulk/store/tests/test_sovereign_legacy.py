@@ -8,6 +8,12 @@ from pathlib import Path
 
 import pytest
 from foxlight_model_preservation.archives import verify_archive
+from foxlight_model_preservation.assurance import load_retained_card, retain_card
+from foxlight_model_preservation.cards import (
+    ModelCardEnvelope,
+    card_identity,
+    identity_json,
+)
 from foxlight_model_preservation.local_host.owner import Copy, Journal
 from foxlight_model_preservation.local_host.selection import (
     NOTICE,
@@ -15,7 +21,13 @@ from foxlight_model_preservation.local_host.selection import (
     hub_recipe,
 )
 from foxlight_model_preservation.local_host.skulk_link import selection
-from foxlight_model_preservation.models import PreservationError
+from foxlight_model_preservation.models import (
+    Manifest,
+    PreservationError,
+    Recipe,
+    RecipeMember,
+    TrustProfile,
+)
 from foxlight_model_preservation.signing import create_key, encode_record, load_key
 from foxlight_model_preservation.storage import (
     directory,
@@ -23,14 +35,52 @@ from foxlight_model_preservation.storage import (
     object_path,
     pack,
 )
+from pydantic import JsonValue
 
+from skulk.store import sovereign_legacy, sovereign_library
 from skulk.store.preservation_pmf import read_capture
-from skulk.store.sovereign_legacy import project_owner_capture
+from skulk.store.sovereign_legacy import project_missing_engines, project_owner_capture
 from skulk.store.sovereign_library import LibraryCopy, inspect_copy
 from skulk.utils.runtime_files import private_directory, write_private
 
 
-def _saved(tmp_path: Path, *, fmt: str = "mlx", code: bool = False) -> LibraryCopy:
+def _with_older_card(
+    recipe: Recipe,
+    source: Path,
+    draft: Path,
+    key: Path,
+    trust: TrustProfile,
+    change: dict[str, JsonValue],
+) -> RecipeMember:
+    """Attach the card an older compiler signed: today's card with ``change``."""
+    manifest_id = pack(recipe, {"base": source}, draft, (load_key(key, None),))
+    with directory(draft) as root:
+        manifest = read_capture(root, manifest_id, trust)
+    (member,) = project_owner_capture(draft, manifest).members
+    card = load_retained_card(identity_json(member.retained_card)).envelope
+    document = card.model_dump(mode="json", exclude={"card_id"}) | {
+        "card": card.card | change,
+        "artifact": card.artifact.model_dump(mode="json") | {"format": "safetensors"},
+    }
+    document["card_id"] = card_identity(document)
+    signed = ModelCardEnvelope.model_validate_json(identity_json(document))
+    return recipe.members[0].model_copy(
+        update={
+            "artifact_identity": member.artifact_identity,
+            "loader_root": member.loader_root,
+            "format": "safetensors",
+            "retained_card": retain_card(signed).model_dump(mode="json"),
+        }
+    )
+
+
+def _saved(
+    tmp_path: Path,
+    *,
+    fmt: str = "mlx",
+    code: bool = False,
+    change: dict[str, JsonValue] | None = None,
+) -> LibraryCopy:
     home = tmp_path / "home"
     private_directory(home)
     source = tmp_path / "files"
@@ -73,6 +123,11 @@ def _saved(tmp_path: Path, *, fmt: str = "mlx", code: bool = False) -> LibraryCo
         {k: (len(v), hashlib.sha256(v).hexdigest()) for k, v in bodies.items()},
         task="text-generation",
     )
+    if change is not None:
+        member = _with_older_card(
+            recipe, source, tmp_path / "draft", key, trust, change
+        )
+        recipe = recipe.model_copy(update={"members": (member,)})
     store = tmp_path / "archive"
     manifest_id = pack(recipe, {"base": source}, store, (load_key(key, None),))
     archive = verify_archive(store, manifest_id, trust)
@@ -146,3 +201,77 @@ def test_legacy_requires_an_exact_hub_selection_and_original_notice(
             project_owner_capture(
                 copy.store, manifest.model_copy(update={"members": (changed,)})
             )
+
+
+_NO_ENGINES: dict[str, JsonValue] = {"placement": {"compatible_backends": []}}
+
+
+def test_a_copy_saved_before_its_model_was_known_gets_its_engines(
+    tmp_path: Path,
+) -> None:
+    copy = _saved(tmp_path, change=_NO_ENGINES)
+    before = {p: p.read_bytes() for p in copy.store.rglob("*") if p.is_file()}
+
+    model = inspect_copy(copy, verify_files=True)
+
+    assert "mlx" in model.card.placement.compatible_backends
+    assert model.card.is_custom and model.card.registry_card_id is None
+    assert {p: p.read_bytes() for p in copy.store.rglob("*") if p.is_file()} == before
+    # Another owner's receipt is never enough to work out new facts.
+    assert copy.home
+    write_private(copy.home / "journal.json", encode_record(Journal()))
+    with pytest.raises(PreservationError):
+        inspect_copy(copy, verify_files=False)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"placement": {"compatible_backends": ["vllm-cuda"]}},
+        _NO_ENGINES | {"tasks": ["TextEmbedding"]},
+        _NO_ENGINES | {"trust_remote_code": True},
+    ],
+)
+def test_a_signed_card_that_disagrees_keeps_its_own_facts(
+    tmp_path: Path, change: dict[str, JsonValue]
+) -> None:
+    copy = _saved(tmp_path, change=change)
+    with directory(copy.store) as root:
+        manifest = read_capture(root, copy.identity.manifest_id, copy.trust)
+    assert project_missing_engines(copy.store, manifest) is None
+
+
+def test_a_copy_that_still_has_no_engine_is_listed_as_before(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    copy = _saved(tmp_path, change=_NO_ENGINES)
+
+    def unreadable(_store: Path, _manifest: Manifest) -> None:
+        raise PreservationError("explicit_admission_required")
+
+    monkeypatch.setattr(sovereign_legacy, "project_missing_engines", unreadable)
+    model = inspect_copy(copy, verify_files=False)
+    assert not model.card.placement.compatible_backends
+
+
+def test_a_copy_that_names_an_engine_reads_the_owners_records_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Looking for missing engines adds no journal read to an ordinary copy."""
+    copy = _saved(tmp_path, change={"placement": {"compatible_backends": ["vllm-cuda"]}})
+    reads: list[LibraryCopy] = []
+
+    def owner_current(checked: LibraryCopy) -> bool:
+        reads.append(checked)
+        return True
+
+    monkeypatch.setattr(sovereign_library, "owner_current", owner_current)
+    model = inspect_copy(copy, verify_files=False)
+
+    assert model.card.placement.compatible_backends == {"vllm-cuda"}
+    assert len(reads) == 1
+
+
+async def test_the_engines_are_found_inside_an_event_loop_too(tmp_path: Path) -> None:
+    copy = _saved(tmp_path, change=_NO_ENGINES)
+    assert inspect_copy(copy, verify_files=False).card.placement.compatible_backends

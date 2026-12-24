@@ -39,6 +39,9 @@ This project records release notes here and mirrors public-facing notes in
   Linux node, which stages a verified, evictable copy from the Library. Nothing
   is downloaded again or added to the model store, and each copy you saved
   yourself needs your approval first.
+- A model saved before Skulk knew how to run it, such as GLM-4.7-Flash, can be
+  started once Skulk does, without saving it again. The saved copy is not
+  changed. Skulk asks you to approve it once.
 - Image models in GGUF format saved from the registry can be started from the
   Library too, including copies that carry a draft model file. They were saved
   but left out of the **From Sovereign** list.
