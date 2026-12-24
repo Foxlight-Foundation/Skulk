@@ -208,14 +208,11 @@ async def test_stalled_probe_is_bounded_and_close_retains_journal_owner(
         assert not next(
             item for item in page.locations if item.location_id == location.location_id
         ).reachable
-        assert next(
-            item for item in page.locations if item.location_id == "device"
-        ).reachable
+        # Only the stalled drive is listed; nothing stands in for it.
+        assert len(page.locations) == 1
         for _ in range(3):
             later = await asyncio.wait_for(host.page(), 2)
-            assert next(
-                item for item in later.locations if item.location_id == "device"
-            ).reachable
+            assert later.locations == page.locations
         assert calls == 1  # Repeated reads reuse the one outstanding NAS probe.
         closing = asyncio.create_task(host.close())
         await asyncio.sleep(0.03)
@@ -272,7 +269,8 @@ async def test_cancelled_setup_retains_ownership_until_actual_write_finishes(
         # The original response can be lost, but its exact committed enrollment
         # remains observable and no filesystem effect continues ownerless.
         page = await host.page()
-        assert len(page.locations) == 2 and not page.jobs
+        assert len(page.locations) == 1 and not page.jobs
+        assert host.journal.setting("location:device") is not None
         assert all(location.reachable for location in page.locations)
         assert (archive / "archive-trust.json").is_file()
     finally:

@@ -879,7 +879,7 @@ function useSovereignLibrary(refresh: () => void, workerBackends: string) {
           addToast({ type: 'error', message: t('downloads.sovereign.worker', 'No connected computer supports this model format.') });
           return;
         }
-        if (!response.ok && detail === 'model_store_host_unreachable') {
+        if (!response.ok && detail === 'library_host_unreachable') {
           addToast({ type: 'error', message: t('downloads.sovereign.disconnected', 'Skulk can’t reach your Library. Check that its computer is online and connected to this cluster.') });
           return;
         }

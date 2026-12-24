@@ -43,6 +43,8 @@ _BODYLESS_MUTATIONS = {
     ("POST", "/v1/cancel/{command_id}"),
     ("POST", "/onboarding"),
     ("POST", "/store/reconciliation/rescan"),
+    # Read with its own size limit; the body is an internal fleet contract.
+    ("POST", "/store/internal/library-restores"),
     ("POST", "/admin/restart"),
     # Turning phone pairing on needs no input: the node generates every secret.
     ("POST", "/v1/auth/remote-pairing"),

@@ -81,8 +81,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, AsyncIterator, Callable, TypeVar, cast, final
 from urllib.parse import quote, urlencode
 
-import aiofiles
-import aiofiles.os as aios
 import aiohttp
 from loguru import logger
 
@@ -125,6 +123,7 @@ from skulk.store.staging_eviction import (
     MINIMUM_STAGING_FREE_DISK_BYTES,
     touch_last_used,
 )
+from skulk.utils.fs import make_folders_below, run_to_end
 
 if TYPE_CHECKING:
     from skulk.shared.models.model_cards import ModelCard
@@ -411,6 +410,34 @@ def _write_staged_source_revision_staging(
     temporary_marker = marker.with_suffix(f"{marker.suffix}.partial")
     temporary_marker.write_text(f"{source_revision}\n")
     temporary_marker.replace(marker)
+
+
+def _staged_bytes(
+    dest_path: Path, file_list: list[str], *, partials: bool
+) -> tuple[int, list[str]]:
+    """Measure what an earlier staging attempt left behind.
+
+    Args:
+        dest_path: Staging directory of one model.
+        file_list: The model's files, relative to it.
+        partials: Whether unfinished files count towards the bytes.
+
+    Returns:
+        Bytes already there, and the files that still need a download. The
+        installed record always does, as it can change while weights do not.
+    """
+    staged = 0
+    needed: list[str] = []
+    for file_path in file_list:
+        target = dest_path / file_path
+        if Path(file_path) != INSTALLED_CARD_RELATIVE_PATH and target.exists():
+            staged += target.stat().st_size
+            continue
+        needed.append(file_path)
+        partial = dest_path / f"{file_path}.partial"
+        if partials and partial.exists():
+            staged += partial.stat().st_size
+    return staged, needed
 
 
 def _staging_dir(node_cache_path: str, model_id: str) -> Path:
@@ -901,6 +928,8 @@ class ModelStoreClient:
         on_progress: Callable[[int, int], Awaitable[None]] | None = None,
         source_revision: str | None = None,
         capacity_preflight: StagingCapacityPreflight | None = None,
+        *,
+        create_root: bool = True,
     ) -> Path:
         """Copy all model files for *model_id* into its staging directory.
 
@@ -919,6 +948,9 @@ class ModelStoreClient:
             capacity_preflight: Optional async safety check invoked after the
                 exact artifact set and resumable bytes are known but before
                 any new model bytes are written.
+            create_root: Whether a missing ``staging_root`` may be created. A
+                caller staging on a removable or network drive says no: the
+                folder is missing only when that drive went away.
 
         Returns:
             The local directory containing the requested model revision. On a
@@ -943,27 +975,34 @@ class ModelStoreClient:
                 )
             return canonical_path
 
-        dest_path = _staging_dir(str(staging_root), model_id)
-        if dest_path.exists():
-            final_revision_matches = _staged_source_revision_matches(
-                dest_path, source_revision
-            )
-            resumable_staging_matches = not (
-                dest_path / _SOURCE_REVISION_MARKER
-            ).exists() and _staged_source_revision_staging_matches(
-                dest_path, source_revision
-            )
-            if not final_revision_matches and not resumable_staging_matches:
-                await asyncio.to_thread(shutil.rmtree, dest_path)
-                from skulk.shared.models.model_cards import (
-                    ModelId,
-                    unregister_installed_card_record,
+        def inspect() -> tuple[Path, bool]:
+            """Find the folder, and whether it holds another revision."""
+            path = _staging_dir(str(staging_root), model_id)
+            return path, path.exists() and not (
+                _staged_source_revision_matches(path, source_revision)
+                or (
+                    not (path / _SOURCE_REVISION_MARKER).exists()
+                    and _staged_source_revision_staging_matches(path, source_revision)
                 )
+            )
 
-                unregister_installed_card_record(ModelId(model_id))
-        await aios.makedirs(dest_path, exist_ok=True)
+        # The folder may be on a network or removable drive. File checks run on
+        # threads throughout, so a drive that stalls delays only this copy.
+        # They are waited for when cancelled, as the caller may then delete the folder.
+        dest_path, outdated = await run_to_end(inspect)
+        if outdated:
+            await run_to_end(shutil.rmtree, dest_path)
+            from skulk.shared.models.model_cards import (
+                ModelId,
+                unregister_installed_card_record,
+            )
+
+            unregister_installed_card_record(ModelId(model_id))
+        if create_root:
+            await run_to_end(dest_path.parent.mkdir, parents=True, exist_ok=True)
+        await run_to_end(dest_path.mkdir, exist_ok=True)
         if source_revision is not None:
-            await asyncio.to_thread(
+            await run_to_end(
                 _write_staged_source_revision_staging,
                 dest_path,
                 source_revision,
@@ -985,7 +1024,7 @@ class ModelStoreClient:
                 source_revision,
                 capacity_preflight,
             )
-        await asyncio.to_thread(
+        await run_to_end(
             _write_staged_source_revision, staged_path, source_revision
         )
         return staged_path
@@ -1725,21 +1764,25 @@ class ModelStoreClient:
 
         if replace_existing:
             stale_partial = dest_path / f"{file_path}.partial"
-            if stale_partial.exists():
-                await aios.remove(stale_partial)
+            await run_to_end(stale_partial.unlink, True)
+
+        target = dest_path / file_path
+        partial = dest_path / f"{file_path}.partial"
+
+        def inspect() -> tuple[int | None, int]:
+            """Return a finished file's size, or how much of it was fetched."""
+            make_folders_below(dest_path, file_path)
+            if target.exists() and not replace_existing:
+                return target.stat().st_size, 0
+            return None, partial.stat().st_size if partial.exists() else 0
 
         async def _request() -> int:
-            target = dest_path / file_path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            partial = dest_path / f"{file_path}.partial"
-
-            # Already fully downloaded — skip
-            if target.exists() and not replace_existing:
-                return target.stat().st_size
-
             # Recompute the partial length on every retry so a mid-stream
             # transport failure resumes from the bytes already written.
-            resume_from = partial.stat().st_size if partial.exists() else 0
+            finished, resume_from = await run_to_end(inspect)
+            # Already fully downloaded — skip
+            if finished is not None:
+                return finished
 
             headers: dict[str, str] = {}
             if resume_from > 0:
@@ -1773,7 +1816,7 @@ class ModelStoreClient:
                 # contains all bytes (process died after writing but before
                 # the atomic rename).  Just promote it to final.
                 if resp.status == 416 and resume_from > 0:
-                    await aios.rename(partial, target)
+                    await run_to_end(partial.replace, target)
                     return resume_from
                 if resp.status not in (200, 206):
                     raise RuntimeError(
@@ -1787,17 +1830,20 @@ class ModelStoreClient:
                     resume_from = 0
 
                 n_read = resume_from
-                async with aiofiles.open(
-                    partial, "ab" if resume_from > 0 else "wb"
-                ) as f:
+                output = await run_to_end(
+                    partial.open, "ab" if resume_from > 0 else "wb"
+                )
+                try:
                     async for chunk in resp.content.iter_chunked(_CHUNK_SIZE):
-                        await f.write(chunk)
+                        await run_to_end(output.write, chunk)
                         n_read += len(chunk)
                         if on_progress is not None:
                             await on_progress(total_bytes_offset + n_read, grand_total)
+                finally:
+                    await run_to_end(output.close)
 
             # Atomic rename: partial → final
-            await aios.rename(partial, target)
+            await run_to_end(partial.replace, target)
             return n_read
 
         return await _retry_store_http(
@@ -1819,33 +1865,17 @@ class ModelStoreClient:
             self._fetch_model_total_bytes(model_id, source_revision),
         )
         if capacity_preflight is not None:
-            already_staged_bytes = 0
-            for file_path in file_list:
-                target = dest_path / file_path
-                partial = dest_path / f"{file_path}.partial"
-                replace_existing = (
-                    Path(file_path) == INSTALLED_CARD_RELATIVE_PATH
-                )
-                if target.exists() and not replace_existing:
-                    already_staged_bytes += target.stat().st_size
-                elif partial.exists():
-                    already_staged_bytes += partial.stat().st_size
+            already_staged_bytes, _ = await run_to_end(
+                _staged_bytes, dest_path, file_list, partials=True
+            )
             await capacity_preflight(max(0, grand_total - already_staged_bytes))
 
         # Compute progress baseline from already-staged files
-        staged_offset = 0
-        for file_path in file_list:
-            target = dest_path / file_path
+        bytes_done, needed = await run_to_end(
+            _staged_bytes, dest_path, file_list, partials=False
+        )
+        for file_path in needed:
             replace_existing = Path(file_path) == INSTALLED_CARD_RELATIVE_PATH
-            if target.exists() and not replace_existing:
-                size = target.stat().st_size
-                staged_offset += size
-
-        bytes_done = staged_offset
-        for file_path in file_list:
-            replace_existing = Path(file_path) == INSTALLED_CARD_RELATIVE_PATH
-            if (dest_path / file_path).exists() and not replace_existing:
-                continue
             file_bytes = await self._download_store_file(
                 model_id,
                 file_path,

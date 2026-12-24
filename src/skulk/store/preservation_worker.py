@@ -72,6 +72,8 @@ class WorkerRequest(BaseModel):
     model_directory: Path | None = None
     source_root: Path
     generation_id: str | None = None
+    consume_source: bool = False
+    """The source is a private staged copy that may be moved, not copied."""
     snapshot_parent: Path
     key_path: Path
     trust: TrustProfile
@@ -198,6 +200,7 @@ def run_worker(request: WorkerRequest) -> int:
                 snapshot_parent=request.snapshot_parent,
                 before_publish=commit_intent,
                 portable=request.archive_format == "pmf-v0.1",
+                consume_source=request.consume_source,
             )
             # A separate final check does not reuse the consumed capture control.
             manifest = verify_archive(
@@ -400,6 +403,8 @@ def run_worker(request: WorkerRequest) -> int:
                     mode="historical" if request.historical else "fresh",
                     accept_owner_capture=request.accept_owner_capture,
                     allow_repository_code=request.allow_repository_code,
+                    # The host made this job's work folder and refuses a used one.
+                    private_parent=True,
                 )
                 validate_prepared_home(request.output_path)
                 validate_existing_recovery(

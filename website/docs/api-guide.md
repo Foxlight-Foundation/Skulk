@@ -197,7 +197,14 @@ The Ollama group also serves alias paths (`/ollama/api/api/...`,
 - `GET /store/sovereign` lists eligible copies in the cluster’s managed Sovereign Library that the store does not hold. Each row includes its repository, file count when known and a nullable `backend_issue`. Keep rows with `no_compatible_worker` or `needs_vllm_gpu` visible and disable Play until a matching worker connects. Open any cluster node’s dashboard directly. Each node checks the operator and browser origin. Only a local operator can also see that installation’s connected standalone Library. Reading verifies signed metadata and never stages model files. Standalone copies require a separate Library grant for this installation and cluster. A signed text copy can include a pinned MTP sidecar, assistant or draft. An incomplete set or a conflicting store entry keeps the copy off the list.
 - `POST /store/sovereign/review` checks the managed Library receipt identified by `copy_id` and `manifest_id`. The node sends the receipt to the same Library host as Find. Returns the exact model, a short-lived `review_id`, `already_ready` and whether owner approval is required. No placement or download occurs. HTTP 409 indicates the Library, copy or a compatible worker is unavailable.
 - `POST /store/sovereign/status` takes the `review_id` of a start submitted on this connection. A direct operator can check for `starting`, `ready` or `failed` without repeating the start. HTTP 409 with `start_unconfirmed` means the host has no record of the operation yet.
-- `POST /store/sovereign/place` takes a recent `review_id` from the inventory or managed review. HTTP 503 with `model_store_host_unreachable` means the Library computer is unavailable. Check the original review’s status after reconnecting. When `requires_owner_approval` is true, show the exact copy and request `approve_owner_copy: true` only after the operator chooses **Approve and start**. A missing or mismatched choice returns HTTP 403. Review expires after ten minutes. Skulk rechecks access and card identity. Owner approval adds a custom model to this cluster and cannot replace a different card or authorize repository code. The worker may need enough local space for a full working copy. It stages the model outside Model Store and verifies the files against the approved card. If the selected Library copy becomes unavailable before transfer and no verified working copy exists, the start fails. Reconnect the Library and try again. This request never triggers a replacement download from Model Store or the Hub. If a host is still reporting its available resources at startup, Skulk waits up to 60 seconds for those readings before sending the placement command. It checks that access still holds while waiting and again before sending. The response does not wait for files: a start reports `starting` until its runner is ready, however long the transfer takes. A starting receipt still requires runner readiness.
+- `POST /store/sovereign/place` takes a recent `review_id` from the inventory or managed review. HTTP 503 with `library_host_unreachable` means the Library computer is unavailable. Check the original review’s status after reconnecting. When `requires_owner_approval` is true, show the exact copy and request `approve_owner_copy: true` only after the operator chooses **Approve and start**. A missing or mismatched choice returns HTTP 403. Review expires after ten minutes. Skulk rechecks access and card identity. Owner approval adds a custom model to this cluster and cannot replace a different card or authorize repository code. The worker may need enough local space for a full working copy. It stages the model outside Model Store and verifies the files against the approved card. If the selected Library copy becomes unavailable before transfer and no verified working copy exists, the start fails. Reconnect the Library and try again. This request never triggers a replacement download from Model Store or the Hub. If a host is still reporting its available resources at startup, Skulk waits up to 60 seconds for those readings before sending the placement command. It checks that access still holds while waiting and again before sending. The response does not wait for files: a start reports `starting` until its runner is ready, however long the transfer takes. A starting receipt still requires runner readiness.
+- `GET /store/sovereign/host` says where the cluster’s Sovereign Library lives. `state` is `unconfigured`, `ready`, `unreachable` or `conflict`. `computers` lists every connected computer with an API, whether it can hold the Library and, if not, the reason: `unsupported_system`, `offline` or `update_required`. `other_libraries` names computers that hold an earlier Library; their files are kept. Any node answers. Reading changes nothing.
+- `GET /store/sovereign/host/drives?install_id=...` lists one connected computer’s internal, external and network drives by name with free space. `reason` explains a drive that cannot hold the Library: `read_only`, `no_permission`, `unsupported_format`, or `not_private` when the drive gives other accounts access to every folder on it, as Linux usually mounts exFAT and NTFS. Paths are never returned.
+- `POST /store/sovereign/host/review` takes `install_id` with a `drive_id` from that list, or a `path` picked in the folder window of the same computer. It returns the computer, drive, folder name, free space and a `review_id` that expires. It creates nothing.
+- `POST /store/sovereign/host/create` takes the `install_id`, `review_id` and `expected_revision` from the current view. It creates the reviewed folder and makes that computer the cluster’s Library. On the computer that already holds the Library it adds the drive for new copies and keeps existing ones. Leaving a Library on another computer needs `replace: true`: the new one starts empty and the old files stay. Source choices made in Find before the Library existed carry over. HTTP 409 codes: `library_host_changed` (someone chose since; read the view again), `library_already_configured`, `library_host_conflict`, `library_host_unsupported`, `library_drive_unavailable`, `library_drive_unsupported`, `storage_review_changed`, `storage_review_expired` and `storage_private_folder_required` (the drive cannot keep a folder private to the account running Skulk, usually a network share that Linux mounted without that account as its owner). HTTP 503 with `library_host_unreachable` means the picked computer did not answer.
+- `GET /store/internal/library-store` is an internal fleet endpoint. The Model Store’s computer describes its installed models to a Library on another computer.
+- `GET /store/internal/library-evidence?model_id=` is an internal fleet endpoint. The Model Store’s computer returns the original signed evidence kept beside a restored model, so that saving it again keeps its original card and proof. Any other model returns none.
+- `POST /store/internal/library-restores` is an internal fleet endpoint, accepted only from the Library’s computer. The Model Store’s computer fetches, verifies and publishes a prepared model, and streams one JSON progress object per line. Closing the request before publication stops the restore and removes its files.
 - `GET /store/downloads`
 - `POST /store/models/{model_id}/download`
 - `DELETE /store/models/{model_id}/download`
@@ -6865,17 +6872,32 @@ records are evidence and do not limit compatible untested hardware. See
 
 ## Model preservation jobs
 
-These operator controls run on the configured **model-store-owning host**. The
-same direct loopback/trusted-fabric or authenticated operator-gateway policy
-protects private reads and mutations. A node without the owner forwards these
-requests to the store host: it applies the same operator check to its caller,
-then sends the request directly over the cluster fabric (no browser Origin,
-cookie or credential is passed on) and streams the reply back, so Model
-Preservation works from any node. The store host is the node whose own
-telemetry reports owning the canonical store. When no other node reports that,
-the request is answered locally with `503 configure_model_store_on_this_host`;
-when the store host does not answer, `503 model_store_host_unreachable`. A
-changed store binding requires a restart. No preservation controls are exposed on the unauthenticated store file
+These operator controls run on the computer that holds the cluster's Sovereign
+Library. The operator chooses it with `/store/sovereign/host`; it need not host
+the Model Store. The same direct loopback/trusted-fabric or authenticated
+operator-gateway policy protects private reads and mutations. Every other node
+applies that check to its caller, then forwards the request over the cluster
+fabric without a browser Origin, cookie or credential, and streams the reply
+back, so Model Preservation works from any node. Refusals name the problem:
+`409 library_not_configured`, `409 library_host_conflict` when two computers
+claim the Library, and `503 library_host_unreachable` when its computer does not
+answer.
+
+Before a Library exists, `GET /preservation/library` returns an empty page with
+`library_state: "unconfigured"`, and `POST /preservation/find` can search and
+record source choices on the node being used. A `plan` answers
+`409 library_not_configured`. After the Library is created, send the same `plan`
+again.
+
+When the Model Store is on another computer, saving copies the installed model
+to the Library's own drive first and restoring sends the verified files back.
+Both need free space for the model while they run. `model_store` on the page is
+`connected`, `unreachable` or `not_configured`; an empty `models` list means that
+nothing is installed only when it is `connected`. Failed jobs carry the reason in
+`error_code`, for example `insufficient_space`, `model_store_unreachable` or
+`model_store_refused_restore`.
+
+No preservation controls are exposed on the unauthenticated store file
 listener. Responses contain enrolled handles and public fingerprints, not host
 paths or signing keys.
 

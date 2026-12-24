@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Literal, final
 
 import anyio
+from foxlight_model_preservation import safefs
 from foxlight_model_preservation.assurance import (
     MemberEvidence,
     inspect_member_evidence,
@@ -295,13 +296,24 @@ def inspect_recovery(
     return inspect_verified_manifest(manifest, manifest_id, mode)[0]
 
 
-def _flush_tree(root: Path) -> None:
+def flush_tree(root: Path) -> None:
+    """Force every file and folder below a folder onto its drive.
+
+    Folders are flushed after what they hold, so a later rename of ``root``
+    never exposes a model whose bytes or names a power loss could still drop.
+    Nothing is changed, and it blocks until the drive has finished.
+
+    Args:
+        root: Folder to flush, itself included.
+
+    Raises:
+        OSError: A file or folder could not be opened or flushed.
+    """
     for folder, _, files in os.walk(root, topdown=False):
-        for name in files:
-            with (Path(folder) / name).open("rb") as stream:
-                os.fsync(stream.fileno())
-        descriptor = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        descriptor = safefs.open_dir(folder)
         try:
+            for name in files:
+                safefs.sync_at(descriptor, name)
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
@@ -484,6 +496,7 @@ def recover_home(
     mode: ProofMode = "fresh",
     accept_owner_capture: bool = False,
     allow_repository_code: bool = False,
+    private_parent: bool = False,
 ) -> RecoveryInspection:
     """Publish verified model bytes, normal store records and card admission atomically.
 
@@ -493,6 +506,8 @@ def recover_home(
     decisions. The bundle never supplies either grant. Failure before publication
     leaves no published home. After an interruption near publication, inspect the
     selected destination; a completed home is never overwritten by a retry.
+    ``private_parent`` says the caller created the parent for this one restore,
+    which lets a network share without exclusive rename be used.
     """
     parent = destination.parent.resolve(strict=True)
     with directory(parent) as parent_descriptor:
@@ -505,6 +520,7 @@ def recover_home(
             mode=mode,
             accept_owner_capture=accept_owner_capture,
             allow_repository_code=allow_repository_code,
+            private_parent=private_parent,
         )
 
 
@@ -518,6 +534,7 @@ def _recover_home(
     mode: ProofMode,
     accept_owner_capture: bool,
     allow_repository_code: bool,
+    private_parent: bool,
 ) -> RecoveryInspection:
     parent = destination.parent
     parent_identity = os.fstat(parent_descriptor)
@@ -549,7 +566,7 @@ def _recover_home(
     pending = parent / (".skulk-recovery-" + uuid.uuid4().hex)
     if not parent_unchanged():
         raise PreservationError("recovery parent changed before staging")
-    os.mkdir(pending.name, mode=0o700, dir_fd=parent_descriptor)
+    safefs.mkdir_at(parent_descriptor, pending.name)
     try:
         # The standalone restore rehashes the copied bytes and publishes only
         # its private staging child. It is not the host's final commit point.
@@ -648,7 +665,7 @@ def _recover_home(
         (pending / "preservation" / "owner-trust.json").write_text(
             trust.model_dump_json(indent=2)
         )
-        _flush_tree(pending)
+        flush_tree(pending)
         # Flushing a large closure can outlive the previously checked proof.
         # Fresh publication must still be valid at the final commit boundary.
         inspect_verified_manifest(manifest, manifest_id, mode)
@@ -657,7 +674,11 @@ def _recover_home(
         if not parent_unchanged():
             raise PreservationError("recovery parent changed before publication")
         publish_directory(
-            pending.name, parent_descriptor, destination.name, parent_descriptor
+            pending.name,
+            parent_descriptor,
+            destination.name,
+            parent_descriptor,
+            private_parent=private_parent,
         )
         return inspection
     finally:

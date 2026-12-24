@@ -42,6 +42,13 @@ This project records release notes here and mirrors public-facing notes in
 - Text models in MLX format whose registry card lists every file can be started
   from the Library as well. Their small files are checked against the original
   Git object IDs before the model loads.
+- The Sovereign Library can live on any macOS or Linux computer in the cluster,
+  on an internal, external or network drive, instead of only on the Model
+  Store's computer. Any node can choose it. Keeping an installed model and
+  restoring a saved one work when the Model Store is on another computer. An
+  existing Library stays where it is. Find can be searched before a Library
+  exists.
+- Failed Library jobs report their real reason instead of `worker_unavailable`.
 - Models saved from Sovereign's Find go to the folder selected in Sovereign
   Storage. If that drive is missing, the save stops instead of using the
   internal disk. A folder chosen with an earlier version may need to be chosen

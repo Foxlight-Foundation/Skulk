@@ -1,17 +1,14 @@
-"""Forward Model Preservation controls from any node to the model-store host.
+"""Forward Model Preservation controls from any node to the Library's computer.
 
-The preservation owner (private archives, capture keys, durable jobs) exists
-only on the node that owns the canonical model store. Every other node used to
-answer ``503 configure_model_store_on_this_host``, so a Model Preservation page
-opened anywhere else was a dead end.
-
-On a node without a local owner, this middleware sends ``/preservation``
-requests to the store host's API instead:
+The preservation owner (private archives, capture keys, durable jobs) runs only
+on the computer the operator chose for the cluster's Library, which need not
+host the Model Store. On every other node this middleware sends
+``/preservation`` requests to that computer's API:
 
 * The caller is checked here first, with the same operator boundary the
   preservation routes use. Nothing is forwarded for a caller this node would
   refuse.
-* The store host receives a direct, Origin-less request from this node over
+* The Library's computer receives a direct, Origin-less request from this node over
   the cluster fabric, which its own operator boundary already admits for
   trusted-fabric peers. No credential, cookie or browser Origin is passed on.
 * Forwarded requests carry :data:`HOP_HEADER`. A request with that header is
@@ -20,8 +17,8 @@ requests to the store host's API instead:
 * Request bodies are bounded (one kit chunk plus control JSON). Responses,
   including multi-gigabyte kit downloads, stream through without buffering.
 
-When the cluster reports no other store host, or this node has its own owner,
-requests are handled locally exactly as before.
+When no Library was chosen, the choice is in conflict, or this node holds it,
+requests are handled locally, which answers with the exact reason.
 """
 
 from __future__ import annotations
@@ -67,13 +64,13 @@ FORWARD_TIMEOUT: Final = httpx.Timeout(connect=5.0, read=600.0, write=60.0, pool
 """Controls answer quickly; a kit download may pause while the host reads disk."""
 
 
-class StoreHostUnreachableError(Exception):
-    """The cluster names a store host, but no address for it answers."""
+class LibraryUnreachableError(Exception):
+    """The cluster has a Library, but its computer does not answer."""
 
 
 ForwardTarget = Callable[[], Awaitable[str | None]]
-"""Return the store host's API base URL, ``None`` to handle locally, or raise
-:class:`StoreHostUnreachableError`."""
+"""Return the Library computer's API base URL, ``None`` to handle locally, or raise
+:class:`LibraryUnreachableError`."""
 
 
 def is_preservation_path(path: str) -> bool:
@@ -82,7 +79,7 @@ def is_preservation_path(path: str) -> bool:
 
 
 class PreservationForwarding:
-    """ASGI middleware that sends preservation controls to the store host."""
+    """ASGI middleware that sends preservation controls to the Library's computer."""
 
     def __init__(
         self,
@@ -122,8 +119,8 @@ class PreservationForwarding:
             return
         try:
             base_url = await self._target()
-        except StoreHostUnreachableError:
-            await _refuse(scope, receive, send, 503, "model_store_host_unreachable")
+        except LibraryUnreachableError:
+            await _refuse(scope, receive, send, 503, "library_host_unreachable")
             return
         if base_url is None:
             await self._app(scope, receive, send)
@@ -171,7 +168,7 @@ class PreservationForwarding:
             outgoing = client.build_request(
                 request.method, url, content=body, headers=headers
             )
-            # HTTPX normalizes the path; the store host must receive exactly a
+            # HTTPX normalizes the path; the Library's computer must receive exactly a
             # preservation path, never one that resolved somewhere else.
             if not is_preservation_path(outgoing.url.path) or (
                 outgoing.url.path != request.url.path
@@ -181,7 +178,7 @@ class PreservationForwarding:
             try:
                 upstream = await client.send(outgoing, stream=True)
             except httpx.HTTPError:
-                await _refuse(scope, receive, send, 503, "model_store_host_unreachable")
+                await _refuse(scope, receive, send, 503, "library_host_unreachable")
                 return
             reply = upstream
 
@@ -220,7 +217,7 @@ def _plain_preservation_path(path: str) -> bool:
 
 
 def _local_location(location: str | None, base: str) -> str | None:
-    """Keep a redirect usable: point a store-host Location at this node."""
+    """Keep a redirect usable: point the Library computer's Location at this node."""
     if not location:
         return None
     if location.startswith(base + "/"):

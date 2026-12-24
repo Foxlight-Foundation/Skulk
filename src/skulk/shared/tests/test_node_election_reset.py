@@ -147,8 +147,11 @@ class _FakeApi:
     async def library_source(self, _alias: str, _card: object) -> None:
         return None
 
-    def set_preservation_provider(self, _provider: object) -> None:
-        """Retain the test API's supported provider seam without byte effects."""
+    def local_model_store(self) -> None:
+        return None
+
+    def bind_library_host(self, _host: object) -> None:
+        """Accept the Library service without opening it."""
 
     def set_model_store_runtime(
         self,
