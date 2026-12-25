@@ -507,18 +507,27 @@ async def test_running_service_skips_periodic_full_rehash_until_audit_interval(
         runtime_install, "verify_or_adopt_installed_runtime", counting_verify
     )
 
+    # The service reports "running" once at start and after every periodic check,
+    # so counting there does not depend on how fast this test gets scheduled.
+    audits_when_running: list[int] = []
+    original_status = RuntimeService._status  # pyright: ignore[reportPrivateUsage]
+
+    def recording_status(self: RuntimeService, state: str, *details: object) -> None:
+        if state == "running":
+            audits_when_running.append(deep_verify_calls)
+        original_status(self, state, *details)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(RuntimeService, "_status", recording_status)
+
     stopped = asyncio.Event()
     service = RuntimeService(selector.root)
     task = asyncio.create_task(service.serve(stopped))
     try:
-        await running(service)
-        # Startup always performs one full verification before spawn.
-        assert deep_verify_calls == 1
-        # Wait for the 3rd periodic tick to trigger a scheduled deep audit.
-        async with asyncio.timeout(5):
-            while deep_verify_calls < 2:
+        async with asyncio.timeout(30):
+            while len(audits_when_running) < 4:
                 await asyncio.sleep(0.01)
-        assert deep_verify_calls == 2
+        # One full verification before launch, two light checks, then the audit.
+        assert audits_when_running[:4] == [1, 1, 1, 2]
     finally:
         stopped.set()
         async with asyncio.timeout(10):
