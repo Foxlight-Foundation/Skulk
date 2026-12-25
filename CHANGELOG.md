@@ -24,6 +24,9 @@ This project records release notes here and mirrors public-facing notes in
 - A machine no longer drops out of its cluster without warning when several
   elections happen within a few seconds. It kept looking healthy but ignored
   every model start, stop and download until Skulk was restarted there.
+- A long prompt no longer crashes the llama.cpp server on Windows PCs with
+  built-in Intel graphics. Windows reset the graphics driver partway through,
+  the reply was lost and the model restarted.
 - The built-in chat stays responsive during long replies with code, and says
   when a reply reached a limit, with a **Continue** button.
 - Requests with tools stream their text and thinking from llama.cpp server and

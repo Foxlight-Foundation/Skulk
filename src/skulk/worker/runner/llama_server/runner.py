@@ -98,6 +98,12 @@ from skulk.shared.types.worker.runners import (
     RunnerStatus,
 )
 from skulk.utils.channels import MpReceiver, MpSender
+from skulk.utils.info_gatherer.windows_gpu import (
+    dxgi_vendor,
+    is_unified_dxgi_adapter,
+    read_dxgi_adapters,
+    select_primary_dxgi_adapter,
+)
 from skulk.worker.runner.audio_cpp import parent_watchdog
 from skulk.worker.runner.bootstrap import logger
 from skulk.worker.runner.diagnostics import record_runner_phase, runner_phase
@@ -371,6 +377,9 @@ def _llama_server_kv_cache_type() -> LlamaServerKvCacheType:
     return resolve_llama_server_settings(os.environ).kv_cache_type
 
 
+_SLOW_GRAPHICS_BATCH_TOKENS: Final = 128
+
+
 def _kv_cache_server_args(kv_cache_type: LlamaServerKvCacheType) -> list[str]:
     """Build llama-server KV cache flags.
 
@@ -483,6 +492,37 @@ def _slot_server_args(max_concurrency: int) -> list[str]:
     if max_concurrency > 1:
         args.append("--kv-unified")
     return args
+
+
+def _slow_windows_graphics() -> bool:
+    """Whether llama-server's Vulkan device here is built-in Intel graphics.
+
+    A dedicated card wins over built-in graphics in llama.cpp, so only a
+    machine whose best adapter shares system memory counts. Always ``False``
+    off Windows.
+    """
+    adapter = select_primary_dxgi_adapter(read_dxgi_adapters())
+    return (
+        adapter is not None
+        and dxgi_vendor(adapter.vendor_id) == "intel"
+        and is_unified_dxgi_adapter(adapter)
+    )
+
+
+def _prompt_batch_server_args(resolved_backend: str | None) -> list[str]:
+    """Feed long prompts to built-in Intel graphics on Windows in small steps.
+
+    Windows resets a graphics driver whose current job runs for about two
+    seconds. llama.cpp sizes its Vulkan jobs from the physical batch, and its
+    default of 512 tokens passes that limit on slow Intel graphics: the device
+    is lost and the server exits during a long prompt. llama.cpp shrinks jobs
+    itself only for slow AMD graphics.
+    """
+    if resolved_backend is None or not resolved_backend.endswith("-vulkan"):
+        return []
+    if not _slow_windows_graphics():
+        return []
+    return ["--ubatch-size", str(_SLOW_GRAPHICS_BATCH_TOKENS)]
 
 
 def _chat_template_server_args(card: ModelCard | None = None) -> list[str]:
@@ -1342,6 +1382,7 @@ class Runner(ServedConcurrentDispatch):
             "-c",
             str(n_ctx),
             *_slot_server_args(self._max_concurrency),
+            *_prompt_batch_server_args(self.shard_metadata.resolved_backend),
             "--host",
             "127.0.0.1",
             "--port",

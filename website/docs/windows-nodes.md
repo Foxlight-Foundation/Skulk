@@ -29,7 +29,9 @@ works, and what has and has not been tested.
   Vulkan on AMD and Intel GPUs including integrated graphics, or CPU when no
   usable GPU backend is present). Pass `--no-worker` or set
   `SKULK_NODE_PARTICIPATION=management` to run as a coordinator/API-only
-  management node instead.
+  management node instead. On built-in Intel graphics, Skulk has the engine read
+  long prompts in smaller steps, because Windows resets a graphics driver that
+  stays busy too long on one step.
 - **Serves speech, music, stem-separation, native image, and CUDA video models
   on demand.** When a supported media model is placed on the Windows node, Skulk
   fetches and verifies the pinned `win_amd64` engine package (`audio.cpp`
