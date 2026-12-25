@@ -133,6 +133,11 @@ from skulk.worker.runner.llm_inference.scaffolding_scrub import (
 )
 from skulk.worker.runner.served_concurrency import ServedConcurrentDispatch
 from skulk.worker.runner.vllm.orphan_sweep import sweep_orphaned_vllm_engines
+from skulk.worker.runner.vllm.plain_chat import (
+    PLAIN_CHAT_TEMPLATE,
+    needs_plain_chat,
+    with_plain_chat_stop,
+)
 from skulk.worker.runner.vllm.server_errors import raise_for_vllm_status
 
 _REAL_HTTPX_CLIENT: Final = httpx.Client
@@ -620,6 +625,7 @@ def build_vllm_serve_args(
     tool_call_parser: str | None = None,
     reasoning_parser: str | None = None,
     kv_cache_dtype: VllmKvCacheDtype = VLLM_DEFAULT_KV_CACHE_DTYPE,
+    chat_template: str | None = None,
 ) -> list[str]:
     """Build the ``vllm serve`` command line. Pure, so it is unit-testable.
 
@@ -666,6 +672,8 @@ def build_vllm_serve_args(
     ]
     if trust_remote_code:
         args.append("--trust-remote-code")
+    if chat_template is not None:
+        args.extend(["--chat-template", chat_template])
     if tool_call_parser is not None:
         # vLLM refuses --tool-call-parser without --enable-auto-tool-choice;
         # the pair enables server-side parsing of the model's native
@@ -982,6 +990,7 @@ class Runner(ServedConcurrentDispatch):
         # Resolved at spawn; None means the server was launched without the
         # tool-parser pair and tool requests must be rejected loudly.
         self._tool_call_parser: str | None = None
+        self._plain_chat = False
         self.current_status: RunnerStatus = RunnerIdle()
         logger.info("vllm runner created")
         self.update_status(RunnerIdle())
@@ -1161,6 +1170,20 @@ class Runner(ServedConcurrentDispatch):
         self._tool_call_parser = resolve_vllm_tool_call_parser(
             self.shard_metadata.model_card
         )
+        reasoning_parser = resolve_vllm_reasoning_parser(
+            self.shard_metadata.model_card
+        )
+        # A card that pins a parser describes a model with its own format.
+        self._plain_chat = (
+            self._tool_call_parser is None
+            and reasoning_parser is None
+            and needs_plain_chat(model_dir)
+        )
+        if self._plain_chat:
+            logger.info(
+                "this model ships no chat template; serving it with a plain "
+                "User/Assistant format"
+            )
         args = build_vllm_serve_args(
             binary,
             model_dir,
@@ -1186,9 +1209,8 @@ class Runner(ServedConcurrentDispatch):
                 else None
             ),
             tool_call_parser=self._tool_call_parser,
-            reasoning_parser=resolve_vllm_reasoning_parser(
-                self.shard_metadata.model_card
-            ),
+            reasoning_parser=reasoning_parser,
+            chat_template=PLAIN_CHAT_TEMPLATE if self._plain_chat else None,
             kv_cache_dtype=(
                 self.shard_metadata.memory_settings.vllm_kv_cache_dtype
                 if self.shard_metadata.memory_settings is not None
@@ -1413,6 +1435,8 @@ class Runner(ServedConcurrentDispatch):
         model_id = self.shard_metadata.model_card.model_id
         command_id = task.command_id
         body: dict[str, Any] = vllm_generation_kwargs(task.task_params)
+        if self._plain_chat:
+            body["stop"] = with_plain_chat_stop(task.task_params.stop)
         # vLLM's OpenAI server requires `model` in the request body (unlike
         # llama-server, which serves one model and ignores it); it must match the
         # server's --served-model-name, which the runner sets to the Skulk model id.

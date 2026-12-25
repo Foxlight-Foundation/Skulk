@@ -174,6 +174,13 @@ def test_build_vllm_serve_args_reasoning_parser() -> None:
     assert "--reasoning-parser" not in _serve_args()
 
 
+def test_build_vllm_serve_args_chat_template() -> None:
+    args = _serve_args(chat_template="{{ messages }}")
+    assert args[args.index("--chat-template") + 1] == "{{ messages }}"
+    # A model with its own format never has it overridden.
+    assert "--chat-template" not in _serve_args()
+
+
 def test_build_vllm_serve_args_trust_remote_code() -> None:
     assert "--trust-remote-code" not in _serve_args(trust_remote_code=False)
     assert "--trust-remote-code" in _serve_args(trust_remote_code=True)
