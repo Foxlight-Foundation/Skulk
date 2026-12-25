@@ -451,7 +451,13 @@ def inspect_copy(copy: LibraryCopy, *, verify_files: bool) -> LibraryModel:
             # it the ordinary explanation that no machine can run it.
             with contextlib.suppress(ValueError, OSError, *unreadable):
                 admission = project_missing_engines(copy.store, manifest) or manifest
-    report, card = inspect_verified_manifest(admission, expected.manifest_id, "fresh")
+    # Registry timestamps expire within days, and a saved copy has to outlive
+    # them. Every signature and hash in the retained proof is still checked. Age
+    # is not, because ``admitted`` separately requires the exact card the
+    # catalog signs today, which a withdrawn or replaced card can never match.
+    report, card = inspect_verified_manifest(
+        admission, expected.manifest_id, "historical"
+    )
     root_member = next(
         m for m in manifest.members if m.member_id == manifest.root_member
     )
@@ -467,17 +473,17 @@ def inspect_copy(copy: LibraryCopy, *, verify_files: bool) -> LibraryModel:
         ):
             raise PreservationError("selection_changed")
         return model
-    if report.publication != "registry-fresh" or (
+    if report.publication != "registry-historical" or (
         report.requires_code_permission
         and (card.gguf_file is None or not _bundled_vision(card))
     ):
         raise PreservationError("explicit_admission_required")
-    if report.requires_owner_acceptance:
+    if report.file_coverage != "complete-sha256" or len(report.members) > 1:
         # Sovereign adds its own capture notice alongside registry payloads.
         # Accept only that exact text as extra metadata. Never pass the file or
         # the owner-projected card to the loader. The runtime must independently
         # resolve and authorize the current registry card by immutable ID.
-        evidence = inspect_registry_evidence(root_member, mode="fresh")
+        evidence = inspect_registry_evidence(root_member, mode="historical")
         if (
             len(manifest.members) != 1
             or set(evidence.unbound_paths) != {NOTICE_PATH, *_git_files(root_member, card)}
