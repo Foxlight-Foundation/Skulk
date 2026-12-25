@@ -27,6 +27,7 @@ from skulk.shared.types.tasks import (
 )
 from skulk.shared.types.text_generation import TextGenerationTaskParams
 from skulk.shared.types.worker.runners import RunnerReady, RunnerRunning
+from skulk.worker.runner.vllm.plain_chat import PLAIN_CHAT_TEMPLATE
 from skulk.worker.runner.vllm.runner import (
     _DEFAULT_GPU_MEMORY_UTILIZATION,
     _DEFAULT_MAX_CONCURRENT_REQUESTS,
@@ -1260,3 +1261,63 @@ def test_other_startup_failures_are_not_retried() -> None:
         runner._spawn_server_with_port_retry(Path("/models/m"), "org/m", 8192)
 
     assert len(spawns) == 1
+
+
+@pytest.mark.parametrize("own_format", [False, True])
+def test_a_base_model_is_launched_with_the_plain_chat_format(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, own_format: bool
+) -> None:
+    """The real launch path reads the model's files and picks the format."""
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text('{"model_type": "mistral"}')
+    (model_dir / "tokenizer_config.json").write_text(
+        '{"chat_template": "{{ messages }}"}' if own_format else "{}"
+    )
+    binary = tmp_path / "vllm"
+    binary.write_text("")
+    binary.chmod(0o755)
+    launched: list[list[str]] = []
+
+    def resolve(*_args: object) -> str:
+        return str(binary)
+
+    def share(_model_dir: Path, _n_ctx: int) -> float:
+        return 0.5
+
+    def launch(args: list[str], **_kwargs: object) -> SimpleNamespace:
+        launched.append(args)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(
+        "skulk.provisioning.vllm_runtime.resolve_vllm_runtime", resolve
+    )
+    monkeypatch.setattr("subprocess.Popen", launch)
+    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
+    runner: Any = VllmRunner.__new__(VllmRunner)
+    runner.runner_id = "r"
+    runner._admission_bound = 32
+    runner._pick_port = lambda: 51234
+    runner._gpu_memory_share = share
+    runner.shard_metadata = SimpleNamespace(
+        resolved_backend="vllm-cuda",
+        resolved_engine_build=None,
+        memory_settings=None,
+        model_card=ModelCard(
+            model_id=ModelId("org/base"),
+            storage_size=Memory.from_mb(100),
+            n_layers=2,
+            hidden_size=64,
+            supports_tensor=False,
+            tasks=[ModelTask.TextGeneration],
+        ),
+    )
+
+    runner._spawn_server(model_dir, "org/base", 8192)
+    runner.server_log.close()
+
+    assert runner._plain_chat is not own_format
+    assert ("--chat-template" in launched[0]) is not own_format
+    if not own_format:
+        template = launched[0][launched[0].index("--chat-template") + 1]
+        assert template == PLAIN_CHAT_TEMPLATE
