@@ -51,6 +51,9 @@ This project records release notes here and mirrors public-facing notes in
 - Saved models whose publisher ships the weights twice, such as Mistral Small,
   can be started: Skulk loads the numbered parts and leaves the second set in
   the Library. Saved models in ordinary safetensors format can run with vLLM.
+- Saving one of those models from Sovereign now keeps one complete set of
+  weights, which roughly halves the download. Copies you already saved are not
+  changed.
 - Image models in GGUF format saved from the registry can be started from the
   Library too, including copies that carry a draft model file. They were saved
   but left out of the **From Sovereign** list.
