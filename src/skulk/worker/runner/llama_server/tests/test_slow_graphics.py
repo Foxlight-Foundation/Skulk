@@ -43,9 +43,8 @@ def _launch(
     binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
     monkeypatch.setenv(runner_module.LLAMA_SERVER_BIN_ENV, str(binary))
     monkeypatch.setattr(runner_module, "read_dxgi_adapters", lambda: adapters)
-    monkeypatch.setattr(
-        runner_module.os, "uname", lambda: cast(Any, SimpleNamespace(sysname="Linux"))
-    )
+    # Windows has no os.uname, and the runner tells the platforms apart by that.
+    monkeypatch.delattr(runner_module.os, "uname", raising=False)
 
     def unbound(_process: object) -> None:
         return None
