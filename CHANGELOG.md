@@ -34,6 +34,9 @@ This project records release notes here and mirrors public-facing notes in
   with no readable card keeps the last good one. The 16 MiB limit on recorded
   GGUF header size is gone, and header facts come from the registry's
   `v2/gguf-metadata.json` first.
+- Models saved to a Sovereign Library from the catalog keep starting. They were
+  refused once the signed proof saved with them expired, within days. Skulk
+  still requires the exact card the catalog signs today.
 - The Plugins page's action menu works in Safari and on iPhone, Refresh no
   longer blinks, and a refused Stop or Uninstall shows its reason.
 - Deleting a model from the store also deletes the companion files only that

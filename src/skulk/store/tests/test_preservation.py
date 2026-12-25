@@ -1600,11 +1600,15 @@ async def test_sovereign_bundled_vision_requires_data_only_pinned_selection(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("expired", [False, True])
 @pytest.mark.parametrize("draft", [False, True])
 async def test_sovereign_registry_vision_copy_needs_the_current_signed_card(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, draft: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, draft: bool, expired: bool
 ) -> None:
-    """A saved catalog image model starts, but only as the catalog signs it today."""
+    """A saved catalog image model starts, but only as the catalog signs it today.
+
+    The proof saved with it expires within days. That must not stop the copy.
+    """
     from foxlight_model_preservation.archives import verify_archive
     from foxlight_model_preservation.local_host.skulk_link import selection
 
@@ -1618,6 +1622,7 @@ async def test_sovereign_registry_vision_copy_needs_the_current_signed_card(
         owner_bundle=True,
         gguf_vision=True,
         sidecar="local" if draft else "",
+        expired=expired,
     )
     archive = verify_archive(capture.store, capture.manifest_id, capture.trust)
     model = library.inspect_copy(
@@ -1845,6 +1850,36 @@ def test_sovereign_registry_copy_never_grants_repository_code(
         )
 
 
+def test_sovereign_registry_copy_still_refuses_a_forged_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Accepting an old proof never means accepting one that does not verify."""
+    from foxlight_model_preservation.archives import verify_archive
+    from foxlight_model_preservation.local_host.skulk_link import selection
+
+    from skulk.store import sovereign_library as library
+
+    capture = _capture(
+        tmp_path,
+        monkeypatch,
+        registry=True,
+        owner_bundle=True,
+        gguf_vision=True,
+        expired=True,
+        invalid_proof=True,
+    )
+    archive = verify_archive(capture.store, capture.manifest_id, capture.trust)
+    with pytest.raises(PreservationError):
+        library.inspect_copy(
+            library.LibraryCopy(
+                capture.store,
+                capture.trust,
+                selection("1" * 64, capture.manifest_id, archive),
+            ),
+            verify_files=False,
+        )
+
+
 async def _stage_offer(
     model: "LibraryModel",
     root: Path,
@@ -1885,6 +1920,7 @@ async def test_sovereign_stage_isolated_bytes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Staging never changes or shares a mutable file with the archive."""
+    from dataclasses import replace
     from types import SimpleNamespace
     from unittest.mock import patch
 
@@ -1909,9 +1945,14 @@ async def test_sovereign_stage_isolated_bytes(
         capture.store, capture.trust, selection("1" * 64, capture.manifest_id, archive)
     )
     model = library.inspect_copy(copy, verify_files=True)
+    # The copy supplies bytes only. A start runs the card the catalog signs now.
+    signed = model.card.model_copy(
+        update={"is_custom": False, "registry_card_id": model.placement_id}
+    )
+    model = replace(model, card=signed)
 
     def current(_: ModelId) -> ModelCard:
-        return model.card
+        return signed
 
     monkeypatch.setattr(library, "get_current_registry_card", current)
     store = ModelStore(tmp_path / "store")
