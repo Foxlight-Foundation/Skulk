@@ -98,6 +98,12 @@ from skulk.shared.types.worker.runners import (
     RunnerStatus,
 )
 from skulk.utils.channels import MpReceiver, MpSender
+from skulk.utils.info_gatherer.windows_gpu import (
+    dxgi_vendor,
+    is_unified_dxgi_adapter,
+    read_dxgi_adapters,
+    select_primary_dxgi_adapter,
+)
 from skulk.worker.runner.audio_cpp import parent_watchdog
 from skulk.worker.runner.bootstrap import logger
 from skulk.worker.runner.diagnostics import record_runner_phase, runner_phase
@@ -371,6 +377,15 @@ def _llama_server_kv_cache_type() -> LlamaServerKvCacheType:
     return resolve_llama_server_settings(os.environ).kv_cache_type
 
 
+# Measured on an Intel N150 with a 4B model and a 32,768-token window. The stock
+# 512-token step lost the device after 4,131 prompt tokens and 256 after 12,323;
+# 128 read 27,886. The operation limit alone also stopped the 512 crash without
+# slowing it down, and adds room for larger models.
+_SLOW_GRAPHICS_BATCH_TOKENS: Final = 128
+_SLOW_GRAPHICS_OPERATIONS_PER_JOB: Final = 20
+_VULKAN_OPERATIONS_PER_JOB_ENV: Final = "GGML_VK_MAX_NODES_PER_SUBMIT"
+
+
 def _kv_cache_server_args(kv_cache_type: LlamaServerKvCacheType) -> list[str]:
     """Build llama-server KV cache flags.
 
@@ -483,6 +498,27 @@ def _slot_server_args(max_concurrency: int) -> list[str]:
     if max_concurrency > 1:
         args.append("--kv-unified")
     return args
+
+
+def _runs_on_slow_windows_graphics(resolved_backend: str | None) -> bool:
+    """Whether llama-server runs on built-in Intel graphics under Windows.
+
+    Windows resets a graphics driver whose current job runs for about two
+    seconds. llama.cpp's Vulkan jobs pass that limit on slow Intel graphics
+    once a prompt is a few thousand tokens long: the device is lost and the
+    server exits. llama.cpp shrinks jobs itself only for slow AMD graphics.
+
+    A dedicated card wins over built-in graphics in llama.cpp, so only a
+    machine whose best adapter shares system memory counts.
+    """
+    if resolved_backend is None or not resolved_backend.endswith("-vulkan"):
+        return False
+    adapter = select_primary_dxgi_adapter(read_dxgi_adapters())
+    return (
+        adapter is not None
+        and dxgi_vendor(adapter.vendor_id) == "intel"
+        and is_unified_dxgi_adapter(adapter)
+    )
 
 
 def _chat_template_server_args(card: ModelCard | None = None) -> list[str]:
@@ -1353,6 +1389,8 @@ class Runner(ServedConcurrentDispatch):
         # deterministic command line.
         if self._rpc_donor_endpoints:
             cmd += ["--rpc", ",".join(sorted(self._rpc_donor_endpoints.values()))]
+        if _runs_on_slow_windows_graphics(self.shard_metadata.resolved_backend):
+            cmd += ["--ubatch-size", str(_SLOW_GRAPHICS_BATCH_TOKENS)]
         kv_cache_type = (
             self.shard_metadata.llama_server_settings.kv_cache_type
             if self.shard_metadata.llama_server_settings is not None
@@ -1446,6 +1484,10 @@ class Runner(ServedConcurrentDispatch):
         else:
             existing = env.get("LD_LIBRARY_PATH", "")
             env["LD_LIBRARY_PATH"] = f"{bin_dir}:{existing}" if existing else bin_dir
+        if _runs_on_slow_windows_graphics(self.shard_metadata.resolved_backend):
+            env.setdefault(
+                _VULKAN_OPERATIONS_PER_JOB_ENV, str(_SLOW_GRAPHICS_OPERATIONS_PER_JOB)
+            )
         logger.info("launching llama-server: " + " ".join(cmd))
         if system == "Darwin":
             # macOS has no prctl(PDEATHSIG): the parent watchdog (shared with
