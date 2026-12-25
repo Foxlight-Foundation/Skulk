@@ -37,6 +37,8 @@ This project records release notes here and mirrors public-facing notes in
   with no readable card keeps the last good one. The 16 MiB limit on recorded
   GGUF header size is gone, and header facts come from the registry's
   `v2/gguf-metadata.json` first.
+- Base models without a chat template can chat with vLLM. They loaded and then
+  refused every message. Skulk gives them a plain User/Assistant format.
 - Models saved to a Sovereign Library from the catalog keep starting. They were
   refused once the signed proof saved with them expired, within days. Skulk
   still requires the exact card the catalog signs today.

@@ -55,6 +55,12 @@ boundaries are enforced loudly rather than degraded silently:
   always-on reasoning is steered through the template's
   `reasoning_strength` kwarg, which the runner derives from the request's
   `reasoning_effort`.
+- **Base models get a plain chat format.** A base model is published without a
+  chat template, and vLLM refuses to chat without one. When a model's files
+  clearly carry no format of their own, Skulk serves it as a plain
+  `User:` / `Assistant:` conversation and ends each reply before the next
+  `User:` line. A base model is not trained to follow instructions, so expect
+  rougher answers than from its instruct version.
 - **Per-token logprobs are rejected** with a clear error: the OpenAI SSE proxy
   does not surface them, and Skulk refuses to silently omit what you asked
   for.
