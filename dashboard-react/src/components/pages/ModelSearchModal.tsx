@@ -2,7 +2,7 @@ import { useModalFocus } from '../../hooks/useModalFocus';
 import type { StoreDownloadProgress } from '../layout/StoreRegistryTable';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import styled from 'styled-components';
-import { ModelBrowser, type AddedModel } from '../models/ModelBrowser';
+import { ModelBrowser, type AddedModel, type ModelCatalogState } from '../models/ModelBrowser';
 import { burstVerdict, hfWeightBytes, type BurstInfo, type FleetServingSummary } from '../models/burst';
 import { deriveFormatLabel, deriveQuantLabel } from '../models/quantBadge';
 import type { ModelInfo, HuggingFaceModel, DownloadAvailability, InstanceStatus } from '../../types/models';
@@ -175,6 +175,7 @@ export function ModelSearchModal({
   const modalRef = useRef<HTMLDivElement>(null);
   useModalFocus(open, modalRef, onClose);
   const [models, setModels] = useState<ModelInfo[]>([]);
+  const [catalogState, setCatalogState] = useState<ModelCatalogState>('loading');
   // Delegated inference is selectable in chat but has no native artifact to download.
   const downloadableModels = useMemo(() => models.filter(model => !model.inference_capability), [models]);
   const [favorites, setFavorites] = useState<Set<string>>(() => loadFavorites());
@@ -217,14 +218,22 @@ export function ModelSearchModal({
   // Fetch models on open
   useEffect(() => {
     if (!open) return;
+    let closed = false;
+    setCatalogState('loading');
     (async () => {
       try {
         const res = await fetch('/models');
-        if (!res.ok) return;
+        if (!res.ok) throw new Error(`Model list failed with HTTP ${res.status}.`);
         const data = await res.json();
+        if (closed) return;
         setModels(data.data ?? []);
-      } catch { /* ignore */ }
+        setCatalogState('ready');
+      } catch {
+        // Models from an earlier opening stay listed; an empty list says why.
+        if (!closed) setCatalogState('failed');
+      }
     })();
+    return () => { closed = true; };
   }, [open]);
 
   // Fetch trending whenever the modal opens, mlxOnly changes, or More is
@@ -451,6 +460,7 @@ export function ModelSearchModal({
             defaultFitsOnly={fleet !== null}
             onClose={onClose}
             models={downloadableModels}
+            catalogState={models.length > 0 ? 'ready' : catalogState}
             selectedModelId={null}
             favorites={favorites}
             recentModelIds={recentIds}

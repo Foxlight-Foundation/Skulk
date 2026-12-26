@@ -633,6 +633,29 @@ describe('ChatForm speech controls', () => {
     }
   });
 
+  it('says why recording is unavailable instead of greying the button out', async () => {
+    // As on a plain HTTP address, where browsers leave the microphone out.
+    const original = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+    Object.defineProperty(navigator, 'mediaDevices', { value: undefined, configurable: true });
+    try {
+      await renderChatForm({
+        onSend: vi.fn(),
+        onTranscribeAudio: vi.fn(),
+        transcriptionModels: [{ modelId: 'org/stt', label: 'STT', responseFormats: ['pcm'] }],
+        selectedTranscriptionModelId: 'org/stt',
+      });
+      const reason = 'Browser audio recording is unavailable.';
+      const microphone = container?.querySelector<HTMLButtonElement>(`[aria-label="Start recording. ${reason}"]`);
+      expect(microphone?.disabled).toBe(false);
+      expect(container?.textContent).not.toContain(reason);
+      await act(async () => { microphone?.click(); });
+      expect(container?.textContent).toContain(reason);
+    } finally {
+      if (original) Object.defineProperty(navigator, 'mediaDevices', original);
+      else delete (navigator as { mediaDevices?: unknown }).mediaDevices;
+    }
+  });
+
   it.each([[[]], [['high']]])('hides the reasoning effort picker for levels %j', async (levels) => {
     await renderChatForm({
       onSend: vi.fn(),

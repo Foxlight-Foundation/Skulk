@@ -185,18 +185,16 @@ export function App() {
   useEffect(() => {
     if (!compactHeader) setMobileMenuOpen(false);
   }, [compactHeader]);
-  // Drawer exclusivity must also hold for PERSISTED state, not just the
-  // toggle handlers: both flags can arrive true from a desktop session, and
-  // independent render predicates would stack both drawers over a phone
-  // viewport. Instances yields to History (the user is mid-conversation).
-  useEffect(() => {
-    if (isMobile && historyPanelOpen && panelOpen) dispatch(uiActions.togglePanel());
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isMobile]);
   const [storeDownloads, setStoreDownloads] = useState<StoreDownload[]>([]);
   // Observability panel state lives on the global UI store so any component (toolbar
   // nav, per-node bug icons, future cross-links) can open the panel to a specific tab.
   const dispatch = useAppDispatch();
+  // Both drawers default to open for the desktop columns. On a phone each one
+  // covers the page, so the phone view starts with the page itself; the header
+  // buttons still open them, one at a time.
+  useEffect(() => {
+    if (isMobile) dispatch(uiActions.closeDrawers());
+  }, [isMobile, dispatch]);
   useEffect(() => {
     let identity = operatorSession.snapshot();
     return operatorSession.subscribe(() => {

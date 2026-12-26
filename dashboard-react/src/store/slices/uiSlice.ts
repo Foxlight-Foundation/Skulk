@@ -146,6 +146,11 @@ const slice = createSlice({
     togglePanel(state) {
       state.panelOpen = !state.panelOpen;
     },
+    /** Close both side drawers, which cover the page on a phone. */
+    closeDrawers(state) {
+      state.panelOpen = false;
+      state.historyPanelOpen = false;
+    },
     toggleHistoryPanel(state) {
       state.historyPanelOpen = !state.historyPanelOpen;
     },

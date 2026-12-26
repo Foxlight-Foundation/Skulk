@@ -28,6 +28,7 @@ vi.mock('../layout/StoreRegistryTable', async (importOriginal) => {
         <div data-testid="store-registry">
           {props.entries.map((entry) => entry.model_id).join(',')}
         </div>
+        <button data-testid="mock-delete" onClick={() => props.onDelete(props.entries[0]!, false)} />
         <button data-testid="mock-quick-launch" onClick={() => props.onLaunch?.('org/video-model')} />
         {props.sovereign?.entries.length ? <StoreRegistryTable {...props} /> : null}
       </div>
@@ -451,7 +452,10 @@ describe('ModelStorePage quick launch', () => {
 describe('ModelStorePage follows downloads started elsewhere', () => {
   type LiveDownload = { modelId: string; progress: number; status: string };
 
-  function renderWithLiveDownloads(liveStoreDownloads: LiveDownload[]): Promise<void> {
+  function renderWithLiveDownloads(
+    liveStoreDownloads: LiveDownload[],
+    instances: React.ComponentProps<typeof ModelStorePage>['instances'] = {},
+  ): Promise<void> {
     return act(async () => {
       root?.render(
         <ThemeProvider theme={darkTheme}>
@@ -459,7 +463,7 @@ describe('ModelStorePage follows downloads started elsewhere', () => {
             topology={null}
             downloads={{}}
             nodeResources={{}}
-            instances={{}}
+            instances={instances}
             runners={{}}
             liveStoreDownloads={liveStoreDownloads}
           />
@@ -513,6 +517,49 @@ describe('ModelStorePage follows downloads started elsewhere', () => {
     expect(registryRequests.count).toBeGreaterThan(settledRequests);
     expect(container.querySelector('[data-testid="store-registry"]')?.textContent)
       .toBe('org/existing,org/started-elsewhere');
+  });
+
+  it('deletes a stored model only after confirmation', async () => {
+    stubStore({ registry: ['org/big'], downloads: [] });
+    const inner = globalThis.fetch;
+    const deleted: string[] = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method !== 'DELETE') return inner(input, init);
+      deleted.push(String(input));
+      return jsonResponse({ modelId: 'org/big', deleted: true });
+    });
+    await renderModelStore();
+    await flushEffects();
+    const press = async (find: () => HTMLElement | null | undefined) => {
+      const button = find();
+      if (!button) throw new Error('button missing');
+      await act(async () => button.click());
+      await flushEffects();
+    };
+    const inDialog = (name: string) => () =>
+      [...container!.querySelectorAll<HTMLElement>('dialog button')].find(button => button.textContent === name);
+    const askAgain = () => container!.querySelector<HTMLElement>('[data-testid="mock-delete"]');
+
+    await press(askAgain);
+    expect(container?.querySelector('dialog')?.textContent).toContain('Delete org/big?');
+    await press(inDialog('Cancel'));
+    expect(container?.querySelector('dialog')).toBeNull();
+    expect(deleted).toEqual([]);
+
+    // Another client starts the model while the question is open.
+    await press(askAgain);
+    await renderWithLiveDownloads([], {
+      one: { MlxRingInstance: { instanceId: 'one', shardAssignments: { modelId: 'org/big', runnerToShard: {}, nodeToRunner: {} } } },
+    });
+    await press(inDialog('Delete model'));
+    expect(container?.querySelector('dialog')).toBeNull();
+    expect(deleted).toEqual([]);
+    await renderWithLiveDownloads([]);
+
+    await press(askAgain);
+    await press(inDialog('Delete model'));
+    expect(container?.querySelector('dialog')).toBeNull();
+    expect(deleted).toEqual(['/store/models/org%2Fbig']);
   });
 
   it('does not read the store again when only the progress changes', async () => {

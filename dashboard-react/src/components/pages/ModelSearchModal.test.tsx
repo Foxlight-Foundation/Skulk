@@ -86,3 +86,38 @@ it('downloads the compiled alias, pinned revision and first shard returned by Ad
     vi.unstubAllGlobals();
   }
 });
+
+it('says the list is loading, then why it is empty, instead of "no models match"', async () => {
+  let answer: (response: Response) => void = () => {};
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => String(input) === '/models'
+    ? new Promise<Response>(resolve => { answer = resolve; })
+    : Response.json([])));
+  const container = document.createElement('div');
+  document.body.append(container);
+  const root = createRoot(container);
+  const show = (open: boolean) => act(async () => { root.render(<ThemeProvider theme={darkTheme}>
+    <ModelSearchModal open={open} onClose={vi.fn()} existingModelIds={new Set()} activeDownloads={[]} onDownloadStarted={vi.fn()} />
+  </ThemeProvider>); });
+  try {
+    await show(true);
+    await act(async () => { await userEvent.fill(container.querySelector('input')!, 'native'); });
+    expect(container.textContent).toContain('Loading models…');
+    expect(container.textContent).not.toContain('No models match');
+    expect(container.textContent).not.toContain('0 model groups');
+
+    await act(async () => { answer(new Response('busy', { status: 503 })); });
+    await expect.poll(() => container.textContent).toContain('The model list could not be loaded');
+
+    await show(false);
+    await show(true);
+    await act(async () => { answer(Response.json({ data: [
+      { id: 'org/native-artifact', name: 'Native artifact', base_model: 'Native artifact', storage_size_megabytes: 100 },
+    ] })); });
+    await expect.poll(() => container.textContent).toContain('Native artifact');
+    expect(container.textContent).toContain('1 model groups');
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.unstubAllGlobals();
+  }
+});

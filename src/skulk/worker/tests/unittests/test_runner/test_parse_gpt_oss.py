@@ -5,6 +5,7 @@ from skulk.shared.types.worker.runner_response import (
     GenerationResponse,
     ToolCallResponse,
 )
+from skulk.worker.engines.mlx.generator.stop_sequences import StopSequenceFilter
 from skulk.worker.runner.llm_inference.model_output_parsers import parse_gpt_oss
 
 # Token IDs from mlx-community/gpt-oss-20b-MXFP4-Q8 tokenizer.
@@ -251,3 +252,37 @@ class TestParseGptOssMaxTokensTruncation:
         # due to Harmony encoding, so we just check something was emitted)
         all_text = "".join(r.text for r in gen_responses)
         assert len(all_text) > 0
+
+
+def _reply_with_stop(stop: str) -> list[GenerationResponse]:
+    """Stop a thinking message at ``stop`` as the generator would, then parse it."""
+
+    def _gen() -> Generator[GenerationResponse, None, None]:
+        stop_filter = StopSequenceFilter(stop)
+        for token, text in THINKING_THEN_TOOL_TOKENS:
+            matched = stop_filter.matches(text)
+            yield from stop_filter.release(
+                GenerationResponse(
+                    text=text,
+                    token=token,
+                    finish_reason="stop" if matched else None,
+                    usage=None,
+                )
+            )
+            if matched:
+                return
+
+    parsed = [response for response in parse_gpt_oss(_gen()) if response is not None]
+    assert all(isinstance(response, GenerationResponse) for response in parsed)
+    return [
+        response for response in parsed if isinstance(response, GenerationResponse)
+    ]
+
+
+def test_a_stop_sequence_is_not_brought_back_by_decoding_its_token() -> None:
+    """The parser reads tokens, but only the text knows where the reply was cut."""
+    for stop, reply in ((" think about", "Let me"), ("ink ab", "Let me th")):
+        parsed = _reply_with_stop(stop)
+        assert "".join(response.text for response in parsed) == reply
+        assert all(response.is_thinking for response in parsed if response.text)
+        assert parsed[-1].finish_reason == "stop"

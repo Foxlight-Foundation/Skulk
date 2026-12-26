@@ -29,6 +29,9 @@ class GenerationResponse(BaseRunnerResponse):
     stats: GenerationStats | None = None
     usage: Usage | None
     is_thinking: bool = False
+    # A stop sequence shortened the text, so decoding the token again would
+    # bring back what was removed.
+    text_cut: bool = False
 
 
 class ImageGenerationResponse(BaseRunnerResponse):
