@@ -271,6 +271,12 @@ async def test_real_controller_retains_complete_original_evidence_and_drains_on_
             ready = MirrorWorkerEvent.model_validate_json(
                 await process.stdout.readline()
             )
+            # Preparation reports progress on a timer, so a slow machine can
+            # send some before the listener is ready.
+            while ready.event == "progress":
+                ready = MirrorWorkerEvent.model_validate_json(
+                    await process.stdout.readline()
+                )
             assert (
                 ready.event == "ready" and ready.activity and ready.activity.http_port
             )

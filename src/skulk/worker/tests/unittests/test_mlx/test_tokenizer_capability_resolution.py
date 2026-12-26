@@ -487,3 +487,54 @@ def test_default_tokenizer_options_cannot_override_a_card_code_refusal(
     monkeypatch.setattr(utils_mlx_module, "load_tokenizer", loader)
     load_tokenizer_for_model_id(card.model_id, tmp_path, model_card=card)
     assert observed == [False]
+
+
+class _NemotronTemplateBackend(_TokenizerBackend):
+    def __init__(self) -> None:
+        super().__init__()
+        self.chat_template = (
+            "{% if message.tool_calls %}{{- '<TOOLCALL>[' -}}{{- ']</TOOLCALL>' -}}"
+            "{% endif %}"
+        )
+
+
+def test_nemotron_template_gets_its_own_markers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Nemotron Nano v2 writes a JSON array between <TOOLCALL> markers."""
+    card = ModelCard(
+        model_id=ModelId("mlx-community/NVIDIA-Nemotron-Nano-9B-v2-4bits"),
+        storage_size=Memory.from_mb(100),
+        n_layers=1,
+        hidden_size=1,
+        supports_tensor=False,
+        tasks=[ModelTask.TextGeneration],
+        capabilities=["text"],
+        family="nemotron",
+        tooling=ToolingCardConfig(tool_call_format=ToolCallFormat.Generic),
+    )
+
+    def _fake_load_tokenizer(*_args: object, **_kwargs: object) -> TokenizerWrapper:
+        return TokenizerWrapper(_NemotronTemplateBackend())
+
+    monkeypatch.setattr(
+        "skulk.worker.engines.mlx.utils_mlx.load_tokenizer", _fake_load_tokenizer
+    )
+
+    tokenizer = load_tokenizer_for_model_id(card.model_id, tmp_path, model_card=card)
+
+    assert (tokenizer.tool_call_start, tokenizer.tool_call_end) == (
+        "<TOOLCALL>",
+        "</TOOLCALL>",
+    )
+    parser = cast(
+        Callable[[str], list[dict[str, object]]] | None, tokenizer.tool_parser
+    )
+    assert parser is not None
+    assert parser(
+        '[{"name": "get_weather", "arguments": {"city": "Paris"}}, '
+        '{"name": "get_time", "arguments": {}}]'
+    ) == [
+        {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+        {"name": "get_time", "arguments": "{}"},
+    ]

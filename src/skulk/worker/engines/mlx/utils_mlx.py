@@ -1244,6 +1244,17 @@ def load_tokenizer_for_model_id(
         object.__setattr__(tokenizer, "_tool_call_end", "</tool_call>")
         object.__setattr__(tokenizer, "_tool_parser", _parse_generic_text_tool_calls)
 
+    if (
+        capability_profile.tool_call_format == ToolCallFormat.Generic
+        and not getattr(tokenizer, "tool_parser", None)
+        and "<TOOLCALL>[" in (getattr(tokenizer, "chat_template", None) or "")
+    ):
+        # Nemotron Nano v2 writes `<TOOLCALL>[{...}]</TOOLCALL>`. Between the
+        # markers is the same array Mistral writes.
+        object.__setattr__(tokenizer, "_tool_call_start", "<TOOLCALL>")
+        object.__setattr__(tokenizer, "_tool_call_end", "</TOOLCALL>")
+        object.__setattr__(tokenizer, "_tool_parser", _parse_mistral_tool_calls)
+
     return tokenizer
 
 
