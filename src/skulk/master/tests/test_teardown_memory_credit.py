@@ -369,6 +369,8 @@ async def test_raced_quick_placement_retains_acknowledged_failure_identity() -> 
         assert refused.failure.model_id == card.model_id
         assert refused.failure.error_code == "placement_failed"
         assert refused.failure.affected_node_ids == ()
+        # The person who pressed Launch is told what did not fit.
+        assert "No candidate cycle fits" in refused.failure.error_message
         assert set(master._pending_instance_reservations) == {
             first.instance.instance_id
         }

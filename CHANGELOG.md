@@ -7,6 +7,10 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- A model is no longer offered on a machine whose memory is already promised to
+  running models. On machines where the processor and graphics share memory, the
+  launch was offered and then refused. A refused launch now says what did not
+  fit.
 - Opening the dashboard no longer flashes a red "Connection lost" bar while the
   first page loads. The bar still appears after three failed checks in a row.
 - Deleting a conversation from the chat history asks first.

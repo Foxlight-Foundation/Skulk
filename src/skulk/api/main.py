@@ -468,8 +468,10 @@ from skulk.master.placement import place_instance as get_instance_placements
 from skulk.master.placement_utils import (
     gb10_node_ids,
     reserve_system_ram_usage,
+    reserved_placement_inputs,
     shared_unified_gpu_memory_by_node,
     unified_memory_gpu_node_ids,
+    unloaded_placements,
     usable_vram_by_node,
 )
 from skulk.operator.pairing import OperatorPairingService
@@ -5119,6 +5121,19 @@ class API:
             + "; ".join(errors),
         )
 
+    def _placement_memory_inputs(
+        self, resources_map: Mapping[NodeId, NodeResources]
+    ) -> tuple[dict[NodeId, MemoryUsage], dict[NodeId, Memory]]:
+        """Node and GPU memory net of admitted placements, as the master sees it."""
+        return reserved_placement_inputs(
+            self._telemetry_view.node_system,
+            self._telemetry_view.node_memory,
+            resources_map,
+            self.state.instances,
+            unreflected=unloaded_placements(self.state.instances, self.state.runners),
+            package_needs=self.state.engine_package_needs,
+        )
+
     def _shared_gpu_memory_for_placement(
         self,
         resources_map: dict[NodeId, NodeResources],
@@ -5379,18 +5394,14 @@ class API:
         deadline = time.monotonic() + wait_seconds
         while True:
             try:
-                dry_run_vram = usable_vram_by_node(
-                    self._telemetry_view.node_system,
-                    placement_resources,
-                    node_memory=self._telemetry_view.node_memory,
-                    current_instances=self.state.instances,
-                    package_needs=self.state.engine_package_needs,
+                placement_memory, dry_run_vram = self._placement_memory_inputs(
+                    placement_resources
                 )
                 planned = get_instance_placements(
                     copy.deepcopy(command),
                     topology=self.state.topology,
                     current_instances=self.state.instances,
-                    node_memory=self._telemetry_view.node_memory,
+                    node_memory=placement_memory,
                     node_network=self.state.node_network,
                     required_nodes=({prepared[0]} if prepared is not None else None),
                     download_status=self._telemetry_view.effective_downloads(
@@ -5402,7 +5413,7 @@ class API:
                     unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
                         self._telemetry_view.node_system,
                         placement_resources,
-                        node_memory=self._telemetry_view.node_memory,
+                        node_memory=placement_memory,
                     ),
                     approved_remote_code_identities=self._cluster_remote_code_approvals(),
                     model_engine_orders=self.state.model_engine_orders,
@@ -5669,12 +5680,8 @@ class API:
         model_card = await self._load_authorized_model_card(model_id)
 
         try:
-            get_placement_vram = usable_vram_by_node(
-                self._telemetry_view.node_system,
-                self._telemetry_view.node_resources,
-                node_memory=self._telemetry_view.node_memory,
-                current_instances=self.state.instances,
-                package_needs=self.state.engine_package_needs,
+            placement_memory, get_placement_vram = self._placement_memory_inputs(
+                self._telemetry_view.node_resources
             )
             placements = get_instance_placements(
                 PlaceInstance(
@@ -5683,7 +5690,7 @@ class API:
                     instance_meta=instance_meta,
                     min_nodes=min_nodes,
                 ),
-                node_memory=self._telemetry_view.node_memory,
+                node_memory=placement_memory,
                 node_network=self.state.node_network,
                 topology=self.state.topology,
                 current_instances=self.state.instances,
@@ -5695,7 +5702,7 @@ class API:
                 unified_memory_gpu_nodes=unified_memory_gpu_node_ids(
                     self._telemetry_view.node_system,
                     self._telemetry_view.node_resources,
-                    node_memory=self._telemetry_view.node_memory,
+                    node_memory=placement_memory,
                 ),
                 approved_remote_code_identities=self._cluster_remote_code_approvals(),
                 model_engine_orders=self.state.model_engine_orders,
@@ -5897,17 +5904,13 @@ class API:
                 sorted(applicable_claim_ids),
             )
 
-        placement_node_vram = usable_vram_by_node(
-            self._telemetry_view.node_system,
-            self._telemetry_view.node_resources,
-            node_memory=self._telemetry_view.node_memory,
-            current_instances=self.state.instances,
-            package_needs=self.state.engine_package_needs,
+        placement_memory, placement_node_vram = self._placement_memory_inputs(
+            self._telemetry_view.node_resources
         )
         placement_unified_memory_gpu_nodes = unified_memory_gpu_node_ids(
             self._telemetry_view.node_system,
             self._telemetry_view.node_resources,
-            node_memory=self._telemetry_view.node_memory,
+            node_memory=placement_memory,
         )
         instance_combinations: list[tuple[Sharding, InstanceMeta, int]] = []
         for sharding in (Sharding.Pipeline, Sharding.Tensor):
@@ -5932,7 +5935,7 @@ class API:
                         instance_meta=instance_meta,
                         min_nodes=min_nodes,
                     ),
-                    node_memory=self._telemetry_view.node_memory,
+                    node_memory=placement_memory,
                     node_network=self.state.node_network,
                     topology=self.state.topology,
                     current_instances=self.state.instances,
@@ -6100,7 +6103,7 @@ class API:
                                 instance_meta=alt_meta,
                                 min_nodes=1,
                             ),
-                            node_memory=self._telemetry_view.node_memory,
+                            node_memory=placement_memory,
                             node_network=self.state.node_network,
                             topology=self.state.topology,
                             current_instances=self.state.instances,

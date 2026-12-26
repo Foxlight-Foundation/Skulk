@@ -36,8 +36,10 @@ from skulk.master.placement_utils import (
     gb10_node_ids,
     reserve_instance_vram,
     reserve_system_ram_usage,
+    reserved_placement_inputs,
     shared_unified_gpu_memory_by_node,
     unified_memory_gpu_node_ids,
+    unloaded_placements,
     usable_vram_by_node,
 )
 from skulk.master.steward_staleness import (
@@ -1582,6 +1584,11 @@ class _CommandTaskMapping(dict[CommandId, TaskId]):
         for command_id in cmds:
             super().pop(command_id, None)
         return tuple(cmds)
+
+
+def _refusal_message(kind: Literal["Exact", "Quick"], error: Exception) -> str:
+    """Say what placement refused and why, within the failure record's bound."""
+    return f"{kind} placement was refused: {error}"[:2048]
 
 
 class Master:
@@ -3256,17 +3263,10 @@ class Master:
         own cadence; a runner loaded before this master watched has no
         transition on record and reads as reflected at once.
         """
-        loaded = (RunnerLoaded, RunnerWarmingUp, RunnerReady, RunnerRunning)
         now = time.monotonic()
-        unreflected: set[InstanceId] = set()
+        unreflected = set(unloaded_placements(placements, self.state.runners))
         for instance_id, instance in placements.items():
             runners = instance.shard_assignments.runner_to_shard
-            if not all(
-                isinstance(self.state.runners.get(runner_id), loaded)
-                for runner_id in runners
-            ):
-                unreflected.add(instance_id)
-                continue
             loaded_at = [
                 self._runner_loaded_at[runner_id]
                 for runner_id in runners
@@ -3311,50 +3311,14 @@ class Master:
             if node_resources is None
             else node_resources
         )
-        unified_nodes = unified_memory_gpu_node_ids(
+        return reserved_placement_inputs(
             self._telemetry_view.node_system,
+            node_memory,
             resources,
-            node_memory=node_memory,
-        )
-        vram_membership = usable_vram_by_node(
-            self._telemetry_view.node_system,
-            resources,
-            node_memory=node_memory,
-        )
-        gb10_nodes = gb10_node_ids(self._telemetry_view.node_system, node_memory)
-        carve_first_nodes = carve_first_gpu_node_ids(
-            self._telemetry_view.node_system,
-            resources,
-            node_memory=node_memory,
-        )
-        unreflected = self._unreflected_placements(placements)
-
-        def reserved(*, gb10_pool_input: bool) -> dict[NodeId, MemoryUsage]:
-            return reserve_system_ram_usage(
-                node_memory,
-                placements,
-                vram_membership,
-                unified_memory_gpu_nodes=unified_nodes,
-                carve_first_nodes=carve_first_nodes,
-                unreflected=unreflected,
-                gb10_nodes=gb10_nodes,
-                gb10_pool_input=gb10_pool_input,
-                node_resources=resources,
-                package_needs=self.state.engine_package_needs,
-            )
-
-        memory = reserved(gb10_pool_input=False)
-        # A GB10's pool charges the OS headroom itself, so it is derived from
-        # the figure that leaves the headroom out (see gb10_pool_input).
-        pool_memory = reserved(gb10_pool_input=True) if gb10_nodes else memory
-        vram = usable_vram_by_node(
-            self._telemetry_view.node_system,
-            resources,
-            node_memory=pool_memory,
-            current_instances=placements,
+            placements,
+            unreflected=self._unreflected_placements(placements),
             package_needs=self.state.engine_package_needs,
         )
-        return memory, vram
 
     def _placement_memory_inputs(
         self,
@@ -5963,7 +5927,7 @@ class Master:
                             instance_failure_event(
                                 forwarder_command.command.instance,
                                 error_code="placement_failed",
-                                error_message="Exact placement failed current admission checks.",
+                                error_message=_refusal_message("Exact", error),
                             )
                         )
                     elif isinstance(forwarder_command.command, PlaceInstance):
@@ -5982,7 +5946,7 @@ class Master:
                                         model_id=refused.model_card.model_id,
                                         system_role=refused.system_role,
                                         error_code="placement_failed",
-                                        error_message="Quick placement failed current admission checks.",
+                                        error_message=_refusal_message("Quick", error),
                                         recorded_at=datetime.now(tz=timezone.utc),
                                     )
                                 )
