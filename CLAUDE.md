@@ -366,7 +366,11 @@ The main pipeline (`.github/workflows/pipeline.yml`) runs on pushes to `main`,
 `initiative/**`. A release branch cut from `dev` therefore gets the same full
 run for every fix PR and merge while `dev` keeps taking features.
 
-The full Python CI job runs on macOS. A separate lightweight Linux job runs
+The full Python CI job runs on macOS in four parts at the same time.
+`src/skulk/tests/pytest_shard.py` puts every test file in exactly one part, so a new test
+file needs no list; tests must not depend on another file having run first. The
+compiled Rust bindings are reused only while every file under `rust/` and the root
+Cargo inputs are unchanged. A separate lightweight Linux job runs
 `src/skulk/utils/tests/test_directory_publication.py` with Python 3.13 and pytest
 only, without project conftests or runtime dependencies. It exercises the Linux
 `renameat2(RENAME_NOREPLACE)` path, existing-entry refusal and pinned-parent
