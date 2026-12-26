@@ -159,6 +159,10 @@ class ServiceSetupRunner:
         # recorded before it is not reported over its outcome.
         self._finished_at: float | None = None
 
+    def running(self) -> bool:
+        """Whether a setup is running, or accepted and waiting to."""
+        return self._task is not None and not self._task.done()
+
     def start(self, after: Callable[[], Awaitable[None]] | None = None) -> None:
         """Begin setup in the background unless one is already running.
 

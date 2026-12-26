@@ -832,6 +832,37 @@ async def test_a_user_service_on_another_interpreter_is_registered_again(
     assert staged == []
 
 
+async def test_no_refresh_starts_beside_a_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow setup outlasting the retry interval keeps the service to itself."""
+    from skulk.extensions import managed_services
+    from skulk.extensions.runtime_manager import ManagerBuildMismatchError
+
+    attempts: list[str] = []
+
+    async def refresh(self: ManagedServices, root: Path, live: str) -> None:
+        attempts.append(live)
+
+    monkeypatch.setattr(
+        managed_services.ManagedServices, "_refresh_manager_runtime", refresh
+    )
+    services = ManagedServices(tmp_path / "service.json")
+    services.connection = ServiceConnection(
+        manager_root=str(tmp_path), profile_id=PROFILE
+    )
+    differs = ManagerBuildMismatchError("a" * 64, "f" * 64)
+    running = True
+    services.setup_running = lambda: running
+    services._schedule_runtime_refresh(differs)  # pyright: ignore[reportPrivateUsage]
+    await services.refresh_settled()
+    assert attempts == []
+    running = False
+    services._schedule_runtime_refresh(differs)  # pyright: ignore[reportPrivateUsage]
+    await services.refresh_settled()
+    assert attempts == ["f" * 64]
+
+
 async def test_a_system_service_on_another_interpreter_is_copied_for_only_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

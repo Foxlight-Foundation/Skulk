@@ -581,6 +581,9 @@ class ManagedServices:
         # interpreter, which only registering it again repairs. The plugins
         # router sets it, so plugins return without anyone opening their page.
         self.register_again: Callable[[], None] | None = None
+        # Whether a setup is running or waiting to. The plugins router sets it:
+        # both work on the same service folder, so no refresh starts beside one.
+        self.setup_running: Callable[[], bool] | None = None
         # The selected generation the setup state was last reconciled with,
         # so an attached manager costs no file reads on every poll.
         self.setup_reconciled: str | None = None
@@ -656,6 +659,8 @@ class ManagedServices:
         if self.runtime_refresh is not None and not self.runtime_refresh.done():
             return
         if self.runtime_refresh_exhausted:
+            return
+        if self.setup_running is not None and self.setup_running():
             return
         if (
             self.runtime_refreshed is not None

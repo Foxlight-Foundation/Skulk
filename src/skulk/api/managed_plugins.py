@@ -247,6 +247,7 @@ def create_managed_plugins_router(
     setup_runner = ServiceSetupRunner()
     if extensions.managed_services is not None:
         extensions.managed_services.register_again = setup_runner.register_again
+        extensions.managed_services.setup_running = setup_runner.running
 
     @router.get(
         "/capabilities",
