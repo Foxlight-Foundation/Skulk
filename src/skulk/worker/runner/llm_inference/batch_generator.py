@@ -13,6 +13,7 @@ from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 from skulk.shared.constants import SKULK_MAX_CONCURRENT_REQUESTS
 from skulk.shared.models.model_cards import ModelCard
+from skulk.shared.request_json import repair_text
 from skulk.shared.tracing import now_us, record_shared_span, record_trace_marker, trace
 from skulk.shared.types.chunks import ErrorChunk, PrefillProgressChunk
 from skulk.shared.types.common import ModelId
@@ -118,7 +119,11 @@ def _render_prompt(
     reach the same verdict before any collective.
     """
     try:
-        return apply_chat_template(tokenizer, task_params, model_card=model_card)
+        # A tool call's arguments are JSON inside a string, so half an emoji in
+        # them appears only once the format decodes them. Tokenizers refuse it.
+        return repair_text(
+            apply_chat_template(tokenizer, task_params, model_card=model_card)
+        )
     except (
         TemplateError,
         ValueError,

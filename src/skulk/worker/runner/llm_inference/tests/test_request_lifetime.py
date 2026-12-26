@@ -190,6 +190,23 @@ def test_messages_the_format_refuses_do_not_stop_the_model(
     )
 
 
+def test_half_an_emoji_from_a_tool_call_is_repaired_in_the_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """It hides in the arguments' own JSON, and no tokenizer accepts it."""
+
+    def render(*args: object, **kwargs: object) -> str:
+        return "call cut \ud83d"
+
+    monkeypatch.setattr(runner, "apply_chat_template", render)
+
+    prompt = runner._render_prompt(
+        cast(TokenizerWrapper, object()), _request().task_params, None
+    )
+
+    assert prompt == "call cut \ufffd"
+
+
 @pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize(
     "asked",
