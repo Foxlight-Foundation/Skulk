@@ -1412,6 +1412,21 @@ def _log_rendered_prompt_shape(
     )
 
 
+def developer_as_system(
+    tokenizer: TokenizerWrapper, messages: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Read ``developer`` messages as system ones where the format lacks the role.
+
+    It is OpenAI's newer name for the system role, and many formats refuse it.
+    """
+    if "developer" in str(getattr(tokenizer, "chat_template", "") or ""):
+        return messages
+    return [
+        {**message, "role": "system"} if message.get("role") == "developer" else message
+        for message in messages
+    ]
+
+
 def apply_chat_template(
     tokenizer: TokenizerWrapper,
     task_params: TextGenerationTaskParams,
@@ -1517,14 +1532,7 @@ def apply_chat_template(
         muse_glimmer_template_kwargs(capability_profile, task_params.reasoning_effort)
     )
 
-    # OpenAI's newer name for the system role, which many formats refuse.
-    if "developer" not in str(getattr(tokenizer, "chat_template", "") or ""):
-        formatted_messages = [
-            {**message, "role": "system"}
-            if message.get("role") == "developer"
-            else message
-            for message in formatted_messages
-        ]
+    formatted_messages = developer_as_system(tokenizer, formatted_messages)
 
     prompt: str = tokenizer.apply_chat_template(
         formatted_messages,

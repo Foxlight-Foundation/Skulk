@@ -144,13 +144,23 @@ def test_rejected_requests_are_released(
 
 
 @pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        TemplateError("No user query found in messages."),
+        # How the formats written in Python refuse, and very deep arguments.
+        AssertionError("No user query found in messages."),
+        NotImplementedError("No user query found in messages."),
+        RecursionError("No user query found in messages."),
+    ],
+)
 def test_messages_the_format_refuses_do_not_stop_the_model(
-    monkeypatch: pytest.MonkeyPatch, batch: bool
+    monkeypatch: pytest.MonkeyPatch, batch: bool, refusal: Exception
 ) -> None:
     """A chat template may refuse a conversation; the next request is served."""
 
     def refuse(*args: object, **kwargs: object) -> str:
-        raise TemplateError("No user query found in messages.")
+        raise refusal
 
     engine = _runner(monkeypatch, batch)
     sent = cast(Mock, cast(Mock, engine.event_sender).send)
@@ -188,6 +198,7 @@ def test_messages_the_format_refuses_do_not_stop_the_model(
         {"temperature": float("nan")},
         {"min_p": 2.0},
         {"repetition_penalty": -1.0},
+        {"top_logprobs": -5},
     ],
 )
 def test_impossible_sampling_ends_only_that_request(
@@ -211,12 +222,23 @@ def test_seed_and_top_k_are_brought_into_the_engines_range() -> None:
     params = _request().task_params
     asked = params.model_copy(update={"seed": -1, "top_k": 2**40})
 
-    usable = runner._usable_sampling(asked)
+    usable = runner._usable_sampling(asked, 1000)
 
     assert (usable.seed, usable.top_k) == (2**64 - 1, 0)
-    huge = runner._usable_sampling(params.model_copy(update={"seed": 2**64 + 7}))
-    assert huge.seed == 7
-    assert runner._usable_sampling(params) is params
+    huge = params.model_copy(update={"seed": 2**64 + 7})
+    assert runner._usable_sampling(huge, 1000).seed == 7
+    assert runner._usable_sampling(params, 1000) is params
+
+
+@pytest.mark.parametrize(("asked", "used"), [(20_000, 20_000), (32_000, 0)])
+def test_top_k_is_kept_until_it_reaches_the_vocabulary(asked: int, used: int) -> None:
+    """A large limit still excludes tokens on a model that has more of them."""
+    tokenizer = cast(TokenizerWrapper, cast(object, Mock(vocab_size=32_000)))
+    params = _request().task_params.model_copy(update={"top_k": asked})
+
+    usable = runner._usable_sampling(params, runner._vocabulary_size(tokenizer))
+
+    assert usable.top_k == used
 
 
 def test_cancel_retains_other_requests(monkeypatch: pytest.MonkeyPatch) -> None:

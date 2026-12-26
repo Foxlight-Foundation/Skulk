@@ -16,7 +16,7 @@ This project records release notes here and mirrors public-facing notes in
 - On a Mac, a conversation the model's chat format does not accept no longer
   stops the model for everyone until it reloads. Only that request is refused. A
   conversation with just a system message did this with Qwen models. A negative
-  `temperature` and a `min_p` above 1 are refused the same way, and a `seed` of
+  `temperature` or `top_logprobs` and a `min_p` above 1 are refused the same way, and a `seed` of
   -1 or a very large `top_k` now works.
 - Asking a running chat model for a picture is refused with a clear message. The
   request used to stop that model for everyone until it reloaded.

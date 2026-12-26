@@ -5,7 +5,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Generator, Iterable
 from dataclasses import dataclass, field
-from typing import Final, Literal
+from typing import Final, Literal, cast
 
 import mlx.core as mx
 from jinja2.exceptions import TemplateError
@@ -61,13 +61,25 @@ class RequestRefusedError(Exception):
     """
 
 
-# Larger than any useful limit and smaller than any served model's vocabulary.
-# MLX fails while generating when ``top_k`` reaches the vocabulary size.
-_TOP_K_CEILING: Final = 10_000
+# Used for a tokenizer that does not say how many tokens it has. It is larger
+# than any useful ``top_k`` and smaller than any served model's vocabulary.
+_FALLBACK_VOCABULARY: Final = 10_000
 
 
-def _usable_sampling(params: TextGenerationTaskParams) -> TextGenerationTaskParams:
+def _vocabulary_size(tokenizer: TokenizerWrapper) -> int:
+    size = cast(object, getattr(tokenizer, "vocab_size", None))
+    return size if isinstance(size, int) and size > 0 else _FALLBACK_VOCABULARY
+
+
+def _usable_sampling(
+    params: TextGenerationTaskParams, vocabulary: int
+) -> TextGenerationTaskParams:
     """Return ``params`` with sampling values the MLX sampler accepts.
+
+    Args:
+        params: The request.
+        vocabulary: How many tokens the model has. MLX fails while generating
+            when ``top_k`` reaches it, and a limit that high excludes nothing.
 
     Raises:
         RequestRefusedError: A value has no meaning, such as a negative
@@ -81,12 +93,16 @@ def _usable_sampling(params: TextGenerationTaskParams) -> TextGenerationTaskPara
         if value is not None and not (0 <= value <= highest and math.isfinite(value)):
             limit = "0 or more" if highest == math.inf else "between 0 and 1"
             raise RequestRefusedError(f"{name} must be {limit}, got {value}")
+    if params.top_logprobs is not None and params.top_logprobs < 0:
+        raise RequestRefusedError(
+            f"top_logprobs must be 0 or more, got {params.top_logprobs}"
+        )
     update: dict[str, object] = {}
     if params.seed is not None and not 0 <= params.seed < 2**64:
         # Other servers read a negative seed as "any"; MLX takes only 64 bits
         # from 0 up. A seed sent as text can also be larger than that.
         update["seed"] = params.seed % 2**64
-    if params.top_k is not None and params.top_k >= _TOP_K_CEILING:
+    if params.top_k is not None and params.top_k >= vocabulary:
         update["top_k"] = 0
     return params.model_copy(update=update) if update else params
 
@@ -109,6 +125,11 @@ def _render_prompt(
         TypeError,
         LookupError,
         AttributeError,
+        # Formats written in Python, such as DeepSeek's, refuse with these two.
+        AssertionError,
+        NotImplementedError,
+        # Very deep JSON inside a tool call's arguments.
+        RecursionError,
     ) as error:
         raise RequestRefusedError(
             f"This model's chat format does not accept these messages: {error}"
@@ -559,7 +580,11 @@ class SequentialGenerator(InferenceGenerator):
         self, task: TextGeneration
     ) -> tuple[str, Generator[GenerationResponse]]:
         task = task.model_copy(
-            update={"task_params": _usable_sampling(task.task_params)}
+            update={
+                "task_params": _usable_sampling(
+                    task.task_params, _vocabulary_size(self.tokenizer)
+                )
+            }
         )
         _check_for_debug_prompts(task.task_params)
         with (
@@ -1058,7 +1083,11 @@ class BatchGenerator(InferenceGenerator):
 
     def _start_task(self, task: TextGeneration) -> tuple[str, int]:
         task = task.model_copy(
-            update={"task_params": _usable_sampling(task.task_params)}
+            update={
+                "task_params": _usable_sampling(
+                    task.task_params, _vocabulary_size(self.tokenizer)
+                )
+            }
         )
         _check_for_debug_prompts(task.task_params)
         with (

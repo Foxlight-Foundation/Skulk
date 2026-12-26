@@ -8860,7 +8860,14 @@ class API:
         """
         model_card = await self._load_authorized_model_card(model)
         resolved_model = model_card.model_id
-        if task not in model_card.tasks:
+        mounted = [
+            self._model_card_for_instance(instance) or model_card
+            for instance in self.state.instances.values()
+            if instance.shard_assignments.model_id == resolved_model
+        ]
+        # A running model keeps the card it started with, and the request can
+        # go to any of them.
+        if any(task not in card.tasks for card in mounted or [model_card]):
             action = (
                 "make images" if task is ModelTask.TextToImage else "edit images"
             )
@@ -8868,10 +8875,7 @@ class API:
                 status_code=400,
                 detail=f"Model {resolved_model} does not {action}",
             )
-        if not any(
-            instance.shard_assignments.model_id == resolved_model
-            for instance in self.state.instances.values()
-        ):
+        if not mounted:
             await self._trigger_notify_user_to_download_model(resolved_model)
             raise HTTPException(
                 status_code=404, detail=f"No instance found for model {resolved_model}"
