@@ -17,6 +17,8 @@ This project records release notes here and mirrors public-facing notes in
   covers a picture request to a chat model and, on a Mac, messages the model's
   chat format does not accept, a negative `temperature` and a `min_p` above 1.
 - On a Mac, a `seed` of -1, a very large `top_k` and `developer` messages work.
+- Gemma 4 E2B and E4B on a Mac no longer show their thoughts and a stray
+  `<channel|>` in the answer.
 - Qwen FP8 models run with vLLM on NVIDIA GB10 machines such as the DGX Spark.
   They could not start there before.
 - A model that keeps failing to load is given up after three failed loads in a
