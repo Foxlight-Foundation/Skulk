@@ -256,3 +256,25 @@ def test_a_tool_carrying_the_image_placeholder_fails_the_request() -> None:
         tools=tools,
     )
     assert len(recording.calls) == 1
+
+
+def test_half_an_emoji_from_a_tool_call_is_repaired_with_an_image() -> None:
+    """It hides in the arguments' own JSON, and no tokenizer accepts it."""
+
+    class _DecodingTokenizer(_RecordingTokenizer):
+        def apply_chat_template(
+            self, messages: list[dict[str, Any]], **kwargs: object
+        ) -> str:
+            super().apply_chat_template(messages, **kwargs)
+            return "call cut \ud83d <|image|>"
+
+    build = vision_module._build_vision_prompt_with_debug(  # pyright: ignore[reportPrivateUsage]
+        _tokenizer(_DecodingTokenizer()),
+        [{"role": "user", "content": [{"type": "image"}]}],
+        [1],
+        "<|image|>",
+        model_type="qwen3_vl",
+    )
+
+    assert "call cut \ufffd" in build.prompt
+    build.prompt.encode()

@@ -69,6 +69,7 @@ from skulk.download.download_utils import build_model_path
 from skulk.shared.constants import SKULK_IMAGE_TRANSPORT_DEBUG
 from skulk.shared.models.capabilities import muse_glimmer_reasoning_strength
 from skulk.shared.models.model_cards import VisionCardConfig
+from skulk.shared.request_json import repair_text
 from skulk.shared.tracing import TraceAttrValue
 from skulk.shared.types.common import ModelId
 from skulk.shared.types.mlx import Model
@@ -746,7 +747,9 @@ def _build_vision_prompt_with_debug(
             **extra_kwargs,
         )
         warn_if_tool_schemas_lost(prompt, tools)
-    raw_prompt = prompt
+    # Half an emoji inside a tool call's arguments appears only once the format
+    # has decoded them, and no tokenizer accepts it.
+    raw_prompt = repair_text(prompt)
     raw_placeholder_positions = _prompt_placeholder_positions(raw_prompt, image_token)
 
     # Decode BOI/EOI token IDs to their string form so we can insert them
