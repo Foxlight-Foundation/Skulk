@@ -452,7 +452,10 @@ describe('ModelStorePage quick launch', () => {
 describe('ModelStorePage follows downloads started elsewhere', () => {
   type LiveDownload = { modelId: string; progress: number; status: string };
 
-  function renderWithLiveDownloads(liveStoreDownloads: LiveDownload[]): Promise<void> {
+  function renderWithLiveDownloads(
+    liveStoreDownloads: LiveDownload[],
+    instances: React.ComponentProps<typeof ModelStorePage>['instances'] = {},
+  ): Promise<void> {
     return act(async () => {
       root?.render(
         <ThemeProvider theme={darkTheme}>
@@ -460,7 +463,7 @@ describe('ModelStorePage follows downloads started elsewhere', () => {
             topology={null}
             downloads={{}}
             nodeResources={{}}
-            instances={{}}
+            instances={instances}
             runners={{}}
             liveStoreDownloads={liveStoreDownloads}
           />
@@ -542,6 +545,16 @@ describe('ModelStorePage follows downloads started elsewhere', () => {
     await press(inDialog('Cancel'));
     expect(container?.querySelector('dialog')).toBeNull();
     expect(deleted).toEqual([]);
+
+    // Another client starts the model while the question is open.
+    await press(askAgain);
+    await renderWithLiveDownloads([], {
+      one: { MlxRingInstance: { instanceId: 'one', shardAssignments: { modelId: 'org/big', runnerToShard: {}, nodeToRunner: {} } } },
+    });
+    await press(inDialog('Delete model'));
+    expect(container?.querySelector('dialog')).toBeNull();
+    expect(deleted).toEqual([]);
+    await renderWithLiveDownloads([]);
 
     await press(askAgain);
     await press(inDialog('Delete model'));

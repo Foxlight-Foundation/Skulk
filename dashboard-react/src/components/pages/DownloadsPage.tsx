@@ -744,7 +744,9 @@ export function ModelStorePage({ topology, nodeResources = {}, downloads, instan
           entry={deleteConfirm}
           onCancel={() => setDeleteConfirm(null)}
           onDelete={() => {
-            void deleteModel(deleteConfirm);
+            // It may have been started elsewhere while the question was open.
+            if (activeModelIds.includes(deleteConfirm.model_id)) handleDelete(deleteConfirm, true);
+            else void deleteModel(deleteConfirm);
             setDeleteConfirm(null);
           }}
         />
