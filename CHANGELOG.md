@@ -10,6 +10,7 @@ This project records release notes here and mirrors public-facing notes in
 - Opening the dashboard no longer flashes a red "Connection lost" bar while the
   first page loads. The bar still appears after three failed checks in a row.
 - Deleting a conversation from the chat history asks first.
+- Deleting a model from the Model Store asks first and shows its size.
 
 ## [2.6.0] - 2026-12-22
 

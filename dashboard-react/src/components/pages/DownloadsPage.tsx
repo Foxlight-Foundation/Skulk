@@ -348,6 +348,7 @@ export function ModelStorePage({ topology, nodeResources = {}, downloads, instan
   }, []);
 
   const [purgeConfirm, setPurgeConfirm] = useState(false);
+  const [deleteConfirm, setDeleteConfirm] = useState<StoreRegistryEntry | null>(null);
   const [purging, setPurging] = useState(false);
 
   const handlePurge = useCallback(async () => {
@@ -592,11 +593,15 @@ export function ModelStorePage({ topology, nodeResources = {}, downloads, instan
     }
   }, [modelToInstanceId, t]);
 
-  const handleDelete = useCallback(async (entry: { model_id: string }, isActive: boolean) => {
+  const handleDelete = useCallback((entry: StoreRegistryEntry, isActive: boolean) => {
     if (isActive) {
       addToast({ type: 'error', message: t('downloads.toasts.stopBeforeDelete', 'Stop the model before deleting') });
       return;
     }
+    setDeleteConfirm(entry);
+  }, [t]);
+
+  const deleteModel = useCallback(async (entry: StoreRegistryEntry) => {
     try {
       const res = await fetch(`/store/models/${encodeURIComponent(entry.model_id)}`, { method: 'DELETE' });
       if (res.ok) {
@@ -732,6 +737,17 @@ export function ModelStorePage({ topology, nodeResources = {}, downloads, instan
             </ModalActions>
           </ModalBox>
         </PurgeModal>
+      )}
+
+      {deleteConfirm && (
+        <DeleteModel
+          entry={deleteConfirm}
+          onCancel={() => setDeleteConfirm(null)}
+          onDelete={() => {
+            void deleteModel(deleteConfirm);
+            setDeleteConfirm(null);
+          }}
+        />
       )}
 
       {library.approval && (
@@ -941,6 +957,38 @@ function useSovereignLibrary(refresh: () => void, workerBackends: string) {
     reload: () => reload(n => n + 1),
     approval, setApproval, place,
   };
+}
+
+/** Ask before removing a stored model, which only a new download brings back. */
+function DeleteModel({ entry, onCancel, onDelete }: {
+  entry: StoreRegistryEntry;
+  onCancel: () => void;
+  onDelete: () => void;
+}) {
+  const { t } = useSkulkTranslation();
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const node = dialog.current!;
+    node.showModal();
+    return () => node.close();
+  }, []);
+
+  return (
+    <ApprovalDialog ref={dialog} aria-labelledby="delete-model" onCancel={onCancel}>
+      <h3 id="delete-model">{t('downloads.delete.title', 'Delete {modelId}?', { modelId: entry.model_id })}</h3>
+      <ModalText>
+        {t(
+          'downloads.delete.description',
+          'This removes {size} from the Model Store. To use the model again, you will have to download it again.',
+          { size: formatBytes(entry.total_bytes) },
+        )}
+      </ModalText>
+      <ModalActions>
+        <Button variant="outline" onClick={onCancel}>{t('common.cancel', 'Cancel')}</Button>
+        <Button variant="danger" onClick={onDelete}>{t('downloads.delete.confirm', 'Delete model')}</Button>
+      </ModalActions>
+    </ApprovalDialog>
+  );
 }
 
 function LibraryApproval({ entry, onCancel, onApprove }: {
