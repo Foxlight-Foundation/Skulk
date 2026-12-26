@@ -10,9 +10,9 @@ from typing import Final, cast
 
 _SMALLEST: Final = -(2**63)
 _LARGEST: Final = 2**64 - 1
-# Pydantic stops writing nested values below 255 levels, and a request adds a
-# few levels of its own around what the caller sent.
-MAX_JSON_DEPTH: Final = 200
+# Every node reads events back as JSON, which Pydantic refuses beyond 200 levels,
+# and an event wraps a few levels around what the caller sent.
+MAX_JSON_DEPTH: Final = 100
 
 
 def repair_text(text: str) -> str:
@@ -32,8 +32,8 @@ def clean_json(value: object, *, clamp: bool = False, _depth: int = 0) -> object
 
     Args:
         value: Parsed JSON.
-        clamp: Limit oversized whole numbers, for a record that must be
-            written. Otherwise they are refused.
+        clamp: Refuse nothing and limit oversized whole numbers, for a record
+            that must be written. An event nests a request a few levels deeper.
 
     Raises:
         ValueError: A number or the nesting is beyond what Skulk can carry.
@@ -44,7 +44,7 @@ def clean_json(value: object, *, clamp: bool = False, _depth: int = 0) -> object
         if clamp:
             return max(_SMALLEST, min(_LARGEST, value))
         raise ValueError("The request contains a whole number that is too large.")
-    if isinstance(value, (dict, list, tuple)) and _depth >= MAX_JSON_DEPTH:
+    if isinstance(value, (dict, list, tuple)) and _depth >= MAX_JSON_DEPTH and not clamp:
         raise ValueError("The request is nested too deeply.")
     if isinstance(value, dict):
         return {

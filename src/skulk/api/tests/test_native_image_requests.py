@@ -94,7 +94,7 @@ async def test_terminal_only_stream_routes_to_sse(operation: str, monkeypatch: p
 
     api = _native_api()
     request = Request({"type": "http", "method": "POST", "path": "/v1/images", "headers": []})
-    async def validate(model: ModelId, _task: object) -> ModelId:
+    async def validate(model: ModelId, _task: object, _target: object = None) -> ModelId:
         return model
     async def send(_command: object) -> None:
         return None
