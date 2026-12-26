@@ -92,7 +92,9 @@ def _trimmed(pending: list[GenerationResponse], cut: int) -> list[GenerationResp
             kept.append(item)
         elif start < cut or item is pending[-1]:
             kept.append(
-                item.model_copy(update={"text": item.text[: max(0, cut - start)]})
+                item.model_copy(
+                    update={"text": item.text[: max(0, cut - start)], "text_cut": True}
+                )
             )
         start = end
     return kept
