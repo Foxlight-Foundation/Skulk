@@ -8845,13 +8845,26 @@ class API:
             return fallback_card
         return None
 
-    async def _validate_image_model(self, model: ModelId) -> ModelId:
-        """Validate model exists and return resolved model ID.
+    async def _validate_image_model(
+        self,
+        model: ModelId,
+        task: Literal[ModelTask.TextToImage, ModelTask.ImageToImage],
+    ) -> ModelId:
+        """Validate that a running model does ``task`` and return its resolved ID.
 
-        Raises HTTPException 404 if no instance is found for the model.
+        Raises HTTPException 400 for a model that does not do it, which would
+        otherwise stop its runner for everyone, and 404 when it is not running.
         """
         model_card = await self._load_authorized_model_card(model)
         resolved_model = model_card.model_id
+        if task not in model_card.tasks:
+            action = (
+                "make images" if task is ModelTask.TextToImage else "edit images"
+            )
+            raise HTTPException(
+                status_code=400,
+                detail=f"Model {resolved_model} does not {action}",
+            )
         if not any(
             instance.shard_assignments.model_id == resolved_model
             for instance in self.state.instances.values()
@@ -11434,7 +11447,9 @@ class API:
         """
         payload = payload.model_copy(
             update={
-                "model": await self._validate_image_model(ModelId(payload.model)),
+                "model": await self._validate_image_model(
+                    ModelId(payload.model), ModelTask.TextToImage
+                ),
                 "advanced_params": _ensure_seed(payload.advanced_params),
             }
         )
@@ -11793,7 +11808,9 @@ class API:
     ) -> BenchImageGenerationResponse:
         payload = payload.model_copy(
             update={
-                "model": await self._validate_image_model(ModelId(payload.model)),
+                "model": await self._validate_image_model(
+                    ModelId(payload.model), ModelTask.TextToImage
+                ),
                 "stream": False,
                 "partial_images": 0,
                 "advanced_params": _ensure_seed(payload.advanced_params),
@@ -11837,7 +11854,9 @@ class API:
         advanced_params: AdvancedImageParams | None,
     ) -> ImageEdits:
         """Prepare and send an image edits command with chunked image upload."""
-        resolved_model = await self._validate_image_model(model)
+        resolved_model = await self._validate_image_model(
+            model, ModelTask.ImageToImage
+        )
         advanced_params = _ensure_seed(advanced_params)
 
         uploads = image if isinstance(image, list) else [image]

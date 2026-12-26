@@ -16,6 +16,8 @@ This project records release notes here and mirrors public-facing notes in
 - On a Mac, a conversation the model's chat format does not accept no longer
   stops the model for everyone until it reloads. Only that request is refused. A
   conversation with just a system message did this with Qwen models.
+- Asking a running chat model for a picture is refused with a clear message. The
+  request used to stop that model for everyone until it reloaded.
 - Opening the dashboard no longer flashes a red "Connection lost" bar while the
   first page loads. The bar still appears after three failed checks in a row.
 - Deleting a conversation from the chat history asks first.
