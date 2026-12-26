@@ -179,6 +179,14 @@ const RenameForm = styled.form`
   button { padding: 4px 8px; border: 1px solid ${({ theme }) => theme.colors.borderControl}; border-radius: ${({ theme }) => theme.radii.sm}; }
 `;
 
+const DeleteConfirm = styled.div`
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px;
+  font-size: ${({ theme }) => theme.fontSizes.label};
+  span { width: 100%; }
+  button { padding: 4px 8px; border: 1px solid ${({ theme }) => theme.colors.borderControl}; border-radius: ${({ theme }) => theme.radii.sm}; color: ${({ theme }) => theme.colors.text}; }
+  button:last-child { color: ${({ theme }) => theme.colors.error}; border-color: ${({ theme }) => theme.colors.error}; }
+`;
+
 /* ── Component ────────────────────────────────────────── */
 
 /** Render history with keyboard-accessible selection, rename and deletion. */
@@ -194,6 +202,7 @@ export function ConversationPanel({
   const { t } = useSkulkTranslation();
   const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState('');
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   return (
     <Panel className={className}>
@@ -223,11 +232,16 @@ export function ConversationPanel({
                   <span>{formatDate(convo.updatedAt, t)}</span>
                   <Dot>&middot;</Dot>
                   <span>{modelLabel(convo.modelId)}</span>
-                  {onRename && <DeleteBtn type="button" aria-label={t('conversationPanel.rename', 'Rename conversation')} onClick={event => { event.stopPropagation(); setEditingId(convo.id); setName(convo.name); }}>✎</DeleteBtn>}
-                  <DeleteBtn type="button" aria-label={t('conversationPanel.delete', 'Delete conversation')} onClick={(e) => { e.stopPropagation(); onDelete(convo.id); }}>
+                  {onRename && <DeleteBtn type="button" aria-label={t('conversationPanel.rename', 'Rename conversation')} onClick={event => { event.stopPropagation(); setDeletingId(null); setEditingId(convo.id); setName(convo.name); }}>✎</DeleteBtn>}
+                  <DeleteBtn type="button" aria-label={t('conversationPanel.delete', 'Delete conversation')} onClick={(e) => { e.stopPropagation(); setEditingId(null); setDeletingId(convo.id); }}>
                     &times;
                   </DeleteBtn>
                 </CardMeta>
+                {deletingId === convo.id && <DeleteConfirm role="group" aria-label={t('conversationPanel.deleteConfirm', 'Delete this conversation?')} onClick={event => event.stopPropagation()} onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); setDeletingId(null); } }}>
+                  <span>{t('conversationPanel.deleteConfirm', 'Delete this conversation?')}</span>
+                  <button type="button" autoFocus onClick={() => setDeletingId(null)}>{t('common.cancel', 'Cancel')}</button>
+                  <button type="button" onClick={() => { setDeletingId(null); onDelete(convo.id); }}>{t('common.delete', 'Delete')}</button>
+                </DeleteConfirm>}
                 {editingId === convo.id && <RenameForm onClick={event => event.stopPropagation()} onSubmit={event => { event.preventDefault(); if (name.trim()) { onRename?.(convo.id, name.trim()); setEditingId(null); } }}>
                   <input aria-label={t('conversationPanel.name', 'Conversation name')} value={name} onChange={event => setName(event.target.value)} autoFocus onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); setEditingId(null); } }} />
                   <button type="submit" disabled={!name.trim()}>{t('common.save', 'Save')}</button>

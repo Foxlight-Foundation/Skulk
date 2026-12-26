@@ -13,11 +13,11 @@ export default meta;
 type Story = StoryObj<typeof ConnectionBanner>;
 
 export const Disconnected: Story = {
-  args: { connected: false },
+  args: { lost: true },
 };
 
 export const Connected: Story = {
-  args: { connected: true },
+  args: { lost: false },
   name: 'Connected (hidden)',
 };
 
@@ -26,7 +26,7 @@ export const Toggle: Story = {
     const [connected, setConnected] = useState(true);
     return (
       <div style={{ minHeight: '100vh' }}>
-        <ConnectionBanner connected={connected} />
+        <ConnectionBanner lost={!connected} />
         <div style={{ padding: 24 }}>
           <Button variant="primary"
             onClick={() => setConnected(!connected)}

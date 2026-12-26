@@ -2,7 +2,7 @@ import styled, { keyframes } from 'styled-components';
 import { useSkulkTranslation } from '../../i18n/tolgee';
 
 export interface ConnectionBannerProps {
-  connected: boolean;
+  lost: boolean;
 }
 
 const pulse = keyframes`
@@ -38,10 +38,10 @@ const Text = styled.span`
   color: #fecaca;
 `;
 
-export function ConnectionBanner({ connected }: ConnectionBannerProps) {
+export function ConnectionBanner({ lost }: ConnectionBannerProps) {
   const { t } = useSkulkTranslation();
 
-  if (connected) return null;
+  if (!lost) return null;
 
   return (
     <Banner role="alert" aria-live="assertive">

@@ -423,6 +423,8 @@ export interface ClusterState {
   topology: TopologyData | null;
   localNodeId: string | null;
   connected: boolean;
+  /** True only after repeated failures, so the first load never reads as an outage. */
+  connectionLost: boolean;
   lastUpdate: number | null;
   downloads: RawDownloads;
   nodeDisk: NodeDiskInfo;
@@ -549,6 +551,7 @@ export function useClusterState(): ClusterState {
   // sustained outage before flipping `connected` to false.
   const failuresRef = useRef(0);
   const [connected, setConnected] = useState(false);
+  const [connectionLost, setConnectionLost] = useState(false);
   const [lastUpdate, setLastUpdate] = useState<number | null>(null);
 
   useEffect(() => {
@@ -557,10 +560,12 @@ export function useClusterState(): ClusterState {
       if (failuresRef.current >= CONNECTION_LOST_THRESHOLD) {
         // eslint-disable-next-line react-hooks/set-state-in-effect -- Connection health follows the external RTK polling result and failure counter.
         setConnected(false);
+        setConnectionLost(true);
       }
     } else if (stateQuery.isSuccess && !stateQuery.isFetching) {
       failuresRef.current = 0;
       setConnected(true);
+      setConnectionLost(false);
       setLastUpdate(Date.now());
     }
     // We only care about the transitions of the query; the query object
@@ -621,6 +626,7 @@ export function useClusterState(): ClusterState {
     topology,
     localNodeId: resolvedLocalNodeId,
     connected,
+    connectionLost,
     lastUpdate,
     downloads: (data?.downloads ?? {}) as RawDownloads,
     nodeDisk: (data?.nodeDisk ?? {}) as NodeDiskInfo,

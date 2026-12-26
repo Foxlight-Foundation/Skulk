@@ -299,6 +299,7 @@
   "common.yesLower": "yes",
   "connectionBanner.reconnecting": "Connection lost - Reconnecting to backend...",
   "conversationPanel.delete": "Delete conversation",
+  "conversationPanel.deleteConfirm": "Delete this conversation?",
   "conversationPanel.empty": "No conversations yet",
   "conversationPanel.history": "History",
   "conversationPanel.name": "Conversation name",
