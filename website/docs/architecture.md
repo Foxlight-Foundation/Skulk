@@ -89,7 +89,7 @@ serialized egress queue and a separate publish loop. A master's own local events
 short-circuit to its indexer without waiting for peer egress. These bounds do not
 change the separate telemetry, election or authority lanes.
 
-- **Router** wraps libp2p (via PyO3 Rust bindings) and exposes typed pub/sub topics: `GLOBAL_EVENTS`, `LOCAL_EVENTS`, `LOCAL_EVENT_RECEIPTS`, `COMMANDS`, `DOWNLOAD_COMMANDS`, `STATE_SYNC_MESSAGES`, `ELECTION_MESSAGES`, `AUTHORITY_MESSAGES`, `CONNECTION_MESSAGES`, `TELEMETRY`, `DATA`, `PROVIDER_DATA`, `REALTIME_AUDIO`, `SPEECH_MEDIA`, `TRACE_DATA`, `VISION_MEDIA`, and `OUTPUT_MEDIA`. Components subscribe by topic; every topic has a machine-checked control, authority, telemetry, or data plane assignment and payloads are validated Pydantic types.
+- **Router** wraps libp2p (via PyO3 Rust bindings) and exposes typed pub/sub topics: `GLOBAL_EVENTS`, `LOCAL_EVENTS`, `LOCAL_EVENT_RECEIPTS`, `COMMANDS`, `DOWNLOAD_COMMANDS`, `STATE_SYNC_MESSAGES`, `ELECTION_MESSAGES`, `AUTHORITY_MESSAGES`, `CONNECTION_MESSAGES`, `TELEMETRY`, `DATA`, `PROVIDER_DATA`, `PROVIDER_RPC`, `REALTIME_AUDIO`, `SPEECH_MEDIA`, `TRACE_DATA`, `VISION_MEDIA`, and `OUTPUT_MEDIA`. Components subscribe by topic; every topic has a machine-checked control, authority, telemetry, or data plane assignment and payloads are validated Pydantic types.
 - **Telemetry plane** (`TELEMETRY` topic) carries last-write-wins readings that are *not* decisions: each node's `participation` role and `backends`, memory and system profile, observational identity/disk/rdma-ctl status, heartbeat, non-terminal model-download progress, and compact node-local artifact availability. A node-owned inventory service runs independently of the HTTP API (including under `--no-api`), publishes at startup and after storage/runtime transitions, and repairs every 60 seconds; a fixed entry ceiling and truncation flag keep it bounded. Detached records for read-only model roots receive one full hash verification per stable file-stat fingerprint, so periodic repair scans reuse process-local trust while any path, device, inode, size, modification-time, or change-time transition forces re-verification. Canonical card bodies, manifests, and the store catalog never ride telemetry: the store host advertises only its role, and API nodes synthesize canonical `store_local` locations while projecting additional `node_cache` copies from `TelemetryView`. Local receipt time establishes freshness; readings become partial after two publication intervals and are pruned with node membership. Local producers never wait for network capacity: a fixed 256-key admission map replaces older values for the same node/reading (download progress additionally keys by model), evicts the oldest distinct key only at the bound, and drains through a one-packet network queue. Telemetry then uses a dedicated gossipsub behavior and protocol with independent per-peer handler queues: transport isolation is structural, so a saturated control or election path cannot delay telemetry and telemetry fan-out cannot consume control or election capacity. Aggregate pressure is available at `GET /v1/diagnostics/telemetry`. Readings land in an in-memory `TelemetryView`, not event-sourced `State`; only download completion and failure remain durable. Attempt identities stop delayed progress on the independent protocol from overriding terminal/reset decisions, while `GET /state` overlays the live view to preserve the dashboard's wire shape. `GET /store/registry` exposes inventory coverage as `syncing`, `current`, `degraded`, or `unavailable`; this is operator/read truth only. Store reconciliation continues to query each node's `/store/storage` directly and verify identities and manifests before transferring bytes. The system profile includes a collector-agnostic accelerator block (GPU utilization, VRAM used and total, power, temperature, clock) normalized at each platform collector. Because the context-admission ceiling must be identical across ranks but telemetry is unordered, the master computes it once at placement time and stamps it onto the instance (`context_token_limit`). **Connectivity readings stay on the control plane**: `node_network`, the thunderbolt maps, and derived `thunderbolt_bridge_cycles` define the topology graph and therefore require ordered event-sourced state.
   When telemetry repeatedly has no remote subscribers despite authenticated
   connections for 30 seconds, the Rust transport also emits a counts-only warning
@@ -100,7 +100,7 @@ change the separate telemetry, election or authority lanes.
   Canonical locality does not depend on card resolution:
   `cache_inventory.store_nodes` identifies the live store hosts even when a
   legacy entry has not yet established exact installed-generation provenance.
-- **Data plane** has seven typed families. `DATA` carries generated token, image, video-progress, embedding, transcription, and audio output; `PROVIDER_DATA` carries extension-provider stream frames without adding arbitrary provider payloads to `DataChunk`; `REALTIME_AUDIO` carries built-in realtime STT PCM from an owning API to the selected speech worker; `SPEECH_MEDIA` carries bounded request-scoped TTS reference audio and batch STT uploads; `TRACE_DATA` carries terminal per-rank diagnostic traces to the owning API; and `VISION_MEDIA` carries VLM and image-edit input from the owning API directly to every MLX worker rank selected by the master's authoritative `TaskCreated` decision, or only to the driver of a llama.cpp RPC instance, and carries video reference attachments as raw slot-keyed bytes with their own larger bounds; and `OUTPUT_MEDIA` carries a finished video container from the producing worker back to the owning API, which assembles and verifies it in its video store and acknowledges before the worker releases its copy. A video job is complete only when both the terminal progress frame on `DATA` and the verified container on `OUTPUT_MEDIA` have arrived. Streaming families use explicit per-stream lifecycles and every family uses node-addressed same-node short circuit/remote delivery on Zenoh. Vision uses `opened -> chunk* -> completed -> accepted`, with a source-side deadline requiring acceptance from every selected target. Batch STT waits for `TaskCreated`, then sends raw frames to the selected worker and gates runner dispatch on exact sequence, task owner, count, and SHA-256 verification. Trace assembly is best-effort and bounded by task count and age. Vision ingress has its own bounded network-receive lanes and remote dispatcher, stream/owner admission limits, five-minute lease, and `NodeDiagnostics.visionMediaEgress` counters so a large upload cannot delay control receive or consume generated-output capacity. Workers retain incomplete input only within fixed frame, per-command byte, process byte, stream-count, and age bounds; they expose it to planning only after the completion frame, sequence set, metadata, authoritative task owner, and SHA-256 digest verify and the acknowledgement is admitted to transport. `NodeDiagnostics.visionMediaIngress` reports API-staged commands/bytes, pending worker acknowledgements, retained worker streams/frames/bytes, verified streams, completions, rejections, and expirations. A generated-output command queue has a separate 30-minute no-frame resource lease, renewed by every producer frame observed by egress. The master never indexes, persists, or application-relays payloads from these families. OpenAI response models retain their required base64/JSON shapes, while provider, realtime audio, speech media, and vision media cluster framing uses bounded headers plus raw bytes. See [how the cluster communicates](cluster-communication) for transport and trust details.
+- **Data plane** has eight typed families. `DATA` carries generated token, image, video-progress, embedding, transcription, and audio output; `PROVIDER_DATA` carries extension-provider stream frames without adding arbitrary provider payloads to `DataChunk`; `PROVIDER_RPC` carries node-addressed unicast capability control requests and responses (`describe` with `if_none_match` revision caching, `call`, `stream_open`, `stream_cancel`) over Zenoh so capability-only nodes (`participation="capability"`, `api_available=False`) need no inbound HTTP port while older peers retain HTTP fallback; `REALTIME_AUDIO` carries built-in realtime STT PCM from an owning API to the selected speech worker; `SPEECH_MEDIA` carries bounded request-scoped TTS reference audio and batch STT uploads; `TRACE_DATA` carries terminal per-rank diagnostic traces to the owning API; and `VISION_MEDIA` carries VLM and image-edit input from the owning API directly to every MLX worker rank selected by the master's authoritative `TaskCreated` decision, or only to the driver of a llama.cpp RPC instance, and carries video reference attachments as raw slot-keyed bytes with their own larger bounds; and `OUTPUT_MEDIA` carries a finished video container from the producing worker back to the owning API, which assembles and verifies it in its video store and acknowledges before the worker releases its copy. A video job is complete only when both the terminal progress frame on `DATA` and the verified container on `OUTPUT_MEDIA` have arrived. Streaming families use explicit per-stream lifecycles and every family uses node-addressed same-node short circuit/remote delivery on Zenoh. Vision uses `opened -> chunk* -> completed -> accepted`, with a source-side deadline requiring acceptance from every selected target. Batch STT waits for `TaskCreated`, then sends raw frames to the selected worker and gates runner dispatch on exact sequence, task owner, count, and SHA-256 verification. Trace assembly is best-effort and bounded by task count and age. Vision ingress has its own bounded network-receive lanes and remote dispatcher, stream/owner admission limits, five-minute lease, and `NodeDiagnostics.visionMediaEgress` counters so a large upload cannot delay control receive or consume generated-output capacity. Workers retain incomplete input only within fixed frame, per-command byte, process byte, stream-count, and age bounds; they expose it to planning only after the completion frame, sequence set, metadata, authoritative task owner, and SHA-256 digest verify and the acknowledgement is admitted to transport. `NodeDiagnostics.visionMediaIngress` reports API-staged commands/bytes, pending worker acknowledgements, retained worker streams/frames/bytes, verified streams, completions, rejections, and expirations. A generated-output command queue has a separate 30-minute no-frame resource lease, renewed by every producer frame observed by egress. The master never indexes, persists, or application-relays payloads from these families. OpenAI response models retain their required base64/JSON shapes, while provider, realtime audio, speech media, and vision media cluster framing uses bounded headers plus raw bytes. See [how the cluster communicates](cluster-communication) for transport and trust details.
 
   Vision admission is hard-bounded: an API accepts at most 64 staged plus active commands, 32 MiB per command, and 512 MiB across staged plus active transfers. The isolated remote dispatcher admits 16 streams total and per destination owner, with a 66-frame queue holding one open frame, at most 64 half-megabyte payload frames, and one completion frame per stream (512 MiB maximum queued media), 64 bounded rejection tasks, and a five-minute idle lease. Network receive has a separate 66-frame payload lane and 1024-frame metadata-only terminal lane. A worker admits 64 streams, 64 media chunks and 32 MiB per command, 512 MiB process-wide, and retains at most 64 pre-task failure reports; both worker retention and source acknowledgement expire after five minutes. Same-process delivery uses rendezvous channels rather than hidden packet queues.
 - **Election** runs the bully algorithm and broadcasts `ELECTION_MESSAGES`. The winner takes the master role. The topic has its own bounded Python egress queue and is negotiated on a dedicated gossipsub protocol with its own per-peer handler queue, so saturation from control or telemetry fan-out cannot consume election capacity. A compatibility copy on the legacy protocol lets old and new nodes elect during staggered upgrades; identical candidates received on both paths count once. If a better same-round proposal arrives after the local campaign timeout, the node corrects its completed result using the original vote ordering. Connected nodes also republish the unchanged completed winning vote every five seconds, so losing both startup broadcasts does not require another connection change to repair conflicting masters. The receive deadline keeps repair active under continuous incoming traffic. Republication starts no campaign, changes no clock or seniority, and pauses while a newer round is running. A management node (one started with `--no-worker`, or declaring management participation, as every Windows node does) is a last-resort candidate: it loses the election to any inference node and becomes master only when the cluster has none, because a new master's configuration, including the model-store host, replaces every follower's. `--force-master` overrides this for a dedicated coordinator.
@@ -506,7 +506,12 @@ or installable managed GPU runtime (`vllm-cuda` / `vllm-rocm`), and a
 card opts in through `compatible_backends`. Because the right engine now depends on
 the GPU *generation* (FP4 support and all), each node also reports its GPU compute
 capability in telemetry, so placement can eventually route a model to the metal
-that serves it best. Unlike the in-process MLX batch loop, the vLLM runner creates
+that serves it best. One launch setting already depends on the GPU: on an NVIDIA
+GB10 (DGX Spark class) the runner starts vLLM with `VLLM_DISABLED_KERNELS` set to
+`CutlassFp8BlockScaledMMKernel`, because vLLM's CUDA 12.9 build picks that FP8
+routine there and it fails on its first call; vLLM then uses another one. Other
+GPUs keep every routine, and a value you set on the node yourself is used as is.
+Unlike the in-process MLX batch loop, the vLLM runner creates
 concurrency by keeping several proxied generations in flight at once (one streaming
 HTTP request per worker thread, bounded by `SKULK_VLLM_MAX_CONCURRENT_REQUESTS`) so
 the server actually *sees* concurrent requests and its continuous batching engages;
@@ -709,8 +714,16 @@ generation by aggregate token reservations. It asks llama-server's
 chat-completion token-count endpoint for the exact rendered prompt length,
 adds the request's maximum output, and queues the request FIFO until that
 reservation fits. FIFO ordering prevents a large reservation from starving
-behind a sustained stream of later small ones. An omitted `max_tokens` receives
-Skulk's normal 4096-token default; if token counting is unavailable, the request
+behind a sustained stream of later small ones. When `max_tokens` is omitted,
+generation may use the whole remaining window. A request without tools then starts
+with its input plus 4096 tokens reserved and grows in 4096-token steps as it
+generates; running replies are served before new admissions. llama-server fails
+every in-flight request at once if the pool runs out, so a reply the pool has
+no room to grow is ended by the runner with `finish_reason: "length"` first.
+Tool requests reserve their whole possible output, because ending one early
+would cut a tool call in half. The client's `stream` flag does not change
+either rule, because the runner always streams from llama-server. If token
+counting is unavailable, the request
 reserves the whole pool and runs alone instead of risking an underestimate.
 Thus the shipped 16-slot ceiling supports concurrent bounded traffic without
 allowing a burst of long requests to exhaust and terminate the server.
@@ -742,11 +755,13 @@ take precedence: `SKULK_KV_CACHE_BACKEND=mlx_quantized` with
 `SKULK_KV_CACHE_BITS` (`2`, `3`, `4`, `6`, or `8`) runs MLX with
 `BatchableQuantizedKVCache` / `BatchQuantizedKVCache`
 (`src/skulk/worker/engines/mlx/batch_quantized_cache.py`), preserving full
-`BatchGenerator` continuous batching and `KVPrefixCache` reuse (and
-single-rank `SkulkBatchGenerator` batches/interleaves text prefill via
-`PromptProcessingBatch` across `KVCache`, `BatchableQuantizedKVCache`, and
-hybrid `ArraysCache` + KV models, including VLM-card text-only requests,
-non-zero temperature, and `repetition_penalty`);
+`BatchGenerator` continuous batching and `KVPrefixCache` reuse (bounded in
+entry count by `SKULK_PREFIX_CACHE_MAX_ENTRIES`, default `32`, alongside the
+memory-pressure eviction threshold, and keeping assistant-turn prompt prefixes
+warm for multi-turn chat; single-rank `SkulkBatchGenerator` batches/interleaves
+text prefill via `PromptProcessingBatch` across `KVCache`,
+`BatchableQuantizedKVCache`, and hybrid `ArraysCache` + KV models, including
+VLM-card text-only requests, non-zero temperature, and `repetition_penalty`);
 `SKULK_LLAMA_SERVER_KV_CACHE_TYPE`
 (`f16` default, `q8_0`, or `q4_0`) flows through `NodeResources.llama_server_settings`
 into placement/load-guard `per_token_kv_bytes` and launches `llama-server` with
@@ -1082,6 +1097,35 @@ Models live under `SKULK_MODELS_DIR`: by default that resolves to `SKULK_DATA_HO
 
 ### Model store (optional)
 
+With a preservation host, the Sovereign capability can search approved sources
+and keep verified copies in a separate, host-owned Library. The standalone
+Library stays private until its owner connects this local installation and
+cluster. Starting Skulk and granting Library access are separate choices.
+Model Store lists exact registry matches and eligible text copies signed
+by this Library. **Approve and start** adds the selected custom card to the
+cluster after verifying its files. A different card at the same alias blocks
+the request. Approval cannot grant permission to run repository code.
+This works on every node of the cluster, Windows included, wherever Model Store
+is hosted.
+
+The Library lives on one computer and drive that the operator chooses, from any
+node. That computer need not host Model Store, and changing one never moves the
+other. The Library's computer keeps the record of the choice and announces it;
+every other node remembers it, so a Library that is switched off is reported as
+unreachable instead of being replaced. Saving from, and restoring to, a Model
+Store on another computer copies the model over the cluster connection. See
+[Model preservation](./architecture/preservation.md).
+
+Model Store never gains a copy. The node that runs the model stages one from the
+Library, as it would from the store: cloned or copied when the Library is on that
+node, otherwise streamed from the node that has it. The receiving node checks
+every file against the approved card, resumes an interrupted transfer, and keeps
+the staged copy only as evictable cache. The Library must be connected when a
+node without a staged copy starts the model. If a connected Library offers the
+copy but its files cannot be loaded, the start fails instead of downloading the
+model again. Revoking access stops new starts and transfers, and leaves running
+instances alone.
+
 For multi-node deployments, a model store hosts canonical model artifacts on one machine. Other nodes stage from the store (rsync-like) rather than each downloading from Hugging Face independently. A fresh node initially configures itself as a bootstrap store so one-node operation works immediately: `install.sh` writes that `skulk.yaml` for source installs, and a node that starts without one (every packaged install) writes the same file itself. Turning the store on in Settings fills its blank host and path with the same defaults, and with no store configured the store download endpoint downloads onto the answering node instead. When independently installed nodes form a cluster, the elected master's state-sync response carries its routable store address; followers retry through the startup window, persist that authoritative config, stop superseded local store servers, and atomically repoint their API and worker store clients. This turns several bootstrap stores into one source of truth without installer-time inventory. An explicit shared `store_host` on every node overrides which machine election starts from.
 
 Every complete canonical and staged artifact is self-describing through a
@@ -1177,6 +1221,9 @@ Companion repos follow a single download contract: `companion_download_specs()` 
 
 ### Custom model cards
 
+Add Model, Sovereign and registry ingestion share the offline
+`foxlight-card-compiler` package. The caller supplies the pinned inventory
+and file reads. The registry retains authority over published cards.
 See [Model catalog](architecture/model-catalog.md) for custom model cards.
 
 ### Signed external model-card registry

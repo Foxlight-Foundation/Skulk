@@ -13,7 +13,7 @@ import hashlib
 import json
 import os
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
@@ -62,7 +62,14 @@ def installed_artifact_directory(model_id: ModelId, downloaded_path: Path) -> Pa
     return downloaded_path.parent if downloaded_path.is_file() else downloaded_path
 
 _SOURCE_REVISION_MARKER = ".skulk-source-revision"
+LIBRARY_SOURCE_MARKER = ".skulk-library-source"
+"""Marks a staged copy that came from a Sovereign Library.
+
+Store reconciliation skips these. The Library already keeps the durable copy,
+and only the owner decides whether Model Store should hold another.
+"""
 _IGNORED_MANIFEST_NAMES = {
+    LIBRARY_SOURCE_MARKER,
     ".last_used",
     ".skulk-source-revision",
     ".skulk-source-revision-staging",
@@ -370,10 +377,12 @@ class VerifiedDetachedInstalledCardCache:
         }
 
 
-def _sha256_file(path: Path) -> str:
+def _sha256_file(path: Path, canceled: Callable[[], bool] | None = None) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
         while chunk := source.read(8 * 1024 * 1024):
+            if canceled is not None and canceled():
+                raise InterruptedError("hashing was canceled")
             digest.update(chunk)
     return digest.hexdigest()
 
@@ -421,10 +430,32 @@ def unlink_relative_artifact_path_without_following(
     return False
 
 
+def is_artifact_file(relative: PurePosixPath) -> bool:
+    """Return whether a file belongs to the model rather than to this runtime.
+
+    Args:
+        relative: Path below the model's folder.
+
+    Returns:
+        ``False`` for installed-card records, runtime markers and partial files.
+    """
+    # A prior downloader wrote the record next to nested GGUF files. It is
+    # still runtime metadata, not a model artifact to pin forever.
+    return not (
+        relative.parts[-2:] == INSTALLED_CARD_RELATIVE_PATH.parts
+        or relative.name in _IGNORED_MANIFEST_NAMES
+        or relative.name.endswith(".partial")
+    )
+
+
 def build_file_manifest(
     model_directory: Path,
+    canceled: Callable[[], bool] | None = None,
 ) -> tuple[InstalledFileManifestEntry, ...]:
     """Hash every stable artifact file below ``model_directory``.
+
+    ``canceled`` is checked between chunks, so a caller that must wait for this
+    work to stop does not wait for a whole model to be hashed.
 
     Runtime-owned markers and partial files are excluded.  The installed-card
     sidecar is metadata about the manifest and therefore cannot hash itself.
@@ -448,13 +479,7 @@ def build_file_manifest(
         if not candidate.is_file():
             continue
         relative = candidate.relative_to(model_directory)
-        # A prior downloader wrote this sidecar next to nested GGUF files.
-        # It is still runtime metadata, not a model artifact to pin forever.
-        if relative.parts[-2:] == INSTALLED_CARD_RELATIVE_PATH.parts:
-            continue
-        if candidate.name in _IGNORED_MANIFEST_NAMES or candidate.name.endswith(
-            ".partial"
-        ):
+        if not is_artifact_file(PurePosixPath(relative.as_posix())):
             continue
         resolved = candidate.resolve()
         if not resolved.is_relative_to(resolved_root):
@@ -463,7 +488,7 @@ def build_file_manifest(
             InstalledFileManifestEntry(
                 path=relative.as_posix(),
                 size_bytes=candidate.stat().st_size,
-                sha256=_sha256_file(candidate),
+                sha256=_sha256_file(candidate, canceled),
             )
         )
     if not entries:
@@ -1020,21 +1045,84 @@ def require_registry_installed_artifact(
 
 
 def installed_artifact_deleted(record: InstalledCardRecord, deleted: frozenset[str]) -> bool:
-    """Apply deletion intent without revoking independently shared native data.
+    """Apply deletion intent without revoking independently shared data.
 
     Args:
         record: Complete retained source/card association.
         deleted: Durable aliases explicitly removed by the operator.
 
-    Native source records retain a historical owner for provenance. Deleting
-    that model does not delete a data-only source serving other exact owners;
-    deleting the source alias itself still prevents automatic resurrection.
+    Native source and video companion records retain a historical owner for
+    provenance. Deleting that model does not delete a data-only source serving
+    other exact owners; deleting the source alias itself still prevents
+    automatic resurrection.
     """
-    shared_native = record.artifact_role == "music_component" and bool(
-        record.model_card.native_music_files_for_source(record.artifact_repository, record.artifact_revision)
+    shared = record.artifact_role == "video_companion" or (
+        record.artifact_role == "music_component"
+        and bool(
+            record.model_card.native_music_files_for_source(
+                record.artifact_repository, record.artifact_revision
+            )
+        )
     )
     return record.artifact_model_id in deleted or (
-        record.owner_model_id in deleted and not shared_native
+        record.owner_model_id in deleted and not shared
+    )
+
+
+def automatic_import_refused(
+    record: InstalledCardRecord, deleted: frozenset[str]
+) -> bool:
+    """Whether a copy found on a node or on disk must not enter the store.
+
+    Unlike loading, this also honors the exact shared sources an operator's
+    deletion left without a user, whatever name the found copy has.
+    """
+    source_id = shared_source_id(record)
+    return installed_artifact_deleted(record, deleted) or (
+        source_id is not None and shared_source_deletion_key(source_id) in deleted
+    )
+
+
+def shared_source_deletion_key(source_id: str) -> str:
+    """Tombstone key for an exact shared source, whatever name a copy uses.
+
+    The prefix keeps it from ever matching a model alias, so it stops automatic
+    imports only: loading, restoring and downloading a model ignore it.
+    """
+    return f"shared-source:{source_id}"
+
+
+def shared_source_ids(card: ModelCard) -> dict[str, frozenset[str]]:
+    """Identity of each shared source ``card`` uses, with its store aliases.
+
+    Native music components and video companions are data that several models
+    can use. A music component may be stored under its content identity or under
+    its repository name.
+    """
+    sources = {
+        str(source.model_id()): frozenset({str(source.model_id()), source.repository})
+        for source in card.native_music_artifact_sources()
+        if source.repository != str(card.artifact_repository)
+    }
+    for repository, revision in card.external_video_companions():
+        sources[f"{repository}@{revision}"] = frozenset({repository})
+    return sources
+
+
+def shared_source_id(record: InstalledCardRecord) -> str | None:
+    """Identity of a shared music or video source, or ``None`` for others."""
+    if record.artifact_role == "video_companion":
+        return f"{record.artifact_repository}@{record.artifact_revision}"
+    if record.artifact_role != "music_component":
+        return None
+    return next(
+        (
+            str(source.model_id())
+            for source in record.model_card.native_music_artifact_sources()
+            if (source.repository, source.revision)
+            == (record.artifact_repository, record.artifact_revision)
+        ),
+        None,
     )
 
 

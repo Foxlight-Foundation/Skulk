@@ -1429,8 +1429,9 @@ class TestExchangeDrafts:
         # the sampled token must come from it.
         assert toks[0] == 7
         assert float(probs[7].item()) > 0.99
-        # Sampled payload: 1 + depth slot + vocab row.
-        assert captured[0].shape == (1 + 1 + VOCAB,)
+        # Sampled payload carries only [chain_len, draft_tok]; q_row stays local
+        # on the drafting rank so receivers avoid a ~1 MB unused fp32 all_sum.
+        assert captured[0].shape == (1 + 1,)
 
 
 class TestDeferredReplay:

@@ -865,7 +865,7 @@ class Builder:
             "turboquant_adaptive",
             "optiq",
         )
-        force_sequential_for_gemma4 = is_gemma4_family(
+        force_sequential_for_gemma4 = self.group is not None and is_gemma4_family(
             self.model_card, model_id=self.model_id
         )
         # MLX-LM's BatchGenerator cannot yet carry native VLM position/model

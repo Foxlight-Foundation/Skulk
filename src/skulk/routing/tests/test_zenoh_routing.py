@@ -30,6 +30,7 @@ from skulk.routing.topics import (
     ELECTION_MESSAGES,
     GLOBAL_EVENTS,
     PROVIDER_DATA,
+    PROVIDER_RPC,
     REALTIME_AUDIO,
     VISION_MEDIA,
 )
@@ -112,6 +113,7 @@ def test_data_routes_over_zenoh_when_enabled() -> None:
     router = _router(zenoh=True)
     assert router.uses_zenoh(DATA.topic) is True
     assert router.uses_zenoh(PROVIDER_DATA.topic) is True
+    assert router.uses_zenoh(PROVIDER_RPC.topic) is True
     assert router.uses_zenoh(REALTIME_AUDIO.topic) is True
     assert router.uses_zenoh(VISION_MEDIA.topic) is True
     # Control/telemetry/election planes stay on gossipsub even with zenoh on.
@@ -122,6 +124,7 @@ def test_data_routes_over_zenoh_when_enabled() -> None:
 def test_nothing_routes_over_zenoh_when_disabled() -> None:
     router = _router(zenoh=False)
     assert router.uses_zenoh(DATA.topic) is False
+    assert router.uses_zenoh(PROVIDER_RPC.topic) is False
     assert router.uses_zenoh(COMMANDS.topic) is False
 
 

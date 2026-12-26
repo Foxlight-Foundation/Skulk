@@ -3,6 +3,7 @@
 import threading
 from collections.abc import Mapping
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, patch
 
@@ -12,6 +13,8 @@ from fastapi.testclient import TestClient
 
 import skulk.api.main as api_main
 from skulk.api.main import API
+from skulk.api.types.api import PlaceInstanceParams
+from skulk.master.placement import PlacementInfoPendingError
 from skulk.shared.election import ElectionMessage
 from skulk.shared.models.model_cards import ModelCard, ModelTask, PlacementCardConfig
 from skulk.shared.types.commands import (
@@ -539,3 +542,68 @@ def test_a_malformed_launch_order_is_refused(api: API) -> None:
 
     assert response.status_code == 422
     send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sovereign", "ready_at", "revoked_at", "status", "elapsed"),
+    [
+        (True, 35, None, 200, 35),
+        (True, 100, None, 503, 60),
+        (True, 35, 3, 403, 3),
+        (False, 35, None, 503, 15),
+    ],
+)
+async def test_wait_for_first_memory_sample_before_placement(
+    api: API,
+    monkeypatch: pytest.MonkeyPatch,
+    sovereign: bool,
+    ready_at: int,
+    revoked_at: int | None,
+    status: int,
+    elapsed: int,
+) -> None:
+    """Sovereign can start Skulk before its first memory reading arrives."""
+    now = 0.0
+
+    async def wait(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+        assert now <= 60
+
+    def authorized() -> bool:
+        return revoked_at is None or now < revoked_at
+
+    def plan(command: PlaceInstance, **_: object) -> Mapping[InstanceId, Instance]:
+        if now < ready_at:
+            raise PlacementInfoPendingError("waiting for the first memory sample")
+        return _planned_on("llama_cpp-vulkan")(command)
+
+    def identity(_card: ModelCard) -> str:
+        return "selected"
+
+    monkeypatch.setattr(api_main, "time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(api_main, "anyio", SimpleNamespace(sleep=wait))
+    monkeypatch.setattr(api_main, "placement_identity", identity)
+    monkeypatch.setattr(api_main, "get_instance_placements", plan)
+    payload = PlaceInstanceParams(model_id=MODEL)
+    with patch.object(api, "_send", new=AsyncMock()) as send:
+        if status == 200:
+            await api.place_sovereign_instance(payload, "selected", authorized)
+            send.assert_awaited_once()
+            assert send.await_args_list[0].kwargs["authorized"] is authorized
+            sent = cast(object, send.await_args_list[0].args[0])
+            assert isinstance(sent, PlaceInstance) and sent.require_sovereign_copy
+        else:
+            with pytest.raises(HTTPException) as error:
+                if sovereign:
+                    await api.place_sovereign_instance(payload, "selected", authorized)
+                else:
+                    await api.place_instance(payload)
+            assert error.value.status_code == status
+            if status == 503:
+                assert (error.value.headers or {}).get(
+                    "X-Skulk-Placement-Failure"
+                ) == "placement_info_pending"
+            send.assert_not_awaited()
+    assert now == elapsed

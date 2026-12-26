@@ -112,7 +112,7 @@ closure test separate from actual desktop signing and release qualification.
 
 Core-owned preservation jobs live in `store/preservation_host.py`, with private
 SQLite state in `store/preservation_journal.py` and known owned byte subprocesses
-in `store/preservation_worker.py`. The actual `ModelStoreServer` binds its existing ModelStore on demand or at explicit configured-mirror startup; do not instantiate another live writer. Preserve uses that
+in `store/preservation_worker.py`. `LibraryHost` (`store/library_host.py`) owns its lifetime on the computer the operator chose for the Sovereign Library, which need not host the Model Store; do not instantiate another live writer. With a local store, Preserve uses that
 store's mutation fence until its worker stops; archive-only Check does not hold
 the canonical store fence. `api/preservation.py` adds operator-gated private
 inventory, built-in archive setup, exact plans, idempotent jobs and cancellation
@@ -145,6 +145,18 @@ their actual filesystems, combining the requirement when they share a device.
 Before publication the worker waits for the journal's durable expected-manifest
 acknowledgement; parent EOF exits the worker. Source and frozen launches use the
 known entry (`_preservation-worker` for frozen Core), never a browser command/path.
+
+Library placement: the holder keeps `LibraryRecord` in
+`SKULK_DATA_HOME/library-host.json` and announces `NodeLibrary` on TELEMETRY;
+every node remembers the newest one, so an offline Library is unreachable, never
+unset. Highest revision wins, a tie is a visible conflict, and nothing falls back
+to another computer or drive. Never move this into shared cluster config or
+State. `api/library_host.py` serves `/store/sovereign/host*` from any node and
+never returns paths. `store/library_browse.py` answers Find before a Library
+exists and hands only source choices and public caches to the created one.
+`store/library_store.py` and `api/library_store.py` save from and restore to a
+Model Store on another computer; the store's computer stays its only writer.
+Windows can use but not hold a Library.
 
 Page/capability closure does not own Core work. Restart fails/cancels jobs that
 could not publish and retains uncertainty only with an expected manifest. An
@@ -225,6 +237,15 @@ uv run ruff check
 # Format code (using nix)
 nix fmt
 ```
+
+The CUDA pod image workflow (`.github/workflows/cuda-image.yml`) checks
+`dev` pushes against the Dockerfile, both pod scripts, `.python-version`
+and the first `llama-cpp-python` version in `uv.lock`. Keep
+`deployment/cuda/image-inputs.sh` and the workflow paths in sync with the
+Dockerfile. Unrelated lock changes and superseded inputs skip the build.
+Manual dispatch can still build a chosen revision. Builds queue one at a
+time and push a commit tag. Before moving `latest` to that digest, the
+workflow fetches `dev` again and requires matching image inputs.
 
 Managed CUDA engine wheels disable `GGML_NATIVE` to avoid inheriting CI-host CPU
 instructions. The CUDA wheel installs and resolves NVIDIA CUDA, cuBLAS and NCCL
@@ -1704,7 +1725,8 @@ Components communicate via typed pub/sub topics (src/skulk/routing/topics.py):
 - `COMMANDS`: Workers/API send commands to master
 - `STATE_SYNC_MESSAGES`: Followers request the current session snapshot before replaying the retained tail
 - `DATA`: Generated token/image/embedding/transcription/audio output, off the event log and master hot path. `DataChunk` carries `{command_id, kind, chunk?, sequence, owner_node}` with an explicit `started -> chunk* -> completed|failed|cancelled` lifecycle. `RunnerSupervisor` emits start and exactly one terminal; `API._apply_data` orders/deduplicates frames and converts unresolved gaps into terminal transport errors plus producer cancellation. Terminal task failures that beat a stream's lazy queue registration are buffered per command and drained at every stream family's registration site (text/image/edits/embedding/speech/transcription), so fast local failures cannot hang a caller. Zenoh is the shipping default, including for zero-config installs: startup auto-binds only a private-LAN or CGNAT fabric IPv4 (loopback on offline or public-only hosts) and uses multicast scouting when no explicit connect list is supplied; public listeners require an explicit override, while routed/Tailscale fleets provide explicit endpoints and retain multicast-off behavior. The Zenoh session is scoped and authenticated by the libp2p pre-shared key (network v0.0.3, `rust/networking/src/data_plane_trust.rs`; the key never leaves `swarm.rs`): multicast scouting uses a key-derived port on `224.0.0.224` (never Zenoh's shared 7446; logged at startup), every link is mutual TLS 1.3 chained to a key-derived Ed25519 authority (`tls/` is the only link protocol; Python rewrites operator `tcp/` endpoints to `tls/`), and because Zenoh's TLS dialer also trusts the public Web PKI roots, a default-deny access-control policy admits only links whose certificate carries the key-derived `.invalid` member name. Default-namespace clusters are therefore encrypted but joinable by any Skulk (libp2p parity). The namespace is never logged or served; logs and `/v1/diagnostics/node` carry only `namespace_fingerprint`. Zenoh keys by `data/<owner_node>` and short-circuits same-node output. Remote egress uses bounded independent per-command workers with owner/process admission caps and a five-second publish deadline, so a slow or missing owner cannot stall another local or remote stream; saturation fails only the affected stream rather than silently returning incomplete output. Every node advertises its startup-resolved `gossipsub`/`zenoh` choice in `NodeResources.data_transport`; worker nodes use the resource gatherer, while `--no-worker` nodes publish no backends and effective management-only participation from the node lifecycle. `/state` exposes `nodeResources` and marks a split live fleet with error-level `data_transport_mismatch` health reasons. `NodeResources.zenoh_connected_peers` (sampled via `ZenohPeerSampler` behind a 90s startup grace) additionally raises error-level `zenoh_isolated` when a Zenoh node holds 0 authenticated member transports while other live nodes advertise Zenoh (the multicast-unreachable remote-member shape), plus a recurring local warning. Mixed transports remain unsupported and unbridged. `NodeDiagnostics.data_plane` and the dashboard expose lifecycle, first-byte/span, ordering, queue, drop, and publish metrics. Existing OpenAI audio edges retain base64/JSON; provider streaming uses `extensions/streams.py` JSON headers plus raw inline media or staged blob references. This is a wire change: deploy same-version fleets only.
-- `PROVIDER_DATA`: Extension-provider media in its own type family, off the event log/master/State. `ProviderStreamPacket` routes each direction to its receiving node; wire framing is a bounded length-prefixed JSON lifecycle header plus optional raw media bytes (1 MiB inline cap) or a staged blob reference. It shares DATA's same-node short circuit and dedicated Zenoh loop, with bounded queues keyed by owner/call/direction, admission caps, publish deadline, rejection behavior, and egress diagnostics. `ExtensionContext.stream_capability` opens through a control-sized peer API request and returns output frames plus a caller input sink for client-streaming/bidirectional modes. Both directions enforce `started -> chunk* -> terminal`; caller `complete()` half-closes input without ending provider output. `NodeDiagnostics.provider` exposes bounded per-capability admission, input-queue, media-volume, first-output, terminal, and cancellation metrics without retaining payloads or completed call IDs. Same-version fleet required.
+- `PROVIDER_DATA`: Extension-provider media in its own type family, off the event log/master/State. `ProviderStreamPacket` routes each direction to its receiving node; wire framing is a bounded length-prefixed JSON lifecycle header plus optional raw media bytes (1 MiB inline cap) or a staged blob reference. It shares DATA's same-node short circuit and dedicated Zenoh loop, with bounded queues keyed by owner/call/direction, admission caps, publish deadline, rejection behavior, and egress diagnostics. `ExtensionContext.stream_capability` opens through a control-sized peer request and returns output frames plus a caller input sink for client-streaming/bidirectional modes. Both directions enforce `started -> chunk* -> terminal`; caller `complete()` half-closes input without ending provider output. `NodeDiagnostics.provider` exposes bounded per-capability admission, input-queue, media-volume, first-output, terminal, and cancellation metrics without retaining payloads or completed call IDs. Same-version fleet required.
+- `PROVIDER_RPC`: Node-addressed unicast Zenoh capability control-plane (`provider_rpc/<target_node>`, `src/skulk/routing/provider_rpc.py`) carrying paginated `describe` (with `if_none_match` revision caching over a bounded per-node LRU and `offset`/`next_offset` pages capped below `MAX_PROVIDER_RPC_BYTES`), `call`, `stream_open`, and `stream_cancel` as 4-byte length-prefixed canonical JSON packets. Nodes advertise support via `PROVIDER_RPC_ZENOH = "host:provider_rpc_zenoh_v1"` in `NodeResources.hardware_classes` (rolling-upgrade safe); Python Skulk nodes advertise it when Zenoh and `API` are active, while callers do not require `api_available=True` so standalone/embedded `participation="capability"` nodes (`api_available=False`, excluded from inference placement and election-observer only via `Election(can_be_master=False)`) can serve capabilities and launchable `CapabilityNodeSurface` app UIs (`build_app_surface_url`) without binding an inbound Skulk HTTP port. Callers fall back to HTTP `/v1/capabilities/*` for peers lacking the token. Inbound `call`, `stream_open`, and `stream_cancel` check `caller_node == source_node` for envelope consistency inside the cluster-mTLS trust boundary, and `CapabilityCall` supports optional `ScopedCallerContext` (omitted on wire when `None`).
 - `REALTIME_AUDIO`: Built-in realtime STT PCM ingress, off the event log/master/State. `RealtimeAudioPacket` carries a bounded JSON lifecycle header plus raw PCM bytes from the owning API node to the selected single-host speech worker. It shares the Zenoh scheduler's bounded independent command queues and same-node short circuit; transport rejection is source-routed so only the affected provider call fails. Remote capability is unavailable without Zenoh. Same-version fleet required.
 - `SPEECH_MEDIA`: Bounded speech input, off the event log/master/State. TTS reference audio requires node-addressed Zenoh. Batch STT audio is retained at the owning API until authoritative `TaskCreated` placement, then sent as raw frames to each selected speech worker; workers gate runner dispatch on exact sequence, task owner, count, and SHA-256 verification. Batch STT retains a target-filtered gossipsub fallback on the trusted fabric. Same-version fleet required.
 - `TRACE_DATA`: Best-effort diagnostic trace payloads, off the event log/master/State. Each runner supervisor sends one terminal packet per traced task rank to the owning API; that API assembles the expected rank set under fixed task-count and age bounds before writing the Chrome trace. Same-version fleet required.
@@ -1762,7 +1784,7 @@ The system uses event sourcing for state management:
     carries every original stable ID, `place_instance` resolves it through
     `node_install_ids`, and every repair builder preserves it
 - `src/skulk/shared/models/`: persisted model metadata and capability resolution
-  - `model_cards.py`: declarative model cards plus remote-first signed-catalog loading (a snapshot's integrity checks are atomic; a card this build's `ModelCard` cannot parse is skipped with a warning so a newer card class never takes the whole catalog away, and a card whose `min_skulk_version` floor is above the running release is skipped the same way wherever it loads); `ModelCard.load` is catalog-only so API reads and launches cannot implicitly authorize an unknown Hub repository, while trusted local tools opt into `load_or_fetch_from_hf`; registry artifact aliases are distinct from `source_repository`; Skulk ships no cards (catalog = signed registry + installed `.skulk/installed-card.json` records + custom overrides; an empty catalog logs one warning naming the remedies); in-process catalog maps (`_card_cache`, `_registry_current_cards`, `_offline_catalog_cards`) are backed by `card_store.py:CompactModelCardMap` (unnamed OS-managed temp SQLite with 1 MiB page cache + zlib JSON + bounded `SKULK_MODEL_CARD_LRU_SIZE` LRU, default 128) with streaming staging ingestion so RAM stays O(1) at 10,000+ cards
+  - `model_cards.py`: declarative model cards plus remote-first signed-catalog loading (only TUF verification and the catalog's top-level shape can refuse a snapshot; every per-card fault, whether an unreadable envelope, missing provenance, envelope/body disagreement, invalid card, repeated alias or unknown vocabulary, skips that card with a once-per-process warning, a snapshot with no readable card keeps the last-known-good catalog, header facts come from `v2/gguf-metadata.json` before `v1/gguf-metadata.json` with unreadable entries dropped alone and no cap on the descriptive `metadata_bytes`, and a card whose `min_skulk_version` floor is above the running release is skipped the same way wherever it loads); `ModelCard.load` is catalog-only so API reads and launches cannot implicitly authorize an unknown Hub repository, while trusted local tools opt into `load_or_fetch_from_hf`; registry artifact aliases are distinct from `source_repository`; Skulk ships no cards (catalog = signed registry + installed `.skulk/installed-card.json` records + custom overrides; an empty catalog logs one warning naming the remedies); in-process catalog maps (`_card_cache`, `_registry_current_cards`, `_offline_catalog_cards`) are backed by `card_store.py:CompactModelCardMap` (unnamed OS-managed temp SQLite with 1 MiB page cache + zlib JSON + bounded `SKULK_MODEL_CARD_LRU_SIZE` LRU, default 128) with streaming staging ingestion so RAM stays O(1) at 10,000+ cards
   - `registry.py`: python-tuf client, embedded root trust, serialized 60-second refresh, and hash-bound last-known-good catalog
   - `remote_code_approval.py`: repository-code authorization and immutable execution checks; signed publication or explicit addition authorizes the exact pinned card regardless of evidence provenance, an installed card without a registry identity (recorded from a card an earlier release shipped) stays authorized, legacy executable custom cards without immutable revisions fail closed until re-added, and installed artifact identity remains independently verified
   - `capabilities.py`: normalized runtime capability profiles derived from model cards plus conservative family defaults
@@ -2529,6 +2551,20 @@ The internal `/imports` mutation rejects proxy-forwarding headers as well as
 non-loopback peers. Store download callers may omit `registry_card_id` to select
 the current card; explicit IDs remain exact-generation requests.
 
+Approved Sovereign Library copies run from any node without entering Model
+Store. After a store miss and before any download, `ModelStoreDownloader` asks
+`API.library_source` for the approved card's copy, on this node or a peer
+(`POST /store/internal/library-exports`), and `store/library_source.py` stages it
+as evictable cache. The receiver verifies base files against the approved card's
+bundle, and a companion's role, repository, revision and file against the card's
+own selection. Workers started without an API use `peer_library_source`. Staged
+Library copies carry `LIBRARY_SOURCE_MARKER`, and store reconciliation must skip
+them (`fromLibrary`), or it would import the copy the Library already keeps. A
+host that loads straight from its store keeps them in `SKULK_MODELS_DIR` like any
+model downloaded there, never under the store root. An offered copy that fails must raise, never fall back to a
+download. Reading a remote store's registry must not delay desktop replies. `api/sovereign.py` must not depend on the
+local preservation host: only the managed Library lives there.
+
 Store staging is reachability-aware (#657): "model not in store" (the
 store answered) fetches via the store host, keeping the store the source
 of truth; a store that cannot be reached at the transport level
@@ -2922,8 +2958,9 @@ review threads remain:
 2. Verify that all new or modified API endpoints are documented in `website/docs/api-guide.md`.
 3. Verify that all new or modified API endpoints have proper FastAPI decorators (`tags`, `summary`, `description`).
 4. Verify that all new or modified public functions have docstrings.
-5. If the dashboard was changed, run `npm run test` and `npm run build` in
-   `dashboard-react/` to confirm its Chromium suite and production build pass.
+5. If the dashboard was changed, run `npm run test`, `npm run test:webkit` and
+   `npm run build` in `dashboard-react/` to confirm its Chromium suite, its
+   WebKit phone suite and production build pass.
 6. Stage any files changed by formatters before committing.
 
 ## Testing
@@ -3629,7 +3666,7 @@ The Node lifetime closes its current store after the node task group exits,
 shielding actual owner drain from signal or parent-scope cancellation. Approved
 mirror intent is retained before event-loop teardown.
 
-Only explicit `ModelStoreServer.start()` can resume prior running intent with the
+Only explicit `LibraryHost.resume()` at node start can resume prior running intent with the
 same Core-approved exact unexpired standing grant. Reads/constructors, finite
 runs and grants alone do not start sharing. Core close drains while preserving
 only prior standing intent; user Stop clears it before signalling, drains network
@@ -3670,6 +3707,28 @@ preserves block/pin/accounting and original signatures/card/companion closure,
 and never fetches, re-admits removed data or deletes partial files. Accepted jobs
 survive client loss; Core restart records interruption without replay. Clients
 negotiate this action independently through the request/job kind enum.
+
+The configured preservation host owns managed Sovereign Find. Its
+`/preservation/find` route delegates a bounded set of controls to
+`store/sovereign_find.py`. The managed Library has its own journal and
+does not confer desktop access or sharing authority. An older host keeps
+catalog search. The local desktop exchange in `store/sovereign_desktop.py`
+uses private same-account files. A revocable grant binds the installation,
+cluster and Library independently of permission to launch Skulk.
+
+Only a direct loopback operator can review `/store/sovereign` and request
+`/store/sovereign/place`. The placement service in `api/sovereign.py`
+rechecks the grant and exact selection. Under the transfer lease,
+`store/sovereign_library.py` requires either a current registry match or
+explicit approval of a locally signed, exact text bundle. Only the latter
+uses an ordered custom card and it cannot replace a different card.
+A signed owner selection can bind a pinned assistant, MTP sidecar or draft.
+The host verifies each member and publishes the complete generation through
+one store index update. Conflicting aliases or missing companions block it.
+Both paths require verified files and enough space for each file that could not
+be cloned. A Library grant never grants repository code permission.
+The normal placement path decides admission. Repeated requests observe
+the existing command, and only live runner state establishes readiness.
 
 Sovereign sharing on the persistent mirror: nullable upload caps; `intake`
 decisions keep the core `IntakePolicy` under the grant; `offer_public_copy`

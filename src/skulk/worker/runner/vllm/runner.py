@@ -91,7 +91,7 @@ from skulk.shared.types.events import (
     TaskStatusUpdated,
 )
 from skulk.shared.types.memory import Memory
-from skulk.shared.types.profiling import MemoryUsage
+from skulk.shared.types.profiling import AcceleratorMetrics, MemoryUsage
 from skulk.shared.types.tasks import (
     LoadModel,
     Task,
@@ -133,6 +133,11 @@ from skulk.worker.runner.llm_inference.scaffolding_scrub import (
 )
 from skulk.worker.runner.served_concurrency import ServedConcurrentDispatch
 from skulk.worker.runner.vllm.orphan_sweep import sweep_orphaned_vllm_engines
+from skulk.worker.runner.vllm.plain_chat import (
+    PLAIN_CHAT_TEMPLATE,
+    needs_plain_chat,
+    with_plain_chat_stop,
+)
 from skulk.worker.runner.vllm.server_errors import raise_for_vllm_status
 
 _REAL_HTTPX_CLIENT: Final = httpx.Client
@@ -155,6 +160,9 @@ _PORT_COLLISION_ATTEMPTS: Final = 3
 
 _ADDRESS_IN_USE_MARKER: Final = "Address already in use"
 """Marker identifying a lost port race in a failed server's log tail."""
+
+_DISABLED_KERNELS_ENV: Final = "VLLM_DISABLED_KERNELS"
+_GB10_BROKEN_KERNEL: Final = "CutlassFp8BlockScaledMMKernel"
 
 # --gpu-memory-utilization is the fraction of the GPU's memory vLLM may use for
 # weights, activations and KV cache. By default the runner sizes it to the
@@ -238,6 +246,45 @@ class _StreamDelta(NamedTuple):
     finish: Literal["stop", "length", "content_filter"] | None
     done: bool  # the terminal ``data: [DONE]`` sentinel
     usage: dict[str, Any] | None = None  # the include_usage final-chunk counts
+    tool_calls: list[dict[str, Any]] | None = None
+    raw_finish: str | None = None
+
+
+def _accumulate_streamed_tool_calls(
+    acc: dict[int, dict[str, Any]],
+    deltas: list[dict[str, Any]],
+) -> None:
+    """Merge OpenAI streaming ``delta.tool_calls`` fragments into assembled calls."""
+    for entry in deltas:
+        raw_index = entry.get("index")
+        index = (
+            raw_index
+            if isinstance(raw_index, int) and not isinstance(raw_index, bool)
+            else len(acc)
+        )
+        slot = acc.get(index)
+        if slot is None:
+            slot = {
+                "id": "",
+                "type": "function",
+                "function": {"name": "", "arguments": ""},
+            }
+            acc[index] = slot
+        call_id = entry.get("id")
+        if isinstance(call_id, str) and call_id:
+            slot["id"] = call_id
+        call_type = entry.get("type")
+        if isinstance(call_type, str) and call_type:
+            slot["type"] = call_type
+        fn_delta = entry.get("function")
+        if isinstance(fn_delta, dict):
+            fn_slot = cast("dict[str, str]", slot["function"])
+            name = fn_delta.get("name")
+            if isinstance(name, str) and name:
+                fn_slot["name"] += name
+            arguments = fn_delta.get("arguments")
+            if isinstance(arguments, str) and arguments:
+                fn_slot["arguments"] += arguments
 
 
 def _configured_gpu_memory_utilization() -> float | None:
@@ -459,6 +506,62 @@ def _cuda_device_total() -> int | None:
     return total.value if total.value > 0 else None
 
 
+def _nvidia_accelerator() -> AcceleratorMetrics | None:
+    """NVML's view of the NVIDIA GPU, or ``None`` when there is none to read."""
+    from skulk.utils.info_gatherer.nvidia_gpu import (
+        has_nvidia_gpu,
+        load_nvml,
+        read_accelerator_metrics,
+    )
+
+    nvml = load_nvml()
+    if nvml is None or not has_nvidia_gpu(nvml):
+        return None
+    # No CUDA fallback: it would hold a CUDA context in this process for the
+    # instance's whole lifetime.
+    return read_accelerator_metrics(nvml, cuda_memory_info=lambda: None)
+
+
+def vllm_server_env(
+    base: Mapping[str, str], binary: str, resolved_backend: str | None
+) -> dict[str, str]:
+    """The environment ``vllm serve`` starts with.
+
+    The vllm CLI lives in its own venv; putting that venv's bin dir at the
+    front of ``PATH`` lets tools installed alongside it resolve (vLLM >= 0.24
+    shells out to ``ninja`` for FlashInfer JIT sampling kernels and dies at
+    engine init when it is absent).
+
+    On an NVIDIA GB10, vLLM's CUTLASS block-scaled FP8 kernel is switched off.
+    vLLM's CUDA 12.9 build selects it there, because it accepts the GPU, and it
+    then fails on its first call with ``cutlass_gemm_caller ... Error
+    Internal``, so no Qwen FP8 model could load (#939). vLLM falls back to its
+    Marlin FP8 kernel. A ``VLLM_DISABLED_KERNELS`` the operator set, even to
+    nothing, is left alone.
+
+    Args:
+        base: The environment to extend.
+        binary: The ``vllm`` executable being launched.
+        resolved_backend: The engine tag placement stamped on the shard.
+
+    Returns:
+        A new environment mapping; ``base`` is not changed.
+    """
+    environment = dict(base)
+    environment["PATH"] = (
+        f"{Path(binary).parent}{os.pathsep}{environment.get('PATH', '')}"
+    )
+    if (
+        _DISABLED_KERNELS_ENV not in environment
+        and sys.platform == "linux"
+        and not (resolved_backend or "").endswith("-rocm")
+    ):
+        nvidia = _nvidia_accelerator()
+        if nvidia is not None and is_gb10_accelerator(nvidia):
+            environment[_DISABLED_KERNELS_ENV] = _GB10_BROKEN_KERNEL
+    return environment
+
+
 def _device_memory_total(resolved_backend: str | None) -> int | None:
     """Total memory of the GPU this server runs on, or ``None`` when unreadable.
 
@@ -495,20 +598,9 @@ def _device_memory_total(resolved_backend: str | None) -> int | None:
     cuda_total = _cuda_device_total()
     if cuda_total is not None:
         return cuda_total
-    from skulk.utils.info_gatherer.nvidia_gpu import (
-        has_nvidia_gpu,
-        load_nvml,
-    )
-    from skulk.utils.info_gatherer.nvidia_gpu import (
-        read_accelerator_metrics as read_nvidia_accelerator_metrics,
-    )
-
-    nvml = load_nvml()
-    if nvml is None or not has_nvidia_gpu(nvml):
+    nvidia = _nvidia_accelerator()
+    if nvidia is None:
         return None
-    # No CUDA fallback: it would hold a CUDA context in this process for the
-    # instance's whole lifetime.
-    nvidia = read_nvidia_accelerator_metrics(nvml, cuda_memory_info=lambda: None)
     if nvidia.vram_total_bytes is not None and nvidia.vram_total_bytes > 0:
         return nvidia.vram_total_bytes
     if is_gb10_accelerator(nvidia):
@@ -533,6 +625,7 @@ def build_vllm_serve_args(
     tool_call_parser: str | None = None,
     reasoning_parser: str | None = None,
     kv_cache_dtype: VllmKvCacheDtype = VLLM_DEFAULT_KV_CACHE_DTYPE,
+    chat_template: str | None = None,
 ) -> list[str]:
     """Build the ``vllm serve`` command line. Pure, so it is unit-testable.
 
@@ -579,6 +672,8 @@ def build_vllm_serve_args(
     ]
     if trust_remote_code:
         args.append("--trust-remote-code")
+    if chat_template is not None:
+        args.extend(["--chat-template", chat_template])
     if tool_call_parser is not None:
         # vLLM refuses --tool-call-parser without --enable-auto-tool-choice;
         # the pair enables server-side parsing of the model's native
@@ -801,6 +896,12 @@ def parse_openai_sse_line(line: str) -> _StreamDelta | None:
         if raw_finish == "content_filter"
         else map_finish_reason(raw_finish)
     )
+    raw_tool_calls = delta.get("tool_calls")
+    tool_calls_list: list[dict[str, Any]] | None = None
+    if isinstance(raw_tool_calls, list):
+        filtered = [item for item in raw_tool_calls if isinstance(item, dict)]
+        if filtered:
+            tool_calls_list = filtered
     return _StreamDelta(
         # vLLM has streamed reasoning under `reasoning_content` (DeepSeek-style)
         # and, in newer versions, `reasoning`; accept both so a reasoning model's
@@ -810,6 +911,8 @@ def parse_openai_sse_line(line: str) -> _StreamDelta | None:
         finish=finish,
         done=False,
         usage=usage,
+        tool_calls=tool_calls_list,
+        raw_finish=raw_finish if isinstance(raw_finish, str) else None,
     )
 
 
@@ -887,6 +990,7 @@ class Runner(ServedConcurrentDispatch):
         # Resolved at spawn; None means the server was launched without the
         # tool-parser pair and tool requests must be rejected loudly.
         self._tool_call_parser: str | None = None
+        self._plain_chat = False
         self.current_status: RunnerStatus = RunnerIdle()
         logger.info("vllm runner created")
         self.update_status(RunnerIdle())
@@ -1066,6 +1170,20 @@ class Runner(ServedConcurrentDispatch):
         self._tool_call_parser = resolve_vllm_tool_call_parser(
             self.shard_metadata.model_card
         )
+        reasoning_parser = resolve_vllm_reasoning_parser(
+            self.shard_metadata.model_card
+        )
+        # A card that pins a parser describes a model with its own format.
+        self._plain_chat = (
+            self._tool_call_parser is None
+            and reasoning_parser is None
+            and needs_plain_chat(model_dir)
+        )
+        if self._plain_chat:
+            logger.info(
+                "this model ships no chat template; serving it with a plain "
+                "User/Assistant format"
+            )
         args = build_vllm_serve_args(
             binary,
             model_dir,
@@ -1091,9 +1209,8 @@ class Runner(ServedConcurrentDispatch):
                 else None
             ),
             tool_call_parser=self._tool_call_parser,
-            reasoning_parser=resolve_vllm_reasoning_parser(
-                self.shard_metadata.model_card
-            ),
+            reasoning_parser=reasoning_parser,
+            chat_template=PLAIN_CHAT_TEMPLATE if self._plain_chat else None,
             kv_cache_dtype=(
                 self.shard_metadata.memory_settings.vllm_kv_cache_dtype
                 if self.shard_metadata.memory_settings is not None
@@ -1112,13 +1229,8 @@ class Runner(ServedConcurrentDispatch):
         logger.info(
             f"spawning vllm serve: {' '.join(args)} (log={self.server_log_path})"
         )
-        # The vllm CLI lives in its own venv; putting that venv's bin dir at
-        # the front of the child's PATH lets tools installed alongside it
-        # resolve (vLLM >= 0.24 shells out to `ninja` for FlashInfer JIT
-        # sampling kernels and dies at engine init when it is absent).
-        server_env = dict(os.environ)
-        server_env["PATH"] = (
-            f"{Path(binary).parent}{os.pathsep}{server_env.get('PATH', '')}"
+        server_env = vllm_server_env(
+            os.environ, binary, self.shard_metadata.resolved_backend
         )
         # start_new_session puts vllm serve at the head of its own process
         # group, so teardown can signal the WHOLE group: vLLM spawns its
@@ -1323,6 +1435,8 @@ class Runner(ServedConcurrentDispatch):
         model_id = self.shard_metadata.model_card.model_id
         command_id = task.command_id
         body: dict[str, Any] = vllm_generation_kwargs(task.task_params)
+        if self._plain_chat:
+            body["stop"] = with_plain_chat_stop(task.task_params.stop)
         # vLLM's OpenAI server requires `model` in the request body (unlike
         # llama-server, which serves one model and ignores it); it must match the
         # server's --served-model-name, which the runner sets to the Skulk model id.
@@ -1369,9 +1483,10 @@ class Runner(ServedConcurrentDispatch):
                 command_id=str(command_id),
             )
             if task.task_params.tools:
-                self._generate_with_tools(task, body, model_id, command_id)
-            else:
-                self._generate_streaming(task, body, model_id, command_id)
+                body["tools"] = task.task_params.tools
+                if task.task_params.tool_choice is not None:
+                    body["tool_choice"] = task.task_params.tool_choice
+            self._generate_streaming(task, body, model_id, command_id)
         except Exception as exc:  # noqa: BLE001 - surface as an ErrorChunk
             record_runner_phase(
                 "error",
@@ -1563,6 +1678,8 @@ class Runner(ServedConcurrentDispatch):
             return self.stamp_runner_stats(base, admission_in_flight)
 
         finish_reason: Literal["stop", "length", "content_filter"] | None = None
+        raw_finish_reason: str | None = None
+        tool_call_acc: dict[int, dict[str, Any]] = {}
         # With no tools offered the server's tool parser never runs, so a model
         # writing a call anyway would leak dialect markers as content (#889).
         # Same invariant the MLX path enforces with emit_calls=False.
@@ -1591,9 +1708,11 @@ class Runner(ServedConcurrentDispatch):
                     break
                 if delta.usage is not None:
                     last_usage = delta.usage
-                if delta.reasoning or delta.content:
+                if delta.reasoning or delta.content or delta.tool_calls:
                     # One SSE delta per generated token piece.
                     clock.mark_piece()
+                if delta.tool_calls:
+                    _accumulate_streamed_tool_calls(tool_call_acc, delta.tool_calls)
                 if delta.reasoning:
                     self._send_token(
                         command_id, model_id, delta.reasoning, is_thinking=True
@@ -1606,11 +1725,13 @@ class Runner(ServedConcurrentDispatch):
                     )
                     if emit:
                         self._send_token(command_id, model_id, emit)
-                if delta.finish is not None:
+                if delta.finish is not None or delta.raw_finish is not None:
                     # The terminal chunk is deferred past the loop: the
                     # include_usage counts arrive AFTER the finish_reason
                     # chunk, and stats must include them (#631).
                     finish_reason = delta.finish
+                    if delta.raw_finish is not None:
+                        raw_finish_reason = delta.raw_finish
         # One guaranteed terminal chunk (with final stats) once the stream is
         # fully drained, whether or not the server sent an explicit
         # finish_reason.
@@ -1619,17 +1740,39 @@ class Runner(ServedConcurrentDispatch):
                 tail = scrub.flush()
                 if tail:
                     self._send_token(command_id, model_id, tail)
-            # vLLM counts the reply's thinking tokens itself when the model
-            # has a reasoning parser, and the reused part of the prompt; its
-            # usage is passed on as it stands.
-            self._send_token(
-                command_id,
-                model_id,
-                "",
-                finish_reason=finish_reason or "stop",
-                stats=final_stats(),
-                usage=engine_usage(last_usage),
+            if tool_call_acc and raw_finish_reason is None:
+                raise RuntimeError("vLLM stream ended before tool call finished")
+            assembled_tools = (
+                tool_calls_from_message(
+                    {"tool_calls": [tool_call_acc[i] for i in sorted(tool_call_acc)]}
+                )
+                if tool_call_acc
+                else []
             )
+            if assembled_tools and raw_finish_reason in ("stop", "tool_calls"):
+                self.event_sender.send(
+                    ChunkGenerated(
+                        command_id=command_id,
+                        chunk=ToolCallChunk(
+                            model=model_id,
+                            tool_calls=assembled_tools,
+                            usage=engine_usage(last_usage),
+                            stats=final_stats(),
+                        ),
+                    )
+                )
+            else:
+                # vLLM counts the reply's thinking tokens itself when the model
+                # has a reasoning parser, and the reused part of the prompt; its
+                # usage is passed on as it stands.
+                self._send_token(
+                    command_id,
+                    model_id,
+                    "",
+                    finish_reason=finish_reason or "stop",
+                    stats=final_stats(),
+                    usage=engine_usage(last_usage),
+                )
 
     def _server_peak_memory(self) -> Memory:
         """Peak RSS of the ``vllm serve`` child, or zero when unmeasurable.

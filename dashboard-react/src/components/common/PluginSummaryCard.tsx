@@ -87,6 +87,19 @@ export function PluginSummaryCard({ name, pluginId, description, health, tone, r
     window.addEventListener('resize', positionMenu);
     return () => window.removeEventListener('resize', positionMenu);
   }, [positionMenu]);
+  const [menuOpen, setMenuOpen] = useState(false);
+  // Close on a press outside the menu. WebKit (Safari, and every iPhone
+  // browser) does not focus a tapped button, so a blur-based close fires with
+  // no target and shuts the menu before the tap reaches the item.
+  useEffect(() => {
+    if (!menuOpen) return;
+    const closeOutside = (event: PointerEvent) => {
+      const details = menu.current;
+      if (details?.open && event.target instanceof Node && !details.contains(event.target)) details.open = false;
+    };
+    document.addEventListener('pointerdown', closeOutside, true);
+    return () => document.removeEventListener('pointerdown', closeOutside, true);
+  }, [menuOpen]);
   const choose = (action: () => void) => { if (menu.current?.open) { menu.current.open = false; menu.current.querySelector('summary')?.focus(); } action(); };
   const items = actions ?? [{ id: 'configure', label: t('plugins.configureSettings', 'Configure settings'), onSelect: onOpen }];
   const words = name.trim().split(/\s+/);
@@ -99,7 +112,12 @@ export function PluginSummaryCard({ name, pluginId, description, health, tone, r
     </div>
     <Nodes>{nodes.map((node, index) => <Chip key={`${node}-${index}`}>{node}</Chip>)}</Nodes>
     <Actions><Primary variant={primaryVariant} size="sm" onClick={() => choose(onOpen)}>{primaryLabel ?? t('plugins.configure', 'Configure')}</Primary>
-    <Menu ref={menu} $above={menuPlacement.above} $availableHeight={menuPlacement.availableHeight} onToggle={positionMenu} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }} onKeyDown={event => { if (event.key === 'Escape' && menu.current?.open) { event.preventDefault(); event.stopPropagation(); menu.current.open = false; menu.current.querySelector('summary')?.focus(); } }}>
+    <Menu ref={menu} $above={menuPlacement.above} $availableHeight={menuPlacement.availableHeight} onToggle={event => { setMenuOpen(event.currentTarget.open); positionMenu(); }} onBlur={event => {
+      // Keyboard focus leaving the menu closes it; a blur with no new target
+      // (a WebKit tap on a menu item) must not, or the tap is lost.
+      const next = event.relatedTarget;
+      if (next && !event.currentTarget.contains(next)) event.currentTarget.open = false;
+    }} onKeyDown={event => { if (event.key === 'Escape' && menu.current?.open) { event.preventDefault(); event.stopPropagation(); menu.current.open = false; menu.current.querySelector('summary')?.focus(); } }}>
       <summary aria-label={t('plugins.more', 'More plugin actions')}><FiMoreHorizontal /></summary>
       <div>{items.map(item => <div key={item.id}>{item.separatorBefore && <hr />}<MenuAction type="button" $danger={item.danger} disabled={item.disabled} onClick={() => choose(item.onSelect)}>{item.label}</MenuAction></div>)}
         {actions && <p>{t('plugins.uninstallNote', 'Uninstall is not a data purge — credentials and cleanup records are retained.')}</p>}

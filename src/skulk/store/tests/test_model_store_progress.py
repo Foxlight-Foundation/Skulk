@@ -40,7 +40,7 @@ class _FakeInnerDownloader(ShardDownloader):
     async def get_shard_download_status_for_shard(
         self, shard: ShardMetadata
     ) -> RepoDownloadProgress:
-        raise AssertionError("status queries are not used in this test")
+        raise AssertionError("store progress must not query the Hub")
 
 
 class _FakeStoreClient:
@@ -113,18 +113,32 @@ def _build_shard() -> PipelineShardMetadata:
 
 
 @pytest.mark.anyio
-async def test_model_store_downloader_emits_real_stage_progress() -> None:
+@pytest.mark.parametrize("allow_fallback", [True, False])
+async def test_model_store_downloader_emits_real_stage_progress(
+    allow_fallback: bool,
+) -> None:
     shard = _build_shard()
     observed: list[RepoDownloadProgress] = []
     downloader = ModelStoreDownloader(
         inner=_FakeInnerDownloader(),
+        allow_hf_fallback=allow_fallback,
         store_client=cast(ModelStoreClient, cast(object, _FakeStoreClient())),
         staging_config=StagingNodeConfig(
             enabled=True,
             node_cache_path="~/.exo/staging",
         ),
     )
-    downloader.on_progress(lambda _shard, progress: _record_progress(observed, progress))
+    downloader.on_progress(
+        lambda _shard, progress: _record_progress(observed, progress)
+    )
+
+    # The coordinator asks for initial status before the store chooses a source.
+    initial = await downloader.get_shard_download_status_for_shard(shard)
+    assert initial.status == "in_progress"
+    assert initial.downloaded.in_bytes == initial.completed_files == 0
+    assert initial.total == shard.model_card.storage_size
+    assert initial.shard == shard
+    assert not observed
 
     path = await downloader.ensure_shard(shard)
 

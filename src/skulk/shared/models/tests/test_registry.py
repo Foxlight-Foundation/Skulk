@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+import re
 import threading
 from pathlib import Path
 from typing import cast
@@ -29,7 +30,10 @@ from skulk.shared.models.registry import (
     RegistryUnavailableError,
     TufRegistryClient,
 )
-from skulk.shared.models.registry_gguf_metadata import RegistryGgufMetadata
+from skulk.shared.models.registry_gguf_metadata import (
+    RegistryGgufMetadata,
+    parse_registry_gguf_metadata,
+)
 from skulk.shared.types.common import ModelId
 from skulk.shared.types.memory import Memory
 from skulk.shared.types.worker.shards import PipelineShardMetadata
@@ -108,6 +112,38 @@ def _catalog_payload() -> bytes:
             ],
         }
     ).encode()
+
+
+@pytest.fixture(autouse=True)
+def report_every_skip(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Skip warnings are logged once per process; each test must see its own."""
+    monkeypatch.setattr(
+        model_cards_module, "_card_floor_warnings", set[tuple[str, str]]()
+    )
+    monkeypatch.setattr(registry_module, "_skip_warnings", set[str]())
+
+
+def _load_with_warnings(catalog: RegistryCatalog) -> tuple[list[ModelCard], list[str]]:
+    from loguru import logger
+
+    warnings: list[str] = []
+    handler = logger.add(lambda message: warnings.append(str(message)), level="WARNING")
+    try:
+        loaded = registry_model_cards(catalog)
+    finally:
+        logger.remove(handler)
+    return loaded, warnings
+
+
+def _assert_card_skipped(
+    catalog: RegistryCatalog, reason: str, kept: tuple[str, ...] = ()
+) -> None:
+    """The faulty card is left out with a warning naming why; the rest load."""
+    loaded, warnings = _load_with_warnings(catalog)
+    assert tuple(str(card.model_id) for card in loaded) == kept
+    assert any("skipped" in line and re.search(reason, line) for line in warnings), (
+        warnings
+    )
 
 
 def _advisories_payload() -> bytes:
@@ -225,9 +261,9 @@ def test_registry_v2_bundle_round_trips_to_runtime_card() -> None:
         key: value for key, value in bundle.items() if key != "alternate_locations"
     }
 
-    card = registry_model_cards(
-        RegistryCatalog.model_validate(payload, strict=False)
-    )[0]
+    card = registry_model_cards(RegistryCatalog.model_validate(payload, strict=False))[
+        0
+    ]
 
     assert card.artifact_bundle is not None
     assert card.artifact_bundle.bundle_id == f"bundle_{'b' * 52}"
@@ -259,7 +295,7 @@ def test_registry_skips_a_card_whose_vocabulary_this_build_lacks() -> None:
 
     The registry publishes new card classes ahead of the Skulk builds that
     read them; one such card must not take the whole signed catalog away
-    from an older node. A malformed card still refuses the catalog."""
+    from an older node. A malformed card is skipped too, never the catalog."""
     from loguru import logger
 
     payload = _with_second_card(
@@ -272,7 +308,9 @@ def test_registry_skips_a_card_whose_vocabulary_this_build_lacks() -> None:
     warnings: list[str] = []
     handler = logger.add(lambda message: warnings.append(str(message)), level="WARNING")
     try:
-        loaded = registry_model_cards(RegistryCatalog.model_validate(payload, strict=False))
+        loaded = registry_model_cards(
+            RegistryCatalog.model_validate(payload, strict=False)
+        )
     finally:
         logger.remove(handler)
     assert [str(card.model_id) for card in loaded] == ["org/multi-gguf@q4-k-m"]
@@ -286,8 +324,11 @@ def test_registry_skips_a_card_whose_vocabulary_this_build_lacks() -> None:
         "org/malformed",
         n_layers="not-an-integer",
     )
-    with pytest.raises(ValueError, match="n_layers"):
-        registry_model_cards(RegistryCatalog.model_validate(malformed, strict=False))
+    _assert_card_skipped(
+        RegistryCatalog.model_validate(malformed, strict=False),
+        "n_layers",
+        kept=("org/multi-gguf@q4-k-m",),
+    )
     # A task of the wrong shape is malformed, not a newer vocabulary.
     wrong_shape = _with_second_card(
         cast("dict[str, object]", json.loads(_catalog_payload())),
@@ -295,8 +336,11 @@ def test_registry_skips_a_card_whose_vocabulary_this_build_lacks() -> None:
         "org/wrong-shape",
         tasks=[123],
     )
-    with pytest.raises(ValueError, match="tasks"):
-        registry_model_cards(RegistryCatalog.model_validate(wrong_shape, strict=False))
+    _assert_card_skipped(
+        RegistryCatalog.model_validate(wrong_shape, strict=False),
+        "tasks",
+        kept=("org/multi-gguf@q4-k-m",),
+    )
 
 
 def test_registry_skips_a_card_this_release_is_too_old_for(
@@ -312,7 +356,9 @@ def test_registry_skips_a_card_this_release_is_too_old_for(
         return "2.0.3"
 
     monkeypatch.setattr(model_cards_module, "get_skulk_version", this_release)
-    monkeypatch.setattr(model_cards_module, "_card_floor_warnings", set[tuple[str, str]]())
+    monkeypatch.setattr(
+        model_cards_module, "_card_floor_warnings", set[tuple[str, str]]()
+    )
     payload = _with_second_card(
         cast("dict[str, object]", json.loads(_catalog_payload())),
         f"card_{'w' * 52}",
@@ -328,7 +374,9 @@ def test_registry_skips_a_card_this_release_is_too_old_for(
     warnings: list[str] = []
     handler = logger.add(lambda message: warnings.append(str(message)), level="WARNING")
     try:
-        loaded = registry_model_cards(RegistryCatalog.model_validate(payload, strict=False))
+        loaded = registry_model_cards(
+            RegistryCatalog.model_validate(payload, strict=False)
+        )
     finally:
         logger.remove(handler)
     assert sorted(str(card.model_id) for card in loaded) == [
@@ -350,7 +398,9 @@ def test_installed_card_this_release_is_too_old_for_is_absent(
         return "2.0.3"
 
     monkeypatch.setattr(model_cards_module, "get_skulk_version", this_release)
-    monkeypatch.setattr(model_cards_module, "_card_floor_warnings", set[tuple[str, str]]())
+    monkeypatch.setattr(
+        model_cards_module, "_card_floor_warnings", set[tuple[str, str]]()
+    )
     served = registry_model_cards(
         RegistryCatalog.model_validate_json(_catalog_payload(), strict=False)
     )[0]
@@ -404,11 +454,14 @@ def test_registry_checks_bundle_agreement_before_skipping_unknown_vocabulary() -
         "files": [{"path": "model-Q4_K_M.gguf", "size_bytes": 1024}],
         "download_size": 1024,
     }
-    with pytest.raises(ValueError, match="bundle disagrees"):
-        registry_model_cards(RegistryCatalog.model_validate(payload, strict=False))
+    _assert_card_skipped(
+        RegistryCatalog.model_validate(payload, strict=False),
+        "bundle disagrees",
+        kept=("org/multi-gguf@q4-k-m",),
+    )
 
 
-def test_registry_v2_rejects_card_envelope_bundle_disagreement() -> None:
+def test_registry_v2_skips_card_envelope_bundle_disagreement() -> None:
     """A signed envelope cannot select different bytes from the runtime card."""
 
     payload = cast("dict[str, object]", json.loads(_catalog_payload()))
@@ -431,8 +484,7 @@ def test_registry_v2_rejects_card_envelope_bundle_disagreement() -> None:
     }
     catalog = RegistryCatalog.model_validate(payload, strict=False)
 
-    with pytest.raises(ValueError, match="bundle disagrees"):
-        registry_model_cards(catalog)
+    _assert_card_skipped(catalog, "bundle disagrees")
 
 
 def test_signed_support_expands_only_exact_node_build(
@@ -714,7 +766,7 @@ def test_registry_forces_signed_cards_to_non_custom() -> None:
     assert not registry_model_cards(catalog)[0].is_custom
 
 
-def test_registry_rejects_envelope_card_quantization_mismatch() -> None:
+def test_registry_skips_envelope_card_quantization_mismatch() -> None:
     """Support evidence cannot join a card to a different artifact quantization."""
     payload = cast("dict[str, object]", json.loads(_catalog_payload()))
     cards = cast("list[dict[str, object]]", payload["cards"])
@@ -722,11 +774,10 @@ def test_registry_rejects_envelope_card_quantization_mismatch() -> None:
     artifact["quantization"] = "Q8_0"
     catalog = RegistryCatalog.model_validate(payload, strict=False)
 
-    with pytest.raises(ValueError, match="envelope quantization disagrees"):
-        registry_model_cards(catalog)
+    _assert_card_skipped(catalog, "envelope quantization disagrees")
 
 
-def test_registry_rejects_unpinned_separate_processor_repository() -> None:
+def test_registry_skips_unpinned_separate_processor_repository() -> None:
     """A signed card cannot approve code that remains mutable upstream."""
     payload = cast("dict[str, object]", json.loads(_catalog_payload()))
     cards = cast("list[dict[str, object]]", payload["cards"])
@@ -737,8 +788,7 @@ def test_registry_rejects_unpinned_separate_processor_repository() -> None:
     }
     catalog = RegistryCatalog.model_validate(payload, strict=False)
 
-    with pytest.raises(ValueError, match="processor_revision"):
-        registry_model_cards(catalog)
+    _assert_card_skipped(catalog, "processor_revision")
 
 
 @pytest.mark.parametrize(
@@ -776,7 +826,7 @@ def test_registry_rejects_unpinned_separate_processor_repository() -> None:
         ),
     ],
 )
-def test_registry_rejects_unpinned_separate_companion_repository(
+def test_registry_skips_unpinned_separate_companion_repository(
     section: dict[str, object], expected_field: str
 ) -> None:
     """Every companion source participates in signed artifact identity."""
@@ -786,18 +836,16 @@ def test_registry_rejects_unpinned_separate_companion_repository(
     card_payload.update(section)
     catalog = RegistryCatalog.model_validate(payload, strict=False)
 
-    with pytest.raises(ValueError, match=expected_field):
-        registry_model_cards(catalog)
+    _assert_card_skipped(catalog, re.escape(expected_field))
 
 
-def test_registry_rejects_catalog_metadata_outside_card_identity() -> None:
-    """Every published card has exactly one signed provenance record."""
+def test_registry_skips_a_card_without_provenance() -> None:
+    """A published card without its signed provenance record is left out."""
     payload = cast("dict[str, object]", json.loads(_catalog_payload()))
     payload["card_metadata"] = {}
     catalog = RegistryCatalog.model_validate(payload, strict=False)
 
-    with pytest.raises(ValueError, match="metadata does not match"):
-        registry_model_cards(catalog)
+    _assert_card_skipped(catalog, "no provenance")
 
 
 @pytest.mark.asyncio
@@ -1017,7 +1065,10 @@ def test_client_uses_hash_bound_last_known_good(
     malformed_cards = cast("list[dict[str, object]]", malformed_payload["cards"])
     malformed_card = cast("dict[str, object]", malformed_cards[0]["card"])
     malformed_card["n_layers"] = "not-an-integer"
+    malformed_payload["snapshot_id"] = "snapshot_2_unreadable"
     payload_path.write_text(json.dumps(malformed_payload))
+    # Every card in the new snapshot is unreadable, so the working catalog
+    # stays rather than being replaced by an empty one.
     assert client.load_catalog(registry_model_cards).snapshot_id == "snapshot_1_test"
     assert (tmp_path / "cache/last-known-good-catalog.json").read_bytes() == (
         _catalog_payload()
@@ -1641,9 +1692,7 @@ def test_late_custom_install_registration_cannot_restore_deleted_card(
     original_installed = dict(model_cards_module._installed_card_cache)
     original_current = dict(model_cards_module._installed_current_registry_ids)
     original_mutations = dict(model_cards_module._installed_card_mutation_versions)
-    original_version = cast(
-        "int", model_cards_module._installed_card_cache_version
-    )
+    original_version = cast("int", model_cards_module._installed_card_cache_version)
     model_cards_module._card_cache.clear()
     model_cards_module._installed_card_cache.clear()
     model_cards_module._installed_current_registry_ids.clear()
@@ -1870,38 +1919,53 @@ def test_resolvable_header_evidence_still_overrides_a_card_declaration() -> None
     with pytest.raises(ValueError, match="disagrees with signed header evidence"):
         ModelCard.model_validate(
             card.model_dump()
-            | {"gguf_cache_geometry": card.gguf_cache_geometry.model_copy(
-                update={"key_width": 1}
-            )}
+            | {
+                "gguf_cache_geometry": card.gguf_cache_geometry.model_copy(
+                    update={"key_width": 1}
+                )
+            }
         )
 
 
 @pytest.mark.parametrize("field", ["repository", "revision", "selected_file"])
-def test_header_metadata_rejects_cross_artifact_binding(field: str) -> None:
-    """A same-name artifact or copied card ID cannot supply another file's geometry."""
+def test_header_metadata_ignores_cross_artifact_binding(field: str) -> None:
+    """A same-name artifact or copied card ID cannot supply another file's geometry.
+
+    The mismatched entry is dropped; the catalog and the card still load,
+    without header-derived geometry."""
     catalog = RegistryCatalog.model_validate_json(_catalog_payload(), strict=False)
     metadata = RegistryGgufMetadata.model_validate_json(_gguf_metadata_payload())
     key = catalog.cards[0].card_id
     changed = metadata.artifacts[key].model_copy(
         update={field: "d" * 40 if field == "revision" else "other/file"}
     )
-    with pytest.raises(ValueError, match="artifact identity mismatch"):
-        catalog.with_gguf_metadata(
-            metadata.model_copy(update={"artifacts": {key: changed}})
-        )
+    bound = catalog.with_gguf_metadata(
+        metadata.model_copy(update={"artifacts": {key: changed}})
+    )
+    assert bound.gguf_metadata is not None
+    assert bound.gguf_metadata.artifacts == {}
+    (card,) = registry_model_cards(bound)
+    assert card.registry_gguf_metadata is None
 
 
-def test_header_metadata_rejects_cross_snapshot_and_numeric_coercion() -> None:
+def test_header_metadata_ignores_cross_snapshot_and_numeric_coercion() -> None:
     """Even signed metadata must match the exact snapshot and strict scalar types."""
     catalog = RegistryCatalog.model_validate_json(_catalog_payload(), strict=False)
     metadata = RegistryGgufMetadata.model_validate_json(_gguf_metadata_payload())
-    with pytest.raises(ValueError, match="snapshot mismatch"):
-        catalog.with_gguf_metadata(metadata.model_copy(update={"snapshot_id": "other"}))
+    assert (
+        catalog.with_gguf_metadata(
+            metadata.model_copy(update={"snapshot_id": "other"})
+        ).gguf_metadata
+        is None
+    )
     payload = _gguf_metadata_payload().replace(
         b'"block_count": 33', b'"block_count": true'
     )
     with pytest.raises(ValueError):
         RegistryGgufMetadata.model_validate_json(payload)
+    parsed, dropped = parse_registry_gguf_metadata(payload)
+    assert parsed.artifacts == {}
+    assert len(dropped) == 1 and "block_count" in dropped[0]
 
 
 def test_client_recovers_snapshot_bound_header_cache_and_rejects_tampering(
@@ -1926,7 +1990,9 @@ def test_client_recovers_snapshot_bound_header_cache_and_rejects_tampering(
                 raise OSError("offline")
             (self.metadata_dir / "targets.json").write_text('{"signed":{"version":7}}')
 
-        def get_targetinfo(self, path: str) -> str:
+        def get_targetinfo(self, path: str) -> str | None:
+            if path == "v2/gguf-metadata.json":
+                return None
             return str(header_path if path == "v1/gguf-metadata.json" else catalog_path)
 
         def download_target(self, target: str) -> str:
@@ -1942,10 +2008,15 @@ def test_client_recovers_snapshot_bound_header_cache_and_rejects_tampering(
     )
     first = client.load_catalog(registry_model_cards)
     assert first.gguf_metadata is not None
-    # A rejected newer target cannot displace previously verified facts.
+    # Facts whose version disagrees with the signed targets are ignored; the
+    # catalog still refreshes, and its cards fall back to card geometry.
     header_path.write_bytes(
         _gguf_metadata_payload().replace(b'"target_version": 7', b'"target_version": 8')
     )
+    ignored = client.load_catalog(registry_model_cards)
+    assert ignored.gguf_metadata is None
+    assert registry_model_cards(ignored)[0].registry_gguf_metadata is None
+    header_path.write_bytes(_gguf_metadata_payload())
     assert (
         client.load_catalog(registry_model_cards).gguf_metadata == first.gguf_metadata
     )
@@ -2047,7 +2118,6 @@ async def test_offline_association_uses_the_cached_catalog_without_listing_it(
     assert await model_cards_module.get_association_cards() == [listed]
 
 
-
 class _CatalogState:
     """The model_cards caches a test changes, captured to restore afterwards."""
 
@@ -2102,7 +2172,9 @@ def _installed_copy(tmp_path: Path, name: str, card: ModelCard) -> InstalledCard
     return build_installed_card_record(artifact, card)
 
 
-def _stale_and_current(tmp_path: Path) -> tuple[ModelCard, ModelCard, InstalledCardRecord]:
+def _stale_and_current(
+    tmp_path: Path,
+) -> tuple[ModelCard, ModelCard, InstalledCardRecord]:
     current = registry_model_cards(
         RegistryCatalog.model_validate_json(_catalog_payload(), strict=False)
     )[0]
@@ -2371,3 +2443,290 @@ async def test_failed_refresh_without_a_verified_cache_has_no_support(
 
     assert await model_cards_module._load_cards_from_registry() is False
     assert model_cards_module._registry_engine_support == ()
+
+
+def _header_payload_with(**header_updates: object) -> bytes:
+    payload = cast("dict[str, object]", json.loads(_gguf_metadata_payload()))
+    artifacts = cast("dict[str, dict[str, object]]", payload["artifacts"])
+    header = cast("dict[str, object]", artifacts[f"card_{'a' * 52}"]["header"])
+    header.update(header_updates)
+    return json.dumps(payload).encode()
+
+
+@pytest.mark.parametrize("metadata_bytes", [19_188_449, 512 * 1024 * 1024, 2**40])
+def test_header_facts_accept_metadata_areas_of_any_size(metadata_bytes: int) -> None:
+    """Large vocabularies put real GGUF headers far past 16 MiB.
+
+    The size is descriptive evidence Skulk never allocates from, so it must
+    never make a model unlistable. NemoChonk's published headers are about
+    19 MB; the earlier 16 MiB cap emptied the catalog of every fresh install.
+    """
+    metadata = RegistryGgufMetadata.model_validate_json(
+        _header_payload_with(metadata_bytes=metadata_bytes)
+    )
+    catalog = RegistryCatalog.model_validate_json(
+        _catalog_payload(), strict=False
+    ).with_gguf_metadata(metadata)
+    (card,) = registry_model_cards(catalog)
+    assert card.registry_gguf_metadata is not None
+    assert card.registry_gguf_metadata.header.metadata_bytes == metadata_bytes
+
+
+def test_one_unreadable_header_entry_is_dropped_alone() -> None:
+    """An entry this build cannot read costs only that card's header facts."""
+    payload = cast("dict[str, object]", json.loads(_gguf_metadata_payload()))
+    artifacts = cast("dict[str, object]", payload["artifacts"])
+    artifacts[f"card_{'q' * 52}"] = {"repository": "org/other", "header": "garbage"}
+    artifacts["not-a-card-id"] = artifacts[f"card_{'a' * 52}"]
+    payload["a_field_a_newer_registry_adds"] = {"anything": True}
+
+    metadata, dropped = parse_registry_gguf_metadata(json.dumps(payload).encode())
+
+    assert set(metadata.artifacts) == {f"card_{'a' * 52}"}
+    assert len(dropped) == 2
+
+
+def test_catalog_skips_bad_cards_and_ignores_new_top_level_fields() -> None:
+    """Only the file's shape can refuse a snapshot; each card stands alone."""
+    payload = _with_second_card(
+        cast("dict[str, object]", json.loads(_catalog_payload())),
+        f"card_{'r' * 52}",
+        "org/second",
+    )
+    payload = _with_second_card(payload, f"card_{'s' * 52}", "org/bad-envelope")
+    payload = _with_second_card(payload, f"card_{'t' * 52}", "org/no-provenance")
+    payload = _with_second_card(payload, f"card_{'u' * 52}", "org/second")
+    cards = cast("list[dict[str, object]]", payload["cards"])
+    cards[2]["alias"] = "../escape"
+    del cast("dict[str, object]", payload["card_metadata"])[f"card_{'t' * 52}"]
+    cards.append(cards[0])
+    payload["a_field_a_newer_registry_adds"] = [1, 2, 3]
+
+    catalog = registry_module.parse_signed_catalog(json.dumps(payload).encode())
+    loaded, warnings = _load_with_warnings(catalog)
+
+    # The duplicate alias keeps its first card; the repeated card ID, the
+    # unsafe alias and the card without provenance are each left out.
+    assert [str(card.model_id) for card in loaded] == [
+        "org/multi-gguf@q4-k-m",
+        "org/second",
+    ]
+    assert any("already uses the alias org/second" in line for line in warnings)
+    with pytest.raises(ValueError, match="cards must be a list"):
+        registry_module.parse_signed_catalog(
+            json.dumps({**payload, "cards": {}}).encode()
+        )
+
+
+class _TargetsUpdater:
+    """A stand-in TUF updater serving fixed target files and a targets version."""
+
+    targets: dict[str, Path] = {}
+    offline = False
+
+    def __init__(self, **kwargs: object) -> None:
+        self.metadata_dir = Path(cast("str", kwargs["metadata_dir"]))
+
+    def refresh(self) -> None:
+        if type(self).offline:
+            raise OSError("offline")
+        self.metadata_dir.mkdir(parents=True, exist_ok=True)
+        (self.metadata_dir / "targets.json").write_text('{"signed":{"version":7}}')
+
+    def get_targetinfo(self, path: str) -> str | None:
+        target = type(self).targets.get(path)
+        return None if target is None else str(target)
+
+    def download_target(self, target: str) -> str:
+        return target
+
+
+def _targets_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, targets: dict[str, bytes]
+) -> TufRegistryClient:
+    served: dict[str, Path] = {}
+    for name, payload in targets.items():
+        path = tmp_path / "served" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload)
+        served[name] = path
+    updater = type("Updater", (_TargetsUpdater,), {"targets": served, "offline": False})
+    monkeypatch.setattr(registry_module, "Updater", updater)
+    root = tmp_path / "root.json"
+    root.write_text("{}")
+    return TufRegistryClient(
+        base_url="https://registry.example/",
+        cache_dir=tmp_path / "cache",
+        embedded_root=root,
+        timeout_seconds=1,
+        max_stale_days=30,
+    )
+
+
+def test_client_prefers_v2_header_facts_and_falls_back_to_v1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """v2 carries every entry; v1 stays readable for releases that predate it."""
+    large = _header_payload_with(metadata_bytes=19_188_449)
+    client = _targets_client(
+        tmp_path,
+        monkeypatch,
+        {
+            "v1/catalog.json": _catalog_payload(),
+            "v2/gguf-metadata.json": large.replace(
+                b'"schema_version": 1', b'"schema_version": 2'
+            ),
+            "v1/gguf-metadata.json": _gguf_metadata_payload(),
+        },
+    )
+    from_v2 = client.load_catalog(registry_model_cards).gguf_metadata
+    assert from_v2 is not None and from_v2.schema_version == 2
+
+    (tmp_path / "served/v2/gguf-metadata.json").write_bytes(b"[]")
+    from_v1 = client.load_catalog(registry_model_cards).gguf_metadata
+    assert from_v1 is not None and from_v1.schema_version == 1
+
+    (tmp_path / "served/v1/gguf-metadata.json").write_bytes(b'{"artifacts": 7}')
+    without = client.load_catalog(registry_model_cards)
+    assert without.gguf_metadata is None
+    assert [str(card.model_id) for card in registry_model_cards(without)] == [
+        "org/multi-gguf@q4-k-m"
+    ]
+
+
+def test_bundle_refresh_streams_every_readable_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The production refresh path skips bad entries and keeps the rest."""
+    payload = _with_second_card(
+        cast("dict[str, object]", json.loads(_catalog_payload())),
+        f"card_{'r' * 52}",
+        "org/second",
+        n_layers="not-an-integer",
+    )
+    payload = _with_second_card(payload, f"card_{'s' * 52}", "org/third")
+    cast("list[dict[str, object]]", payload["cards"])[2]["model_ref"] = ""
+    client = _targets_client(
+        tmp_path,
+        monkeypatch,
+        {
+            "v1/catalog.json": json.dumps(payload).encode(),
+            "v2/gguf-metadata.json": _header_payload_with(metadata_bytes=2**40),
+        },
+    )
+    streamed: list[ModelCard] = []
+
+    def consume(snapshot_id: str, entries: object) -> int:
+        streamed.extend(
+            model_cards_module._iter_streamed_registry_model_cards(
+                snapshot_id,
+                cast("list[registry_module.StreamedCatalogCard]", entries),
+            )
+        )
+        return len(streamed)
+
+    result = client.load_bundle(consume)
+
+    assert result.snapshot_id == "snapshot_1_test"
+    assert [str(card.model_id) for card in streamed] == ["org/multi-gguf@q4-k-m"]
+    assert streamed[0].registry_gguf_metadata is not None
+
+
+def test_bundle_refresh_keeps_last_good_catalog_when_nothing_is_readable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A snapshot this build can read none of never replaces a working one."""
+    client = _targets_client(
+        tmp_path, monkeypatch, {"v1/catalog.json": _catalog_payload()}
+    )
+
+    def consume(snapshot_id: str, entries: object) -> int:
+        return len(
+            list(
+                model_cards_module._iter_streamed_registry_model_cards(
+                    snapshot_id,
+                    cast("list[registry_module.StreamedCatalogCard]", entries),
+                )
+            )
+        )
+
+    assert client.load_bundle(consume).snapshot_id == "snapshot_1_test"
+    unreadable = cast("dict[str, object]", json.loads(_catalog_payload()))
+    unreadable["snapshot_id"] = "snapshot_2_unreadable"
+    card = cast("list[dict[str, object]]", unreadable["cards"])[0]
+    cast("dict[str, object]", card["card"])["n_layers"] = "not-an-integer"
+    (tmp_path / "served/v1/catalog.json").write_text(json.dumps(unreadable))
+
+    assert client.load_bundle(consume).snapshot_id == "snapshot_1_test"
+
+
+def test_unusable_header_facts_cost_only_geometry_not_the_card() -> None:
+    """Facts a geometry mapping refuses are dropped; the signed card still loads."""
+    metadata = RegistryGgufMetadata.model_validate_json(
+        _gguf_metadata_payload().replace(b'"block_count": 33', b'"block_count": 0')
+    )
+    catalog = RegistryCatalog.model_validate_json(
+        _catalog_payload(), strict=False
+    ).with_gguf_metadata(metadata)
+
+    loaded, warnings = _load_with_warnings(catalog)
+
+    assert [str(card.model_id) for card in loaded] == ["org/multi-gguf@q4-k-m"]
+    assert loaded[0].registry_gguf_metadata is None
+    assert any("loads without header-derived geometry" in line for line in warnings)
+
+
+def test_v2_facts_for_another_snapshot_fall_back_to_matching_v1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A v2 file bound to another catalog must not hide a matching v1 file."""
+    client = _targets_client(
+        tmp_path,
+        monkeypatch,
+        {
+            "v1/catalog.json": _catalog_payload(),
+            "v2/gguf-metadata.json": _gguf_metadata_payload().replace(
+                b'"snapshot_1_test"', b'"snapshot_0_older"'
+            ),
+            "v1/gguf-metadata.json": _gguf_metadata_payload(),
+        },
+    )
+    loaded = client.load_catalog(registry_model_cards)
+    assert loaded.gguf_metadata is not None
+    assert loaded.gguf_metadata.snapshot_id == "snapshot_1_test"
+
+    streamed: list[ModelCard] = []
+
+    def consume(snapshot_id: str, entries: object) -> int:
+        streamed.extend(
+            model_cards_module._iter_streamed_registry_model_cards(
+                snapshot_id,
+                cast("list[registry_module.StreamedCatalogCard]", entries),
+            )
+        )
+        return len(streamed)
+
+    client.load_bundle(consume)
+    assert streamed[0].registry_gguf_metadata is not None
+
+
+@pytest.mark.parametrize("tasks", [None, 7, "TextGeneration", {"kind": 1}])
+def test_a_malformed_tasks_value_skips_only_that_card(tasks: object) -> None:
+    """A shape a validator cannot even iterate is still confined to its card."""
+    payload = _with_second_card(
+        cast("dict[str, object]", json.loads(_catalog_payload())),
+        f"card_{'m' * 52}",
+        "org/malformed-tasks",
+        tasks=tasks,
+    )
+    payload = _with_second_card(payload, f"card_{'n' * 52}", "org/after-it")
+
+    loaded, warnings = _load_with_warnings(
+        RegistryCatalog.model_validate(payload, strict=False)
+    )
+
+    assert [str(card.model_id) for card in loaded] == [
+        "org/multi-gguf@q4-k-m",
+        "org/after-it",
+    ]
+    assert any("card_" + "m" * 52 in line and "skipped" in line for line in warnings)

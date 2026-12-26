@@ -71,7 +71,7 @@ import hashlib
 import json
 import os
 import shutil
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -81,19 +81,23 @@ from typing import TYPE_CHECKING, Literal, final
 import aiofiles.os as aios
 import aiohttp
 from loguru import logger
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from skulk.shared.types.worker.downloads import FileListEntry
 from skulk.store.installed_cards import (
     INSTALLED_CARD_RELATIVE_PATH,
     InstalledArtifactRole,
     InstalledCardRecord,
+    automatic_import_refused,
     build_file_manifest,
     build_installed_card_record,
     companion_owner_matches,
     installed_artifact_deleted,
     manifest_sha256,
     read_installed_card,
+    shared_source_deletion_key,
+    shared_source_id,
+    shared_source_ids,
     unlink_relative_artifact_path_without_following,
     verify_installed_card,
     verify_installed_file,
@@ -477,7 +481,7 @@ def has_gguf_projector(paths: Iterable[str]) -> bool:
     (from its full file list) and to verify the projector actually landed before
     registering the model (#346).
 
-    Matches the same convention as the card resolver (``gguf_repo_has_projector``)
+    Matches the same convention as the model picker
     and the runner (``find_mmproj_file``): a case-sensitive ``.gguf`` extension
     (HF GGUF files are always lowercase-extension) with a case-insensitive
     ``mmproj`` in the **basename**. The runner identifies the projector by
@@ -546,6 +550,18 @@ class StoreModelEntry(BaseModel):
     repo_has_projector: bool | None = None
     installed_card: InstalledCardRecord | None = None
     """Complete local card and manifest identity for air-gapped operation."""
+
+    @field_validator("store_path")
+    @classmethod
+    def portable_path(cls, value: str) -> str:
+        """Use ``/`` everywhere, as other computers read this index too."""
+        return value.replace(os.sep, "/")
+
+    @field_validator("files")
+    @classmethod
+    def portable_files(cls, value: list[str]) -> list[str]:
+        """Use ``/`` in file names, as callers compare them with card paths."""
+        return [name.replace(os.sep, "/") for name in value]
 
 
 @final
@@ -618,6 +634,118 @@ class StoreDownloadStatus:
 
 class ModelStoreCapacityError(RuntimeError):
     """Raised before a canonical store transfer that would consume headroom."""
+
+
+def _declared_companion_aliases(card: ModelCard) -> frozenset[str]:
+    """Store aliases of every separately stored companion ``card`` declares."""
+    from skulk.download.download_utils import companion_download_specs
+
+    aliases = {
+        str(shard.model_card.model_id)
+        for shard, _, _ in companion_download_specs(card)
+    }
+    # Native music components were once stored under their repository name, and
+    # the store still accepts those entries for a matching artifact.
+    aliases.update(
+        source.repository
+        for source in card.native_music_artifact_sources()
+        if source.repository != str(card.artifact_repository)
+    )
+    return frozenset(aliases)
+
+
+def _unused_companion_aliases(
+    deleted: StoreModelEntry,
+    remaining: Mapping[str, StoreModelEntry],
+    downloads: Iterable[StoreDownloadStatus] = (),
+) -> frozenset[str]:
+    """Companion aliases that deleting ``deleted`` leaves unused.
+
+    A companion qualifies only when the deleted base declares it and no other
+    stored or downloading model declares it too, whether or not the store holds
+    it. A model whose companions cannot be resolved makes the answer empty:
+    keeping a companion costs disk, removing one a model still needs breaks
+    speculative decoding or vision until it is fetched again.
+
+    Args:
+        deleted: Registry entry of the base model being deleted.
+        remaining: Registry entries left after removing ``deleted``.
+        downloads: Known store downloads; unfinished ones count as users.
+
+    Returns:
+        Declared aliases that no remaining model needs.
+    """
+    from skulk.shared.models.model_cards import ModelId, get_card
+
+    installed = deleted.installed_card
+    if installed is None or installed.artifact_role != "base":
+        return frozenset()
+    try:
+        candidates = _declared_companion_aliases(installed.model_card)
+        if not candidates:
+            return frozenset()
+        still_declared: set[str] = set()
+        unresolved: set[str] = set()
+        arriving: set[str] = set()
+        for alias, other in remaining.items():
+            other_record = other.installed_card
+            if other_record is None:
+                # Stored before card records existed: the catalog may know it.
+                card = get_card(ModelId(alias))
+                if card is None:
+                    unresolved.add(alias)
+                    continue
+            elif other_record.artifact_role != "base":
+                continue
+            else:
+                card = other_record.model_card
+            still_declared |= _declared_companion_aliases(card)
+        for download in downloads:
+            if download.status not in ("pending", "downloading"):
+                continue
+            # The model may not be registered yet, and a companion download
+            # carries its owner's card, so either way this names the user.
+            arriving.add(download.model_id)
+            if download.model_card is None:
+                unresolved.add(download.model_id)
+            else:
+                still_declared |= _declared_companion_aliases(download.model_card)
+        # An unknown entry some known model declares is itself a companion and
+        # uses none. Any other unknown entry might need one of the candidates.
+        unknown_users = unresolved - candidates - still_declared
+        if unknown_users:
+            logger.info(
+                f"ModelStore: kept companions of {deleted.model_id}; "
+                f"{len(unknown_users)} stored or downloading models have no "
+                "card to check"
+            )
+            return frozenset()
+    except Exception:  # noqa: BLE001 - deletion must not fail on companion lookup
+        logger.opt(exception=True).warning(
+            f"ModelStore: kept companions of {deleted.model_id}; their users "
+            "could not be resolved"
+        )
+        return frozenset()
+    return candidates - still_declared - arriving
+
+
+def _orphaned_companion_aliases(
+    unused: Iterable[str], remaining: Mapping[str, StoreModelEntry]
+) -> tuple[str, ...]:
+    """The unused aliases the store holds as companions, sorted.
+
+    An alias stored as a base model, or with no record of its role, is kept.
+    """
+    orphaned: list[str] = []
+    for alias in sorted(unused):
+        companion = remaining.get(alias)
+        if companion is None:
+            continue
+        record = companion.installed_card
+        if record is None or record.artifact_role == "base":
+            continue
+        orphaned.append(alias)
+    return tuple(orphaned)
 
 
 @final
@@ -777,6 +905,10 @@ class ModelStore:
             return None
         return model_path
 
+    def is_registered(self, model_id: str) -> bool:
+        """Whether an alias is taken, even while its files are out of reach."""
+        return model_id in self._read_registry()
+
     def get_entry(self, model_id: str) -> StoreModelEntry | None:
         """Return one registered model entry, or ``None`` when unavailable."""
 
@@ -914,6 +1046,14 @@ class ModelStore:
             )
         ]
 
+    def unavailable_aliases(self) -> tuple[str, ...]:
+        """Registered aliases whose files are missing, such as an unplugged drive.
+
+        They still own their names, so another model must not take one over.
+        """
+        present = {entry.model_id for entry in self.list_models()}
+        return tuple(sorted(set(self._read_registry()) - present))
+
     def delete_model(self, model_id: str) -> bool:
         """Remove *model_id* from the registry and delete its files from disk.
 
@@ -926,21 +1066,54 @@ class ModelStore:
         entry = registry.pop(model_id, None)
         if entry is None:
             return False
+        # A base model's companions (MTP sidecars, assistant drafts, split
+        # vision weights, image components) are separate registry entries.
+        # Deleting only the base left them behind, so deleting a model never
+        # returned all of its disk. Remove the companions no remaining model
+        # still declares; one shared by another model stays.
+        unused_companions = _unused_companion_aliases(
+            entry, registry, self._active_downloads.values()
+        )
+        orphaned_companions = _orphaned_companion_aliases(unused_companions, registry)
+        removed = [(model_id, entry)]
+        for companion_alias in orphaned_companions:
+            companion_entry = registry.pop(companion_alias)
+            removed.append((companion_alias, companion_entry))
         # Persist deletion intent before removing either the canonical bytes or
         # the index entry. A node that missed the best-effort staged eviction may
         # otherwise advertise its retained copy and cause reconciliation to
         # resurrect the model immediately after this method reports success.
-        self._record_reconciliation_tombstone(model_id)
+        for removed_alias, _ in removed:
+            self._record_reconciliation_tombstone(removed_alias)
+        # Its owner's deletion does not suppress a shared source, and a node may
+        # cache one under another name, so mark the exact unused source too.
+        if entry.installed_card is not None:
+            for source_id, aliases in shared_source_ids(
+                entry.installed_card.model_card
+            ).items():
+                if aliases <= unused_companions:
+                    self._record_reconciliation_tombstone(
+                        shared_source_deletion_key(source_id)
+                    )
         # Remove files from disk
-        model_path = _resolve_store_child_path(self._store_path, entry.store_path)
-        if model_path is None:
-            logger.warning(
-                f"ModelStore: removed unsafe registry entry for {model_id} "
-                f"without deleting {entry.store_path!r}"
+        for removed_alias, removed_entry in removed:
+            model_path = _resolve_store_child_path(
+                self._store_path, removed_entry.store_path
             )
-        elif model_path.exists():
-            shutil.rmtree(model_path, ignore_errors=True)
-            logger.info(f"ModelStore: deleted {model_id} from {model_path}")
+            if model_path is None:
+                logger.warning(
+                    f"ModelStore: removed unsafe registry entry for {removed_alias} "
+                    f"without deleting {removed_entry.store_path!r}"
+                )
+            elif model_path.exists():
+                shutil.rmtree(model_path, ignore_errors=True)
+                if removed_alias == model_id:
+                    logger.info(f"ModelStore: deleted {model_id} from {model_path}")
+                else:
+                    logger.info(
+                        f"ModelStore: deleted {removed_alias}, a companion no "
+                        f"remaining model uses, with {model_id} from {model_path}"
+                    )
         # Update registry
         self._store_path.mkdir(parents=True, exist_ok=True)
         self._write_registry(registry)
@@ -953,13 +1126,14 @@ class ModelStore:
         # (it reads self._active_downloads[model_id]). request_download also
         # re-checks is_in_store as a backstop, so a surviving in-flight entry that
         # later completes against a since-deleted model is still self-correcting.
-        cached = self._active_downloads.get(model_id)
-        if cached is not None and cached.status in (
-            "complete",
-            "failed",
-            "cancelled",
-        ):
-            del self._active_downloads[model_id]
+        for removed_alias, _ in removed:
+            cached = self._active_downloads.get(removed_alias)
+            if cached is not None and cached.status in (
+                "complete",
+                "failed",
+                "cancelled",
+            ):
+                del self._active_downloads[removed_alias]
         return True
 
     async def delete_model_serialized(self, model_id: str) -> bool:
@@ -973,11 +1147,14 @@ class ModelStore:
 
         Side effects:
             Writes the durable reconciliation tombstone and removes canonical
-            bytes while holding the same publication lock as model transfers.
+            bytes while holding the publication lock and the download admission
+            lock, so no new download can start needing a companion between the
+            check for its users and its removal. Cancellation waits for the
+            filesystem work to finish before either lock is released.
         """
 
-        async with self._download_transfer_lock:
-            return await asyncio.to_thread(self.delete_model, model_id)
+        async with self._download_transfer_lock, self._download_lock:
+            return await _settled_store_io(lambda: self.delete_model(model_id))
 
     def register_model(
         self,
@@ -1127,26 +1304,21 @@ class ModelStore:
         # Both trees are staged on the store filesystem, so this cannot degrade
         # to a partial cross-device copy.
         home.rename(target)
-        descriptor = os.open(generations, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+        from skulk.utils.runtime_files import sync_directory
+
+        sync_directory(generations)
         for alias, entry in index.entries.items():
-            relative = str(
-                (target / "model-store" / entry.store_path).relative_to(
-                    self._store_path
-                )
+            relative = (
+                (target / "model-store" / entry.store_path)
+                .relative_to(self._store_path)
+                .as_posix()
             )
             registry[alias] = entry.model_copy(update={"store_path": relative})
         self._write_registry(registry, durable=True)
-        with (self._registry_path).open("rb") as stream:
+        # Windows flushes a file only through a handle that may write to it.
+        with (self._registry_path).open("r+b") as stream:
             os.fsync(stream.fileno())
-        descriptor = os.open(self._store_path, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+        sync_directory(self._store_path)
         self._reconcile_recovery_deletions()
         return target
 
@@ -1159,9 +1331,22 @@ class ModelStore:
         tombstones = self._read_reconciliation_tombstone_index()
         if not tombstones.deleted_aliases:
             return
+        registry = self._read_registry()
         acknowledged = committed_deletion_acknowledgements(
-            self._store_path, self._read_registry(), tombstones.deleted_aliases
+            self._store_path, registry, tombstones.deleted_aliases
         )
+        # A shared source restored with its model is wanted again under any name.
+        remaining = frozenset(tombstones.deleted_aliases) - acknowledged
+        restored = {
+            shared_source_deletion_key(source_id)
+            for entry in registry.values()
+            if entry.store_path.startswith(".recoveries/")
+            and (record := entry.installed_card) is not None
+            and record.preservation is not None
+            and not installed_artifact_deleted(record, remaining)
+            and (source_id := shared_source_id(record)) is not None
+        }
+        acknowledged |= restored & remaining
         if acknowledged:
             self._write_reconciliation_tombstone_index(
                 tombstones.model_copy(
@@ -1340,6 +1525,33 @@ class ModelStore:
         async with self._download_transfer_lock:
             await asyncio.to_thread(self._rebuild_registry_from_sidecars)
 
+    def _companion_aliases_in_use(self, deleted: frozenset[str]) -> frozenset[str]:
+        """Aliases of the companions that models still in this store declare.
+
+        Reads the index and the files' own records, so a lost index does not
+        make a companion look unused.
+        """
+        records = [entry.installed_card for entry in self._read_registry().values()]
+        for directory in self._store_path.iterdir():
+            if directory.is_dir() and not directory.name.startswith("."):
+                with contextlib.suppress(OSError, ValueError):
+                    records.append(read_installed_card(directory))
+        aliases: set[str] = set()
+        for record in records:
+            if (
+                record is not None
+                and record.artifact_role == "base"
+                and record.artifact_model_id not in deleted
+            ):
+                try:
+                    aliases |= _declared_companion_aliases(record.model_card)
+                except Exception:  # noqa: BLE001 - one card must not stop the store
+                    logger.opt(exception=True).warning(
+                        "ModelStore: could not resolve the companions of "
+                        f"{record.artifact_model_id}"
+                    )
+        return frozenset(aliases)
+
     def _rebuild_registry_from_sidecars(
         self,
         current_registry_ids: dict[str, str] | None = None,
@@ -1359,11 +1571,29 @@ class ModelStore:
         tombstoned_aliases = frozenset(
             self._read_reconciliation_tombstone_index().deleted_aliases
         )
+        in_use: frozenset[str] | None = None
+
+        def kept_for_another_model(record: InstalledCardRecord) -> bool:
+            """Whether only the deleted first owner of a companion is gone."""
+            nonlocal in_use
+            if (
+                record.artifact_role == "base"
+                or record.artifact_model_id in tombstoned_aliases
+                # Exact shared sources have their own rule and never need this.
+                or shared_source_id(record) is not None
+            ):
+                return False
+            if in_use is None:
+                in_use = self._companion_aliases_in_use(tombstoned_aliases)
+            return record.artifact_model_id in in_use
+
         changed = False
         for model_id, entry in tuple(registry.items()):
             retained = entry.installed_card
             if model_id in tombstoned_aliases or (
-                retained is not None and installed_artifact_deleted(retained, tombstoned_aliases)
+                retained is not None
+                and installed_artifact_deleted(retained, tombstoned_aliases)
+                and not kept_for_another_model(retained)
             ):
                 del registry[model_id]
                 changed = True
@@ -1422,7 +1652,9 @@ class ModelStore:
                 continue
             if record is None:
                 continue
-            if installed_artifact_deleted(record, tombstoned_aliases):
+            if automatic_import_refused(
+                record, tombstoned_aliases
+            ) and not kept_for_another_model(record):
                 logger.info(
                     "ModelStore: suppressing sidecar recovery for "
                     f"operator-deleted alias {record.artifact_model_id}"
@@ -2339,7 +2571,7 @@ class ModelStore:
         native_source = bool(record.model_card.native_music_artifact_sources())
         async with self._download_transfer_lock:
             tombstones = read_reconciliation_tombstones(self._store_path)
-            if installed_artifact_deleted(record, tombstones):
+            if automatic_import_refused(record, tombstones):
                 raise ValueError(
                     f"peer import is suppressed by an operator-deletion tombstone "
                     f"for {record.owner_model_id or record.artifact_model_id}"
@@ -2997,6 +3229,13 @@ class ModelStore:
             # suppression only after the replacement is complete and indexed;
             # failed transfers must leave stale peer replicas ineligible.
             self._clear_reconciliation_tombstone(model_id)
+            source_id = (
+                shared_source_id(installed_card) if installed_card is not None else None
+            )
+            if source_id is not None:
+                self._clear_reconciliation_tombstone(
+                    shared_source_deletion_key(source_id)
+                )
             if previous_entry is not None and previous_entry.store_path != sanitized:
                 previous_path = _resolve_store_child_path(
                     self._store_path, previous_entry.store_path

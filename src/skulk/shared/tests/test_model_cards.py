@@ -337,8 +337,9 @@ async def _load_both(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("stale_revision", [3, 5], ids=["head-width", "compiler-1.0.0"])
 async def test_stale_generated_card_is_superseded_by_curated(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, stale_revision: int
 ) -> None:
     """A machine-generated card older than the generator loses its override.
 
@@ -354,9 +355,6 @@ async def test_stale_generated_card_is_superseded_by_curated(
     (builtin_dir / "override-model.toml").write_text(
         "attention_head_dim = 256\n" + _MINIMAL_CARD.format(quantization="fp16")
     )
-    # Revision 3 predates published head widths and must not override the
-    # corrected cache geometry after an upgrade.
-    stale_revision = 3
     (custom_dir / "testorg--override-model.toml").write_text(
         _STAMPED_CARD.format(quantization="int4", generator_revision=stale_revision)
     )

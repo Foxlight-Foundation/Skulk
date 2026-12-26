@@ -3,6 +3,7 @@
 
 import asyncio
 import hashlib
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 
@@ -13,6 +14,9 @@ from aiohttp.test_utils import TestClient, TestServer
 from foxlight_model_preservation.models import PreservationError
 from foxlight_model_preservation.signing import create_key, load_key
 
+from skulk.api.main import (
+    _artifact_inventory_is_tombstoned,
+)
 from skulk.download import download_utils
 from skulk.shared import constants
 from skulk.shared.models.model_cards import ModelCard
@@ -27,10 +31,16 @@ from skulk.store.installed_cards import (
     build_installed_card_record,
     manifest_sha256,
     read_installed_card,
+    shared_source_deletion_key,
     verify_installed_card,
     write_installed_card,
 )
-from skulk.store.model_store import ModelStore, StoreDownloadStatus, StoreRegistryIndex
+from skulk.store.model_store import (
+    ModelStore,
+    StoreDownloadStatus,
+    StoreRegistryIndex,
+    read_reconciliation_tombstones,
+)
 from skulk.store.model_store_client import (
     _declared_companion_files,
     _staged_directory_looks_complete,
@@ -38,6 +48,7 @@ from skulk.store.model_store_client import (
 from skulk.store.model_store_server import ModelStoreServer
 from skulk.store.preservation import recover_home
 from skulk.store.preservation_export import plan_preservation, preserve_installed
+from skulk.store.staging_eviction import list_staged_models
 
 
 async def _finished(status: StoreDownloadStatus) -> None:
@@ -642,3 +653,90 @@ def test_native_installed_record_rejects_unselected_or_forged_receiver_files(
     (primary / extra).write_text("unselected or forged content")
     with pytest.raises(ValueError, match="complete exact source selection"):
         build_installed_card_record(primary, card)
+
+
+def _register_installed(store: ModelStore, directory: Path) -> InstalledCardRecord:
+    """Index one fixture directory exactly as its installed record describes it."""
+    record = read_installed_card(directory)
+    assert record is not None
+    store.register_model(record.artifact_model_id, directory,
+        [entry.path for entry in record.files], sum(entry.size_bytes for entry in record.files),
+        source_revision=record.artifact_revision, source_repository=record.artifact_repository,
+        installed_card=record)
+    return record
+
+
+@pytest.mark.parametrize("still_used", [False, True])
+@pytest.mark.parametrize("store_holds", ["earlier name", "nothing"])
+async def test_deleted_native_component_does_not_return_under_its_other_name(
+    still_used: bool, store_holds: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A node's copy under the other alias must not undo an operator deletion."""
+    card, objects = native_music_fixture()
+    primary = _install(tmp_path / "store", card, objects)
+    store = ModelStore(tmp_path / "store", recover_installed_cards=False)
+    _register_installed(store, primary)
+    component = primary.parent / "test--native-components"
+    if store_holds == "earlier name":
+        assert _register_installed(store, component).artifact_model_id == "test/native-components"
+    if still_used:
+        other = card.model_copy(update={"model_id": ModelId("test/other-owner")})
+        directory = _install(tmp_path / "other", other, objects)
+        target = primary.parent / directory.name
+        directory.rename(target)
+        _register_installed(store, target)
+
+    # A node caches the same component under its content name.
+    source = next(item for item in card.native_music_artifact_sources()
+        if item.repository != str(card.artifact_repository))
+    peer = _install(tmp_path / "peer", card, objects).parent / "test--native-components"
+    cached = peer.with_name(ModelId(source.model_id()).normalize())
+    peer.rename(cached)
+    record = build_installed_card_record(cached, card, artifact_role="music_component",
+        artifact_model_id=str(source.model_id()), artifact_repository=source.repository,
+        artifact_revision=source.revision, owner_model_id=str(card.model_id),
+        owner_card_id=card.registry_card_id)
+    write_installed_card(cached, record)
+
+    assert store.delete_model(str(card.model_id))
+
+    deleted = read_reconciliation_tombstones(store.store_path)
+    [listed] = [item for item in list_staged_models(tmp_path / "peer")
+        if item.artifact_role == "music_component"]
+    assert listed.shared_source_id == str(source.model_id())
+    assert _artifact_inventory_is_tombstoned(
+        listed.model_dump(mode="json", by_alias=True), deleted) is not still_used
+    # The repository can also be an ordinary model's name, so an unheld one stays free.
+    assert ("test/native-components" in deleted) is (store_holds == "earlier name" and not still_used)
+
+    async def export(request: web.Request) -> web.Response:
+        return web.Response(body=(cached / request.match_info["path"]).read_bytes())
+
+    app = web.Application()
+    app.router.add_get("/store/internal/exports/{token}/{path:.*}", export)
+    async with TestServer(app) as server:
+        async def receive() -> None:
+            await store.import_peer_artifact(record, source_base_url=str(server.make_url("")),
+                capability_token="fixture-export", target_node_id="native-peer-target")
+
+        if still_used:
+            await receive()
+            assert store.is_in_store(str(source.model_id()))
+            return
+        with pytest.raises(ValueError, match="operator-deletion tombstone"):
+            await receive()
+    assert not store.is_in_store(str(source.model_id()))
+    # Reopening the store must not adopt a leftover folder under either name.
+    leftover = primary.parent / cached.name
+    shutil.copytree(cached, leftover)
+    assert not ModelStore(primary.parent).is_in_store(str(source.model_id()))
+    shutil.rmtree(leftover)
+
+    # Downloading the model again is the operator's choice to have it back.
+    _network_fixture(monkeypatch, objects)
+    status = await store.request_download(str(card.model_id), model_card=card,
+        source_repository=str(card.artifact_repository), source_revision=card.source_revision)
+    await _finished(status)
+    assert status.status == "complete", status.error
+    assert store.is_in_store(str(source.model_id()))
+    assert shared_source_deletion_key(str(source.model_id())) not in read_reconciliation_tombstones(store.store_path)

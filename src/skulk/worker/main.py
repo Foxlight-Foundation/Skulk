@@ -11,7 +11,7 @@ import threading
 import time
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Callable, Container, Mapping
-from contextlib import asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -331,6 +331,14 @@ _RUNNER_CRASH_THRESHOLD = 3
 
 _RUNNER_CRASH_WINDOW_SECONDS = 60.0
 """Rolling window for ``_RUNNER_CRASH_THRESHOLD`` (see CrashWindow)."""
+
+_LOAD_FAILURE_THRESHOLD = 3
+"""Failed loads in a row, however far apart, before the worker gives up.
+
+A large model can take minutes to fail, so three failures never land inside
+``_RUNNER_CRASH_WINDOW_SECONDS`` and the model was reloaded forever while the
+dashboard kept saying it was loading. A load that succeeds starts the count
+again."""
 
 
 _LOAD_FIT_TOLERANCE = LOAD_FIT_TOLERANCE
@@ -1023,6 +1031,28 @@ def footprint_exceeds_usable(
     fraction of usable) is treated as a real refusal.
     """
     return footprint.in_bytes > usable.in_bytes * (1 + tolerance)
+
+
+def _record_load_outcome(
+    failures: CrashWindow[InstanceId],
+    instance_id: InstanceId,
+    runner: RunnerSupervisor,
+) -> bool:
+    """Count one ended runner toward its instance's failed loads in a row.
+
+    A runner that was ready at some point ends the run of failures. One that
+    failed before that adds to it. A healthy runner stopped because another
+    computer's part of the model failed is neither.
+
+    Returns:
+        ``True`` once, when the run of failures reaches the limit.
+    """
+    if runner.reached_ready:
+        failures.clear(instance_id)
+        return False
+    if not isinstance(runner.status, RunnerFailed):
+        return False
+    return failures.record(instance_id)
 
 
 def _runner_failed_wedged(status: RunnerStatus | None) -> bool:
@@ -1811,6 +1841,10 @@ class Worker:
         # loop compounds the damage (the GLM-4.7-Flash incident, 2026-06-08).
         self._crash_breaker: CrashWindow[InstanceId] = CrashWindow(
             _RUNNER_CRASH_THRESHOLD, _RUNNER_CRASH_WINDOW_SECONDS
+        )
+        # Loads that failed in a row, with no window: see _LOAD_FAILURE_THRESHOLD.
+        self._load_failures: CrashWindow[InstanceId] = CrashWindow(
+            _LOAD_FAILURE_THRESHOLD, math.inf
         )
         # Instances already given up for a deterministic load failure (a
         # trust denial or incomplete model files), so each is failed once.
@@ -5297,6 +5331,7 @@ class Worker:
             # let a lingering instance re-trip and re-send FailInstance), so
             # this is where dead-instance keys are reclaimed.
             self._crash_breaker.retain(self.state.instances)
+            self._load_failures.retain(self.state.instances)
             self._refresh_in_use_markers()
             self._terminal_load_failures_handled.intersection_update(
                 self.state.instances
@@ -5525,6 +5560,9 @@ class Worker:
                     # If the instance still exists (e.g., runner crashed but will
                     # be retried), keep the files so the next runner can find them.
                     instance_deleted = task.instance_id not in self.state.instances
+                    load_failures_exhausted = _record_load_outcome(
+                        self._load_failures, task.instance_id, runner
+                    )
                     try:
                         if not runner.process_alive():
                             # A runner that already died cannot acknowledge its
@@ -5587,6 +5625,15 @@ class Worker:
                                 f"{_RUNNER_CRASH_THRESHOLD}x within "
                                 f"{_RUNNER_CRASH_WINDOW_SECONDS:.0f}s "
                                 "(likely insufficient memory)",
+                                error_code="runner_crashed",
+                            )
+                        elif load_failures_exhausted:
+                            await self._give_up_on_instance(
+                                task.instance_id,
+                                f"{shard_for_eviction.model_card.model_id} failed "
+                                f"to load {_LOAD_FAILURE_THRESHOLD} times in a "
+                                "row on this computer; not retrying. Its engine "
+                                "log on this computer has the cause.",
                                 error_code="runner_crashed",
                             )
                         else:
@@ -7775,30 +7822,36 @@ class Worker:
                 return due
 
             conns: defaultdict[NodeId, set[str]] = defaultdict(set)
-            async for ip, nid in check_reachable(
-                self.state.topology,
-                self.node_id,
-                self.state.node_network,
-                should_probe=_should_probe,
-            ):
-                if ip in conns[nid]:
-                    continue
-                conns[nid].add(ip)
-                probe_failures.pop(ip, None)
-                edge = SocketConnection(
-                    # nonsense multiaddr
-                    sink_multiaddr=Multiaddr(address=f"/ip4/{ip}/tcp/52415")
-                    if "." in ip
-                    # nonsense multiaddr
-                    else Multiaddr(address=f"/ip6/{ip}/tcp/52415"),
+            # Leaving this loop early, by cancellation or a closed channel, must end the
+            # probes here. Left to garbage collection, their task group would close in
+            # another task and take the whole node down.
+            async with aclosing(
+                check_reachable(
+                    self.state.topology,
+                    self.node_id,
+                    self.state.node_network,
+                    should_probe=_should_probe,
                 )
-                if edge not in edges:
-                    logger.debug(f"ping discovered {edge=}")
-                    await self.event_sender.send(
-                        TopologyEdgeCreated(
-                            conn=Connection(source=self.node_id, sink=nid, edge=edge)
-                        )
+            ) as reachable:
+                async for ip, nid in reachable:
+                    if ip in conns[nid]:
+                        continue
+                    conns[nid].add(ip)
+                    probe_failures.pop(ip, None)
+                    edge = SocketConnection(
+                        # nonsense multiaddr
+                        sink_multiaddr=Multiaddr(address=f"/ip4/{ip}/tcp/52415")
+                        if "." in ip
+                        # nonsense multiaddr
+                        else Multiaddr(address=f"/ip6/{ip}/tcp/52415"),
                     )
+                    if edge not in edges:
+                        logger.debug(f"ping discovered {edge=}")
+                        await self.event_sender.send(
+                            TopologyEdgeCreated(
+                                conn=Connection(source=self.node_id, sink=nid, edge=edge)
+                            )
+                        )
 
             verified = {ip for ips in conns.values() for ip in ips}
             for ip in probed - verified:

@@ -73,6 +73,7 @@ from .topics import (
     LOCAL_EVENTS,
     OUTPUT_MEDIA,
     PROVIDER_DATA,
+    PROVIDER_RPC,
     REALTIME_AUDIO,
     SPEECH_MEDIA,
     TELEMETRY,
@@ -833,6 +834,10 @@ class Router:
         send, recv = channel[OutboundPacket]()
         self.networking_receiver: Receiver[OutboundPacket] = recv
         self._net: NetworkingHandle = handle
+        self._has_connected_peers: Callable[[], bool] | None = cast(
+            Callable[[], bool] | None,
+            getattr(handle, "has_connected_peers", None),
+        )
         # Optional Zenoh transport for the data plane; None is the explicit
         # gossipsub fallback.
         self._zenoh: ZenohHandle | None = zenoh
@@ -931,6 +936,7 @@ class Router:
         return self._zenoh is not None and topic in (
             DATA.topic,
             PROVIDER_DATA.topic,
+            PROVIDER_RPC.topic,
             REALTIME_AUDIO.topic,
             SPEECH_MEDIA.topic,
             TRACE_DATA.topic,
@@ -1220,17 +1226,32 @@ class Router:
         downstream in the DATA topic's consumer, exactly as on gossipsub.
         """
         assert self._zenoh is not None
+        try_recv_many = cast(
+            Callable[[int], list[ZenohMessage]] | None,
+            getattr(self._zenoh, "try_recv_many", None),
+        )
         recv_many = cast(
             Callable[[int], Awaitable[list[ZenohMessage]]] | None,
             getattr(self._zenoh, "recv_many", None),
         )
+        sync_bursts = 0
         try:
             while True:
                 messages: list[ZenohMessage] = (
-                    await recv_many(64)
-                    if recv_many is not None
-                    else [await self._zenoh.recv()]
+                    try_recv_many(64) if try_recv_many is not None else []
                 )
+                if messages:
+                    sync_bursts += 1
+                    if sync_bursts >= 4:
+                        sync_bursts = 0
+                        await checkpoint()
+                else:
+                    sync_bursts = 0
+                    messages = (
+                        await recv_many(64)
+                        if recv_many is not None
+                        else [await self._zenoh.recv()]
+                    )
                 for message in messages:
                     # The sample key is data/<owner_node>; the TopicRouter is keyed by
                     # the bare topic, so strip the routing suffix to find it (#279
@@ -1300,17 +1321,32 @@ class Router:
         }
 
     async def _networking_recv(self):
+        try_recv_many = cast(
+            Callable[[int], list[PyFromSwarm]] | None,
+            getattr(self._net, "try_recv_many", None),
+        )
         recv_many = cast(
             Callable[[int], Awaitable[list[PyFromSwarm]]] | None,
             getattr(self._net, "recv_many", None),
         )
+        sync_bursts = 0
         try:
             while True:
                 events: list[PyFromSwarm] = (
-                    await recv_many(64)
-                    if recv_many is not None
-                    else [await self._net.recv()]
+                    try_recv_many(64) if try_recv_many is not None else []
                 )
+                if events:
+                    sync_bursts += 1
+                    if sync_bursts >= 4:
+                        sync_bursts = 0
+                        await checkpoint()
+                else:
+                    sync_bursts = 0
+                    events = (
+                        await recv_many(64)
+                        if recv_many is not None
+                        else [await self._net.recv()]
+                    )
                 for from_swarm in events:
                     logger.opt(lazy=True).debug("{}", lambda _m=from_swarm: _m)
                     match from_swarm:
@@ -1427,10 +1463,7 @@ class Router:
                 logger.warning(
                     "Sending overlarge payload, network performance may be temporarily degraded"
                 )
-            has_peers = cast(
-                Callable[[], bool] | None,
-                getattr(self._net, "has_connected_peers", None),
-            )
+            has_peers = self._has_connected_peers
             if has_peers is not None and not has_peers():
                 if telemetry:
                     self._telemetry_plane_observer.record_no_peer_publish(

@@ -72,6 +72,7 @@ from skulk.worker.engines.mlx.cache import (
     trim_cache,
 )
 from skulk.worker.engines.mlx.constants import (
+    CONFIGURED_MAX_TOKENS,
     DEFAULT_TOP_LOGPROBS,
     KV_BITS,
     KV_CACHE_BACKEND,
@@ -1472,8 +1473,12 @@ def _exchange_drafts(
     watchdogs surface the abandoned collective.
     """
     slots = max(depth, 1)
-    payload_len = 1 + slots + (0 if sampling.is_greedy else vocab_size)
+    # Only the drafting rank runs _decide_locally() and reads draft_probs, so
+    # keep q_row local and exchange only [chain_len, tok_0..tok_{D-1}] (~8-24 B
+    # instead of ~1 MB per sampled distributed MTP round).
+    payload_len = 1 + slots
     payload = mx.zeros((payload_len,), dtype=mx.float32)
+    local_draft_probs: mx.array | None = None
     if drafter is not None:
         chain_logits = drafter.draft(hidden, bonus, depth=depth).astype(mx.float32)
         if sampling.is_greedy:
@@ -1489,6 +1494,7 @@ def _exchange_drafts(
         else:
             chain_lp = chain_logits - mx.logsumexp(chain_logits, axis=-1, keepdims=True)
             q_row = warp_to_probs(chain_lp[0], sampling)
+            local_draft_probs = q_row
             # Explicit per-round key: only this rank draws here, and using
             # the global stream would desync it from the peers' aligned
             # streams (they don't draft). The key folds in a per-request
@@ -1503,15 +1509,13 @@ def _exchange_drafts(
                     mx.array([1.0]),
                     tok.astype(mx.float32)[None],
                     mx.zeros((slots - 1,), dtype=mx.float32),
-                    q_row.astype(mx.float32),
                 ]
             )
         mx.eval(payload)
     summed = _broadcast_via_all_sum(draft_group, payload, detail="mtp_draft_exchange")
     chain_len = int(summed[0].item())
     draft_toks = [int(t) for t in cast("list[int]", summed[1 : 1 + chain_len].tolist())]
-    draft_probs = None if sampling.is_greedy else summed[1 + slots :]
-    return draft_toks, draft_probs
+    return draft_toks, local_draft_probs
 
 
 def _stream_generate_with_mtp(
@@ -2643,6 +2647,7 @@ def _mlx_generate_native_vision_unisolated(
     prompt_tps = 0.0
     first_token_seen = False
     accumulated_text = ""
+    max_stop_len = max(map(len, stop_sequences), default=0)
     completion_tokens = 0
     reasoning = ReasoningTokenCount.for_tokenizer(
         tokenizer, starts_in_thinking=starts_in_thinking
@@ -2759,11 +2764,11 @@ def _mlx_generate_native_vision_unisolated(
         completion_tokens += 1
         detokenizer.add_token(token_id)
         text = detokenizer.last_segment
-        accumulated_text += text
         reasoning.add(token_id)
 
         stop_matched = False
         if stop_sequences:
+            accumulated_text += text
             for stop_sequence in stop_sequences:
                 if stop_sequence in accumulated_text:
                     stop_index = accumulated_text.find(stop_sequence)
@@ -2774,6 +2779,8 @@ def _mlx_generate_native_vision_unisolated(
                     final_finish_reason = "stop"
                     stop_matched = True
                     break
+            if not stop_matched and len(accumulated_text) > max_stop_len:
+                accumulated_text = accumulated_text[-max_stop_len:]
 
         logprob: float | None = None
         top_logprobs: list[TopLogprobItem] | None = None
@@ -3060,8 +3067,9 @@ def mlx_generate(
     max_tokens = admit_max_tokens(
         prompt_tokens=len(all_prompt_tokens),
         requested_max_output_tokens=task.max_output_tokens,
-        default_max_output_tokens=MAX_TOKENS,
+        default_max_output_tokens=CONFIGURED_MAX_TOKENS,
         context_token_limit=context_token_limit,
+        fallback_max_output_tokens=MAX_TOKENS,
     )
 
     # Do not use the prefix cache if we are trying to do benchmarks.
@@ -3424,13 +3432,14 @@ def mlx_generate(
             task_id=trace_task_id,
             include_memory=True,
         )
-        with runner_phase(
-            "decode_stream",
-            detail="clear_prefill_mlx_cache",
-            task_id=trace_task_id,
-            include_memory=True,
-        ):
-            mx.clear_cache()
+        if len(prompt_tokens) > 512:
+            with runner_phase(
+                "decode_stream",
+                detail="clear_prefill_mlx_cache",
+                task_id=trace_task_id,
+                include_memory=True,
+            ):
+                mx.clear_cache()
     cache_snapshots: list[CacheSnapshot] | None = ssm_snapshots_list or None
 
     # Pipeline prefill now advances the cache through the penultimate prompt
@@ -3441,7 +3450,7 @@ def mlx_generate(
 
     # max_tokens was resolved by context admission above, before prefill.
     accumulated_text = ""
-    generated_text_parts: list[str] = []
+    generated_token_ids: list[int] = []
     generation_start_time = time.perf_counter()
     usage: Usage | None = None
     reasoning = ReasoningTokenCount.for_tokenizer(
@@ -3754,7 +3763,7 @@ def mlx_generate(
                 include_memory=completion_tokens == 1,
             )
         if kv_prefix_cache is not None:
-            generated_text_parts.append(out.text)
+            generated_token_ids.append(int(out.token))
         if stop_sequences:
             accumulated_text += out.text
 
@@ -3834,9 +3843,7 @@ def mlx_generate(
             )
             if kv_prefix_cache is not None:
                 generated_tokens_array = mx.array(
-                    tokenizer.encode(
-                        "".join(generated_text_parts), add_special_tokens=False
-                    )
+                    generated_token_ids, dtype=all_prompt_tokens.dtype
                 )
                 full_prompt_tokens = mx.concatenate(
                     [all_prompt_tokens, generated_tokens_array]

@@ -164,6 +164,9 @@ async def check_reachable(
     them (#558). ``should_probe`` lets the caller skip addresses this
     sweep (the worker's unreachable-address backoff, #662) on top of the
     built-in loopback filtering.
+
+    Iterate this inside ``contextlib.aclosing``. It holds a task group open
+    between items, so a caller that stops early must close it in its own task.
     """
 
     send, recv = channel[tuple[str, NodeId]]()
@@ -214,8 +217,14 @@ async def check_reachable(
         send.close()
 
         with recv:
-            async for item in recv:
-                yield item
+            try:
+                async for item in recv:
+                    yield item
+            except GeneratorExit:
+                # The caller stopped early. End the probes and finish normally:
+                # letting this pass through the task group would wrap it in an
+                # exception group, which closing a generator reports as an error.
+                tg.cancel_scope.cancel()
 
 
 async def first_reachable_ip(

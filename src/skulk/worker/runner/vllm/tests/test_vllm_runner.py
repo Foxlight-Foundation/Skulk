@@ -27,6 +27,7 @@ from skulk.shared.types.tasks import (
 )
 from skulk.shared.types.text_generation import TextGenerationTaskParams
 from skulk.shared.types.worker.runners import RunnerReady, RunnerRunning
+from skulk.worker.runner.vllm.plain_chat import PLAIN_CHAT_TEMPLATE
 from skulk.worker.runner.vllm.runner import (
     _DEFAULT_GPU_MEMORY_UTILIZATION,
     _DEFAULT_MAX_CONCURRENT_REQUESTS,
@@ -43,6 +44,7 @@ from skulk.worker.runner.vllm.runner import (
     resolve_gpu_memory_utilization,
     vllm_generation_kwargs,
     vllm_reasoning_overrides,
+    vllm_server_env,
 )
 from skulk.worker.runner.vllm.runner import (
     Runner as VllmRunner,
@@ -171,6 +173,13 @@ def test_build_vllm_serve_args_reasoning_parser() -> None:
     args = _serve_args(reasoning_parser="muse_glimmer")
     assert args[args.index("--reasoning-parser") + 1] == "muse_glimmer"
     assert "--reasoning-parser" not in _serve_args()
+
+
+def test_build_vllm_serve_args_chat_template() -> None:
+    args = _serve_args(chat_template="{{ messages }}")
+    assert args[args.index("--chat-template") + 1] == "{{ messages }}"
+    # A model with its own format never has it overridden.
+    assert "--chat-template" not in _serve_args()
 
 
 def test_build_vllm_serve_args_trust_remote_code() -> None:
@@ -651,6 +660,60 @@ def test_device_total_uses_host_memory_on_a_gb10(
         lambda: SimpleNamespace(total=_GB10_TOTAL),
     )
     assert _device_memory_total("vllm-cuda") == _GB10_TOTAL
+
+
+_GB10 = AcceleratorMetrics(
+    vendor="nvidia", name="NVIDIA GB10", compute_capability="12.1"
+)
+
+
+def test_a_gb10_starts_vllm_without_the_kernel_that_fails_there(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """vLLM picks its CUTLASS FP8 kernel on a GB10 and dies on the first call."""
+    _patch_nvidia(monkeypatch, _GB10)
+    base = {"PATH": "/usr/bin"}
+
+    environment = vllm_server_env(base, "/venv/bin/vllm", "vllm-cuda")
+
+    assert environment["VLLM_DISABLED_KERNELS"] == "CutlassFp8BlockScaledMMKernel"
+    assert environment["PATH"].split(":") == ["/venv/bin", "/usr/bin"]
+    assert base == {"PATH": "/usr/bin"}
+
+
+@pytest.mark.parametrize("chosen", ["", "MarlinFP8ScaledMMLinearKernel"])
+def test_an_operators_kernel_choice_is_kept_on_a_gb10(
+    monkeypatch: pytest.MonkeyPatch, chosen: str
+) -> None:
+    _patch_nvidia(monkeypatch, _GB10)
+
+    environment = vllm_server_env(
+        {"VLLM_DISABLED_KERNELS": chosen}, "/venv/bin/vllm", "vllm-cuda"
+    )
+
+    assert environment["VLLM_DISABLED_KERNELS"] == chosen
+
+
+@pytest.mark.parametrize(
+    ("name", "capability", "backend"),
+    [
+        ("NVIDIA GeForce RTX 5090", "12.0", "vllm-cuda"),
+        ("NVIDIA A100-SXM4-80GB", "8.0", "vllm-cuda"),
+        ("NVIDIA GB10", "12.1", "vllm-rocm"),
+    ],
+)
+def test_other_gpus_keep_every_kernel(
+    monkeypatch: pytest.MonkeyPatch, name: str, capability: str, backend: str
+) -> None:
+    """The kernel works, and is faster, on the GPUs it was built for."""
+    _patch_nvidia(
+        monkeypatch,
+        AcceleratorMetrics(
+            vendor="nvidia", name=name, compute_capability=capability
+        ),
+    )
+
+    assert "VLLM_DISABLED_KERNELS" not in vllm_server_env({}, "/v/vllm", backend)
 
 
 def test_device_total_is_unknown_without_a_memory_figure(
@@ -1198,3 +1261,63 @@ def test_other_startup_failures_are_not_retried() -> None:
         runner._spawn_server_with_port_retry(Path("/models/m"), "org/m", 8192)
 
     assert len(spawns) == 1
+
+
+@pytest.mark.parametrize("own_format", [False, True])
+def test_a_base_model_is_launched_with_the_plain_chat_format(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, own_format: bool
+) -> None:
+    """The real launch path reads the model's files and picks the format."""
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text('{"model_type": "mistral"}')
+    (model_dir / "tokenizer_config.json").write_text(
+        '{"chat_template": "{{ messages }}"}' if own_format else "{}"
+    )
+    binary = tmp_path / "vllm"
+    binary.write_text("")
+    binary.chmod(0o755)
+    launched: list[list[str]] = []
+
+    def resolve(*_args: object) -> str:
+        return str(binary)
+
+    def share(_model_dir: Path, _n_ctx: int) -> float:
+        return 0.5
+
+    def launch(args: list[str], **_kwargs: object) -> SimpleNamespace:
+        launched.append(args)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(
+        "skulk.provisioning.vllm_runtime.resolve_vllm_runtime", resolve
+    )
+    monkeypatch.setattr("subprocess.Popen", launch)
+    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
+    runner: Any = VllmRunner.__new__(VllmRunner)
+    runner.runner_id = "r"
+    runner._admission_bound = 32
+    runner._pick_port = lambda: 51234
+    runner._gpu_memory_share = share
+    runner.shard_metadata = SimpleNamespace(
+        resolved_backend="vllm-cuda",
+        resolved_engine_build=None,
+        memory_settings=None,
+        model_card=ModelCard(
+            model_id=ModelId("org/base"),
+            storage_size=Memory.from_mb(100),
+            n_layers=2,
+            hidden_size=64,
+            supports_tensor=False,
+            tasks=[ModelTask.TextGeneration],
+        ),
+    )
+
+    runner._spawn_server(model_dir, "org/base", 8192)
+    runner.server_log.close()
+
+    assert runner._plain_chat is not own_format
+    assert ("--chat-template" in launched[0]) is not own_format
+    if not own_format:
+        template = launched[0][launched[0].index("--chat-template") + 1]
+        assert template == PLAIN_CHAT_TEMPLATE

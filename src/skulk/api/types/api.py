@@ -75,6 +75,7 @@ from skulk.shared.types.video_motion import VideoMotionTracks
 from skulk.shared.types.worker.instances import Instance, InstanceId, InstanceMeta
 from skulk.shared.types.worker.shards import Sharding, ShardMetadata
 from skulk.store.installed_cards import InstalledArtifactRole, InstalledCardRecord
+from skulk.store.library_source import LibraryArtifactOffer
 from skulk.store.staging_eviction import StagedModelInfo
 from skulk.utils.pydantic_ext import CamelCaseModel
 
@@ -2320,6 +2321,37 @@ class ArtifactExportRequest(BaseModel):
         description="Exact manifest digest the store intends to import.",
     )
     target_node_id: str = Field(description="Store node allowed to redeem the token.")
+
+
+class LibraryExportRequest(BaseModel):
+    """Ask a node for one artifact of an approved Sovereign Library copy."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+
+    artifact_model_id: str = Field(
+        min_length=1,
+        max_length=512,
+        description="Alias of the model, or of one of its companions.",
+    )
+    placement_id: str = Field(
+        min_length=1,
+        max_length=128,
+        description="Identity of the approved card that owns the artifact.",
+    )
+    target_node_id: str = Field(description="Node allowed to redeem the token.")
+
+
+class LibraryExportResponse(BaseModel):
+    """Short-lived access to one approved Library artifact."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+
+    capability_token: str = Field(
+        description="Opaque bearer capability for this artifact and target node."
+    )
+    offer: LibraryArtifactOffer = Field(
+        description="The exact files, sizes and digests the capability covers."
+    )
 
 
 class ArtifactExportResponse(BaseModel):

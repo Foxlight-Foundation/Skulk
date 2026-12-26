@@ -23,6 +23,13 @@ import { useSkulkTranslation } from '../../i18n/tolgee';
 import { InfoTooltip } from '../common/InfoTooltip';
 import type { BurstInfo } from './burst';
 
+/** Exact download coordinates returned by the operator add endpoint. */
+export interface AddedModel {
+  id: string;
+  artifact_file?: string | null;
+  source_revision?: string | null;
+}
+
 /** Data and actions used to browse Skulk-supported models or search Hugging Face. */
 export interface ModelBrowserProps {
   /** Optional modal heading composed alongside search and source selection. */
@@ -38,10 +45,10 @@ export interface ModelBrowserProps {
   existingModelIds?: Set<string>;
   canModelFit: (modelId: string) => boolean;
   getModelFitStatus: (modelId: string) => ModelFitStatus;
-  onSelect: (modelId: string, ggufFile?: string | null) => void;
+  onSelect: (modelId: string, ggufFile?: string | null, revision?: string | null) => void;
   onToggleFavorite: (groupId: string) => void;
   onShowInfo?: (group: ModelGroup) => void;
-  onAddModel?: (modelId: string, ggufFile?: string | null) => Promise<boolean>;
+  onAddModel?: (modelId: string, ggufFile?: string | null) => Promise<boolean | AddedModel>;
   /** Observed transfers from the existing store poll, never synthetic progress. */
   activeDownloads?: StoreDownloadProgress[];
   /** Enter the existing placement workflow for a downloaded variant. */
@@ -399,6 +406,17 @@ export function ModelBrowser({
     </SectionHeader>
   );
 
+  const addAndDownload = async (modelId: string, ggufFile?: string | null) => {
+    const added = await onAddModel?.(modelId, ggufFile);
+    if (added === false) return;
+    if (typeof added === 'object') {
+      // A quant can have its own alias and a shard group starts at part one.
+      onSelect(added.id, added.artifact_file ?? ggufFile, added.source_revision);
+    } else {
+      onSelect(modelId, ggufFile);
+    }
+  };
+
   const renderHfItem = (m: HuggingFaceModel) => (
     <HuggingFaceResultItem
       key={m.id}
@@ -408,21 +426,9 @@ export function ModelBrowser({
       isAdding={false}
       burst={getHfBurstInfo?.(m) ?? null}
       fleetMemoryBytes={fleetMemoryBytes}
-      onSelectQuant={async (ggufFile) => {
-        const added = await onAddModel?.(m.id, ggufFile);
-        if (added !== false) onSelect(m.id, ggufFile);
-      }}
-      onAdd={async () => {
-        const added = await onAddModel?.(m.id, m.matched_file);
-        if (added !== false) onSelect(m.id, m.matched_file);
-      }}
-      onSelect={async () => {
-        if (m.matched_file) {
-          const updated = await onAddModel?.(m.id, m.matched_file);
-          if (updated === false) return;
-        }
-        onSelect(m.id, m.matched_file);
-      }}
+      onSelectQuant={(ggufFile) => addAndDownload(m.id, ggufFile)}
+      onAdd={() => addAndDownload(m.id, m.matched_file)}
+      onSelect={() => m.matched_file ? addAndDownload(m.id, m.matched_file) : onSelect(m.id, m.matched_file)}
     />
   );
 

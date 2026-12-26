@@ -78,19 +78,25 @@ class Election:
         connection_message_receiver: Receiver[ConnectionMessage],
         command_receiver: Receiver[ForwarderCommand],
         is_candidate: bool = True,
+        can_be_master: bool = True,
         seniority: int = 0,
     ):
-        # ``is_candidate=False`` makes this a last-resort candidate: any
-        # ordinary candidate wins over it, and it masters a cluster only when
-        # every node is last-resort (a management node alone, or a cluster of
-        # management nodes). It still gains seniority when it wins, counted up
-        # from the floor, exactly as an ordinary candidate does from zero: a
-        # last-resort master that has won a round against another node keeps
-        # the role when a further last-resort node joins. Without that, every
-        # join would hand mastership, and with it the authoritative cluster
-        # config, to whichever node ID sorted higher. Two nodes that each
-        # started alone still tie on seniority and fall through to commands
-        # seen and node ID, in this band as in the ordinary one.
+        # ``can_be_master=False`` makes this node an election observer (used for
+        # ``participation="capability"``): it never proposes itself, never wins
+        # even when alone, and only adopts winning peers' sessions.
+        # ``is_candidate=False`` (with ``can_be_master=True``) makes this a
+        # last-resort candidate: any ordinary candidate wins over it, and it
+        # masters a cluster only when every eligible node is last-resort (a
+        # management node alone, or a cluster of management nodes). It still
+        # gains seniority when it wins, counted up from the floor, exactly as an
+        # ordinary candidate does from zero: a last-resort master that has won a
+        # round against another node keeps the role when a further last-resort
+        # node joins. Without that, every join would hand mastership, and with
+        # it the authoritative cluster config, to whichever node ID sorted
+        # higher. Two nodes that each started alone still tie on seniority and
+        # fall through to commands seen and node ID, in this band as in the
+        # ordinary one.
+        self._can_be_master = can_be_master
         self._seniority_floor = 0 if is_candidate else LAST_RESORT_SENIORITY_FLOOR
         self.seniority = seniority if is_candidate else LAST_RESORT_SENIORITY_FLOOR
         self.clock = 0
@@ -131,12 +137,14 @@ class Election:
                 tg.start_soon(self._connection_receiver)
                 tg.start_soon(self._command_counter)
 
-                # And start an election immediately, that instantly resolves
-                candidates: list[ElectionMessage] = []
-                logger.debug("Starting initial campaign")
-                self._candidates = candidates
-                await self._campaign(candidates, campaign_timeout=0.0)
-                logger.debug("Initial campaign finished")
+                # Start an initial self-resolving campaign only for eligible
+                # candidates; observer-only nodes wait for a peer master.
+                if self._can_be_master:
+                    candidates: list[ElectionMessage] = []
+                    logger.debug("Starting initial campaign")
+                    self._candidates = candidates
+                    await self._campaign(candidates, campaign_timeout=0.0)
+                    logger.debug("Initial campaign finished")
         finally:
             # Cancel and wait for the last election to end
             if self._campaign_cancel_scope is not None:
@@ -149,13 +157,20 @@ class Election:
             logger.info("Election shutdown")
 
     async def elect(self, em: ElectionMessage) -> None:
-        """Publish the selected session and retain its vote for late-round repair."""
+        """Publish the selected session and retain its vote for late-round repair.
+
+        Adopting the session and announcing it are one step. A campaign runs in
+        a cancel scope, and an ordinary ``send`` can be cancelled before it
+        delivers. The change of master would then be recorded but never
+        announced, every later round would report the same master, and the node
+        would follow its old session until it restarted.
+        """
         logger.debug(f"Electing: {em}")
         is_new_master = em.proposed_session != self.current_session
         self.current_session = em.proposed_session
         self._completed_election = em
         logger.debug(f"Current session: {self.current_session}")
-        await self._er_sender.send(
+        self._er_sender.send_nowait(
             ElectionResult(
                 won_clock=em.clock,
                 session_id=em.proposed_session,
@@ -246,6 +261,8 @@ class Election:
         and strengthen the old vote on every retry, so retain its exact fields.
         The fixed receive deadline also bounds repair under continuous traffic.
         """
+        if not self._can_be_master:
+            return
         completed = self._completed_election
         campaign = self._campaign_done
         if (
@@ -312,6 +329,12 @@ class Election:
                     )
                     continue
 
+                if not self._can_be_master:
+                    logger.debug(
+                        "Observer-only node ignoring membership-driven campaign trigger"
+                    )
+                    continue
+
                 # Let any in-flight campaign finish before starting a new one. A
                 # genuinely flapping peer then causes serialized campaigns that
                 # each complete (the cluster converges between flaps) rather than
@@ -354,6 +377,14 @@ class Election:
             logger.info("Waiting for other campaign to finish")
             await self._campaign_done.wait()
 
+        if candidates is not self._candidates:
+            # A newer round started before this one registered its cancel scope,
+            # so nothing could cancel it. It must not go on to elect: it may
+            # hold only this node's own vote, and would make the node its own
+            # master beside the real one.
+            logger.debug(f"Election {clock} superseded before it started")
+            return
+
         done = Event()
         self._campaign_done = done
         scope = CancelScope()
@@ -363,17 +394,26 @@ class Election:
             with scope:
                 logger.debug(f"Election {clock} started")
 
-                status = self._election_status(clock)
-                candidates.append(status)
-                await self._em_sender.send(status)
+                status: ElectionMessage | None = None
+                if self._can_be_master:
+                    status = self._election_status(clock)
+                    candidates.append(status)
+                    await self._em_sender.send(status)
 
                 logger.debug(f"Sleeping for {campaign_timeout} seconds")
                 await anyio.sleep(campaign_timeout)
                 # minor hack - rebroadcast status in case anyone has missed it.
-                await self._em_sender.send(status)
+                if status is not None:
+                    await self._em_sender.send(status)
                 logger.debug("Woke up from sleep")
                 # add an anyio checkpoint - anyio.lowlevel.chekpoint() or checkpoint_if_cancelled() is preferred, but wasn't typechecking last I checked
                 await anyio.sleep(0)
+
+                if not candidates:
+                    logger.debug(
+                        f"Election {clock} finished with no eligible candidates"
+                    )
+                    return
 
                 # Election finished!
                 elected = max(candidates)

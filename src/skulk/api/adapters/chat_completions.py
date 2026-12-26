@@ -12,6 +12,7 @@ from urllib.parse import urljoin, urlsplit
 
 import aiohttp
 import certifi
+import msgspec
 from aiohttp.abc import AbstractResolver, ResolveResult
 from fastapi import HTTPException
 from loguru import logger
@@ -729,6 +730,46 @@ async def generate_chat_stream(
 
             case TokenChunk():
                 last_usage = chunk.usage or last_usage
+
+                if (
+                    chunk.finish_reason is None
+                    and not chunk.logprobs_content
+                    and chunk.logprob is None
+                    and not trace_thinking_stream
+                ):
+                    # Fast path for ordinary streaming tokens (~99.9% of chunks):
+                    # emit the exact ChatCompletionChunkResponse JSON schema via
+                    # msgspec without allocating 3 Pydantic models per token.
+                    delta: dict[str, object] = {
+                        "role": "assistant",
+                        "content": None if chunk.is_thinking else chunk.text,
+                        "reasoning_content": chunk.text if chunk.is_thinking else None,
+                        "name": None,
+                        "tool_calls": None,
+                        "tool_call_id": None,
+                        "function_call": None,
+                    }
+                    payload_json = msgspec.json.encode(
+                        {
+                            "id": str(command_id),
+                            "object": "chat.completion.chunk",
+                            "created": int(time.time()),
+                            "model": str(chunk.model),
+                            "choices": [
+                                {
+                                    "index": 0,
+                                    "delta": delta,
+                                    "logprobs": None,
+                                    "finish_reason": None,
+                                    "usage": None,
+                                }
+                            ],
+                            "usage": None,
+                            "service_tier": None,
+                        }
+                    ).decode("utf-8")
+                    yield f"data: {payload_json}\n\n"
+                    continue
 
                 chunk_response = chunk_to_response(
                     chunk,

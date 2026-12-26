@@ -48,19 +48,28 @@ def preferred_env_value(*keys: str, default: str | None = None) -> str | None:
     return default
 
 
-DEFAULT_MAX_OUTPUT_TOKENS: int = 4096
+# Fallback output budget used only when an instance has no enforceable
+# context_token_limit (matching vLLM / Ollama / LM Studio / upstream
+# llama-server, omitted max_tokens normally uses the full remaining context
+# window unless the operator explicitly sets SKULK_MAX_OUTPUT_TOKENS).
+DEFAULT_MAX_OUTPUT_TOKENS: int = 32768
 _max_output_tokens_value = preferred_env_value(
     "SKULK_MAX_OUTPUT_TOKENS",
     "SKULK_MAX_TOKENS",
-    default=str(DEFAULT_MAX_OUTPUT_TOKENS),
+    default=None,
 )
-MAX_OUTPUT_TOKENS: int = (
+CONFIGURED_MAX_OUTPUT_TOKENS: int | None = (
     int(_max_output_tokens_value)
-    if _max_output_tokens_value
+    if _max_output_tokens_value is not None and _max_output_tokens_value.strip()
+    else None
+)
+if CONFIGURED_MAX_OUTPUT_TOKENS is not None and CONFIGURED_MAX_OUTPUT_TOKENS < 1:
+    raise ValueError("SKULK_MAX_OUTPUT_TOKENS must be greater than 0")
+MAX_OUTPUT_TOKENS: int = (
+    CONFIGURED_MAX_OUTPUT_TOKENS
+    if CONFIGURED_MAX_OUTPUT_TOKENS is not None
     else DEFAULT_MAX_OUTPUT_TOKENS
 )
-if MAX_OUTPUT_TOKENS < 1:
-    raise ValueError("SKULK_MAX_OUTPUT_TOKENS must be greater than 0")
 
 
 _SKULK_HOME_ENV = _env("SKULK_HOME")

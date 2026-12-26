@@ -6,7 +6,7 @@ import { requestDashboardImages } from './chatImageRequest';
 import { ReadyModelSelect } from '../chat/ReadyModelSelect';
 import { operatorSession } from '../../auth/operatorSession';
 import { useGetStewardStatusQuery } from '../../store/endpoints/steward';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 import styled from 'styled-components';
 import { ChatMessages } from '../chat/ChatMessages';
@@ -108,6 +108,7 @@ const NoModels = styled.div`
 const EMPTY_MESSAGES: ChatMessage[] = [];
 const INITIAL_STREAM_STALL_TIMEOUT_MS = 10 * 60_000;
 const ACTIVE_STREAM_STALL_TIMEOUT_MS = 60_000;
+const STREAM_UI_FLUSH_INTERVAL_MS = 50;
 const THINK_TAG_START = '<think>';
 const THINK_TAG_END = '</think>';
 const GEMMA_THINK_START = '<|channel>thought\n';
@@ -201,7 +202,8 @@ type BuiltinBrowserToolName = keyof typeof GPT_OSS_BROWSER_TOOLS;
 
 async function responseErrorMessage(response: Response): Promise<string> {
   const body = await response.text().catch(() => '');
-  if (!body) return `HTTP ${response.status}`;
+  // A proxy's HTML error page is not a reason anyone can read.
+  if (!body || response.headers.get('Content-Type')?.includes('text/html')) return `HTTP ${response.status}`;
   try {
     const parsed = JSON.parse(body) as { detail?: unknown; error?: { message?: unknown } };
     if (typeof parsed.detail === 'string') return parsed.detail;
@@ -295,6 +297,14 @@ function splitHarmonyChannels(raw: string): { content: string; thinking: string 
 function splitReasoningDecoratedContent(raw: string): { content: string; thinking: string } {
   if (raw.includes(HARMONY_CHANNEL_MARK)) {
     return splitHarmonyChannels(raw);
+  }
+  if (
+    !raw.includes(THINK_TAG_START)
+    && !raw.includes(THINK_TAG_END)
+    && !raw.includes(GEMMA_THINK_START)
+    && !raw.includes(GEMMA_THINK_END)
+  ) {
+    return { content: raw, thinking: '' };
   }
   let content = '';
   let thinking = '';
@@ -561,10 +571,6 @@ export function ChatView({
     dispatch(chatActions.setRealtimeVoiceEnabled(enabled));
   const setAutoSubmitVoice = (enabled: boolean) =>
     dispatch(chatActions.setAutoSubmitVoice(enabled));
-  const deleteMessageAction = (id: string) => dispatch(chatActions.deleteMessage(id));
-  const editMessageAction = (messageId: string, content: string) =>
-    dispatch(chatActions.editMessage({ messageId, content }));
-  const removeLastAssistantMessages = () => dispatch(chatActions.removeLastAssistantMessages());
 
   // Local transient state
   const [streamingContent, setStreamingContent] = useState<string | null>(null);
@@ -597,6 +603,11 @@ export function ChatView({
 
   // Restore scroll position after store hydration + DOM render
   const dispatch = useAppDispatch();
+  // Stable across renders: the message list is memoized on its handlers, and
+  // a handler rebuilt on every streamed redraw would re-render all history.
+  const deleteMessageAction = useCallback((id: string) => dispatch(chatActions.deleteMessage(id)), [dispatch]);
+  const editMessageAction = useCallback((messageId: string, content: string) =>
+    dispatch(chatActions.editMessage({ messageId, content })), [dispatch]);
   const chatScrollTop = useAppSelector((s) => s.ui.chatScrollTop);
   const setChatScrollTop = (pos: number) => dispatch(uiActions.setChatScrollTop(pos));
   const scrollRestored = useRef(false);
@@ -1104,6 +1115,11 @@ export function ChatView({
     stopSpeechPlayback,
     voiceOptions,
   ]);
+  // Stable across streamed UI commits, so the memoized message history is not
+  // re-rendered every time the live reply grows.
+  const speakMessage = useCallback((messageId: string, content: string) => {
+    void speakText(content, messageId);
+  }, [speakText]);
 
   const transcribeAudio = useCallback(async (audio: Blob): Promise<string> => {
     if (!selectedTranscriptionModelId) {
@@ -1134,8 +1150,11 @@ export function ChatView({
 
   useEffect(() => stopSpeechPlayback, [stopSpeechPlayback]);
 
-  const handleSend = useCallback(async (text: string, files: ChatUploadedFile[]) => {
+  // `regenerating` answers an existing question again: it is reused with its
+  // attachments, and nothing changes until the whole request can be rebuilt.
+  const handleSend = useCallback(async (text: string, files: ChatUploadedFile[], regenerating?: ChatMessage) => {
     if (!selectedModelId || !canSendMessages || isLoading) throw new Error('The conversation is not ready to send. Your draft was retained.');
+    setSpeechError(null);
     stopSpeechPlayback();
     // Async conversion and streaming may outlive the selected model or this view.
     // Pin both messages to their origin; deleted conversations stay deleted.
@@ -1157,6 +1176,13 @@ export function ChatView({
     const attachments = [...imageAttachments.map(({ dataUrl, file: f }) => ({
       id: f.id, name: f.name, type: f.type, size: f.size, preview: dataUrl,
     })), ...documentAttachments];
+    const imageUrls = regenerating
+      ? (regenerating.attachments ?? []).flatMap(({ type, preview }) => type.startsWith('image/') && preview ? [preview] : [])
+      : imageAttachments.map(({ dataUrl }) => dataUrl);
+    const requestMessages = async (history: ChatMessage[], ordinaryHistory: boolean) => buildApiMessages(await hydrateChatDocuments(history), {
+      text: modelCatalogById[selectedModelId]?.inference_capability?.features?.includes('text_file_input') ?? false,
+      pdf: modelCatalogById[selectedModelId]?.inference_capability?.features?.includes('pdf_input') ?? false,
+    }, { preserveReasoning: preservesReasoning, ordinaryHistory });
     const userMsg: ChatMessage = {
       id: uuidv4(),
       role: 'user',
@@ -1176,8 +1202,29 @@ export function ChatView({
     if (retainedContinuation && !navigator.locks) throw new Error('Protected continuation requires HTTPS or localhost. Use full history instead to continue ordinary chat. Your draft was retained.');
     if (retainedContinuation && retainedContinuation.phase !== 'ready') throw new Error('Recover this conversation’s receipt or explicitly use full history before sending. Your draft was retained.');
     if (retainedContinuation && !modelCatalogById[selectedModelId]?.inference_capability?.continuation) throw new Error('This destination no longer advertises continuation. Use the continuity controls to recover or start a new context. Your draft was retained.');
-    if (documentAttachments.length || retainedContinuation) await persistDocumentMessage(currentChat, conversationId, userMsg);
-    dispatch(chatActions.appendConversationMessage({ conversationId, message: userMsg }));
+    if (regenerating) {
+      const history = currentChat.conversations[conversationId].messages;
+      const questionIndex = history.findLastIndex(message => message.role === 'user');
+      const question = history[questionIndex];
+      const changed = () => new Error(t('chat.view.errors.regenerateChanged', 'The conversation changed. Review it, then regenerate again.'));
+      if (question !== regenerating) throw changed();
+      if (question.attachments?.some(attachment => attachment.type.startsWith('image/') ? !attachment.preview?.startsWith('data:') : !attachment.documentId)) {
+        throw new Error(t('chat.view.errors.regenerateAttachments', 'The files sent with this question are no longer available, so it cannot be answered again. Send it again with the files attached.'));
+      }
+      const kept = await requestMessages(history.slice(0, questionIndex + 1), !retainedContinuation);
+      if (retainedContinuation) {
+        // Removing a reply its receipt covers would make the history unverifiable.
+        await verifyContinuationHistory(retainedContinuation, kept).catch(() => {
+          throw new Error(t('chat.view.errors.regenerateProtected', 'This reply is protected by conversation continuity. To regenerate it, first choose “Use full history instead”.'));
+        });
+      }
+      const latest = store.getState().chat;
+      if (latest.activeConversationId !== conversationId || latest.conversations[conversationId]?.messages !== history) throw changed();
+      dispatch(chatActions.removeLastAssistantMessages());
+    } else {
+      if (documentAttachments.length || retainedContinuation) await persistDocumentMessage(currentChat, conversationId, userMsg);
+      dispatch(chatActions.appendConversationMessage({ conversationId, message: userMsg }));
+    }
     } catch (error) { await releaseConversation(); throw error; }
     setIsLoading(true);
     setStreamingContent('');
@@ -1195,7 +1242,7 @@ export function ChatView({
       try {
         const generatedImages = await requestDashboardImages(
           selectedModelId, text, imageParams, selectedImageProfile,
-          imageAttachments.map((attachment) => attachment.dataUrl), controller.signal,
+          imageUrls, controller.signal,
         );
         if (controller.signal.aborted) return;
         dispatch(chatActions.appendConversationMessage({ conversationId, message: {
@@ -1204,8 +1251,8 @@ export function ChatView({
       } catch (error: unknown) {
         if (!controller.signal.aborted) {
           dispatch(chatActions.appendConversationMessage({ conversationId, message: {
-            id: uuidv4(), role: 'assistant', timestamp: Date.now(),
-            content: error instanceof Error ? error.message : t('chat.view.errors.imageFailed', 'Image generation failed.'),
+            id: uuidv4(), role: 'assistant', content: '', timestamp: Date.now(),
+            errorMessage: error instanceof Error ? error.message : t('chat.view.errors.imageFailed', 'Image generation failed.'),
           } }));
         }
       } finally {
@@ -1257,7 +1304,13 @@ export function ChatView({
     let tokenCount = 0;
     let finalRawContent = '';
     let fullThinking = '';
+    // The current round's output outlives the loop, so an interruption keeps it.
+    let iterationRawContent = '';
+    let iterationThinking = '';
+    let turnError: string | undefined;
+    let interrupted = false;
     let lastTps: number | undefined;
+    let finalFinishReason: string | null = null;
     let toolLoopLimitHit = false;
     let speechTail = '';
     let speechVisibleContent = '';
@@ -1332,10 +1385,7 @@ export function ChatView({
 
     try {
       if (continuation && !continuationDestination) throw new Error('The selected destination no longer advertises continuation. Explicitly choose a new context; no request was sent.');
-      const apiMessages: ApiMessagePayload[] = buildApiMessages(await hydrateChatDocuments(allMessages), {
-        text: modelCatalogById[selectedModelId]?.inference_capability?.features?.includes('text_file_input') ?? false,
-        pdf: modelCatalogById[selectedModelId]?.inference_capability?.features?.includes('pdf_input') ?? false,
-      }, { preserveReasoning: preservesReasoning });
+      const apiMessages = await requestMessages(allMessages, !continuation);
       const requestTools = selectedBuiltinTools.length > 0
         ? builtinToolDefinitions(selectedBuiltinTools)
         : undefined;
@@ -1349,8 +1399,8 @@ export function ChatView({
         speechTail = '';
         const roundSpeechSentences: string[] = [];
 
-        let iterationRawContent = '';
-        let iterationThinking = '';
+        iterationRawContent = '';
+        iterationThinking = '';
         let publicSummary = '';
         const iterationToolCalls: StreamToolCall[] = [];
         continuationRound = continuation ? { content: '', summary: '', tools: iterationToolCalls } : undefined;
@@ -1405,10 +1455,7 @@ export function ChatView({
           signal: controller.signal,
         });
 
-        if (!res.ok) {
-          const err = await res.json().catch(() => ({}));
-          throw new Error((err as Record<string, string>).detail ?? `HTTP ${res.status}`);
-        }
+        if (!res.ok) throw new Error(await responseErrorMessage(res));
 
         const reader = res.body?.getReader();
         const decoder = new TextDecoder();
@@ -1416,7 +1463,55 @@ export function ChatView({
         if (!reader) throw new Error('No response body');
 
         let buffer = '';
+        let uiFlushTimer: number | null = null;
+        let lastUiFlushAt = 0;
+        let uiContentDirty = false;
+        let uiThinkingDirty = false;
+        let uiTpsDirty = false;
 
+        const flushStreamingUi = () => {
+          if (uiFlushTimer !== null) {
+            window.clearTimeout(uiFlushTimer);
+            uiFlushTimer = null;
+          }
+          lastUiFlushAt = performance.now();
+          if (uiContentDirty) {
+            uiContentDirty = false;
+            const separated = splitReasoningDecoratedContent(iterationRawContent);
+            if (separated.thinking) {
+              iterationThinking = mergeThinkingContent(iterationThinking, separated.thinking);
+              uiThinkingDirty = true;
+            }
+            setStreamingContent(separated.content || null);
+          }
+          if (uiThinkingDirty) {
+            uiThinkingDirty = false;
+            const combinedThinking = mergeThinkingContent(fullThinking, iterationThinking);
+            setStreamingThinking(combinedThinking || null);
+          }
+          if (uiTpsDirty) {
+            uiTpsDirty = false;
+            if (lastTps !== undefined) {
+              setTps(lastTps);
+            }
+          }
+        };
+
+        const scheduleStreamingUiFlush = (immediate = false) => {
+          const elapsedSinceFlush = performance.now() - lastUiFlushAt;
+          if (immediate || lastUiFlushAt === 0 || elapsedSinceFlush >= STREAM_UI_FLUSH_INTERVAL_MS) {
+            flushStreamingUi();
+            return;
+          }
+          if (uiFlushTimer === null) {
+            uiFlushTimer = window.setTimeout(
+              flushStreamingUi,
+              Math.max(1, STREAM_UI_FLUSH_INTERVAL_MS - elapsedSinceFlush),
+            );
+          }
+        };
+
+        try {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
@@ -1426,6 +1521,7 @@ export function ChatView({
 
           const lines = buffer.split('\n');
           buffer = lines.pop() ?? '';
+          let sawFirstTokenThisRead = false;
 
           for (const line of lines) {
             const trimmed = line.trim();
@@ -1468,49 +1564,46 @@ export function ChatView({
               if (hasToken && firstTokenTime === null) {
                 firstTokenTime = performance.now();
                 setTtftMs(firstTokenTime - startTime);
+                sawFirstTokenThisRead = true;
               }
 
               if (delta?.reasoning_content) {
                 publicSummary += delta.reasoning_content;
                 iterationThinking += delta.reasoning_content;
-                const combinedThinking = mergeThinkingContent(fullThinking, iterationThinking);
-                setStreamingThinking(combinedThinking);
+                uiThinkingDirty = true;
               }
 
               if (delta?.content) {
                 iterationRawContent += delta.content;
-                const separated = splitReasoningDecoratedContent(iterationRawContent);
-                if (separated.thinking) {
-                  iterationThinking = mergeThinkingContent(iterationThinking, separated.thinking);
-                  const combinedThinking = mergeThinkingContent(fullThinking, iterationThinking);
-                  setStreamingThinking(combinedThinking);
-                }
-                setStreamingContent(separated.content || null);
-                if (sentenceQueue && separated.content.startsWith(speechVisibleContent)) {
-                  const visibleDelta = separated.content.slice(speechVisibleContent.length);
-                  speechVisibleContent = separated.content;
-                  const split = splitCompleteSpeechSentences(speechTail + visibleDelta);
-                  speechTail = split.remainder;
-                  if (requestTools) {
-                    roundSpeechSentences.push(...split.sentences);
+                uiContentDirty = true;
+                if (sentenceQueue) {
+                  const separated = splitReasoningDecoratedContent(iterationRawContent);
+                  if (separated.content.startsWith(speechVisibleContent)) {
+                    const visibleDelta = separated.content.slice(speechVisibleContent.length);
+                    speechVisibleContent = separated.content;
+                    const split = splitCompleteSpeechSentences(speechTail + visibleDelta);
+                    speechTail = split.remainder;
+                    if (requestTools) {
+                      roundSpeechSentences.push(...split.sentences);
+                    } else {
+                      fenceProbe?.feed(visibleDelta);
+                      narrateAround(split.sentences);
+                    }
                   } else {
-                    fenceProbe?.feed(visibleDelta);
-                    narrateAround(split.sentences);
-                  }
-                } else if (sentenceQueue) {
-                  const split = resyncVisibleSpeech(
-                    speechVisibleContent,
-                    speechTail,
-                    separated.content,
-                  );
-                  speechVisibleContent = separated.content;
-                  speechTail = split.remainder;
-                  if (requestTools) {
-                    roundSpeechSentences.push(...split.sentences);
-                  } else {
-                    fenceProbe?.reset();
-                    fenceProbe?.feed(separated.content);
-                    narrateAround(split.sentences);
+                    const split = resyncVisibleSpeech(
+                      speechVisibleContent,
+                      speechTail,
+                      separated.content,
+                    );
+                    speechVisibleContent = separated.content;
+                    speechTail = split.remainder;
+                    if (requestTools) {
+                      roundSpeechSentences.push(...split.sentences);
+                    } else {
+                      fenceProbe?.reset();
+                      fenceProbe?.feed(separated.content);
+                      narrateAround(split.sentences);
+                    }
                   }
                 }
               }
@@ -1529,7 +1622,7 @@ export function ChatView({
                   const elapsed = (performance.now() - firstTokenTime) / 1000;
                   if (elapsed > 0) {
                     lastTps = tokenCount / elapsed;
-                    setTps(lastTps);
+                    uiTpsDirty = true;
                   }
                 }
               }
@@ -1537,6 +1630,13 @@ export function ChatView({
               if (!(error instanceof SyntaxError)) throw error;
             }
           }
+
+          if (uiContentDirty || uiThinkingDirty || uiTpsDirty) {
+            scheduleStreamingUiFlush(sawFirstTokenThisRead);
+          }
+        }
+        } finally {
+          flushStreamingUi();
         }
 
         let publicAssistant: ApiMessagePayload | undefined;
@@ -1581,6 +1681,7 @@ export function ChatView({
           }
           fullThinking = mergeThinkingContent(fullThinking, iterationThinking);
           finalRawContent = separatedContent.content;
+          finalFinishReason = receivedFinish;
           break;
         }
 
@@ -1630,11 +1731,14 @@ export function ChatView({
         setStreamingContent(null);
         if (toolRound === MAX_TOOL_ROUNDS - 1) {
           toolLoopLimitHit = true;
+          // Protected conversations already saved this round with its receipt.
+          if (!continuation) finalRawContent = separatedContent.content;
         }
       }
 
-      if (!finalRawContent && toolLoopLimitHit) {
-        finalRawContent = t(
+      if (toolLoopLimitHit) {
+        controller.signal.throwIfAborted();
+        turnError = t(
           'chat.view.errors.toolLoopLimit',
           'Error: web search tool loop exceeded the safety limit.',
         );
@@ -1671,17 +1775,23 @@ export function ChatView({
         speechSentenceQueueRef.current = null;
       }
       setIsAutoSpeaking(false);
+      interrupted = !retainedContinuationOutput;
+      if (!continuation) {
+        // Text and thinking only: a tool call that never finished is not output.
+        finalRawContent = iterationRawContent;
+        fullThinking = mergeThinkingContent(fullThinking, iterationThinking);
+      }
       if (!retainedContinuationOutput && (err as Error).name === 'AbortError') {
         // User cancelled
         if (requestTimedOut) {
-          finalRawContent = t(
+          turnError = t(
             'chat.view.errors.generationStalled',
             'Error: generation stalled for more than {seconds} seconds.',
             { seconds: Math.round(lastStallTimeoutMs / 1000) },
           );
         }
       } else if (!retainedContinuationOutput) {
-        finalRawContent = finalRawContent || t(
+        turnError = t(
           'chat.view.errors.generic',
           'Error: {message}',
           { message: (err as Error).message },
@@ -1700,7 +1810,7 @@ export function ChatView({
     }
     const finalAssistantContent = separatedContent.content.trim();
 
-    if (finalAssistantContent || fullThinking || continuationMessages.length) {
+    if (finalAssistantContent || fullThinking || continuationMessages.length || turnError) {
       const assistantMsg: ChatMessage = {
         id: continuation ? continuationAssistantId : uuidv4(),
         role: 'assistant',
@@ -1708,7 +1818,9 @@ export function ChatView({
         timestamp: Date.now(),
         ttftMs: firstTokenTime ? firstTokenTime - startTime : undefined,
         tps: lastTps,
+        ...(finalFinishReason === 'length' ? { finishReason: 'length' } : {}),
         thinkingContent: fullThinking || undefined,
+        ...(turnError ? { errorMessage: turnError } : {}),
         ...(continuationMessages.length ? { continuationMessages } : {}),
       };
 
@@ -1730,7 +1842,7 @@ export function ChatView({
         }
         if (speechTail.trim()) sentenceQueue.enqueue([speechTail.trim()]);
         speechTail = '';
-      } else if (autoSpeakAssistant && selectedSpeechModelId && finalAssistantContent) {
+      } else if (autoSpeakAssistant && selectedSpeechModelId && finalAssistantContent && !interrupted) {
         void speakText(finalAssistantContent, assistantMsg.id);
       }
     }
@@ -1804,26 +1916,21 @@ export function ChatView({
     editMessageAction(id, content);
   }, [editMessageAction]);
 
+  // Regenerate and Continue read the latest send through a ref, so they stay
+  // stable (and the memoized history with them) while sending state changes.
+  const handleSendRef = useRef(handleSend);
+  useLayoutEffect(() => { handleSendRef.current = handleSend; }, [handleSend]);
   const handleRegenerate = useCallback(() => {
-    removeLastAssistantMessages();
-    // Re-send last user message on next tick after store updates
-    setTimeout(() => {
-      const chatState = store.getState().chat;
-      const convo = chatState.activeConversationId
-        ? chatState.conversations[chatState.activeConversationId]
-        : undefined;
-      if (!convo) return;
-      const lastUser = convo.messages.filter((m) => m.role === 'user').pop();
-      if (lastUser) {
-        void handleSend(lastUser.content, []).catch(error => setSpeechError(error instanceof Error ? error.message : 'Conversation submission was refused.'));
-      }
-    }, 50);
-  }, [handleSend, removeLastAssistantMessages]);
+    const { activeConversationId: id, conversations } = store.getState().chat;
+    const question = id ? conversations[id]?.messages.findLast((message) => message.role === 'user') : undefined;
+    if (!question) return;
+    void handleSendRef.current(question.content, [], question).catch(error => setSpeechError(error instanceof Error ? error.message : 'Conversation submission was refused.'));
+  }, [store]);
 
   // Thinking expansion state — persisted per conversation in session store
   const expandedThinkingMap = useAppSelector((s) => s.ui.expandedThinking);
-  const setExpandedThinking = (conversationId: string, messageIds: string[]) =>
-    dispatch(uiActions.setExpandedThinking({ conversationId, messageIds }));
+  const setExpandedThinking = useCallback((conversationId: string, messageIds: string[]) =>
+    dispatch(uiActions.setExpandedThinking({ conversationId, messageIds })), [dispatch]);
   const expandedThinkingIds = useMemo(
     () => new Set(activeConversationId ? expandedThinkingMap[activeConversationId] ?? [] : []),
     [expandedThinkingMap, activeConversationId],
@@ -1836,6 +1943,12 @@ export function ChatView({
       : [...current, messageId];
     setExpandedThinking(activeConversationId, next);
   }, [activeConversationId, expandedThinkingMap, setExpandedThinking]);
+
+  const handleContinue = useCallback(() => {
+    void handleSendRef.current('Continue from where you left off.', []).catch((error) => {
+      setSpeechError(error instanceof Error ? error.message : 'Conversation submission was refused.');
+    });
+  }, []);
 
   const handleRealtimeTranscript = useCallback((text: string, final: boolean) => {
     if (!final || !autoSubmitVoice || !canSendMessages || !text.trim()) return;
@@ -1871,9 +1984,10 @@ export function ChatView({
           onDelete={handleDelete}
           onEdit={handleEdit}
           onRegenerate={handleRegenerate}
+          onContinue={handleContinue}
           isSpeechPlaybackAvailable={readySpeechModels.length > 0}
           speakingMessageId={speakingMessageId}
-          onSpeakMessage={(messageId, content) => { void speakText(content, messageId); }}
+          onSpeakMessage={speakMessage}
           onStopSpeaking={stopSpeechPlayback}
           expandedThinkingIds={expandedThinkingIds}
           onToggleThinking={handleToggleThinking}

@@ -7,6 +7,111 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-22
+
+- A request can no longer shut Skulk down. Text cut in the middle of an emoji, or
+  a very large whole number such as a `seed`, could not be written to the event
+  log, and that ended Skulk on the main machine. Broken characters are now
+  repaired; numbers beyond 64 bits and very deep nesting are refused.
+- A request a model cannot serve no longer stops that model for everyone. This
+  covers a picture request to a chat model and, on a Mac, messages the model's
+  chat format does not accept, a negative `temperature` and a `min_p` above 1.
+- On a Mac, a `seed` of -1, a very large `top_k` and `developer` messages work.
+- Gemma 4 E2B and E4B on a Mac no longer show their thoughts and a stray
+  `<channel|>` in the answer.
+- Qwen FP8 models run with vLLM on NVIDIA GB10 machines such as the DGX Spark.
+  They could not start there before.
+- A model that keeps failing to load is given up after three failed loads in a
+  row, with a reason. A large model that took minutes to fail was reloaded
+  forever and only ever showed as loading.
+- A reply no longer stops at 4,096 tokens when a request leaves out
+  `max_tokens`. It can use the rest of the model's context window on MLX and
+  llama.cpp server. Set `max_tokens` or `SKULK_MAX_OUTPUT_TOKENS` to keep a
+  limit.
+- llama.cpp server models reserve context as a reply grows. A reply that runs
+  out of room ends with `finish_reason: "length"` instead of failing the other
+  replies on that model.
+- A machine no longer drops out of its cluster without warning when several
+  elections happen within a few seconds. It kept looking healthy but ignored
+  every model start, stop and download until Skulk was restarted there.
+- A long prompt no longer crashes the llama.cpp server on Windows PCs with
+  built-in Intel graphics. Windows reset the graphics driver partway through,
+  the reply was lost and the model restarted.
+- The built-in chat stays responsive during long replies with code, and says
+  when a reply reached a limit, with a **Continue** button.
+- **Stop** in the built-in chat keeps the answer received so far, and so does a
+  reply that fails or stalls partway. Errors show the server's reason beside the
+  answer and are no longer sent to the model with your next message.
+- **Regenerate** in the built-in chat answers the same question again, with its
+  images and documents, instead of asking it twice without them.
+- Formulas in chat replies appear once instead of twice.
+- Requests with tools stream their text and thinking from llama.cpp server and
+  vLLM and can be cancelled mid-reply; each tool call still arrives whole. MLX
+  reuses its own replies when a conversation continues.
+- One registry card this release cannot read no longer empties the model
+  catalog: that card is skipped with a warning and the rest load. A new catalog
+  with no readable card keeps the last good one. The 16 MiB limit on recorded
+  GGUF header size is gone, and header facts come from the registry's
+  `v2/gguf-metadata.json` first.
+- Base models without a chat template can chat with vLLM. They loaded and then
+  refused every message. Skulk gives them a plain User/Assistant format.
+- Models saved to a Sovereign Library from the catalog keep starting. They were
+  refused once the signed proof saved with them expired, within days. Skulk
+  still requires the exact card the catalog signs today.
+- The Plugins page's action menu works in Safari and on iPhone, Refresh no
+  longer blinks, and a refused Stop or Uninstall shows its reason.
+- Deleting a model from the store also deletes the companion files only that
+  model used.
+- Models saved in Sovereign can be started from any computer in the cluster,
+  Windows included: from the **From Sovereign** rows in the Model Store, or from
+  **Use this model** in Sovereign. Skulk picks a compatible macOS, Windows or
+  Linux node, which stages a verified, evictable copy from the Library. Nothing
+  is downloaded again or added to the model store, and each copy you saved
+  yourself needs your approval first.
+- A model saved before Skulk knew how to run it, such as GLM-4.7-Flash, can be
+  started once Skulk does, without saving it again. The saved copy is not
+  changed. Skulk asks you to approve it once. New saves of the 4-bit MLX
+  version of GLM-4.7-Flash are recognized from the start.
+- Saved models whose publisher ships the weights twice, such as Mistral Small,
+  can be started: Skulk loads the numbered parts and leaves the second set in
+  the Library. Saved models in ordinary safetensors format can run with vLLM.
+- Saving one of those models from Sovereign now keeps one complete set of
+  weights, which roughly halves the download. Copies you already saved are not
+  changed.
+- Image models in GGUF format saved from the registry can be started from the
+  Library too, including copies that carry a draft model file. They were saved
+  but left out of the **From Sovereign** list.
+- Text models in MLX format whose registry card lists every file can be started
+  from the Library as well. Their small files are checked against the original
+  Git object IDs before the model loads.
+- The Sovereign Library can live on any macOS or Linux computer in the cluster,
+  on an internal, external or network drive, instead of only on the Model
+  Store's computer. Any node can choose it. Keeping an installed model and
+  restoring a saved one work when the Model Store is on another computer. An
+  existing Library stays where it is. Find can be searched before a Library
+  exists.
+- Failed Library jobs report their real reason instead of `worker_unavailable`.
+- Sovereign's Find keeps the good OpenFace results when a listing on the same
+  page cannot be used. One listing with no exact revision used to fail the whole
+  search, including searches for flux, image and meta.
+- Models saved from Sovereign's Find go to the folder selected in Sovereign
+  Storage. If that drive is missing, the save stops instead of using the
+  internal disk. A folder chosen with an earlier version may need to be chosen
+  once more after its drive is reconnected.
+- A leader change during a peer connection check no longer ends the node's
+  process.
+- Capabilities can serve and call each other over the cluster's encrypted
+  Zenoh connections without an open HTTP port, and calls can carry a scoped
+  caller context. Nodes can join as capability hosts only.
+- The Mac app's bundled `mactop` is built for macOS 15, the oldest version the
+  app supports. Earlier copies were built for macOS 26, so GPU, temperature and
+  power readings could be missing on macOS 15.
+- A Mac whose `mactop` crashes, hangs or cannot start still reports its memory,
+  so models can still be placed on it. Only the GPU, temperature and power
+  readings are lost.
+- An idle node uses about 40 MB less memory, and the networking layer copies
+  message data once instead of twice.
+
 ## [2.5.1] - 2026-12-19
 
 - Skulk uses less memory and responds faster across the board. Measured by

@@ -29,6 +29,7 @@ from loguru import logger
 from pydantic import PositiveInt, ValidationError
 
 import skulk.routing.topics as topics
+from skulk.api.library_transfer import peer_library_source
 from skulk.api.main import API
 from skulk.connectivity.local_network import (
     check_local_network_access,
@@ -55,6 +56,7 @@ from skulk.extensions.host_network import (
     private_namespace_configured,
 )
 from skulk.master.main import Master
+from skulk.operator.identity import OperatorIdentityRepository
 from skulk.operator.pairing import OperatorPairingService
 from skulk.recovery.record import ClusterIntentRecord, read_record
 from skulk.recovery.recorder import RECOVERY_RECORD_PATH, ClusterIntentRecorder
@@ -63,6 +65,7 @@ from skulk.routing.output_media import output_media_for_api, output_media_for_wo
 from skulk.routing.router import Router, TelemetrySender, get_node_id_keypair
 from skulk.routing.zenoh_status import ZenohPeerSampler
 from skulk.shared.constants import (
+    SKULK_DATA_HOME,
     SKULK_LOG,
     SKULK_NO_RESTART_RECOVERY,
 )
@@ -73,6 +76,7 @@ from skulk.shared.logging import (
     logger_setup,
 )
 from skulk.shared.models.model_cards import (
+    ensure_card_cache_loaded,
     get_all_model_cards,
     get_association_cards,
     get_current_registry_cards,
@@ -103,7 +107,11 @@ from skulk.shared.types.events import (
     StateSnapshotHydrated,
 )
 from skulk.shared.types.node_facts import NodeFacts
-from skulk.shared.types.profiling import NodeDataTransport, NodeResources
+from skulk.shared.types.profiling import (
+    NodeDataTransport,
+    NodeResources,
+    provider_rpc_classes,
+)
 from skulk.shared.types.restart_recovery import RestartRecoveryAdvert
 from skulk.shared.types.state import State
 from skulk.shared.types.state_sync import StateSyncMessage
@@ -127,6 +135,8 @@ from skulk.store.installed_cards import (
     VerifiedDetachedInstalledCardCache,
     store_installed_records,
 )
+from skulk.store.library_choice import LibraryChoice
+from skulk.store.library_host import LibraryHost
 from skulk.store.model_store import ModelStore
 from skulk.store.model_store_client import ModelStoreClient, ModelStoreDownloader
 from skulk.store.model_store_server import ModelStoreServer
@@ -140,6 +150,15 @@ from skulk.utils.pydantic_ext import CamelCaseModel
 from skulk.utils.stack_dump import install_stack_dump_signal
 from skulk.utils.task_group import TaskGroup
 from skulk.worker.main import Worker
+
+_default_get_all_model_cards = get_all_model_cards
+
+
+async def _ensure_startup_model_cards() -> None:
+    if get_all_model_cards is _default_get_all_model_cards:
+        await ensure_card_cache_loaded()
+    else:
+        await get_all_model_cards()
 
 # One read of the model store's registry per inventory pass; a store that does
 # not answer in time leaves the last answer in place.
@@ -250,7 +269,10 @@ async def _publish_management_node_resources(
         try:
             resources = NodeResources(
                 backends=frozenset(),
-                hardware_classes=reservation_reader_classes(),
+                hardware_classes=reservation_reader_classes()
+                | provider_rpc_classes(
+                    data_transport=data_transport, api_available=api_available
+                ),
                 participation="management",
                 api_available=api_available,
                 data_transport=data_transport,
@@ -1140,6 +1162,9 @@ class Node:
     # advertisement and the local isolation warning. None only in tests that
     # construct Node without create().
     zenoh_peer_sampler: ZenohPeerSampler | None = None
+    # Owns the Sovereign Library when this computer holds it. It outlives the
+    # API's tasks and is independent of the Model Store.
+    library_host: LibraryHost | None = None
     _tg: TaskGroup = field(init=False, default_factory=TaskGroup)
     _artifact_inventory_trigger_sender: Sender[None] = field(init=False)
     _artifact_inventory_trigger_receiver: Receiver[None] = field(init=False)
@@ -1296,6 +1321,7 @@ class Node:
         await router.register_topic(topics.TELEMETRY)
         await router.register_topic(topics.DATA)
         await router.register_topic(topics.PROVIDER_DATA)
+        await router.register_topic(topics.PROVIDER_RPC)
         await router.register_topic(topics.REALTIME_AUDIO)
         await router.register_topic(topics.SPEECH_MEDIA)
         await router.register_topic(topics.TRACE_DATA)
@@ -1385,6 +1411,7 @@ class Node:
         )
 
         # Create DownloadCoordinator (unless --no-downloads)
+        library_downloader: ModelStoreDownloader | None = None
         if not args.no_downloads:
             base_downloader = skulk_shard_downloader()
             if (
@@ -1402,6 +1429,7 @@ class Node:
                     allow_hf_fallback=ms.download.allow_hf_fallback,
                     installed_card_callback=register_installed_card_record,
                 )
+                library_downloader = shard_downloader
             else:
                 shard_downloader = base_downloader
 
@@ -1427,6 +1455,7 @@ class Node:
         else:
             download_coordinator = None
 
+        library_host: LibraryHost | None = None
         if args.spawn_api:
             api = API(
                 node_id,
@@ -1442,6 +1471,8 @@ class Node:
                 data_receiver=router.receiver(topics.DATA),
                 provider_stream_sender=router.sender(topics.PROVIDER_DATA),
                 provider_stream_receiver=router.receiver(topics.PROVIDER_DATA),
+                provider_rpc_sender=router.sender(topics.PROVIDER_RPC),
+                provider_rpc_receiver=router.receiver(topics.PROVIDER_RPC),
                 realtime_audio_packet_sender=router.sender(topics.REALTIME_AUDIO),
                 realtime_audio_packet_receiver=router.receiver(topics.REALTIME_AUDIO),
                 speech_media_packet_sender=router.sender(topics.SPEECH_MEDIA),
@@ -1478,9 +1509,22 @@ class Node:
             api = None
 
         if api is not None:
-            api.set_preservation_provider(
-                store_server.preservation_host if store_server is not None else None
+            api.set_model_store(store_server.store if store_server else None)
+            library_host = LibraryHost(
+                SKULK_DATA_HOME / "preservation",
+                LibraryChoice(
+                    SKULK_DATA_HOME / "library-host.json",
+                    str(
+                        OperatorIdentityRepository()
+                        .load_or_create_node_identity()
+                        .node_install_id
+                    ),
+                ),
+                api.local_model_store,
             )
+            api.bind_library_host(library_host)
+            if library_downloader is not None:
+                library_downloader.set_library_source(api.library_source)
 
         if download_coordinator is not None and api is not None:
             download_coordinator.config_applied_callback = (
@@ -1533,6 +1577,10 @@ class Node:
                 download_coordinator.shard_downloader.set_staging_capacity_callback(
                     worker.prepare_staging_transfer
                 )
+            if api is None and library_downloader is not None:
+                library_downloader.set_library_source(
+                    peer_library_source(node_id, lambda: worker.state)
+                )
             if api is not None:
                 api.set_runner_diagnostics_provider(worker.collect_runner_diagnostics)
                 api.set_runner_cancel_provider(worker.cancel_runner_task)
@@ -1542,51 +1590,66 @@ class Node:
         else:
             worker = None
 
-        # We start every node with a master
-        master = Master(
-            node_id,
-            session_id,
-            local_event_consumed=event_router.acknowledge_master_consumption,
-            event_sender=event_router.sender(),
-            global_event_sender=router.sender(topics.GLOBAL_EVENTS),
-            local_event_receiver=router.receiver(topics.LOCAL_EVENTS),
-            receipt_sender=router.sender(topics.LOCAL_EVENT_RECEIPTS),
-            receipt_receiver=router.receiver_with_origin(topics.LOCAL_EVENT_RECEIPTS),
-            command_receiver=router.receiver(topics.COMMANDS),
-            state_sync_receiver=router.receiver(topics.STATE_SYNC_MESSAGES),
-            state_sync_sender=router.sender(topics.STATE_SYNC_MESSAGES),
-            download_command_sender=router.sender(topics.DOWNLOAD_COMMANDS),
-            telemetry_view=telemetry_view,
-            state_sync_store_http_host=_state_sync_store_http_host(
-                node_id,
-                skulk_config,
-            ),
-            initial_model_trust_identities=(
-                tuple(skulk_config.model_trust.approved_remote_code_identities)
-                if skulk_config is not None and skulk_config.model_trust is not None
-                else ()
-            ),
-            # This first master has no replicated view to carry, so it starts
-            # from the engine orders and per-model options this node saved.
-            initial_model_engine_orders=read_model_engine_orders() or {},
-            initial_model_engine_options=read_model_engine_options() or {},
-            initial_engine_package_pins=read_engine_package_pins() or {},
-            restart_recovery_record=_load_restart_recovery_record(),
-            restart_recovery_enabled=RESTART_RECOVERY_ENABLED,
-            restart_recovery_restores_placements=_restart_recovery_restores_placements(),
-        )
-
         er_send, er_recv = channel[ElectionResult]()
+        election_eligible = is_election_eligible(args, os.environ)
         master_candidate = is_master_candidate(args, os.environ)
-        if not master_candidate:
+        if not election_eligible:
+            logger.info(
+                "Capability node: election observer only. It never campaigns "
+                "or becomes cluster master; --force-master overrides."
+            )
+        elif not master_candidate:
             logger.info(
                 "Management node: last-resort master candidate. It masters the "
                 "cluster only while no inference node is present; --force-master "
                 "overrides."
             )
+
+        # Eligible nodes start with an initial master until an election demotes
+        # them; election-observer capability nodes never start a Master.
+        master: Master | None = (
+            Master(
+                node_id,
+                session_id,
+                local_event_consumed=event_router.acknowledge_master_consumption,
+                event_sender=event_router.sender(),
+                global_event_sender=router.sender(topics.GLOBAL_EVENTS),
+                local_event_receiver=router.receiver(topics.LOCAL_EVENTS),
+                receipt_sender=router.sender(topics.LOCAL_EVENT_RECEIPTS),
+                receipt_receiver=router.receiver_with_origin(
+                    topics.LOCAL_EVENT_RECEIPTS
+                ),
+                command_receiver=router.receiver(topics.COMMANDS),
+                state_sync_receiver=router.receiver(topics.STATE_SYNC_MESSAGES),
+                state_sync_sender=router.sender(topics.STATE_SYNC_MESSAGES),
+                download_command_sender=router.sender(topics.DOWNLOAD_COMMANDS),
+                telemetry_view=telemetry_view,
+                state_sync_store_http_host=_state_sync_store_http_host(
+                    node_id,
+                    skulk_config,
+                ),
+                initial_model_trust_identities=(
+                    tuple(skulk_config.model_trust.approved_remote_code_identities)
+                    if skulk_config is not None and skulk_config.model_trust is not None
+                    else ()
+                ),
+                # This first master has no replicated view to carry, so it starts
+                # from the engine orders and per-model options this node saved.
+                initial_model_engine_orders=read_model_engine_orders() or {},
+                initial_model_engine_options=read_model_engine_options() or {},
+                initial_engine_package_pins=read_engine_package_pins() or {},
+                restart_recovery_record=_load_restart_recovery_record(),
+                restart_recovery_enabled=RESTART_RECOVERY_ENABLED,
+                restart_recovery_restores_placements=_restart_recovery_restores_placements(),
+            )
+            if election_eligible
+            else None
+        )
+
         election = Election(
             node_id,
             is_candidate=master_candidate,
+            can_be_master=election_eligible,
             # If someone manages to assemble 1 MILLION devices into a Skulk cluster then. well done. good job champ.
             seniority=1_000_000 if args.force_master else 0,
             # nb: this DOES feedback right now. i have thoughts on how to address this,
@@ -1616,6 +1679,7 @@ class Node:
             event_router.receiver(),
             _zenoh_on,
             zenoh_peer_sampler,
+            library_host,
         )
 
     async def run(self):
@@ -1623,7 +1687,7 @@ class Node:
         # Command ownership and persistence collision checks are synchronous.
         # Load durable card truth before any API or master task can accept a
         # mutation, including on nodes that do not host the model store.
-        await get_all_model_cards()
+        await _ensure_startup_model_cards()
         if self.store_server is not None:
             await self.store_server.refresh_recovered_generations(
                 get_current_registry_cards(),
@@ -1700,8 +1764,12 @@ class Node:
             # store cleanup, or loop teardown will turn approved mirror intent
             # into a user Stop and leave independently owned workers running.
             with anyio.CancelScope(shield=True):
-                if self.store_server is not None:
-                    await self.store_server.stop()
+                try:
+                    if self.library_host is not None:
+                        await self.library_host.stop()
+                finally:
+                    if self.store_server is not None:
+                        await self.store_server.stop()
 
     async def _send_restart_recovery_advert(
         self, advert: RestartRecoveryAdvert
@@ -2133,21 +2201,23 @@ class Node:
                 if previous_store_server is not None
                 else new_store_server
             )
-            await get_all_model_cards()
+            await _ensure_startup_model_cards()
             await self.store_server.refresh_recovered_generations(
                 get_current_registry_cards(),
             )
         if self.api is not None:
-            self.api.set_preservation_provider(
-                self.store_server.preservation_host
-                if self.store_server is not None
-                else None
+            self.api.set_model_store(
+                self.store_server.store if self.store_server is not None else None
             )
             self.api.set_model_store_runtime(
                 self.skulk_config,
                 self.store_client,
             )
         self._mark_artifact_inventory_dirty()
+
+    def _worker_state(self) -> State:
+        """Return the current worker's cluster view; each election replaces it."""
+        return self.worker.state if self.worker is not None else State()
 
     async def _share_configured_settings(self) -> None:
         """Send this node's configured settings to a cluster whose master has none.
@@ -2462,6 +2532,7 @@ class Node:
                 if (
                     result.is_new_master
                     and result.session_id.master_node_id != self.node_id
+                    and syncs_cluster_config(os.environ)
                 ):
                     authoritative_config_yaml = await self._request_cluster_config(
                         result.session_id
@@ -2502,6 +2573,16 @@ class Node:
                                     register_installed_card_record
                                 ),
                             )
+                            if self.api is not None:
+                                elect_downloader.set_library_source(
+                                    self.api.library_source
+                                )
+                            else:
+                                elect_downloader.set_library_source(
+                                    peer_library_source(
+                                        self.node_id, self._worker_state
+                                    )
+                                )
                         else:
                             elect_downloader = base_dl
                         elect_staging_path = (
@@ -2785,7 +2866,10 @@ def main():
     declared_participation = (
         os.environ.get("SKULK_NODE_PARTICIPATION", "").strip().lower()
     )
-    if not args.no_worker and declared_participation != "management":
+    if not args.no_worker and declared_participation not in (
+        "management",
+        "capability",
+    ):
         from skulk.facts import current_node_facts, refresh_node_facts
         from skulk.provisioning import (
             ensure_comfy,
@@ -2951,6 +3035,45 @@ def apply_platform_participation(
     return args
 
 
+def syncs_cluster_config(environ: "Mapping[str, str]") -> bool:
+    """Return whether this node adopts authoritative master cluster config.
+
+    Nodes declaring ``SKULK_NODE_PARTICIPATION=capability`` never overwrite
+    their local configuration from cluster ``SyncConfig`` or master-join config
+    replication.
+
+    Args:
+        environ: Process environment carrying the declared participation.
+
+    Returns:
+        ``False`` for capability-participation nodes, ``True`` otherwise.
+    """
+    declared = environ.get(NODE_PARTICIPATION_ENV_VAR, "").strip().lower()
+    return declared != "capability"
+
+
+def is_election_eligible(args: "Args", environ: "Mapping[str, str]") -> bool:
+    """Return whether this node is allowed to campaign for cluster mastership.
+
+    Nodes declaring ``SKULK_NODE_PARTICIPATION=capability`` are pure election
+    observers so a slim capability/App Node can never become authoritative for
+    cluster configuration even when no inference or management nodes remain.
+    ``--force-master`` explicitly overrides for dedicated test coordinators.
+
+    Args:
+        args: Parsed launch arguments, after platform participation is applied.
+        environ: Process environment carrying the declared participation.
+
+    Returns:
+        ``True`` if the node may campaign (ordinary or last-resort), ``False``
+        if it is an election observer only.
+    """
+    if args.force_master:
+        return True
+    declared = environ.get(NODE_PARTICIPATION_ENV_VAR, "").strip().lower()
+    return declared != "capability"
+
+
 def is_master_candidate(args: "Args", environ: "Mapping[str, str]") -> bool:
     """Return whether this node is an ordinary master candidate.
 
@@ -2975,7 +3098,7 @@ def is_master_candidate(args: "Args", environ: "Mapping[str, str]") -> bool:
     if args.no_worker:
         return False
     declared = environ.get(NODE_PARTICIPATION_ENV_VAR, "").strip().lower()
-    return declared != "management"
+    return declared not in ("management", "capability")
 
 
 def _raise_open_file_limit() -> None:

@@ -17,12 +17,15 @@ import socket
 import time
 import weakref
 import zlib
+from collections import OrderedDict
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
     Awaitable,
     Callable,
+    Coroutine,
     Iterable,
+    Mapping,
     Sequence,
 )
 from dataclasses import dataclass, field
@@ -69,11 +72,12 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from hypercorn.config import Config
 from hypercorn.typing import ASGIFramework
 from loguru import logger
-from pydantic import UUID4, JsonValue, ValidationError
+from pydantic import UUID4, BaseModel, JsonValue, ValidationError
 from starlette.datastructures import FormData
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -166,6 +170,17 @@ from skulk.api.inference_gateway import (
     STREAMED_CONTRACT as STREAMED_CHAT_GATEWAY_CONTRACT,
 )
 from skulk.api.keepalive import with_sse_keepalive
+from skulk.api.library_host import (
+    LibraryAccess,
+    LibraryCluster,
+    create_library_host_router,
+)
+from skulk.api.library_store import PeerModelStore, create_library_store_router
+from skulk.api.library_transfer import (
+    LIBRARY_EXPORT_SECONDS,
+    LocalLibraryTransfer,
+    find_peer_library,
+)
 from skulk.api.model_search import (
     fetch_card_summary,
     list_gguf_quant_options,
@@ -208,10 +223,11 @@ from skulk.api.performance_envelope import (
     PerformanceEnvelopeReport,
 )
 from skulk.api.plugins import create_plugins_router
-from skulk.api.preservation import HostProvider, create_preservation_router
+from skulk.api.preservation import create_preservation_router
 from skulk.api.preservation_forwarding import (
+    HOP_HEADER,
+    LibraryUnreachableError,
     PreservationForwarding,
-    StoreHostUnreachableError,
 )
 from skulk.api.provider_diagnostics import ProviderObserver
 from skulk.api.realtime import (
@@ -224,6 +240,16 @@ from skulk.api.separation_api import SeparationAPI
 from skulk.api.server_config import (
     create_local_api_server_config,
     create_operator_relay_server_config,
+)
+from skulk.api.sovereign import (
+    LibraryEntry,
+    LibraryPage,
+    LibrarySelection,
+    LibraryStart,
+    LibraryStatus,
+    SovereignPlacement,
+    direct_library_request,
+    library_control,
 )
 from skulk.api.steward import (
     MAX_TOOL_RESULT_CHARS,
@@ -299,6 +325,8 @@ from skulk.api.types import (
     ImageSize,
     InstanceChatCompletionRequest,
     InstanceImageGenerationRequest,
+    LibraryExportRequest,
+    LibraryExportResponse,
     LicenseSection,
     ModalitiesCapabilitySection,
     ModelEngineOrder,
@@ -456,6 +484,14 @@ from skulk.recovery.fetch import RECORD_PATH as RESTART_RECOVERY_RECORD_PATH
 from skulk.recovery.record import RestartRecoveryRecordResponse, read_record
 from skulk.recovery.recorder import RECOVERY_RECORD_PATH
 from skulk.routing.output_media import OutputMediaPacket
+from skulk.routing.provider_rpc import (
+    MAX_DESCRIBE_PAGE_BYTES,
+    MAX_DESCRIBE_PAGES,
+    MAX_PROVIDER_RPC_BYTES,
+    ProviderRpcPacket,
+    ProviderRpcVerb,
+    descriptors_bundle_revision,
+)
 from skulk.routing.provider_streams import ProviderStreamPacket
 from skulk.routing.realtime_audio import RealtimeAudioPacket
 from skulk.routing.speech_media import SpeechMediaPacket
@@ -478,6 +514,7 @@ from skulk.shared.backends import (
 from skulk.shared.constants import (
     DASHBOARD_DIR,
     SKULK_CACHE_HOME,
+    SKULK_CUSTOM_MODEL_CARDS_DIR,
     SKULK_DATA_HOME,
     SKULK_EVENT_LOG_DIR,
     SKULK_IMAGE_CACHE_DIR,
@@ -558,6 +595,7 @@ from skulk.shared.models.remote_code_approval import (
     trusted_fabric_mutation_allowed,
     trusted_fabric_peer_read_allowed,
 )
+from skulk.shared.request_json import clean_json, clean_json_bytes
 from skulk.shared.tracing import (
     TraceEvent,
     compute_stats,
@@ -702,9 +740,11 @@ from skulk.shared.types.events import (
     TaskStatusUpdated,
     TraceEventData,
 )
+from skulk.shared.types.library_host import NodeLibrary
 from skulk.shared.types.memory import Memory
 from skulk.shared.types.music import MusicGenerationTaskParams
 from skulk.shared.types.profiling import (
+    PROVIDER_RPC_ZENOH,
     MemoryUsage,
     NodeResources,
     SystemPerformanceProfile,
@@ -776,12 +816,17 @@ from skulk.store.config import (
     served_context_default,
     update_skulk_config_atomic,
 )
+from skulk.store.library_host import LibraryHost
 from skulk.store.preservation_host import PreservationHost
 from skulk.store.preservation_journal import PreservationHostError
+from skulk.store.sovereign_library import placement_identity
+from skulk.store.sovereign_session import Connection as SovereignConnection
+from skulk.store.sovereign_session import Progress as SovereignProgress
 from skulk.tools.web_search import default_browser_tool_provider
 from skulk.utils.banner import print_startup_banner
 from skulk.utils.channels import Receiver, Sender, channel
 from skulk.utils.disk_event_log import DiskEventLog
+from skulk.utils.fs import run_to_end
 from skulk.utils.info_gatherer.net_profile import (
     REACHABILITY_ATTEMPTS,
     SWEEP_ATTEMPTS,
@@ -808,13 +853,15 @@ from skulk.store.artifact_inventory import (
 from skulk.store.installed_cards import (
     InstalledCardRecord,
     read_installed_card,
+    shared_source_deletion_key,
     verify_installed_card,
 )
 from skulk.store.installed_cards import (
     store_installed_records as validate_store_installed_records,
 )
-from skulk.store.model_store import read_reconciliation_tombstones
-from skulk.store.peer_exports import ArtifactExportManager
+from skulk.store.library_source import LibraryTransfer
+from skulk.store.model_store import ModelStore, read_reconciliation_tombstones
+from skulk.store.peer_exports import ArtifactExportManager, AuthorizedArtifactRead
 from skulk.store.staging_eviction import StagedModelInfo
 
 JsonObject = dict[str, object]
@@ -1103,9 +1150,11 @@ def _artifact_inventory_is_tombstoned(
 ) -> bool:
     """Return whether an inventory item belongs to an operator-deleted alias.
 
-    Native music sources are independent data candidates. Their historical
-    owner's deletion does not suppress them; actual import still verifies the
-    complete native record. Other companions inherit base-owner suppression.
+    Native music sources and video companions are independent data candidates.
+    Their historical owner's deletion does not suppress them, but deleting the
+    last model that uses a source suppresses it under every name; actual import
+    still verifies the complete record. Other companions inherit base-owner
+    suppression.
 
     Args:
         item: Camel-case node inventory entry.
@@ -1117,10 +1166,16 @@ def _artifact_inventory_is_tombstoned(
 
     model_id = item.get("modelId")
     owner_model_id = item.get("ownerModelId")
+    source_id = item.get("sharedSourceId")
+    if (
+        isinstance(source_id, str)
+        and shared_source_deletion_key(source_id) in tombstones
+    ):
+        return True
     return (isinstance(model_id, str) and model_id in tombstones) or (
         isinstance(owner_model_id, str)
         and owner_model_id in tombstones
-        and item.get("artifactRole") != "music_component"
+        and item.get("artifactRole") not in ("music_component", "video_companion")
     )
 
 
@@ -1536,6 +1591,28 @@ class _PendingTraceData:
     updated_at: float
 
 
+_MAX_CONCURRENT_PROVIDER_RPCS: Final = 64
+_MAX_REMOTE_DESCRIPTOR_CACHE_ENTRIES: Final = 256
+
+
+@dataclass(slots=True)
+class _PendingProviderRpc:
+    """Correlation slot awaiting one unicast ``PROVIDER_RPC`` response."""
+
+    expected_source: NodeId
+    expected_verb: ProviderRpcVerb
+    event: anyio.Event
+    response: ProviderRpcPacket | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _ProviderRpcExchange:
+    """Outcome of one outbound unicast ``PROVIDER_RPC`` round-trip."""
+
+    response: ProviderRpcPacket | None
+    timed_out: bool
+
+
 # Task statuses for which the runner has stopped producing — a mid-stream idle
 # stall on such a command is a dropped FINAL chunk, not a stuck runner, so it
 # must clean up via the normal TaskFinished path, not TaskCancelled (#298 review).
@@ -1570,6 +1647,12 @@ _MAX_API_ENGINE_OPERATIONS: Final = MAX_ENGINE_OPERATIONS * 4
 # formation (identities present) and the first NodeGatheredInfo from every
 # node — observed to resolve within a few seconds on a LAN cluster.
 _PLACEMENT_INFO_WAIT_SECONDS = 15.0
+
+# Sovereign can launch a stopped host. On a cold Mac the first memory sample
+# can arrive only after the system monitor's 30-second restart. Allow that
+# recovery inside the desktop request's 120-second window. Only the unsent
+# placement preview waits. Dispatch still checks the exact grant.
+_SOVEREIGN_PLACEMENT_INFO_WAIT_SECONDS: Final = 60.0
 
 # How long a launch that named its engines waits to see the master's own
 # placement before it answers from this node's plan. The master decides: it
@@ -1937,8 +2020,47 @@ class _CompressedOpenAPIFastAPI(FastAPI):
             )
 
 
+class _CleanJsonRequest(Request):
+    """A request whose JSON body is safe to record and send to other nodes."""
+
+    async def json(self) -> object:
+        """Parse the body, repairing broken characters.
+
+        Raises:
+            HTTPException: 400 for a number or nesting Skulk cannot carry.
+        """
+        parsed = cast(object, await super().json())
+        try:
+            return clean_json(parsed)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+class _CleanJsonRoute(APIRoute):
+    """Read every JSON body through ``_CleanJsonRequest``."""
+
+    def get_route_handler(
+        self,
+    ) -> Callable[[Request], Coroutine[object, object, Response]]:
+        """Wrap FastAPI's handler with the cleaned request."""
+        handler = super().get_route_handler()
+
+        async def handle(request: Request) -> Response:
+            return await handler(_CleanJsonRequest(request.scope, request.receive))
+
+        return handle
+
+
+def _clean_json_body(body: bytes) -> bytes:
+    """Apply the same rules to a body that is parsed without a content type."""
+    try:
+        return clean_json_bytes(body)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
 def _create_fastapi_app() -> FastAPI:
-    return _CompressedOpenAPIFastAPI(
+    app = _CompressedOpenAPIFastAPI(
         title="Skulk API",
         summary="Distributed inference, placement, store, and compatibility APIs for Skulk.",
         description=(
@@ -1953,6 +2075,8 @@ def _create_fastapi_app() -> FastAPI:
         redoc_url="/api/redoc",
         openapi_tags=API_TAGS_METADATA,
     )
+    app.router.route_class = _CleanJsonRoute
+    return app
 
 
 def _inline_request_schema(schema: dict[str, object]) -> dict[str, object]:
@@ -2127,6 +2251,8 @@ class API:
         data_receiver: "Receiver[DataChunk] | None" = None,
         provider_stream_sender: "Sender[ProviderStreamPacket] | None" = None,
         provider_stream_receiver: "Receiver[ProviderStreamPacket] | None" = None,
+        provider_rpc_sender: "Sender[ProviderRpcPacket] | None" = None,
+        provider_rpc_receiver: "Receiver[ProviderRpcPacket] | None" = None,
         realtime_audio_sender: "Sender[RealtimeAudioInputFrame] | None" = None,
         realtime_audio_packet_sender: "Sender[RealtimeAudioPacket] | None" = None,
         realtime_audio_packet_receiver: "Receiver[RealtimeAudioPacket] | None" = None,
@@ -2159,6 +2285,13 @@ class API:
     ) -> None:
         self.state = State()
         self._namespace_fingerprint = namespace_fingerprint
+        self._sovereign = (
+            SovereignPlacement(
+                self, Path.home() / ".sovereign-skulk-library-v1", namespace_fingerprint
+            )
+            if namespace_fingerprint
+            else None
+        )
         self._apply_custom_card_mutations_locally = apply_custom_card_mutations_locally
         self._operator_pairing_service = operator_pairing_service
         # Relay ingress is optional and follows the stored route at runtime, so
@@ -2247,6 +2380,13 @@ class API:
         self._chat_catalog_snapshot: list[ChatCatalog] = []
         self._provider_stream_sender = provider_stream_sender
         self._provider_stream_receiver = provider_stream_receiver
+        self._provider_rpc_sender = provider_rpc_sender
+        self._provider_rpc_receiver = provider_rpc_receiver
+        self._pending_provider_rpcs: dict[str, _PendingProviderRpc] = {}
+        self._active_provider_rpcs = 0
+        self._remote_descriptor_cache: OrderedDict[
+            NodeId, tuple[str, tuple[CapabilityDescriptor, ...]]
+        ] = OrderedDict()
         self._realtime_audio_sender = realtime_audio_sender
         self._realtime_audio_packet_sender = realtime_audio_packet_sender
         self._realtime_audio_packet_receiver = realtime_audio_packet_receiver
@@ -2353,8 +2493,9 @@ class API:
         # registration and _terminate_command_stream would silently no-op,
         # hanging the caller. Bounded FIFO; consumed at stream registration.
         self._pending_stream_failures: dict[CommandId, ErrorChunk] = {}
-        self._preservation_provider: HostProvider | None = None
-        self._preservation_forward_cache: tuple[NodeId, str, float] | None = None
+        self._library: LibraryAccess | None = None
+        self._library_cluster: LibraryCluster | None = None
+        self._model_store: ModelStore | None = None
         self._store_client = store_client
         self._pending_override_retirements: set[ModelId] = set()
         self._model_list_store_records_cache: dict[ModelId, InstalledCardRecord] = {}
@@ -2410,7 +2551,10 @@ class API:
         self._vision_media_ingress_provider: (
             Callable[[], VisionMediaIngressDiagnostics] | None
         ) = None
-        self._sent_image_hashes: set[str] = set()
+        self._sent_image_hashes: dict[str, None] = {}
+        self._cached_telemetry_dumps: dict[
+            str, dict[NodeId, tuple[object, dict[str, object]]]
+        ] = {}
         # Initialize optimizer if store path is available
         if (
             skulk_config
@@ -2496,7 +2640,26 @@ class API:
         self._setup_routes()
         self.app.include_router(
             create_preservation_router(
-                self.preservation_host, self.require_preservation_operator
+                self.preservation_host,
+                self.require_preservation_operator,
+                lambda: None if self._library is None else self._library.browsing(),
+            )
+        )
+        self.app.include_router(
+            create_library_host_router(
+                lambda: self._library_cluster,
+                self.require_preservation_operator,
+                self._require_loopback_mutation,
+            )
+        )
+        self.app.include_router(
+            create_library_store_router(
+                self.node_id,
+                self.local_model_store,
+                Path(str(SKULK_CUSTOM_MODEL_CARDS_DIR)),
+                authorize_read=self._require_cluster_peer_read,
+                authorize_source=self._require_artifact_export_target,
+                library_url=self._library_holder_url,
             )
         )
         self.app.include_router(
@@ -4371,6 +4534,30 @@ class API:
             description="Check whether the configured shared model store is enabled and reachable.",
         )(self.get_store_health)
         self.app.get(
+            "/store/sovereign",
+            tags=["Store"],
+            summary="List Sovereign Library copies and worker support",
+            description="Direct operators can read managed Library metadata from any cluster node. Reads approved metadata without staging files or running models. Installed cards are omitted.",
+        )(self.sovereign_models)
+        self.app.post(
+            "/store/sovereign/review",
+            tags=["Store"],
+            summary="Review one saved copy in the managed Sovereign Library",
+            description="Check an exact managed copy and manifest on the Library host against connected workers before requesting operator approval. No model is started.",
+        )(self.sovereign_review)
+        self.app.post(
+            "/store/sovereign/status",
+            tags=["Store"],
+            summary="Observe a Sovereign placement without starting another",
+            description="Read runner progress on the Library host for a previously submitted review.",
+        )(self.sovereign_status)
+        self.app.post(
+            "/store/sovereign/place",
+            tags=["Store"],
+            summary="Place an exact approved Sovereign Library copy",
+            description="Send an operator-approved start to the Library host. Recheck the review, access, signed registry identity and file bytes before normal cluster placement.",
+        )(self.sovereign_place)
+        self.app.get(
             "/store/registry",
             tags=["Store"],
             summary="Get model-store registry",
@@ -4426,7 +4613,11 @@ class API:
             "/store/models/{model_id:path}",
             tags=["Store"],
             summary="Delete a model from the store",
-            description="Delete a model and its shared-store artifacts from the configured model store.",
+            description=(
+                "Delete a model and its shared-store artifacts from the configured "
+                "model store, including companions no other stored or downloading "
+                "model uses."
+            ),
         )(self.delete_store_model)
         self.app.post(
             "/store/purge-staging",
@@ -4474,6 +4665,17 @@ class API:
                 "one short-lived token to an exact local manifest and target node."
             ),
         )(self.create_artifact_export)
+        self.app.post(
+            "/store/internal/library-exports",
+            tags=["Store Internal"],
+            summary="Offer an approved Sovereign Library copy to a cluster node",
+            description=(
+                "Internal fleet endpoint. A node about to run an approved model "
+                "that Model Store does not hold asks each peer for it. The node "
+                "whose connected Library has that exact copy answers with its file "
+                "list and a token bound to the caller. Returns 404 otherwise."
+            ),
+        )(self.create_library_export)
         self.app.get(
             "/store/internal/exports/{capability_token}/{relative_path:path}",
             tags=["Store Internal"],
@@ -4990,10 +5192,184 @@ class API:
             package_needs=self.state.engine_package_needs,
         )
 
+    def _library_operator(self, request: Request) -> bool:
+        """Check caller authority here and at the owner. Only local users see desktop grants."""
+        direct_library_request(request)
+        self._require_operator_mutation(request)
+        if HOP_HEADER in request.headers:
+            if not self.holds_library():
+                raise HTTPException(503, "library_host_unreachable")
+            return False
+        try:
+            self._require_loopback_mutation(request)
+        except HTTPException:
+            return False
+        return True
+
+    async def _library_target(self, request: Request) -> str | None:
+        """Use Find's cluster-selected owner, keeping forwarded controls single-hop."""
+        if HOP_HEADER in request.headers:
+            return None
+        try:
+            return await self._preservation_forward_url()
+        except LibraryUnreachableError as error:
+            raise HTTPException(503, "library_host_unreachable") from error
+
+    async def sovereign_models(self, request: Request) -> LibraryPage:
+        """List the cluster Library and retain this machine's approved desktop copies."""
+        local = self._library_operator(request)
+        if self.holds_library():
+            if self._sovereign is None:
+                return LibraryPage(models=())
+            return await self._sovereign.inventory(managed_only=not local)
+        page = LibraryPage(models=())
+        if local and self._sovereign is not None:
+            page = await self._sovereign.inventory()
+        try:
+            target = await self._library_target(request)
+            if target is None:
+                return page
+            managed = await library_control(target, "", LibraryPage)
+        except HTTPException as error:
+            if error.status_code != 503:
+                raise
+            return LibraryPage(models=page.models, unavailable=page.unavailable + 1)
+        return LibraryPage(
+            models=managed.models + page.models,
+            unavailable=managed.unavailable + page.unavailable,
+        )
+
+    def check_sovereign_backend(self, card: ModelCard) -> None:
+        """Explain missing worker support before requesting owner approval."""
+        if not any(
+            model_platform_backends(card, node)
+            for node in self._telemetry_view.node_resources.values()
+        ):
+            backends = card.placement.compatible_backends
+            gpu = bool(backends) and backends <= {"vllm-cuda", "vllm-rocm"}
+            raise HTTPException(
+                status_code=409,
+                detail="needs_vllm_gpu" if gpu else "no_compatible_worker",
+            )
+
+    async def sovereign_review(
+        self, request: Request, selection: LibrarySelection
+    ) -> LibraryEntry:
+        """Validate the exact receipt on the Library host without starting it."""
+        self._library_operator(request)
+        target = await self._library_target(request)
+        if target is not None:
+            return await library_control(target, "/review", LibraryEntry, selection)
+        if not self.holds_library() or self._sovereign is None:
+            raise HTTPException(503, "library_host_unreachable")
+        return await self._sovereign.review_managed(selection)
+
+    async def _library_start_target(
+        self, request: Request, key: str, local: bool
+    ) -> str | None:
+        """Never send a local desktop review or operation to a different installation."""
+        if local and self._sovereign is not None and self._sovereign.owns_review(key):
+            return None
+        target = await self._library_target(request)
+        if target is None and not self.holds_library():
+            raise HTTPException(503, "library_host_unreachable")
+        return target
+
+    async def sovereign_status(
+        self, request: Request, operation: LibraryStatus
+    ) -> SovereignProgress:
+        """Observe the actual runner for this exact placement without starting again."""
+        local = self._library_operator(request)
+        target = await self._library_start_target(request, operation.review_id, local)
+        if target is not None:
+            return await library_control(
+                target, "/status", SovereignProgress, operation
+            )
+        if self._sovereign is None:
+            raise HTTPException(status_code=409, detail="sovereign_disconnected")
+        return await self._sovereign.status(operation, managed_only=not local)
+
+    async def sovereign_place(
+        self, request: Request, review: LibraryStart
+    ) -> SovereignProgress:
+        """Start a recent reviewed copy, never an alias or a browser-supplied path."""
+        local = self._library_operator(request)
+        target = await self._library_start_target(request, review.review_id, local)
+        if target is not None:
+            return await library_control(target, "/place", SovereignProgress, review)
+        if self._sovereign is None:
+            raise HTTPException(status_code=409, detail="sovereign_disconnected")
+        return await self._sovereign.start(review, managed_only=not local)
+
+    def sovereign_connection(self, namespace: str) -> SovereignConnection | None:
+        """Describe this installation only once stable local telemetry is available."""
+        identity = self._telemetry_view.node_identities.get(self.node_id)
+        if (
+            not identity
+            or not identity.node_install_id
+            or self._namespace_fingerprint != namespace
+        ):
+            return None
+        return SovereignConnection(
+            installation=hashlib.sha256(
+                str(identity.node_install_id).encode()
+            ).hexdigest(),
+            cluster_id=namespace,
+            label=(
+                identity.friendly_name
+                if identity.friendly_name not in ("", "Unknown")
+                else socket.gethostname()
+            )[:96],
+        )
+
     async def place_instance(
         self, payload: PlaceInstanceParams
     ) -> CreateInstanceResponse:
+        """Place an authorized model through normal cluster admission."""
+        return await API._place_checked(self, payload)
+
+    async def approve_sovereign_card(
+        self, card: ModelCard, authorized: Callable[[], bool]
+    ) -> None:
+        """Order the reviewed custom card without replacing another alias."""
+        expected = placement_identity(card)
+        clean = self._unsigned_exact_custom_card(card, qualification_only=False)
+        existing = get_card(card.model_id)
+        if (
+            not card.is_custom
+            or expected is None
+            or placement_identity(clean) != expected
+            or get_custom_card_storage_collision(card.model_id) is not None
+            or (existing is not None and placement_identity(existing) != expected)
+        ):
+            raise HTTPException(status_code=409, detail="selection_changed")
+        if existing is None:
+            mutation = AddCustomModelCard(
+                model_card=clean, require_absent_or_identical=True
+            )
+            await self._send(mutation, authorized=authorized)
+            await self._wait_for_exact_custom_card_convergence(
+                clean, mutation.command_id
+            )
+
+    async def place_sovereign_instance(
+        self,
+        payload: PlaceInstanceParams,
+        placement_id: str,
+        authorized: Callable[[], bool],
+    ) -> CreateInstanceResponse:
+        """Place a reviewed copy only while its exact card identity and local grant hold."""
+        return await self._place_checked(payload, expected=(placement_id, authorized))
+
+    async def _place_checked(
+        self,
+        payload: PlaceInstanceParams,
+        *,
+        expected: tuple[str, Callable[[], bool]] | None = None,
+    ) -> CreateInstanceResponse:
         card = await self._load_launch_model_card(payload.model_id)
+        if expected and placement_identity(card) != expected[0]:
+            raise HTTPException(status_code=409, detail="selection_changed")
         prepared = await self._prepare_music_engine_for_mount(
             card, set(payload.excluded_nodes)
         )
@@ -5011,6 +5387,7 @@ class API:
         )
         command = PlaceInstance(
             model_card=card,
+            require_sovereign_copy=expected is not None,
             sharding=payload.sharding,
             instance_meta=payload.instance_meta,
             min_nodes=payload.min_nodes,
@@ -5038,7 +5415,12 @@ class API:
         # dry-run on the same unpause condition _send() uses.
         while self.paused:
             await self.paused_ev.wait()
-        deadline = time.monotonic() + _PLACEMENT_INFO_WAIT_SECONDS
+        wait_seconds = (
+            _SOVEREIGN_PLACEMENT_INFO_WAIT_SECONDS
+            if expected is not None
+            else _PLACEMENT_INFO_WAIT_SECONDS
+        )
+        deadline = time.monotonic() + wait_seconds
         while True:
             try:
                 dry_run_vram = usable_vram_by_node(
@@ -5077,10 +5459,14 @@ class API:
                 )
                 break
             except PlacementInfoPendingError as exc:
+                if expected is not None and not await asyncio.to_thread(expected[1]):
+                    raise HTTPException(
+                        status_code=403, detail="sovereign_disconnected"
+                    ) from exc
                 if time.monotonic() >= deadline:
                     raise HTTPException(
                         status_code=503,
-                        detail=f"{exc} (waited {_PLACEMENT_INFO_WAIT_SECONDS:.0f}s)",
+                        detail=f"{exc} (waited {wait_seconds:.0f}s)",
                         headers={"X-Skulk-Placement-Failure": exc.code},
                     ) from exc
                 await anyio.sleep(1)
@@ -5098,7 +5484,10 @@ class API:
                 ) from exc
 
         instance_id = InstanceId(str(command.command_id))
-        await self._send(command)
+        if expected is not None:
+            await self._send(command, authorized=expected[1])
+        else:
+            await self._send(command)
 
         # The master places the command itself; this node's dry run is the same
         # algorithm over the same replicated state, so it is what a quick launch
@@ -6857,38 +7246,49 @@ class API:
                         | PrefillProgressChunk
                         | None
                     ) = None
+                    # Fast path: drain an already-buffered chunk without arming
+                    # two nested asyncio cancel-scope timers per token.
+                    try:
+                        chunk = token_chunks.receive_nowait()
+                    except WouldBlock:
+                        pass
+                    except (EndOfStream, ClosedResourceError):
+                        return  # producer closed normally
                     delay = _STREAM_IDLE_TIMEOUT_SECONDS if started else None
                     failure_message: str | None = None
-                    with anyio.move_on_after(delay) as scope:
-                        while chunk is None:
-                            with anyio.move_on_after(
-                                _DATA_PATH_HEALTH_POLL_SECONDS
-                            ) as poll:
-                                try:
-                                    chunk = await token_chunks.receive()
-                                except (EndOfStream, ClosedResourceError):
-                                    return  # producer closed normally
-                            if poll.cancelled_caught:
-                                # A frame can arrive as the poll is cancelled.
-                                # Prefer that buffered output/terminal to a new
-                                # inference from a resource sample.
-                                try:
-                                    chunk = token_chunks.receive_nowait()
-                                except WouldBlock:
-                                    failure_message = (
-                                        self._required_text_data_path_error(command_id)
-                                    )
-                                    if failure_message is not None:
-                                        break
-                                except (EndOfStream, ClosedResourceError):
-                                    return
-                    if scope.cancelled_caught:
-                        self._data_plane_observer.record_idle_timeout()
-                        failure_message = (
-                            "Stream stalled: no output for "
-                            f"{_STREAM_IDLE_TIMEOUT_SECONDS:g}s; the response "
-                            "may be incomplete."
-                        )
+                    if chunk is None:
+                        with anyio.move_on_after(delay) as scope:
+                            while chunk is None:
+                                with anyio.move_on_after(
+                                    _DATA_PATH_HEALTH_POLL_SECONDS
+                                ) as poll:
+                                    try:
+                                        chunk = await token_chunks.receive()
+                                    except (EndOfStream, ClosedResourceError):
+                                        return  # producer closed normally
+                                if poll.cancelled_caught:
+                                    # A frame can arrive as the poll is cancelled.
+                                    # Prefer that buffered output/terminal to a new
+                                    # inference from a resource sample.
+                                    try:
+                                        chunk = token_chunks.receive_nowait()
+                                    except WouldBlock:
+                                        failure_message = (
+                                            self._required_text_data_path_error(
+                                                command_id
+                                            )
+                                        )
+                                        if failure_message is not None:
+                                            break
+                                    except (EndOfStream, ClosedResourceError):
+                                        return
+                        if scope.cancelled_caught:
+                            self._data_plane_observer.record_idle_timeout()
+                            failure_message = (
+                                "Stream stalled: no output for "
+                                f"{_STREAM_IDLE_TIMEOUT_SECONDS:g}s; the response "
+                                "may be incomplete."
+                            )
                     if failure_message is not None:
                         # Both known isolation and a mid-stream idle stall must
                         # distinguish the master's task status (#298 review):
@@ -7205,39 +7605,49 @@ class API:
                 ]
                 for node_id, entries in effective_downloads.items()
             }
-        payload["nodeMemory"] = {
-            str(node_id): usage.model_dump(mode="json", by_alias=True)
-            for node_id, usage in self._telemetry_view.node_memory.items()
-            if node_id in live
-        }
-        payload["nodeSystem"] = {
-            str(node_id): profile.model_dump(mode="json", by_alias=True)
-            for node_id, profile in self._telemetry_view.node_system.items()
-            if node_id in live
-        }
-        payload["nodeResources"] = {
-            str(node_id): resources.model_dump(mode="json", by_alias=True)
-            for node_id, resources in self._telemetry_view.node_resources.items()
-            if node_id in live
-        }
+
+        def _dump_telemetry_map(
+            cache_key: str,
+            source: Mapping[NodeId, BaseModel],
+        ) -> dict[str, dict[str, object]]:
+            bucket = self._cached_telemetry_dumps.setdefault(cache_key, {})
+            out: dict[str, dict[str, object]] = {}
+            for node_id, model in source.items():
+                if node_id not in live:
+                    continue
+                cached = bucket.get(node_id)
+                if cached is not None and cached[0] is model:
+                    out[str(node_id)] = cached[1]
+                else:
+                    dumped = model.model_dump(mode="json", by_alias=True)
+                    bucket[node_id] = (model, dumped)
+                    out[str(node_id)] = dumped
+            if len(bucket) > len(live):
+                for stale_id in [nid for nid in bucket if nid not in live]:
+                    bucket.pop(stale_id, None)
+            return out
+
+        payload["nodeMemory"] = _dump_telemetry_map(
+            "nodeMemory", self._telemetry_view.node_memory
+        )
+        payload["nodeSystem"] = _dump_telemetry_map(
+            "nodeSystem", self._telemetry_view.node_system
+        )
+        payload["nodeResources"] = _dump_telemetry_map(
+            "nodeResources", self._telemetry_view.node_resources
+        )
         # Observational readings moved to telemetry in #279 slice 3; merge them
         # back under their original camelCase keys so the dashboard wire shape is
         # unchanged.
-        payload["nodeIdentities"] = {
-            str(node_id): identity.model_dump(mode="json", by_alias=True)
-            for node_id, identity in self._telemetry_view.node_identities.items()
-            if node_id in live
-        }
-        payload["nodeDisk"] = {
-            str(node_id): disk.model_dump(mode="json", by_alias=True)
-            for node_id, disk in self._telemetry_view.node_disk.items()
-            if node_id in live
-        }
-        payload["nodeRdmaCtl"] = {
-            str(node_id): status.model_dump(mode="json", by_alias=True)
-            for node_id, status in self._telemetry_view.node_rdma_ctl.items()
-            if node_id in live
-        }
+        payload["nodeIdentities"] = _dump_telemetry_map(
+            "nodeIdentities", self._telemetry_view.node_identities
+        )
+        payload["nodeDisk"] = _dump_telemetry_map(
+            "nodeDisk", self._telemetry_view.node_disk
+        )
+        payload["nodeRdmaCtl"] = _dump_telemetry_map(
+            "nodeRdmaCtl", self._telemetry_view.node_rdma_ctl
+        )
         # Extension-advertised capability tags (fabric-citizenship): the light
         # discovery layer, made operator-visible. Full descriptors are fetched
         # via GET /v1/capabilities, not carried here.
@@ -8040,7 +8450,9 @@ class API:
                 if h in self._sent_image_hashes:
                     cached_hashes[idx] = h
                 else:
-                    self._sent_image_hashes.add(h)
+                    self._sent_image_hashes[h] = None
+                    if len(self._sent_image_hashes) > 4096:
+                        self._sent_image_hashes.pop(next(iter(self._sent_image_hashes)))
                     new_images.append((idx, img))
         else:
             # The worker cache is local, in-memory, and not placement-aware. Sending
@@ -8433,17 +8845,36 @@ class API:
             return fallback_card
         return None
 
-    async def _validate_image_model(self, model: ModelId) -> ModelId:
-        """Validate model exists and return resolved model ID.
+    async def _validate_image_model(
+        self,
+        model: ModelId,
+        task: Literal[ModelTask.TextToImage, ModelTask.ImageToImage],
+        target_instance_id: InstanceId | None = None,
+    ) -> ModelId:
+        """Validate that a running model does ``task`` and return its resolved ID.
 
-        Raises HTTPException 404 if no instance is found for the model.
+        Raises HTTPException 400 for a model that does not do it, which would
+        otherwise stop its runner for everyone, and 404 when it is not running.
         """
         model_card = await self._load_authorized_model_card(model)
         resolved_model = model_card.model_id
-        if not any(
-            instance.shard_assignments.model_id == resolved_model
+        mounted = [
+            self._model_card_for_instance(instance) or model_card
             for instance in self.state.instances.values()
-        ):
+            if instance.shard_assignments.model_id == resolved_model
+            and target_instance_id in (None, instance.instance_id)
+        ]
+        # A running model keeps the card it started with. Without a target the
+        # request can go to any of them.
+        if any(task not in card.tasks for card in mounted or [model_card]):
+            action = (
+                "make images" if task is ModelTask.TextToImage else "edit images"
+            )
+            raise HTTPException(
+                status_code=400,
+                detail=f"Model {resolved_model} does not {action}",
+            )
+        if not mounted:
             await self._trigger_notify_user_to_download_model(resolved_model)
             raise HTTPException(
                 status_code=404, detail=f"No instance found for model {resolved_model}"
@@ -8896,14 +9327,165 @@ class API:
         """Apply the existing operator boundary to private preservation controls."""
         cls._require_operator_mutation(request)
 
-    def set_preservation_provider(self, provider: HostProvider | None) -> None:
-        """Bind preservation to the actual local owner after config convergence."""
-        self._preservation_provider = provider
+    def set_library(self, library: LibraryAccess | None) -> None:
+        """Bind the Library as this node sees it, or ``None`` without one."""
+        self._library = library
+
+    def bind_library_host(self, host: LibraryHost) -> None:
+        """Join this node's Library service to the cluster's shared choice."""
+        host.remote_store = PeerModelStore(
+            self.node_id,
+            self._artifact_exports,
+            client=lambda: self._store_client,
+            host=self._remote_model_store,
+        )
+        self._library_cluster = LibraryCluster(
+            host,
+            self.node_id,
+            self._telemetry_view,
+            members=lambda: self.state.topology.list_nodes(),
+            peer_url=self._preservation_peer_url_for,
+            publish=self._publish_library,
+            exports=self._artifact_exports,
+        )
+        self.set_library(self._library_cluster)
+
+    async def _library_holder_url(self, node_id: NodeId) -> str | None:
+        """Return a peer's address when it is the Library's computer."""
+        if self._library_cluster is None:
+            return None
+        return await self._library_cluster.holder_url(node_id)
+
+    async def _remote_model_store(self) -> tuple[NodeId, str] | None:
+        """Find the connected node that hosts the cluster's Model Store."""
+        members = set(self.state.topology.list_nodes())
+        hosts = [
+            node_id
+            for node_id, reading in (
+                self._telemetry_view.node_artifact_inventories.items()
+            )
+            if reading.store_host and node_id != self.node_id and node_id in members
+        ]
+        if len(hosts) != 1:
+            return None
+        url = await self._preservation_peer_url_for(hosts[0])
+        return None if url is None else (hosts[0], url)
+
+    async def _publish_library(self, reading: NodeLibrary) -> None:
+        """Announce which Library this node holds and remembers."""
+        if self._telemetry_sender is not None:
+            await self._telemetry_sender.send(
+                NodeTelemetry(node_id=self.node_id, info=reading)
+            )
+
+    def holds_library(self) -> bool:
+        """Return whether this node is the Library's current computer."""
+        return self._library is not None and self._library.holds_library
+
+    def set_model_store(self, store: ModelStore | None) -> None:
+        """Bind the Model Store this node hosts, or ``None`` when another does."""
+        self._model_store = store
+
+    def local_model_store(self) -> ModelStore | None:
+        """Return the Model Store this node hosts for the current configuration."""
+        store = self._model_store
+        configured = (
+            self._store_client.local_store_path
+            if self._store_client is not None
+            else None
+        )
+        if (
+            store is None
+            or configured is None
+            or configured.absolute() != store.store_path.absolute()
+        ):
+            return None
+        return store
+
+    async def model_store_entries(self) -> list[dict[str, object]] | None:
+        """Read the cluster's Model Store registry, or ``None`` without an answer."""
+        if self._store_client is None:
+            return None
+        try:
+            return await self._store_client.fetch_registry(
+                include_unavailable=True, raise_on_error=True
+            )
+        except Exception as error:  # noqa: BLE001 - any failure means "unknown"
+            logger.debug(f"Model Store registry unavailable for Sovereign: {error}")
+            return None
+
+    async def managed_library_home(self) -> Path | None:
+        """Return the managed Library this node holds, if any."""
+        if not self.holds_library():
+            return None
+        try:
+            host = await self.preservation_host()
+        except (OSError, ValueError):
+            return None
+        return await host.find.library_home()
+
+    async def library_source(
+        self, artifact_model_id: str, card: ModelCard
+    ) -> LibraryTransfer | None:
+        """Find an approved Sovereign Library copy on this node or a reachable peer.
+
+        Args:
+            artifact_model_id: Alias of the model, or of one of its companions.
+            card: Approved card of the model that owns the artifact.
+
+        Returns:
+            Authorized access to the copy, or ``None`` when no Library has it.
+        """
+        placement_id = placement_identity(card)
+        if placement_id is None or card.artifact_bundle is None:
+            return None
+        if self._sovereign is not None:
+            local = await self._sovereign.export(artifact_model_id, placement_id)
+            if local is not None:
+                return LocalLibraryTransfer(local)
+        peers = await self._reachable_peer_api_urls(fail_fast=True)
+        return await find_peer_library(
+            peers.values(),
+            LibraryExportRequest(
+                artifact_model_id=artifact_model_id,
+                placement_id=placement_id,
+                target_node_id=str(self.node_id),
+            ),
+        )
+
+    async def create_library_export(
+        self, payload: LibraryExportRequest, request: Request
+    ) -> LibraryExportResponse:
+        """Let one cluster node read an approved copy from this node's Library."""
+        self._require_artifact_export_target(request, payload.target_node_id)
+        export = (
+            await self._sovereign.export(
+                payload.artifact_model_id, payload.placement_id
+            )
+            if self._sovereign is not None
+            else None
+        )
+        if export is None:
+            raise HTTPException(status_code=404, detail="Library copy not found")
+        try:
+            grant = await to_thread.run_sync(
+                lambda: self._artifact_exports.issue_files(
+                    export.files(),
+                    target_node_id=payload.target_node_id,
+                    authorized=export.authorized,
+                    lifetime_seconds=LIBRARY_EXPORT_SECONDS,
+                )
+            )
+        except (OSError, ValueError) as error:
+            raise HTTPException(
+                status_code=409, detail="Library copy unavailable"
+            ) from error
+        return LibraryExportResponse(capability_token=grant.token, offer=export.offer)
 
     async def _preservation_peer_url_for(self, node_id: NodeId) -> str | None:
-        """Resolve the store host on an address its operator boundary admits.
+        """Resolve a node on an address its operator boundary admits.
 
-        The store host checks a forwarded request like any operator mutation:
+        That node checks a forwarded request like any operator mutation:
         a direct peer on a private LAN or CGNAT address. A Thunderbolt
         link-local or private IPv6 route would be refused there, so only
         addresses of the admitted classes are probed; the request then
@@ -8922,58 +9504,14 @@ class API:
         return f"http://{host}:52415"
 
     async def _preservation_forward_url(self) -> str | None:
-        """Return the store host's API URL when preservation runs elsewhere.
-
-        ``None`` keeps a request local: this node has its own owner, or no
-        other node reports owning the canonical store (the local route then
-        answers ``configure_model_store_on_this_host`` as before). The store
-        host is the node whose own artifact-inventory telemetry says it owns
-        the canonical store, never a guess from configured names. A resolved
-        address is reused for 30 seconds so page polling does not probe the
-        fabric on every request.
-        """
-        if self._preservation_provider is not None:
-            return None
-        hosts = sorted(
-            (
-                node_id
-                for node_id, reading in (
-                    self._telemetry_view.node_artifact_inventories.items()
-                )
-                if reading.store_host and node_id != self.node_id
-            ),
-            key=str,
-        )
-        if len(hosts) != 1:
-            return None
-        store_host = hosts[0]
-        cached = self._preservation_forward_cache
-        now = time.monotonic()
-        if cached is not None and cached[0] == store_host and cached[2] > now:
-            return cached[1]
-        base_url = await self._preservation_peer_url_for(store_host)
-        if base_url is None:
-            self._preservation_forward_cache = None
-            raise StoreHostUnreachableError(str(store_host))
-        self._preservation_forward_cache = (store_host, base_url, now + 30.0)
-        return base_url
+        """Return the Library computer's API URL, or ``None`` to answer here."""
+        return None if self._library is None else await self._library.forward_url()
 
     async def preservation_host(self) -> PreservationHost:
-        """Refuse absent or stale owners before accepting private controls/effects."""
-        if self._preservation_provider is None:
-            raise PreservationHostError("configure_model_store_on_this_host")
-        owner = await self._preservation_provider()
-        configured = (
-            self._store_client.local_store_path
-            if self._store_client is not None
-            else None
-        )
-        if (
-            configured is None
-            or configured.absolute() != owner.store.store_path.absolute()
-        ):
-            raise PreservationHostError("store_configuration_changed_restart_required")
-        return owner
+        """Open the Library here, or refuse with the reason it is not here."""
+        if self._library is None:
+            raise PreservationHostError("library_host_unreachable")
+        return await self._library.owner()
 
     def set_model_store_runtime(
         self,
@@ -10144,6 +10682,34 @@ class API:
 
         if node_id == self.node_id:
             opened = await self._dispatch_capability_stream(call)
+        elif self._peer_supports_provider_rpc(node_id):
+            exchange = await self._send_provider_rpc(
+                node_id,
+                "stream_open",
+                call.model_dump(mode="json"),
+                timeout_seconds=requested_timeout + 5.0,
+            )
+            if exchange.response is not None:
+                try:
+                    opened = CapabilityResult.model_validate(exchange.response.payload)
+                except ValidationError as exc:
+                    opened = call_failure(
+                        call_id,
+                        "unreachable",
+                        f"stream open to {node_id} returned invalid result: {exc}",
+                    )
+            elif exchange.timed_out:
+                opened = call_failure(
+                    call_id,
+                    "timeout",
+                    f"stream open to {node_id} timed out over provider RPC",
+                )
+            else:
+                opened = call_failure(
+                    call_id,
+                    "unreachable",
+                    f"stream open to {node_id} failed over provider RPC",
+                )
         else:
             base_url: str | None = None
             with anyio.move_on_after(requested_timeout) as lookup_scope:
@@ -10404,6 +10970,24 @@ class API:
             if require_confirmation and not result.ok:
                 raise OSError("Provider cancellation was not confirmed")
             return
+        target_node = NodeId(call.target_node)
+        if self._peer_supports_provider_rpc(target_node):
+            exchange = await self._send_provider_rpc(
+                target_node,
+                "stream_cancel",
+                request.model_dump(mode="json"),
+                timeout_seconds=2.0,
+            )
+            if require_confirmation:
+                if exchange.response is None:
+                    raise OSError("Provider cancellation was not confirmed")
+                try:
+                    result = CapabilityResult.model_validate(exchange.response.payload)
+                except ValidationError:
+                    raise OSError("Provider cancellation was not confirmed") from None
+                if result.call_id != call.call_id or not result.ok:
+                    raise OSError("Provider cancellation was not confirmed")
+            return
         try:
             with anyio.fail_after(2.0):
                 base_url = await self._peer_api_url_for(NodeId(call.target_node))
@@ -10534,6 +11118,33 @@ class API:
 
         if node_id == self.node_id:
             return await self._dispatch_capability_call(call)
+        if self._peer_supports_provider_rpc(node_id):
+            exchange = await self._send_provider_rpc(
+                node_id,
+                "call",
+                call.model_dump(mode="json"),
+                timeout_seconds=requested_timeout + 5.0,
+            )
+            if exchange.response is not None:
+                try:
+                    return CapabilityResult.model_validate(exchange.response.payload)
+                except ValidationError as exc:
+                    return call_failure(
+                        call.call_id,
+                        "unreachable",
+                        f"call to {node_id} returned invalid result: {exc}",
+                    )
+            if exchange.timed_out:
+                return call_failure(
+                    call.call_id,
+                    "timeout",
+                    f"call to {node_id} timed out over provider RPC",
+                )
+            return call_failure(
+                call.call_id,
+                "unreachable",
+                f"call to {node_id} failed over provider RPC",
+            )
         # One budget clock spans the WHOLE remote call (#513): target
         # resolution consumes from the same deadline the provider gets, so the
         # caller can never wait materially longer than it asked for (the old
@@ -10637,6 +11248,8 @@ class API:
             if self._extensions is None:
                 return ()
             return self._extensions.capability_descriptors
+        if self._peer_supports_provider_rpc(node_id):
+            return await self._describe_node_capabilities_via_rpc(node_id)
         peer_urls = await self._reachable_peer_api_urls()
         base_url = peer_urls.get(str(node_id))
         if base_url is None:
@@ -10840,7 +11453,9 @@ class API:
         """
         payload = payload.model_copy(
             update={
-                "model": await self._validate_image_model(ModelId(payload.model)),
+                "model": await self._validate_image_model(
+                    ModelId(payload.model), ModelTask.TextToImage, target_instance_id
+                ),
                 "advanced_params": _ensure_seed(payload.advanced_params),
             }
         )
@@ -11199,7 +11814,9 @@ class API:
     ) -> BenchImageGenerationResponse:
         payload = payload.model_copy(
             update={
-                "model": await self._validate_image_model(ModelId(payload.model)),
+                "model": await self._validate_image_model(
+                    ModelId(payload.model), ModelTask.TextToImage
+                ),
                 "stream": False,
                 "partial_images": 0,
                 "advanced_params": _ensure_seed(payload.advanced_params),
@@ -11243,7 +11860,9 @@ class API:
         advanced_params: AdvancedImageParams | None,
     ) -> ImageEdits:
         """Prepare and send an image edits command with chunked image upload."""
-        resolved_model = await self._validate_image_model(model)
+        resolved_model = await self._validate_image_model(
+            model, ModelTask.ImageToImage
+        )
         advanced_params = _ensure_seed(advanced_params)
 
         uploads = image if isinstance(image, list) else [image]
@@ -11610,7 +12229,7 @@ class API:
     ) -> OllamaChatResponse | StreamingResponse:
         """Ollama Chat API — accepts JSON regardless of Content-Type."""
         body = await request.body()
-        payload = OllamaChatRequest.model_validate_json(body)
+        payload = OllamaChatRequest.model_validate_json(_clean_json_body(body))
         resolved_model = await self._resolve_and_validate_text_model(payload.model)
         model_card = await self._get_running_model_card(resolved_model)
         task_params = ollama_request_to_text_generation(
@@ -11655,7 +12274,9 @@ class API:
     ) -> OllamaGenerateResponse | StreamingResponse:
         """Ollama Generate API — accepts JSON regardless of Content-Type."""
         body = await request.body()
-        payload = OllamaGenerateRequest.model_validate_json(body)
+        payload = OllamaGenerateRequest.model_validate_json(
+            _clean_json_body(body)
+        )
         resolved_model = await self._resolve_and_validate_text_model(payload.model)
         model_card = await self._get_running_model_card(resolved_model)
         task_params = ollama_generate_request_to_text_generation(
@@ -11885,6 +12506,8 @@ class API:
         card: "ModelCard",
         approved_remote_code_card_ids: frozenset[str] | None = None,
         installed_record: InstalledCardRecord | None = None,
+        *,
+        resolve_installed: bool = True,
     ) -> ModelListModel:
         """Build the public model-list representation for one model card.
 
@@ -11895,12 +12518,15 @@ class API:
             installed_record: Authoritative central-store generation when one
                 exists. When omitted, the node-local installed-card cache keeps
                 air-gapped and store-unreachable operation self-describing.
+            resolve_installed: False for an Add response that must identify
+                exactly the new card even when an older copy is installed.
 
         Returns:
             The public catalog projection for ``card``.
         """
         catalog_card = card
-        card, installed_record = API._effective_model_card(card, installed_record)
+        if resolve_installed:
+            card, installed_record = API._effective_model_card(card, installed_record)
         remote_code_approval_required = remote_code_execution_requires_approval(card)
         if remote_code_approval_required and approved_remote_code_card_ids is None:
             approved_remote_code_card_ids = approved_remote_code_identities()
@@ -13127,7 +13753,9 @@ class API:
         )
         await self._wait_for_exact_custom_card_convergence(card, mutation.command_id)
 
-        return self._model_list_entry(card.model_copy(update={"is_custom": True}))
+        return self._model_list_entry(
+            card.model_copy(update={"is_custom": True}), resolve_installed=False
+        )
 
     async def add_exact_custom_model_card(
         self, payload: AddExactCustomModelCardParams, request: Request
@@ -13472,6 +14100,7 @@ class API:
                 # it is NOT re-spawned by reset().
                 tg.start_soon(self._apply_data)
                 tg.start_soon(self._apply_provider_data)
+                tg.start_soon(self._apply_provider_rpc)
                 tg.start_soon(self._apply_realtime_audio_transport)
                 tg.start_soon(self._apply_speech_media_transport)
                 tg.start_soon(self._apply_trace_data)
@@ -13499,6 +14128,10 @@ class API:
                 # Opt-in field telemetry: consent-gated, fail-silent, bounded.
                 tg.start_soon(self._field_telemetry.flush_loop)
                 tg.start_soon(self._store_reconciliation_loop)
+                if self._sovereign is not None:
+                    tg.start_soon(self._sovereign.run)
+                if self._library_cluster is not None:
+                    tg.start_soon(self._library_cluster.run)
                 print_startup_banner(self.port)
                 tg.start_soon(self.run_api, shutdown_ev)
                 tg.start_soon(self._prime_tailscale_self_host_name)
@@ -14052,6 +14685,337 @@ class API:
                     if state.input_stream is not None:
                         self._schedule_provider_input_close(state.input_stream)
                     state.output_sender.close()
+
+    def _cache_remote_descriptors(
+        self,
+        node_id: NodeId,
+        revision: str,
+        descriptors: tuple[CapabilityDescriptor, ...],
+    ) -> None:
+        """Store or refresh one peer's cached descriptors under the LRU bound."""
+        self._remote_descriptor_cache[node_id] = (revision, descriptors)
+        self._remote_descriptor_cache.move_to_end(node_id)
+        while len(self._remote_descriptor_cache) > _MAX_REMOTE_DESCRIPTOR_CACHE_ENTRIES:
+            self._remote_descriptor_cache.popitem(last=False)
+
+    async def _describe_node_capabilities_via_rpc(
+        self, node_id: NodeId
+    ) -> tuple[CapabilityDescriptor, ...]:
+        """Fetch (and paginate if needed) a peer's descriptors over ``PROVIDER_RPC``."""
+        cached = self._remote_descriptor_cache.get(node_id)
+        parsed_descriptors: list[CapabilityDescriptor] = []
+        offset = 0
+        expected_rev: str | None = None
+        restarted = False
+        use_if_none_match = cached is not None
+
+        for _ in range(MAX_DESCRIBE_PAGES):
+            request_payload: dict[str, object] = {}
+            if offset > 0:
+                request_payload["offset"] = offset
+            elif use_if_none_match and cached is not None:
+                request_payload["if_none_match"] = cached[0]
+
+            exchange = await self._send_provider_rpc(
+                node_id,
+                "describe",
+                request_payload,
+                timeout_seconds=10.0,
+            )
+            if exchange.response is None:
+                logger.warning(
+                    f"describe_node: peer {node_id} provider RPC describe failed"
+                )
+                return ()
+            rpc_payload = exchange.response.payload
+            returned_rev = rpc_payload.get("descriptors_revision")
+            rev_str = (
+                returned_rev if isinstance(returned_rev, str) and returned_rev else None
+            )
+            if offset == 0 and rpc_payload.get("not_modified") is True:
+                if cached is not None and (rev_str is None or rev_str == cached[0]):
+                    self._cache_remote_descriptors(node_id, cached[0], cached[1])
+                    return cached[1]
+                self._remote_descriptor_cache.pop(node_id, None)
+                return ()
+
+            if expected_rev is None:
+                expected_rev = rev_str
+            elif rev_str is not None and rev_str != expected_rev:
+                if restarted:
+                    logger.warning(
+                        f"describe_node: peer {node_id} descriptors kept drifting "
+                        f"during pagination"
+                    )
+                    return ()
+                restarted = True
+                use_if_none_match = False
+                offset = 0
+                expected_rev = None
+                parsed_descriptors.clear()
+                continue
+
+            raw_rpc_descriptors = rpc_payload.get("capabilities")
+            if not isinstance(raw_rpc_descriptors, list):
+                return ()
+            for entry in cast("list[object]", raw_rpc_descriptors):
+                try:
+                    parsed_descriptors.append(
+                        CapabilityDescriptor.model_validate(entry)
+                    )
+                except ValidationError as exc:
+                    logger.warning(
+                        f"describe_node: peer {node_id} returned an invalid "
+                        f"capability descriptor; skipping it: {exc}"
+                    )
+
+            raw_next = rpc_payload.get("next_offset")
+            if (
+                isinstance(raw_next, int)
+                and not isinstance(raw_next, bool)
+                and raw_next > offset
+            ):
+                offset = raw_next
+                continue
+
+            descriptor_tuple = tuple(parsed_descriptors)
+            revision = expected_rev or descriptors_bundle_revision(descriptor_tuple)
+            self._cache_remote_descriptors(node_id, revision, descriptor_tuple)
+            return descriptor_tuple
+
+        logger.warning(
+            f"describe_node: peer {node_id} exceeded {MAX_DESCRIBE_PAGES} describe pages"
+        )
+        return ()
+
+    def _peer_supports_provider_rpc(self, node_id: NodeId) -> bool:
+        """Return whether ``node_id`` can be reached via unicast Zenoh ``PROVIDER_RPC``."""
+        if (
+            not self._data_plane_zenoh
+            or self._provider_rpc_sender is None
+            or self._provider_rpc_receiver is None
+        ):
+            return False
+        resources = self._telemetry_view.node_resources.get(node_id)
+        if resources is None:
+            return False
+        return (
+            resources.data_transport == "zenoh"
+            and PROVIDER_RPC_ZENOH in resources.hardware_classes
+        )
+
+    async def _send_provider_rpc(
+        self,
+        target_node: NodeId,
+        verb: ProviderRpcVerb,
+        payload: dict[str, object],
+        *,
+        timeout_seconds: float,
+    ) -> _ProviderRpcExchange:
+        """Send one unicast ``PROVIDER_RPC`` request and await its correlated reply."""
+        if self._provider_rpc_sender is None or self._provider_rpc_receiver is None:
+            return _ProviderRpcExchange(response=None, timed_out=False)
+        rpc_id = str(uuid4())
+        pending = _PendingProviderRpc(
+            expected_source=target_node,
+            expected_verb=verb,
+            event=anyio.Event(),
+        )
+        self._pending_provider_rpcs[rpc_id] = pending
+        packet = ProviderRpcPacket(
+            target_node=target_node,
+            source_node=self.node_id,
+            rpc_id=rpc_id,
+            kind="request",
+            verb=verb,
+            payload=payload,
+        )
+        try:
+            with anyio.move_on_after(timeout_seconds) as scope:
+                await self._provider_rpc_sender.send(packet)
+                await pending.event.wait()
+            return _ProviderRpcExchange(
+                response=pending.response,
+                timed_out=scope.cancelled_caught and pending.response is None,
+            )
+        except (BrokenResourceError, ClosedResourceError, ValueError):
+            return _ProviderRpcExchange(response=None, timed_out=False)
+        finally:
+            self._pending_provider_rpcs.pop(rpc_id, None)
+
+    async def _apply_provider_rpc(self) -> None:
+        """Dispatch inbound unicast ``PROVIDER_RPC`` requests and correlate replies."""
+        if self._provider_rpc_receiver is None:
+            return
+        with self._provider_rpc_receiver as packets:
+            async for packet in packets:
+                if packet.target_node != self.node_id:
+                    continue
+                if packet.kind == "response":
+                    pending = self._pending_provider_rpcs.get(packet.rpc_id)
+                    if (
+                        pending is not None
+                        and packet.source_node == pending.expected_source
+                        and packet.verb == pending.expected_verb
+                    ):
+                        pending.response = packet
+                        pending.event.set()
+                    continue
+                if self._active_provider_rpcs >= _MAX_CONCURRENT_PROVIDER_RPCS:
+                    logger.warning(
+                        f"Dropping provider RPC {packet.verb} from "
+                        f"{packet.source_node}: concurrency bound "
+                        f"({_MAX_CONCURRENT_PROVIDER_RPCS}) reached"
+                    )
+                    continue
+                self._active_provider_rpcs += 1
+                try:
+                    self._tg.start_soon(self._handle_provider_rpc_request, packet)
+                except RuntimeError:
+                    self._active_provider_rpcs -= 1
+
+    async def _handle_provider_rpc_request(self, packet: ProviderRpcPacket) -> None:
+        """Serve one inbound ``PROVIDER_RPC`` request and unicast its reply."""
+        try:
+            if self._provider_rpc_sender is None:
+                return
+            response_payload: dict[str, object]
+            if packet.verb == "describe":
+                descriptors = (
+                    self._extensions.capability_descriptors
+                    if self._extensions is not None
+                    else ()
+                )
+                bundle_rev = descriptors_bundle_revision(descriptors)
+                raw_offset = packet.payload.get("offset", 0)
+                offset = (
+                    raw_offset
+                    if isinstance(raw_offset, int)
+                    and not isinstance(raw_offset, bool)
+                    and raw_offset >= 0
+                    else 0
+                )
+                if_none_match = packet.payload.get("if_none_match")
+                if (
+                    offset == 0
+                    and isinstance(if_none_match, str)
+                    and if_none_match == bundle_rev
+                ):
+                    response_payload = {
+                        "node_id": str(self.node_id),
+                        "descriptors_revision": bundle_rev,
+                        "not_modified": True,
+                    }
+                else:
+                    page_caps: list[dict[str, object]] = []
+                    page_revs: dict[str, str] = {}
+                    page_bytes = 0
+                    next_offset: int | None = None
+                    single_cap_limit = MAX_PROVIDER_RPC_BYTES - 16_384
+                    for index in range(offset, len(descriptors)):
+                        descriptor = descriptors[index]
+                        dumped = descriptor.model_dump(mode="json")
+                        entry_bytes = len(
+                            json.dumps(
+                                dumped, separators=(",", ":"), allow_nan=False
+                            ).encode("utf-8")
+                        )
+                        if entry_bytes > single_cap_limit:
+                            logger.warning(
+                                f"Skipping oversized capability descriptor "
+                                f"{descriptor.qualified_id} ({entry_bytes} bytes)"
+                            )
+                            continue
+                        if (
+                            page_caps
+                            and page_bytes + entry_bytes > MAX_DESCRIBE_PAGE_BYTES
+                        ):
+                            next_offset = index
+                            break
+                        page_caps.append(dumped)
+                        page_revs[descriptor.qualified_id] = descriptor_revision(
+                            descriptor
+                        )
+                        page_bytes += entry_bytes
+                    response_payload = {
+                        "node_id": str(self.node_id),
+                        "descriptors_revision": bundle_rev,
+                        "not_modified": False,
+                        "capabilities": page_caps,
+                        "revisions": page_revs,
+                        "next_offset": next_offset,
+                    }
+            elif packet.verb in ("call", "stream_open"):
+                raw_call_id = packet.payload.get("call_id")
+                fallback_id = (
+                    raw_call_id
+                    if isinstance(raw_call_id, str) and raw_call_id
+                    else packet.rpc_id
+                )
+                try:
+                    call = CapabilityCall.model_validate(packet.payload)
+                except ValidationError as exc:
+                    result = call_failure(
+                        fallback_id,
+                        "invalid_payload",
+                        f"invalid capability call envelope: {exc}",
+                    )
+                else:
+                    if call.caller_node != str(packet.source_node):
+                        result = call_failure(
+                            call.call_id,
+                            "invalid_payload",
+                            f"caller_node {call.caller_node} does not match "
+                            f"RPC source {packet.source_node}",
+                        )
+                    elif packet.verb == "call":
+                        result = await self.serve_capability_call(call)
+                    else:
+                        result = await self.serve_capability_stream(call)
+                response_payload = result.model_dump(mode="json")
+            elif packet.verb == "stream_cancel":
+                raw_call_id = packet.payload.get("call_id")
+                fallback_id = (
+                    raw_call_id
+                    if isinstance(raw_call_id, str) and raw_call_id
+                    else packet.rpc_id
+                )
+                try:
+                    cancel_req = CapabilityStreamCancel.model_validate(packet.payload)
+                except ValidationError as exc:
+                    result = call_failure(
+                        fallback_id,
+                        "invalid_payload",
+                        f"invalid stream cancel envelope: {exc}",
+                    )
+                else:
+                    if cancel_req.caller_node != str(packet.source_node):
+                        result = call_failure(
+                            cancel_req.call_id,
+                            "invalid_payload",
+                            f"caller_node {cancel_req.caller_node} does not match "
+                            f"RPC source {packet.source_node}",
+                        )
+                    else:
+                        result = await self.cancel_capability_stream(cancel_req)
+                response_payload = result.model_dump(mode="json")
+            else:
+                return
+            reply = ProviderRpcPacket(
+                target_node=packet.source_node,
+                source_node=self.node_id,
+                rpc_id=packet.rpc_id,
+                kind="response",
+                verb=packet.verb,
+                payload=response_payload,
+            )
+            with (
+                contextlib.suppress(BrokenResourceError, ClosedResourceError),
+                anyio.move_on_after(5.0),
+            ):
+                await self._provider_rpc_sender.send(reply)
+        finally:
+            self._active_provider_rpcs -= 1
 
     async def _apply_realtime_audio_transport(self) -> None:
         """Fail source commands when remote PCM transport rejects a stream."""
@@ -16632,10 +17596,24 @@ class API:
             await anyio.sleep(prune_interval_seconds)
 
     async def _send(
-        self, command: Command, *, expected_session: SystemId | None = None
+        self,
+        command: Command,
+        *,
+        expected_session: SystemId | None = None,
+        authorized: Callable[[], bool] | None = None,
     ) -> None:
-        while self.paused:
-            await self.paused_ev.wait()
+        while True:
+            while self.paused:
+                await self.paused_ev.wait()
+            if authorized is None:
+                break
+            # The owner can disconnect during an election. The private grant
+            # read can itself span another pause or session reset.
+            session = self._system_id
+            if not await asyncio.to_thread(authorized):
+                raise HTTPException(status_code=403, detail="sovereign_disconnected")
+            if not self.paused and session == self._system_id:
+                break
         # A session reset closes the caller's result stream. Do not dispatch
         # its command into the replacement session after an election wait.
         if expected_session is not None and self._system_id != expected_session:
@@ -16988,18 +17966,22 @@ class API:
         """
 
         reachable_by_node: dict[str, str] = {}
-        async for ip_address, node_id in check_reachable(
-            self.state.topology,
-            self.node_id,
-            self.state.node_network,
-            attempts=SWEEP_ATTEMPTS if fail_fast else REACHABILITY_ATTEMPTS,
-            timeout_seconds=SWEEP_TIMEOUT_SECONDS if fail_fast else 5.0,
-        ):
-            normalized_node_id = str(node_id)
-            if normalized_node_id in reachable_by_node:
-                continue
-            host = f"[{ip_address}]" if ":" in ip_address else ip_address
-            reachable_by_node[normalized_node_id] = f"http://{host}:52415"
+        # Close the probes here if this request is canceled mid-sweep.
+        async with contextlib.aclosing(
+            check_reachable(
+                self.state.topology,
+                self.node_id,
+                self.state.node_network,
+                attempts=SWEEP_ATTEMPTS if fail_fast else REACHABILITY_ATTEMPTS,
+                timeout_seconds=SWEEP_TIMEOUT_SECONDS if fail_fast else 5.0,
+            )
+        ) as reachable:
+            async for ip_address, node_id in reachable:
+                normalized_node_id = str(node_id)
+                if normalized_node_id in reachable_by_node:
+                    continue
+                host = f"[{ip_address}]" if ":" in ip_address else ip_address
+                reachable_by_node[normalized_node_id] = f"http://{host}:52415"
         return reachable_by_node
 
     async def _reachable_peer_trace_urls(self) -> list[str]:
@@ -20011,6 +20993,8 @@ class API:
             )
         except ValueError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
+        if grant.record is None:
+            raise HTTPException(status_code=409, detail="Artifact record unavailable")
         return ArtifactExportResponse(
             capability_token=grant.token,
             expires_at_epoch_seconds=grant.expires_at,
@@ -20067,13 +21051,19 @@ class API:
             raise HTTPException(status_code=403, detail="Missing target node binding")
         self._require_artifact_export_target(request, target_node_id)
         range_header = request.headers.get("range")
-        try:
-            authorized = self._artifact_exports.resolve(
+
+        def resolve() -> tuple[AuthorizedArtifactRead, int]:
+            found = self._artifact_exports.resolve(
                 capability_token,
                 target_node_id=target_node_id,
                 relative_path=relative_path,
                 range_header=range_header,
             )
+            return found, found.path.stat().st_size
+
+        try:
+            # A saved model can be on a network drive that has stopped answering.
+            authorized, file_size = await run_to_end(resolve)
         except PermissionError as error:
             raise HTTPException(status_code=403, detail=str(error)) from error
         except FileNotFoundError as error:
@@ -20081,9 +21071,18 @@ class API:
 
         async def stream_authorized_range() -> AsyncIterator[bytes]:
             remaining = authorized.byte_count
-            with authorized.path.open("rb") as source:
+            permitted = authorized.grant.authorized
+            checked = time.monotonic()
+            source = await run_to_end(authorized.path.open, "rb")
+            try:
                 source.seek(authorized.start_offset)
                 while remaining:
+                    # One file can take an hour to send. Stop soon after its
+                    # owner withdraws permission, not at the next request.
+                    if permitted is not None and time.monotonic() - checked >= 5:
+                        if not await to_thread.run_sync(permitted):
+                            raise RuntimeError("artifact export permission withdrawn")
+                        checked = time.monotonic()
                     chunk = await to_thread.run_sync(
                         source.read,
                         min(1024 * 1024, remaining),
@@ -20096,6 +21095,8 @@ class API:
                     # preceding ASGI send completes. Charging here preserves
                     # the unused ceiling when a connection drops mid-transfer.
                     self._artifact_exports.consume(capability_token, len(chunk))
+            finally:
+                await run_to_end(source.close)
 
         headers = {
             "Accept-Ranges": "bytes",
@@ -20106,7 +21107,7 @@ class API:
             status_code = 206
             headers["Content-Range"] = (
                 f"bytes {authorized.start_offset}-{authorized.end_offset}/"
-                f"{authorized.path.stat().st_size}"
+                f"{file_size}"
             )
         return StreamingResponse(
             stream_authorized_range(),
@@ -20213,6 +21214,8 @@ class API:
                             isinstance(identity, str)
                             and isinstance(digest, str)
                             and item.get("manifestComplete") is True
+                            # A Sovereign Library already keeps this copy.
+                            and item.get("fromLibrary") is not True
                         ):
                             if (
                                 not tombstone_metadata_valid

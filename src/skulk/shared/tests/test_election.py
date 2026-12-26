@@ -1,6 +1,6 @@
 import anyio
 import pytest
-from anyio import create_task_group, fail_after, move_on_after
+from anyio import CancelScope, create_task_group, fail_after, move_on_after
 
 from skulk.routing.connection_message import ConnectionMessage
 from skulk.shared.election import (
@@ -674,6 +674,94 @@ async def test_late_same_round_candidate_corrects_completed_result() -> None:
         tasks.cancel_scope.cancel()
 
 
+@pytest.mark.anyio
+async def test_cancelled_election_never_loses_a_change_of_master() -> None:
+    """An adopted session is always announced, even if a new round cancels it.
+
+    A result that is recorded but never announced leaves the node bound to its
+    old session for good: every later round reports the same master, so nothing
+    tells the node to follow it.
+    """
+    outbound, _outbound_receiver = channel[ElectionMessage]()
+    _inbound, inbound_receiver = channel[ElectionMessage]()
+    results, result_receiver = channel[ElectionResult]()
+    _connections, connection_receiver = channel[ConnectionMessage]()
+    _commands, command_receiver = channel[ForwarderCommand]()
+    election = Election(
+        node_id=NodeId("B"),
+        election_message_receiver=inbound_receiver,
+        election_message_sender=outbound,
+        election_result_sender=results,
+        connection_message_receiver=connection_receiver,
+        command_receiver=command_receiver,
+    )
+    winner = em(clock=3, seniority=5, node_id="Z")
+
+    # The newer round cancels this one at the first point it can be interrupted.
+    with CancelScope() as superseded:
+        superseded.cancel()
+        await election.elect(winner)
+
+    announced = result_receiver.collect()
+    if election.current_session == winner.proposed_session:
+        assert [(r.session_id, r.is_new_master) for r in announced] == [
+            (winner.proposed_session, True)
+        ]
+    else:
+        assert announced == []
+
+    await election.elect(em(clock=4, seniority=5, node_id="Z", election_clock=3))
+    announced += result_receiver.collect()
+    assert [r.is_new_master for r in announced].count(True) == 1
+
+
+@pytest.mark.anyio
+async def test_rounds_starting_together_elect_only_from_the_newest() -> None:
+    """A round replaced before it could be cancelled must not elect anyone.
+
+    Two rounds can start in the same moment, before either has registered itself
+    as the one to cancel. The older one holds only this node's own vote, so
+    letting it finish makes the node its own master beside the real one.
+    """
+    outbound, _outbound_receiver = channel[ElectionMessage]()
+    inbound, inbound_receiver = channel[ElectionMessage]()
+    results, result_receiver = channel[ElectionResult]()
+    _connections, connection_receiver = channel[ConnectionMessage]()
+    _commands, command_receiver = channel[ForwarderCommand]()
+    election = Election(
+        node_id=NodeId("B"),
+        election_message_receiver=inbound_receiver,
+        election_message_sender=outbound,
+        election_result_sender=results,
+        connection_message_receiver=connection_receiver,
+        command_receiver=command_receiver,
+    )
+    async with create_task_group() as tasks:
+        tasks.start_soon(election.run)
+        with fail_after(5):
+            await _result_for_clock(result_receiver, 0)
+            await inbound.send(em(clock=1, seniority=5, node_id="Z"))
+            await _result_for_clock(result_receiver, 1)
+
+            # Start both rounds before either task runs, as one busy pass of
+            # the event loop does.
+            own_round: list[ElectionMessage] = []
+            peer_round = [em(clock=3, seniority=5, node_id="Z", election_clock=1)]
+            election.clock = 2
+            election._candidates = own_round  # pyright: ignore[reportPrivateUsage]
+            tasks.start_soon(election._campaign, own_round, 0.1)  # pyright: ignore[reportPrivateUsage]
+            election.clock = 3
+            election._candidates = peer_round  # pyright: ignore[reportPrivateUsage]
+            tasks.start_soon(election._campaign, peer_round, 0.1)  # pyright: ignore[reportPrivateUsage]
+            await anyio.sleep(0.4)
+            masters = {
+                str(result.session_id.master_node_id)
+                for result in result_receiver.collect()
+            }
+            assert masters == {"Z"}
+        tasks.cancel_scope.cancel()
+
+
 # ---------------------------------------------------------------------------
 # Last-resort candidates (management nodes)
 # ---------------------------------------------------------------------------
@@ -862,3 +950,60 @@ async def test_established_last_resort_master_keeps_the_role() -> None:
             co_tx.close()
 
     assert election.seniority == LAST_RESORT_SENIORITY_FLOOR + 2
+
+
+@pytest.mark.anyio
+async def test_observer_only_capability_node_never_campaigns_and_follows_peer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``can_be_master=False`` node never self-elects and follows peer masters."""
+    monkeypatch.setattr("skulk.shared.election.DEFAULT_ELECTION_TIMEOUT", 0.05)
+    monkeypatch.setattr("skulk.shared.election.CONNECTION_SETTLE_DELAY", 0.01)
+
+    em_out_tx, em_out_rx = channel[ElectionMessage](8)
+    em_in_tx, em_in_rx = channel[ElectionMessage](8)
+    er_tx, er_rx = channel[ElectionResult](8)
+    cm_tx, cm_rx = channel[ConnectionMessage](8)
+    _co_tx, co_rx = channel[ForwarderCommand](8)
+    election = Election(
+        node_id=NodeId("Z-cap"),
+        election_message_receiver=em_in_rx,
+        election_message_sender=em_out_tx,
+        election_result_sender=er_tx,
+        connection_message_receiver=cm_rx,
+        command_receiver=co_rx,
+        is_candidate=False,
+        can_be_master=False,
+    )
+
+    async with create_task_group() as tg:
+        with fail_after(3):
+            tg.start_soon(election.run)
+            # Even alone and after a connection update, an observer never emits
+            # a vote and never elects itself master.
+            await cm_tx.send(
+                ConnectionMessage(node_id=NodeId("A-mgmt"), connected=True)
+            )
+            with move_on_after(0.1):
+                unexpected_vote = await em_out_rx.receive()
+                pytest.fail(f"observer must not emit votes: {unexpected_vote}")
+            with move_on_after(0.05):
+                unexpected_result = await er_rx.receive()
+                pytest.fail(
+                    f"observer must not self-elect without peers: {unexpected_result}"
+                )
+
+            # Even a last-resort peer with a lower node ID wins and is adopted.
+            peer_vote = em(
+                clock=1, seniority=LAST_RESORT_SENIORITY_FLOOR, node_id="A-mgmt"
+            )
+            await em_in_tx.send(peer_vote)
+            adopted = await _result_for_clock(er_rx, 1)
+            assert adopted.session_id.master_node_id == NodeId("A-mgmt")
+            assert adopted.is_new_master is True
+
+            with move_on_after(0.05):
+                unexpected_vote = await em_out_rx.receive()
+                pytest.fail(f"observer must not broadcast votes: {unexpected_vote}")
+
+            tg.cancel_scope.cancel()

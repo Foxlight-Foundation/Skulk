@@ -141,8 +141,17 @@ class _FakeApi:
     def refresh_config_dependent_capabilities(self) -> None:
         self._events.append("api.refresh_config_dependent_capabilities")
 
-    def set_preservation_provider(self, _provider: object) -> None:
-        """Retain the test API's supported provider seam without byte effects."""
+    def set_model_store(self, _store: object) -> None:
+        return None
+
+    async def library_source(self, _alias: str, _card: object) -> None:
+        return None
+
+    def local_model_store(self) -> None:
+        return None
+
+    def bind_library_host(self, _host: object) -> None:
+        """Accept the Library service without opening it."""
 
     def set_model_store_runtime(
         self,
@@ -280,6 +289,9 @@ async def test_election_attaches_capacity_guard_before_coordinator_start(
             return object()
 
     class NewModelStoreDownloader:
+        def set_library_source(self, _source: object) -> None:
+            return None
+
         def __init__(self, *_args: Any, **_kwargs: Any) -> None:
             pass
 

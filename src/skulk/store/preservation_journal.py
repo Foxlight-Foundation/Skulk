@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import stat
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -14,6 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import cast, final
 
+from foxlight_model_preservation import safefs
 from foxlight_model_preservation.signing import encode_record
 from pydantic import JsonValue, TypeAdapter
 
@@ -44,12 +46,13 @@ class PreservationHostError(ValueError):
 
 def secure_directory(path: Path) -> None:
     """Create or validate an owner-only local journal/custody directory."""
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = path.lstat()
+    # Windows keeps privacy in access lists, which mode bits do not show.
+    safefs.make_dir(path, parents=True, exist_ok=True)
     if (
-        not stat.S_ISDIR(info.st_mode)
-        or info.st_uid != os.getuid()
-        or info.st_mode & 0o077
+        not stat.S_ISDIR(path.lstat().st_mode)
+        or path.is_junction()
+        or not safefs.path_owned(path, follow=False)
+        or not safefs.path_private(path)
     ):
         raise PreservationHostError("unsafe_private_directory")
 
@@ -76,7 +79,11 @@ class PreservationJournal:
     """One private owner, bounded job display and permanent replay reservations."""
 
     def __init__(self, root: Path) -> None:
-        # POSIX-only module, imported at use so this module loads on Windows.
+        # A Windows client can still forward to the store owner in its cluster.
+        # Only the machine opening the local journal needs POSIX file locks.
+        if sys.platform == "win32":
+            raise PreservationHostError("preservation_requires_posix_store")
+
         import fcntl
 
         secure_directory(root)
@@ -826,6 +833,18 @@ class PreservationJournal:
                 ).fetchall(),
             )
         return tuple(PreservationCopy.model_validate_json(row[0]) for row in rows)
+
+    def location_has_copies(self, location_id: str) -> bool:
+        """Return whether any copy was recorded at an enrolled location."""
+        with self._connection() as db:
+            row = cast(
+                "tuple[int] | None",
+                db.execute(
+                    "SELECT 1 FROM copies WHERE json_extract(value,'$.location_id')=? LIMIT 1",
+                    (location_id,),
+                ).fetchone(),
+            )
+        return row is not None
 
     def reserve_discovery(self, request: DiscoveryRequest) -> tuple[DiscoveryJob, bool]:
         """Atomically retain a bounded metadata request; replay never queues work."""

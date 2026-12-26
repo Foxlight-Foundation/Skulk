@@ -18,7 +18,10 @@ vi.mock('../../i18n/tolgee', () => ({
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;
 
-async function renderChatMessages(messages: ChatMessage[]): Promise<void> {
+async function renderChatMessages(
+  messages: ChatMessage[],
+  props: Partial<React.ComponentProps<typeof ChatMessages>> = {},
+): Promise<void> {
   container = document.createElement('div');
   document.body.append(container);
   root = createRoot(container);
@@ -29,6 +32,7 @@ async function renderChatMessages(messages: ChatMessage[]): Promise<void> {
           messages={messages}
           onDelete={vi.fn()}
           onRegenerate={vi.fn()}
+          {...props}
         />
       </ThemeProvider>,
     );
@@ -67,5 +71,31 @@ describe('ChatMessages', () => {
     expect(fullMessageText).toContain('Regenerate');
     expect(fullMessageText).toContain('Delete');
     expect(responseText?.trim()).toBe('orange circle | GEM86Z');
+  });
+
+  it('surfaces a length-limit notice with Continue action when finishReason is length', async () => {
+    const onContinue = vi.fn();
+    await renderChatMessages(
+      [
+        {
+          id: 'assistant-truncated',
+          role: 'assistant',
+          content: 'def incomplete():',
+          timestamp: 0,
+          finishReason: 'length',
+        },
+      ],
+      { onContinue },
+    );
+
+    const notice = container?.querySelector('[data-testid="output-length-limit-notice"]');
+    expect(notice?.textContent).toContain('Output stopped at the token limit.');
+    const continueBtn = [...(notice?.querySelectorAll('button') ?? [])]
+      .find((btn) => btn.textContent?.includes('Continue'));
+    expect(continueBtn).toBeDefined();
+    await act(async () => {
+      continueBtn?.click();
+    });
+    expect(onContinue).toHaveBeenCalledTimes(1);
   });
 });

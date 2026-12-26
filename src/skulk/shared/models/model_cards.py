@@ -30,11 +30,9 @@ from typing import (
     final,
 )
 
-import aiofiles
 import aiofiles.os as aios
 import tomlkit
 from anyio import Path, open_file, to_thread
-from huggingface_hub import model_info
 from loguru import logger
 from packaging.version import InvalidVersion, Version
 from pydantic import (
@@ -83,8 +81,10 @@ from skulk.shared.models.registry import (
     RegistryAdvisory,
     RegistryCapabilityClaim,
     RegistryCard,
+    RegistryCardMetadata,
     RegistryCatalog,
     RegistryEngineSupportClaim,
+    StreamedCatalogCard,
     TufRegistryClient,
 )
 from skulk.shared.models.registry_gguf_metadata import RegistryGgufArtifactMetadata
@@ -99,6 +99,8 @@ from skulk.shared.version import get_skulk_version
 from skulk.utils.pydantic_ext import CamelCaseModel, FrozenModel
 
 if TYPE_CHECKING:
+    from huggingface_hub import ModelInfo
+
     from skulk.store.installed_cards import InstalledCardRecord
 
 # Revision of the machine card generator (`fetch_from_hf`). Bump whenever the
@@ -112,7 +114,8 @@ if TYPE_CHECKING:
 # whatever that generator got wrong (the fresh-fleet audit found exactly that:
 # pre-#652-fix cards forcing serial in-process llama_cpp over the served
 # engine).
-CARD_GENERATOR_REVISION: Final[int] = 4
+# Revision 6 corrects packed precision and backend selection with compiler 1.0.2.
+CARD_GENERATOR_REVISION: Final[int] = 6
 
 # kinda ugly...
 # TODO: load search path from config.toml
@@ -360,7 +363,7 @@ reports each skipped card once instead of on every pass."""
 
 
 def _warn_card_floor_once(source: str, identity: str, message: str) -> None:
-    """Log one floor skip the first time this source reports this card."""
+    """Log one card skip (a version floor or an invalid signed card) once per source."""
     key = (source, identity)
     if key in _card_floor_warnings:
         return
@@ -422,121 +425,246 @@ def _check_envelope_bundle_agreement(
         )
 
 
+def _build_registry_model_card(
+    snapshot_id: str,
+    envelope: RegistryCard,
+    metadata: RegistryCardMetadata,
+    header_evidence: RegistryGgufArtifactMetadata | None,
+    aliases: set[ModelId],
+) -> "ModelCard | None":
+    """Build one runtime card from a signed entry, or skip it with a warning.
+
+    The snapshot is authenticated as a whole, so a card whose body disagrees
+    with its envelope, fails validation, or reuses an alias an earlier card
+    already holds is a publisher fault confined to that card. It is left out
+    (the safe direction) and every other card still loads; refusing the
+    snapshot would take the whole catalog away from every node.
+
+    Args:
+        snapshot_id: Signed snapshot the entry came from.
+        envelope: The card's signed envelope.
+        metadata: The card's signed provenance metadata.
+        header_evidence: Matching signed GGUF header facts, if any.
+        aliases: Aliases already taken by earlier cards; updated on success.
+
+    Returns:
+        The runtime card, or ``None`` when it is skipped.
+    """
+    alias = ModelId(envelope.alias)
+    if alias in aliases:
+        _warn_card_floor_once(
+            "registry-invalid",
+            envelope.card_id,
+            f"signed registry card {envelope.card_id} is skipped: an earlier "
+            f"card in {snapshot_id} already uses the alias {alias}",
+        )
+        return None
+    try:
+        card = _build_registry_model_card_with_usable_evidence(
+            snapshot_id, envelope, metadata, header_evidence
+        )
+    except ValidationError as error:
+        # Card content is public signed data, so the validator's own words
+        # are safe to log; each is bounded so one card cannot flood the log.
+        problems = "; ".join(
+            f"{'.'.join(str(part) for part in item['loc']) or 'card'}: {item['msg']}"[
+                :200
+            ]
+            for item in error.errors()[:5]
+        )
+        _warn_card_floor_once(
+            "registry-invalid",
+            envelope.card_id,
+            f"signed registry card {envelope.card_id} ({alias}) is skipped: "
+            f"this build cannot validate it ({problems})",
+        )
+        return None
+    except (ValueError, TypeError, KeyError, AttributeError) as error:
+        # A malformed field can also surface as a type or lookup error from a
+        # validator that iterates or indexes it (``tasks: null``, for
+        # example). Any of these is confined to this card's signed body.
+        _warn_card_floor_once(
+            "registry-invalid",
+            envelope.card_id,
+            f"signed registry card {envelope.card_id} ({alias}) is skipped: "
+            f"{type(error).__name__}: {str(error)[:300]}",
+        )
+        return None
+    if card is not None:
+        aliases.add(alias)
+    return card
+
+
+def _build_registry_model_card_with_usable_evidence(
+    snapshot_id: str,
+    envelope: RegistryCard,
+    metadata: RegistryCardMetadata,
+    header_evidence: RegistryGgufArtifactMetadata | None,
+) -> "ModelCard | None":
+    """Build a card, discarding header facts it cannot use instead of the card.
+
+    Header facts are auxiliary evidence. When they make an otherwise valid
+    card fail (a layer count a geometry mapping refuses, for example), the
+    card is built again from its own signed body alone; only a card that
+    still fails is the card's own fault.
+    """
+    try:
+        return _build_registry_model_card_checked(
+            snapshot_id, envelope, metadata, header_evidence
+        )
+    except (ValueError, TypeError, KeyError, AttributeError):
+        if header_evidence is None:
+            raise
+    card = _build_registry_model_card_checked(snapshot_id, envelope, metadata, None)
+    _warn_card_floor_once(
+        "registry-header",
+        envelope.card_id,
+        f"signed GGUF header facts for {envelope.card_id} ({envelope.alias}) "
+        "cannot be applied; the card loads without header-derived geometry",
+    )
+    return card
+
+
+def _build_registry_model_card_checked(
+    snapshot_id: str,
+    envelope: RegistryCard,
+    metadata: RegistryCardMetadata,
+    header_evidence: RegistryGgufArtifactMetadata | None,
+) -> "ModelCard | None":
+    """Build one runtime card, raising on any integrity or validation fault.
+
+    Returns ``None`` only for the deliberate skips: vocabulary this build
+    does not know and a version floor above this release.
+    """
+    alias = ModelId(envelope.alias)
+    payload = dict(envelope.card)
+    if payload.get("source_revision") != envelope.artifact.revision:
+        raise ValueError(
+            f"registry envelope revision disagrees with card {envelope.card_id}"
+        )
+    if payload.get("gguf_file") != envelope.artifact.selected_file:
+        raise ValueError(
+            f"registry envelope file disagrees with card {envelope.card_id}"
+        )
+    if payload.get("quantization") != envelope.artifact.quantization:
+        raise ValueError(
+            f"registry envelope quantization disagrees with card {envelope.card_id}"
+        )
+    payload.update(
+        {
+            "model_id": alias,
+            "source_repository": ModelId(envelope.artifact.repository),
+            "registry_card_id": envelope.card_id,
+            "registry_snapshot_id": snapshot_id,
+            "registry_provenance": metadata.provenance,
+            "registry_architecture": metadata.architecture,
+            "registry_artifact_format": envelope.artifact.format,
+            "registry_capability_claims": metadata.capability_claims,
+            # Only cards loaded from the operator-owned custom directory
+            # receive override semantics. Signed content cannot opt itself
+            # out of registry replacement or revocation.
+            "is_custom": False,
+        }
+    )
+    payload["registry_gguf_metadata"] = header_evidence
+    if header_evidence is not None:
+        header = header_evidence.header
+        geometry = gguf_cache_geometry_from_header(
+            header.architecture,
+            header.scalars,
+            has_recurrent_layer_override=header.has_recurrent_layer_override,
+        )
+        if geometry is not None or not card_declares_cache_geometry(
+            header.architecture
+        ):
+            # The signed header facts decide wherever they resolve a layout.
+            # Qwen 4 needs facts this evidence format does not carry (the
+            # layer vector and indexer width), so its signed card declares
+            # the geometry and that declaration stands.
+            payload["gguf_cache_geometry"] = geometry
+        if geometry is not None:
+            # Repository config can omit an embedded NextN block. Exact
+            # signed header facts govern this runtime projection, while
+            # canonical card bytes and their content-derived ID stay intact.
+            payload["n_layers"] = header.scalars["block_count"]
+            if "embedding_length" in header.scalars:
+                payload["hidden_size"] = header.scalars["embedding_length"]
+            payload["num_key_value_heads"] = header.scalars["attention.head_count_kv"]
+    # Integrity before readability: the bundle agreement is checked on
+    # the raw body so it also covers a card this build then skips.
+    _check_envelope_bundle_agreement(payload, envelope)
+    try:
+        card = ModelCard.model_validate(payload)
+    except ValidationError as error:
+        if not _is_vocabulary_skew(error, payload):
+            raise
+        unknown = ", ".join(
+            ".".join(str(part) for part in item["loc"]) or "card"
+            for item in error.errors()
+        )
+        logger.warning(
+            f"signed registry card {envelope.card_id} ({alias}) carries "
+            f"vocabulary this Skulk build does not know and is skipped: "
+            f"{unknown}"
+        )
+        return None
+    floor_reason = card_requires_newer_skulk(card)
+    if floor_reason is not None:
+        _warn_card_floor_once(
+            "registry",
+            envelope.card_id,
+            f"signed registry card {envelope.card_id} is skipped: {floor_reason}",
+        )
+        return None
+    return card
+
+
+def _iter_streamed_registry_model_cards(
+    snapshot_id: str,
+    entries: Iterable[StreamedCatalogCard],
+) -> Iterator["ModelCard"]:
+    aliases: set[ModelId] = set()
+    for envelope, metadata, header_evidence in entries:
+        card = _build_registry_model_card(
+            snapshot_id, envelope, metadata, header_evidence, aliases
+        )
+        if card is not None:
+            yield card
+
+
 def iter_registry_model_cards(catalog: RegistryCatalog) -> Iterator["ModelCard"]:
     """Validate and stream :class:`ModelCard` instances from a verified catalog.
 
-    Integrity is atomic: a catalog whose envelopes and cards disagree, whose
-    metadata does not cover its card set, whose aliases collide, or whose
-    card bodies are malformed (a wrong type, a companion without its
-    immutable revision) is refused whole, because that is a corrupt,
-    tampered, or mis-signed snapshot. Vocabulary is per card: a card that
-    fails only because it carries a section or a task this build's
-    ``ModelCard`` does not know (a modality a newer registry publishes for
-    builds that predate it) is skipped with a warning, and every other card
-    still loads. Without that, the first card of a new class would take the
-    whole signed catalog away from every older node reading the feed.
+    Every check is per card. TUF authenticates the snapshot as a whole, so a
+    card that fails here (its envelope and body disagree, its body is
+    malformed, a companion lacks its immutable revision, its alias is
+    already taken, it has no provenance, or it uses vocabulary this build
+    does not know) is a publisher fault or a newer format confined to that
+    card. It is skipped with a warning and every other card still loads:
+    one bad entry must never take the whole catalog away from every node.
     """
     aliases: set[ModelId] = set()
-    card_ids = {envelope.card_id for envelope in catalog.cards}
-    if set(catalog.card_metadata) != card_ids:
-        raise ValueError("registry catalog metadata does not match its card set")
     for envelope in catalog.cards:
-        alias = ModelId(envelope.alias)
-        if alias in aliases:
-            raise ValueError(f"signed registry contains duplicate alias {alias}")
-        aliases.add(alias)
-        payload = dict(envelope.card)
-        if payload.get("source_revision") != envelope.artifact.revision:
-            raise ValueError(
-                f"registry envelope revision disagrees with card {envelope.card_id}"
-            )
-        if payload.get("gguf_file") != envelope.artifact.selected_file:
-            raise ValueError(
-                f"registry envelope file disagrees with card {envelope.card_id}"
-            )
-        if payload.get("quantization") != envelope.artifact.quantization:
-            raise ValueError(
-                f"registry envelope quantization disagrees with card {envelope.card_id}"
-            )
         metadata = catalog.card_metadata.get(envelope.card_id)
         if metadata is None:
-            raise ValueError(
-                f"registry catalog omits provenance for {envelope.card_id}"
+            _warn_card_floor_once(
+                "registry-invalid",
+                envelope.card_id,
+                f"signed registry card {envelope.card_id} in "
+                f"{catalog.snapshot_id} is skipped: the catalog has no "
+                "provenance for it",
             )
-        payload.update(
-            {
-                "model_id": alias,
-                "source_repository": ModelId(envelope.artifact.repository),
-                "registry_card_id": envelope.card_id,
-                "registry_snapshot_id": catalog.snapshot_id,
-                "registry_provenance": metadata.provenance,
-                "registry_architecture": metadata.architecture,
-                "registry_artifact_format": envelope.artifact.format,
-                "registry_capability_claims": metadata.capability_claims,
-                # Only cards loaded from the operator-owned custom directory
-                # receive override semantics. Signed content cannot opt itself
-                # out of registry replacement or revocation.
-                "is_custom": False,
-            }
-        )
+            continue
         header_evidence = (
             catalog.gguf_metadata.artifacts.get(envelope.card_id)
             if catalog.gguf_metadata is not None
             else None
         )
-        payload["registry_gguf_metadata"] = header_evidence
-        if header_evidence is not None:
-            header = header_evidence.header
-            geometry = gguf_cache_geometry_from_header(
-                header.architecture,
-                header.scalars,
-                has_recurrent_layer_override=header.has_recurrent_layer_override,
-            )
-            if geometry is not None or not card_declares_cache_geometry(
-                header.architecture
-            ):
-                # The signed header facts decide wherever they resolve a layout.
-                # Qwen 4 needs facts this evidence format does not carry (the
-                # layer vector and indexer width), so its signed card declares
-                # the geometry and that declaration stands.
-                payload["gguf_cache_geometry"] = geometry
-            if geometry is not None:
-                # Repository config can omit an embedded NextN block. Exact
-                # signed header facts govern this runtime projection, while
-                # canonical card bytes and their content-derived ID stay intact.
-                payload["n_layers"] = header.scalars["block_count"]
-                if "embedding_length" in header.scalars:
-                    payload["hidden_size"] = header.scalars["embedding_length"]
-                payload["num_key_value_heads"] = header.scalars[
-                    "attention.head_count_kv"
-                ]
-        # Integrity before readability: the bundle agreement is checked on
-        # the raw body so it also covers a card this build then skips.
-        _check_envelope_bundle_agreement(payload, envelope)
-        try:
-            card = ModelCard.model_validate(payload)
-        except ValidationError as error:
-            if not _is_vocabulary_skew(error, payload):
-                raise
-            unknown = ", ".join(
-                ".".join(str(part) for part in item["loc"]) or "card"
-                for item in error.errors()
-            )
-            logger.warning(
-                f"signed registry card {envelope.card_id} ({alias}) carries "
-                f"vocabulary this Skulk build does not know and is skipped: "
-                f"{unknown}"
-            )
-            continue
-        floor_reason = card_requires_newer_skulk(card)
-        if floor_reason is not None:
-            _warn_card_floor_once(
-                "registry",
-                envelope.card_id,
-                f"signed registry card {envelope.card_id} is skipped: {floor_reason}",
-            )
-            continue
-        yield card
+        card = _build_registry_model_card(
+            catalog.snapshot_id, envelope, metadata, header_evidence, aliases
+        )
+        if card is not None:
+            yield card
 
 
 def registry_model_cards(catalog: RegistryCatalog) -> list["ModelCard"]:
@@ -600,41 +728,90 @@ async def _load_cards_from_registry() -> bool:
         )
         return staged_count
 
+    def _validate_and_stage_stream(
+        snap_id: str,
+        entries: Iterable[StreamedCatalogCard],
+    ) -> int:
+        nonlocal staged_count
+        staged_count = staged.bulk_put_cold(
+            _iter_streamed_registry_model_cards(snap_id, entries),
+            clear_first=True,
+        )
+        return staged_count
+
     try:
-        try:
-            catalog = await to_thread.run_sync(
-                _registry_client.load_catalog,
-                _validate_and_stage,
-            )
-            if staged_count is None:
-                staged_count = staged.bulk_put_cold(
-                    _stream_registry_model_cards(catalog),
-                    clear_first=True,
+        use_bundle = (
+            type(_registry_client) is TufRegistryClient
+            and registry_model_cards is _default_registry_model_cards
+        )
+        if use_bundle:
+            try:
+                bundle = await to_thread.run_sync(
+                    _registry_client.load_bundle,
+                    _validate_and_stage_stream,
                 )
-            snapshot_id = catalog.snapshot_id
-            del catalog
-        except Exception as error:  # noqa: BLE001 - transition fallback boundary
-            logger.warning(
-                f"signed model registry unavailable ({error}); the catalog holds "
-                "installed and custom models until it answers"
-            )
-            _registry_current_cards.clear()
-            _registry_engine_support = await _cached_engine_support_claims()
-            _delete_non_custom(_card_cache, registry_only=True)
-            return False
-        try:
-            advisories = await to_thread.run_sync(_registry_client.load_advisories)
-            _registry_advisories = tuple(
-                advisory for advisory in advisories.advisories if advisory.active
-            )
-        except Exception as error:  # noqa: BLE001 - warning channel fallback
-            logger.warning(f"signed model advisories unavailable ({error})")
-        refreshed_engine_support: tuple[RegistryEngineSupportClaim, ...] = ()
-        try:
-            support = await to_thread.run_sync(_registry_client.load_engine_support)
-            refreshed_engine_support = support.active_claims()
-        except Exception as error:  # noqa: BLE001 - additive compatibility fallback
-            logger.warning(f"signed engine support unavailable ({error})")
+            except Exception as error:  # noqa: BLE001 - transition fallback boundary
+                logger.warning(
+                    f"signed model registry unavailable ({error}); the catalog holds "
+                    "installed and custom models until it answers"
+                )
+                _registry_current_cards.clear()
+                _registry_engine_support = await _cached_engine_support_claims()
+                _delete_non_custom(_card_cache, registry_only=True)
+                return False
+            snapshot_id = bundle.snapshot_id
+            if bundle.advisories is not None:
+                _registry_advisories = tuple(
+                    advisory
+                    for advisory in bundle.advisories.advisories
+                    if advisory.active
+                )
+            elif bundle.advisories_error is not None:
+                logger.warning(
+                    f"signed model advisories unavailable ({bundle.advisories_error})"
+                )
+            refreshed_engine_support: tuple[RegistryEngineSupportClaim, ...] = ()
+            if bundle.engine_support is not None:
+                refreshed_engine_support = bundle.engine_support.active_claims()
+            elif bundle.engine_support_error is not None:
+                logger.warning(
+                    f"signed engine support unavailable ({bundle.engine_support_error})"
+                )
+        else:
+            try:
+                catalog = await to_thread.run_sync(
+                    _registry_client.load_catalog,
+                    _validate_and_stage,
+                )
+                if staged_count is None:
+                    staged_count = staged.bulk_put_cold(
+                        _stream_registry_model_cards(catalog),
+                        clear_first=True,
+                    )
+                snapshot_id = catalog.snapshot_id
+                del catalog
+            except Exception as error:  # noqa: BLE001 - transition fallback boundary
+                logger.warning(
+                    f"signed model registry unavailable ({error}); the catalog holds "
+                    "installed and custom models until it answers"
+                )
+                _registry_current_cards.clear()
+                _registry_engine_support = await _cached_engine_support_claims()
+                _delete_non_custom(_card_cache, registry_only=True)
+                return False
+            try:
+                advisories = await to_thread.run_sync(_registry_client.load_advisories)
+                _registry_advisories = tuple(
+                    advisory for advisory in advisories.advisories if advisory.active
+                )
+            except Exception as error:  # noqa: BLE001 - warning channel fallback
+                logger.warning(f"signed model advisories unavailable ({error})")
+            refreshed_engine_support = ()
+            try:
+                support = await to_thread.run_sync(_registry_client.load_engine_support)
+                refreshed_engine_support = support.active_claims()
+            except Exception as error:  # noqa: BLE001 - additive compatibility fallback
+                logger.warning(f"signed engine support unavailable ({error})")
         _copy_staged_cards(_registry_current_cards, staged, clear_first=True)
         _registry_engine_support = refreshed_engine_support
         _copy_staged_cards(
@@ -766,6 +943,22 @@ async def _load_cards_from_dir(directory: Path, *, is_custom: bool) -> None:
                 )
 
 
+def model_info(
+    repo_id: str,
+    *,
+    revision: str | None = None,
+    files_metadata: bool = False,
+) -> "ModelInfo":
+    """Lazy wrapper around ``huggingface_hub.model_info`` to keep startup RSS lean."""
+    from huggingface_hub import model_info as _hf_model_info
+
+    return _hf_model_info(
+        repo_id,
+        revision=revision,
+        files_metadata=files_metadata,
+    )
+
+
 async def _refresh_card_cache() -> None:
     global _card_cache_dirty, _card_cache_loaded_for, _last_registry_refresh  # noqa: PLW0603
     # Clear at refresh start so a concurrent artifact deletion can mark the
@@ -775,13 +968,16 @@ async def _refresh_card_cache() -> None:
     # air-gapped restart never depends on registry freshness. It is applied
     # again after catalog discovery to keep the installed generation active
     # while retaining the newer signed card as update information.
-    await _refresh_installed_cards()
+    discovered, scan_version = await _refresh_installed_cards()
     registry_loaded = await _load_cards_from_registry()
     if registry_loaded:
         _offline_catalog_cards.clear()
     else:
         await _load_offline_catalog_cards()
-    await _refresh_installed_cards()
+    if _installed_card_cache_version == scan_version:
+        _apply_installed_card_snapshot(discovered, scan_version)
+    else:
+        await _refresh_installed_cards()
     await _load_cards_from_dir(_custom_cards_dir, is_custom=True)
     _last_registry_refresh = time.monotonic()
     _card_cache_loaded_for = _card_cache
@@ -819,12 +1015,13 @@ def _explain_an_empty_catalog(registry_loaded: bool) -> None:
     )
 
 
-async def _refresh_installed_cards() -> None:
+async def _refresh_installed_cards() -> tuple[list["InstalledCardRecord"], int]:
     """Discover sidecars off-thread and apply their snapshot on the event loop."""
 
     scan_version = _installed_card_cache_version
     discovered = await to_thread.run_sync(_discover_installed_cards)
     _apply_installed_card_snapshot(discovered, scan_version)
+    return discovered, scan_version
 
 
 def _discover_installed_cards() -> list["InstalledCardRecord"]:
@@ -1436,6 +1633,11 @@ async def _refresh_card_cache_if_due() -> None:
             )
             if refresh_still_due:
                 await _refresh_card_cache()
+
+
+async def ensure_card_cache_loaded() -> None:
+    """Populate the compact card store without hydrating all cards into a list."""
+    await _refresh_card_cache_if_due()
 
 
 async def get_all_model_cards() -> list["ModelCard"]:
@@ -2766,6 +2968,20 @@ class VisionCardConfig(CamelCaseModel):
     """
     projector_size: PositiveInt | None = None
     """Exact byte size of ``projector_file`` at ``source_revision``."""
+
+    def has_bundled_qwen35_processor(
+        self, repository: ModelId, revision: str | None
+    ) -> bool:
+        """The built-in MLX processor reads data from one pinned checkpoint."""
+        return (
+            self.model_type == "qwen3_5"
+            and revision is not None
+            and self.weights_repo == str(repository)
+            and self.weights_revision in (None, revision)
+            and self.processor_repo in (None, str(repository))
+            and self.processor_revision in (None, revision)
+            and self.projector_file is None
+        )
 
     @field_validator("projector_file")
     @classmethod
@@ -4431,7 +4647,7 @@ class ModelCard(CamelCaseModel):
 
         mc = await ModelCard.fetch_from_hf(model_id)
         await mc.save_to_custom_dir()
-        _card_cache[model_id] = mc
+        _card_cache[mc.model_id] = mc
         return mc
 
     @staticmethod
@@ -4445,10 +4661,9 @@ class ModelCard(CamelCaseModel):
         This is a pure fetch — it does NOT save to disk or update the cache.
         Persistence is handled by the event-sourcing layer (worker event handler).
 
-        Detects GGUF repos (which `mlx-lm` cannot load) and builds a llama.cpp
-        card for them instead of the default MLX/safetensors card. When
-        ``gguf_file`` is supplied, the resulting card pins that exact repository
-        file instead of applying the default quant preference.
+        The shared compiler inspects the pinned listing and model headers.
+        An explicit ``gguf_file`` selects a specific artifact. A repository
+        containing several quantizations can return a variant-specific alias.
 
         Args:
             model_id: Hugging Face repository identifier.
@@ -4470,177 +4685,38 @@ class ModelCard(CamelCaseModel):
             source_revision,
         )
 
-        # GGUF detection remains a best-effort probe after immutable revision
-        # resolution. A repository whose manifest cannot prove GGUF falls
-        # through to the safetensors metadata path for that same commit.
-        try:
-            gguf_files = gguf_weight_siblings(model_id, source_revision)
-        except Exception as exc:  # noqa: BLE001  (best-effort probe, see above)
-            logger.debug(f"GGUF probe for {model_id} failed ({exc}); assuming non-GGUF")
-            gguf_files = []
-        if gguf_files:
-            return await ModelCard._fetch_gguf_from_hf(
-                model_id,
-                gguf_files,
-                gguf_file=gguf_file,
-                source_revision=source_revision,
-            )
-        if gguf_file is not None:
-            raise ValueError(
-                f"Requested GGUF file {gguf_file!r}, but {model_id} has no GGUF weights"
-            )
-
-        # TODO: failure if files do not exist
-        config_data = await fetch_config_data(model_id, source_revision)
-        num_layers = config_data.layer_count
-        mem_size_bytes = await fetch_safetensors_size(model_id, source_revision)
-
-        return ModelCard(
-            model_id=ModelId(model_id),
-            storage_size=mem_size_bytes,
-            n_layers=num_layers,
-            hidden_size=config_data.hidden_size or 0,
-            supports_tensor=config_data.supports_tensor,
-            num_key_value_heads=config_data.num_key_value_heads,
-            attention_head_dim=config_data.head_dim,
-            context_length=config_data.max_position_embeddings or 0,
-            tasks=[ModelTask.TextGeneration],
-            source_revision=source_revision,
-            trust_remote_code=True,
-            is_custom=True,
-            generator_revision=CARD_GENERATOR_REVISION,
-            vision=config_data.vision,
+        info = await to_thread.run_sync(
+            lambda: model_info(model_id, revision=source_revision, files_metadata=True)
         )
+        from skulk.shared.models.hub_compiler import compile_hub_model
 
-    @staticmethod
-    async def _fetch_gguf_from_hf(
-        model_id: ModelId,
-        gguf_files: "list[tuple[str, int]]",
-        *,
-        gguf_file: str | None = None,
-        source_revision: str | None = None,
-    ) -> "ModelCard":
-        """Build a llama.cpp model card for a GGUF repo.
+        return await compile_hub_model(model_id, source_revision, info, gguf_file)
 
-        Sizes the weights from the GGUF file the runner would actually load
-        (`select_gguf_file` picks the first sorted file + its shard group).
-        Structural fields come from the selected GGUF binary header through
-        ranged reads. Repository config remains a source of vision metadata,
-        but cannot override the artifact's layer count or cache dimensions.
-        Stamps the llama.cpp backend tags so placement routes the model only to
-        nodes with a llama.cpp engine and prefers a GPU backend.
-        """
-        selected = (
-            select_requested_gguf(gguf_file, gguf_files)
-            if gguf_file is not None
-            else select_preferred_gguf(gguf_files)
+
+def with_owner_gguf_preference(card: ModelCard) -> ModelCard:
+    """Apply Skulk's served-engine default to owner GGUF cards without a preference.
+
+    Keep explicit engine orders and the exact set allowed by the compiler.
+    This runtime projection leaves canonical bytes and publication proof alone.
+    """
+    if not card.is_custom or not card.gguf_file or card.placement.backend_preference:
+        return card
+    preference = tuple(
+        tag
+        for tag in (
+            "llama_server-vulkan",
+            "llama_server-rocm",
+            "llama_server-cuda",
+            "llama_cpp-vulkan",
+            "llama_cpp-rocm",
+            "llama_cpp-cuda",
+            "llama_server-cpu",
+            "llama_cpp-cpu",
         )
-        selected_size = gguf_shard_group_size(selected, gguf_files)
-
-        # Structural metadata comes from config.json, which most community GGUF
-        # repos (bartowski, unsloth, mlx-community) ship alongside the weights.
-        # Treat a missing config.json (FileNotFoundError) OR a present-but-unusable
-        # one (ValidationError, e.g. no num_hidden_layers, which ConfigData
-        # requires) as "no usable config" and fall back to the GGUF header. HF
-        # auth / rate-limit / transient network errors are neither and propagate
-        # unchanged instead of being mislabeled as "no config.json".
-        try:
-            config_data = (
-                await fetch_config_data(model_id, source_revision)
-                if source_revision is not None
-                else await fetch_config_data(model_id)
-            )
-        except (FileNotFoundError, ValidationError):
-            config_data = None
-
-        # A repository config can describe the base checkpoint rather than the
-        # selected GGUF (notably omitting embedded NextN layers). Read artifact
-        # dimensions even when that config exists; retain it for vision metadata.
-        from skulk.download.download_utils import range_read
-
-        async def _fetch(offset: int, length: int) -> bytes:
-            return await range_read(
-                model_id, source_revision or "main", selected, offset, length
-            )
-
-        fields = await read_gguf_structural_fields(_fetch)
-        n_layers = fields.n_layers
-        hidden_size = fields.hidden_size
-        num_key_value_heads = fields.num_key_value_heads
-        context_length = fields.context_length
-
-        # Mark the card vision-capable so the llama.cpp runner loads the mmproj
-        # projector (#128, #346). Prefer the rich config.json vision_config when
-        # the repo ships one (image_token_id, model_type). Otherwise, many popular
-        # GGUF VLM repos (e.g. bartowski) ship NO config.json at all, so fall back
-        # to the projector's presence as the vision signal and stamp a minimal
-        # vision config: the llama.cpp chat handler inserts image features itself
-        # and never needs image_token_id, and an empty model_type routes it to the
-        # general multimodal handler. The mmproj weights are fetched via the
-        # projector glob in gguf_allow_patterns, not from config.json.
-        vision = (
-            getattr(config_data, "vision", None) if config_data is not None else None
-        )
-        if vision is None and gguf_repo_has_projector(model_id, source_revision):
-            logger.info(
-                f"GGUF repo {model_id} ships an mmproj projector but no vision "
-                "config; marking vision-capable with the general handler"
-            )
-            vision = VisionCardConfig()
-
-        return ModelCard(
-            model_id=ModelId(model_id),
-            storage_size=selected_size,
-            n_layers=n_layers,
-            hidden_size=hidden_size,
-            # llama.cpp runs single-node in Skulk (no tensor parallelism).
-            supports_tensor=False,
-            num_key_value_heads=num_key_value_heads,
-            gguf_cache_geometry=fields.cache_geometry,
-            context_length=context_length,
-            tasks=[ModelTask.TextGeneration],
-            quantization=_gguf_quant_label(selected),
-            gguf_file=selected,
-            source_revision=source_revision,
-            vision=vision,
-            trust_remote_code=False,
-            is_custom=True,
-            generator_revision=CARD_GENERATOR_REVISION,
-            placement=PlacementCardConfig(
-                # Both llama.cpp engines, mirroring the curated GGUF text
-                # cards (#607): the served llama_server tags rank first so a
-                # node running llama-server gets its concurrency slots, and
-                # only the served engine can pool multiple nodes via RPC
-                # (a llama_cpp-only card is silently ineligible for every
-                # multi-node GGUF placement). Nodes without a served binary
-                # fall through to in-process llama_cpp unchanged.
-                compatible_backends=frozenset(
-                    {
-                        "llama_server-vulkan",
-                        "llama_server-rocm",
-                        "llama_server-cuda",
-                        "llama_server-cpu",
-                        "llama_cpp-vulkan",
-                        "llama_cpp-rocm",
-                        "llama_cpp-cuda",
-                        "llama_cpp-cpu",
-                    }
-                ),
-                # Served engine first, then a GPU backend over CPU; the GPU
-                # ordering is a sensible default a card author can tune per
-                # model (Vulkan vs ROCm performance is model-dependent).
-                backend_preference=(
-                    "llama_server-vulkan",
-                    "llama_server-rocm",
-                    "llama_server-cuda",
-                    "llama_cpp-vulkan",
-                    "llama_cpp-rocm",
-                    "llama_cpp-cuda",
-                    "llama_server-cpu",
-                    "llama_cpp-cpu",
-                ),
-            ),
-        )
+        if tag in card.placement.compatible_backends
+    )
+    placement = card.placement.model_copy(update={"backend_preference": preference})
+    return card.model_copy(update={"placement": placement})
 
 
 def preserve_generated_card_constraints(
@@ -4831,107 +4907,6 @@ class ConfigData(BaseModel):
         return data
 
 
-def _metadata_directory_name(model_id: ModelId, source_revision: str | None) -> str:
-    """Return an isolated metadata cache directory name for one revision."""
-
-    suffix = f"--revision-{source_revision}" if source_revision else ""
-    return f"{model_id.normalize()}{suffix}"
-
-
-async def fetch_config_data(
-    model_id: ModelId, source_revision: str | None = None
-) -> ConfigData:
-    """Download and parse ``config.json`` at an optional immutable revision."""
-    from skulk.download.download_utils import (
-        download_file_with_retry,
-        ensure_models_dir,
-    )
-
-    target_dir = (await ensure_models_dir()) / _metadata_directory_name(
-        model_id, source_revision
-    )
-    await aios.makedirs(target_dir, exist_ok=True)
-    config_path = await download_file_with_retry(
-        model_id,
-        source_revision or "main",
-        "config.json",
-        target_dir,
-        lambda curr_bytes, total_bytes, is_renamed: logger.debug(
-            f"Downloading config.json for {model_id}: {curr_bytes}/{total_bytes} ({is_renamed=})"
-        ),
-    )
-    async with aiofiles.open(config_path, "r") as f:
-        return ConfigData.model_validate_json(
-            await f.read(), context={"model_id": str(model_id)}
-        )
-
-
-async def fetch_safetensors_size(
-    model_id: ModelId, source_revision: str | None = None
-) -> Memory:
-    """Get model size at an optional immutable revision."""
-    from skulk.download.download_utils import (
-        download_file_with_retry,
-        ensure_models_dir,
-    )
-    from skulk.shared.types.worker.downloads import ModelSafetensorsIndex
-
-    target_dir = (await ensure_models_dir()) / _metadata_directory_name(
-        model_id, source_revision
-    )
-    await aios.makedirs(target_dir, exist_ok=True)
-    index_path = await download_file_with_retry(
-        model_id,
-        source_revision or "main",
-        "model.safetensors.index.json",
-        target_dir,
-        lambda curr_bytes, total_bytes, is_renamed: logger.debug(
-            f"Downloading model.safetensors.index.json for {model_id}: {curr_bytes}/{total_bytes} ({is_renamed=})"
-        ),
-    )
-    async with aiofiles.open(index_path, "r") as f:
-        index_data = ModelSafetensorsIndex.model_validate_json(await f.read())
-
-    metadata = index_data.metadata
-    if metadata is not None:
-        return Memory.from_bytes(metadata.total_size)
-
-    info = (
-        model_info(model_id, revision=source_revision)
-        if source_revision is not None
-        else model_info(model_id)
-    )
-    if info.safetensors is None:
-        raise ValueError(f"No safetensors info found for {model_id}")
-    return Memory.from_bytes(info.safetensors.total)
-
-
-def gguf_repo_has_projector(
-    model_id: ModelId, source_revision: str | None = None
-) -> bool:
-    """Whether a GGUF repo ships a multimodal projector (``*mmproj*.gguf``).
-
-    A vision GGUF (LLaVA/Qwen-VL style) carries its projector as a separate
-    ``mmproj`` file. Many popular GGUF VLM repos ship no ``config.json`` (so the
-    config-based vision detection cannot fire), but the projector's presence is
-    itself a reliable "this is a vision model" signal. Best-effort: returns
-    ``False`` if the HF probe fails, so a transient error never misclassifies.
-    """
-    try:
-        info = (
-            model_info(model_id, revision=source_revision, files_metadata=True)
-            if source_revision is not None
-            else model_info(model_id, files_metadata=True)
-        )
-    except Exception:  # noqa: BLE001 - best-effort probe, mirror gguf_weight_siblings
-        return False
-    siblings = info.siblings or []
-    return any(
-        sibling.rfilename.endswith(".gguf") and "mmproj" in sibling.rfilename.lower()
-        for sibling in siblings
-    )
-
-
 def gguf_weight_siblings(
     model_id: ModelId, source_revision: str | None = None
 ) -> "list[tuple[str, int]]":
@@ -4992,18 +4967,6 @@ def gguf_quant_rank(name: str) -> int:
     if any(token in low for token in _GGUF_UNQUANTIZED):
         return _GGUF_RANK_UNQUANTIZED
     return _GGUF_RANK_UNRECOGNIZED
-
-
-def _gguf_quant_label(name: str) -> str:
-    """Human quant label parsed from a GGUF filename (e.g. ``Q4_K_M``), or ``""``."""
-    low = name.rsplit("/", 1)[-1].lower()
-    for marker in _GGUF_QUANT_PREFERENCE:
-        if marker in low:
-            return marker.upper()
-    for token in _GGUF_UNQUANTIZED:
-        if token in low:
-            return token.upper()
-    return ""
 
 
 # Companion artifacts a GGUF repo ships ALONGSIDE the model: speculative
@@ -5119,12 +5082,18 @@ def gguf_shard_group_size(selected: str, gguf_files: "list[tuple[str, int]]") ->
     its ``<base>-NNNNN-of-NNNNN`` group. Keeps ``storage_size`` consistent with
     what actually loads, not the sum of every quant the repo hosts.
     """
+    group = gguf_shard_group(selected, gguf_files)
+    return Memory.from_bytes(sum(size for name, size in gguf_files if name in group))
+
+
+def gguf_shard_group(
+    selected: str, gguf_files: list[tuple[str, int]]
+) -> frozenset[str]:
+    """Return exactly the filenames for one selected weight or split set."""
     base = _gguf_shard_base(selected)
     if base is None:
-        return Memory.from_bytes(dict(gguf_files)[selected])
-    return Memory.from_bytes(
-        sum(size for name, size in gguf_files if _gguf_shard_base(name) == base)
-    )
+        return frozenset((selected,))
+    return frozenset(name for name, _ in gguf_files if _gguf_shard_base(name) == base)
 
 
 def _gguf_shard_base(name: str) -> str | None:

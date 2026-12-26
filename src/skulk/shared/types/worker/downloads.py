@@ -3,6 +3,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
+from skulk.shared.models.model_cards import same_model_artifact
 from skulk.shared.types.common import Id, NodeId
 from skulk.shared.types.memory import Memory
 from skulk.shared.types.worker.shards import ShardMetadata
@@ -110,3 +111,15 @@ class RepoDownloadProgress(BaseModel):
     file_progress: dict[str, RepoFileDownloadProgress] = Field(default_factory=dict)
 
     model_config = ConfigDict(frozen=True)
+
+
+def download_matches_shard(progress: DownloadProgress, expected: ShardMetadata) -> bool:
+    """Check artifact identity and source before loading or recovering a shard."""
+    actual = progress.shard_metadata
+    if expected.require_sovereign_copy and not actual.require_sovereign_copy:
+        return False
+    if isinstance(progress, DownloadFailed) and (
+        expected.require_sovereign_copy != actual.require_sovereign_copy
+    ):
+        return False
+    return same_model_artifact(actual.model_card, expected.model_card)

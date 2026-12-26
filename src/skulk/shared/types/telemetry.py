@@ -32,6 +32,7 @@ from skulk.shared.types.events import (
     StagedModelEvicted,
     StateSnapshotHydrated,
 )
+from skulk.shared.types.library_host import NodeLibrary
 from skulk.shared.types.profiling import (
     DiskUsage,
     MemoryUsage,
@@ -108,7 +109,11 @@ TELEMETRY_PLANE_INFO = (
 
 
 TelemetryInfo = (
-    GatheredInfo | LiveDownloadProgress | NodeArtifactInventory | RestartRecoveryAdvert
+    GatheredInfo
+    | LiveDownloadProgress
+    | NodeArtifactInventory
+    | RestartRecoveryAdvert
+    | NodeLibrary
 )
 
 WireTelemetryInfo = Annotated[
@@ -120,6 +125,7 @@ WireTelemetryInfo = Annotated[
             "ramTotal": MemoryUsage,
             "backends": NodeResources,
         },
+        lazy=False,
     ),
 ]
 
@@ -187,6 +193,8 @@ class TelemetryView:
         # Freshness of each node's restart recovery record (see
         # RestartRecoveryAdvert); read by a cold-started master.
         self.node_restart_recovery: dict[NodeId, RestartRecoveryAdvert] = {}
+        # Which Sovereign Library each node holds and remembers (see NodeLibrary).
+        self.node_libraries: dict[NodeId, NodeLibrary] = {}
         # Non-terminal download status is observational and last-write-wins.
         # Durable State retains only completed/failed terminal outcomes.
         self.node_downloads: dict[NodeId, dict[str, LiveDownloadProgress]] = {}
@@ -280,6 +288,7 @@ class TelemetryView:
         self.node_artifact_inventories.pop(node_id, None)
         self.node_artifact_inventory_received_at.pop(node_id, None)
         self.node_restart_recovery.pop(node_id, None)
+        self.node_libraries.pop(node_id, None)
         self.node_downloads.pop(node_id, None)
         for attempts in (
             self._node_download_attempts,
@@ -357,6 +366,8 @@ class TelemetryView:
             self.node_artifact_inventory_received_at[node_id] = receipt_time
         elif isinstance(info, RestartRecoveryAdvert):
             self.node_restart_recovery[node_id] = info
+        elif isinstance(info, NodeLibrary):
+            self.node_libraries[node_id] = info
         elif isinstance(info, (DownloadPending, DownloadOngoing)):
             model_id = str(info.shard_metadata.model_card.model_id)
             key = (node_id, model_id)

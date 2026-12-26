@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import json
 from typing import cast
 
+import msgspec
 from pydantic import ConfigDict
 
 from skulk.extensions.calls import MAX_CALL_PAYLOAD_BYTES
@@ -22,9 +22,7 @@ _HEADER_LENGTH_BYTES = 4
 # envelopes are added. Reserve bounded metadata space so a valid payload does
 # not become an unencodable DATA packet at the transport boundary.
 _PROVIDER_HEADER_OVERHEAD_BYTES = 65_536
-_MAX_PROVIDER_HEADER_BYTES = (
-    MAX_CALL_PAYLOAD_BYTES + _PROVIDER_HEADER_OVERHEAD_BYTES
-)
+_MAX_PROVIDER_HEADER_BYTES = MAX_CALL_PAYLOAD_BYTES + _PROVIDER_HEADER_OVERHEAD_BYTES
 
 
 class ProviderStreamPacket(CamelCaseModel):
@@ -45,21 +43,17 @@ def encode_provider_stream_packet(packet: ProviderStreamPacket) -> bytes:
     """Encode a packet as length-prefixed JSON metadata plus optional media."""
 
     frame_header, media = encode_capability_stream_frame(packet.frame)
-    frame_object = cast(object, json.loads(frame_header.decode("utf-8")))
-    envelope = json.dumps(
-        {"owner_node": str(packet.owner_node), "frame": frame_object},
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-        allow_nan=False,
-    ).encode("utf-8")
+    # ``frame_header`` is already canonical UTF-8 JSON bytes from
+    # ``encode_capability_stream_frame``; splice it directly into the sorted
+    # envelope (``"frame"`` < ``"owner_node"``) without a parse+re-dump hop.
+    owner_json = msgspec.json.encode(str(packet.owner_node))
+    envelope = b'{"frame":' + frame_header + b',"owner_node":' + owner_json + b"}"
     if len(envelope) > _MAX_PROVIDER_HEADER_BYTES:
         raise ValueError(
-            "provider stream packet header exceeds "
-            f"{_MAX_PROVIDER_HEADER_BYTES} bytes"
+            f"provider stream packet header exceeds {_MAX_PROVIDER_HEADER_BYTES} bytes"
         )
-    return len(envelope).to_bytes(_HEADER_LENGTH_BYTES, "big") + envelope + (
-        media or b""
+    return (
+        len(envelope).to_bytes(_HEADER_LENGTH_BYTES, "big") + envelope + (media or b"")
     )
 
 
@@ -71,16 +65,20 @@ def decode_provider_stream_packet(wire: bytes) -> ProviderStreamPacket:
     header_length = int.from_bytes(wire[:_HEADER_LENGTH_BYTES], "big")
     if header_length > _MAX_PROVIDER_HEADER_BYTES:
         raise ValueError(
-            "provider stream packet header exceeds "
-            f"{_MAX_PROVIDER_HEADER_BYTES} bytes"
+            f"provider stream packet header exceeds {_MAX_PROVIDER_HEADER_BYTES} bytes"
         )
     header_end = _HEADER_LENGTH_BYTES + header_length
     if header_end > len(wire):
         raise ValueError("provider stream packet header is truncated")
-    decoded_object = cast(
-        object,
-        json.loads(wire[_HEADER_LENGTH_BYTES:header_end].decode("utf-8")),
-    )
+    try:
+        decoded_object = cast(
+            object,
+            msgspec.json.decode(wire[_HEADER_LENGTH_BYTES:header_end]),
+        )
+    except msgspec.DecodeError as error:
+        raise ValueError(
+            f"provider stream packet header is invalid JSON: {error}"
+        ) from error
     if not isinstance(decoded_object, dict):
         raise ValueError("provider stream packet header must be an object")
     decoded = cast(dict[str, object], decoded_object)
@@ -99,19 +97,12 @@ def decode_provider_stream_packet(wire: bytes) -> ProviderStreamPacket:
         else None
     )
     has_inline_media = (
-        media_header_dict is not None
-        and media_header_dict.get("kind") == "inline"
+        media_header_dict is not None and media_header_dict.get("kind") == "inline"
     )
     attachment = wire[header_end:] if has_inline_media else None
     if not has_inline_media and header_end != len(wire):
         raise ValueError("raw bytes require an inline provider media header")
-    frame_header = json.dumps(
-        frame_dict,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-        allow_nan=False,
-    ).encode("utf-8")
+    frame_header = msgspec.json.encode(frame_dict)
     return ProviderStreamPacket(
         owner_node=NodeId(owner_node),
         frame=decode_capability_stream_frame(frame_header, attachment),
@@ -153,9 +144,7 @@ def provider_stream_rejection_packets(
             call_id=frame.call_id,
             direction=frame.direction,
             sequence=(
-                1
-                if include_started
-                else frame.sequence + failure_sequence_offset
+                1 if include_started else frame.sequence + failure_sequence_offset
             ),
             kind="failed",
             synthetic=True,
