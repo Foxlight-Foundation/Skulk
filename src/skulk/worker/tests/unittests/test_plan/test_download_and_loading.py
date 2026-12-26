@@ -1,3 +1,5 @@
+import pytest
+
 import skulk.worker.plan as plan_mod
 from skulk.shared.types.common import NodeId
 from skulk.shared.types.memory import Memory
@@ -110,12 +112,13 @@ def test_plan_loads_model_when_all_shards_downloaded_and_waiting():
     assert result.instance_id == INSTANCE_1_ID
 
 
-def test_plan_does_not_request_download_when_shard_already_downloaded():
+@pytest.mark.parametrize("required", [False, True])
+def test_plan_only_reuses_ordinary_download_for_ordinary_placement(required: bool):
     """
-    If the local shard already has a DownloadCompleted entry, plan()
-    should not re-emit DownloadModel while global state is still catching up.
+    An ordinary completion cannot satisfy a Library-only placement.
     """
-    shard = get_pipeline_shard_metadata(MODEL_A_ID, device_rank=0)
+    ordinary = get_pipeline_shard_metadata(MODEL_A_ID, device_rank=0)
+    shard = ordinary.model_copy(update={"require_sovereign_copy": required})
     instance = get_mlx_ring_instance(
         instance_id=INSTANCE_1_ID,
         model_id=MODEL_A_ID,
@@ -134,7 +137,7 @@ def test_plan_does_not_request_download_when_shard_already_downloaded():
     # Global state shows shard is downloaded for NODE_A
     global_download_status: dict[NodeId, list[DownloadProgress]] = {
         NODE_A: [
-            DownloadCompleted(shard_metadata=shard, node_id=NODE_A, total=Memory())
+            DownloadCompleted(shard_metadata=ordinary, node_id=NODE_A, total=Memory())
         ],
         NODE_B: [],
     }
@@ -148,7 +151,7 @@ def test_plan_does_not_request_download_when_shard_already_downloaded():
         tasks={},
     )
 
-    assert not isinstance(result, plan_mod.DownloadModel)
+    assert isinstance(result, plan_mod.DownloadModel) is required
 
 
 def test_plan_redownloads_when_registry_artifact_replaces_same_alias() -> None:

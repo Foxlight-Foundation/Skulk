@@ -21,6 +21,7 @@ from skulk.store.preservation_contracts import (
 from skulk.store.preservation_export import public_card_body
 from skulk.store.preservation_host import PreservationHost
 from skulk.store.preservation_journal import PreservationHostError
+from skulk.store.tests.test_library_remote_store import watch_main_thread
 from skulk.store.tests.test_preservation_export import make_preservation_installation
 
 
@@ -81,6 +82,33 @@ async def test_installed_claims_and_selected_projector_describe_without_granting
         assert model.verification == original.verification
         assert read_installed_card(installed.primary) == original
         assert public_card_body(card) == public
+    finally:
+        await host.close()
+
+
+@pytest.mark.asyncio
+async def test_a_slow_model_store_drive_never_holds_up_the_whole_node(
+    tmp_path: Path,
+) -> None:
+    installed = make_preservation_installation(tmp_path, "assistant")
+    store = ModelStore(installed.primary.parent)
+    host = PreservationHost(store, tmp_path / "private-host")
+    try:
+        _ = await host.setup_device()
+        touched = watch_main_thread(store.store_path)
+        model = (await host.page()).models[0]
+        plan = await host.plan(
+            PreservationPlanRequest(
+                kind="preserve",
+                location_id="device",
+                model_id=model.model_id,
+                generation_id=model.generation_id,
+            )
+        )
+        job = host.start(PreservationStart(plan_id=plan.plan_id, operation_id="save"))
+        await _settled(host, job.job_id)
+        assert host.journal.job(job.job_id).state == "succeeded"
+        assert not touched
     finally:
         await host.close()
 

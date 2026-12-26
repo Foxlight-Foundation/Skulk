@@ -2969,6 +2969,20 @@ class VisionCardConfig(CamelCaseModel):
     projector_size: PositiveInt | None = None
     """Exact byte size of ``projector_file`` at ``source_revision``."""
 
+    def has_bundled_qwen35_processor(
+        self, repository: ModelId, revision: str | None
+    ) -> bool:
+        """The built-in MLX processor reads data from one pinned checkpoint."""
+        return (
+            self.model_type == "qwen3_5"
+            and revision is not None
+            and self.weights_repo == str(repository)
+            and self.weights_revision in (None, revision)
+            and self.processor_repo in (None, str(repository))
+            and self.processor_revision in (None, revision)
+            and self.projector_file is None
+        )
+
     @field_validator("projector_file")
     @classmethod
     def validate_projector_file(cls, value: str | None) -> str | None:

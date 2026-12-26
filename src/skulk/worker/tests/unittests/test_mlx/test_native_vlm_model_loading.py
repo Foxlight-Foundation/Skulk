@@ -329,14 +329,18 @@ def test_vlm_loader_keeps_gemma4_vision_tower_as_mlx_vlm_built_it(
     assert loaded.vision_tower is vision_tower
 
 
+@pytest.mark.parametrize("aliased", [False, True])
 def test_pipeline_shards_use_native_loader_for_primary_vision_weights(
+    aliased: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Distributed vision must preserve the same native model as one-rank loads."""
     model_id = ModelId("mlx-community/Qwen3-VL-4B-Instruct-4bit")
     shard_metadata = PipelineShardMetadata(
         model_card=ModelCard(
-            model_id=model_id,
+            model_id=ModelId("sovereign/example") if aliased else model_id,
+            source_repository=model_id if aliased else None,
+            is_custom=aliased,
             storage_size=Memory.from_bytes(1),
             n_layers=2,
             hidden_size=4,

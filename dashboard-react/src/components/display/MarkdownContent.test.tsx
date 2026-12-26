@@ -95,6 +95,14 @@ describe('MarkdownContent', () => {
     }
   });
 
+  it('shows each formula once, keeping the accessible copy out of sight', async () => {
+    const el = await renderMarkdown('Euler: $a^2$');
+    const copy = el.querySelector<HTMLElement>('.katex-mathml')!;
+    expect(getComputedStyle(copy).position).toBe('absolute');
+    expect(copy.getBoundingClientRect().width).toBeLessThanOrEqual(1);
+    expect(getComputedStyle(el.querySelector('.katex')!).fontFamily).toContain('KaTeX_Main');
+  });
+
   it('escapes and sanitizes raw math content when KaTeX throws', async () => {
     vi.spyOn(katex, 'renderToString').mockImplementation(() => {
       throw new Error('forced KaTeX failure');

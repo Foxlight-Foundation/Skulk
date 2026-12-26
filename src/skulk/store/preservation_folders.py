@@ -8,7 +8,7 @@ import shutil
 import stat
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
@@ -28,6 +28,10 @@ class FolderObservation(BaseModel):
     device: int | None
     inode: int | None
     enrolled_id: str | None = None
+
+    def same_place(self, other: FolderObservation) -> bool:
+        """Return whether another review saw this same folder and parent."""
+        return self.model_dump(exclude={"view"}) == other.model_dump(exclude={"view"})
 
 
 def private_folder(descriptor: int) -> os.stat_result:
@@ -113,7 +117,8 @@ def confirmed_folder(observation: FolderObservation) -> Iterator[int]:
     """Recheck the reviewed identity and pin/create only its private leaf.
 
     A crash-created empty leaf requires fresh review. No preexisting entry is
-    replaced or removed, and no missing mount/parent is recreated.
+    replaced or removed, and no missing mount/parent is recreated. A leaf made
+    here is removed again when its drive cannot keep it private.
     """
     path = observation.path
     parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -131,7 +136,14 @@ def confirmed_folder(observation: FolderObservation) -> Iterator[int]:
             path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent
         )
         try:
-            info = private_folder(child)
+            try:
+                info = private_folder(child)
+            except PreservationHostError:
+                if observation.device is None:
+                    # Made just now, and still empty or this does nothing.
+                    with suppress(OSError):
+                        os.rmdir(path.name, dir_fd=parent)
+                raise
             if observation.device is not None and (info.st_dev, info.st_ino) != (
                 observation.device,
                 observation.inode,

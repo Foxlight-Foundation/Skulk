@@ -1,3 +1,4 @@
+from operator import not_
 from typing import Annotated, Literal, Self, final
 from uuid import UUID
 
@@ -482,6 +483,8 @@ class SetModelEngineOptions(BaseCommand):
 
 class PlaceInstance(BaseCommand):
     model_card: ModelCard
+    # This belongs to the placement, never to the shared model card.
+    require_sovereign_copy: bool = Field(default=False, exclude_if=not_)
     sharding: Sharding
     instance_meta: InstanceMeta
     min_nodes: int

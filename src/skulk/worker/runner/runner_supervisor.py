@@ -81,6 +81,7 @@ from skulk.shared.types.worker.runners import (
     RunnerFailed,
     RunnerIdle,
     RunnerLoading,
+    RunnerReady,
     RunnerRunning,
     RunnerShuttingDown,
     RunnerStatus,
@@ -516,6 +517,8 @@ class RunnerSupervisor:
     _trace_sender: "Sender[TraceDataPacket] | None" = None
     _tg: TaskGroup = field(default_factory=TaskGroup, init=False)
     status: RunnerStatus = field(default_factory=RunnerIdle, init=False)
+    reached_ready: bool = field(default=False, init=False)
+    """Whether this runner ever finished loading and reported itself ready."""
     pending: dict[TaskId, anyio.Event] = field(default_factory=dict, init=False)
     _terminal_waiters: dict[TaskId, anyio.Event] = field(
         default_factory=dict, init=False
@@ -1231,6 +1234,8 @@ class RunnerSupervisor:
                     if isinstance(event, RunnerStatusUpdated):
                         self._note_load_end(event.runner_status)
                         self.status = event.runner_status
+                        if isinstance(event.runner_status, RunnerReady):
+                            self.reached_ready = True
                         self._first_status_reported = True
                         self._status_since = _now_utc_iso()
                         self._status_since_monotonic = time.monotonic()

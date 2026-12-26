@@ -134,6 +134,42 @@ def test_wedge_detected_when_a_rank_download_failed_and_not_ready() -> None:
     assert "No space left on device" in cause
 
 
+@pytest.mark.parametrize(
+    ("required", "failed_source", "outdated", "wedged"),
+    [
+        (True, False, False, False),
+        (False, True, False, False),
+        (True, True, True, False),
+        (True, True, False, True),
+    ],
+)
+def test_only_failures_of_the_requested_copy_trigger_recovery(
+    required: bool, failed_source: bool, outdated: bool, wedged: bool
+) -> None:
+    """A remembered failure for the same alias can belong to another source."""
+    node_a, node_b = NodeId("a"), NodeId("b")
+    instance, runner_a, runner_b = _two_node_instance(InstanceId(), node_a, node_b)
+    assignments = instance.shard_assignments
+    shards = {
+        runner: shard.model_copy(update={"require_sovereign_copy": required})
+        for runner, shard in assignments.runner_to_shard.items()
+    }
+    instance = instance.model_copy(
+        update={"shard_assignments": assignments.model_copy(update={"runner_to_shard": shards})}
+    )
+    card = _model_card()
+    if outdated:
+        card = card.model_copy(update={"source_revision": "a" * 40})
+    stale = _shard(card, 0, 2).model_copy(update={"require_sovereign_copy": failed_source})
+    failure = _failed(node_a).model_copy(update={"shard_metadata": stale})
+    state = _state(
+        instance,
+        {runner_a: RunnerConnected(), runner_b: RunnerConnected()},
+        {node_a: [failure]},
+    )
+    assert bool(instances_wedged_by_download_failure(state)) is wedged
+
+
 def test_ready_instance_never_reported_even_with_stale_failure() -> None:
     # A serving instance must never be torn down by this path, even if a stale
     # DownloadFailed lingers in state.

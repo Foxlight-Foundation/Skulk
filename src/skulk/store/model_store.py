@@ -81,7 +81,7 @@ from typing import TYPE_CHECKING, Literal, final
 import aiofiles.os as aios
 import aiohttp
 from loguru import logger
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from skulk.shared.types.worker.downloads import FileListEntry
 from skulk.store.installed_cards import (
@@ -550,6 +550,18 @@ class StoreModelEntry(BaseModel):
     repo_has_projector: bool | None = None
     installed_card: InstalledCardRecord | None = None
     """Complete local card and manifest identity for air-gapped operation."""
+
+    @field_validator("store_path")
+    @classmethod
+    def portable_path(cls, value: str) -> str:
+        """Use ``/`` everywhere, as other computers read this index too."""
+        return value.replace(os.sep, "/")
+
+    @field_validator("files")
+    @classmethod
+    def portable_files(cls, value: list[str]) -> list[str]:
+        """Use ``/`` in file names, as callers compare them with card paths."""
+        return [name.replace(os.sep, "/") for name in value]
 
 
 @final
@@ -1296,14 +1308,15 @@ class ModelStore:
 
         sync_directory(generations)
         for alias, entry in index.entries.items():
-            relative = str(
-                (target / "model-store" / entry.store_path).relative_to(
-                    self._store_path
-                )
+            relative = (
+                (target / "model-store" / entry.store_path)
+                .relative_to(self._store_path)
+                .as_posix()
             )
             registry[alias] = entry.model_copy(update={"store_path": relative})
         self._write_registry(registry, durable=True)
-        with (self._registry_path).open("rb") as stream:
+        # Windows flushes a file only through a handle that may write to it.
+        with (self._registry_path).open("r+b") as stream:
             os.fsync(stream.fileno())
         sync_directory(self._store_path)
         self._reconcile_recovery_deletions()

@@ -39,7 +39,7 @@ def _image_app(monkeypatch: pytest.MonkeyPatch) -> tuple[FastAPI, API, list[Imag
     api.state = api.state.model_copy(update={"instances": instances})
     dispatched: list[ImageGeneration] = []
 
-    async def validate(model: ModelId) -> ModelId:
+    async def validate(model: ModelId, _task: object, _target: object = None) -> ModelId:
         return model
 
     async def send(command: ImageGeneration) -> None:

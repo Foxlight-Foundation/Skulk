@@ -109,6 +109,38 @@ describe('Chat document submission', () => {
     expect(requests[1].messages[0].content).toEqual(requests[0].messages[0].content);
   });
 
+  it('regenerates with the same document, and refuses unchanged once its bytes are gone', async () => {
+    const requests: Array<{ messages: unknown[] }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      requests.push(JSON.parse(String(init?.body)));
+      return new Response(`data: ${JSON.stringify({ choices: [{ delta: { content: `Answer ${requests.length}` } }] })}\n\ndata: [DONE]\n\n`, { headers: { 'Content-Type': 'text/event-stream' } });
+    }));
+    const regenerate = () => [...container!.querySelectorAll('button')].find(button => button.textContent === 'Regenerate');
+    const history = () => store.getState().chat.conversations[store.getState().chat.activeConversationId!].messages;
+    await renderChat();
+    await select([new File(['MARIGOLD'], 'notes.txt', { type: 'text/plain' })], 'Read it.');
+    await waitFor(() => !!regenerate());
+    await act(async () => { await userEvent.click(regenerate()!); });
+    await waitFor(() => history().at(-1)?.content === 'Answer 2' && !!regenerate());
+    expect(requests[1].messages).toEqual(requests[0].messages);
+    expect(history().map(message => message.role)).toEqual(['user', 'assistant']);
+    await flushChatStorage();
+    await new Promise<void>((resolve, reject) => {
+      const opening = indexedDB.open('skulk-chat-history-v2');
+      opening.onerror = () => reject(opening.error);
+      opening.onsuccess = () => {
+        const transaction = opening.result.transaction('documents', 'readwrite');
+        transaction.objectStore('documents').clear();
+        transaction.oncomplete = () => { opening.result.close(); resolve(); };
+      };
+    });
+    const before = history();
+    await act(async () => { await userEvent.click(regenerate()!); });
+    await waitFor(() => container!.textContent!.includes('document is missing from this browser'));
+    expect(history()).toEqual(before);
+    expect(requests).toHaveLength(2);
+  });
+
   it('retains the draft and selected document when browser storage fails, without sending inference', async () => {
     const fetch = vi.fn(); vi.stubGlobal('fetch', fetch);
     await renderChat();

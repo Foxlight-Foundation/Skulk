@@ -56,6 +56,7 @@ from skulk.extensions.host_network import (
     private_namespace_configured,
 )
 from skulk.master.main import Master
+from skulk.operator.identity import OperatorIdentityRepository
 from skulk.operator.pairing import OperatorPairingService
 from skulk.recovery.record import ClusterIntentRecord, read_record
 from skulk.recovery.recorder import RECOVERY_RECORD_PATH, ClusterIntentRecorder
@@ -64,6 +65,7 @@ from skulk.routing.output_media import output_media_for_api, output_media_for_wo
 from skulk.routing.router import Router, TelemetrySender, get_node_id_keypair
 from skulk.routing.zenoh_status import ZenohPeerSampler
 from skulk.shared.constants import (
+    SKULK_DATA_HOME,
     SKULK_LOG,
     SKULK_NO_RESTART_RECOVERY,
 )
@@ -133,6 +135,8 @@ from skulk.store.installed_cards import (
     VerifiedDetachedInstalledCardCache,
     store_installed_records,
 )
+from skulk.store.library_choice import LibraryChoice
+from skulk.store.library_host import LibraryHost
 from skulk.store.model_store import ModelStore
 from skulk.store.model_store_client import ModelStoreClient, ModelStoreDownloader
 from skulk.store.model_store_server import ModelStoreServer
@@ -1158,6 +1162,9 @@ class Node:
     # advertisement and the local isolation warning. None only in tests that
     # construct Node without create().
     zenoh_peer_sampler: ZenohPeerSampler | None = None
+    # Owns the Sovereign Library when this computer holds it. It outlives the
+    # API's tasks and is independent of the Model Store.
+    library_host: LibraryHost | None = None
     _tg: TaskGroup = field(init=False, default_factory=TaskGroup)
     _artifact_inventory_trigger_sender: Sender[None] = field(init=False)
     _artifact_inventory_trigger_receiver: Receiver[None] = field(init=False)
@@ -1448,6 +1455,7 @@ class Node:
         else:
             download_coordinator = None
 
+        library_host: LibraryHost | None = None
         if args.spawn_api:
             api = API(
                 node_id,
@@ -1501,10 +1509,20 @@ class Node:
             api = None
 
         if api is not None:
-            api.set_preservation_provider(
-                store_server.preservation_host if store_server is not None else None
-            )
             api.set_model_store(store_server.store if store_server else None)
+            library_host = LibraryHost(
+                SKULK_DATA_HOME / "preservation",
+                LibraryChoice(
+                    SKULK_DATA_HOME / "library-host.json",
+                    str(
+                        OperatorIdentityRepository()
+                        .load_or_create_node_identity()
+                        .node_install_id
+                    ),
+                ),
+                api.local_model_store,
+            )
+            api.bind_library_host(library_host)
             if library_downloader is not None:
                 library_downloader.set_library_source(api.library_source)
 
@@ -1661,6 +1679,7 @@ class Node:
             event_router.receiver(),
             _zenoh_on,
             zenoh_peer_sampler,
+            library_host,
         )
 
     async def run(self):
@@ -1745,8 +1764,12 @@ class Node:
             # store cleanup, or loop teardown will turn approved mirror intent
             # into a user Stop and leave independently owned workers running.
             with anyio.CancelScope(shield=True):
-                if self.store_server is not None:
-                    await self.store_server.stop()
+                try:
+                    if self.library_host is not None:
+                        await self.library_host.stop()
+                finally:
+                    if self.store_server is not None:
+                        await self.store_server.stop()
 
     async def _send_restart_recovery_advert(
         self, advert: RestartRecoveryAdvert
@@ -2183,11 +2206,6 @@ class Node:
                 get_current_registry_cards(),
             )
         if self.api is not None:
-            self.api.set_preservation_provider(
-                self.store_server.preservation_host
-                if self.store_server is not None
-                else None
-            )
             self.api.set_model_store(
                 self.store_server.store if self.store_server is not None else None
             )

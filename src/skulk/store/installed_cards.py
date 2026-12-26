@@ -430,6 +430,24 @@ def unlink_relative_artifact_path_without_following(
     return False
 
 
+def is_artifact_file(relative: PurePosixPath) -> bool:
+    """Return whether a file belongs to the model rather than to this runtime.
+
+    Args:
+        relative: Path below the model's folder.
+
+    Returns:
+        ``False`` for installed-card records, runtime markers and partial files.
+    """
+    # A prior downloader wrote the record next to nested GGUF files. It is
+    # still runtime metadata, not a model artifact to pin forever.
+    return not (
+        relative.parts[-2:] == INSTALLED_CARD_RELATIVE_PATH.parts
+        or relative.name in _IGNORED_MANIFEST_NAMES
+        or relative.name.endswith(".partial")
+    )
+
+
 def build_file_manifest(
     model_directory: Path,
     canceled: Callable[[], bool] | None = None,
@@ -461,13 +479,7 @@ def build_file_manifest(
         if not candidate.is_file():
             continue
         relative = candidate.relative_to(model_directory)
-        # A prior downloader wrote this sidecar next to nested GGUF files.
-        # It is still runtime metadata, not a model artifact to pin forever.
-        if relative.parts[-2:] == INSTALLED_CARD_RELATIVE_PATH.parts:
-            continue
-        if candidate.name in _IGNORED_MANIFEST_NAMES or candidate.name.endswith(
-            ".partial"
-        ):
+        if not is_artifact_file(PurePosixPath(relative.as_posix())):
             continue
         resolved = candidate.resolve()
         if not resolved.is_relative_to(resolved_root):

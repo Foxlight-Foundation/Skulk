@@ -715,6 +715,7 @@ async def test_restored_exclusions_survive_an_excluded_machines_new_session(
         min_nodes=1,
         host_install_ids=(KITE1,),
         excluded_install_ids=(KITE2, absent),
+        require_sovereign_copy=True,
     )
     planner = _Planner()
     master = await _two_node_master(
@@ -729,6 +730,7 @@ async def test_restored_exclusions_survive_an_excluded_machines_new_session(
     command = planner.commands[0]
     assert command.excluded_nodes == [PEER]
     assert command.excluded_install_ids == [KITE2, absent]
+    assert command.require_sovereign_copy
 
     restored = sample_instance("restored", "org/model", (str(LOCAL_NODE),))
     restored = restored.model_copy(

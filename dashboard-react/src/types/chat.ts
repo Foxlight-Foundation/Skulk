@@ -74,6 +74,8 @@ export interface ChatMessage {
   ttftMs?: number;
   tps?: number;
   finishReason?: string;
+  /** Why this turn failed. Shown to the person and never sent to a model; `content` keeps only real output. */
+  errorMessage?: string;
   tokens?: Array<{
     token: string;
     probability: number;

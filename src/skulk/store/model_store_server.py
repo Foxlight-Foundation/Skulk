@@ -65,7 +65,6 @@ Example requests::
 
 from __future__ import annotations
 
-import asyncio
 import ipaddress
 import json
 import re
@@ -79,7 +78,6 @@ import aiofiles.os as aios
 import aiohttp.web as web
 from loguru import logger
 
-from skulk.shared.constants import SKULK_DATA_HOME
 from skulk.shared.models.model_cards import (
     ModelCard,
     ModelId,
@@ -100,8 +98,6 @@ from skulk.store.installed_cards import (
     companion_artifact_role,
 )
 from skulk.store.model_store import ModelStore
-from skulk.store.preservation_host import PreservationHost
-from skulk.store.preservation_journal import PreservationHostError
 
 _CHUNK_SIZE = 8 * 1024 * 1024  # 8 MB per streaming chunk
 _SOURCE_REVISION_PATTERN = re.compile(r"^[0-9a-f]{40}$")
@@ -395,26 +391,12 @@ class ModelStoreServer:
             port: TCP port to listen on.  Must match ``store_port`` in
                 ``skulk.yaml`` so that worker nodes can reach this server.
         """
-        self._preservation_stopped = False
-        self._preservation: PreservationHost | None = None
-        self._preservation_lock = asyncio.Lock()
         self._store = store
         self._host = host
         self._port = port
         self._app = web.Application()
         self._runner: web.AppRunner | None = None
         self._setup_routes()
-
-    async def preservation_host(self) -> PreservationHost:
-        """Lazily bind the private job owner to this actual running store instance."""
-        async with self._preservation_lock:
-            if self._preservation_stopped:
-                raise PreservationHostError("preservation_host_stopped")
-            if self._preservation is None:
-                self._preservation = PreservationHost(
-                    self._store, SKULK_DATA_HOME / "preservation"
-                )
-            return self._preservation
 
     @property
     def store(self) -> ModelStore:
@@ -459,23 +441,6 @@ class ModelStoreServer:
         await self._runner.setup()
         site = web.TCPSite(self._runner, self._host, self._port)
         await site.start()
-        # Reads and lazy provider construction never resume sharing. Only this
-        # explicit owner startup consults a previously configured mirror, whose
-        # private intent and exact unexpired standalone grant are checked again.
-        marker = SKULK_DATA_HOME / "preservation" / "managed-mirror" / "mirror.json"
-        if await asyncio.to_thread(marker.is_file):
-            try:
-                owner = await self.preservation_host()
-                await owner.mirrors.resume_at_startup()
-            except (ValueError, OSError) as error:
-                code = (
-                    error.code
-                    if isinstance(error, PreservationHostError)
-                    else "mirror_resume_unavailable"
-                )
-                logger.warning(
-                    "Persistent preservation mirror did not resume: {}", code
-                )
         logger.info(
             f"ModelStoreServer listening on {self._host}:{self._port} "
             f"(store: {self._store.store_path})"
@@ -483,10 +448,6 @@ class ModelStoreServer:
 
     async def stop(self) -> None:
         """Gracefully shut down the HTTP server."""
-        self._preservation_stopped = True
-        if self._preservation is not None:
-            await self._preservation.close()
-            self._preservation = None
         if self._runner is not None:
             await self._runner.cleanup()
             self._runner = None
@@ -588,8 +549,11 @@ class ModelStoreServer:
                     f"(will re-download): {model_id}"
                 )
             )
+        # Computers with other systems use these names as paths and in URLs.
         files = [
-            str(p.relative_to(model_path)) for p in model_path.rglob("*") if p.is_file()
+            p.relative_to(model_path).as_posix()
+            for p in model_path.rglob("*")
+            if p.is_file()
         ]
         return web.json_response(files)
 

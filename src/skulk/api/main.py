@@ -23,6 +23,7 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Coroutine,
     Iterable,
     Mapping,
     Sequence,
@@ -71,6 +72,7 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from hypercorn.config import Config
 from hypercorn.typing import ASGIFramework
@@ -168,6 +170,12 @@ from skulk.api.inference_gateway import (
     STREAMED_CONTRACT as STREAMED_CHAT_GATEWAY_CONTRACT,
 )
 from skulk.api.keepalive import with_sse_keepalive
+from skulk.api.library_host import (
+    LibraryAccess,
+    LibraryCluster,
+    create_library_host_router,
+)
+from skulk.api.library_store import PeerModelStore, create_library_store_router
 from skulk.api.library_transfer import (
     LIBRARY_EXPORT_SECONDS,
     LocalLibraryTransfer,
@@ -215,10 +223,11 @@ from skulk.api.performance_envelope import (
     PerformanceEnvelopeReport,
 )
 from skulk.api.plugins import create_plugins_router
-from skulk.api.preservation import HostProvider, create_preservation_router
+from skulk.api.preservation import create_preservation_router
 from skulk.api.preservation_forwarding import (
+    HOP_HEADER,
+    LibraryUnreachableError,
     PreservationForwarding,
-    StoreHostUnreachableError,
 )
 from skulk.api.provider_diagnostics import ProviderObserver
 from skulk.api.realtime import (
@@ -232,7 +241,16 @@ from skulk.api.server_config import (
     create_local_api_server_config,
     create_operator_relay_server_config,
 )
-from skulk.api.sovereign import LibraryPage, LibraryStart, SovereignPlacement
+from skulk.api.sovereign import (
+    LibraryEntry,
+    LibraryPage,
+    LibrarySelection,
+    LibraryStart,
+    LibraryStatus,
+    SovereignPlacement,
+    direct_library_request,
+    library_control,
+)
 from skulk.api.steward import (
     MAX_TOOL_RESULT_CHARS,
     STEWARD_NOT_READY_MESSAGES,
@@ -496,6 +514,7 @@ from skulk.shared.backends import (
 from skulk.shared.constants import (
     DASHBOARD_DIR,
     SKULK_CACHE_HOME,
+    SKULK_CUSTOM_MODEL_CARDS_DIR,
     SKULK_DATA_HOME,
     SKULK_EVENT_LOG_DIR,
     SKULK_IMAGE_CACHE_DIR,
@@ -576,6 +595,7 @@ from skulk.shared.models.remote_code_approval import (
     trusted_fabric_mutation_allowed,
     trusted_fabric_peer_read_allowed,
 )
+from skulk.shared.request_json import clean_json, clean_json_bytes
 from skulk.shared.tracing import (
     TraceEvent,
     compute_stats,
@@ -720,6 +740,7 @@ from skulk.shared.types.events import (
     TaskStatusUpdated,
     TraceEventData,
 )
+from skulk.shared.types.library_host import NodeLibrary
 from skulk.shared.types.memory import Memory
 from skulk.shared.types.music import MusicGenerationTaskParams
 from skulk.shared.types.profiling import (
@@ -795,6 +816,7 @@ from skulk.store.config import (
     served_context_default,
     update_skulk_config_atomic,
 )
+from skulk.store.library_host import LibraryHost
 from skulk.store.preservation_host import PreservationHost
 from skulk.store.preservation_journal import PreservationHostError
 from skulk.store.sovereign_library import placement_identity
@@ -804,6 +826,7 @@ from skulk.tools.web_search import default_browser_tool_provider
 from skulk.utils.banner import print_startup_banner
 from skulk.utils.channels import Receiver, Sender, channel
 from skulk.utils.disk_event_log import DiskEventLog
+from skulk.utils.fs import run_to_end
 from skulk.utils.info_gatherer.net_profile import (
     REACHABILITY_ATTEMPTS,
     SWEEP_ATTEMPTS,
@@ -838,7 +861,7 @@ from skulk.store.installed_cards import (
 )
 from skulk.store.library_source import LibraryTransfer
 from skulk.store.model_store import ModelStore, read_reconciliation_tombstones
-from skulk.store.peer_exports import ArtifactExportManager
+from skulk.store.peer_exports import ArtifactExportManager, AuthorizedArtifactRead
 from skulk.store.staging_eviction import StagedModelInfo
 
 JsonObject = dict[str, object]
@@ -1997,8 +2020,47 @@ class _CompressedOpenAPIFastAPI(FastAPI):
             )
 
 
+class _CleanJsonRequest(Request):
+    """A request whose JSON body is safe to record and send to other nodes."""
+
+    async def json(self) -> object:
+        """Parse the body, repairing broken characters.
+
+        Raises:
+            HTTPException: 400 for a number or nesting Skulk cannot carry.
+        """
+        parsed = cast(object, await super().json())
+        try:
+            return clean_json(parsed)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+class _CleanJsonRoute(APIRoute):
+    """Read every JSON body through ``_CleanJsonRequest``."""
+
+    def get_route_handler(
+        self,
+    ) -> Callable[[Request], Coroutine[object, object, Response]]:
+        """Wrap FastAPI's handler with the cleaned request."""
+        handler = super().get_route_handler()
+
+        async def handle(request: Request) -> Response:
+            return await handler(_CleanJsonRequest(request.scope, request.receive))
+
+        return handle
+
+
+def _clean_json_body(body: bytes) -> bytes:
+    """Apply the same rules to a body that is parsed without a content type."""
+    try:
+        return clean_json_bytes(body)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
 def _create_fastapi_app() -> FastAPI:
-    return _CompressedOpenAPIFastAPI(
+    app = _CompressedOpenAPIFastAPI(
         title="Skulk API",
         summary="Distributed inference, placement, store, and compatibility APIs for Skulk.",
         description=(
@@ -2013,6 +2075,8 @@ def _create_fastapi_app() -> FastAPI:
         redoc_url="/api/redoc",
         openapi_tags=API_TAGS_METADATA,
     )
+    app.router.route_class = _CleanJsonRoute
+    return app
 
 
 def _inline_request_schema(schema: dict[str, object]) -> dict[str, object]:
@@ -2429,9 +2493,9 @@ class API:
         # registration and _terminate_command_stream would silently no-op,
         # hanging the caller. Bounded FIFO; consumed at stream registration.
         self._pending_stream_failures: dict[CommandId, ErrorChunk] = {}
-        self._preservation_provider: HostProvider | None = None
+        self._library: LibraryAccess | None = None
+        self._library_cluster: LibraryCluster | None = None
         self._model_store: ModelStore | None = None
-        self._preservation_forward_cache: tuple[NodeId, str, float] | None = None
         self._store_client = store_client
         self._pending_override_retirements: set[ModelId] = set()
         self._model_list_store_records_cache: dict[ModelId, InstalledCardRecord] = {}
@@ -2576,7 +2640,26 @@ class API:
         self._setup_routes()
         self.app.include_router(
             create_preservation_router(
-                self.preservation_host, self.require_preservation_operator
+                self.preservation_host,
+                self.require_preservation_operator,
+                lambda: None if self._library is None else self._library.browsing(),
+            )
+        )
+        self.app.include_router(
+            create_library_host_router(
+                lambda: self._library_cluster,
+                self.require_preservation_operator,
+                self._require_loopback_mutation,
+            )
+        )
+        self.app.include_router(
+            create_library_store_router(
+                self.node_id,
+                self.local_model_store,
+                Path(str(SKULK_CUSTOM_MODEL_CARDS_DIR)),
+                authorize_read=self._require_cluster_peer_read,
+                authorize_source=self._require_artifact_export_target,
+                library_url=self._library_holder_url,
             )
         )
         self.app.include_router(
@@ -4453,14 +4536,26 @@ class API:
         self.app.get(
             "/store/sovereign",
             tags=["Store"],
-            summary="Read compatible Sovereign Library copies",
-            description="Direct loopback operator only. Reads approved local metadata without staging files or running models. Installed cards are omitted.",
+            summary="List Sovereign Library copies and worker support",
+            description="Direct operators can read managed Library metadata from any cluster node. Reads approved metadata without staging files or running models. Installed cards are omitted.",
         )(self.sovereign_models)
+        self.app.post(
+            "/store/sovereign/review",
+            tags=["Store"],
+            summary="Review one saved copy in the managed Sovereign Library",
+            description="Check an exact managed copy and manifest on the Library host against connected workers before requesting operator approval. No model is started.",
+        )(self.sovereign_review)
+        self.app.post(
+            "/store/sovereign/status",
+            tags=["Store"],
+            summary="Observe a Sovereign placement without starting another",
+            description="Read runner progress on the Library host for a previously submitted review.",
+        )(self.sovereign_status)
         self.app.post(
             "/store/sovereign/place",
             tags=["Store"],
             summary="Place an exact approved Sovereign Library copy",
-            description="Direct loopback operator only. Recheck the review, access, signed registry identity and file bytes before normal cluster placement.",
+            description="Send an operator-approved start to the Library host. Recheck the review, access, signed registry identity and file bytes before normal cluster placement.",
         )(self.sovereign_place)
         self.app.get(
             "/store/registry",
@@ -5097,21 +5192,114 @@ class API:
             package_needs=self.state.engine_package_needs,
         )
 
+    def _library_operator(self, request: Request) -> bool:
+        """Check caller authority here and at the owner. Only local users see desktop grants."""
+        direct_library_request(request)
+        self._require_operator_mutation(request)
+        if HOP_HEADER in request.headers:
+            if not self.holds_library():
+                raise HTTPException(503, "library_host_unreachable")
+            return False
+        try:
+            self._require_loopback_mutation(request)
+        except HTTPException:
+            return False
+        return True
+
+    async def _library_target(self, request: Request) -> str | None:
+        """Use Find's cluster-selected owner, keeping forwarded controls single-hop."""
+        if HOP_HEADER in request.headers:
+            return None
+        try:
+            return await self._preservation_forward_url()
+        except LibraryUnreachableError as error:
+            raise HTTPException(503, "library_host_unreachable") from error
+
     async def sovereign_models(self, request: Request) -> LibraryPage:
-        """Return the approved local inventory only to a direct operator."""
-        self._require_loopback_mutation(request)
+        """List the cluster Library and retain this machine's approved desktop copies."""
+        local = self._library_operator(request)
+        if self.holds_library():
+            if self._sovereign is None:
+                return LibraryPage(models=())
+            return await self._sovereign.inventory(managed_only=not local)
+        page = LibraryPage(models=())
+        if local and self._sovereign is not None:
+            page = await self._sovereign.inventory()
+        try:
+            target = await self._library_target(request)
+            if target is None:
+                return page
+            managed = await library_control(target, "", LibraryPage)
+        except HTTPException as error:
+            if error.status_code != 503:
+                raise
+            return LibraryPage(models=page.models, unavailable=page.unavailable + 1)
+        return LibraryPage(
+            models=managed.models + page.models,
+            unavailable=managed.unavailable + page.unavailable,
+        )
+
+    def check_sovereign_backend(self, card: ModelCard) -> None:
+        """Explain missing worker support before requesting owner approval."""
+        if not any(
+            model_platform_backends(card, node)
+            for node in self._telemetry_view.node_resources.values()
+        ):
+            backends = card.placement.compatible_backends
+            gpu = bool(backends) and backends <= {"vllm-cuda", "vllm-rocm"}
+            raise HTTPException(
+                status_code=409,
+                detail="needs_vllm_gpu" if gpu else "no_compatible_worker",
+            )
+
+    async def sovereign_review(
+        self, request: Request, selection: LibrarySelection
+    ) -> LibraryEntry:
+        """Validate the exact receipt on the Library host without starting it."""
+        self._library_operator(request)
+        target = await self._library_target(request)
+        if target is not None:
+            return await library_control(target, "/review", LibraryEntry, selection)
+        if not self.holds_library() or self._sovereign is None:
+            raise HTTPException(503, "library_host_unreachable")
+        return await self._sovereign.review_managed(selection)
+
+    async def _library_start_target(
+        self, request: Request, key: str, local: bool
+    ) -> str | None:
+        """Never send a local desktop review or operation to a different installation."""
+        if local and self._sovereign is not None and self._sovereign.owns_review(key):
+            return None
+        target = await self._library_target(request)
+        if target is None and not self.holds_library():
+            raise HTTPException(503, "library_host_unreachable")
+        return target
+
+    async def sovereign_status(
+        self, request: Request, operation: LibraryStatus
+    ) -> SovereignProgress:
+        """Observe the actual runner for this exact placement without starting again."""
+        local = self._library_operator(request)
+        target = await self._library_start_target(request, operation.review_id, local)
+        if target is not None:
+            return await library_control(
+                target, "/status", SovereignProgress, operation
+            )
         if self._sovereign is None:
-            return LibraryPage(models=())
-        return await self._sovereign.inventory()
+            raise HTTPException(status_code=409, detail="sovereign_disconnected")
+        return await self._sovereign.status(operation, managed_only=not local)
 
     async def sovereign_place(
         self, request: Request, review: LibraryStart
     ) -> SovereignProgress:
         """Start a recent reviewed copy, never an alias or a browser-supplied path."""
-        self._require_loopback_mutation(request)
+        local = self._library_operator(request)
+        target = await self._library_start_target(request, review.review_id, local)
+        if target is not None:
+            return await library_control(target, "/place", SovereignProgress, review)
         if self._sovereign is None:
             raise HTTPException(status_code=409, detail="sovereign_disconnected")
-        return await self._sovereign.start(review)
+        return await self._sovereign.start(review, managed_only=not local)
 
     def sovereign_connection(self, namespace: str) -> SovereignConnection | None:
         """Describe this installation only once stable local telemetry is available."""
@@ -5199,6 +5387,7 @@ class API:
         )
         command = PlaceInstance(
             model_card=card,
+            require_sovereign_copy=expected is not None,
             sharding=payload.sharding,
             instance_meta=payload.instance_meta,
             min_nodes=payload.min_nodes,
@@ -8656,17 +8845,36 @@ class API:
             return fallback_card
         return None
 
-    async def _validate_image_model(self, model: ModelId) -> ModelId:
-        """Validate model exists and return resolved model ID.
+    async def _validate_image_model(
+        self,
+        model: ModelId,
+        task: Literal[ModelTask.TextToImage, ModelTask.ImageToImage],
+        target_instance_id: InstanceId | None = None,
+    ) -> ModelId:
+        """Validate that a running model does ``task`` and return its resolved ID.
 
-        Raises HTTPException 404 if no instance is found for the model.
+        Raises HTTPException 400 for a model that does not do it, which would
+        otherwise stop its runner for everyone, and 404 when it is not running.
         """
         model_card = await self._load_authorized_model_card(model)
         resolved_model = model_card.model_id
-        if not any(
-            instance.shard_assignments.model_id == resolved_model
+        mounted = [
+            self._model_card_for_instance(instance) or model_card
             for instance in self.state.instances.values()
-        ):
+            if instance.shard_assignments.model_id == resolved_model
+            and target_instance_id in (None, instance.instance_id)
+        ]
+        # A running model keeps the card it started with. Without a target the
+        # request can go to any of them.
+        if any(task not in card.tasks for card in mounted or [model_card]):
+            action = (
+                "make images" if task is ModelTask.TextToImage else "edit images"
+            )
+            raise HTTPException(
+                status_code=400,
+                detail=f"Model {resolved_model} does not {action}",
+            )
+        if not mounted:
             await self._trigger_notify_user_to_download_model(resolved_model)
             raise HTTPException(
                 status_code=404, detail=f"No instance found for model {resolved_model}"
@@ -9119,9 +9327,60 @@ class API:
         """Apply the existing operator boundary to private preservation controls."""
         cls._require_operator_mutation(request)
 
-    def set_preservation_provider(self, provider: HostProvider | None) -> None:
-        """Bind preservation to the actual local owner after config convergence."""
-        self._preservation_provider = provider
+    def set_library(self, library: LibraryAccess | None) -> None:
+        """Bind the Library as this node sees it, or ``None`` without one."""
+        self._library = library
+
+    def bind_library_host(self, host: LibraryHost) -> None:
+        """Join this node's Library service to the cluster's shared choice."""
+        host.remote_store = PeerModelStore(
+            self.node_id,
+            self._artifact_exports,
+            client=lambda: self._store_client,
+            host=self._remote_model_store,
+        )
+        self._library_cluster = LibraryCluster(
+            host,
+            self.node_id,
+            self._telemetry_view,
+            members=lambda: self.state.topology.list_nodes(),
+            peer_url=self._preservation_peer_url_for,
+            publish=self._publish_library,
+            exports=self._artifact_exports,
+        )
+        self.set_library(self._library_cluster)
+
+    async def _library_holder_url(self, node_id: NodeId) -> str | None:
+        """Return a peer's address when it is the Library's computer."""
+        if self._library_cluster is None:
+            return None
+        return await self._library_cluster.holder_url(node_id)
+
+    async def _remote_model_store(self) -> tuple[NodeId, str] | None:
+        """Find the connected node that hosts the cluster's Model Store."""
+        members = set(self.state.topology.list_nodes())
+        hosts = [
+            node_id
+            for node_id, reading in (
+                self._telemetry_view.node_artifact_inventories.items()
+            )
+            if reading.store_host and node_id != self.node_id and node_id in members
+        ]
+        if len(hosts) != 1:
+            return None
+        url = await self._preservation_peer_url_for(hosts[0])
+        return None if url is None else (hosts[0], url)
+
+    async def _publish_library(self, reading: NodeLibrary) -> None:
+        """Announce which Library this node holds and remembers."""
+        if self._telemetry_sender is not None:
+            await self._telemetry_sender.send(
+                NodeTelemetry(node_id=self.node_id, info=reading)
+            )
+
+    def holds_library(self) -> bool:
+        """Return whether this node is the Library's current computer."""
+        return self._library is not None and self._library.holds_library
 
     def set_model_store(self, store: ModelStore | None) -> None:
         """Bind the Model Store this node hosts, or ``None`` when another does."""
@@ -9156,14 +9415,14 @@ class API:
             return None
 
     async def managed_library_home(self) -> Path | None:
-        """Return the managed Library this node hosts beside Model Store, if any."""
-        if self._preservation_provider is None:
+        """Return the managed Library this node holds, if any."""
+        if not self.holds_library():
             return None
         try:
             host = await self.preservation_host()
         except (OSError, ValueError):
             return None
-        return host.root / "sovereign-find"
+        return await host.find.library_home()
 
     async def library_source(
         self, artifact_model_id: str, card: ModelCard
@@ -9224,9 +9483,9 @@ class API:
         return LibraryExportResponse(capability_token=grant.token, offer=export.offer)
 
     async def _preservation_peer_url_for(self, node_id: NodeId) -> str | None:
-        """Resolve the store host on an address its operator boundary admits.
+        """Resolve a node on an address its operator boundary admits.
 
-        The store host checks a forwarded request like any operator mutation:
+        That node checks a forwarded request like any operator mutation:
         a direct peer on a private LAN or CGNAT address. A Thunderbolt
         link-local or private IPv6 route would be refused there, so only
         addresses of the admitted classes are probed; the request then
@@ -9245,58 +9504,14 @@ class API:
         return f"http://{host}:52415"
 
     async def _preservation_forward_url(self) -> str | None:
-        """Return the store host's API URL when preservation runs elsewhere.
-
-        ``None`` keeps a request local: this node has its own owner, or no
-        other node reports owning the canonical store (the local route then
-        answers ``configure_model_store_on_this_host`` as before). The store
-        host is the node whose own artifact-inventory telemetry says it owns
-        the canonical store, never a guess from configured names. A resolved
-        address is reused for 30 seconds so page polling does not probe the
-        fabric on every request.
-        """
-        if self._preservation_provider is not None:
-            return None
-        hosts = sorted(
-            (
-                node_id
-                for node_id, reading in (
-                    self._telemetry_view.node_artifact_inventories.items()
-                )
-                if reading.store_host and node_id != self.node_id
-            ),
-            key=str,
-        )
-        if len(hosts) != 1:
-            return None
-        store_host = hosts[0]
-        cached = self._preservation_forward_cache
-        now = time.monotonic()
-        if cached is not None and cached[0] == store_host and cached[2] > now:
-            return cached[1]
-        base_url = await self._preservation_peer_url_for(store_host)
-        if base_url is None:
-            self._preservation_forward_cache = None
-            raise StoreHostUnreachableError(str(store_host))
-        self._preservation_forward_cache = (store_host, base_url, now + 30.0)
-        return base_url
+        """Return the Library computer's API URL, or ``None`` to answer here."""
+        return None if self._library is None else await self._library.forward_url()
 
     async def preservation_host(self) -> PreservationHost:
-        """Refuse absent or stale owners before accepting private controls/effects."""
-        if self._preservation_provider is None:
-            raise PreservationHostError("configure_model_store_on_this_host")
-        owner = await self._preservation_provider()
-        configured = (
-            self._store_client.local_store_path
-            if self._store_client is not None
-            else None
-        )
-        if (
-            configured is None
-            or configured.absolute() != owner.store.store_path.absolute()
-        ):
-            raise PreservationHostError("store_configuration_changed_restart_required")
-        return owner
+        """Open the Library here, or refuse with the reason it is not here."""
+        if self._library is None:
+            raise PreservationHostError("library_host_unreachable")
+        return await self._library.owner()
 
     def set_model_store_runtime(
         self,
@@ -11238,7 +11453,9 @@ class API:
         """
         payload = payload.model_copy(
             update={
-                "model": await self._validate_image_model(ModelId(payload.model)),
+                "model": await self._validate_image_model(
+                    ModelId(payload.model), ModelTask.TextToImage, target_instance_id
+                ),
                 "advanced_params": _ensure_seed(payload.advanced_params),
             }
         )
@@ -11597,7 +11814,9 @@ class API:
     ) -> BenchImageGenerationResponse:
         payload = payload.model_copy(
             update={
-                "model": await self._validate_image_model(ModelId(payload.model)),
+                "model": await self._validate_image_model(
+                    ModelId(payload.model), ModelTask.TextToImage
+                ),
                 "stream": False,
                 "partial_images": 0,
                 "advanced_params": _ensure_seed(payload.advanced_params),
@@ -11641,7 +11860,9 @@ class API:
         advanced_params: AdvancedImageParams | None,
     ) -> ImageEdits:
         """Prepare and send an image edits command with chunked image upload."""
-        resolved_model = await self._validate_image_model(model)
+        resolved_model = await self._validate_image_model(
+            model, ModelTask.ImageToImage
+        )
         advanced_params = _ensure_seed(advanced_params)
 
         uploads = image if isinstance(image, list) else [image]
@@ -12008,7 +12229,7 @@ class API:
     ) -> OllamaChatResponse | StreamingResponse:
         """Ollama Chat API — accepts JSON regardless of Content-Type."""
         body = await request.body()
-        payload = OllamaChatRequest.model_validate_json(body)
+        payload = OllamaChatRequest.model_validate_json(_clean_json_body(body))
         resolved_model = await self._resolve_and_validate_text_model(payload.model)
         model_card = await self._get_running_model_card(resolved_model)
         task_params = ollama_request_to_text_generation(
@@ -12053,7 +12274,9 @@ class API:
     ) -> OllamaGenerateResponse | StreamingResponse:
         """Ollama Generate API — accepts JSON regardless of Content-Type."""
         body = await request.body()
-        payload = OllamaGenerateRequest.model_validate_json(body)
+        payload = OllamaGenerateRequest.model_validate_json(
+            _clean_json_body(body)
+        )
         resolved_model = await self._resolve_and_validate_text_model(payload.model)
         model_card = await self._get_running_model_card(resolved_model)
         task_params = ollama_generate_request_to_text_generation(
@@ -13907,6 +14130,8 @@ class API:
                 tg.start_soon(self._store_reconciliation_loop)
                 if self._sovereign is not None:
                     tg.start_soon(self._sovereign.run)
+                if self._library_cluster is not None:
+                    tg.start_soon(self._library_cluster.run)
                 print_startup_banner(self.port)
                 tg.start_soon(self.run_api, shutdown_ev)
                 tg.start_soon(self._prime_tailscale_self_host_name)
@@ -14505,9 +14730,7 @@ class API:
             rpc_payload = exchange.response.payload
             returned_rev = rpc_payload.get("descriptors_revision")
             rev_str = (
-                returned_rev
-                if isinstance(returned_rev, str) and returned_rev
-                else None
+                returned_rev if isinstance(returned_rev, str) and returned_rev else None
             )
             if offset == 0 and rpc_payload.get("not_modified") is True:
                 if cached is not None and (rev_str is None or rev_str == cached[0]):
@@ -14703,7 +14926,10 @@ class API:
                                 f"{descriptor.qualified_id} ({entry_bytes} bytes)"
                             )
                             continue
-                        if page_caps and page_bytes + entry_bytes > MAX_DESCRIBE_PAGE_BYTES:
+                        if (
+                            page_caps
+                            and page_bytes + entry_bytes > MAX_DESCRIBE_PAGE_BYTES
+                        ):
                             next_offset = index
                             break
                         page_caps.append(dumped)
@@ -20825,13 +21051,19 @@ class API:
             raise HTTPException(status_code=403, detail="Missing target node binding")
         self._require_artifact_export_target(request, target_node_id)
         range_header = request.headers.get("range")
-        try:
-            authorized = self._artifact_exports.resolve(
+
+        def resolve() -> tuple[AuthorizedArtifactRead, int]:
+            found = self._artifact_exports.resolve(
                 capability_token,
                 target_node_id=target_node_id,
                 relative_path=relative_path,
                 range_header=range_header,
             )
+            return found, found.path.stat().st_size
+
+        try:
+            # A saved model can be on a network drive that has stopped answering.
+            authorized, file_size = await run_to_end(resolve)
         except PermissionError as error:
             raise HTTPException(status_code=403, detail=str(error)) from error
         except FileNotFoundError as error:
@@ -20841,7 +21073,8 @@ class API:
             remaining = authorized.byte_count
             permitted = authorized.grant.authorized
             checked = time.monotonic()
-            with authorized.path.open("rb") as source:
+            source = await run_to_end(authorized.path.open, "rb")
+            try:
                 source.seek(authorized.start_offset)
                 while remaining:
                     # One file can take an hour to send. Stop soon after its
@@ -20862,6 +21095,8 @@ class API:
                     # preceding ASGI send completes. Charging here preserves
                     # the unused ceiling when a connection drops mid-transfer.
                     self._artifact_exports.consume(capability_token, len(chunk))
+            finally:
+                await run_to_end(source.close)
 
         headers = {
             "Accept-Ranges": "bytes",
@@ -20872,7 +21107,7 @@ class API:
             status_code = 206
             headers["Content-Range"] = (
                 f"bytes {authorized.start_offset}-{authorized.end_offset}/"
-                f"{authorized.path.stat().st_size}"
+                f"{file_size}"
             )
         return StreamingResponse(
             stream_authorized_range(),

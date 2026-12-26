@@ -112,7 +112,7 @@ closure test separate from actual desktop signing and release qualification.
 
 Core-owned preservation jobs live in `store/preservation_host.py`, with private
 SQLite state in `store/preservation_journal.py` and known owned byte subprocesses
-in `store/preservation_worker.py`. The actual `ModelStoreServer` binds its existing ModelStore on demand or at explicit configured-mirror startup; do not instantiate another live writer. Preserve uses that
+in `store/preservation_worker.py`. `LibraryHost` (`store/library_host.py`) owns its lifetime on the computer the operator chose for the Sovereign Library, which need not host the Model Store; do not instantiate another live writer. With a local store, Preserve uses that
 store's mutation fence until its worker stops; archive-only Check does not hold
 the canonical store fence. `api/preservation.py` adds operator-gated private
 inventory, built-in archive setup, exact plans, idempotent jobs and cancellation
@@ -145,6 +145,18 @@ their actual filesystems, combining the requirement when they share a device.
 Before publication the worker waits for the journal's durable expected-manifest
 acknowledgement; parent EOF exits the worker. Source and frozen launches use the
 known entry (`_preservation-worker` for frozen Core), never a browser command/path.
+
+Library placement: the holder keeps `LibraryRecord` in
+`SKULK_DATA_HOME/library-host.json` and announces `NodeLibrary` on TELEMETRY;
+every node remembers the newest one, so an offline Library is unreachable, never
+unset. Highest revision wins, a tie is a visible conflict, and nothing falls back
+to another computer or drive. Never move this into shared cluster config or
+State. `api/library_host.py` serves `/store/sovereign/host*` from any node and
+never returns paths. `store/library_browse.py` answers Find before a Library
+exists and hands only source choices and public caches to the created one.
+`store/library_store.py` and `api/library_store.py` save from and restore to a
+Model Store on another computer; the store's computer stays its only writer.
+Windows can use but not hold a Library.
 
 Page/capability closure does not own Core work. Restart fails/cancels jobs that
 could not publish and retains uncertainty only with an expected manifest. An
@@ -3654,7 +3666,7 @@ The Node lifetime closes its current store after the node task group exits,
 shielding actual owner drain from signal or parent-scope cancellation. Approved
 mirror intent is retained before event-loop teardown.
 
-Only explicit `ModelStoreServer.start()` can resume prior running intent with the
+Only explicit `LibraryHost.resume()` at node start can resume prior running intent with the
 same Core-approved exact unexpired standing grant. Reads/constructors, finite
 runs and grants alone do not start sharing. Core close drains while preserving
 only prior standing intent; user Stop clears it before signalling, drains network

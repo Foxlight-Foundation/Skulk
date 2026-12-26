@@ -9,15 +9,17 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, final
+from typing import TYPE_CHECKING, Literal, final
 
 import anyio
-from fastapi import HTTPException
+import httpx
+from fastapi import HTTPException, Request
 from foxlight_model_preservation.signing import digest
 from foxlight_model_preservation.storage import object_path
 from loguru import logger
-from pydantic import Field
+from pydantic import BaseModel, Field
 
+from skulk.api.preservation_forwarding import HOP_HEADER
 from skulk.api.types.api import PlaceInstanceParams
 from skulk.shared.models.model_cards import get_card
 from skulk.shared.types.worker.instances import InstanceId
@@ -28,7 +30,6 @@ from skulk.shared.types.worker.runners import (
     RunnerShutdown,
     RunnerShuttingDown,
 )
-from skulk.store.installed_cards import InstalledFileManifestEntry
 from skulk.store.library_source import LibraryArtifactOffer
 from skulk.store.preservation_contracts import Digest, PreservationContract
 from skulk.store.sovereign_desktop import DesktopConnection
@@ -55,10 +56,14 @@ class LibraryEntry(PreservationContract):
 
     review_id: Digest
     model_id: str
+    repository: str
+    file_count: int | None = Field(default=None, ge=0)
     revision: str
     quantization: str
     size_bytes: int = Field(ge=0)
     requires_owner_approval: bool = False
+    already_ready: bool = False
+    backend_issue: Literal["no_compatible_worker", "needs_vllm_gpu"] | None = None
 
 
 class LibraryPage(PreservationContract):
@@ -68,11 +73,102 @@ class LibraryPage(PreservationContract):
     unavailable: int = 0
 
 
+class LibrarySelection(PreservationContract):
+    """Identify one saved copy in the managed Library, never a path or alias."""
+
+    copy_id: Digest
+    manifest_id: Digest
+
+
+class LibraryStatus(PreservationContract):
+    """Observe a prior start without submitting another placement."""
+
+    review_id: Digest
+
+
 class LibraryStart(PreservationContract):
     """Use the exact Library copy displayed in this operator's recent inventory."""
 
     review_id: Digest
     approve_owner_copy: bool = Field(default=False, strict=True)
+
+
+def direct_library_request(request: Request) -> None:
+    """Require the dashboard's own origin and never delegate a proxy's authority."""
+    origins = request.headers.getlist("origin")
+    if (
+        origins
+        and origins != [f"{request.url.scheme}://{request.headers.get('host', '')}"]
+    ) or any(
+        key.lower()
+        in {b"forwarded", b"x-real-ip", b"cf-connecting-ip", b"true-client-ip"}
+        or key.lower().startswith(b"x-forwarded-")
+        for key, _ in request.headers.raw
+    ):
+        raise HTTPException(status_code=403, detail="direct_operator_required")
+
+
+class _HostError(BaseModel):
+    message: str
+
+
+class _HostRefusal(BaseModel):
+    error: _HostError | None = None
+    detail: str | None = None
+
+
+async def library_control[T: BaseModel](
+    target: str,
+    action: Literal[
+        "", "/review", "/place", "/status", "/host/drives", "/host/review", "/host/create"
+    ],
+    result: type[T],
+    payload: BaseModel | None = None,
+    *,
+    params: dict[str, str] | None = None,
+) -> T:
+    """Relay one typed operator control to the same host as Find, without credentials."""
+    try:
+        async with (
+            httpx.AsyncClient(
+                trust_env=False,
+                follow_redirects=False,
+                timeout=httpx.Timeout(80, connect=5),
+            ) as client,
+            client.stream(
+                "GET" if payload is None else "POST",
+                target.rstrip("/") + "/store/sovereign" + action,
+                params=params,
+                headers={HOP_HEADER: "1", "content-type": "application/json"},
+                content=payload.model_dump_json().encode()
+                if payload is not None
+                else None,
+            ) as response,
+        ):
+            data = bytearray()
+            async for block in response.aiter_bytes():
+                data.extend(block)
+                if len(data) > (8 * 1024 * 1024 if not action else 65536):
+                    raise HTTPException(502, "library_response_too_large")
+            if response.status_code == 200:
+                return result.model_validate_json(bytes(data))
+            if response.status_code in {403, 409, 422}:
+                # Both the standard FastAPI and Skulk error envelopes are in use.
+                refusal = _HostRefusal.model_validate_json(bytes(data))
+                detail = refusal.error.message if refusal.error else refusal.detail
+                raise HTTPException(
+                    response.status_code,
+                    detail if detail and detail.isidentifier() else "placement_refused",
+                )
+    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        raise HTTPException(503, "library_host_unreachable") from exc
+    except (httpx.HTTPError, ValueError) as exc:
+        if action == "/place":
+            raise HTTPException(503, "start_unconfirmed") from exc
+        raise HTTPException(503, "library_host_unreachable") from exc
+    if action == "/place":
+        raise HTTPException(503, "start_unconfirmed")
+    raise HTTPException(503, "library_host_unreachable")
 
 
 @dataclass(frozen=True)
@@ -81,6 +177,7 @@ class _Listing:
     model: LibraryModel
     valid: Callable[[], bool]
     expires: float
+    managed: bool = False
 
 
 @dataclass(frozen=True)
@@ -91,10 +188,10 @@ class LibraryExport:
     archive: Path
     authorized: Callable[[], bool]
 
-    def files(self) -> dict[str, tuple[Path, InstalledFileManifestEntry]]:
-        """Map each offered file to the archive object that holds its bytes."""
+    def files(self) -> dict[str, tuple[Path, int]]:
+        """Map each offered file to the archive object and size of its bytes."""
         return {
-            entry.path: (self.archive / object_path(entry.sha256), entry)
+            entry.path: (self.archive / object_path(entry.sha256), entry.size_bytes)
             for entry in self.offer.files
         }
 
@@ -136,6 +233,7 @@ class SovereignPlacement:
         self._connection: Connection | None = None
         self._desktop: DesktopConnection | None = None
         self._operations: dict[str, tuple[InstanceId, str, float]] = {}
+        self._managed_operations: set[str] = set()
         self._seen: set[InstanceId] = set()
         """Starts the cluster has shown, so a missing one is known to have ended."""
 
@@ -173,6 +271,7 @@ class SovereignPlacement:
         if self._connection != identity or self._desktop is None:
             self._reviews.clear()
             self._operations.clear()
+            self._managed_operations.clear()
             self._seen.clear()
             self._lookup = None
             self._lookup_read = -math.inf
@@ -217,23 +316,29 @@ class SovereignPlacement:
             if self._reading is asyncio.current_task():
                 self._reading = None
 
+    def owns_review(self, key: str) -> bool:
+        """Keep locally issued reviews on this node when the store is remote."""
+        return key in self._reviews or key in self._operations
+
     async def _sources(
-        self, desktop: DesktopConnection
-    ) -> tuple[list[tuple[Path, Callable[[], bool]]], int]:
+        self, desktop: DesktopConnection, *, managed_only: bool = False
+    ) -> tuple[list[tuple[Path, Callable[[], bool], bool]], int]:
         """List this machine's readable Libraries and how many are unavailable."""
-        sources: list[tuple[Path, Callable[[], bool]]] = []
+        sources: list[tuple[Path, Callable[[], bool], bool]] = []
         managed = await self._api.managed_library_home()
         if managed is not None:
-            sources.append((managed, lambda: True))
+            sources.append((managed, lambda: True, True))
+        if managed_only:
+            return sources, 0
         try:
             grant = await asyncio.to_thread(desktop.library_access)
         except (ValueError, OSError):
             return sources, 1
         if grant:
-            sources.append((grant[0], lambda: desktop.library_access() == grant))
+            sources.append((grant[0], lambda: desktop.library_access() == grant, False))
         return sources, 0
 
-    async def inventory(self) -> LibraryPage:
+    async def inventory(self, *, managed_only: bool = False) -> LibraryPage:
         """Review only metadata, keeping owner credentials off the dashboard."""
         await self._refresh_store()
         async with self._access:
@@ -241,10 +346,12 @@ class SovereignPlacement:
             lookup = self._lookup
             now = time.monotonic()
             self._reviews = {k: v for k, v in self._reviews.items() if v.expires > now}
-            sources, unavailable = await self._sources(desktop)
+            sources, unavailable = await self._sources(
+                desktop, managed_only=managed_only
+            )
             seen: set[str] = set()
             entries: list[LibraryEntry] = []
-            for home, valid in sources:
+            for home, valid, managed in sources:
                 try:
                     models, skipped = await asyncio.to_thread(
                         browse_library, home, self._eligible
@@ -267,30 +374,105 @@ class SovereignPlacement:
                     ):
                         continue
                     seen.add(model.placement_id)
-                    key = secrets.token_hex(32)
-                    while len(self._reviews) >= 1024:
-                        del self._reviews[next(iter(self._reviews))]
-                    self._reviews[key] = _Listing(home, model, valid, now + 600)
-                    entries.append(
-                        LibraryEntry(
-                            review_id=key,
-                            model_id=alias,
-                            requires_owner_approval=model.owner_copy is not None,
-                            revision=model.card.source_revision or "",
-                            quantization=model.card.quantization or "",
-                            size_bytes=sum(
-                                f.size_bytes for f in model.card.artifact_bundle.files
-                            )
-                            + sum(
-                                f.size
-                                for c in model.closure[1:]
-                                for f in c.member.files
-                            )
-                            if model.card.artifact_bundle
-                            else 0,
-                        )
-                    )
+                    entries.append(self._review(home, model, valid, managed=managed))
             return LibraryPage(models=tuple(entries), unavailable=unavailable)
+
+    def _review(
+        self,
+        home: Path,
+        model: LibraryModel,
+        valid: Callable[[], bool],
+        *,
+        managed: bool = False,
+        explicit: bool = False,
+    ) -> LibraryEntry:
+        issue: Literal["no_compatible_worker", "needs_vllm_gpu"] | None = None
+        try:
+            self._api.check_sovereign_backend(model.card)
+        except HTTPException as error:
+            if (
+                explicit
+                or error.status_code != 409
+                or error.detail not in ("no_compatible_worker", "needs_vllm_gpu")
+            ):
+                raise
+            issue = error.detail
+        key = secrets.token_hex(32)
+        while len(self._reviews) >= 1024:
+            del self._reviews[next(iter(self._reviews))]
+        self._reviews[key] = _Listing(
+            home, model, valid, time.monotonic() + 600, managed
+        )
+        return LibraryEntry(
+            review_id=key,
+            backend_issue=issue,
+            model_id=str(model.card.model_id),
+            repository=str(model.card.artifact_repository),
+            file_count=len(model.card.artifact_bundle.files)
+            + sum(len(c.member.files) for c in model.closure[1:])
+            if model.card.artifact_bundle
+            else None,
+            requires_owner_approval=model.owner_copy is not None,
+            already_ready=explicit and self._ready(model.placement_id),
+            revision=model.card.source_revision or "",
+            quantization=model.card.quantization or "",
+            size_bytes=sum(f.size_bytes for f in model.card.artifact_bundle.files)
+            + sum(f.size for c in model.closure[1:] for f in c.member.files)
+            if model.card.artifact_bundle
+            else 0,
+        )
+
+    def _ready(self, placement_id: str) -> bool:
+        """Only a complete set of live runners for this exact card is ready."""
+        state = self._api.state
+        for instance in state.instances.values():
+            shards = instance.shard_assignments.runner_to_shard
+            if shards and all(
+                placement_identity(shard.model_card) == placement_id
+                and isinstance(state.runners.get(runner), (RunnerReady, RunnerRunning))
+                for runner, shard in shards.items()
+            ):
+                return True
+        return False
+
+    async def review_managed(self, selection: LibrarySelection) -> LibraryEntry:
+        """Bind the operator's exact receipt, including a previously staged copy."""
+        await self._refresh_store()
+        async with self._access:
+            await self._bind()
+            home = await self._api.managed_library_home()
+            if home is None:
+                raise HTTPException(status_code=409, detail="library_not_local")
+            try:
+                models, skipped = await asyncio.to_thread(
+                    browse_library,
+                    home,
+                    lambda _: True,
+                    exact=(selection.copy_id, selection.manifest_id),
+                )
+            except (OSError, ValueError) as error:
+                raise HTTPException(
+                    status_code=409, detail="library_unavailable"
+                ) from error
+            if len(models) != 1 or skipped:
+                raise HTTPException(status_code=409, detail="copy_unavailable")
+            model = models[0]
+            if not await asyncio.to_thread(self._eligible, model):
+                raise HTTPException(status_code=409, detail="placement_conflict")
+            return self._review(home, model, lambda: True, managed=True, explicit=True)
+
+    async def status(
+        self, request: LibraryStatus, *, managed_only: bool = False
+    ) -> Progress:
+        """Only observe operations from this connection, even after review expiry."""
+        async with self._access:
+            await self._bind()
+            if request.review_id not in self._operations or (
+                managed_only and request.review_id not in self._managed_operations
+            ):
+                # A reply may have been lost before the placement was recorded.
+                raise HTTPException(409, "start_unconfirmed")
+            return await self._observe(request.review_id)
 
     async def export(
         self, artifact_model_id: str, placement_id: str
@@ -311,7 +493,7 @@ class SovereignPlacement:
             except HTTPException:
                 return None
             sources, _ = await self._sources(desktop)
-        for home, valid in sources:
+        for home, valid, _ in sources:
             try:
                 models, _ = await asyncio.to_thread(
                     browse_library,
@@ -344,7 +526,9 @@ class SovereignPlacement:
 
         return allowed
 
-    async def start(self, request: LibraryStart) -> Progress:
+    async def start(
+        self, request: LibraryStart, *, managed_only: bool = False
+    ) -> Progress:
         """Revalidate the exact selection and its grant before normal placement."""
         await self._refresh_store()
         async with self._access:
@@ -352,6 +536,10 @@ class SovereignPlacement:
             review = self._reviews.get(request.review_id)
             if review is None or review.expires <= time.monotonic():
                 raise HTTPException(status_code=409, detail="review_expired")
+            if managed_only and not review.managed:
+                raise HTTPException(status_code=403, detail="direct_operator_required")
+            if review.managed and await self._api.managed_library_home() != review.home:
+                raise HTTPException(status_code=409, detail="library_unavailable")
             model = review.model
             if (model.owner_copy is not None) != request.approve_owner_copy:
                 raise HTTPException(status_code=403, detail="approval_mismatch")
@@ -361,11 +549,19 @@ class SovereignPlacement:
                 # Refresh against the journal, so an orphaned directory cannot
                 # keep a removed receipt placeable.
                 current, _ = await asyncio.to_thread(
-                    browse_library, review.home, self._eligible
+                    browse_library,
+                    review.home,
+                    self._eligible,
+                    exact=(model.identity.copy_id, model.identity.manifest_id),
                 )
                 if not any(item == model for item in current):
                     raise ValueError
-                return await self._submit(model, request.review_id, review.valid)
+                self._api.check_sovereign_backend(model.card)
+                progress = await self._submit(model, request.review_id, review.valid)
+                if review.managed and request.review_id in self._operations:
+                    self._managed_operations.intersection_update(self._operations)
+                    self._managed_operations.add(request.review_id)
+                return progress
             except (OSError, ValueError) as error:
                 raise HTTPException(
                     status_code=409, detail="selection_changed"

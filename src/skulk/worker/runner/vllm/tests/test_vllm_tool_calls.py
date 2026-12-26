@@ -30,6 +30,7 @@ from skulk.shared.types.memory import Memory
 from skulk.shared.types.tasks import TextGeneration
 from skulk.shared.types.text_generation import TextGenerationTaskParams
 from skulk.shared.types.worker.instances import InstanceId
+from skulk.worker.runner.vllm.plain_chat import PLAIN_CHAT_STOP
 from skulk.worker.runner.vllm.runner import (
     Runner,
     build_vllm_serve_args,
@@ -155,6 +156,7 @@ def _runner(events: list[object], monkeypatch: Any, task: TextGeneration) -> Any
     runner._inflight = 0
     runner._max_concurrency = 4
     runner._tool_call_parser = "hermes"
+    runner._plain_chat = False
     runner.event_sender = SimpleNamespace(send=events.append)
     monkeypatch.setattr(runner, "_is_cancelled", lambda _tid: False)
     monkeypatch.setattr(runner, "_server_peak_memory", lambda: Memory(in_bytes=0))
@@ -289,6 +291,34 @@ def test_tools_without_parser_surface_error_chunk(monkeypatch: Any) -> None:
     # so the message must not send an operator looking for one.
     assert "runtime.vllm_tool_call_parser" in message
     assert "family default" not in message
+
+
+@pytest.mark.parametrize("plain", [True, False])
+def test_only_a_plain_chat_request_carries_the_end_marker(
+    monkeypatch: Any, plain: bool
+) -> None:
+    """Without the marker a base model writes the user's next turn itself."""
+    task = TextGeneration(
+        command_id=CommandId(),
+        task_params=TextGenerationTaskParams(model=ModelId("m"), input=[]),
+        instance_id=InstanceId("i"),
+    )
+    runner = _runner([], monkeypatch, task)
+    runner._plain_chat = plain
+    runner.shard_metadata = SimpleNamespace(
+        resolved_backend="vllm-cuda", model_card=_card()
+    )
+    monkeypatch.setattr(runner, "_was_cancelled", lambda _tid: False)
+    sent: list[dict[str, Any]] = []
+
+    def capture(_task: object, body: dict[str, Any], *_rest: object) -> None:
+        sent.append(body)
+
+    monkeypatch.setattr(runner, "_generate_streaming", capture)
+
+    runner._generate(task)
+
+    assert sent[0].get("stop") == ([PLAIN_CHAT_STOP] if plain else None)
 
 
 def test_truncated_tool_call_surfaces_length_not_a_call(monkeypatch: Any) -> None:

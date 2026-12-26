@@ -91,7 +91,7 @@ from skulk.shared.types.events import (
     TaskStatusUpdated,
 )
 from skulk.shared.types.memory import Memory
-from skulk.shared.types.profiling import MemoryUsage
+from skulk.shared.types.profiling import AcceleratorMetrics, MemoryUsage
 from skulk.shared.types.tasks import (
     LoadModel,
     Task,
@@ -133,6 +133,11 @@ from skulk.worker.runner.llm_inference.scaffolding_scrub import (
 )
 from skulk.worker.runner.served_concurrency import ServedConcurrentDispatch
 from skulk.worker.runner.vllm.orphan_sweep import sweep_orphaned_vllm_engines
+from skulk.worker.runner.vllm.plain_chat import (
+    PLAIN_CHAT_TEMPLATE,
+    needs_plain_chat,
+    with_plain_chat_stop,
+)
 from skulk.worker.runner.vllm.server_errors import raise_for_vllm_status
 
 _REAL_HTTPX_CLIENT: Final = httpx.Client
@@ -155,6 +160,9 @@ _PORT_COLLISION_ATTEMPTS: Final = 3
 
 _ADDRESS_IN_USE_MARKER: Final = "Address already in use"
 """Marker identifying a lost port race in a failed server's log tail."""
+
+_DISABLED_KERNELS_ENV: Final = "VLLM_DISABLED_KERNELS"
+_GB10_BROKEN_KERNEL: Final = "CutlassFp8BlockScaledMMKernel"
 
 # --gpu-memory-utilization is the fraction of the GPU's memory vLLM may use for
 # weights, activations and KV cache. By default the runner sizes it to the
@@ -498,6 +506,62 @@ def _cuda_device_total() -> int | None:
     return total.value if total.value > 0 else None
 
 
+def _nvidia_accelerator() -> AcceleratorMetrics | None:
+    """NVML's view of the NVIDIA GPU, or ``None`` when there is none to read."""
+    from skulk.utils.info_gatherer.nvidia_gpu import (
+        has_nvidia_gpu,
+        load_nvml,
+        read_accelerator_metrics,
+    )
+
+    nvml = load_nvml()
+    if nvml is None or not has_nvidia_gpu(nvml):
+        return None
+    # No CUDA fallback: it would hold a CUDA context in this process for the
+    # instance's whole lifetime.
+    return read_accelerator_metrics(nvml, cuda_memory_info=lambda: None)
+
+
+def vllm_server_env(
+    base: Mapping[str, str], binary: str, resolved_backend: str | None
+) -> dict[str, str]:
+    """The environment ``vllm serve`` starts with.
+
+    The vllm CLI lives in its own venv; putting that venv's bin dir at the
+    front of ``PATH`` lets tools installed alongside it resolve (vLLM >= 0.24
+    shells out to ``ninja`` for FlashInfer JIT sampling kernels and dies at
+    engine init when it is absent).
+
+    On an NVIDIA GB10, vLLM's CUTLASS block-scaled FP8 kernel is switched off.
+    vLLM's CUDA 12.9 build selects it there, because it accepts the GPU, and it
+    then fails on its first call with ``cutlass_gemm_caller ... Error
+    Internal``, so no Qwen FP8 model could load (#939). vLLM falls back to its
+    Marlin FP8 kernel. A ``VLLM_DISABLED_KERNELS`` the operator set, even to
+    nothing, is left alone.
+
+    Args:
+        base: The environment to extend.
+        binary: The ``vllm`` executable being launched.
+        resolved_backend: The engine tag placement stamped on the shard.
+
+    Returns:
+        A new environment mapping; ``base`` is not changed.
+    """
+    environment = dict(base)
+    environment["PATH"] = (
+        f"{Path(binary).parent}{os.pathsep}{environment.get('PATH', '')}"
+    )
+    if (
+        _DISABLED_KERNELS_ENV not in environment
+        and sys.platform == "linux"
+        and not (resolved_backend or "").endswith("-rocm")
+    ):
+        nvidia = _nvidia_accelerator()
+        if nvidia is not None and is_gb10_accelerator(nvidia):
+            environment[_DISABLED_KERNELS_ENV] = _GB10_BROKEN_KERNEL
+    return environment
+
+
 def _device_memory_total(resolved_backend: str | None) -> int | None:
     """Total memory of the GPU this server runs on, or ``None`` when unreadable.
 
@@ -534,20 +598,9 @@ def _device_memory_total(resolved_backend: str | None) -> int | None:
     cuda_total = _cuda_device_total()
     if cuda_total is not None:
         return cuda_total
-    from skulk.utils.info_gatherer.nvidia_gpu import (
-        has_nvidia_gpu,
-        load_nvml,
-    )
-    from skulk.utils.info_gatherer.nvidia_gpu import (
-        read_accelerator_metrics as read_nvidia_accelerator_metrics,
-    )
-
-    nvml = load_nvml()
-    if nvml is None or not has_nvidia_gpu(nvml):
+    nvidia = _nvidia_accelerator()
+    if nvidia is None:
         return None
-    # No CUDA fallback: it would hold a CUDA context in this process for the
-    # instance's whole lifetime.
-    nvidia = read_nvidia_accelerator_metrics(nvml, cuda_memory_info=lambda: None)
     if nvidia.vram_total_bytes is not None and nvidia.vram_total_bytes > 0:
         return nvidia.vram_total_bytes
     if is_gb10_accelerator(nvidia):
@@ -572,6 +625,7 @@ def build_vllm_serve_args(
     tool_call_parser: str | None = None,
     reasoning_parser: str | None = None,
     kv_cache_dtype: VllmKvCacheDtype = VLLM_DEFAULT_KV_CACHE_DTYPE,
+    chat_template: str | None = None,
 ) -> list[str]:
     """Build the ``vllm serve`` command line. Pure, so it is unit-testable.
 
@@ -618,6 +672,8 @@ def build_vllm_serve_args(
     ]
     if trust_remote_code:
         args.append("--trust-remote-code")
+    if chat_template is not None:
+        args.extend(["--chat-template", chat_template])
     if tool_call_parser is not None:
         # vLLM refuses --tool-call-parser without --enable-auto-tool-choice;
         # the pair enables server-side parsing of the model's native
@@ -934,6 +990,7 @@ class Runner(ServedConcurrentDispatch):
         # Resolved at spawn; None means the server was launched without the
         # tool-parser pair and tool requests must be rejected loudly.
         self._tool_call_parser: str | None = None
+        self._plain_chat = False
         self.current_status: RunnerStatus = RunnerIdle()
         logger.info("vllm runner created")
         self.update_status(RunnerIdle())
@@ -1113,6 +1170,20 @@ class Runner(ServedConcurrentDispatch):
         self._tool_call_parser = resolve_vllm_tool_call_parser(
             self.shard_metadata.model_card
         )
+        reasoning_parser = resolve_vllm_reasoning_parser(
+            self.shard_metadata.model_card
+        )
+        # A card that pins a parser describes a model with its own format.
+        self._plain_chat = (
+            self._tool_call_parser is None
+            and reasoning_parser is None
+            and needs_plain_chat(model_dir)
+        )
+        if self._plain_chat:
+            logger.info(
+                "this model ships no chat template; serving it with a plain "
+                "User/Assistant format"
+            )
         args = build_vllm_serve_args(
             binary,
             model_dir,
@@ -1138,9 +1209,8 @@ class Runner(ServedConcurrentDispatch):
                 else None
             ),
             tool_call_parser=self._tool_call_parser,
-            reasoning_parser=resolve_vllm_reasoning_parser(
-                self.shard_metadata.model_card
-            ),
+            reasoning_parser=reasoning_parser,
+            chat_template=PLAIN_CHAT_TEMPLATE if self._plain_chat else None,
             kv_cache_dtype=(
                 self.shard_metadata.memory_settings.vllm_kv_cache_dtype
                 if self.shard_metadata.memory_settings is not None
@@ -1159,13 +1229,8 @@ class Runner(ServedConcurrentDispatch):
         logger.info(
             f"spawning vllm serve: {' '.join(args)} (log={self.server_log_path})"
         )
-        # The vllm CLI lives in its own venv; putting that venv's bin dir at
-        # the front of the child's PATH lets tools installed alongside it
-        # resolve (vLLM >= 0.24 shells out to `ninja` for FlashInfer JIT
-        # sampling kernels and dies at engine init when it is absent).
-        server_env = dict(os.environ)
-        server_env["PATH"] = (
-            f"{Path(binary).parent}{os.pathsep}{server_env.get('PATH', '')}"
+        server_env = vllm_server_env(
+            os.environ, binary, self.shard_metadata.resolved_backend
         )
         # start_new_session puts vllm serve at the head of its own process
         # group, so teardown can signal the WHOLE group: vLLM spawns its
@@ -1370,6 +1435,8 @@ class Runner(ServedConcurrentDispatch):
         model_id = self.shard_metadata.model_card.model_id
         command_id = task.command_id
         body: dict[str, Any] = vllm_generation_kwargs(task.task_params)
+        if self._plain_chat:
+            body["stop"] = with_plain_chat_stop(task.task_params.stop)
         # vLLM's OpenAI server requires `model` in the request body (unlike
         # llama-server, which serves one model and ignores it); it must match the
         # server's --served-model-name, which the runner sets to the Skulk model id.

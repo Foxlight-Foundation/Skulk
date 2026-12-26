@@ -1,7 +1,9 @@
 """Real filesystem publication refuses every pre-existing destination."""
 
+import ctypes
 import errno
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -39,6 +41,44 @@ def test_publication_never_replaces_existing_entries(tmp_path: Path, entry: str)
             assert (source / "complete").read_bytes() == b"verified bytes"
             if entry == "populated":
                 assert (destination / "operator-file").read_bytes() == b"retain me"
+    finally:
+        os.close(parent)
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_a_share_without_exclusive_rename_needs_a_private_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, private: bool
+) -> None:
+    import skulk.utils.directory_publication as publication
+
+    if private:
+        pytest.importorskip("foxlight_model_preservation")
+
+    def refused(*_values: object) -> int:
+        ctypes.set_errno(errno.ENOTSUP)
+        return -1
+
+    def rename(_kind: object, _function: object) -> Callable[..., int]:
+        return refused
+
+    # A real network share refuses the call itself, not the platform check.
+    monkeypatch.setattr(publication, "cast", rename)
+    source = tmp_path / "stage"
+    source.mkdir()
+    (source / "complete").write_bytes(b"verified bytes")
+    (tmp_path / "taken").mkdir()
+    parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if not private:
+            with pytest.raises(OSError) as error:
+                publish_directory("stage", parent, "final", parent)
+            assert error.value.errno == errno.ENOTSUP and source.is_dir()
+            return
+        with pytest.raises(FileExistsError):
+            publish_directory("stage", parent, "taken", parent, private_parent=True)
+        publish_directory("stage", parent, "final", parent, private_parent=True)
+        assert (tmp_path / "final" / "complete").read_bytes() == b"verified bytes"
+        assert not source.exists() and not any((tmp_path / "taken").iterdir())
     finally:
         os.close(parent)
 
