@@ -132,11 +132,10 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
 
-      - name: Install dependencies
-        run: uv sync --group dev
-
+      # Ruff comes from the lock like everything else, but neither Skulk nor its
+      # Rust bindings are installed for it.
       - name: Ruff check
-        run: uv run ruff check
+        run: uv run --locked --only-group dev ruff check
 
   directory-publication-linux:
     name: Atomic directory publication (Linux)
@@ -317,8 +316,14 @@ jobs:
             src/skulk/extensions/tests/test_inference_runtime.py
 
   test:
-    name: Test
+    # The suite takes about 40 minutes on one runner. src/skulk/tests/pytest_shard.py
+    # puts every test file in exactly one part.
+    name: Test (${{ matrix.part }} of 4)
     runs-on: macos-26
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
 
@@ -327,17 +332,47 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
 
+      # Compiling the Rust bindings takes five minutes and their source rarely
+      # changes. Git's own hashes cover every input's name and contents, and this
+      # recipe, so any change rebuilds.
+      - name: Identify the Rust bindings inputs
+        id: bindings-inputs
+        run: |
+          set -euo pipefail
+          inputs=$(git rev-parse HEAD:rust HEAD:Cargo.toml HEAD:Cargo.lock HEAD:.github/workflows/pipeline.yml)
+          echo "digest=$(shasum -a 256 <<<"$inputs" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Reuse the Rust bindings when no input changed
+        id: bindings
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/bindings
+          key: bindings-${{ runner.os }}-${{ runner.arch }}-py313-${{ steps.bindings-inputs.outputs.digest }}
+
+      - name: Build the Rust bindings
+        if: steps.bindings.outputs.cache-hit != 'true'
+        env:
+          # The key was computed from the committed lock, so a stale one must fail.
+          MATURIN_PEP517_ARGS: --locked
+        run: uv build --wheel --python 3.13 --out-dir "$RUNNER_TEMP/bindings" rust/skulk_pyo3_bindings
+
       - name: Install dependencies
-        run: uv sync --locked --group dev
+        run: |
+          uv sync --locked --group dev --no-install-package skulk-pyo3-bindings
+          uv pip install --no-deps "$RUNNER_TEMP"/bindings/*.whl
 
       - name: Run tests
         env:
           SKULK_TESTS: "1"
           SKULK_DASHBOARD_DIR: ${{ github.workspace }}/dashboard-react/dist/
           SKULK_RESOURCES_DIR: ${{ github.workspace }}/resources
-        run: uv run --no-sync pytest src -m "not slow" --import-mode=importlib
+        run: >-
+          uv run --no-sync python -m pytest -p skulk.tests.pytest_shard --shard ${{ matrix.part }}/4
+          src -m "not slow" --import-mode=importlib
 
+      # These two steps run once. Part 3 has the shortest share of the suite.
       - name: Verify stock Kubo for local preservation peer conformance
+        if: matrix.part == 3
         run: |
           uv run --no-sync python - <<'PYCODE'
           import hashlib
@@ -366,6 +401,7 @@ jobs:
               package.extractall(root, filter="data")
           PYCODE
       - name: Qualify Core peer and mirror ownership with synthetic recovery
+        if: matrix.part == 3
         run: |
           export KUBO_BINARY="$(uv run --no-sync python -c 'import tempfile; print(tempfile.gettempdir())')/preservation-kubo/kubo/ipfs"
           uv run --no-sync pytest src/skulk/store/tests/test_peer_discovery.py src/skulk/store/tests/test_mirror_native.py -q
