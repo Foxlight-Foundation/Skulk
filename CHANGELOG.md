@@ -7,21 +7,6 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
-- A request can no longer shut Skulk down. Text cut in the middle of an emoji, or
-  a very large whole number such as a `seed`, could not be written to the event
-  log, and that ended Skulk on the main machine. Broken characters are now
-  repaired; numbers beyond 64 bits and very deep nesting are refused.
-- `developer` messages work with models on a Mac whose chat format has no such
-  role. They are read as system messages.
-- On a Mac, a conversation the model's chat format does not accept no longer
-  stops the model for everyone until it reloads. Only that request is refused. A
-  conversation with just a system message did this with Qwen models. A negative
-  `temperature` or `top_logprobs` and a `min_p` above 1 are refused the same way, and a `seed` of
-  -1 or a very large `top_k` now works.
-- Asking a running chat model for a picture is refused with a clear message. The
-  request used to stop that model for everyone until it reloaded.
-- Gemma 4 E2B and E4B on a Mac no longer show their thoughts and a stray
-  `<channel|>` in the answer.
 - Tool calls from Nemotron Nano v2 on a Mac arrive as tool calls. They came back
   as text, so programs never ran them.
 - A model is no longer offered on a machine whose memory is already promised to
@@ -51,6 +36,18 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [2.6.0] - 2026-12-22
 
+## [2.6.0] - 2026-12-26
+
+- A request can no longer shut Skulk down. Text cut in the middle of an emoji, or
+  a very large whole number such as a `seed`, could not be written to the event
+  log, and that ended Skulk on the main machine. Broken characters are now
+  repaired; numbers beyond 64 bits and very deep nesting are refused.
+- A request a model cannot serve no longer stops that model for everyone. This
+  covers a picture request to a chat model and, on a Mac, messages the model's
+  chat format does not accept, a negative `temperature` and a `min_p` above 1.
+- On a Mac, a `seed` of -1, a very large `top_k` and `developer` messages work.
+- Gemma 4 E2B and E4B on a Mac no longer show their thoughts and a stray
+  `<channel|>` in the answer.
 - Qwen FP8 models run with vLLM on NVIDIA GB10 machines such as the DGX Spark.
   They could not start there before.
 - A model that keeps failing to load is given up after three failed loads in a
