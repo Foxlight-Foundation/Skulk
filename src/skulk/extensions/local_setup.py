@@ -121,9 +121,12 @@ async def _run_installed_plugin(
     selector = RuntimeSelector(root)
     async with selector.installer.locked_generation(
         selection.runtime_digest, inherit_on_exec=True, wait_for_ownership=True
-    ) as (runtime, _):
+    ) as (runtime, verified_host):
         if selector.current() != selection or selector.pending.exists():
             raise ValueError("plugin selection changed or requires recovery")
+        # This command can be the first to run the plugin after a Skulk update
+        # brought another Python patch release.
+        selector.follow_interpreter(verified_host)
         generation = owned_generation(root, selection.runtime_digest)
         artifact = generation / "artifacts/bundle.pyz"
         entrypoint = "__setup__.py" if action == "setup" else "__manage__.py"

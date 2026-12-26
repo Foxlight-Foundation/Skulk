@@ -532,3 +532,27 @@ async def test_running_service_skips_periodic_full_rehash_until_audit_interval(
         stopped.set()
         async with asyncio.timeout(10):
             assert await task
+
+
+async def test_the_selection_names_the_python_an_adopted_runtime_runs_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An owner refuses to run on a version its selection does not name."""
+    selector = await installed(tmp_path, monkeypatch)
+    selected = selector.current()
+    assert selected is not None
+    # What an update from another Python patch release leaves behind.
+    previous = selected.model_copy(update={"python_version": "3.13.0"})
+    write_private(
+        selector.root / "runtime-selection.json", previous.model_dump_json().encode()
+    )
+    stopped = asyncio.Event()
+    service = RuntimeService(selector.root)
+    task = asyncio.create_task(service.serve(stopped))
+    try:
+        await running(service)
+        assert selector.current() == selected
+    finally:
+        stopped.set()
+        async with asyncio.timeout(10):
+            assert await task
