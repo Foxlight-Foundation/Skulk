@@ -275,6 +275,49 @@ async def test_images_refuse_a_running_chat_model(
 
 
 @pytest.mark.anyio
+async def test_a_chat_replica_does_not_block_another_instances_images(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A request for one instance is judged by that instance alone."""
+
+    chat = ModelCard(
+        model_id=ModelId("mlx-community/replaced"),
+        storage_size=Memory.from_mb(100),
+        n_layers=1,
+        hidden_size=1,
+        supports_tensor=False,
+        tasks=[ModelTask.TextGeneration],
+    )
+    images = chat.model_copy(update={"tasks": [ModelTask.TextToImage]})
+    old = _build_running_state(chat).instances[InstanceId("instance-1")]
+    new = _build_running_state(images).instances[InstanceId("instance-1")]
+    wanted = InstanceId("instance-2")
+    api = object.__new__(API)
+    api.state = State(
+        instances={
+            old.instance_id: old,
+            wanted: new.model_copy(update={"instance_id": wanted}),
+        }
+    )
+
+    async def _load(_model_id: ModelId) -> ModelCard:
+        return images
+
+    monkeypatch.setattr(ModelCard, "load", _load)
+    validator = cast(
+        Callable[[ModelId, ModelTask, InstanceId | None], Awaitable[ModelId]],
+        object.__getattribute__(api, "_validate_image_model"),
+    )
+
+    assert await validator(chat.model_id, ModelTask.TextToImage, wanted) == (
+        chat.model_id
+    )
+    with pytest.raises(HTTPException) as refused:
+        await validator(chat.model_id, ModelTask.TextToImage, None)
+    assert refused.value.status_code == 400
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(
     ("task", "kind"),
     [

@@ -8852,6 +8852,7 @@ class API:
         self,
         model: ModelId,
         task: Literal[ModelTask.TextToImage, ModelTask.ImageToImage],
+        target_instance_id: InstanceId | None = None,
     ) -> ModelId:
         """Validate that a running model does ``task`` and return its resolved ID.
 
@@ -8864,9 +8865,10 @@ class API:
             self._model_card_for_instance(instance) or model_card
             for instance in self.state.instances.values()
             if instance.shard_assignments.model_id == resolved_model
+            and target_instance_id in (None, instance.instance_id)
         ]
-        # A running model keeps the card it started with, and the request can
-        # go to any of them.
+        # A running model keeps the card it started with. Without a target the
+        # request can go to any of them.
         if any(task not in card.tasks for card in mounted or [model_card]):
             action = (
                 "make images" if task is ModelTask.TextToImage else "edit images"
@@ -11455,7 +11457,7 @@ class API:
         payload = payload.model_copy(
             update={
                 "model": await self._validate_image_model(
-                    ModelId(payload.model), ModelTask.TextToImage
+                    ModelId(payload.model), ModelTask.TextToImage, target_instance_id
                 ),
                 "advanced_params": _ensure_seed(payload.advanced_params),
             }

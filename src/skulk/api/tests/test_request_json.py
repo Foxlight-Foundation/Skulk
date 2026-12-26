@@ -4,6 +4,7 @@
 
 import json
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from fastapi.testclient import TestClient
@@ -91,7 +92,13 @@ def test_bodies_read_without_a_content_type_follow_the_same_rules() -> None:
 def test_the_event_log_stores_any_request(
     tmp_path: Path, text: str, seed: int
 ) -> None:
-    """An entry the log cannot store must not end the node that writes it."""
+    """An entry the log cannot store must not end the node that writes it.
+
+    The deepest tool a request may carry is deeper still inside an event.
+    """
+    deepest = cast(
+        dict[str, Any], json.loads('{"value": ' + _nested(MAX_JSON_DEPTH - 1) + "}")
+    )
     log = DiskEventLog(tmp_path)
     log.append(
         TaskCreated(
@@ -105,6 +112,7 @@ def test_the_event_log_stores_any_request(
                     input=[InputMessage(role="user", content=text)],
                     chat_template_messages=[{"role": "user", "content": text}],
                     seed=seed,
+                    tools=[deepest],
                 ),
             ),
         )
