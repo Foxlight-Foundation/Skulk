@@ -847,8 +847,14 @@ it supervises, and the host waits for that exit before selecting (a manager
 the keep-alive started in between, on the old pointer, is stopped once more,
 and the refresh completes only once a manager runs the selected generation), and only
 when the registered service invokes this host's interpreter, since the staged
-generation is sealed to it; otherwise the host leaves the service running and
-asks for `skulk-plugin-service setup`. A refresh
+generation is sealed to it. A service that invokes another interpreter, such as
+one registered by a source install the package has since replaced, takes no
+staged generation from either kind of manager. The host registers a user service
+again by itself, once per run, and copies nothing for the refused path; a system
+service is left running and asks for `skulk-plugin-service setup --system`.
+Adopting another patch release of the same Python also records it in the
+installation's selection, because an owner refuses to run on a version its
+selection does not name. A refresh
 that succeeds records the new generation in the setup state, so
 `skulk-plugin-service status` verifies the copy the service runs on.
 Each generation is a full copy of the host's Skulk environment, so once a

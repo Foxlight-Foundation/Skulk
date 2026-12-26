@@ -7,6 +7,7 @@ import re
 import shutil
 import signal
 import time
+from collections.abc import Callable
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
@@ -55,6 +56,7 @@ from skulk.extensions.runtime_manager import (
 )
 from skulk.extensions.runtime_service import RuntimeServiceStatus
 from skulk.extensions.service_setup import (
+    connected_scope,
     record_refreshed_snapshot,
     registered_unit_names_base,
     setup_state_names,
@@ -575,6 +577,13 @@ class ManagedServices:
         # attempt, so after a staging failure no further attempt is made until
         # the host restarts (which is when its environment changes).
         self.runtime_refresh_exhausted = False
+        # Called once a refresh finds the user service registered to another
+        # interpreter, which only registering it again repairs. The plugins
+        # router sets it, so plugins return without anyone opening their page.
+        self.register_again: Callable[[], None] | None = None
+        # Whether a setup is running or waiting to. The plugins router sets it:
+        # both work on the same service folder, so no refresh starts beside one.
+        self.setup_running: Callable[[], bool] | None = None
         # The selected generation the setup state was last reconciled with,
         # so an attached manager costs no file reads on every poll.
         self.setup_reconciled: str | None = None
@@ -651,6 +660,8 @@ class ManagedServices:
             return
         if self.runtime_refresh_exhausted:
             return
+        if self.setup_running is not None and self.setup_running():
+            return
         if (
             self.runtime_refreshed is not None
             and time.monotonic() - self.runtime_refreshed
@@ -668,6 +679,22 @@ class ManagedServices:
         self.runtime_refresh = asyncio.create_task(
             self._refresh_manager_runtime(root, differs.live)
         )
+        self.runtime_refresh.add_done_callback(self._runtime_refresh_done)
+
+    def _runtime_refresh_done(self, _task: asyncio.Task[None]) -> None:
+        """Hand a service registered to another interpreter over to setup."""
+        if (
+            not self.closed
+            and self.update_failure == "other_interpreter"
+            and self.register_again is not None
+        ):
+            self.register_again()
+
+    async def refresh_settled(self) -> None:
+        """Return once no refresh attempt is running; never cancels one."""
+        task = self.runtime_refresh
+        if task is not None and not task.done():
+            await asyncio.wait({task})
 
     async def _settle_runtime_refresh(self) -> None:
         """Wait for a manager refresh to finish before this observer detaches.
@@ -770,18 +797,17 @@ class ManagedServices:
             reloads = (
                 isinstance(inventory, dict) and inventory.get("reload_runtime") is True
             )
-            if not reloads and not await asyncio.to_thread(
+            names_base = await asyncio.to_thread(
                 registered_unit_names_base, service_bootstrap.current_base()
-            ):
-                # The legacy path selects a generation sealed to this
-                # interpreter for the OS service to start; a service
-                # registered to invoke another one could not come back, and
-                # only an elevated setup re-registers it. Nothing is staged.
+            )
+            if not names_base and (not reloads or connected_scope() == "user"):
+                # Either path selects a generation sealed to this interpreter
+                # for the OS service to start; a service registered to invoke
+                # another one could not come back on it, and a manager running
+                # on another one refuses it. A user service is registered again
+                # without elevation. Nothing is staged.
                 failure = "other_interpreter"
-                raise ValueError(
-                    "the registered service invokes another interpreter; "
-                    "rerun skulk-plugin-service setup"
-                )
+                raise ValueError("the registered service invokes another interpreter")
             snapshot = selected_generation_for(root, live) or staged_generation_for(
                 root, live
             )
@@ -820,6 +846,12 @@ class ManagedServices:
                     ):
                         await self._record_refresh(root, snapshot)
                         return
+                    if not names_base:
+                        # A system service on another interpreter: every copy
+                        # made here would be refused alike until an elevated
+                        # setup registers it again.
+                        self.runtime_refresh_exhausted = True
+                        failure = "other_interpreter"
                     raise ValueError("manager refused the staged generation")
             else:
                 # A manager from before this protocol: select the generation

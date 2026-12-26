@@ -245,6 +245,9 @@ def create_managed_plugins_router(
         return await invoke(services.refresh)
 
     setup_runner = ServiceSetupRunner()
+    if extensions.managed_services is not None:
+        extensions.managed_services.register_again = setup_runner.register_again
+        extensions.managed_services.setup_running = setup_runner.running
 
     @router.get(
         "/capabilities",
@@ -314,7 +317,7 @@ def create_managed_plugins_router(
         "/service/setup",
         response_model=PluginServiceStatus,
         summary="Set up this host's plugin service",
-        description="Direct localhost/Tailscale owner administration only. Starts a one-time setup of the plugin manager as a per-user service (a launchd agent on macOS, a systemd user unit on Linux) with the node's own lifetime: no terminal and no administrator password. It copies the node's environment into a verified manager runtime, so the first setup takes a few minutes. Returns the status at once; poll GET /v1/plugins/managed/service for progress. A running setup is not restarted, and no setup starts while a refresh attempt for a new Skulk build is copying a runtime or restarting the manager on it, a background retry included; a host that already runs the manager as a system service is not changed and is told to repair it from a terminal.",
+        description="Direct localhost/Tailscale owner administration only. Starts a one-time setup of the plugin manager as a per-user service (a launchd agent on macOS, a systemd user unit on Linux) with the node's own lifetime: no terminal and no administrator password. It copies the node's environment into a verified manager runtime, so the first setup takes a few minutes. Returns the status at once; poll GET /v1/plugins/managed/service for progress. A running setup is not restarted, and no setup starts beside the first refresh attempt for a new Skulk build, which already is the update; under a background retry after a reported failure the setup waits for that attempt to end and the status reads setting_up; a host that already runs the manager as a system service is not changed and is told to repair it from a terminal.",
     )
     async def service_setup_start(
         request: Request, response: Response
@@ -326,11 +329,15 @@ def create_managed_plugins_router(
         )
         response.headers["Cache-Control"] = "no-store"
         update = await runtime_update()
-        # A refresh attempt is staging or restarting the manager, possibly as
-        # a background retry under a reported failure; a setup now would
-        # contend with it and register the service under it.
-        if update is None or not update.refresh_running:
+        services = extensions.managed_services
+        if services is None or update is None or not update.refresh_running:
             setup_runner.start()
+        elif update.failure is not None:
+            # A background retry under a reported failure is staging or
+            # restarting the manager. A setup now would contend with it, so
+            # the owner's request waits for it to end. A first attempt needs
+            # no setup beside it: it already is the update.
+            setup_runner.start(after=services.refresh_settled)
         return await setup_runner.status(update)
 
     @router.post(
