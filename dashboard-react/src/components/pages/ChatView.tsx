@@ -1731,6 +1731,8 @@ export function ChatView({
         setStreamingContent(null);
         if (toolRound === MAX_TOOL_ROUNDS - 1) {
           toolLoopLimitHit = true;
+          // Protected conversations already saved this round with its receipt.
+          if (!continuation) finalRawContent = separatedContent.content;
         }
       }
 

@@ -176,6 +176,15 @@ describe('A failed reply', () => {
     expect(notice()).toBe('Error: generation stalled for more than 60 seconds.');
   });
 
+  it('keeps the last text when web search reaches its limit', async () => {
+    const call = { index: 0, id: 'call-1', type: 'function', function: { name: 'web_search', arguments: '{"query":"foxes"}' } };
+    replies = [target => { emit(target, { content: 'Found so far' }); emit(target, { tool_calls: [call] }); finish(target); }];
+    await render(['web_search']); await send('Question'); await idle();
+    expect(requests).toHaveLength(4);
+    expect(turns()).toEqual([['user', 'Question'], ['assistant', 'Found so far']]);
+    expect(notice()).toBe('Error: web search tool loop exceeded the safety limit.');
+  });
+
   it('shows the reason the server gave and leaves the failed turn out of the next request', async () => {
     refusal = new Response(JSON.stringify({ error: { message: 'The model is still loading.', type: 'x', code: 503 } }), { status: 503 });
     await render(); await send('Question');
