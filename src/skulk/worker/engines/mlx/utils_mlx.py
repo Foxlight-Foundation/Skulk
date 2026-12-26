@@ -93,7 +93,10 @@ from skulk.worker.engines.mlx.auto_parallel import (
     tensor_auto_parallel,
 )
 from skulk.worker.engines.mlx.drafters.gemma4_assistant import load_assistant_model
-from skulk.worker.engines.mlx.gemma4_prompt import render_gemma4_prompt
+from skulk.worker.engines.mlx.gemma4_prompt import (
+    gemma4_has_no_empty_thought_channel,
+    render_gemma4_prompt,
+)
 from skulk.worker.runner.bootstrap import logger
 from skulk.worker.runner.diagnostics import remember_wired_limit_bytes
 
@@ -1412,6 +1415,21 @@ def _log_rendered_prompt_shape(
     )
 
 
+def developer_as_system(
+    tokenizer: TokenizerWrapper, messages: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Read ``developer`` messages as system ones where the format lacks the role.
+
+    It is OpenAI's newer name for the system role, and many formats refuse it.
+    """
+    if "developer" in str(getattr(tokenizer, "chat_template", "") or ""):
+        return messages
+    return [
+        {**message, "role": "system"} if message.get("role") == "developer" else message
+        for message in messages
+    ]
+
+
 def apply_chat_template(
     tokenizer: TokenizerWrapper,
     task_params: TextGenerationTaskParams,
@@ -1488,7 +1506,10 @@ def apply_chat_template(
             formatted_messages,
             add_generation_prompt=True,
             enable_thinking=task_params.enable_thinking,
-            suppress_empty_thought_channel=suppress_empty_gemma4_thought_channel,
+            suppress_empty_thought_channel=(
+                suppress_empty_gemma4_thought_channel
+                or gemma4_has_no_empty_thought_channel(tokenizer)
+            ),
         )
         if partial_assistant_content:
             prompt += partial_assistant_content
@@ -1516,6 +1537,8 @@ def apply_chat_template(
     extra_kwargs.update(
         muse_glimmer_template_kwargs(capability_profile, task_params.reasoning_effort)
     )
+
+    formatted_messages = developer_as_system(tokenizer, formatted_messages)
 
     prompt: str = tokenizer.apply_chat_template(
         formatted_messages,

@@ -69,14 +69,19 @@ from skulk.download.download_utils import build_model_path
 from skulk.shared.constants import SKULK_IMAGE_TRANSPORT_DEBUG
 from skulk.shared.models.capabilities import muse_glimmer_reasoning_strength
 from skulk.shared.models.model_cards import VisionCardConfig
+from skulk.shared.request_json import repair_text
 from skulk.shared.tracing import TraceAttrValue
 from skulk.shared.types.common import ModelId
 from skulk.shared.types.mlx import Model
 from skulk.shared.types.tasks import TaskId
 from skulk.shared.types.text_generation import ReasoningEffort
 from skulk.worker.engines.mlx.cache import encode_prompt
-from skulk.worker.engines.mlx.gemma4_prompt import render_gemma4_prompt
+from skulk.worker.engines.mlx.gemma4_prompt import (
+    gemma4_has_no_empty_thought_channel,
+    render_gemma4_prompt,
+)
 from skulk.worker.engines.mlx.utils_mlx import (
+    developer_as_system,
     fix_unmatched_think_end_tokens,
     prepare_tool_template,
     warn_if_tool_schemas_lost,
@@ -714,6 +719,9 @@ def _build_vision_prompt_with_debug(
             chat_template_messages,
             add_generation_prompt=True,
             enable_thinking=enable_thinking,
+            suppress_empty_thought_channel=gemma4_has_no_empty_thought_channel(
+                tokenizer
+            ),
         )
     else:
         extra_kwargs: dict[str, Any] = {}
@@ -731,7 +739,9 @@ def _build_vision_prompt_with_debug(
                     extra_kwargs["reasoning_strength"] = strength
         # The caller's messages stay as they were; history normalization
         # rewrites tool-call arguments in place.
-        messages = copy.deepcopy(chat_template_messages)
+        messages = developer_as_system(
+            tokenizer, copy.deepcopy(chat_template_messages)
+        )
         if model_type == "gemma4":
             messages = _image_labels_as_text(messages)
         template_kwargs = prepare_tool_template(tokenizer, messages, tools)
@@ -743,7 +753,9 @@ def _build_vision_prompt_with_debug(
             **extra_kwargs,
         )
         warn_if_tool_schemas_lost(prompt, tools)
-    raw_prompt = prompt
+    # Half an emoji inside a tool call's arguments appears only once the format
+    # has decoded them, and no tokenizer accepts it.
+    raw_prompt = repair_text(prompt)
     raw_placeholder_positions = _prompt_placeholder_positions(raw_prompt, image_token)
 
     # Decode BOI/EOI token IDs to their string form so we can insert them

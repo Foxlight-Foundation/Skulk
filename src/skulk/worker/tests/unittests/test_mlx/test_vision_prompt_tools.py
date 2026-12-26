@@ -83,6 +83,22 @@ def test_tools_reach_the_template_with_an_image() -> None:
     assert built.prompt.count("<|image|>") == 2
 
 
+def test_developer_messages_with_an_image_are_read_as_system_messages() -> None:
+    recording = _RecordingTokenizer()
+    vision_module._build_vision_prompt_with_debug(  # pyright: ignore[reportPrivateUsage]
+        _tokenizer(recording),
+        [
+            {"role": "developer", "content": "Be brief."},
+            {"role": "user", "content": [{"type": "image"}]},
+        ],
+        [2],
+        "<|image|>",
+    )
+
+    [(messages, _)] = recording.calls
+    assert [message["role"] for message in messages] == ["system", "user"]
+
+
 def test_gemma4_with_tools_renders_through_its_own_template_keeping_labels() -> None:
     """Gemma 4's reference renderer has no tool grammar; the model's template does."""
     recording = _RecordingTokenizer()
@@ -240,3 +256,25 @@ def test_a_tool_carrying_the_image_placeholder_fails_the_request() -> None:
         tools=tools,
     )
     assert len(recording.calls) == 1
+
+
+def test_half_an_emoji_from_a_tool_call_is_repaired_with_an_image() -> None:
+    """It hides in the arguments' own JSON, and no tokenizer accepts it."""
+
+    class _DecodingTokenizer(_RecordingTokenizer):
+        def apply_chat_template(
+            self, messages: list[dict[str, Any]], **kwargs: object
+        ) -> str:
+            super().apply_chat_template(messages, **kwargs)
+            return "call cut \ud83d <|image|>"
+
+    build = vision_module._build_vision_prompt_with_debug(  # pyright: ignore[reportPrivateUsage]
+        _tokenizer(_DecodingTokenizer()),
+        [{"role": "user", "content": [{"type": "image"}]}],
+        [1],
+        "<|image|>",
+        model_type="qwen3_vl",
+    )
+
+    assert "call cut \ufffd" in build.prompt
+    build.prompt.encode()

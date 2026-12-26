@@ -1798,7 +1798,8 @@ serialization formats.
 
 The requested image model must already exist in the authorized catalog and be
 placed. Unknown and unplaced aliases return **404**; inference never discovers
-or persists Hub metadata as a side effect.
+or persists Hub metadata as a side effect. A model that does not make images, or
+does not edit them on `/v1/images/edits`, returns **400**.
 
 ```bash
 curl -X POST http://localhost:52415/v1/images/generations \

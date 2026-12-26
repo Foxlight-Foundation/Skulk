@@ -9,6 +9,16 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [2.6.0] - 2026-12-22
 
+- A request can no longer shut Skulk down. Text cut in the middle of an emoji, or
+  a very large whole number such as a `seed`, could not be written to the event
+  log, and that ended Skulk on the main machine. Broken characters are now
+  repaired; numbers beyond 64 bits and very deep nesting are refused.
+- A request a model cannot serve no longer stops that model for everyone. This
+  covers a picture request to a chat model and, on a Mac, messages the model's
+  chat format does not accept, a negative `temperature` and a `min_p` above 1.
+- On a Mac, a `seed` of -1, a very large `top_k` and `developer` messages work.
+- Gemma 4 E2B and E4B on a Mac no longer show their thoughts and a stray
+  `<channel|>` in the answer.
 - Qwen FP8 models run with vLLM on NVIDIA GB10 machines such as the DGX Spark.
   They could not start there before.
 - A model that keeps failing to load is given up after three failed loads in a

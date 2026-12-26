@@ -9,10 +9,12 @@ from typing import cast
 from unittest.mock import Mock
 
 import pytest
+from jinja2.exceptions import TemplateError
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
+from skulk.shared.types.chunks import ErrorChunk
 from skulk.shared.types.common import CommandId, ModelId
-from skulk.shared.types.events import Event
+from skulk.shared.types.events import ChunkGenerated, Event
 from skulk.shared.types.mlx import Model
 from skulk.shared.types.tasks import TaskId, TextGeneration
 from skulk.shared.types.text_generation import InputMessage, TextGenerationTaskParams
@@ -139,6 +141,121 @@ def test_rejected_requests_are_released(
     engine.submit(task)
     assert any(isinstance(out, runner.Finished) for _, out in engine.step())
     assert not engine._all_tasks
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        TemplateError("No user query found in messages."),
+        # How the formats written in Python refuse, and very deep arguments.
+        AssertionError("No user query found in messages."),
+        NotImplementedError("No user query found in messages."),
+        RecursionError("No user query found in messages."),
+    ],
+)
+def test_messages_the_format_refuses_do_not_stop_the_model(
+    monkeypatch: pytest.MonkeyPatch, batch: bool, refusal: Exception
+) -> None:
+    """A chat template may refuse a conversation; the next request is served."""
+
+    def refuse(*args: object, **kwargs: object) -> str:
+        raise refusal
+
+    engine = _runner(monkeypatch, batch)
+    sent = cast(Mock, cast(Mock, engine.event_sender).send)
+    monkeypatch.setattr(runner, "apply_chat_template", refuse)
+    refused = _request()
+    engine.submit(refused)
+
+    ended = list(engine.step())
+
+    assert [(tid, type(out)) for tid, out in ended] == [
+        (refused.task_id, runner.Finished)
+    ]
+    event = cast(ChunkGenerated, sent.call_args.args[0])
+    assert isinstance(event.chunk, ErrorChunk)
+    assert "No user query found in messages." in event.chunk.error_message
+    assert not engine._all_tasks
+
+    monkeypatch.setattr(runner, "apply_chat_template", _render)
+    served = _request()
+    engine.submit(served)
+    results = list(engine.step())
+    if not batch:
+        results.extend(engine.step())
+    assert any(
+        tid == served.task_id and isinstance(out, runner.Finished)
+        for tid, out in results
+    )
+
+
+def test_half_an_emoji_from_a_tool_call_is_repaired_in_the_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """It hides in the arguments' own JSON, and no tokenizer accepts it."""
+
+    def render(*args: object, **kwargs: object) -> str:
+        return "call cut \ud83d"
+
+    monkeypatch.setattr(runner, "apply_chat_template", render)
+
+    prompt = runner._render_prompt(
+        cast(TokenizerWrapper, object()), _request().task_params, None
+    )
+
+    assert prompt == "call cut \ufffd"
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize(
+    "asked",
+    [
+        {"temperature": -1.0},
+        {"temperature": float("nan")},
+        {"min_p": 2.0},
+        {"repetition_penalty": -1.0},
+        {"top_logprobs": -5},
+    ],
+)
+def test_impossible_sampling_ends_only_that_request(
+    monkeypatch: pytest.MonkeyPatch, batch: bool, asked: dict[str, float]
+) -> None:
+    """The sampler raises on these, which used to stop the runner."""
+    engine = _runner(monkeypatch, batch)
+    task = _request()
+    task = task.model_copy(
+        update={"task_params": task.task_params.model_copy(update=asked)}
+    )
+    engine.submit(task)
+
+    assert [(tid, type(out)) for tid, out in engine.step()] == [
+        (task.task_id, runner.Finished)
+    ]
+
+
+def test_seed_and_top_k_are_brought_into_the_engines_range() -> None:
+    """A seed of -1 commonly means "any", and a huge top_k means no limit."""
+    params = _request().task_params
+    asked = params.model_copy(update={"seed": -1, "top_k": 2**40})
+
+    usable = runner._usable_sampling(asked, 1000)
+
+    assert (usable.seed, usable.top_k) == (2**64 - 1, 0)
+    huge = params.model_copy(update={"seed": 2**64 + 7})
+    assert runner._usable_sampling(huge, 1000).seed == 7
+    assert runner._usable_sampling(params, 1000) is params
+
+
+@pytest.mark.parametrize(("asked", "used"), [(20_000, 20_000), (32_000, 0)])
+def test_top_k_is_kept_until_it_reaches_the_vocabulary(asked: int, used: int) -> None:
+    """A large limit still excludes tokens on a model that has more of them."""
+    tokenizer = cast(TokenizerWrapper, cast(object, Mock(vocab_size=32_000)))
+    params = _request().task_params.model_copy(update={"top_k": asked})
+
+    usable = runner._usable_sampling(params, runner._vocabulary_size(tokenizer))
+
+    assert usable.top_k == used
 
 
 def test_cancel_retains_other_requests(monkeypatch: pytest.MonkeyPatch) -> None:
