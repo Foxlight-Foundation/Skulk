@@ -214,6 +214,8 @@ def test_seed_and_top_k_are_brought_into_the_engines_range() -> None:
     usable = runner._usable_sampling(asked)
 
     assert (usable.seed, usable.top_k) == (2**64 - 1, 0)
+    huge = runner._usable_sampling(params.model_copy(update={"seed": 2**64 + 7}))
+    assert huge.seed == 7
     assert runner._usable_sampling(params) is params
 
 
