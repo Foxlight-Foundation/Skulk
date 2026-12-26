@@ -39,7 +39,11 @@ def test_pytest_keeps_each_file_together_and_loses_nothing(tmp_path: Path) -> No
             [sys.executable, "-m", "pytest", "-p", "skulk.tests.pytest_shard", *shard]
             + ["-m", "not slow", "--import-mode=importlib", "--collect-only", "-q"],
             cwd=tmp_path,
-            env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+            env={
+                **os.environ,
+                "PYTEST_ADDOPTS": "",
+                "PYTHONPATH": os.pathsep.join(sys.path),
+            },
             check=True,
             capture_output=True,
             text=True,

@@ -343,6 +343,9 @@ jobs:
 
       - name: Build the Rust bindings
         if: steps.bindings.outputs.cache-hit != 'true'
+        env:
+          # The key was computed from the committed lock, so a stale one must fail.
+          MATURIN_PEP517_ARGS: --locked
         run: uv build --wheel --python 3.13 --out-dir "$RUNNER_TEMP/bindings" rust/skulk_pyo3_bindings
 
       - name: Install dependencies
