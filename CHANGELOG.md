@@ -7,6 +7,8 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- Gemma 4 E2B and E4B on a Mac no longer show their thoughts and a stray
+  `<channel|>` in the answer.
 - A model is no longer offered on a machine whose memory is already promised to
   running models. On machines where the processor and graphics share memory, the
   launch was offered and then refused. A refused launch now says what did not
