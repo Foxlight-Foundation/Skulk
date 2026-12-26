@@ -83,6 +83,22 @@ def test_tools_reach_the_template_with_an_image() -> None:
     assert built.prompt.count("<|image|>") == 2
 
 
+def test_developer_messages_with_an_image_are_read_as_system_messages() -> None:
+    recording = _RecordingTokenizer()
+    vision_module._build_vision_prompt_with_debug(  # pyright: ignore[reportPrivateUsage]
+        _tokenizer(recording),
+        [
+            {"role": "developer", "content": "Be brief."},
+            {"role": "user", "content": [{"type": "image"}]},
+        ],
+        [2],
+        "<|image|>",
+    )
+
+    [(messages, _)] = recording.calls
+    assert [message["role"] for message in messages] == ["system", "user"]
+
+
 def test_gemma4_with_tools_renders_through_its_own_template_keeping_labels() -> None:
     """Gemma 4's reference renderer has no tool grammar; the model's template does."""
     recording = _RecordingTokenizer()

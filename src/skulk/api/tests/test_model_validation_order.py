@@ -234,10 +234,15 @@ async def test_inference_catalog_misses_are_not_found(
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("path", ["generations", "edits"])
+@pytest.mark.parametrize("replaced", [False, True])
 async def test_images_refuse_a_running_chat_model(
-    path: str, monkeypatch: pytest.MonkeyPatch
+    path: str, replaced: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A picture request must not reach a chat runner, which would stop on it."""
+    """A picture request must not reach a chat runner, which would stop on it.
+
+    The runner keeps the card it started with, so a card that replaced it since
+    does not decide.
+    """
 
     card = ModelCard(
         model_id=ModelId("mlx-community/chat-only"),
@@ -250,8 +255,11 @@ async def test_images_refuse_a_running_chat_model(
     api = object.__new__(API)
     api.state = _build_running_state(card)
 
+    images = [ModelTask.TextToImage, ModelTask.ImageToImage]
+    listed = card.model_copy(update={"tasks": images}) if replaced else card
+
     async def _load(_model_id: ModelId) -> ModelCard:
-        return card
+        return listed
 
     monkeypatch.setattr(ModelCard, "load", _load)
     validator = cast(
