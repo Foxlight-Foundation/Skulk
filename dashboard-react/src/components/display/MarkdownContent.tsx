@@ -4,6 +4,7 @@ import DOMPurify from 'dompurify';
 import { Marked } from 'marked';
 import hljs from 'highlight.js';
 import katex from 'katex';
+import 'katex/dist/katex.min.css';
 import styled from 'styled-components';
 import { useSkulkTranslation, type SkulkTranslate } from '../../i18n/tolgee';
 

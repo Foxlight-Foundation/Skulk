@@ -29,6 +29,12 @@ This project records release notes here and mirrors public-facing notes in
   the reply was lost and the model restarted.
 - The built-in chat stays responsive during long replies with code, and says
   when a reply reached a limit, with a **Continue** button.
+- **Stop** in the built-in chat keeps the answer received so far, and so does a
+  reply that fails or stalls partway. Errors show the server's reason beside the
+  answer and are no longer sent to the model with your next message.
+- **Regenerate** in the built-in chat answers the same question again, with its
+  images and documents, instead of asking it twice without them.
+- Formulas in chat replies appear once instead of twice.
 - Requests with tools stream their text and thinking from llama.cpp server and
   vLLM and can be cancelled mid-reply; each tool call still arrives whole. MLX
   reuses its own replies when a conversation continues.

@@ -525,7 +525,7 @@ describe('ChatView delegated inference capabilities', () => {
     const send = container!.querySelector<HTMLButtonElement>('[aria-label="Send message"]')!;
     await act(async () => { await userEvent.fill(composer, 'Hello'); await userEvent.click(send); });
     await waitForReact(() => Object.values(store.getState().chat.conversations).some(conversation =>
-      conversation.messages.some(message => message.role === 'assistant' && message.content.startsWith('Error:'))), 'rejected event did not finish the turn');
+      conversation.messages.some(message => message.role === 'assistant' && message.errorMessage?.startsWith('Error:'))), 'rejected event did not finish the turn');
     expect(requestSignal).not.toBeNull();
     expect((requestSignal as AbortSignal | null)?.aborted).toBe(true);
   });

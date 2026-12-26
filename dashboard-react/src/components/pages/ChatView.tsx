@@ -202,7 +202,8 @@ type BuiltinBrowserToolName = keyof typeof GPT_OSS_BROWSER_TOOLS;
 
 async function responseErrorMessage(response: Response): Promise<string> {
   const body = await response.text().catch(() => '');
-  if (!body) return `HTTP ${response.status}`;
+  // A proxy's HTML error page is not a reason anyone can read.
+  if (!body || response.headers.get('Content-Type')?.includes('text/html')) return `HTTP ${response.status}`;
   try {
     const parsed = JSON.parse(body) as { detail?: unknown; error?: { message?: unknown } };
     if (typeof parsed.detail === 'string') return parsed.detail;
@@ -607,7 +608,6 @@ export function ChatView({
   const deleteMessageAction = useCallback((id: string) => dispatch(chatActions.deleteMessage(id)), [dispatch]);
   const editMessageAction = useCallback((messageId: string, content: string) =>
     dispatch(chatActions.editMessage({ messageId, content })), [dispatch]);
-  const removeLastAssistantMessages = useCallback(() => dispatch(chatActions.removeLastAssistantMessages()), [dispatch]);
   const chatScrollTop = useAppSelector((s) => s.ui.chatScrollTop);
   const setChatScrollTop = (pos: number) => dispatch(uiActions.setChatScrollTop(pos));
   const scrollRestored = useRef(false);
@@ -1150,8 +1150,11 @@ export function ChatView({
 
   useEffect(() => stopSpeechPlayback, [stopSpeechPlayback]);
 
-  const handleSend = useCallback(async (text: string, files: ChatUploadedFile[]) => {
+  // `regenerating` answers an existing question again: it is reused with its
+  // attachments, and nothing changes until the whole request can be rebuilt.
+  const handleSend = useCallback(async (text: string, files: ChatUploadedFile[], regenerating?: ChatMessage) => {
     if (!selectedModelId || !canSendMessages || isLoading) throw new Error('The conversation is not ready to send. Your draft was retained.');
+    setSpeechError(null);
     stopSpeechPlayback();
     // Async conversion and streaming may outlive the selected model or this view.
     // Pin both messages to their origin; deleted conversations stay deleted.
@@ -1173,6 +1176,13 @@ export function ChatView({
     const attachments = [...imageAttachments.map(({ dataUrl, file: f }) => ({
       id: f.id, name: f.name, type: f.type, size: f.size, preview: dataUrl,
     })), ...documentAttachments];
+    const imageUrls = regenerating
+      ? (regenerating.attachments ?? []).flatMap(({ type, preview }) => type.startsWith('image/') && preview ? [preview] : [])
+      : imageAttachments.map(({ dataUrl }) => dataUrl);
+    const requestMessages = async (history: ChatMessage[], ordinaryHistory: boolean) => buildApiMessages(await hydrateChatDocuments(history), {
+      text: modelCatalogById[selectedModelId]?.inference_capability?.features?.includes('text_file_input') ?? false,
+      pdf: modelCatalogById[selectedModelId]?.inference_capability?.features?.includes('pdf_input') ?? false,
+    }, { preserveReasoning: preservesReasoning, ordinaryHistory });
     const userMsg: ChatMessage = {
       id: uuidv4(),
       role: 'user',
@@ -1192,8 +1202,29 @@ export function ChatView({
     if (retainedContinuation && !navigator.locks) throw new Error('Protected continuation requires HTTPS or localhost. Use full history instead to continue ordinary chat. Your draft was retained.');
     if (retainedContinuation && retainedContinuation.phase !== 'ready') throw new Error('Recover this conversation’s receipt or explicitly use full history before sending. Your draft was retained.');
     if (retainedContinuation && !modelCatalogById[selectedModelId]?.inference_capability?.continuation) throw new Error('This destination no longer advertises continuation. Use the continuity controls to recover or start a new context. Your draft was retained.');
-    if (documentAttachments.length || retainedContinuation) await persistDocumentMessage(currentChat, conversationId, userMsg);
-    dispatch(chatActions.appendConversationMessage({ conversationId, message: userMsg }));
+    if (regenerating) {
+      const history = currentChat.conversations[conversationId].messages;
+      const questionIndex = history.findLastIndex(message => message.role === 'user');
+      const question = history[questionIndex];
+      const changed = () => new Error(t('chat.view.errors.regenerateChanged', 'The conversation changed. Review it, then regenerate again.'));
+      if (question !== regenerating) throw changed();
+      if (question.attachments?.some(attachment => attachment.type.startsWith('image/') ? !attachment.preview?.startsWith('data:') : !attachment.documentId)) {
+        throw new Error(t('chat.view.errors.regenerateAttachments', 'The files sent with this question are no longer available, so it cannot be answered again. Send it again with the files attached.'));
+      }
+      const kept = await requestMessages(history.slice(0, questionIndex + 1), !retainedContinuation);
+      if (retainedContinuation) {
+        // Removing a reply its receipt covers would make the history unverifiable.
+        await verifyContinuationHistory(retainedContinuation, kept).catch(() => {
+          throw new Error(t('chat.view.errors.regenerateProtected', 'This reply is protected by conversation continuity. To regenerate it, first choose “Use full history instead”.'));
+        });
+      }
+      const latest = store.getState().chat;
+      if (latest.activeConversationId !== conversationId || latest.conversations[conversationId]?.messages !== history) throw changed();
+      dispatch(chatActions.removeLastAssistantMessages());
+    } else {
+      if (documentAttachments.length || retainedContinuation) await persistDocumentMessage(currentChat, conversationId, userMsg);
+      dispatch(chatActions.appendConversationMessage({ conversationId, message: userMsg }));
+    }
     } catch (error) { await releaseConversation(); throw error; }
     setIsLoading(true);
     setStreamingContent('');
@@ -1211,7 +1242,7 @@ export function ChatView({
       try {
         const generatedImages = await requestDashboardImages(
           selectedModelId, text, imageParams, selectedImageProfile,
-          imageAttachments.map((attachment) => attachment.dataUrl), controller.signal,
+          imageUrls, controller.signal,
         );
         if (controller.signal.aborted) return;
         dispatch(chatActions.appendConversationMessage({ conversationId, message: {
@@ -1220,8 +1251,8 @@ export function ChatView({
       } catch (error: unknown) {
         if (!controller.signal.aborted) {
           dispatch(chatActions.appendConversationMessage({ conversationId, message: {
-            id: uuidv4(), role: 'assistant', timestamp: Date.now(),
-            content: error instanceof Error ? error.message : t('chat.view.errors.imageFailed', 'Image generation failed.'),
+            id: uuidv4(), role: 'assistant', content: '', timestamp: Date.now(),
+            errorMessage: error instanceof Error ? error.message : t('chat.view.errors.imageFailed', 'Image generation failed.'),
           } }));
         }
       } finally {
@@ -1273,6 +1304,11 @@ export function ChatView({
     let tokenCount = 0;
     let finalRawContent = '';
     let fullThinking = '';
+    // The current round's output outlives the loop, so an interruption keeps it.
+    let iterationRawContent = '';
+    let iterationThinking = '';
+    let turnError: string | undefined;
+    let interrupted = false;
     let lastTps: number | undefined;
     let finalFinishReason: string | null = null;
     let toolLoopLimitHit = false;
@@ -1349,10 +1385,7 @@ export function ChatView({
 
     try {
       if (continuation && !continuationDestination) throw new Error('The selected destination no longer advertises continuation. Explicitly choose a new context; no request was sent.');
-      const apiMessages: ApiMessagePayload[] = buildApiMessages(await hydrateChatDocuments(allMessages), {
-        text: modelCatalogById[selectedModelId]?.inference_capability?.features?.includes('text_file_input') ?? false,
-        pdf: modelCatalogById[selectedModelId]?.inference_capability?.features?.includes('pdf_input') ?? false,
-      }, { preserveReasoning: preservesReasoning });
+      const apiMessages = await requestMessages(allMessages, !continuation);
       const requestTools = selectedBuiltinTools.length > 0
         ? builtinToolDefinitions(selectedBuiltinTools)
         : undefined;
@@ -1366,8 +1399,8 @@ export function ChatView({
         speechTail = '';
         const roundSpeechSentences: string[] = [];
 
-        let iterationRawContent = '';
-        let iterationThinking = '';
+        iterationRawContent = '';
+        iterationThinking = '';
         let publicSummary = '';
         const iterationToolCalls: StreamToolCall[] = [];
         continuationRound = continuation ? { content: '', summary: '', tools: iterationToolCalls } : undefined;
@@ -1422,10 +1455,7 @@ export function ChatView({
           signal: controller.signal,
         });
 
-        if (!res.ok) {
-          const err = await res.json().catch(() => ({}));
-          throw new Error((err as Record<string, string>).detail ?? `HTTP ${res.status}`);
-        }
+        if (!res.ok) throw new Error(await responseErrorMessage(res));
 
         const reader = res.body?.getReader();
         const decoder = new TextDecoder();
@@ -1704,8 +1734,9 @@ export function ChatView({
         }
       }
 
-      if (!finalRawContent && toolLoopLimitHit) {
-        finalRawContent = t(
+      if (toolLoopLimitHit) {
+        controller.signal.throwIfAborted();
+        turnError = t(
           'chat.view.errors.toolLoopLimit',
           'Error: web search tool loop exceeded the safety limit.',
         );
@@ -1742,17 +1773,23 @@ export function ChatView({
         speechSentenceQueueRef.current = null;
       }
       setIsAutoSpeaking(false);
+      interrupted = !retainedContinuationOutput;
+      if (!continuation) {
+        // Text and thinking only: a tool call that never finished is not output.
+        finalRawContent = iterationRawContent;
+        fullThinking = mergeThinkingContent(fullThinking, iterationThinking);
+      }
       if (!retainedContinuationOutput && (err as Error).name === 'AbortError') {
         // User cancelled
         if (requestTimedOut) {
-          finalRawContent = t(
+          turnError = t(
             'chat.view.errors.generationStalled',
             'Error: generation stalled for more than {seconds} seconds.',
             { seconds: Math.round(lastStallTimeoutMs / 1000) },
           );
         }
       } else if (!retainedContinuationOutput) {
-        finalRawContent = finalRawContent || t(
+        turnError = t(
           'chat.view.errors.generic',
           'Error: {message}',
           { message: (err as Error).message },
@@ -1771,7 +1808,7 @@ export function ChatView({
     }
     const finalAssistantContent = separatedContent.content.trim();
 
-    if (finalAssistantContent || fullThinking || continuationMessages.length) {
+    if (finalAssistantContent || fullThinking || continuationMessages.length || turnError) {
       const assistantMsg: ChatMessage = {
         id: continuation ? continuationAssistantId : uuidv4(),
         role: 'assistant',
@@ -1781,6 +1818,7 @@ export function ChatView({
         tps: lastTps,
         ...(finalFinishReason === 'length' ? { finishReason: 'length' } : {}),
         thinkingContent: fullThinking || undefined,
+        ...(turnError ? { errorMessage: turnError } : {}),
         ...(continuationMessages.length ? { continuationMessages } : {}),
       };
 
@@ -1802,7 +1840,7 @@ export function ChatView({
         }
         if (speechTail.trim()) sentenceQueue.enqueue([speechTail.trim()]);
         speechTail = '';
-      } else if (autoSpeakAssistant && selectedSpeechModelId && finalAssistantContent) {
+      } else if (autoSpeakAssistant && selectedSpeechModelId && finalAssistantContent && !interrupted) {
         void speakText(finalAssistantContent, assistantMsg.id);
       }
     }
@@ -1881,24 +1919,11 @@ export function ChatView({
   const handleSendRef = useRef(handleSend);
   useLayoutEffect(() => { handleSendRef.current = handleSend; }, [handleSend]);
   const handleRegenerate = useCallback(() => {
-    const originConversationId = store.getState().chat.activeConversationId;
-    removeLastAssistantMessages();
-    // Re-send last user message on next tick after store updates
-    setTimeout(() => {
-      const chatState = store.getState().chat;
-      // The send goes to whichever conversation is active, so a switch during
-      // this delay must not resend another conversation's last message.
-      if (chatState.activeConversationId !== originConversationId) return;
-      const convo = chatState.activeConversationId
-        ? chatState.conversations[chatState.activeConversationId]
-        : undefined;
-      if (!convo) return;
-      const lastUser = convo.messages.filter((m) => m.role === 'user').pop();
-      if (lastUser) {
-        void handleSendRef.current(lastUser.content, []).catch(error => setSpeechError(error instanceof Error ? error.message : 'Conversation submission was refused.'));
-      }
-    }, 50);
-  }, [removeLastAssistantMessages, store]);
+    const { activeConversationId: id, conversations } = store.getState().chat;
+    const question = id ? conversations[id]?.messages.findLast((message) => message.role === 'user') : undefined;
+    if (!question) return;
+    void handleSendRef.current(question.content, [], question).catch(error => setSpeechError(error instanceof Error ? error.message : 'Conversation submission was refused.'));
+  }, [store]);
 
   // Thinking expansion state — persisted per conversation in session store
   const expandedThinkingMap = useAppSelector((s) => s.ui.expandedThinking);

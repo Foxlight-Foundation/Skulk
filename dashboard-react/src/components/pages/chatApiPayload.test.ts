@@ -68,4 +68,29 @@ describe('buildApiMessages', () => {
       content: 'Ready.',
     }]);
   });
+
+  it('never sends a failed turn and recognises only certain errors saved by older releases', () => {
+    const turn = (role: ChatMessage['role'], content: string, extra: Partial<ChatMessage> = {}): ChatMessage => ({ id: content, role, content, timestamp: 1, ...extra });
+    const failed = [turn('user', 'One'), turn('assistant', '', { errorMessage: 'Error: Busy.' }), turn('user', 'Two')];
+    expect(buildApiMessages(failed)).toEqual([{ role: 'user', content: 'One' }, { role: 'user', content: 'Two' }]);
+    expect(buildApiMessages(failed, undefined, { ordinaryHistory: true })).toEqual([{ role: 'user', content: 'One\n\nTwo' }]);
+    const old = [turn('user', 'One'), turn('assistant', 'Error: HTTP 503'), turn('user', 'Two'),
+      turn('assistant', 'Error: generation stalled for more than 60 seconds.', { ttftMs: 5 }), turn('user', 'Three')];
+    expect(buildApiMessages(old, undefined, { ordinaryHistory: true })).toEqual([{ role: 'user', content: 'One\n\nTwo\n\nThree' }]);
+    // Receipts fingerprint what was sent, so continuation history stays exact.
+    expect(buildApiMessages(old)).toHaveLength(5);
+    const genuine = [turn('user', 'What does it print?'), turn('assistant', 'Error: HTTP 404', { ttftMs: 5 }), turn('user', 'Why?'), turn('assistant', 'Error: network error', { ttftMs: 5 })];
+    expect(buildApiMessages(genuine, undefined, { ordinaryHistory: true })).toHaveLength(4);
+  });
+
+  it('joins questions in a row without losing an attached image', () => {
+    const url = 'data:image/png;base64,iVBORw0KGgo=';
+    const messages: ChatMessage[] = [
+      { id: 'u1', role: 'user', content: 'Look.', timestamp: 1, attachments: [{ id: 'i', name: 'a.png', type: 'image/png', preview: url }] },
+      { id: 'u2', role: 'user', content: 'And?', timestamp: 2 },
+    ];
+    expect(buildApiMessages(messages, undefined, { ordinaryHistory: true })).toEqual([{ role: 'user', content: [
+      { type: 'image_url', image_url: { url } }, { type: 'text', text: 'Look.' }, { type: 'text', text: 'And?' },
+    ] }]);
+  });
 });
