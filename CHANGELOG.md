@@ -21,6 +21,8 @@ This project records release notes here and mirrors public-facing notes in
 - Find Models says it is loading, or that the list could not be loaded, instead
   of "No models match your search".
 - On a phone, Chat opens on the conversation instead of the history panel.
+- A stop word no longer leaks its first part into the reply on MLX models. With
+  the stop word "dragonfruit" a reply could end in "dragon".
 
 ## [2.6.0] - 2026-12-22
 
