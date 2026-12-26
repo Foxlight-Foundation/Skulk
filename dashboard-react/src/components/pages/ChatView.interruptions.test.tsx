@@ -179,7 +179,8 @@ describe('A failed reply', () => {
   it('keeps the last text when web search reaches its limit', async () => {
     const call = { index: 0, id: 'call-1', type: 'function', function: { name: 'web_search', arguments: '{"query":"foxes"}' } };
     replies = [target => { emit(target, { content: 'Found so far' }); emit(target, { tool_calls: [call] }); finish(target); }];
-    await render(['web_search']); await send('Question'); await idle();
+    await render(['web_search']); await send('Question');
+    await settle(() => notice() !== undefined, 'The limit was not reported.'); await idle();
     expect(requests).toHaveLength(4);
     expect(turns()).toEqual([['user', 'Question'], ['assistant', 'Found so far']]);
     expect(notice()).toBe('Error: web search tool loop exceeded the safety limit.');

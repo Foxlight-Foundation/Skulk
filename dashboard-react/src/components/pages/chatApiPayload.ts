@@ -77,9 +77,14 @@ export function buildApiMessages(
     return [{ role: message.role, content: message.content }];
   });
   if (!options.ordinaryHistory) return payload;
-  return payload.reduce<ApiMessagePayload[]>((joined, message) => {
+  const joined: ApiMessagePayload[] = [];
+  for (const message of payload) {
     const previous = joined.at(-1);
-    if (previous?.role !== 'user' || message.role !== 'user') return [...joined, message];
-    return [...joined.slice(0, -1), { role: 'user', content: joinQuestions(previous.content, message.content) }];
-  }, []);
+    if (previous?.role === 'user' && message.role === 'user') {
+      joined[joined.length - 1] = { role: 'user', content: joinQuestions(previous.content, message.content) };
+    } else {
+      joined.push(message);
+    }
+  }
+  return joined;
 }
