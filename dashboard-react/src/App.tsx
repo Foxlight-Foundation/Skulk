@@ -154,6 +154,7 @@ export function App() {
     topology,
     localNodeId,
     connected,
+    connectionLost,
     downloads,
     instances,
     runners,
@@ -603,7 +604,7 @@ export function App() {
       )}
       <StewardControllerProvider readyInstances={instanceCards}>
       <Shell>
-        <ConnectionBanner connected={connected} />
+        <ConnectionBanner lost={connectionLost} />
         <RestartRecoveryBanner pending={restartRecoveryPending} placements={restartRecoveryPlacements} />
         <HeaderAnchor>
         <HeaderNav

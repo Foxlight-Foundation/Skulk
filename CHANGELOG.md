@@ -7,6 +7,10 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- Opening the dashboard no longer flashes a red "Connection lost" bar while the
+  first page loads. The bar still appears after three failed checks in a row.
+- Deleting a conversation from the chat history asks first.
+
 ## [2.6.0] - 2026-12-22
 
 - Qwen FP8 models run with vLLM on NVIDIA GB10 machines such as the DGX Spark.
