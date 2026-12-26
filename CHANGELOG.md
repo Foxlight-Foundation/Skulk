@@ -7,7 +7,7 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
-## [2.6.0] - 2026-12-22
+## [2.6.0] - 2026-12-26
 
 - A request can no longer shut Skulk down. Text cut in the middle of an emoji, or
   a very large whole number such as a `seed`, could not be written to the event
