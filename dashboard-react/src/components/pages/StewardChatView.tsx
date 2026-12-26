@@ -54,6 +54,10 @@ import { discoverSkulkSpeechSelection } from '../../audio/fabricSpeechDiscovery'
  * ready to serve, not merely placed.
  */
 
+/** First wait before looking for a voice again after a failure; it doubles up to the limit. */
+const SPEECH_DISCOVERY_RETRY_MS = 5_000;
+const SPEECH_DISCOVERY_RETRY_MAX_MS = 60_000;
+
 /** Reserved chat-completions model id selecting model-plus-harness. */
 export const STEWARD_MODEL_ID = 'skulk/steward';
 /** Inputs from current runtime truth needed to expose fabric speech safely. */
@@ -299,40 +303,60 @@ function useStewardController({ readyInstances = EMPTY_INSTANCES }: StewardChatV
 
   useEffect(() => {
     const controller = new AbortController();
-    setSpeechError(null);
     const readyModelIds = new Set(JSON.parse(readyModelKey) as string[]);
-    void fetch('/models', { signal: controller.signal })
-      .then(async (response) => {
-        if (!response.ok) throw new Error(`Model discovery failed with HTTP ${response.status}.`);
-        return await response.json() as { data?: ModelInfo[] };
-      })
-      .then(async ({ data = [] }) => {
-        const selection = await discoverSkulkSpeechSelection(
-          data,
-          readyModelIds,
-          (modelId) => fetchSpeechVoiceCatalog(modelId, controller.signal),
-          canUseStreamingSpeechPlayback(),
-        );
-        if (controller.signal.aborted) return;
-        if (selection) {
-          setSpeechModel(selection.model);
-          setSpeechVoice(selection.voice);
-          return;
-        }
-        setSpeechModel(null);
-        setSpeechVoice(null);
-      })
-      .catch((error: unknown) => {
-        if (controller.signal.aborted) return;
-        setSpeechModel(null);
-        setSpeechVoice(null);
-        setSpeechError(
-          error instanceof Error
-            ? error.message
-            : t('stewardChat.errors.voiceDiscoveryFailed', 'Skulk voice discovery failed.'),
-        );
-      });
-    return () => controller.abort();
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let retryDelay = SPEECH_DISCOVERY_RETRY_MS;
+    const retryLater = () => {
+      retry = setTimeout(discover, retryDelay);
+      retryDelay = Math.min(retryDelay * 2, SPEECH_DISCOVERY_RETRY_MAX_MS);
+    };
+    // Success is final until the ready models change; only a failure, which can
+    // pass while they stay the same, is tried again.
+    function discover() {
+      let voicesFailed = false;
+      void fetch('/models', { signal: controller.signal })
+        .then(async (response) => {
+          if (!response.ok) throw new Error(`Model discovery failed with HTTP ${response.status}.`);
+          return await response.json() as { data?: ModelInfo[] };
+        })
+        .then(async ({ data = [] }) => {
+          const selection = await discoverSkulkSpeechSelection(
+            data,
+            readyModelIds,
+            async (modelId) => {
+              try {
+                return await fetchSpeechVoiceCatalog(modelId, controller.signal);
+              } catch (error) {
+                voicesFailed = true;
+                throw error;
+              }
+            },
+            canUseStreamingSpeechPlayback(),
+          );
+          if (controller.signal.aborted) return;
+          setSpeechError(null);
+          setSpeechModel(selection?.model ?? null);
+          setSpeechVoice(selection?.voice ?? null);
+          if (!selection && voicesFailed) retryLater();
+        })
+        .catch((error: unknown) => {
+          if (controller.signal.aborted) return;
+          setSpeechModel(null);
+          setSpeechVoice(null);
+          setSpeechError(
+            error instanceof Error
+              ? error.message
+              : t('stewardChat.errors.voiceDiscoveryFailed', 'Skulk voice discovery failed.'),
+          );
+          retryLater();
+        });
+    }
+    setSpeechError(null);
+    discover();
+    return () => {
+      controller.abort();
+      clearTimeout(retry);
+    };
   }, [readyModelKey, t]);
 
   const createSpeechQueue = useCallback((): SpeechSentenceQueue | null => {

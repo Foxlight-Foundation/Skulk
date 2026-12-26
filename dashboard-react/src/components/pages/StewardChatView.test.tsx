@@ -227,6 +227,49 @@ describe('StewardChatView', () => {
     expect(catalogDownloads).toBe(2);
   });
 
+  it('looks for a voice again after a failure, and stops once it has one', async () => {
+    const speechModel: ModelInfo = {
+      id: 'org/voice',
+      audio: { response_formats: ['pcm'], supports_streaming: true, supports_voice_listing: true },
+      resolved_capabilities: { supports_speech_synthesis: true },
+    } as ModelInfo;
+    stubFetch({ status: READY, models: [speechModel] });
+    const inner = globalThis.fetch;
+    let catalogDownloads = 0;
+    let voiceLookups = 0;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input === '/models') {
+        catalogDownloads += 1;
+        if (catalogDownloads === 1) return Promise.resolve(new Response('busy', { status: 503 }));
+      }
+      if (typeof input === 'string' && input.includes('/v1/audio/voices')) {
+        voiceLookups += 1;
+        if (voiceLookups === 1) return Promise.resolve(new Response('busy', { status: 503 }));
+      }
+      return inner(input, init);
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const wait = (milliseconds: number) => act(async () => {
+        await vi.advanceTimersByTimeAsync(milliseconds);
+        for (let turn = 0; turn < 20; turn += 1) await Promise.resolve();
+      });
+      await renderPage([{ instanceId: 'one', modelId: 'org/voice', status: 'ready' } as InstanceCardData]);
+      await wait(0);
+      expect([catalogDownloads, voiceLookups]).toEqual([1, 0]);
+      await wait(5_000);
+      expect([catalogDownloads, voiceLookups]).toEqual([2, 1]);
+      await wait(9_000);
+      expect([catalogDownloads, voiceLookups]).toEqual([2, 1]);
+      await wait(1_000);
+      expect([catalogDownloads, voiceLookups]).toEqual([3, 2]);
+      await wait(300_000);
+      expect([catalogDownloads, voiceLookups]).toEqual([3, 2]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('continues Skulk voice discovery after an unusable speech model', async () => {
     const model = (id: string): ModelInfo => ({
       id,
