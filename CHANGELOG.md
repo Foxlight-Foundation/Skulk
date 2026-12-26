@@ -75,6 +75,9 @@ This project records release notes here and mirrors public-facing notes in
   existing Library stays where it is. Find can be searched before a Library
   exists.
 - Failed Library jobs report their real reason instead of `worker_unavailable`.
+- Sovereign's Find keeps the good OpenFace results when a listing on the same
+  page cannot be used. One listing with no exact revision used to fail the whole
+  search, including searches for flux, image and meta.
 - Models saved from Sovereign's Find go to the folder selected in Sovereign
   Storage. If that drive is missing, the save stops instead of using the
   internal disk. A folder chosen with an earlier version may need to be chosen
