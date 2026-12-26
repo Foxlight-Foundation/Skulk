@@ -1517,6 +1517,15 @@ def apply_chat_template(
         muse_glimmer_template_kwargs(capability_profile, task_params.reasoning_effort)
     )
 
+    # OpenAI's newer name for the system role, which many formats refuse.
+    if "developer" not in str(getattr(tokenizer, "chat_template", "") or ""):
+        formatted_messages = [
+            {**message, "role": "system"}
+            if message.get("role") == "developer"
+            else message
+            for message in formatted_messages
+        ]
+
     prompt: str = tokenizer.apply_chat_template(
         formatted_messages,
         tokenize=False,

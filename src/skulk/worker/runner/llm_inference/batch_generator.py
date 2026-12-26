@@ -1,12 +1,14 @@
 import itertools
+import math
 import time
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Generator, Iterable
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Final, Literal
 
 import mlx.core as mx
+from jinja2.exceptions import TemplateError
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 from skulk.shared.constants import SKULK_MAX_CONCURRENT_REQUESTS
@@ -48,6 +50,74 @@ from skulk.worker.runner.diagnostics import record_runner_phase, runner_phase
 
 from .model_output_parsers import apply_all_parsers
 from .tool_parsers import ToolParser
+
+
+class RequestRefusedError(Exception):
+    """A request this engine cannot run because of what it asks for.
+
+    Many chat formats refuse some conversations, such as one with only a system
+    message, and the sampler refuses values outside its range. Neither says
+    anything about the engine, so the runner ends this request and stays alive.
+    """
+
+
+# Larger than any useful limit and smaller than any served model's vocabulary.
+# MLX fails while generating when ``top_k`` reaches the vocabulary size.
+_TOP_K_CEILING: Final = 10_000
+
+
+def _usable_sampling(params: TextGenerationTaskParams) -> TextGenerationTaskParams:
+    """Return ``params`` with sampling values the MLX sampler accepts.
+
+    Raises:
+        RequestRefusedError: A value has no meaning, such as a negative
+            temperature.
+    """
+    for name, value, highest in (
+        ("temperature", params.temperature, math.inf),
+        ("min_p", params.min_p, 1.0),
+        ("repetition_penalty", params.repetition_penalty, math.inf),
+    ):
+        if value is not None and not (0 <= value <= highest and math.isfinite(value)):
+            limit = "0 or more" if highest == math.inf else "between 0 and 1"
+            raise RequestRefusedError(f"{name} must be {limit}, got {value}")
+    update: dict[str, object] = {}
+    if params.seed is not None and params.seed < 0:
+        # Other servers read a negative seed as "any"; MLX takes only 0 and up.
+        update["seed"] = params.seed % 2**64
+    if params.top_k is not None and params.top_k >= _TOP_K_CEILING:
+        update["top_k"] = 0
+    return params.model_copy(update=update) if update else params
+
+
+def _render_prompt(
+    tokenizer: TokenizerWrapper,
+    task_params: TextGenerationTaskParams,
+    model_card: ModelCard | None,
+) -> str:
+    """Render the prompt, raising ``RequestRefusedError`` for unusable messages.
+
+    Every rank renders the same messages with the same format, so all of them
+    reach the same verdict before any collective.
+    """
+    try:
+        return apply_chat_template(tokenizer, task_params, model_card=model_card)
+    except (
+        TemplateError,
+        ValueError,
+        TypeError,
+        LookupError,
+        AttributeError,
+    ) as error:
+        raise RequestRefusedError(
+            f"This model's chat format does not accept these messages: {error}"
+        ) from error
+
+
+def _refused(error: RequestRefusedError) -> Generator[GenerationResponse]:
+    """A generation that fails with ``error`` at its first step."""
+    raise error
+    yield  # pyright: ignore[reportUnreachable]
 
 
 class Cancelled:
@@ -375,17 +445,21 @@ class SequentialGenerator(InferenceGenerator):
             if self._queue:
                 self._start_next()
 
-        except VisionPreprocessingError as e:
-            # A request whose images could not be prepared fails as a request.
-            # Every rank reaches the same verdict from the same images and the
-            # same install, so terminating just this task keeps the ring in
+        except (VisionPreprocessingError, RequestRefusedError) as e:
+            # A request whose images or messages the model cannot take fails as
+            # a request. Every rank reaches the same verdict from the same input
+            # and the same install, so terminating just this task keeps the ring in
             # lockstep, and the node goes on serving text and other vision
             # requests instead of crash-looping on one bad one.
             self._retire_task(task.task_id)
             self._send_error(task, e)
             record_runner_phase(
                 "completion",
-                event="vision_preprocessing_failed",
+                event=(
+                    "request_refused"
+                    if isinstance(e, RequestRefusedError)
+                    else "vision_preprocessing_failed"
+                ),
                 task_id=task.task_id,
                 command_id=str(task.command_id),
                 include_memory=True,
@@ -424,6 +498,9 @@ class SequentialGenerator(InferenceGenerator):
         )
         try:
             prompt, mlx_gen = self._build_generator(task)
+        except RequestRefusedError as e:
+            # Raised again by the first step, which ends only this request.
+            prompt, mlx_gen = "", _refused(e)
         except Exception as e:
             self._send_error(task, e)
             raise
@@ -480,6 +557,9 @@ class SequentialGenerator(InferenceGenerator):
     def _build_generator(
         self, task: TextGeneration
     ) -> tuple[str, Generator[GenerationResponse]]:
+        task = task.model_copy(
+            update={"task_params": _usable_sampling(task.task_params)}
+        )
         _check_for_debug_prompts(task.task_params)
         with (
             runner_phase(
@@ -499,8 +579,8 @@ class SequentialGenerator(InferenceGenerator):
                 task_id=task.task_id,
             ),
         ):
-            prompt = apply_chat_template(
-                self.tokenizer, task.task_params, model_card=self.model_card
+            prompt = _render_prompt(
+                self.tokenizer, task.task_params, self.model_card
             )
         if not self._logged_first_request_shape:
             log_request_shape(
@@ -794,15 +874,19 @@ class BatchGenerator(InferenceGenerator):
                 )
                 rejected.append((task.task_id, Finished()))
                 continue
-            except VisionPreprocessingError as e:
+            except (VisionPreprocessingError, RequestRefusedError) as e:
                 self._release_request(task.task_id)
-                # Same lockstep argument as the admission arm above: the images
+                # Same lockstep argument as the admission arm above: the input
                 # and the install are identical on every rank, so rejecting the
                 # one request leaves the batch engine consistent.
                 self._send_error(task, e)
                 record_runner_phase(
                     "completion",
-                    event="vision_preprocessing_failed",
+                    event=(
+                        "request_refused"
+                        if isinstance(e, RequestRefusedError)
+                        else "vision_preprocessing_failed"
+                    ),
                     task_id=task.task_id,
                     command_id=str(task.command_id),
                     include_memory=True,
@@ -972,6 +1056,9 @@ class BatchGenerator(InferenceGenerator):
             )
 
     def _start_task(self, task: TextGeneration) -> tuple[str, int]:
+        task = task.model_copy(
+            update={"task_params": _usable_sampling(task.task_params)}
+        )
         _check_for_debug_prompts(task.task_params)
         with (
             runner_phase(
@@ -991,8 +1078,8 @@ class BatchGenerator(InferenceGenerator):
                 task_id=task.task_id,
             ),
         ):
-            prompt = apply_chat_template(
-                self.tokenizer, task.task_params, model_card=self.model_card
+            prompt = _render_prompt(
+                self.tokenizer, task.task_params, self.model_card
             )
         if not self._logged_first_request_shape:
             log_request_shape(

@@ -9,10 +9,12 @@ from typing import cast
 from unittest.mock import Mock
 
 import pytest
+from jinja2.exceptions import TemplateError
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
+from skulk.shared.types.chunks import ErrorChunk
 from skulk.shared.types.common import CommandId, ModelId
-from skulk.shared.types.events import Event
+from skulk.shared.types.events import ChunkGenerated, Event
 from skulk.shared.types.mlx import Model
 from skulk.shared.types.tasks import TaskId, TextGeneration
 from skulk.shared.types.text_generation import InputMessage, TextGenerationTaskParams
@@ -139,6 +141,80 @@ def test_rejected_requests_are_released(
     engine.submit(task)
     assert any(isinstance(out, runner.Finished) for _, out in engine.step())
     assert not engine._all_tasks
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_messages_the_format_refuses_do_not_stop_the_model(
+    monkeypatch: pytest.MonkeyPatch, batch: bool
+) -> None:
+    """A chat template may refuse a conversation; the next request is served."""
+
+    def refuse(*args: object, **kwargs: object) -> str:
+        raise TemplateError("No user query found in messages.")
+
+    engine = _runner(monkeypatch, batch)
+    sent = cast(Mock, cast(Mock, engine.event_sender).send)
+    monkeypatch.setattr(runner, "apply_chat_template", refuse)
+    refused = _request()
+    engine.submit(refused)
+
+    ended = list(engine.step())
+
+    assert [(tid, type(out)) for tid, out in ended] == [
+        (refused.task_id, runner.Finished)
+    ]
+    event = cast(ChunkGenerated, sent.call_args.args[0])
+    assert isinstance(event.chunk, ErrorChunk)
+    assert "No user query found in messages." in event.chunk.error_message
+    assert not engine._all_tasks
+
+    monkeypatch.setattr(runner, "apply_chat_template", _render)
+    served = _request()
+    engine.submit(served)
+    results = list(engine.step())
+    if not batch:
+        results.extend(engine.step())
+    assert any(
+        tid == served.task_id and isinstance(out, runner.Finished)
+        for tid, out in results
+    )
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize(
+    "asked",
+    [
+        {"temperature": -1.0},
+        {"temperature": float("nan")},
+        {"min_p": 2.0},
+        {"repetition_penalty": -1.0},
+    ],
+)
+def test_impossible_sampling_ends_only_that_request(
+    monkeypatch: pytest.MonkeyPatch, batch: bool, asked: dict[str, float]
+) -> None:
+    """The sampler raises on these, which used to stop the runner."""
+    engine = _runner(monkeypatch, batch)
+    task = _request()
+    task = task.model_copy(
+        update={"task_params": task.task_params.model_copy(update=asked)}
+    )
+    engine.submit(task)
+
+    assert [(tid, type(out)) for tid, out in engine.step()] == [
+        (task.task_id, runner.Finished)
+    ]
+
+
+def test_seed_and_top_k_are_brought_into_the_engines_range() -> None:
+    """A seed of -1 commonly means "any", and a huge top_k means no limit."""
+    params = _request().task_params
+    asked = params.model_copy(update={"seed": -1, "top_k": 2**40})
+
+    usable = runner._usable_sampling(asked)
+
+    assert (usable.seed, usable.top_k) == (2**64 - 1, 0)
+    assert runner._usable_sampling(params) is params
 
 
 def test_cancel_retains_other_requests(monkeypatch: pytest.MonkeyPatch) -> None:

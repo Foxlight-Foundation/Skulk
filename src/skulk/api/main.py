@@ -23,6 +23,7 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Coroutine,
     Iterable,
     Mapping,
     Sequence,
@@ -71,6 +72,7 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from hypercorn.config import Config
 from hypercorn.typing import ASGIFramework
@@ -593,6 +595,7 @@ from skulk.shared.models.remote_code_approval import (
     trusted_fabric_mutation_allowed,
     trusted_fabric_peer_read_allowed,
 )
+from skulk.shared.request_json import clean_json, clean_json_bytes
 from skulk.shared.tracing import (
     TraceEvent,
     compute_stats,
@@ -2017,8 +2020,47 @@ class _CompressedOpenAPIFastAPI(FastAPI):
             )
 
 
+class _CleanJsonRequest(Request):
+    """A request whose JSON body is safe to record and send to other nodes."""
+
+    async def json(self) -> object:
+        """Parse the body, repairing broken characters.
+
+        Raises:
+            HTTPException: 400 for a number or nesting Skulk cannot carry.
+        """
+        parsed = cast(object, await super().json())
+        try:
+            return clean_json(parsed)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+class _CleanJsonRoute(APIRoute):
+    """Read every JSON body through ``_CleanJsonRequest``."""
+
+    def get_route_handler(
+        self,
+    ) -> Callable[[Request], Coroutine[object, object, Response]]:
+        """Wrap FastAPI's handler with the cleaned request."""
+        handler = super().get_route_handler()
+
+        async def handle(request: Request) -> Response:
+            return await handler(_CleanJsonRequest(request.scope, request.receive))
+
+        return handle
+
+
+def _clean_json_body(body: bytes) -> bytes:
+    """Apply the same rules to a body that is parsed without a content type."""
+    try:
+        return clean_json_bytes(body)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
 def _create_fastapi_app() -> FastAPI:
-    return _CompressedOpenAPIFastAPI(
+    app = _CompressedOpenAPIFastAPI(
         title="Skulk API",
         summary="Distributed inference, placement, store, and compatibility APIs for Skulk.",
         description=(
@@ -2033,6 +2075,8 @@ def _create_fastapi_app() -> FastAPI:
         redoc_url="/api/redoc",
         openapi_tags=API_TAGS_METADATA,
     )
+    app.router.route_class = _CleanJsonRoute
+    return app
 
 
 def _inline_request_schema(schema: dict[str, object]) -> dict[str, object]:
@@ -8801,13 +8845,26 @@ class API:
             return fallback_card
         return None
 
-    async def _validate_image_model(self, model: ModelId) -> ModelId:
-        """Validate model exists and return resolved model ID.
+    async def _validate_image_model(
+        self,
+        model: ModelId,
+        task: Literal[ModelTask.TextToImage, ModelTask.ImageToImage],
+    ) -> ModelId:
+        """Validate that a running model does ``task`` and return its resolved ID.
 
-        Raises HTTPException 404 if no instance is found for the model.
+        Raises HTTPException 400 for a model that does not do it, which would
+        otherwise stop its runner for everyone, and 404 when it is not running.
         """
         model_card = await self._load_authorized_model_card(model)
         resolved_model = model_card.model_id
+        if task not in model_card.tasks:
+            action = (
+                "make images" if task is ModelTask.TextToImage else "edit images"
+            )
+            raise HTTPException(
+                status_code=400,
+                detail=f"Model {resolved_model} does not {action}",
+            )
         if not any(
             instance.shard_assignments.model_id == resolved_model
             for instance in self.state.instances.values()
@@ -11390,7 +11447,9 @@ class API:
         """
         payload = payload.model_copy(
             update={
-                "model": await self._validate_image_model(ModelId(payload.model)),
+                "model": await self._validate_image_model(
+                    ModelId(payload.model), ModelTask.TextToImage
+                ),
                 "advanced_params": _ensure_seed(payload.advanced_params),
             }
         )
@@ -11749,7 +11808,9 @@ class API:
     ) -> BenchImageGenerationResponse:
         payload = payload.model_copy(
             update={
-                "model": await self._validate_image_model(ModelId(payload.model)),
+                "model": await self._validate_image_model(
+                    ModelId(payload.model), ModelTask.TextToImage
+                ),
                 "stream": False,
                 "partial_images": 0,
                 "advanced_params": _ensure_seed(payload.advanced_params),
@@ -11793,7 +11854,9 @@ class API:
         advanced_params: AdvancedImageParams | None,
     ) -> ImageEdits:
         """Prepare and send an image edits command with chunked image upload."""
-        resolved_model = await self._validate_image_model(model)
+        resolved_model = await self._validate_image_model(
+            model, ModelTask.ImageToImage
+        )
         advanced_params = _ensure_seed(advanced_params)
 
         uploads = image if isinstance(image, list) else [image]
@@ -12160,7 +12223,7 @@ class API:
     ) -> OllamaChatResponse | StreamingResponse:
         """Ollama Chat API — accepts JSON regardless of Content-Type."""
         body = await request.body()
-        payload = OllamaChatRequest.model_validate_json(body)
+        payload = OllamaChatRequest.model_validate_json(_clean_json_body(body))
         resolved_model = await self._resolve_and_validate_text_model(payload.model)
         model_card = await self._get_running_model_card(resolved_model)
         task_params = ollama_request_to_text_generation(
@@ -12205,7 +12268,9 @@ class API:
     ) -> OllamaGenerateResponse | StreamingResponse:
         """Ollama Generate API — accepts JSON regardless of Content-Type."""
         body = await request.body()
-        payload = OllamaGenerateRequest.model_validate_json(body)
+        payload = OllamaGenerateRequest.model_validate_json(
+            _clean_json_body(body)
+        )
         resolved_model = await self._resolve_and_validate_text_model(payload.model)
         model_card = await self._get_running_model_card(resolved_model)
         task_params = ollama_generate_request_to_text_generation(
