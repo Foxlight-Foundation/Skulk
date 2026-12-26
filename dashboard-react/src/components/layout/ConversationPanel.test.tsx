@@ -66,4 +66,16 @@ it('keeps the conversation when the question is canceled', async () => {
   await click('Cancel');
   expect(onDelete).not.toHaveBeenCalled();
   expect(host.textContent).not.toContain('Delete this conversation?');
+  expect(document.activeElement?.getAttribute('aria-label')).toBe('Delete conversation');
+});
+
+it('cancels with Escape and returns the keyboard focus', async () => {
+  await click('Delete conversation');
+  expect(document.activeElement?.textContent).toBe('Cancel');
+  await act(async () =>
+    document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })),
+  );
+  expect(onDelete).not.toHaveBeenCalled();
+  expect(host.textContent).not.toContain('Delete this conversation?');
+  expect(document.activeElement?.getAttribute('aria-label')).toBe('Delete conversation');
 });

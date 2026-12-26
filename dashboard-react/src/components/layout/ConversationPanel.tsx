@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import styled from 'styled-components';
 import { DEFAULT_CONVERSATION_NAME, type Conversation } from '../../types/chat';
 import { useSkulkTranslation, type SkulkTranslate } from '../../i18n/tolgee';
@@ -203,6 +203,9 @@ export function ConversationPanel({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const deleteButton = useRef<HTMLButtonElement | null>(null);
+  // Canceling removes the focused button, so keyboard focus goes back to the one that asked.
+  const cancelDelete = () => { setDeletingId(null); deleteButton.current?.focus(); };
 
   return (
     <Panel className={className}>
@@ -233,13 +236,13 @@ export function ConversationPanel({
                   <Dot>&middot;</Dot>
                   <span>{modelLabel(convo.modelId)}</span>
                   {onRename && <DeleteBtn type="button" aria-label={t('conversationPanel.rename', 'Rename conversation')} onClick={event => { event.stopPropagation(); setDeletingId(null); setEditingId(convo.id); setName(convo.name); }}>✎</DeleteBtn>}
-                  <DeleteBtn type="button" aria-label={t('conversationPanel.delete', 'Delete conversation')} onClick={(e) => { e.stopPropagation(); setEditingId(null); setDeletingId(convo.id); }}>
+                  <DeleteBtn type="button" aria-label={t('conversationPanel.delete', 'Delete conversation')} onClick={(e) => { e.stopPropagation(); deleteButton.current = e.currentTarget; setEditingId(null); setDeletingId(convo.id); }}>
                     &times;
                   </DeleteBtn>
                 </CardMeta>
-                {deletingId === convo.id && <DeleteConfirm role="group" aria-label={t('conversationPanel.deleteConfirm', 'Delete this conversation?')} onClick={event => event.stopPropagation()} onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); setDeletingId(null); } }}>
+                {deletingId === convo.id && <DeleteConfirm role="group" aria-label={t('conversationPanel.deleteConfirm', 'Delete this conversation?')} onClick={event => event.stopPropagation()} onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); cancelDelete(); } }}>
                   <span>{t('conversationPanel.deleteConfirm', 'Delete this conversation?')}</span>
-                  <button type="button" autoFocus onClick={() => setDeletingId(null)}>{t('common.cancel', 'Cancel')}</button>
+                  <button type="button" autoFocus onClick={cancelDelete}>{t('common.cancel', 'Cancel')}</button>
                   <button type="button" onClick={() => { setDeletingId(null); onDelete(convo.id); }}>{t('common.delete', 'Delete')}</button>
                 </DeleteConfirm>}
                 {editingId === convo.id && <RenameForm onClick={event => event.stopPropagation()} onSubmit={event => { event.preventDefault(); if (name.trim()) { onRename?.(convo.id, name.trim()); setEditingId(null); } }}>
