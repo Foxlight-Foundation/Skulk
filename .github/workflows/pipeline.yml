@@ -333,13 +333,21 @@ jobs:
           cache-dependency-glob: uv.lock
 
       # Compiling the Rust bindings takes five minutes and their source rarely
-      # changes. The key covers every input and this recipe, so any change rebuilds.
+      # changes. Git's own hashes cover every input's name and contents, and this
+      # recipe, so any change rebuilds.
+      - name: Identify the Rust bindings inputs
+        id: bindings-inputs
+        run: |
+          set -euo pipefail
+          inputs=$(git rev-parse HEAD:rust HEAD:Cargo.toml HEAD:Cargo.lock HEAD:.github/workflows/pipeline.yml)
+          echo "digest=$(shasum -a 256 <<<"$inputs" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
       - name: Reuse the Rust bindings when no input changed
         id: bindings
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/bindings
-          key: bindings-${{ runner.os }}-${{ runner.arch }}-py313-${{ hashFiles('rust/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/pipeline.yml') }}
+          key: bindings-${{ runner.os }}-${{ runner.arch }}-py313-${{ steps.bindings-inputs.outputs.digest }}
 
       - name: Build the Rust bindings
         if: steps.bindings.outputs.cache-hit != 'true'
