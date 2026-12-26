@@ -23,6 +23,7 @@ This project records release notes here and mirrors public-facing notes in
 - On a phone, Chat opens on the conversation instead of the history panel.
 - A stop word no longer leaks its first part into the reply on MLX models. With
   the stop word "dragonfruit" a reply could end in "dragon".
+- Deleting a model from the Model Store asks first and shows its size.
 
 ## [2.6.0] - 2026-12-22
 
