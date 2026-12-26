@@ -180,6 +180,43 @@ def test_messages_the_format_refuses_do_not_stop_the_model(
     )
 
 
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize(
+    "asked",
+    [
+        {"temperature": -1.0},
+        {"temperature": float("nan")},
+        {"min_p": 2.0},
+        {"repetition_penalty": -1.0},
+    ],
+)
+def test_impossible_sampling_ends_only_that_request(
+    monkeypatch: pytest.MonkeyPatch, batch: bool, asked: dict[str, float]
+) -> None:
+    """The sampler raises on these, which used to stop the runner."""
+    engine = _runner(monkeypatch, batch)
+    task = _request()
+    task = task.model_copy(
+        update={"task_params": task.task_params.model_copy(update=asked)}
+    )
+    engine.submit(task)
+
+    assert [(tid, type(out)) for tid, out in engine.step()] == [
+        (task.task_id, runner.Finished)
+    ]
+
+
+def test_seed_and_top_k_are_brought_into_the_engines_range() -> None:
+    """A seed of -1 commonly means "any", and a huge top_k means no limit."""
+    params = _request().task_params
+    asked = params.model_copy(update={"seed": -1, "top_k": 2**40})
+
+    usable = runner._usable_sampling(asked)
+
+    assert (usable.seed, usable.top_k) == (2**64 - 1, 0)
+    assert runner._usable_sampling(params) is params
+
+
 def test_cancel_retains_other_requests(monkeypatch: pytest.MonkeyPatch) -> None:
     """One cancellation cannot make a concurrent request uncancellable."""
     engine = _runner(monkeypatch, True)
