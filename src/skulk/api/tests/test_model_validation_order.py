@@ -216,11 +216,11 @@ async def test_inference_catalog_misses_are_not_found(
     assert running_error.value.status_code == 404
 
     image_validator = cast(
-        Callable[[ModelId], Awaitable[ModelId]],
+        Callable[[ModelId, ModelTask], Awaitable[ModelId]],
         object.__getattribute__(api, "_validate_image_model"),
     )
     with pytest.raises(HTTPException) as image_error:
-        await image_validator(model_id)
+        await image_validator(model_id, ModelTask.TextToImage)
     assert image_error.value.status_code == 404
 
     embedding_validator = cast(
@@ -230,6 +230,40 @@ async def test_inference_catalog_misses_are_not_found(
     with pytest.raises(HTTPException) as embedding_error:
         await embedding_validator(model_id)
     assert embedding_error.value.status_code == 404
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("path", ["generations", "edits"])
+async def test_images_refuse_a_running_chat_model(
+    path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A picture request must not reach a chat runner, which would stop on it."""
+
+    card = ModelCard(
+        model_id=ModelId("mlx-community/chat-only"),
+        storage_size=Memory.from_mb(100),
+        n_layers=1,
+        hidden_size=1,
+        supports_tensor=False,
+        tasks=[ModelTask.TextGeneration],
+    )
+    api = object.__new__(API)
+    api.state = _build_running_state(card)
+
+    async def _load(_model_id: ModelId) -> ModelCard:
+        return card
+
+    monkeypatch.setattr(ModelCard, "load", _load)
+    validator = cast(
+        Callable[[ModelId, ModelTask], Awaitable[ModelId]],
+        object.__getattribute__(api, "_validate_image_model"),
+    )
+    task = ModelTask.TextToImage if path == "generations" else ModelTask.ImageToImage
+
+    with pytest.raises(HTTPException) as refused:
+        await validator(card.model_id, task)
+
+    assert refused.value.status_code == 400
 
 
 @pytest.mark.anyio
