@@ -75,7 +75,10 @@ from skulk.shared.types.mlx import Model
 from skulk.shared.types.tasks import TaskId
 from skulk.shared.types.text_generation import ReasoningEffort
 from skulk.worker.engines.mlx.cache import encode_prompt
-from skulk.worker.engines.mlx.gemma4_prompt import render_gemma4_prompt
+from skulk.worker.engines.mlx.gemma4_prompt import (
+    gemma4_has_no_empty_thought_channel,
+    render_gemma4_prompt,
+)
 from skulk.worker.engines.mlx.utils_mlx import (
     fix_unmatched_think_end_tokens,
     prepare_tool_template,
@@ -714,6 +717,9 @@ def _build_vision_prompt_with_debug(
             chat_template_messages,
             add_generation_prompt=True,
             enable_thinking=enable_thinking,
+            suppress_empty_thought_channel=gemma4_has_no_empty_thought_channel(
+                tokenizer
+            ),
         )
     else:
         extra_kwargs: dict[str, Any] = {}

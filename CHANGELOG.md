@@ -7,6 +7,8 @@ This project records release notes here and mirrors public-facing notes in
 
 ## [Unreleased]
 
+- Gemma 4 E2B and E4B on a Mac no longer show their thoughts and a stray
+  `<channel|>` in the answer.
 - Tool calls from Nemotron Nano v2 on a Mac arrive as tool calls. They came back
   as text, so programs never ran them.
 - A model is no longer offered on a machine whose memory is already promised to

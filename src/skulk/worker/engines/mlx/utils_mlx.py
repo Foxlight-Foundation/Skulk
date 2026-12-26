@@ -93,7 +93,10 @@ from skulk.worker.engines.mlx.auto_parallel import (
     tensor_auto_parallel,
 )
 from skulk.worker.engines.mlx.drafters.gemma4_assistant import load_assistant_model
-from skulk.worker.engines.mlx.gemma4_prompt import render_gemma4_prompt
+from skulk.worker.engines.mlx.gemma4_prompt import (
+    gemma4_has_no_empty_thought_channel,
+    render_gemma4_prompt,
+)
 from skulk.worker.runner.bootstrap import logger
 from skulk.worker.runner.diagnostics import remember_wired_limit_bytes
 
@@ -1499,7 +1502,10 @@ def apply_chat_template(
             formatted_messages,
             add_generation_prompt=True,
             enable_thinking=task_params.enable_thinking,
-            suppress_empty_thought_channel=suppress_empty_gemma4_thought_channel,
+            suppress_empty_thought_channel=(
+                suppress_empty_gemma4_thought_channel
+                or gemma4_has_no_empty_thought_channel(tokenizer)
+            ),
         )
         if partial_assistant_content:
             prompt += partial_assistant_content
